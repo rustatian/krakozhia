@@ -329,6 +329,26 @@ impl ReviewDetailView {
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.))
+                    .when_some(self.back_return_label(), |el, label| {
+                        let view = view.clone();
+                        el.child(action_button(
+                            ActionButtonSpec {
+                                id: "changes-back-return".into(),
+                                label: Some(label.into()),
+                                icon: Some(IconName::ArrowLeft),
+                                variant: ActionVariant::Secondary,
+                                size: ActionSize::Standard,
+                                disabled: false,
+                                tooltip: Some("Return to previous view (Cmd+[)".into()),
+                                palette,
+                            },
+                            move |window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.go_back(window, cx);
+                                });
+                            },
+                        ))
+                    })
                     .child(action_button(
                         ActionButtonSpec {
                             id: "changes-toggle-files".into(),

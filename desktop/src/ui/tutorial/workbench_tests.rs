@@ -2654,3 +2654,107 @@ fn tutorial_workbench_generating_to_ready_and_steps_replaced_live_refresh(cx: &m
     );
     draw_frames(visual_cx, 2);
 }
+
+#[gpui::test]
+async fn tutorial_overview_code_jump_back_restores_selection_and_scroll(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 detail loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    let mut big_md = String::new();
+    for i in 1..=20 {
+        big_md.push_str(&format!(
+            "## Tutorial Section {i}\n\nExplanation paragraph {i} covering live updates and step navigation.\n\n"
+        ));
+    }
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            if let Some(d) = tut.detail.as_mut() {
+                d.tutorial.overview_md = big_md;
+            }
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 3);
+
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.overview_scroll_handle
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(-120.)));
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let saved_y = visual_cx.read_entity(&tut_entity, |tut, _| {
+        tut.overview_scroll_handle.offset().y
+    });
+    assert!(
+        saved_y < gpui::px(0.),
+        "tutorial overview should start scrolled: {saved_y:?}"
+    );
+
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.jump_to_file_and_line("src/tut.rs", 4, None, None, window, cx);
+        });
+    });
+    pump_until(visual_cx, "jumped to step 1 file", || {
+        visual_cx.read_entity(&tut_entity, |tut, _| {
+            tut.selection() == TutorialSelection::Step(1) && tut.can_go_back()
+        })
+    });
+    draw_frames(visual_cx, 2);
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| shell.navigate_back(window, cx));
+    });
+    draw_frames(visual_cx, 3);
+
+    visual_cx.read_entity(&h.shell, |shell, cx| {
+        assert_eq!(
+            shell.route(),
+            &AppRoute::TutorialDetail {
+                id: "tut_1".to_string(),
+            }
+        );
+        let tut = tut_entity.read(cx);
+        assert_eq!(tut.selection(), TutorialSelection::Overview);
+        assert_eq!(
+            tut.overview_scroll_handle.offset().y,
+            saved_y,
+            "returning to tutorial Overview must restore scroll offset"
+        );
+        assert!(tut.can_go_forward());
+    });
+
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_forward(window, cx));
+    });
+    draw_frames(visual_cx, 2);
+
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(tut.selection(), TutorialSelection::Step(1));
+        assert_eq!(tut.selected_file_path.as_deref(), Some("src/tut.rs"));
+    });
+}

@@ -1,12 +1,13 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, ScrollStrategy,
-    SharedString, Styled as _, Subscription, SystemNotification, Task, WeakEntity, Window, div, px,
+    InteractiveElement as _, IntoElement, ListOffset, ParentElement as _, Pixels, Point, Render,
+    ScrollHandle, ScrollStrategy, SharedString, Styled as _, Subscription, SystemNotification,
+    Task, WeakEntity, Window, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
@@ -46,6 +47,28 @@ use super::{
 
 const STEP_CACHE_CAPACITY: usize = 16;
 const WATCH_REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
+const MAX_INTRA_VIEW_HISTORY: usize = 64;
+
+#[derive(Debug, Clone, PartialEq)]
+struct TutorialJumpCheckpoint {
+    selection: TutorialSelection,
+    code_mode: TutorialCodeMode,
+    selected_file_path: Option<String>,
+    checks_drawer_open: bool,
+    overview_scroll_offset: Point<Pixels>,
+    guided_scroll_offset: Point<Pixels>,
+    diff_scroll_top: ListOffset,
+}
+
+fn push_bounded_checkpoint<T: PartialEq>(stack: &mut VecDeque<T>, item: T) {
+    if stack.back() == Some(&item) {
+        return;
+    }
+    if stack.len() >= MAX_INTRA_VIEW_HISTORY {
+        stack.pop_front();
+    }
+    stack.push_back(item);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ExplorerKey {
@@ -211,6 +234,9 @@ pub struct TutorialDetailView {
     last_diff_signature: Option<String>,
     pub(super) current_diff_hunk_count: usize,
     pending_scroll_line: Option<DiffLinePosition>,
+    pending_diff_scroll_top: Option<ListOffset>,
+    nav_back: VecDeque<TutorialJumpCheckpoint>,
+    nav_forward: VecDeque<TutorialJumpCheckpoint>,
     pub(super) guided_diffs: HashMap<GuidedDiffKey, CachedGuidedDiff>,
     pub(super) expanded_hints: HashSet<String>,
     pub(super) expanded_code_refs: HashSet<String>,
@@ -360,6 +386,9 @@ impl TutorialDetailView {
             last_diff_signature: None,
             current_diff_hunk_count: 0,
             pending_scroll_line: None,
+            pending_diff_scroll_top: None,
+            nav_back: VecDeque::new(),
+            nav_forward: VecDeque::new(),
             guided_diffs: HashMap::new(),
             expanded_hints: HashSet::new(),
             expanded_code_refs: HashSet::new(),
@@ -665,25 +694,126 @@ impl TutorialDetailView {
         cx.notify();
     }
 
+    fn capture_nav_checkpoint(&self, cx: &App) -> TutorialJumpCheckpoint {
+        TutorialJumpCheckpoint {
+            selection: self.selection,
+            code_mode: self.code_mode,
+            selected_file_path: self.selected_file_path.clone(),
+            checks_drawer_open: self.checks_drawer_open,
+            overview_scroll_offset: self.overview_scroll_handle.offset(),
+            guided_scroll_offset: self.guided_scroll_handle.offset(),
+            diff_scroll_top: self.diff_state.read(cx).scroll_top(),
+        }
+    }
+
+    fn push_nav_checkpoint(&mut self, cx: &mut Context<Self>) {
+        let cp = self.capture_nav_checkpoint(cx);
+        push_bounded_checkpoint(&mut self.nav_back, cp);
+        self.nav_forward.clear();
+        cx.emit(TutorialDetailEvent::NavHistoryChanged);
+    }
+
+    fn restore_nav_checkpoint(
+        &mut self,
+        cp: TutorialJumpCheckpoint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selection = cp.selection;
+        self.code_mode = cp.code_mode;
+        self.selected_file_path = cp.selected_file_path;
+        self.checks_drawer_open = cp.checks_drawer_open;
+        self.inline_composer = None;
+        self.last_diff_signature = None;
+        self.last_tree_paths.clear();
+        self.pending_scroll_line = None;
+        self.pending_diff_scroll_top = Some(cp.diff_scroll_top);
+        self.overview_scroll_handle
+            .set_offset(cp.overview_scroll_offset);
+        self.guided_scroll_handle
+            .set_offset(cp.guided_scroll_offset);
+        if let TutorialSelection::Step(step_index) = self.selection {
+            self.ensure_step_files_loaded(step_index, window, cx);
+        }
+        self.sync_step_views(window, cx);
+        cx.emit(TutorialDetailEvent::NavHistoryChanged);
+        cx.notify();
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.nav_back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.nav_forward.is_empty()
+    }
+
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.nav_back.pop_back() else {
+            return false;
+        };
+        let current = self.capture_nav_checkpoint(cx);
+        push_bounded_checkpoint(&mut self.nav_forward, current);
+        self.restore_nav_checkpoint(target, window, cx);
+        true
+    }
+
+    pub fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.nav_forward.pop_back() else {
+            return false;
+        };
+        let current = self.capture_nav_checkpoint(cx);
+        push_bounded_checkpoint(&mut self.nav_back, current);
+        self.restore_nav_checkpoint(target, window, cx);
+        true
+    }
+
     pub fn select_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_overview_inner(true, window, cx);
+    }
+
+    fn select_overview_inner(
+        &mut self,
+        record: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.selection == TutorialSelection::Overview {
             return;
+        }
+        if record {
+            self.push_nav_checkpoint(cx);
         }
         self.selection = TutorialSelection::Overview;
         self.inline_composer = None;
         self.pending_scroll_line = None;
+        self.pending_diff_scroll_top = None;
         self.sync_step_views(window, cx);
         cx.notify();
     }
 
     pub fn select_step(&mut self, step_index: i32, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_step_inner(step_index, true, window, cx);
+    }
+
+    fn select_step_inner(
+        &mut self,
+        step_index: i32,
+        record: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let next = TutorialSelection::Step(step_index);
         if self.selection != next {
+            if record {
+                self.push_nav_checkpoint(cx);
+            }
             self.selection = next;
             self.inline_composer = None;
             self.selected_file_path = None;
             self.last_diff_signature = None;
             self.last_tree_paths.clear();
+            self.pending_diff_scroll_top = None;
         }
         self.ensure_step_files_loaded(step_index, window, cx);
         self.sync_step_views(window, cx);
@@ -737,9 +867,11 @@ impl TutorialDetailView {
         if self.code_mode == mode {
             return;
         }
+        self.push_nav_checkpoint(cx);
         self.code_mode = mode;
         self.inline_composer = None;
         self.last_diff_signature = None;
+        self.pending_diff_scroll_top = None;
         self.sync_step_views(window, cx);
         cx.notify();
     }
@@ -829,10 +961,12 @@ impl TutorialDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.push_nav_checkpoint(cx);
         self.code_mode = mode;
         self.selected_file_path = Some(file_path.to_string());
         self.inline_composer = None;
         self.last_diff_signature = None;
+        self.pending_diff_scroll_top = None;
         if line > 0 {
             self.pending_scroll_line = Some(DiffLinePosition::new(
                 SharedString::from(file_path.to_string()),
@@ -883,12 +1017,17 @@ impl TutorialDetailView {
     ) {
         if comment.file_path.is_empty() {
             if comment.step_index == 0 && comment.side == pb::CommentSide::General {
-                self.select_overview(window, cx);
+                self.select_overview_inner(true, window, cx);
             } else {
+                let will_change = self.selection != TutorialSelection::Step(comment.step_index)
+                    || (self.code_mode != TutorialCodeMode::Guided && !self.checks_drawer_open);
+                if will_change {
+                    self.push_nav_checkpoint(cx);
+                }
                 if self.code_mode != TutorialCodeMode::Guided {
                     self.checks_drawer_open = true;
                 }
-                self.select_step(comment.step_index, window, cx);
+                self.select_step_inner(comment.step_index, false, window, cx);
             }
             return;
         }
@@ -941,6 +1080,7 @@ impl TutorialDetailView {
             });
 
         if let Some(step_idx) = target_step {
+            self.push_nav_checkpoint(cx);
             let next_mode = if preferred_side == Some(pb::CommentSide::Before) {
                 TutorialCodeMode::Diff
             } else {
@@ -957,6 +1097,7 @@ impl TutorialDetailView {
             self.selected_file_path = Some(file_path.to_string());
             self.last_diff_signature = None;
             self.last_tree_paths.clear();
+            self.pending_diff_scroll_top = None;
             self.pending_scroll_line = Some(DiffLinePosition::new(
                 SharedString::from(file_path.to_string()),
                 diff_side,
@@ -1157,7 +1298,9 @@ impl TutorialDetailView {
         };
 
         let pending_line = self.pending_scroll_line.clone();
+        let pending_diff_scroll_top = self.pending_diff_scroll_top;
         let mut clear_pending_line = false;
+        let mut clear_pending_diff_scroll_top = false;
         let target_mode = match self.code_mode {
             TutorialCodeMode::Diff => self.diff_mode,
             TutorialCodeMode::Full | TutorialCodeMode::Guided => DiffMode::Unified,
@@ -1182,6 +1325,11 @@ impl TutorialDetailView {
                     state.scroll_to_file(pos.path().as_ref(), cx);
                     clear_pending_line = true;
                 }
+            } else if let Some(scroll_top) = pending_diff_scroll_top
+                && !state.files().is_empty()
+            {
+                state.restore_scroll_top(scroll_top, cx);
+                clear_pending_diff_scroll_top = true;
             }
         });
         if files_changed {
@@ -1189,6 +1337,9 @@ impl TutorialDetailView {
         }
         if clear_pending_line {
             self.pending_scroll_line = None;
+        }
+        if clear_pending_diff_scroll_top {
+            self.pending_diff_scroll_top = None;
         }
     }
 

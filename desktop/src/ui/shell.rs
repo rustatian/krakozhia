@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, DispatchPhase, Entity, FocusHandle, Focusable,
+    AnyElement, App, AppContext as _, Context, DispatchPhase, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
     WeakEntity, Window, canvas, div, px,
@@ -598,6 +598,9 @@ impl AppShell {
                 ReviewDetailEvent::Navigate(next) => {
                     this.navigate(next.clone(), window, cx);
                 }
+                ReviewDetailEvent::NavHistoryChanged => {
+                    cx.notify();
+                }
                 ReviewDetailEvent::ReviewDeleted { .. } => {
                     push_toast(window, NotificationType::Success, "Review deleted", cx);
                     this.apply_navigation(AppRoute::Reviews, NavTransition::History, window, cx);
@@ -640,6 +643,9 @@ impl AppShell {
                         window,
                         cx,
                     );
+                }
+                TutorialDetailEvent::NavHistoryChanged => {
+                    cx.notify();
                 }
                 TutorialDetailEvent::Deleted => {
                     this.tutorial_detail_sub = None;
@@ -925,8 +931,55 @@ impl AppShell {
         });
     }
 
-    /// Steps backward in navigation history, prompting before discarding unsent review or tutorial drafts.
+    fn active_detail_can_go_back(&self, cx: &App) -> bool {
+        match &self.route {
+            AppRoute::ReviewDetail { .. } => self
+                .review_detail
+                .as_ref()
+                .is_some_and(|view| view.read(cx).can_go_back()),
+            AppRoute::TutorialDetail { .. } => self
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|view| view.read(cx).can_go_back()),
+            _ => false,
+        }
+    }
+
+    fn active_detail_can_go_forward(&self, cx: &App) -> bool {
+        match &self.route {
+            AppRoute::ReviewDetail { .. } => self
+                .review_detail
+                .as_ref()
+                .is_some_and(|view| view.read(cx).can_go_forward()),
+            AppRoute::TutorialDetail { .. } => self
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|view| view.read(cx).can_go_forward()),
+            _ => false,
+        }
+    }
+
+    /// Steps backward in intra-view jump history or route history, prompting before discarding unsent drafts when leaving a route.
     pub fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.route {
+            AppRoute::ReviewDetail { .. } => {
+                if let Some(detail) = self.review_detail.clone()
+                    && detail.update(cx, |this, cx| this.go_back(window, cx))
+                {
+                    cx.notify();
+                    return;
+                }
+            }
+            AppRoute::TutorialDetail { .. } => {
+                if let Some(detail) = self.tutorial_detail.clone()
+                    && detail.update(cx, |this, cx| this.go_back(window, cx))
+                {
+                    cx.notify();
+                    return;
+                }
+            }
+            _ => {}
+        }
         if !self.nav_history.can_back() {
             return;
         }
@@ -938,8 +991,27 @@ impl AppShell {
         });
     }
 
-    /// Steps forward in navigation history, prompting before discarding unsent review or tutorial drafts.
+    /// Steps forward in intra-view jump history or route history, prompting before discarding unsent drafts when leaving a route.
     pub fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.route {
+            AppRoute::ReviewDetail { .. } => {
+                if let Some(detail) = self.review_detail.clone()
+                    && detail.update(cx, |this, cx| this.go_forward(window, cx))
+                {
+                    cx.notify();
+                    return;
+                }
+            }
+            AppRoute::TutorialDetail { .. } => {
+                if let Some(detail) = self.tutorial_detail.clone()
+                    && detail.update(cx, |this, cx| this.go_forward(window, cx))
+                {
+                    cx.notify();
+                    return;
+                }
+            }
+            _ => {}
+        }
         if !self.nav_history.can_forward() {
             return;
         }
@@ -1685,8 +1757,9 @@ impl Render for AppShell {
                     detail_title,
                     connection_state: &self.connection_state,
                     stream_status: &workspace.stream_status,
-                    can_back: self.nav_history.can_back(),
-                    can_forward: self.nav_history.can_forward(),
+                    can_back: self.active_detail_can_go_back(cx) || self.nav_history.can_back(),
+                    can_forward: self.active_detail_can_go_forward(cx)
+                        || self.nav_history.can_forward(),
                     rail_collapsed: self.settings.rail_collapsed,
                     theme_pref: self.settings.theme,
                     palette,

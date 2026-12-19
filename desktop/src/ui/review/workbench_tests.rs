@@ -5524,3 +5524,206 @@ async fn overview_tab_cards_keep_full_height_and_scroll_with_toc(cx: &mut TestAp
         "scrolling overview to a later TOC section must move scroll offset upward, got {scrolled_y:?}"
     );
 }
+
+#[gpui::test]
+async fn review_overview_code_jump_back_restores_tab_and_scroll_offset(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "review detail loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| view.detail.is_some())
+    });
+
+    let mut big_md = String::new();
+    for i in 1..=15 {
+        big_md.push_str(&format!(
+            "## Section {i}\n\nParagraph one explaining architectural decision {i} in detail.\n\n- Detail item A for section {i}\n- Detail item B for section {i}\n\n"
+        ));
+    }
+    let first_file = visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            let path = view
+                .detail
+                .as_ref()
+                .expect("detail loaded")
+                .files_meta
+                .first()
+                .expect("at least one file")
+                .path
+                .clone();
+            if let Some(detail) = view.detail.as_mut()
+                && let Some(doc) = detail.design_doc.as_mut()
+            {
+                doc.content_md = big_md;
+            }
+            view.set_tab(ReviewTab::Overview, window, cx);
+            path
+        })
+    });
+    draw_frames(visual_cx, 3);
+
+    visual_cx.update(|_, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.overview_scroll_handle
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(-140.)));
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let saved_y = visual_cx.read_entity(&detail_entity, |view, _| {
+        view.overview_scroll_handle.offset().y
+    });
+    assert!(saved_y < gpui::px(0.), "overview should start scrolled: {saved_y:?}");
+
+    let jumped = visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.jump_to_file_header(&first_file, window, cx)
+        })
+    });
+    assert!(jumped, "jump_to_file_header must succeed for {first_file}");
+    draw_frames(visual_cx, 2);
+
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Changes);
+        assert_eq!(view.back_return_label(), Some("Overview"));
+        assert!(view.can_go_back());
+    });
+
+    let went_back = visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.go_back(window, cx))
+    });
+    assert!(went_back);
+    draw_frames(visual_cx, 3);
+
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Overview);
+        assert_eq!(
+            view.overview_scroll_handle.offset().y,
+            saved_y,
+            "returning to Overview must restore scroll offset"
+        );
+        assert!(view.can_go_forward());
+    });
+
+    let went_forward = visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.go_forward(window, cx))
+    });
+    assert!(went_forward);
+    draw_frames(visual_cx, 2);
+
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Changes);
+        assert_eq!(view.selected_file_path.as_deref(), Some(first_file.as_str()));
+    });
+}
+
+#[gpui::test]
+async fn shell_navigate_back_unwinds_intra_review_history_before_route(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "review detail loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| view.detail.is_some())
+    });
+
+    let first_file = visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            let path = view
+                .detail
+                .as_ref()
+                .expect("detail loaded")
+                .files_meta
+                .first()
+                .expect("at least one file")
+                .path
+                .clone();
+            view.set_tab(ReviewTab::Overview, window, cx);
+            assert!(view.jump_to_file_header(&path, window, cx));
+            path
+        })
+    });
+    assert!(!first_file.is_empty());
+    draw_frames(visual_cx, 2);
+
+    // Back #1 returns from Changes to Overview within ReviewDetail.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| shell.navigate_back(window, cx));
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&h.shell, |shell, cx| {
+        assert_eq!(
+            shell.route(),
+            &AppRoute::ReviewDetail {
+                id: "rev_1".to_string(),
+            }
+        );
+        assert_eq!(detail_entity.read(cx).active_tab, ReviewTab::Overview);
+    });
+
+    // Back #2 returns from Overview to Changes within ReviewDetail.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| shell.navigate_back(window, cx));
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&h.shell, |shell, cx| {
+        assert_eq!(
+            shell.route(),
+            &AppRoute::ReviewDetail {
+                id: "rev_1".to_string(),
+            }
+        );
+        assert_eq!(detail_entity.read(cx).active_tab, ReviewTab::Changes);
+    });
+
+    // Back #3 exits ReviewDetail back to Reviews inbox.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| shell.navigate_back(window, cx));
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&h.shell, |shell, _| {
+        assert_eq!(shell.route(), &AppRoute::Reviews);
+    });
+
+    // Forward re-enters ReviewDetail.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| shell.navigate_forward(window, cx));
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&h.shell, |shell, _| {
+        assert_eq!(
+            shell.route(),
+            &AppRoute::ReviewDetail {
+                id: "rev_1".to_string(),
+            }
+        );
+    });
+}

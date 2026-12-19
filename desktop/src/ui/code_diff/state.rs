@@ -261,6 +261,22 @@ impl DiffState {
         cx.notify();
     }
 
+    pub fn scroll_top(&self) -> ListOffset {
+        self.list_state.logical_scroll_top()
+    }
+
+    pub fn restore_scroll_top(&mut self, offset: ListOffset, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let item_ix = offset.item_ix.min(self.rows.len() - 1);
+        self.list_state.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item: offset.offset_in_item,
+        });
+        cx.notify();
+    }
+
     /// Scrolls directly to the header of the document matching `path`.
     pub fn scroll_to_file(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(file_ix) = self.files.iter().position(|f| f.path().as_ref() == path) else {

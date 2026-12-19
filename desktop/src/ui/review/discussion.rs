@@ -94,6 +94,7 @@ impl ReviewDetailView {
 
         div()
             .id("review-discussion-scroll")
+            .track_scroll(&self.discussion_scroll_handle)
             .flex_1()
             .min_w_0()
             .min_h_0()

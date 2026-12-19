@@ -751,6 +751,7 @@ impl ReviewDetailView {
         if !toc_entries.is_empty() || !rev.reading_order.is_empty() {
             let mut rail = div()
                 .id("review-overview-rail")
+                .track_scroll(&self.overview_rail_scroll_handle)
                 .w(px(260.))
                 .h_full()
                 .flex_shrink_0()

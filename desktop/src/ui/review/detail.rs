@@ -1,12 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
-    ScrollStrategy, SharedString, Styled as _, Subscription, SystemNotification, Task, WeakEntity,
-    Window, div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ListOffset, ParentElement as _, Pixels,
+    Point, Render, ScrollHandle, ScrollStrategy, SharedString, Styled as _, Subscription,
+    SystemNotification, Task, WeakEntity, Window, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
@@ -45,6 +45,7 @@ use super::changes::build_file_tree_items;
 const WATCH_REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
 const STREAM_SYNC_DEBOUNCE: Duration = Duration::from_millis(80);
 const MAX_CONCURRENT_FILE_FETCHES: usize = 8;
+const MAX_INTRA_VIEW_HISTORY: usize = 64;
 pub(super) const MAX_STREAM_MODE_FILES: usize = 256;
 
 /// Tabs available inside `ReviewDetailView`.
@@ -81,7 +82,34 @@ impl ReviewTab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewDetailEvent {
     Navigate(AppRoute),
+    NavHistoryChanged,
     ReviewDeleted { id: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ReviewJumpCheckpoint {
+    viewed_revision: i32,
+    compare_revision: i32,
+    active_tab: ReviewTab,
+    selected_file_path: Option<String>,
+    focused_mode: bool,
+    findings_only: bool,
+    file_filter: String,
+    overview_scroll_offset: Point<Pixels>,
+    overview_rail_scroll_offset: Point<Pixels>,
+    findings_scroll_offset: Point<Pixels>,
+    discussion_scroll_offset: Point<Pixels>,
+    diff_scroll_top: ListOffset,
+}
+
+fn push_bounded_checkpoint<T: PartialEq>(stack: &mut VecDeque<T>, item: T) {
+    if stack.back() == Some(&item) {
+        return;
+    }
+    if stack.len() >= MAX_INTRA_VIEW_HISTORY {
+        stack.pop_front();
+    }
+    stack.push_back(item);
 }
 
 pub(super) struct InlineComposerState {
@@ -238,12 +266,18 @@ pub struct ReviewDetailView {
     pub(crate) selected_file_path: Option<String>,
     pub(crate) pending_scroll_line: Option<DiffLinePosition>,
     pub(super) pending_scroll_file: Option<String>,
+    pending_diff_scroll_top: Option<ListOffset>,
     pending_jump: Option<PendingJump>,
     pending_load_target: Option<LoadTarget>,
     pub(super) failed_load_target: Option<FailedLoadTarget>,
+    nav_back: VecDeque<ReviewJumpCheckpoint>,
+    nav_forward: VecDeque<ReviewJumpCheckpoint>,
     pub(super) show_diagram_code: bool,
     pub(super) overview_branch_summary_expanded: bool,
     pub(super) overview_scroll_handle: ScrollHandle,
+    pub(super) overview_rail_scroll_handle: ScrollHandle,
+    pub(super) findings_scroll_handle: ScrollHandle,
+    pub(super) discussion_scroll_handle: ScrollHandle,
     pub(super) expanded_code_refs: HashSet<String>,
     pub(super) dismissed_expanded: bool,
     last_tree_paths: Vec<String>,
@@ -370,12 +404,18 @@ impl ReviewDetailView {
             selected_file_path: None,
             pending_scroll_line: None,
             pending_scroll_file: None,
+            pending_diff_scroll_top: None,
             pending_jump: None,
             pending_load_target: None,
             failed_load_target: None,
+            nav_back: VecDeque::new(),
+            nav_forward: VecDeque::new(),
             show_diagram_code: false,
             overview_branch_summary_expanded: false,
             overview_scroll_handle: ScrollHandle::new(),
+            overview_rail_scroll_handle: ScrollHandle::new(),
+            findings_scroll_handle: ScrollHandle::new(),
+            discussion_scroll_handle: ScrollHandle::new(),
             expanded_code_refs: HashSet::new(),
             dismissed_expanded: false,
             last_tree_paths: Vec::new(),
@@ -800,7 +840,7 @@ impl ReviewDetailView {
         self.prune_inaccessible_ask_composers();
         self.error = None;
         if let Some(jump) = self.pending_jump.take() {
-            if !self.apply_local_jump(&jump.file_path, jump.side, jump.line, window, cx) {
+            if !self.apply_local_jump(&jump.file_path, jump.side, jump.line, false, window, cx) {
                 self.sync_tree_and_diff(window, cx);
             }
         } else {
@@ -996,14 +1036,19 @@ impl ReviewDetailView {
         };
         let pending_line = self.pending_scroll_line.clone();
         let pending_file = self.pending_scroll_file.clone();
+        let pending_diff_scroll_top = self.pending_diff_scroll_top;
         let mut clear_pending_line = false;
         let mut clear_pending_file = false;
+        let mut clear_pending_diff_scroll_top = false;
 
         self.diff_state.update(cx, |state, cx| {
             let mut prev_anchor = None;
             if files_changed {
                 let prev_selection = state.selected_lines();
-                if pending_line.is_none() && pending_file.is_none() {
+                if pending_line.is_none()
+                    && pending_file.is_none()
+                    && pending_diff_scroll_top.is_none()
+                {
                     prev_anchor = state
                         .top_visible_line(DiffSide::Modified)
                         .or_else(|| state.top_visible_line(DiffSide::Original));
@@ -1052,6 +1097,16 @@ impl ReviewDetailView {
                     clear_pending_file = true;
                 }
             }
+            if !did_explicit_scroll
+                && pending_line.is_none()
+                && pending_file.is_none()
+                && let Some(scroll_top) = pending_diff_scroll_top
+                && !state.files().is_empty()
+            {
+                state.restore_scroll_top(scroll_top, cx);
+                did_explicit_scroll = true;
+                clear_pending_diff_scroll_top = true;
+            }
             if files_changed
                 && !did_explicit_scroll
                 && let Some(anchor) = prev_anchor
@@ -1069,6 +1124,9 @@ impl ReviewDetailView {
         }
         if clear_pending_file {
             self.pending_scroll_file = None;
+        }
+        if clear_pending_diff_scroll_top {
+            self.pending_diff_scroll_top = None;
         }
 
         self.prioritize_and_spawn_fetches(head_revision, to_fetch, window, cx);
@@ -1415,16 +1473,133 @@ impl ReviewDetailView {
         }
     }
 
+    fn capture_nav_checkpoint(&self, cx: &App) -> ReviewJumpCheckpoint {
+        let viewed_revision = self
+            .detail
+            .as_ref()
+            .map_or(self.viewed_revision, |d| d.revision.revision);
+        ReviewJumpCheckpoint {
+            viewed_revision,
+            compare_revision: self.compare_revision,
+            active_tab: self.active_tab,
+            selected_file_path: self.selected_file_path.clone(),
+            focused_mode: self.focused_mode,
+            findings_only: self.findings_only,
+            file_filter: self.file_filter_input.read(cx).value().to_string(),
+            overview_scroll_offset: self.overview_scroll_handle.offset(),
+            overview_rail_scroll_offset: self.overview_rail_scroll_handle.offset(),
+            findings_scroll_offset: self.findings_scroll_handle.offset(),
+            discussion_scroll_offset: self.discussion_scroll_handle.offset(),
+            diff_scroll_top: self.diff_state.read(cx).scroll_top(),
+        }
+    }
+
+    fn push_checkpoint_value(&mut self, cp: ReviewJumpCheckpoint, cx: &mut Context<Self>) {
+        push_bounded_checkpoint(&mut self.nav_back, cp);
+        self.nav_forward.clear();
+        cx.emit(ReviewDetailEvent::NavHistoryChanged);
+    }
+
+    fn push_nav_checkpoint(&mut self, cx: &mut Context<Self>) {
+        let cp = self.capture_nav_checkpoint(cx);
+        self.push_checkpoint_value(cp, cx);
+    }
+
+    fn restore_nav_checkpoint(
+        &mut self,
+        cp: ReviewJumpCheckpoint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_tab = cp.active_tab;
+        self.selected_file_path = cp.selected_file_path;
+        self.focused_mode = cp.focused_mode;
+        self.findings_only = cp.findings_only;
+        if self.file_filter_input.read(cx).value().as_ref() != cp.file_filter {
+            self.file_filter_input.update(cx, |input, cx| {
+                input.set_value(cp.file_filter, window, cx);
+            });
+        }
+        self.overview_scroll_handle
+            .set_offset(cp.overview_scroll_offset);
+        self.overview_rail_scroll_handle
+            .set_offset(cp.overview_rail_scroll_offset);
+        self.findings_scroll_handle
+            .set_offset(cp.findings_scroll_offset);
+        self.discussion_scroll_handle
+            .set_offset(cp.discussion_scroll_offset);
+        self.pending_scroll_line = None;
+        self.pending_scroll_file = None;
+        self.pending_diff_scroll_top = Some(cp.diff_scroll_top);
+
+        let active_rev = self
+            .detail
+            .as_ref()
+            .map_or(self.viewed_revision, |d| d.revision.revision);
+        if cp.viewed_revision > 0
+            && (cp.viewed_revision != active_rev || cp.compare_revision != self.compare_revision)
+        {
+            self.load_review(cp.viewed_revision, cp.compare_revision, true, window, cx);
+        } else if self.detail.is_some() {
+            self.sync_tree_and_diff(window, cx);
+        }
+        cx.emit(ReviewDetailEvent::NavHistoryChanged);
+        cx.notify();
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.nav_back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.nav_forward.is_empty()
+    }
+
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.nav_back.pop_back() else {
+            return false;
+        };
+        let current = self.capture_nav_checkpoint(cx);
+        push_bounded_checkpoint(&mut self.nav_forward, current);
+        self.restore_nav_checkpoint(target, window, cx);
+        true
+    }
+
+    pub fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.nav_forward.pop_back() else {
+            return false;
+        };
+        let current = self.capture_nav_checkpoint(cx);
+        push_bounded_checkpoint(&mut self.nav_back, current);
+        self.restore_nav_checkpoint(target, window, cx);
+        true
+    }
+
+    pub(super) fn back_return_label(&self) -> Option<&'static str> {
+        if self.active_tab != ReviewTab::Changes {
+            return None;
+        }
+        match self.nav_back.back()?.active_tab {
+            ReviewTab::Overview => Some("Overview"),
+            ReviewTab::Findings => Some("Findings"),
+            ReviewTab::Discussion => Some("Discussion"),
+            ReviewTab::Changes => None,
+        }
+    }
+
     pub fn jump_to_file_header(
         &mut self,
         file_path: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let checkpoint = self.capture_nav_checkpoint(cx);
         let Some(target_omitted) = self.prepare_file_jump(file_path, window, cx) else {
             return false;
         };
+        self.push_checkpoint_value(checkpoint, cx);
         self.pending_scroll_line = None;
+        self.pending_diff_scroll_top = None;
         self.pending_scroll_file =
             (!self.focused_mode && !target_omitted).then(|| file_path.to_string());
         self.sync_tree_and_diff(window, cx);
@@ -1461,7 +1636,7 @@ impl ReviewDetailView {
             );
             return;
         }
-        self.apply_local_jump(file_path, side, line, window, cx);
+        self.apply_local_jump(file_path, side, line, true, window, cx);
     }
 
     fn prepare_file_jump(
@@ -1519,13 +1694,19 @@ impl ReviewDetailView {
         file_path: &str,
         side: DiffSide,
         line: i32,
+        record_history: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let checkpoint = record_history.then(|| self.capture_nav_checkpoint(cx));
         let Some(target_omitted) = self.prepare_file_jump(file_path, window, cx) else {
             return false;
         };
+        if let Some(cp) = checkpoint {
+            self.push_checkpoint_value(cp, cx);
+        }
         self.pending_scroll_file = None;
+        self.pending_diff_scroll_top = None;
         if target_omitted {
             self.pending_scroll_line = None;
         } else {
@@ -1550,7 +1731,7 @@ impl ReviewDetailView {
     ) {
         let target_line = line.max(1);
         if self.detail.is_some() {
-            self.apply_local_jump(&file_path, DiffSide::Modified, target_line, window, cx);
+            self.apply_local_jump(&file_path, DiffSide::Modified, target_line, false, window, cx);
         } else {
             self.pending_jump = Some(PendingJump {
                 file_path,
@@ -1564,6 +1745,7 @@ impl ReviewDetailView {
         if self.active_tab == tab {
             return;
         }
+        self.push_nav_checkpoint(cx);
         self.active_tab = tab;
         cx.notify();
     }
@@ -1684,6 +1866,7 @@ impl ReviewDetailView {
         }
 
         if !self.has_unsent_inline_draft(cx) {
+            self.push_nav_checkpoint(cx);
             self.pending_jump = pending_jump;
             self.load_review(target_revision, target_compare, true, window, cx);
             return;
@@ -1704,6 +1887,7 @@ impl ReviewDetailView {
                 .on_ok(move |_, window, cx| {
                     let jump = jump.clone();
                     let _ = weak.update(cx, |this, cx| {
+                        this.push_nav_checkpoint(cx);
                         this.pending_jump = jump;
                         this.load_review(target_revision, target_compare, true, window, cx);
                     });

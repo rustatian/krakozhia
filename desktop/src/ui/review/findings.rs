@@ -189,6 +189,7 @@ impl ReviewDetailView {
 
         let scroll_area = div()
             .id("review-findings-scroll")
+            .track_scroll(&self.findings_scroll_handle)
             .flex_1()
             .min_w_0()
             .min_h_0()
