@@ -551,9 +551,7 @@ impl DiffState {
                 let executor = cx.background_executor().clone();
                 cx.spawn(async move |cx| {
                     let highlighted = executor
-                        .spawn(async move {
-                            Arc::new(highlight_document_sync(&doc_clone, &theme, mode))
-                        })
+                        .spawn(async move { Arc::new(highlight_document_sync(&doc_clone, &theme)) })
                         .await;
                     finish_background_highlight(in_flight_guard, highlighted);
                     let _ = entity.update(cx, |_, cx| {

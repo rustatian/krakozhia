@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Axis, ClipboardItem, Entity, FocusHandle, Focusable as _, Hsla,
-    InteractiveElement as _, IntoElement, ListState, ParentElement as _, Pixels, Refineable as _,
-    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, StyleRefinement,
-    Styled, StyledText, Window, div, list, px,
+    AnyElement, App, Axis, Bounds, ClipboardItem, Element, ElementId, Entity, FocusHandle,
+    Focusable as _, GlobalElementId, Hsla, InspectorElementId, InteractiveElement as _,
+    IntoElement, LayoutId, ListState, ParentElement as _, Pixels, Refineable as _, RenderOnce,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled,
+    StyledText, Window, div, fill, list, point, px, size,
 };
 use gpui_component::input::Copy as CopyAction;
 use gpui_component::scroll::{ScrollableMask, Scrollbar};
@@ -20,11 +21,11 @@ use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{Metrics, neutral_badge};
 
-use super::highlight::{HighlightedDocument, merge_line_highlights};
+use super::highlight::HighlightedDocument;
 use super::model::{
     DiffAnnotation, DiffChangeIndicator, DiffDecoration, DiffDocument, DiffFileStatus,
     DiffGutterMarker, DiffHoverHighlight, DiffLine, DiffLineKind, DiffLinePosition, DiffLineRange,
-    DiffSide,
+    DiffSide, InlineSpan,
 };
 use super::state::{DiffState, DisplayRow, FoldKey};
 
@@ -803,6 +804,119 @@ fn resolve_hover_bg(effective_bg: Hsla, palette: ThemePalette) -> Hsla {
     }
 }
 
+struct WordDiffText {
+    text: StyledText,
+    emphasis_ranges: Vec<InlineSpan>,
+    emphasis_bg: Option<Hsla>,
+}
+
+impl Element for WordDiffText {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.text.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.text
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx)
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(bg) = self.emphasis_bg
+            && !self.emphasis_ranges.is_empty()
+        {
+            let layout = self.text.layout();
+            let lines = layout.line_layouts();
+            if let Some(wrapped) = lines.first() {
+                let text_bounds = layout.bounds();
+                let line_height = layout.line_height();
+                let unwrapped = &wrapped.unwrapped_layout;
+                let line_len = wrapped.len();
+                let mut row_starts = Vec::with_capacity(wrapped.wrap_boundaries().len() + 2);
+                row_starts.push(0usize);
+                for b in wrapped.wrap_boundaries() {
+                    if let Some(run) = unwrapped.runs.get(b.run_ix)
+                        && let Some(glyph) = run.glyphs.get(b.glyph_ix)
+                    {
+                        row_starts.push(glyph.index.min(line_len));
+                    }
+                }
+                row_starts.push(line_len);
+
+                let inset_y = px(2.);
+                let pill_h = (line_height - inset_y * 2.).max(px(0.));
+                for (row_ix, pair) in row_starts.windows(2).enumerate() {
+                    let row_start = pair[0];
+                    let row_end = pair[1];
+                    if row_start >= row_end {
+                        continue;
+                    }
+                    let line_start_x = unwrapped.x_for_index(row_start);
+                    let row_y = text_bounds.origin.y + line_height * row_ix as f32;
+                    for span in &self.emphasis_ranges {
+                        let seg_start = span.start.min(line_len).max(row_start);
+                        let seg_end = span.end.min(line_len).min(row_end);
+                        if seg_start >= seg_end {
+                            continue;
+                        }
+                        let x0 = unwrapped.x_for_index(seg_start) - line_start_x;
+                        let x1 = unwrapped.x_for_index(seg_end) - line_start_x;
+                        if x1 > x0 {
+                            let pill = Bounds::new(
+                                point(text_bounds.origin.x + x0, row_y + inset_y),
+                                size(x1 - x0, pill_h),
+                            );
+                            window.paint_quad(fill(pill, bg).corner_radii(px(3.)));
+                        }
+                    }
+                }
+            }
+        }
+        self.text.paint(
+            id,
+            inspector_id,
+            bounds,
+            request_layout,
+            prepaint,
+            window,
+            cx,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_code_element(
     line: &DiffLine,
@@ -818,22 +932,22 @@ fn build_code_element(
     let styled_text = if text_str.is_empty() {
         StyledText::new(SharedString::from(" "))
     } else if syntax_highlight
-        && let Some(runs) = highlighted.and_then(|h| h.merged_line_runs(segment_ix, line_ix))
+        && let Some(runs) = highlighted.and_then(|h| h.syntax_line_runs(segment_ix, line_ix))
+        && !runs.is_empty()
     {
-        if runs.is_empty() {
-            StyledText::new(line.text.clone())
-        } else {
-            StyledText::new(line.text.clone()).with_highlights(runs.iter().cloned())
-        }
-    } else if !line.emphasis_ranges.is_empty() && emphasis_bg.is_some() {
-        let runs = merge_line_highlights(text_str, &[], &line.emphasis_ranges, emphasis_bg);
-        if runs.is_empty() {
-            StyledText::new(line.text.clone())
-        } else {
-            StyledText::new(line.text.clone()).with_highlights(runs)
-        }
+        StyledText::new(line.text.clone()).with_highlights(runs.iter().cloned())
     } else {
         StyledText::new(line.text.clone())
+    };
+
+    let word_diff = WordDiffText {
+        text: styled_text,
+        emphasis_ranges: if text_str.is_empty() {
+            Vec::new()
+        } else {
+            line.emphasis_ranges.clone()
+        },
+        emphasis_bg,
     };
 
     div()
@@ -845,7 +959,7 @@ fn build_code_element(
         .line_height(px(LINE_HEIGHT_PX))
         .text_color(palette.fg)
         .when(!soft_wrap, |el| el.whitespace_nowrap())
-        .child(styled_text)
+        .child(word_diff)
         .into_any_element()
 }
 
