@@ -2,20 +2,23 @@ use std::collections::HashSet;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::clipboard::Clipboard;
 use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
-use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{CodeReference, TutorialCommentThread, TutorialNote, relative_time_label};
-use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
-use crate::ui::review::badges::{comment_status_style, now_unix_secs, status_pill, tone_pill};
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, neutral_badge,
+    section_header, surface_card, tone_badge,
+};
+use crate::ui::review::badges::{comment_status_style, now_unix_secs};
 
 use super::detail::TutorialDetailView;
 use super::{comment_author_label, note_category_style};
@@ -87,8 +90,9 @@ impl TutorialDetailView {
         if refs.is_empty() {
             return None;
         }
-        let mut chips = h_flex().flex_wrap().gap(px(6.));
-        let mut expanded_cards = v_flex().gap(px(6.));
+        let view = cx.entity();
+        let mut chips = h_flex().w_full().min_w_0().flex_wrap().gap(px(6.));
+        let mut expanded_cards = v_flex().w_full().min_w_0().gap(px(6.));
         let mut any_expanded = false;
 
         for (idx, code_ref) in refs.iter().enumerate() {
@@ -110,16 +114,24 @@ impl TutorialDetailView {
             };
 
             let toggle_key = ref_key.clone();
-            chips = chips.child(
-                Button::new(SharedString::from(format!("btn-{ref_key}")))
-                    .outline()
-                    .xsmall()
-                    .icon(IconName::FileText)
-                    .label(label.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| {
+            let view_toggle = view.clone();
+            chips = chips.child(action_button(
+                ActionButtonSpec {
+                    id: SharedString::from(format!("btn-{ref_key}")),
+                    label: Some(label.clone().into()),
+                    icon: Some(IconName::FileText),
+                    variant: ActionVariant::Secondary,
+                    size: ActionSize::Row,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                move |_, cx| {
+                    view_toggle.update(cx, |this, cx| {
                         this.toggle_code_ref(toggle_key.clone(), cx);
-                    })),
-            );
+                    });
+                },
+            ));
 
             if expanded {
                 any_expanded = true;
@@ -127,26 +139,34 @@ impl TutorialDetailView {
                 let snippet = code_ref.snippet.clone();
                 expanded_cards = expanded_cards.child(
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .p(px(8.))
-                        .rounded(px(6.))
-                        .bg(palette.surface_2)
+                        .rounded(px(Metrics::RADIUS_MD))
+                        .bg(palette.bg)
                         .border_1()
-                        .border_color(palette.border)
+                        .border_color(palette.border_subtle)
                         .gap(px(6.))
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(Metrics::TYPE_DESC))
                                         .font_family(MONO_FONT)
                                         .text_color(palette.fg_muted)
                                         .child(label),
                                 )
                                 .child(
                                     h_flex()
+                                        .flex_shrink_0()
                                         .items_center()
                                         .gap(px(4.))
                                         .when(!snippet.trim().is_empty(), |el| {
@@ -159,16 +179,22 @@ impl TutorialDetailView {
                                             )
                                         })
                                         .when(!jump_ref.file_path.is_empty(), |el| {
-                                            el.child(
-                                                Button::new(SharedString::from(format!(
-                                                    "jump-{ref_key}"
-                                                )))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(IconName::ExternalLink)
-                                                .label("Jump")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
+                                            let view_jump = view.clone();
+                                            el.child(action_button(
+                                                ActionButtonSpec {
+                                                    id: SharedString::from(format!(
+                                                        "jump-{ref_key}"
+                                                    )),
+                                                    label: Some("Jump".into()),
+                                                    icon: Some(IconName::ExternalLink),
+                                                    variant: ActionVariant::Ghost,
+                                                    size: ActionSize::Row,
+                                                    disabled: false,
+                                                    tooltip: None,
+                                                    palette,
+                                                },
+                                                move |window, cx| {
+                                                    view_jump.update(cx, |this, cx| {
                                                         this.jump_to_file_and_line(
                                                             &jump_ref.file_path,
                                                             jump_ref.start_line.max(1),
@@ -177,19 +203,25 @@ impl TutorialDetailView {
                                                             window,
                                                             cx,
                                                         );
-                                                    },
-                                                )),
-                                            )
+                                                    });
+                                                },
+                                            ))
                                         }),
                                 ),
                         )
                         .when(!snippet.trim().is_empty(), |el| {
                             el.child(
                                 div()
+                                    .id(SharedString::from(format!("snippet-scroll-{ref_key}")))
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_x_scroll()
                                     .p(px(6.))
-                                    .rounded(px(4.))
-                                    .bg(palette.bg)
-                                    .text_xs()
+                                    .rounded(px(Metrics::RADIUS_SM))
+                                    .bg(palette.surface)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .font_family(MONO_FONT)
                                     .text_color(palette.fg)
                                     .child(snippet),
@@ -199,7 +231,7 @@ impl TutorialDetailView {
             }
         }
 
-        let mut wrapper = v_flex().gap(px(6.)).child(chips);
+        let mut wrapper = v_flex().w_full().min_w_0().gap(px(6.)).child(chips);
         if any_expanded {
             wrapper = wrapper.child(expanded_cards);
         }
@@ -229,53 +261,61 @@ impl TutorialDetailView {
             cx,
         );
 
-        v_flex()
-            .p(px(10.))
-            .rounded(px(6.))
-            .bg(palette.surface)
-            .border_1()
+        surface_card(palette)
             .border_color(style.border)
             .border_l_2()
-            .gap(px(6.))
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(10.))
+                    .gap(px(6.))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(6.))
-                            .child(status_pill(style.label, style))
-                            .when(!line_label.is_empty(), |el| {
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(tone_badge(style.label, style.into()))
+                                    .when(!line_label.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(Metrics::TYPE_META))
+                                                .font_family(MONO_FONT)
+                                                .text_color(palette.fg_subtle)
+                                                .child(line_label),
+                                        )
+                                    }),
+                            )
+                            .when(!note.file_path.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .text_xs()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(Metrics::TYPE_META))
                                         .font_family(MONO_FONT)
                                         .text_color(palette.fg_subtle)
-                                        .child(line_label),
+                                        .child(note.file_path.clone()),
                                 )
                             }),
                     )
-                    .when(!note.file_path.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(palette.fg_subtle)
-                                .child(note.file_path.clone()),
+                    .child(
+                        TextView::markdown(
+                            SharedString::from(format!("{id_prefix}-note-md-{}", note.id)),
+                            note.body_md.clone(),
                         )
-                    }),
+                        .plugin(self.mermaid_plugin.clone())
+                        .selectable(true),
+                    )
+                    .when_some(refs_el, |el, r| el.child(r)),
             )
-            .child(
-                TextView::markdown(
-                    SharedString::from(format!("{id_prefix}-note-md-{}", note.id)),
-                    note.body_md.clone(),
-                )
-                .plugin(self.mermaid_plugin.clone())
-                .selectable(true),
-            )
-            .when_some(refs_el, |el, r| el.child(r))
     }
 
     pub(super) fn render_comment_thread_card(
@@ -286,6 +326,7 @@ impl TutorialDetailView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let root = &thread.root;
+        let view = cx.entity();
         let st_style = comment_status_style(root.status, palette);
         let author_label = comment_author_label(root.author);
         let is_agent = root.author == pb::CommentAuthor::Agent;
@@ -303,7 +344,6 @@ impl TutorialDetailView {
         let cid = root.id;
         let id_prefix = opts.id_prefix;
         let now = opts.now;
-        let jump_comment = root.clone();
         let reply_entry = self.reply_composers.get(&cid);
         let reply_open = reply_entry.is_some_and(|e| e.open_slot.as_deref() == Some(id_prefix));
         let root_refs = self.render_code_ref_chips(
@@ -313,90 +353,110 @@ impl TutorialDetailView {
             palette,
             cx,
         );
+        let ai_tone = palette.ai_tone();
+        let danger_tone = palette.danger_tone();
 
         let mut card = v_flex()
+            .w_full()
+            .min_w_0()
             .p(px(if opts.compact { 10. } else { 12. }))
-            .rounded(px(8.))
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
             .gap(px(8.))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .flex_wrap()
                     .gap(px(8.))
                     .child(
                         h_flex()
+                            .min_w_0()
                             .items_center()
                             .gap(px(6.))
                             .flex_wrap()
-                            .child(tone_pill(
-                                author_label,
-                                if is_agent {
-                                    palette.ai_bg
-                                } else {
-                                    palette.surface_2
-                                },
-                                if is_agent {
-                                    palette.ai_border
-                                } else {
-                                    palette.border
-                                },
-                                if is_agent { palette.ai } else { palette.fg },
-                            ))
-                            .child(status_pill(st_style.label, st_style))
+                            .child(if is_agent {
+                                tone_badge(author_label, ai_tone)
+                            } else {
+                                neutral_badge(author_label, palette)
+                            })
+                            .child(tone_badge(st_style.label, st_style.into()))
                             .when(!loc_label.is_empty(), |el| {
-                                el.child(
-                                    Button::new(SharedString::from(format!(
-                                        "{id_prefix}-comment-jump-{cid}"
-                                    )))
-                                    .outline()
-                                    .xsmall()
-                                    .label(loc_label.clone())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.jump_to_comment_target(&jump_comment, window, cx);
-                                    })),
-                                )
+                                let view_jump = view.clone();
+                                el.child(action_button(
+                                    ActionButtonSpec {
+                                        id: SharedString::from(format!(
+                                            "{id_prefix}-comment-jump-{cid}"
+                                        )),
+                                        label: Some(loc_label.clone().into()),
+                                        icon: None,
+                                        variant: ActionVariant::Secondary,
+                                        size: ActionSize::Row,
+                                        disabled: false,
+                                        tooltip: None,
+                                        palette,
+                                    },
+                                    move |window, cx| {
+                                        view_jump.update(cx, |this, cx| {
+                                            if let Some(target) =
+                                                this.detail.as_ref().and_then(|d| {
+                                                    d.comments
+                                                        .iter()
+                                                        .find(|t| t.root.id == cid)
+                                                        .map(|t| t.root.clone())
+                                                })
+                                            {
+                                                this.jump_to_comment_target(&target, window, cx);
+                                            }
+                                        });
+                                    },
+                                ))
                             })
                             .when(root.side == pb::CommentSide::Before, |el| {
-                                el.child(
-                                    tone_pill(
-                                        "before",
-                                        palette.danger_bg,
-                                        palette.danger_border,
-                                        palette.danger,
-                                    )
-                                    .font_family(MONO_FONT),
-                                )
+                                el.child(tone_badge("before", danger_tone).font_family(MONO_FONT))
                             }),
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(Metrics::TYPE_META))
                                     .font_family(MONO_FONT)
                                     .text_color(palette.fg_subtle)
                                     .child(relative_time_label(root.created_at, now)),
                             )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "{id_prefix}-comment-status-{cid}"
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .label(status_action_label)
-                                .disabled(self.busy)
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        this.update_comment_status(cid, next_status, window, cx);
-                                    },
-                                )),
-                            ),
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: SharedString::from(format!(
+                                        "{id_prefix}-comment-status-{cid}"
+                                    )),
+                                    label: Some(status_action_label.into()),
+                                    icon: None,
+                                    variant: ActionVariant::Ghost,
+                                    size: ActionSize::Row,
+                                    disabled: self.busy,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                {
+                                    let view_status = view.clone();
+                                    move |window, cx| {
+                                        view_status.update(cx, |this, cx| {
+                                            this.update_comment_status(
+                                                cid,
+                                                next_status,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                },
+                            )),
                     ),
             )
             .when(
@@ -404,29 +464,37 @@ impl TutorialDetailView {
                 |el| {
                     el.child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .items_start()
                             .justify_between()
                             .gap(px(6.))
                             .p(px(8.))
-                            .rounded(px(6.))
+                            .rounded(px(Metrics::RADIUS_MD))
                             .bg(palette.surface_2)
                             .border_1()
                             .border_color(palette.border_subtle)
                             .child(
                                 div()
+                                    .id(SharedString::from(format!(
+                                        "{id_prefix}-snippet-scroll-{cid}"
+                                    )))
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
+                                    .overflow_x_scroll()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .font_family(MONO_FONT)
                                     .text_color(palette.fg_muted)
                                     .child(root.code_snippet.clone()),
                             )
                             .child(
-                                Clipboard::new(SharedString::from(format!(
-                                    "{id_prefix}-copy-snippet-{cid}"
-                                )))
-                                .value(root.code_snippet.clone())
-                                .tooltip("Copy snippet"),
+                                div().flex_shrink_0().child(
+                                    Clipboard::new(SharedString::from(format!(
+                                        "{id_prefix}-copy-snippet-{cid}"
+                                    )))
+                                    .value(root.code_snippet.clone())
+                                    .tooltip("Copy snippet"),
+                                ),
                             ),
                     )
                 },
@@ -443,6 +511,8 @@ impl TutorialDetailView {
 
         if !thread.replies.is_empty() {
             let mut replies_box = v_flex()
+                .w_full()
+                .min_w_0()
                 .pl(px(12.))
                 .border_l_2()
                 .border_color(palette.border)
@@ -458,31 +528,30 @@ impl TutorialDetailView {
                 );
                 replies_box = replies_box.child(
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .p(px(8.))
-                        .rounded(px(6.))
+                        .rounded(px(Metrics::RADIUS_MD))
                         .bg(palette.surface_2)
                         .gap(px(4.))
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
-                                .child(tone_pill(
-                                    comment_author_label(reply.author),
-                                    if rep_is_agent {
-                                        palette.ai_bg
-                                    } else {
-                                        palette.surface
-                                    },
-                                    if rep_is_agent {
-                                        palette.ai_border
-                                    } else {
-                                        palette.border
-                                    },
-                                    if rep_is_agent { palette.ai } else { palette.fg },
-                                ))
+                                .gap(px(6.))
+                                .child(if rep_is_agent {
+                                    tone_badge(comment_author_label(reply.author), ai_tone)
+                                } else {
+                                    neutral_badge(comment_author_label(reply.author), palette)
+                                })
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_size(px(Metrics::TYPE_META))
                                         .font_family(MONO_FONT)
                                         .text_color(palette.fg_subtle)
                                         .child(relative_time_label(reply.created_at, now)),
@@ -503,58 +572,86 @@ impl TutorialDetailView {
         }
 
         if reply_open && let Some(entry) = reply_entry {
-            card =
-                card.child(
-                    v_flex()
-                        .gap(px(6.))
-                        .child(Textarea::new(&entry.input).disabled(self.busy))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(6.))
-                                .child(
-                                    Button::new(SharedString::from(format!(
+            let view_cancel = view.clone();
+            let view_submit = view;
+            card = card.child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(Textarea::new(&entry.input).disabled(self.busy))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.))
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: SharedString::from(format!(
                                         "{id_prefix}-reply-cancel-{cid}"
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    )),
+                                    label: Some("Cancel".into()),
+                                    icon: None,
+                                    variant: ActionVariant::Ghost,
+                                    size: ActionSize::Row,
+                                    disabled: false,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |_, cx| {
+                                    view_cancel.update(cx, |this, cx| {
                                         this.close_reply_composer(cid, cx);
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
+                                    });
+                                },
+                            ))
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: SharedString::from(format!(
                                         "{id_prefix}-reply-submit-{cid}"
-                                    )))
-                                    .primary()
-                                    .xsmall()
-                                    .label("Reply")
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                    )),
+                                    label: Some("Reply".into()),
+                                    icon: Some(IconName::Send),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: self.busy,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view_submit.update(cx, |this, cx| {
                                         this.submit_reply(cid, window, cx);
-                                    })),
-                                ),
-                        ),
-                );
+                                    });
+                                },
+                            )),
+                    ),
+            );
         } else {
             let open_slot = id_prefix.to_string();
-            card = card.child(
-                h_flex().child(
-                    Button::new(SharedString::from(format!("{id_prefix}-reply-open-{cid}")))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::MessageSquare)
-                        .label("Reply")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_reply_composer(cid, open_slot.clone(), window, cx);
-                        })),
-                ),
-            );
+            card = card.child(h_flex().child(action_button(
+                ActionButtonSpec {
+                    id: SharedString::from(format!("{id_prefix}-reply-open-{cid}")),
+                    label: Some("Reply".into()),
+                    icon: Some(IconName::MessageSquare),
+                    variant: ActionVariant::Ghost,
+                    size: ActionSize::Row,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_reply_composer(cid, open_slot.clone(), window, cx);
+                    });
+                },
+            )));
         }
 
-        card.into_any_element()
+        let card_shell = if opts.compact {
+            surface_card(palette)
+        } else {
+            surface_card(palette).bg(palette.bg)
+        };
+        card_shell.child(card).into_any_element()
     }
 
     pub(super) fn render_qa_panel(
@@ -565,6 +662,7 @@ impl TutorialDetailView {
         cx: &Context<Self>,
     ) -> gpui::Div {
         let now = now_unix_secs();
+        let view = cx.entity();
         let all_for_scope: Vec<&TutorialCommentThread> = self
             .detail
             .as_ref()
@@ -587,24 +685,42 @@ impl TutorialDetailView {
             .filter(|t| self.qa_status_filter.matches(t.root.status))
             .collect();
 
-        let mut filters = h_flex().items_center().gap(px(4.)).flex_wrap();
+        let filter_scope = if is_overview { "overview" } else { "step" };
+        let mut filters = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap(px(4.))
+            .flex_wrap();
         for opt in CommentStatusFilter::ALL {
             let count = all_for_scope
                 .iter()
                 .filter(|t| opt.matches(t.root.status))
                 .count();
             let active = self.qa_status_filter == opt;
-            filters = filters.child(
-                Button::new(SharedString::from(format!("tut-qa-filter-{}", opt.label())))
-                    .xsmall()
-                    .label(format!("{} ({count})", opt.label()))
-                    .when(active, ButtonVariants::primary)
-                    .when(!active, ButtonVariants::ghost)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+            let view_opt = view.clone();
+            filters = filters.child(action_button(
+                ActionButtonSpec {
+                    id: SharedString::from(format!("tut-qa-filter-{filter_scope}-{}", opt.label())),
+                    label: Some(format!("{} ({count})", opt.label()).into()),
+                    icon: None,
+                    variant: if active {
+                        ActionVariant::Secondary
+                    } else {
+                        ActionVariant::Ghost
+                    },
+                    size: ActionSize::Row,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                move |_, cx| {
+                    view_opt.update(cx, |this, cx| {
                         this.qa_status_filter = opt;
                         cx.notify();
-                    })),
-            );
+                    });
+                },
+            ));
         }
 
         let composer_entity = if is_overview {
@@ -619,43 +735,20 @@ impl TutorialDetailView {
         };
 
         let mut panel = v_flex()
+            .w_full()
+            .min_w_0()
             .p(px(14.))
-            .rounded(px(8.))
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
             .gap(px(10.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(lucide_icon(
-                                IconName::MessageSquare,
-                                px(ICON_MICRO),
-                                palette.aqua,
-                            ))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child(heading),
-                            ),
-                    )
-                    .child(filters),
-            );
+            .child(section_header(heading, None, palette))
+            .child(filters);
 
         if visible_threads.is_empty() {
-            panel =
-                panel.child(div().text_xs().text_color(palette.fg_subtle).child(
-                    "No questions in this view yet. Ask below or click a code gutter line.",
-                ));
+            panel = panel.child(
+                div()
+                    .text_size(px(Metrics::TYPE_DESC))
+                    .text_color(palette.fg_subtle)
+                    .child("No questions in this view yet. Ask below or click a code gutter line."),
+            );
         } else {
             let id_prefix = if is_overview {
                 "tut-qa-overview"
@@ -663,7 +756,7 @@ impl TutorialDetailView {
                 "tut-qa-step"
             };
             let hide_code_snippet = !is_overview && !self.is_step_revealed(step_index);
-            let mut threads = v_flex().gap(px(8.));
+            let mut threads = v_flex().w_full().min_w_0().gap(px(8.));
             for thread in visible_threads {
                 threads = threads.child(self.render_comment_thread_card(
                     thread,
@@ -680,49 +773,64 @@ impl TutorialDetailView {
             panel = panel.child(threads);
         }
 
+        let submit_variant = if self.inline_composer.is_none() {
+            ActionVariant::Primary
+        } else {
+            ActionVariant::Secondary
+        };
         let composer_box = v_flex()
+            .w_full()
+            .min_w_0()
             .pt(px(8.))
             .border_t_1()
             .border_color(palette.border_subtle)
             .gap(px(6.))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(palette.fg_muted)
                             .child("Ask a question"),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(Metrics::TYPE_META))
                             .text_color(palette.fg_subtle)
                             .child("Cmd/Ctrl+Enter to send"),
                     ),
             )
             .child(Textarea::new(composer_entity).disabled(self.busy))
-            .child(
-                h_flex().justify_end().child(
-                    Button::new(SharedString::from(if is_overview {
+            .child(h_flex().justify_end().child(action_button(
+                ActionButtonSpec {
+                    id: SharedString::from(if is_overview {
                         "tut-qa-submit-overview"
                     } else {
                         "tut-qa-submit-step"
-                    }))
-                    .primary()
-                    .small()
-                    .icon(IconName::MessageSquare)
-                    .label("Ask")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    }),
+                    label: Some("Ask".into()),
+                    icon: Some(IconName::Send),
+                    variant: submit_variant,
+                    size: ActionSize::Standard,
+                    disabled: self.busy,
+                    tooltip: None,
+                    palette,
+                },
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
                         this.submit_general_question(step_index, is_overview, window, cx);
-                    })),
-                ),
-            );
+                    });
+                },
+            )));
 
-        panel.child(composer_box)
+        surface_card(palette).child(panel.child(composer_box))
     }
 
     pub fn toggle_code_ref(&mut self, key: String, cx: &mut Context<Self>) {

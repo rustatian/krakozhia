@@ -9,12 +9,12 @@ use gpui::{
     SharedString, Styled as _, Subscription, SystemNotification, Task, WeakEntity, Window, div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant};
+use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::notification::NotificationType;
 use gpui_component::tree::TreeState;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
@@ -33,6 +33,7 @@ use crate::ui::code_diff::{
     DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState, build_diff_from_tutorial,
     build_excerpt_file_for_tutorial, build_full_file_for_tutorial, extract_tutorial_code_snippet,
 };
+use crate::ui::kit::{Metrics, empty_state, error_panel, surface_card};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 
@@ -2217,64 +2218,52 @@ impl Render for TutorialDetailView {
         }
 
         if let Some(err) = &self.error {
+            let view = cx.entity();
             return v_flex()
                 .id("tut-detail-error")
                 .track_focus(&self.focus_handle)
                 .size_full()
-                .p(px(24.))
-                .child(
-                    v_flex()
-                        .max_w(px(640.))
-                        .p(px(16.))
-                        .rounded(px(8.))
-                        .bg(palette.danger_bg)
-                        .border_1()
-                        .border_color(palette.danger_border)
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(palette.danger)
-                                .child(err.clone()),
-                        )
-                        .child(
-                            h_flex().child(
-                                Button::new("tut-detail-retry")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::RotateCcw)
-                                    .label("Retry")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reload(window, cx);
-                                    })),
-                            ),
-                        ),
-                );
+                .min_w_0()
+                .p(px(Metrics::PAGE_EDGE))
+                .child(div().w_full().max_w(px(640.)).child(error_panel(
+                    "tut-detail-error-panel",
+                    err.clone(),
+                    palette,
+                    Some(Box::new(move |window, cx| {
+                        view.update(cx, |this, cx| this.reload(window, cx));
+                    })),
+                )));
         }
 
         v_flex()
             .id("tut-detail-loading")
             .track_focus(&self.focus_handle)
             .size_full()
-            .p(px(24.))
+            .min_w_0()
+            .p(px(Metrics::PAGE_EDGE))
             .child(
-                v_flex()
+                div()
+                    .w_full()
                     .max_w(px(640.))
-                    .p(px(20.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.fg_muted)
-                            .child(if self.connected {
-                                "Loading tutorial workbench..."
-                            } else {
-                                "Connect to a server in Settings to open tutorials."
-                            }),
-                    ),
+                    .child(surface_card(palette).child(empty_state(
+                        if self.connected {
+                            IconName::Loader
+                        } else {
+                            IconName::WifiOff
+                        },
+                        if self.connected {
+                            "Loading tutorial"
+                        } else {
+                            "Not connected"
+                        },
+                        if self.connected {
+                            "Loading tutorial workbench..."
+                        } else {
+                            "Connect to a server in Settings to open tutorials."
+                        },
+                        None,
+                        palette,
+                    ))),
             )
     }
 }

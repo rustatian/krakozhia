@@ -9,13 +9,14 @@ use gpui::{
     Window, div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::notification::NotificationType;
 use gpui_component::resizable::ResizableState;
 use gpui_component::tree::TreeState;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit_assets::IconName;
 
 use crate::api::{
     CompareReviewFileParams, CreateReviewCommentParams, GetReviewParams, GrpcClient,
@@ -31,6 +32,10 @@ use crate::ui::actions::{FocusFileFilter, REVIEW_DETAIL_CONTEXT};
 use crate::ui::code_diff::{
     DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState, build_diff_from_compare,
     build_diff_from_review,
+};
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
+    surface_card,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -2954,76 +2959,101 @@ impl ReviewDetailView {
 impl Render for ReviewDetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(cx.theme().mode);
+        let view = cx.entity();
 
         let body = if !self.connected && self.detail.is_none() {
             div()
-                .p(px(24.))
-                .text_sm()
-                .text_color(palette.fg_muted)
-                .child("Connect to a server in Settings to inspect this review.")
+                .w_full()
+                .min_w_0()
+                .p(px(Metrics::PAGE_EDGE))
+                .child(surface_card(palette).child(empty_state(
+                    IconName::WifiOff,
+                    "Not connected",
+                    "Connect to a server in Settings to inspect this review.",
+                    None,
+                    palette,
+                )))
                 .into_any_element()
         } else if let Some(err) = &self.error
             && self.detail.is_none()
         {
-            v_flex()
-                .p(px(24.))
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.danger)
-                        .child(err.clone()),
-                )
-                .child(
-                    gpui_component::h_flex().child(
-                        gpui_component::button::Button::new("detail-retry")
-                            .outline()
-                            .small()
-                            .label("Retry")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.retry_load(window, cx);
-                            })),
-                    ),
-                )
+            div()
+                .w_full()
+                .min_w_0()
+                .p(px(Metrics::PAGE_EDGE))
+                .child(error_panel(
+                    "detail-error",
+                    err.clone(),
+                    palette,
+                    Some(Box::new(move |window, cx| {
+                        view.update(cx, |this, cx| this.retry_load(window, cx));
+                    })),
+                ))
                 .into_any_element()
         } else if let Some(detail) = &self.detail {
             let header = self.render_header_area(detail, palette, cx);
             let err_banner = self.error.clone().map(|err| {
+                let view_retry = view.clone();
+                let view_dismiss = view;
                 h_flex()
                     .w_full()
+                    .min_w_0()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(8.))
                     .px(px(16.))
                     .py(px(8.))
                     .bg(palette.danger_bg)
                     .border_b_1()
                     .border_color(palette.danger_border)
-                    .child(div().text_xs().text_color(palette.danger).child(err))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.danger)
+                            .child(err),
+                    )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("detail-postload-retry")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Retry")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.retry_load(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("detail-postload-dismiss")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Dismiss")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                            .gap(px(6.))
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "detail-postload-retry".into(),
+                                    label: Some("Retry".into()),
+                                    icon: Some(IconName::RotateCcw),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: false,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view_retry.update(cx, |this, cx| this.retry_load(window, cx));
+                                },
+                            ))
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "detail-postload-dismiss".into(),
+                                    label: Some("Dismiss".into()),
+                                    icon: Some(IconName::X),
+                                    variant: ActionVariant::Ghost,
+                                    size: ActionSize::Row,
+                                    disabled: false,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |_, cx| {
+                                    view_dismiss.update(cx, |this, cx| {
                                         this.error = None;
                                         this.failed_load_target = None;
                                         cx.notify();
-                                    })),
-                            ),
+                                    });
+                                },
+                            )),
                     )
             });
             let tab_body = match self.active_tab {
@@ -3044,10 +3074,16 @@ impl Render for ReviewDetailView {
                 .into_any_element()
         } else {
             div()
-                .p(px(24.))
-                .text_sm()
-                .text_color(palette.fg_muted)
-                .child(format!("Loading review {}...", self.review_id))
+                .w_full()
+                .min_w_0()
+                .p(px(Metrics::PAGE_EDGE))
+                .child(surface_card(palette).child(empty_state(
+                    IconName::GitPullRequest,
+                    "Loading review",
+                    format!("Loading review {}...", self.review_id),
+                    None,
+                    palette,
+                )))
                 .into_any_element()
         };
 

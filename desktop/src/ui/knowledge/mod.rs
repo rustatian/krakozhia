@@ -43,16 +43,6 @@ use crate::ui::review::badges::BadgeColors;
 use crate::ui::review::valid_http_url;
 use crate::ui::{UrlHandler, push_toast};
 
-impl From<BadgeColors> for ToneStyle {
-    fn from(badge: BadgeColors) -> Self {
-        Self {
-            bg: badge.bg,
-            border: badge.border,
-            fg: badge.fg,
-        }
-    }
-}
-
 /// Maximum number of learnings selectable for a single AI consolidation merge.
 pub const MAX_MERGE_LEARNINGS: usize = 6;
 /// Soft character limit displayed beside learning content editors.

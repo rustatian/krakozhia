@@ -1,13 +1,12 @@
-use gpui::{Hsla, ParentElement as _, Styled as _, px};
-use gpui_component::h_flex;
+use gpui::Hsla;
 
 use crate::api::{ReviewCommentThread, ReviewDetail, ReviewSummary, is_blocking_audit_status};
 use crate::pb;
-use crate::theme::ThemePalette;
+use crate::theme::{ThemePalette, ToneStyle};
 
 const FOCUSED_MODE_FILE_THRESHOLD: usize = 12;
 
-/// Styled pill label and OpenCode color trio for review badges.
+/// Styled badge label and OpenCode color trio for review and knowledge status badges.
 #[derive(Debug, Clone, Copy)]
 pub struct BadgeColors {
     pub label: &'static str,
@@ -16,26 +15,14 @@ pub struct BadgeColors {
     pub fg: Hsla,
 }
 
-/// Renders a compact bordered status pill from explicit OpenCode colors.
-pub fn tone_pill(label: impl Into<String>, bg: Hsla, border: Hsla, fg: Hsla) -> gpui::Div {
-    h_flex()
-        .items_center()
-        .gap_1()
-        .px(px(7.))
-        .py(px(1.))
-        .rounded(px(999.))
-        .bg(bg)
-        .border_1()
-        .border_color(border)
-        .text_xs()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(fg)
-        .child(label.into())
-}
-
-/// Renders a compact bordered status pill from a `BadgeColors` triple.
-pub fn status_pill(label: impl Into<String>, colors: BadgeColors) -> gpui::Div {
-    tone_pill(label, colors.bg, colors.border, colors.fg)
+impl From<BadgeColors> for ToneStyle {
+    fn from(badge: BadgeColors) -> Self {
+        Self {
+            bg: badge.bg,
+            border: badge.border,
+            fg: badge.fg,
+        }
+    }
 }
 
 /// Returns badge label and OpenCode colors for a `ReviewStatus`.
@@ -670,5 +657,20 @@ mod tests {
         assert_eq!(parse_review_notification_tag("other:rev-123:audit"), None);
         assert_eq!(parse_review_notification_tag("review::audit"), None);
         assert_eq!(parse_review_notification_tag("review:rev-123:"), None);
+    }
+
+    #[test]
+    fn badge_colors_converts_losslessly_into_tone_style() {
+        for mode in [
+            gpui_component::ThemeMode::Dark,
+            gpui_component::ThemeMode::Light,
+        ] {
+            let palette = ThemePalette::for_mode(mode);
+            let badge = review_status_style(pb::ReviewStatus::Approved, palette);
+            let tone: ToneStyle = badge.into();
+            assert_eq!(tone.bg, badge.bg);
+            assert_eq!(tone.border, badge.border);
+            assert_eq!(tone.fg, badge.fg);
+        }
     }
 }

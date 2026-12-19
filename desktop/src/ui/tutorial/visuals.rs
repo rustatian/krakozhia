@@ -5,16 +5,18 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::text::TextView;
-use gpui_component::{Sizable as _, h_flex, v_flex};
+use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{TutorialComparisonCard, TutorialExplorer, TutorialVisual};
-use crate::assets::{ICON_MICRO, ICON_ROW, lucide_icon};
+use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
-use crate::ui::review::badges::tone_pill;
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, neutral_badge,
+    surface_card, tone_badge,
+};
 use crate::ui::review::{ReviewDiagramProps, render_review_diagram};
 
 use super::detail::{ExplorerKey, TutorialDetailView};
@@ -46,11 +48,12 @@ fn explorer_mode_meta(mode: pb::TutorialExplorerMode) -> ExplorerModeMeta {
 
 fn render_visual_header(title: &str, subtitle: &str, palette: ThemePalette) -> gpui::Div {
     v_flex()
+        .min_w_0()
         .gap(px(2.))
         .when(!title.is_empty(), |el| {
             el.child(
                 div()
-                    .text_sm()
+                    .text_size(px(Metrics::TYPE_BODY))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(palette.fg)
                     .child(title.to_string()),
@@ -59,7 +62,7 @@ fn render_visual_header(title: &str, subtitle: &str, palette: ThemePalette) -> g
         .when(!subtitle.is_empty(), |el| {
             el.child(
                 div()
-                    .text_xs()
+                    .text_size(px(Metrics::TYPE_DESC))
                     .text_color(palette.fg_muted)
                     .child(subtitle.to_string()),
             )
@@ -74,12 +77,17 @@ fn render_comparison_card(card: &TutorialComparisonCard, palette: ThemePalette) 
             h_flex()
                 .items_start()
                 .gap(px(6.))
-                .child(div().text_xs().text_color(tone.fg).child("-"))
+                .child(
+                    div()
+                        .text_size(px(Metrics::TYPE_DESC))
+                        .text_color(tone.fg)
+                        .child("-"),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
+                        .text_size(px(Metrics::TYPE_DESC))
                         .text_color(palette.fg_muted)
                         .child(point.clone()),
                 ),
@@ -89,32 +97,38 @@ fn render_comparison_card(card: &TutorialComparisonCard, palette: ThemePalette) 
     v_flex()
         .flex_1()
         .min_w(px(220.))
+        .max_w_full()
+        .overflow_hidden()
         .p(px(12.))
-        .rounded(px(8.))
+        .rounded(px(Metrics::RADIUS_LG))
         .bg(palette.surface_2)
         .border_1()
         .border_color(tone.border)
         .gap(px(8.))
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
                 .child(
                     div()
-                        .text_sm()
+                        .min_w_0()
+                        .text_size(px(Metrics::TYPE_BODY))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(palette.fg)
                         .child(card.title.clone()),
                 )
                 .when(!card.tone.trim().is_empty(), |el| {
-                    el.child(tone_pill(card.tone.clone(), tone.bg, tone.border, tone.fg))
+                    el.child(tone_badge(card.tone.clone(), tone))
                 }),
         )
         .when(!card.summary.is_empty(), |el| {
             el.child(
                 div()
-                    .text_xs()
+                    .text_size(px(Metrics::TYPE_DESC))
                     .text_color(palette.fg)
                     .child(card.summary.clone()),
             )
@@ -136,6 +150,7 @@ impl TutorialDetailView {
             step_index,
             visual_index,
         };
+        let view = cx.entity();
         let ExplorerModeMeta {
             label: mode_label,
             icon: mode_icon,
@@ -148,11 +163,24 @@ impl TutorialDetailView {
             .min(explorer.items.len().saturating_sub(1));
 
         let mut selector = match explorer.mode {
-            pb::TutorialExplorerMode::Layout => h_flex().items_stretch().flex_wrap().gap(px(6.)),
-            pb::TutorialExplorerMode::Matrix => h_flex().items_stretch().flex_wrap().gap(px(8.)),
-            pb::TutorialExplorerMode::Presets | pb::TutorialExplorerMode::Unspecified => {
-                h_flex().items_center().flex_wrap().gap(px(6.))
-            }
+            pb::TutorialExplorerMode::Layout => h_flex()
+                .w_full()
+                .min_w_0()
+                .items_stretch()
+                .flex_wrap()
+                .gap(px(6.)),
+            pb::TutorialExplorerMode::Matrix => h_flex()
+                .w_full()
+                .min_w_0()
+                .items_stretch()
+                .flex_wrap()
+                .gap(px(8.)),
+            pb::TutorialExplorerMode::Presets | pb::TutorialExplorerMode::Unspecified => h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.)),
         };
 
         for (idx, item) in explorer.items.iter().enumerate() {
@@ -166,21 +194,31 @@ impl TutorialDetailView {
                     .cursor_pointer()
                     .flex_1()
                     .min_w(px(140.))
+                    .max_w_full()
+                    .overflow_hidden()
                     .px(px(10.))
                     .py(px(8.))
-                    .rounded(px(6.))
-                    .bg(if active { tone.bg } else { palette.surface_2 })
+                    .rounded(px(Metrics::RADIUS_MD))
+                    .bg(if active { tone.bg } else { palette.bg })
                     .border_1()
                     .border_color(if active { tone.fg } else { palette.border })
+                    .when(!active, |el| {
+                        el.hover(move |s| {
+                            s.bg(palette.surface_2).border_color(palette.border_strong)
+                        })
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_explorer_item(key, idx, cx);
                     }))
                     .child(
                         v_flex()
+                            .min_w_0()
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(if active { tone.fg } else { palette.fg })
                                     .child(item.label.clone()),
@@ -188,7 +226,9 @@ impl TutorialDetailView {
                             .when(!item.meta.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .text_xs()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(Metrics::TYPE_META))
                                         .font_family(MONO_FONT)
                                         .text_color(palette.fg_muted)
                                         .child(item.meta.clone()),
@@ -200,47 +240,66 @@ impl TutorialDetailView {
                     .id(btn_id)
                     .cursor_pointer()
                     .min_w(px(160.))
+                    .max_w_full()
+                    .overflow_hidden()
                     .px(px(10.))
                     .py(px(8.))
-                    .rounded(px(6.))
-                    .bg(if active { tone.bg } else { palette.surface_2 })
+                    .rounded(px(Metrics::RADIUS_MD))
+                    .bg(if active { tone.bg } else { palette.bg })
                     .border_1()
                     .border_color(if active { tone.fg } else { palette.border })
+                    .when(!active, |el| {
+                        el.hover(move |s| {
+                            s.bg(palette.surface_2).border_color(palette.border_strong)
+                        })
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_explorer_item(key, idx, cx);
                     }))
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(if active { tone.fg } else { palette.fg })
                                     .child(item.label.clone()),
                             )
                             .when(!item.meta.is_empty(), |el| {
-                                el.child(tone_pill(
-                                    item.meta.clone(),
-                                    palette.surface,
-                                    palette.border,
-                                    palette.fg_muted,
-                                ))
+                                el.child(neutral_badge(item.meta.clone(), palette))
                             }),
                     )
                     .into_any_element(),
                 pb::TutorialExplorerMode::Presets | pb::TutorialExplorerMode::Unspecified => {
-                    Button::new(btn_id)
-                        .xsmall()
-                        .label(item.label.clone())
-                        .when(active, ButtonVariants::primary)
-                        .when(!active, Button::outline)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_explorer_item(key, idx, cx);
-                        }))
-                        .into_any_element()
+                    let view = view.clone();
+                    action_button(
+                        ActionButtonSpec {
+                            id: btn_id,
+                            label: Some(item.label.clone().into()),
+                            icon: active.then_some(IconName::Check),
+                            variant: if active {
+                                ActionVariant::Secondary
+                            } else {
+                                ActionVariant::Ghost
+                            },
+                            size: ActionSize::Row,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.select_explorer_item(key, idx, cx);
+                            });
+                        },
+                    )
                 }
             };
             selector = selector.child(elem);
@@ -248,15 +307,18 @@ impl TutorialDetailView {
 
         let detail_panel = explorer.items.get(selected_idx).map(|item| {
             let tone = semantic_tone_style(&item.tone, palette);
-            let mut steps_list = v_flex().gap(px(4.));
+            let mut steps_list = v_flex().w_full().min_w_0().gap(px(4.));
             for (s_ix, trace) in item.steps.iter().enumerate() {
                 steps_list = steps_list.child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .items_start()
                         .gap(px(8.))
                         .child(
                             div()
-                                .text_xs()
+                                .flex_shrink_0()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .font_family(MONO_FONT)
                                 .text_color(tone.fg)
                                 .child(format!("{}.", s_ix + 1)),
@@ -265,7 +327,7 @@ impl TutorialDetailView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .text_color(palette.fg)
                                 .child(trace.clone()),
                         ),
@@ -273,26 +335,31 @@ impl TutorialDetailView {
             }
 
             v_flex()
+                .w_full()
+                .min_w_0()
                 .p(px(12.))
-                .rounded(px(6.))
+                .rounded(px(Metrics::RADIUS_MD))
                 .bg(palette.surface_2)
                 .border_1()
                 .border_color(tone.border)
                 .gap(px(8.))
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .items_center()
                         .gap(px(8.))
                         .flex_wrap()
                         .child(
                             div()
-                                .text_sm()
+                                .min_w_0()
+                                .text_size(px(Metrics::TYPE_BODY))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(palette.fg)
                                 .child(item.label.clone()),
                         )
                         .when(!item.meta.is_empty(), |el| {
-                            el.child(tone_pill(item.meta.clone(), tone.bg, tone.border, tone.fg))
+                            el.child(tone_badge(item.meta.clone(), tone))
                         }),
                 )
                 .when(!item.detail_md.trim().is_empty(), |el| {
@@ -310,47 +377,43 @@ impl TutorialDetailView {
                 .when(!item.steps.is_empty(), |el| el.child(steps_list))
         });
 
-        v_flex()
-            .p(px(14.))
-            .rounded(px(8.))
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
-            .gap(px(10.))
+        surface_card(palette)
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(render_visual_header(
-                        &visual.title,
-                        &visual.subtitle,
-                        palette,
-                    ))
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(14.))
+                    .gap(px(10.))
                     .child(
-                        tone_pill(
-                            mode_label,
-                            palette.surface_2,
-                            palette.border,
-                            palette.fg_muted,
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(render_visual_header(
+                                &visual.title,
+                                &visual.subtitle,
+                                palette,
+                            ))
+                            .child(neutral_badge(mode_label, palette).child(lucide_icon(
+                                mode_icon,
+                                px(ICON_MICRO),
+                                palette.aqua,
+                            ))),
+                    )
+                    .when(!explorer.prompt.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.fg_muted)
+                                .child(explorer.prompt.clone()),
                         )
-                        .child(lucide_icon(
-                            mode_icon,
-                            px(ICON_MICRO),
-                            palette.aqua,
-                        )),
-                    ),
+                    })
+                    .when(!explorer.items.is_empty(), |el| el.child(selector))
+                    .when_some(detail_panel, |el, panel| el.child(panel)),
             )
-            .when(!explorer.prompt.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.fg_muted)
-                        .child(explorer.prompt.clone()),
-                )
-            })
-            .when(!explorer.items.is_empty(), |el| el.child(selector))
-            .when_some(detail_panel, |el, panel| el.child(panel))
             .into_any_element()
     }
 
@@ -420,34 +483,29 @@ impl TutorialDetailView {
                 }
                 pb::TutorialVisualKind::Comparison => {
                     if !visual.cards.is_empty() {
-                        let mut grid = h_flex().items_stretch().flex_wrap().gap(px(10.));
+                        let mut grid = h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_stretch()
+                            .flex_wrap()
+                            .gap(px(10.));
                         for card in &visual.cards {
                             grid = grid.child(render_comparison_card(card, palette));
                         }
                         container = container.child(
-                            v_flex()
-                                .p(px(14.))
-                                .rounded(px(8.))
-                                .bg(palette.surface)
-                                .border_1()
-                                .border_color(palette.border)
-                                .gap(px(10.))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(lucide_icon(
-                                            IconName::Layers,
-                                            px(ICON_ROW),
-                                            palette.aqua,
-                                        ))
-                                        .child(render_visual_header(
-                                            &visual.title,
-                                            &visual.subtitle,
-                                            palette,
-                                        )),
-                                )
-                                .child(grid),
+                            surface_card(palette).child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p(px(14.))
+                                    .gap(px(10.))
+                                    .child(render_visual_header(
+                                        &visual.title,
+                                        &visual.subtitle,
+                                        palette,
+                                    ))
+                                    .child(grid),
+                            ),
                         );
                     }
                 }

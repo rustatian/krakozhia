@@ -164,6 +164,8 @@ pub fn action_button(
         .h(px(style.height))
         .px(px(style.pad_x))
         .flex_shrink_0()
+        .max_w_full()
+        .overflow_hidden()
         .rounded(px(style.radius))
         .border_1()
         .border_color(colors.border)
@@ -192,7 +194,9 @@ pub fn action_button(
         .when_some(spec.icon, |el, icon| {
             el.child(lucide_icon(icon, px(style.icon_size), colors.icon))
         })
-        .when_some(spec.label, |el, label| el.child(label))
+        .when_some(spec.label, |el, label| {
+            el.child(div().min_w_0().truncate().child(label))
+        })
         .into_any_element()
 }
 
@@ -271,7 +275,7 @@ impl SegmentOption {
 
 /// Renders the single unified Hex / OpenCode segmented control (`6px` track, `2px` groove, `4px` thumb).
 pub fn segmented_control(
-    id_prefix: &'static str,
+    id_prefix: impl Into<SharedString>,
     options: Vec<SegmentOption>,
     selected_index: usize,
     palette: ThemePalette,
@@ -280,9 +284,10 @@ pub fn segmented_control(
     if options.is_empty() {
         return div().into_any_element();
     }
+    let id_prefix: SharedString = id_prefix.into();
     let on_select = std::rc::Rc::new(on_select);
     let mut track = h_flex()
-        .id(SharedString::from(id_prefix))
+        .id(id_prefix.clone())
         .flex_shrink_0()
         .p(px(2.))
         .gap(px(2.))
@@ -411,6 +416,8 @@ pub fn section_header(
         .gap(px(8.))
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(px(Metrics::TYPE_UI))
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(palette.fg_muted)
@@ -587,8 +594,12 @@ pub fn grouped_card(rows: Vec<AnyElement>, palette: ThemePalette) -> AnyElement 
 
 /// Renders a quiet non-clickable status badge (`4px` radius, `11px` medium).
 pub fn tone_badge(label: impl Into<SharedString>, tone: ToneStyle) -> Div {
-    div()
+    h_flex()
         .flex_shrink_0()
+        .max_w_full()
+        .overflow_hidden()
+        .items_center()
+        .gap(px(4.))
         .px(px(6.))
         .py(px(2.))
         .rounded(px(Metrics::RADIUS_SM))
@@ -599,7 +610,7 @@ pub fn tone_badge(label: impl Into<SharedString>, tone: ToneStyle) -> Div {
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(tone.fg)
         .whitespace_nowrap()
-        .child(label.into())
+        .child(div().min_w_0().truncate().child(label.into()))
 }
 
 /// Renders a neutral metadata badge matching Hex's "Built in" pill style.
@@ -798,5 +809,69 @@ mod tests {
     #[test]
     fn metrics_keep_concentric_segmented_radius_invariant() {
         assert_eq!(Metrics::RADIUS_MD - 2.0, Metrics::RADIUS_SM);
+    }
+
+    #[test]
+    fn palette_tone_helpers_match_semantic_tokens_across_themes() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let cases = [
+                (
+                    palette.ok_tone(),
+                    palette.ok_bg,
+                    palette.ok_border,
+                    palette.ok,
+                ),
+                (
+                    palette.warn_tone(),
+                    palette.warn_bg,
+                    palette.warn_border,
+                    palette.warn,
+                ),
+                (
+                    palette.danger_tone(),
+                    palette.danger_bg,
+                    palette.danger_border,
+                    palette.danger,
+                ),
+                (
+                    palette.info_tone(),
+                    palette.info_bg,
+                    palette.info_border,
+                    palette.info,
+                ),
+                (
+                    palette.ai_tone(),
+                    palette.ai_bg,
+                    palette.ai_border,
+                    palette.ai,
+                ),
+            ];
+            for (tone, bg, border, fg) in cases {
+                assert_eq!(tone.bg, bg);
+                assert_eq!(tone.border, border);
+                assert_eq!(tone.fg, fg);
+            }
+        }
+    }
+
+    #[test]
+    fn segmented_control_accepts_dynamic_and_static_prefixes() {
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
+        let _static = segmented_control(
+            "static-prefix",
+            vec![SegmentOption::new("A"), SegmentOption::new("B")],
+            0,
+            palette,
+            |_, _, _| {},
+        );
+        let dynamic_prefix = format!("{}-mode", "step-1-vis-0");
+        let _dynamic = segmented_control(
+            dynamic_prefix,
+            vec![SegmentOption::new("Preview"), SegmentOption::new("Code")],
+            1,
+            palette,
+            |_, _, _| {},
+        );
     }
 }
