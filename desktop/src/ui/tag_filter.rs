@@ -94,56 +94,55 @@ pub fn render_project_combobox(
     let show_add = !query.is_empty() && !options.iter().any(|opt| opt == &query);
     let footer_id = SharedString::from(format!("{id_prefix}-add-custom"));
 
+    let mut combobox_el = Combobox::new(combobox)
+        .small()
+        .icon(IconName::Tag)
+        .placeholder("Filter projects...")
+        .search_placeholder("Search projects...")
+        .cleanable(true)
+        .highlight_matches(true)
+        .menu_width(px(260.))
+        .menu_max_h(px(300.))
+        .empty(move |_, _| {
+            div()
+                .px(px(10.))
+                .py(px(8.))
+                .text_size(px(Metrics::TYPE_DESC))
+                .text_color(palette.fg_muted)
+                .child("No matching projects")
+        });
+    if show_add {
+        combobox_el = combobox_el.footer(move |_, _| {
+            let on_add = Rc::clone(&on_add_custom);
+            let query_for_click = query.clone();
+            let label = format!("Add \"{query}\"");
+            div()
+                .id(footer_id.clone())
+                .w_full()
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(Metrics::RADIUS_SM))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .text_size(px(Metrics::TYPE_DESC))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(palette.accent)
+                .hover(move |s| s.bg(palette.hover))
+                .on_click(move |_, window, cx| {
+                    on_add(query_for_click.clone(), window, cx);
+                })
+                .child(lucide_icon(IconName::Plus, px(ICON_MICRO), palette.accent))
+                .child(div().min_w_0().truncate().child(label))
+                .into_any_element()
+        });
+    }
+
     div()
         .w(px(230.))
         .min_w_0()
-        .child(
-            Combobox::new(combobox)
-                .small()
-                .icon(IconName::Tag)
-                .placeholder("Filter projects...")
-                .search_placeholder("Search projects...")
-                .cleanable(true)
-                .highlight_matches(true)
-                .menu_width(px(260.))
-                .menu_max_h(px(300.))
-                .empty(move |_, _| {
-                    div()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .text_size(px(Metrics::TYPE_DESC))
-                        .text_color(palette.fg_muted)
-                        .child("No matching projects")
-                })
-                .footer(move |_, _| {
-                    if !show_add {
-                        return div().into_any_element();
-                    }
-                    let on_add = Rc::clone(&on_add_custom);
-                    let query_for_click = query.clone();
-                    let label = format!("Add \"{query}\"");
-                    div()
-                        .id(footer_id.clone())
-                        .w_full()
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(px(Metrics::RADIUS_SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .cursor_pointer()
-                        .text_size(px(Metrics::TYPE_DESC))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(palette.accent)
-                        .hover(move |s| s.bg(palette.hover))
-                        .on_click(move |_, window, cx| {
-                            on_add(query_for_click.clone(), window, cx);
-                        })
-                        .child(lucide_icon(IconName::Plus, px(ICON_MICRO), palette.accent))
-                        .child(div().min_w_0().truncate().child(label))
-                        .into_any_element()
-                }),
-        )
+        .child(combobox_el)
         .into_any_element()
 }
 

@@ -5491,10 +5491,10 @@ async fn overview_tab_cards_keep_full_height_and_scroll_with_toc(cx: &mut TestAp
     }
     visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
-            if let Some(detail) = view.detail.as_mut() {
-                if let Some(doc) = detail.design_doc.as_mut() {
-                    doc.content_md = big_md;
-                }
+            if let Some(detail) = view.detail.as_mut()
+                && let Some(doc) = detail.design_doc.as_mut()
+            {
+                doc.content_md = big_md;
             }
             view.set_tab(ReviewTab::Overview, window, cx);
         });

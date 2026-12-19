@@ -441,7 +441,8 @@ mod tests {
     fn bundled_themes_deserialize_with_open_mono_font() {
         let dark = dark_theme_config().expect("parse opencode dark config");
         assert_eq!(dark.mode, ThemeMode::Dark);
-        assert_eq!(dark.font_size, Some(13.0));
+        assert_eq!(dark.font_size, Some(14.0));
+        assert_eq!(dark.mono_font_size, Some(13.0));
         assert_eq!(dark.mono_font_family.as_deref(), Some("OpenMono"));
         assert_eq!(dark.colors.background.as_deref(), Some("#161616"));
         assert_eq!(dark.colors.foreground.as_deref(), Some("#fafafa"));
@@ -451,7 +452,8 @@ mod tests {
 
         let light = light_theme_config().expect("parse opencode light config");
         assert_eq!(light.mode, ThemeMode::Light);
-        assert_eq!(light.font_size, Some(13.0));
+        assert_eq!(light.font_size, Some(14.0));
+        assert_eq!(light.mono_font_size, Some(13.0));
         assert_eq!(light.mono_font_family.as_deref(), Some("OpenMono"));
         assert_eq!(light.colors.background.as_deref(), Some("#ffffff"));
         assert_eq!(light.colors.foreground.as_deref(), Some("#161616"));

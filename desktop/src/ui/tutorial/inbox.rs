@@ -9,11 +9,11 @@ use gpui::{
     div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::ButtonVariant;
 use gpui_component::combobox::ComboboxEvent;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::notification::NotificationType;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
@@ -969,15 +969,20 @@ impl Render for TutorialsInboxView {
 
                 let mut left = v_flex().flex_1().min_w(px(220.)).gap(px(4.)).child(
                     h_flex()
+                        .w_full()
                         .min_w_0()
                         .items_center()
                         .gap(px(8.))
-                        .flex_wrap()
                         .child(
-                            Button::new(SharedString::from(format!("tutorial-inbox-open-{id}")))
-                                .link()
-                                .small()
-                                .label(title.clone())
+                            div()
+                                .id(SharedString::from(format!("tutorial-inbox-open-{id}")))
+                                .min_w_0()
+                                .truncate()
+                                .cursor_pointer()
+                                .text_size(px(Metrics::TYPE_BODY))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(palette.fg)
+                                .hover(move |s| s.text_color(palette.accent))
                                 .on_click({
                                     let open_id = id.clone();
                                     cx.listener(move |_, _, _, cx| {
@@ -985,7 +990,8 @@ impl Render for TutorialsInboxView {
                                             id: open_id.clone(),
                                         });
                                     })
-                                }),
+                                })
+                                .child(title.clone()),
                         )
                         .when(!row.tutorial.project.is_empty(), |el| {
                             el.child(neutral_badge(row.tutorial.project.clone(), palette))
@@ -1102,7 +1108,6 @@ impl Render for TutorialsInboxView {
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .max_w(px(1200.))
                     .gap(px(16.))
                     .child(header)
                     .child(body),

@@ -593,7 +593,7 @@ pub fn grouped_card(rows: Vec<AnyElement>, palette: ThemePalette) -> AnyElement 
     surface_card(palette).child(stack).into_any_element()
 }
 
-/// Renders a quiet non-clickable status badge (`4px` radius, `11px` medium).
+/// Renders a quiet non-clickable status badge (`4px` radius, `12px` medium).
 pub fn tone_badge(label: impl Into<SharedString>, tone: ToneStyle) -> Div {
     h_flex()
         .flex_shrink_0()
@@ -601,13 +601,13 @@ pub fn tone_badge(label: impl Into<SharedString>, tone: ToneStyle) -> Div {
         .overflow_hidden()
         .items_center()
         .gap(px(4.))
-        .px(px(6.))
+        .px(px(7.))
         .py(px(2.))
         .rounded(px(Metrics::RADIUS_SM))
         .bg(tone.bg)
         .border_1()
         .border_color(tone.border)
-        .text_size(px(Metrics::TYPE_META))
+        .text_size(px(Metrics::TYPE_DESC))
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(tone.fg)
         .whitespace_nowrap()

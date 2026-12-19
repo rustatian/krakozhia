@@ -106,7 +106,7 @@ fn render_indent_guides(depth: usize, palette: ThemePalette) -> impl IntoElement
         .children((0..depth).map(move |_| {
             div()
                 .w(px(12.))
-                .h(px(20.))
+                .h(px(24.))
                 .flex()
                 .items_center()
                 .pl(px(5.))
@@ -128,7 +128,7 @@ fn render_tree_count_badge(icon: IconName, count: usize, color: gpui::Hsla) -> i
         .child(lucide_icon(icon, px(ICON_MICRO), color))
         .child(
             div()
-                .text_xs()
+                .text_size(px(Metrics::TYPE_DESC))
                 .font_family(MONO_FONT)
                 .text_color(color)
                 .child(count.to_string()),
@@ -616,7 +616,7 @@ impl ReviewDetailView {
                                             .selected(selected)
                                             .pl(px(6.))
                                             .pr(px(6.))
-                                            .py(px(2.))
+                                            .py(px(4.))
                                             .on_click(move |_, window, cx| {
                                                 entity_click.update(cx, |this, cx| {
                                                     this.select_file_by_path(
@@ -649,7 +649,7 @@ impl ReviewDetailView {
                                                                 div()
                                                                     .flex_1()
                                                                     .min_w_0()
-                                                                    .text_xs()
+                                                                    .text_size(px(Metrics::TYPE_UI))
                                                                     .truncate()
                                                                     .text_color(if selected {
                                                                         palette.fg
@@ -692,7 +692,9 @@ impl ReviewDetailView {
                                                                     .w(px(14.))
                                                                     .flex()
                                                                     .justify_center()
-                                                                    .text_xs()
+                                                                    .text_size(px(
+                                                                        Metrics::TYPE_DESC,
+                                                                    ))
                                                                     .font_family(MONO_FONT)
                                                                     .font_weight(
                                                                         gpui::FontWeight::SEMIBOLD,
@@ -713,7 +715,7 @@ impl ReviewDetailView {
                                             .selected(selected)
                                             .pl(px(6.))
                                             .pr(px(6.))
-                                            .py(px(2.))
+                                            .py(px(4.))
                                             .child(
                                                 h_flex()
                                                     .w_full()
@@ -752,7 +754,7 @@ impl ReviewDetailView {
                                                                 div()
                                                                     .flex_1()
                                                                     .min_w_0()
-                                                                    .text_xs()
+                                                                    .text_size(px(Metrics::TYPE_UI))
                                                                     .text_color(if selected {
                                                                         palette.fg
                                                                     } else {
@@ -933,7 +935,7 @@ impl ReviewDetailView {
                                 div()
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .text_color(palette.fg_muted)
                                     .child(format!(
                                         "File {} of {}",
@@ -945,7 +947,7 @@ impl ReviewDetailView {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .font_family(MONO_FONT)
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.fg)
@@ -1169,23 +1171,33 @@ impl ReviewDetailView {
                     .when(status_counts.pending > 0, |el| {
                         el.child(
                             div()
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .text_color(palette.info)
                                 .child(format!("Loading {} file(s)...", status_counts.pending)),
                         )
                     })
                     .when(status_counts.omitted > 0, |el| {
-                        el.child(div().text_xs().text_color(palette.fg_muted).child(format!(
-                            "{} omitted/binary file(s) excluded from stream",
-                            status_counts.omitted
-                        )))
+                        el.child(
+                            div()
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.fg_muted)
+                                .child(format!(
+                                    "{} omitted/binary file(s) excluded from stream",
+                                    status_counts.omitted
+                                )),
+                        )
                     })
                     .when(self.stream_truncated_count > 0, |el| {
-                        el.child(div().text_xs().text_color(palette.fg_muted).child(format!(
-                            "Showing first {} files; filter or switch to Focused mode for remaining {} file(s)",
-                            super::detail::MAX_STREAM_MODE_FILES,
-                            self.stream_truncated_count
-                        )))
+                        el.child(
+                            div()
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.fg_muted)
+                                .child(format!(
+                                    "Showing first {} files; filter or switch to Focused mode for remaining {} file(s)",
+                                    super::detail::MAX_STREAM_MODE_FILES,
+                                    self.stream_truncated_count
+                                )),
+                        )
                     })
                     .when(status_counts.failed > 0, |el| {
                         let entity = entity.clone();
@@ -1194,10 +1206,13 @@ impl ReviewDetailView {
                                 .items_center()
                                 .gap(px(8.))
                                 .child(
-                                    div().text_xs().text_color(palette.danger).child(format!(
-                                        "{} file(s) failed to load",
-                                        status_counts.failed
-                                    )),
+                                    div()
+                                        .text_size(px(Metrics::TYPE_DESC))
+                                        .text_color(palette.danger)
+                                        .child(format!(
+                                            "{} file(s) failed to load",
+                                            status_counts.failed
+                                        )),
                                 )
                                 .child(action_button(
                                     ActionButtonSpec {
@@ -1288,7 +1303,7 @@ impl ReviewDetailView {
                         };
                         el.child(
                             div()
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .font_family(MONO_FONT)
                                 .text_color(palette.fg_subtle)
                                 .child(hunk_label),

@@ -8,10 +8,9 @@ use gpui::{
     Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
     div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::combobox::ComboboxEvent;
 use gpui_component::notification::NotificationType;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
@@ -886,25 +885,31 @@ impl Render for ReviewsInboxView {
                                 .gap(px(4.))
                                 .child(
                                     h_flex()
+                                        .w_full()
                                         .min_w_0()
-                                        .flex_wrap()
                                         .items_center()
                                         .gap(px(8.))
                                         .child(
-                                            Button::new(SharedString::from(format!(
-                                                "inbox-open-{review_id}"
-                                            )))
-                                            .link()
-                                            .small()
-                                            .label(summary.review.title.clone())
-                                            .on_click({
-                                                let id = review_id.clone();
-                                                cx.listener(move |_, _, _, cx| {
-                                                    cx.emit(ReviewsInboxEvent::OpenReview {
-                                                        id: id.clone(),
-                                                    });
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "inbox-open-{review_id}"
+                                                )))
+                                                .min_w_0()
+                                                .truncate()
+                                                .cursor_pointer()
+                                                .text_size(px(Metrics::TYPE_BODY))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(palette.fg)
+                                                .hover(move |s| s.text_color(palette.accent))
+                                                .on_click({
+                                                    let id = review_id.clone();
+                                                    cx.listener(move |_, _, _, cx| {
+                                                        cx.emit(ReviewsInboxEvent::OpenReview {
+                                                            id: id.clone(),
+                                                        });
+                                                    })
                                                 })
-                                            }),
+                                                .child(summary.review.title.clone()),
                                         )
                                         .child(neutral_badge(
                                             summary.review.project.clone(),
@@ -1088,7 +1093,6 @@ impl Render for ReviewsInboxView {
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .max_w(px(1200.))
                     .gap(px(16.))
                     .child(header)
                     .child(body),

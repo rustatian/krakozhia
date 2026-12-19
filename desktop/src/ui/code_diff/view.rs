@@ -841,7 +841,7 @@ fn build_code_element(
         .min_w_0()
         .px(px(8.))
         .font_family(MONO_FONT)
-        .text_size(px(Metrics::TYPE_DESC))
+        .text_size(px(Metrics::TYPE_UI))
         .line_height(px(LINE_HEIGHT_PX))
         .text_color(palette.fg)
         .when(!soft_wrap, |el| el.whitespace_nowrap())
@@ -1081,7 +1081,7 @@ fn render_unified_line_row(
             .pr(px(8.))
             .text_right()
             .font_family(MONO_FONT)
-            .text_size(px(Metrics::TYPE_META))
+            .text_size(px(Metrics::TYPE_DESC))
             .line_height(px(LINE_HEIGHT_PX))
             .text_color(if cell_selected {
                 palette.fg
@@ -1355,7 +1355,7 @@ fn render_split_side_cell(
                     .pr(px(8.))
                     .text_right()
                     .font_family(MONO_FONT)
-                    .text_size(px(Metrics::TYPE_META))
+                    .text_size(px(Metrics::TYPE_DESC))
                     .line_height(px(LINE_HEIGHT_PX))
                     .text_color(if selected {
                         palette.fg

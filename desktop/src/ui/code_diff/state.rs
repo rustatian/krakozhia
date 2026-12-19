@@ -20,7 +20,7 @@ use super::model::{
 const LIST_OVERDRAW_PX: f32 = 240.0;
 const EAGER_HIGHLIGHT_DOCS: usize = 4;
 const MIN_FOLD_LINES: usize = 3;
-const MONO_CHAR_WIDTH_PX: f32 = 7.6;
+const MONO_CHAR_WIDTH_PX: f32 = 8.2;
 const UNIFIED_CHROME_WIDTH_PX: f32 = 160.0;
 const SPLIT_SIDE_CHROME_WIDTH_PX: f32 = 112.0;
 

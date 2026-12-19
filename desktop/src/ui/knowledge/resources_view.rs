@@ -1002,7 +1002,7 @@ impl gpui::Render for ResourcesView {
                     }),
             );
 
-        let mut body = v_flex().w_full().min_w_0().max_w(px(1140.)).gap(px(12.));
+        let mut body = v_flex().w_full().min_w_0().gap(px(12.));
 
         if let Some(err) = &self.error {
             body = body.child(error_panel(

@@ -6,7 +6,7 @@ use gpui::{
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::Button;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -32,6 +32,14 @@ use super::{job_status_style, route_for_record_link};
 
 const JOBS_WATCH_LIMIT: i32 = 100;
 const JOBS_RECONCILE_INTERVAL_SECS: i32 = 30;
+const COL_ID_W: f32 = 60.0;
+const COL_TYPE_W: f32 = 136.0;
+const COL_PROJECT_W: f32 = 112.0;
+const COL_STATUS_W: f32 = 76.0;
+const STATUS_BADGE_W: f32 = 70.0;
+const COL_TRIES_W: f32 = 48.0;
+const COL_TIME_W: f32 = 58.0;
+const ROW_GAP: f32 = 8.0;
 
 /// Events emitted from `JobsView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -680,7 +688,7 @@ impl gpui::Render for JobsView {
                 palette,
             ));
 
-        let mut body = v_flex().w_full().min_w_0().max_w(px(1200.)).gap(px(12.));
+        let mut body = v_flex().w_full().min_w_0().gap(px(12.));
 
         if let JobsStreamHealth::Failed(err) = &self.stream_health {
             body = body.child(error_panel("jobs-stream-error", err.clone(), palette, None));
@@ -720,12 +728,11 @@ impl gpui::Render for JobsView {
                 palette,
             )));
         } else {
-            let rows = active_snapshot
-                .jobs
-                .iter()
-                .enumerate()
-                .map(|(idx, job)| self.render_job_row(idx, job, now, palette, cx))
-                .collect();
+            let mut rows = Vec::with_capacity(active_snapshot.jobs.len() + 1);
+            rows.push(render_jobs_header_row(palette));
+            for (idx, job) in active_snapshot.jobs.iter().enumerate() {
+                rows.push(self.render_job_row(idx, job, now, palette, cx));
+            }
             body = body.child(grouped_card(rows, palette));
         }
 
@@ -749,6 +756,44 @@ impl gpui::Render for JobsView {
     }
 }
 
+fn render_jobs_header_row(palette: ThemePalette) -> AnyElement {
+    let header_cell = |label: &'static str, width: f32, right_align: bool, center: bool| {
+        div()
+            .w(px(width))
+            .flex_shrink_0()
+            .when(right_align, |d| d.text_right())
+            .when(center, |d| d.flex().justify_center())
+            .text_size(px(Metrics::TYPE_META))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(palette.fg_subtle)
+            .child(label)
+    };
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap(px(ROW_GAP))
+        .px(px(14.))
+        .py(px(8.))
+        .bg(palette.surface_2)
+        .child(header_cell("ID", COL_ID_W, false, false))
+        .child(header_cell("TYPE", COL_TYPE_W, false, false))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(100.))
+                .text_size(px(Metrics::TYPE_META))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(palette.fg_subtle)
+                .child("TARGET"),
+        )
+        .child(header_cell("PROJECT", COL_PROJECT_W, false, false))
+        .child(header_cell("STATUS", COL_STATUS_W, false, true))
+        .child(header_cell("TRIES", COL_TRIES_W, true, false))
+        .child(header_cell("UPDATED", COL_TIME_W, true, false))
+        .into_any_element()
+}
+
 impl JobsView {
     fn render_job_row(
         &self,
@@ -770,6 +815,87 @@ impl JobsView {
         let job_id = job.id;
         let view_proj = cx.entity();
 
+        let target_el = match target_route {
+            Some(route) => div()
+                .id(SharedString::from(format!("job-target-{idx}")))
+                .min_w_0()
+                .truncate()
+                .cursor_pointer()
+                .font_family(MONO_FONT)
+                .text_size(px(Metrics::TYPE_UI))
+                .text_color(palette.accent)
+                .hover(|s| s.underline())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(JobsViewEvent::Navigate(route.clone()));
+                }))
+                .child(target_label)
+                .into_any_element(),
+            None => div()
+                .min_w_0()
+                .truncate()
+                .font_family(MONO_FONT)
+                .text_size(px(Metrics::TYPE_UI))
+                .text_color(palette.fg)
+                .child(target_label)
+                .into_any_element(),
+        };
+
+        let target_col = h_flex()
+            .flex_1()
+            .min_w(px(100.))
+            .overflow_hidden()
+            .items_center()
+            .gap(px(6.))
+            .child(target_el)
+            .when(!job.lease_owner.trim().is_empty(), |el| {
+                el.child(
+                    tone_badge(
+                        job.lease_owner.clone(),
+                        ToneStyle {
+                            bg: palette.info_bg,
+                            border: palette.info_border,
+                            fg: palette.info,
+                        },
+                    )
+                    .font_family(MONO_FONT),
+                )
+            });
+
+        let project_col = div()
+            .w(px(COL_PROJECT_W))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .child(if !job.project.trim().is_empty() {
+                let proj = job.project.clone();
+                action_button(
+                    ActionButtonSpec {
+                        id: format!("job-proj-{idx}").into(),
+                        label: Some(proj.clone().into()),
+                        icon: None,
+                        variant: ActionVariant::Secondary,
+                        size: ActionSize::Row,
+                        disabled: false,
+                        tooltip: None,
+                        palette,
+                    },
+                    move |_window, cx| {
+                        view_proj.update(cx, |_, cx| {
+                            cx.emit(JobsViewEvent::Navigate(AppRoute::Project {
+                                name: proj.clone(),
+                            }));
+                        });
+                    },
+                )
+            } else {
+                div()
+                    .text_size(px(Metrics::TYPE_DESC))
+                    .text_color(palette.fg_subtle)
+                    .child("-")
+                    .into_any_element()
+            });
+
         v_flex()
             .w_full()
             .min_w_0()
@@ -781,102 +907,63 @@ impl JobsView {
                     .w_full()
                     .min_w_0()
                     .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.))
+                    .gap(px(ROW_GAP))
                     .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(Metrics::TYPE_META))
-                                    .text_color(palette.fg_subtle)
-                                    .child(format!("#{}", job.id)),
-                            )
-                            .child(
-                                neutral_badge(job.job_type.clone(), palette).font_family(MONO_FONT),
-                            )
-                            .child(match target_route {
-                                Some(route) => {
-                                    Button::new(SharedString::from(format!("job-target-{idx}")))
-                                        .link()
-                                        .xsmall()
-                                        .label(target_label)
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.emit(JobsViewEvent::Navigate(route.clone()));
-                                        }))
-                                        .into_any_element()
-                                }
-                                None => div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(Metrics::TYPE_DESC))
-                                    .text_color(palette.fg_muted)
-                                    .child(target_label)
-                                    .into_any_element(),
-                            })
-                            .when(!job.project.trim().is_empty(), |el| {
-                                let proj = job.project.clone();
-                                let view_proj = view_proj.clone();
-                                el.child(action_button(
-                                    ActionButtonSpec {
-                                        id: format!("job-proj-{idx}").into(),
-                                        label: Some(proj.clone().into()),
-                                        icon: None,
-                                        variant: ActionVariant::Secondary,
-                                        size: ActionSize::Row,
-                                        disabled: false,
-                                        tooltip: None,
-                                        palette,
-                                    },
-                                    move |_window, cx| {
-                                        view_proj.update(cx, |_, cx| {
-                                            cx.emit(JobsViewEvent::Navigate(AppRoute::Project {
-                                                name: proj.clone(),
-                                            }));
-                                        });
-                                    },
-                                ))
-                            }),
+                        div()
+                            .w(px(COL_ID_W))
+                            .flex_shrink_0()
+                            .truncate()
+                            .font_family(MONO_FONT)
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.fg_subtle)
+                            .child(format!("#{}", job.id)),
                     )
                     .child(
-                        h_flex()
+                        div()
+                            .w(px(COL_TYPE_W))
                             .flex_shrink_0()
+                            .overflow_hidden()
+                            .flex()
                             .items_center()
-                            .gap(px(8.))
-                            .child(tone_badge(st_style.label, st_style.into()))
-                            .when(!job.lease_owner.trim().is_empty(), |el| {
-                                el.child(
-                                    tone_badge(
-                                        job.lease_owner.clone(),
-                                        ToneStyle {
-                                            bg: palette.info_bg,
-                                            border: palette.info_border,
-                                            fg: palette.info,
-                                        },
-                                    )
-                                    .font_family(MONO_FONT),
-                                )
-                            })
                             .child(
-                                div()
-                                    .text_size(px(Metrics::TYPE_META))
-                                    .text_color(palette.fg_muted)
-                                    .child(format!("{} try", job.attempts)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(Metrics::TYPE_META))
-                                    .text_color(palette.fg_subtle)
-                                    .child(relative_time_label(job.updated_at, now)),
+                                neutral_badge(job.job_type.clone(), palette).font_family(MONO_FONT),
                             ),
+                    )
+                    .child(target_col)
+                    .child(project_col)
+                    .child(
+                        div()
+                            .w(px(COL_STATUS_W))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                tone_badge(st_style.label, st_style.into())
+                                    .w(px(STATUS_BADGE_W))
+                                    .justify_center(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(COL_TRIES_W))
+                            .flex_shrink_0()
+                            .text_right()
+                            .whitespace_nowrap()
+                            .font_family(MONO_FONT)
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.fg_muted)
+                            .child(format!("{} try", job.attempts)),
+                    )
+                    .child(
+                        div()
+                            .w(px(COL_TIME_W))
+                            .flex_shrink_0()
+                            .text_right()
+                            .whitespace_nowrap()
+                            .font_family(MONO_FONT)
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.fg_subtle)
+                            .child(relative_time_label(job.updated_at, now)),
                     ),
             )
             .when(!job.last_error.trim().is_empty(), |el| {

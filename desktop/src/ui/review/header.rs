@@ -140,7 +140,7 @@ impl ReviewDetailView {
             let entity = view.clone();
             Button::new("review-revision-select")
                 .outline()
-                .xsmall()
+                .small()
                 .label(format!("r{active_rev}"))
                 .dropdown_menu(move |mut menu, _, _| {
                     for rev in revisions.iter().rev() {
@@ -183,7 +183,7 @@ impl ReviewDetailView {
                 };
                 Button::new("review-compare-select")
                     .outline()
-                    .xsmall()
+                    .small()
                     .label(label)
                     .dropdown_menu(move |mut menu, _, _| {
                         let entity_base = entity.clone();
@@ -266,7 +266,7 @@ impl ReviewDetailView {
                     .child(
                         div()
                             .min_w_0()
-                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_size(px(Metrics::TYPE_UI))
                             .font_family(MONO_FONT)
                             .text_color(palette.fg_muted)
                             .truncate()

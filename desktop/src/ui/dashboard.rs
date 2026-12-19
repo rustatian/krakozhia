@@ -1521,14 +1521,14 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
     let kpi_strip = render_kpi_strip(&props, &handlers);
     let left_col = v_flex()
         .flex_1()
-        .min_w(px(280.))
+        .min_w(px(340.))
         .overflow_hidden()
         .gap(px(Metrics::SECTION_GAP))
         .child(render_needs_attention_card(&props, &handlers.on_navigate))
         .child(render_candidate_learnings_card(&props, &handlers));
     let right_col = v_flex()
         .flex_1()
-        .min_w(px(240.))
+        .min_w(px(300.))
         .overflow_hidden()
         .gap(px(Metrics::SECTION_GAP))
         .child(render_workers_pulse_card(
@@ -1543,7 +1543,6 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
     v_flex()
         .w_full()
         .min_w_0()
-        .max_w(px(1220.))
         .gap(px(Metrics::SECTION_GAP))
         .when_some(reconnect_banner, |el, banner| {
             let on_settings = Rc::clone(&on_settings_banner);

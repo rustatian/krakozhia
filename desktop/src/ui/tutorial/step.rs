@@ -140,7 +140,7 @@ fn render_indent_guides(depth: usize, palette: ThemePalette) -> gpui::Div {
         guides = guides.child(
             div()
                 .w(px(12.))
-                .h(px(20.))
+                .h(px(24.))
                 .flex()
                 .items_center()
                 .pl(px(5.))
@@ -1319,14 +1319,14 @@ impl TutorialDetailView {
                                 })
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(Metrics::TYPE_DESC))
                                         .font_family(MONO_FONT)
                                         .text_color(pal.ok)
                                         .child(format!("+{added_lines}")),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(Metrics::TYPE_DESC))
                                         .font_family(MONO_FONT)
                                         .text_color(pal.danger)
                                         .child(format!("-{deleted_lines}")),
@@ -1525,7 +1525,7 @@ impl TutorialDetailView {
                                         .selected(selected)
                                         .pl(px(6.))
                                         .pr(px(6.))
-                                        .py(px(2.))
+                                        .py(px(4.))
                                         .on_click(move |_, window, cx| {
                                             entity_click.update(cx, |this, cx| {
                                                 this.select_file_by_path(&click_path, window, cx);
@@ -1555,7 +1555,7 @@ impl TutorialDetailView {
                                                             div()
                                                                 .flex_1()
                                                                 .min_w_0()
-                                                                .text_xs()
+                                                                .text_size(px(Metrics::TYPE_UI))
                                                                 .truncate()
                                                                 .text_color(if selected {
                                                                     pal.fg
@@ -1582,7 +1582,9 @@ impl TutorialDetailView {
                                                                     ))
                                                                     .child(
                                                                         div()
-                                                                            .text_xs()
+                                                                            .text_size(px(
+                                                                                Metrics::TYPE_DESC,
+                                                                            ))
                                                                             .font_family(MONO_FONT)
                                                                             .text_color(pal.info)
                                                                             .child(format!(
@@ -1604,7 +1606,9 @@ impl TutorialDetailView {
                                                                     ))
                                                                     .child(
                                                                         div()
-                                                                            .text_xs()
+                                                                            .text_size(px(
+                                                                                Metrics::TYPE_DESC,
+                                                                            ))
                                                                             .font_family(MONO_FONT)
                                                                             .text_color(pal.warn)
                                                                             .child(format!(
@@ -1620,7 +1624,7 @@ impl TutorialDetailView {
                                                                 .w(px(14.))
                                                                 .flex()
                                                                 .justify_center()
-                                                                .text_xs()
+                                                                .text_size(px(Metrics::TYPE_DESC))
                                                                 .font_family(MONO_FONT)
                                                                 .font_weight(
                                                                     gpui::FontWeight::SEMIBOLD,
@@ -1642,7 +1646,7 @@ impl TutorialDetailView {
                                         .selected(selected)
                                         .pl(px(6.))
                                         .pr(px(6.))
-                                        .py(px(2.))
+                                        .py(px(4.))
                                         .child(
                                             h_flex()
                                                 .w_full()
@@ -1681,7 +1685,7 @@ impl TutorialDetailView {
                                                             div()
                                                                 .flex_1()
                                                                 .min_w_0()
-                                                                .text_xs()
+                                                                .text_size(px(Metrics::TYPE_UI))
                                                                 .truncate()
                                                                 .text_color(pal.fg_muted)
                                                                 .child(item.label.clone()),
@@ -1993,7 +1997,7 @@ impl TutorialDetailView {
                         .when(is_diff && hunk_count > 0, |el| {
                             el.child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .font_family(MONO_FONT)
                                     .text_color(pal.fg_subtle)
                                     .child(if hunk_count == 1 {
@@ -2005,14 +2009,14 @@ impl TutorialDetailView {
                         })
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .font_family(MONO_FONT)
                                 .text_color(pal.ok)
                                 .child(format!("+{added_lines}")),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .font_family(MONO_FONT)
                                 .text_color(pal.danger)
                                 .child(format!("-{deleted_lines}")),

@@ -499,7 +499,6 @@ impl gpui::Render for ProjectDetailView {
         let mut body = v_flex()
             .w_full()
             .min_w_0()
-            .max_w(px(1140.))
             .gap(px(Metrics::SECTION_GAP))
             .child(kpis);
 

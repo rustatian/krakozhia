@@ -46,29 +46,12 @@ impl SideHighlights {
 
 pub type HighlightRun = (Range<usize>, HighlightStyle);
 
-/// Cached per-line `tree-sitter` syntax highlights and pre-merged runs for a `DiffDocument`.
+/// Cached pre-merged `tree-sitter` syntax and word-diff highlight runs for a `DiffDocument`.
 pub struct HighlightedDocument {
-    original: SideHighlights,
-    modified: SideHighlights,
-    same_sides: bool,
     merged_lines: Vec<Vec<Vec<HighlightRun>>>,
 }
 
 impl HighlightedDocument {
-    /// Returns cached syntax spans for `line_1based` on `side`.
-    pub fn line_spans(&self, side: DiffSide, line_1based: usize) -> &[HighlightSpan] {
-        match side {
-            DiffSide::Original => {
-                if self.same_sides {
-                    self.modified.get(line_1based)
-                } else {
-                    self.original.get(line_1based)
-                }
-            }
-            DiffSide::Modified => self.modified.get(line_1based),
-        }
-    }
-
     /// Returns pre-merged syntax + word-diff highlight runs for `(segment_ix, line_ix)`.
     pub fn merged_line_runs(&self, segment_ix: usize, line_ix: usize) -> Option<&[HighlightRun]> {
         self.merged_lines
@@ -340,12 +323,7 @@ pub(super) fn highlight_document_sync(
             false,
             mode,
         );
-        return HighlightedDocument {
-            original: SideHighlights::Empty,
-            modified: SideHighlights::Empty,
-            same_sides: false,
-            merged_lines,
-        };
+        return HighlightedDocument { merged_lines };
     }
 
     let same_sides = doc.before_source().is_none()
@@ -369,12 +347,7 @@ pub(super) fn highlight_document_sync(
     };
 
     let merged_lines = precompute_merged_lines(doc, &original, &modified, same_sides, mode);
-    HighlightedDocument {
-        original,
-        modified,
-        same_sides,
-        merged_lines,
-    }
+    HighlightedDocument { merged_lines }
 }
 
 struct HighlightCacheState {
@@ -682,11 +655,15 @@ mod tests {
         );
 
         let highlighted = highlight_document_sync(&doc, &theme, ThemeMode::Dark);
-        let line1 = highlighted.line_spans(DiffSide::Modified, 1);
+        let line1 = highlighted.merged_line_runs(0, 0).expect("line 1 runs");
         assert!(!line1.is_empty());
 
         let mod_line2_text = "    let msg = \"Привет Rust\";";
-        let line2_syntax = highlighted.line_spans(DiffSide::Modified, 2);
+        let mod_lines = highlight_source_lines(
+            "rust",
+            "fn greet() {\n    let msg = \"Привет Rust\";\n}\n",
+            &theme,
+        );
         let rust_start = mod_line2_text.find("Rust").expect("Rust offset");
         let emphasis = [InlineSpan {
             start: rust_start,
@@ -694,7 +671,7 @@ mod tests {
         }];
         let merged = merge_line_highlights(
             mod_line2_text,
-            line2_syntax,
+            &mod_lines[1],
             &emphasis,
             Some(ThemePalette::for_mode(ThemeMode::Dark).diff_add_strong_bg),
         );
@@ -736,8 +713,30 @@ mod tests {
             "fn created() {}\n",
         );
         let hl = highlight_document_sync(&added, &theme, ThemeMode::Dark);
-        assert!(!hl.line_spans(DiffSide::Modified, 1).is_empty());
-        assert!(hl.line_spans(DiffSide::Original, 1).is_empty());
+        assert!(
+            !hl.merged_line_runs(0, 0)
+                .expect("added modified line runs")
+                .is_empty()
+        );
+        // Verify a hypothetical original-side line gets zero leaked spans from `modified`.
+        let fake_del = DiffDocument::from_snapshots(
+            "src/new.rs",
+            None,
+            DiffFileStatus::Added,
+            "rust",
+            "fn old() {}\n",
+            "fn created() {}\n",
+        );
+        let modified_only =
+            SideHighlights::Dense(highlight_source_lines("rust", "fn created() {}\n", &theme));
+        let leaked_check = precompute_merged_lines(
+            &fake_del,
+            &SideHighlights::Empty,
+            &modified_only,
+            false,
+            ThemeMode::Dark,
+        );
+        assert!(leaked_check[0][0].is_empty());
     }
 
     #[test]

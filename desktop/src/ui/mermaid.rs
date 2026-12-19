@@ -14,6 +14,7 @@ use merman::theme::{Appearance, BuiltinPreset};
 
 use crate::state::BoundedLru;
 use crate::theme::{MONO_FONT, ThemePalette};
+use crate::ui::kit::Metrics;
 
 const MERMAID_CACHE_CAPACITY: usize = 64;
 
@@ -112,7 +113,7 @@ impl MermaidMarkdownPlugin {
             .bg(palette.surface)
             .border_1()
             .border_color(palette.border)
-            .text_xs()
+            .text_size(px(Metrics::TYPE_DESC))
             .text_color(palette.fg_muted)
             .child("Rendering diagram...")
             .into_any_element()
@@ -163,10 +164,15 @@ impl MermaidMarkdownPlugin {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(div().text_xs().text_color(palette.danger).child(err))
                 .child(
                     div()
-                        .text_xs()
+                        .text_size(px(Metrics::TYPE_DESC))
+                        .text_color(palette.danger)
+                        .child(err),
+                )
+                .child(
+                    div()
+                        .text_size(px(Metrics::TYPE_DESC))
                         .font_family(MONO_FONT)
                         .text_color(palette.fg_muted)
                         .child(source.to_string()),
