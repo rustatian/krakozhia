@@ -13,7 +13,7 @@ use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 
 use crate::api::{ReviewDesignDoc, ReviewDetail, ReviewRevision};
-use crate::theme::GruvboxPalette;
+use crate::theme::{GruvboxPalette, MONO_FONT};
 
 use super::badges::tone_pill;
 use super::detail::ReviewDetailView;
@@ -559,7 +559,7 @@ impl ReviewDetailView {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_family("OpenMono")
+                                        .font_family(MONO_FONT)
                                         .text_color(palette.fg)
                                         .child(test.command.clone()),
                                 )

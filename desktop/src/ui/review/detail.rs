@@ -20,15 +20,16 @@ use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 
 use crate::api::{
     CompareReviewFileParams, CreateReviewCommentParams, GetReviewParams, GrpcClient,
-    ReviewAuditDetail, ReviewDetail, ReviewEventSubscription, ReviewFileMeta, ReviewStreamEvent,
-    ReviewStreamItem, RpcCall, StartReviewAuditParams, StreamEvent, SubmitFixPlanParams,
-    is_actionable_finding, is_terminal_audit_status,
+    ReviewAuditDetail, ReviewComment, ReviewCommentThread, ReviewDetail, ReviewEventSubscription,
+    ReviewFileMeta, ReviewStreamEvent, ReviewStreamItem, ReviewSummary, RpcCall,
+    StartReviewAuditParams, StreamEvent, SubmitFixPlanParams, is_actionable_finding,
+    is_terminal_audit_status,
 };
 use crate::pb;
 use crate::state::{AppRoute, CachedFileEntry, ReviewFileCache, ReviewFileCacheKey};
 use crate::theme::GruvboxPalette;
 use crate::ui::actions::{FocusFileFilter, REVIEW_DETAIL_CONTEXT};
-use crate::ui::diff_builder::{build_diff_file_from_compare, build_diff_file_from_review};
+use crate::ui::diff_builder::{build_diff_from_compare, build_diff_from_review};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 
@@ -1113,11 +1114,15 @@ impl ReviewDetailView {
             self.spawn_entry_fetch(
                 key,
                 call,
-                |cmp| CachedFileEntry {
-                    diff: build_diff_file_from_compare(&cmp),
-                    omitted_reason: cmp.omitted_reason,
-                    before_content: cmp.before_content,
-                    after_content: cmp.after_content,
+                |cmp| {
+                    let built = build_diff_from_compare(&cmp);
+                    CachedFileEntry {
+                        diff: built.file,
+                        hunk_count: built.hunk_count,
+                        omitted_reason: cmp.omitted_reason,
+                        before_content: cmp.before_content,
+                        after_content: cmp.after_content,
+                    }
                 },
                 window,
                 cx,
@@ -1129,11 +1134,15 @@ impl ReviewDetailView {
             self.spawn_entry_fetch(
                 key,
                 call,
-                |file| CachedFileEntry {
-                    diff: build_diff_file_from_review(&file),
-                    omitted_reason: file.omitted_reason,
-                    before_content: file.before_content,
-                    after_content: file.after_content,
+                |file| {
+                    let built = build_diff_from_review(&file);
+                    CachedFileEntry {
+                        diff: built.file,
+                        hunk_count: built.hunk_count,
+                        omitted_reason: file.omitted_reason,
+                        before_content: file.before_content,
+                        after_content: file.after_content,
+                    }
                 },
                 window,
                 cx,
@@ -1622,17 +1631,98 @@ impl ReviewDetailView {
         }));
     }
 
-    pub(super) fn apply_audit_detail(&mut self, audit_detail: ReviewAuditDetail) {
+    fn parse_comment_status_name(raw: &str) -> Option<pb::CommentStatus> {
+        match raw.trim() {
+            "open" => Some(pb::CommentStatus::Open),
+            "addressed" => Some(pb::CommentStatus::Addressed),
+            "resolved" => Some(pb::CommentStatus::Resolved),
+            _ => None,
+        }
+    }
+
+    pub(super) fn apply_audit_detail(&mut self, audit_detail: ReviewAuditDetail) -> bool {
+        let mut applied = false;
         if let Some(detail) = &mut self.detail
             && (audit_detail.audit.revision == detail.revision.revision
                 || detail
                     .latest_audit
                     .as_ref()
                     .is_some_and(|cur| cur.audit.id == audit_detail.audit.id))
+            && detail.latest_audit.as_ref().is_none_or(|cur| {
+                audit_detail.audit.revision >= cur.audit.revision
+                    || cur.audit.id == audit_detail.audit.id
+            })
         {
             detail.latest_audit = Some(audit_detail);
+            applied = true;
         }
         self.prune_inaccessible_ask_composers();
+        applied
+    }
+
+    pub(super) fn apply_comment_delta(
+        &mut self,
+        comment: ReviewComment,
+        parent_status: Option<pb::CommentStatus>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(detail) = &mut self.detail else {
+            return false;
+        };
+        if comment.revision > 0 && comment.revision != detail.revision.revision {
+            return false;
+        }
+        let parent_resolved = match comment.parent_id {
+            Some(parent_id) if parent_id > 0 => {
+                let Some(thread) = detail.comments.iter_mut().find(|t| t.root.id == parent_id)
+                else {
+                    return false;
+                };
+                if let Some(existing) = thread.replies.iter_mut().find(|r| r.id == comment.id) {
+                    *existing = comment;
+                } else {
+                    thread.replies.push(comment);
+                }
+                if let Some(status) = parent_status {
+                    thread.root.status = status;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                if let Some(thread) = detail.comments.iter_mut().find(|t| t.root.id == comment.id) {
+                    thread.root = comment;
+                } else {
+                    detail.comments.push(ReviewCommentThread {
+                        root: comment,
+                        replies: Vec::new(),
+                    });
+                }
+                true
+            }
+        };
+        cx.notify();
+        parent_resolved
+    }
+
+    pub(super) fn apply_review_summary_delta(
+        &mut self,
+        summary: ReviewSummary,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(detail) = &mut self.detail else {
+            return false;
+        };
+        if summary.review.id != detail.review.id
+            || (summary.review.current_revision > 0
+                && summary.review.current_revision != detail.review.current_revision)
+        {
+            return false;
+        }
+        detail.review = summary.review;
+        cx.notify();
+        true
     }
 
     pub fn toggle_file_viewed(
@@ -2575,7 +2665,22 @@ impl ReviewDetailView {
                         actions: Vec::new(),
                     });
                 }
-                self.schedule_debounced_refresh(window, cx);
+                let parent_status = (ev.event == "comment.replied")
+                    .then(|| Self::parse_comment_status_name(&ev.status))
+                    .flatten();
+                if let Some(comment) = ev.comment.clone()
+                    && self.apply_comment_delta(comment, parent_status, cx)
+                {
+                    if ev
+                        .review_summary
+                        .clone()
+                        .is_some_and(|summary| !self.apply_review_summary_delta(summary, cx))
+                    {
+                        self.schedule_debounced_refresh(window, cx);
+                    }
+                } else {
+                    self.schedule_debounced_refresh(window, cx);
+                }
             }
             "audit.updated" | "findings.fix_approved" | "agent_review.ready_for_triage" => {
                 if ev.event == "audit.updated" && ev.revision > 0 {
@@ -2608,9 +2713,36 @@ impl ReviewDetailView {
                         }
                     }
                 }
-                self.schedule_debounced_refresh(window, cx);
+                if let Some(audit_detail) = ev.audit_detail.clone()
+                    && !audit_detail.audit.id.is_empty()
+                    && self.apply_audit_detail(audit_detail)
+                {
+                    if ev
+                        .review_summary
+                        .clone()
+                        .is_some_and(|summary| !self.apply_review_summary_delta(summary, cx))
+                    {
+                        self.schedule_debounced_refresh(window, cx);
+                    }
+                    if self.findings_only && self.compare_revision == 0 {
+                        self.sync_tree_and_diff(window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                } else {
+                    self.schedule_debounced_refresh(window, cx);
+                }
             }
-            "review.status" | "revision.created" => {
+            "review.status" => {
+                if !ev
+                    .review_summary
+                    .clone()
+                    .is_some_and(|summary| self.apply_review_summary_delta(summary, cx))
+                {
+                    self.schedule_debounced_refresh(window, cx);
+                }
+            }
+            "revision.created" => {
                 self.schedule_debounced_refresh(window, cx);
             }
             "revision.ready" => {

@@ -321,6 +321,7 @@ impl From<pb::WorkspaceActivityItem> for WorkspaceActivityEntry {
 pub struct WorkspaceState {
     pub stream_status: WorkspaceStreamStatus,
     pub has_snapshot: bool,
+    pub reviews_snapshot_capped: bool,
     pub last_seq: u64,
     pub health: Option<WorkspaceHealthState>,
     pub stats: Option<StoreSummary>,
@@ -381,6 +382,7 @@ impl WorkspaceState {
     /// Atomically replaces workspace collections from an initial or resync `WorkspaceSnapshot`.
     pub fn apply_snapshot(&mut self, snap: pb::WorkspaceSnapshot) {
         self.has_snapshot = true;
+        self.reviews_snapshot_capped = snap.reviews.len() >= DEFAULT_WATCH_LIMIT as usize;
         self.last_seq = snap.seq;
         self.stream_status = WorkspaceStreamStatus::Live { last_seq: snap.seq };
         self.health = snap.health.map(Into::into);

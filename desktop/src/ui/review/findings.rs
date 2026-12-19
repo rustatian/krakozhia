@@ -14,7 +14,7 @@ use crate::api::{
     is_terminal_audit_status, relative_time_label,
 };
 use crate::pb;
-use crate::theme::GruvboxPalette;
+use crate::theme::{GruvboxPalette, MONO_FONT};
 
 use super::badges::{
     finding_category_label, finding_severity_style, finding_stance_style, finding_triage_style,
@@ -863,14 +863,14 @@ impl ReviewDetailView {
                         .child(
                             div()
                                 .text_xs()
-                                .font_family("OpenMono")
+                                .font_family(MONO_FONT)
                                 .text_color(palette.fg_subtle)
                                 .child(line_suffix),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .font_family("OpenMono")
+                                .font_family(MONO_FONT)
                                 .text_color(palette.fg_muted)
                                 .child(r.snippet.clone()),
                         ),

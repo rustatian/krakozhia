@@ -10,7 +10,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Sizable as _, h_flex, v_flex};
 
 use crate::api::{ReviewDiagram, ReviewDiagramEdge, ReviewDiagramNode};
-use crate::theme::{GruvboxPalette, ToneStyle};
+use crate::theme::{GruvboxPalette, MONO_FONT, ToneStyle};
 
 use super::badges::tone_pill;
 
@@ -885,7 +885,7 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
                 .bg(palette.surface_2)
                 .border_1()
                 .border_color(palette.border)
-                .font_family("OpenMono")
+                .font_family(MONO_FONT)
                 .text_xs()
                 .text_color(palette.fg)
                 .child(code_source),
