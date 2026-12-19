@@ -2,7 +2,7 @@ use gpui::SharedString;
 use gpui_component::diff::DiffFile;
 use similar::TextDiff;
 
-use crate::api::{CompareFileResult, ReviewFile};
+use crate::api::{CompareFileResult, ReviewFile, TutorialFile};
 use crate::pb;
 
 struct PatchSource<'a> {
@@ -242,6 +242,105 @@ pub fn build_diff_from_compare(cmp: &CompareFileResult) -> BuiltDiff {
         omitted_reason: &cmp.omitted_reason,
         force_unchanged: cmp.unchanged,
     })
+}
+
+struct LineSlice {
+    start_line: usize,
+    text: String,
+}
+
+fn tutorial_display_content(file: &TutorialFile) -> &str {
+    match file.change_type {
+        pb::FileChangeType::Deleted => &file.before_content,
+        pb::FileChangeType::Context if file.after_content.is_empty() => &file.before_content,
+        _ => &file.after_content,
+    }
+}
+
+fn slice_one_based_lines(content: &str, start_line: i32, end_line: i32) -> Option<LineSlice> {
+    let raw_lines: Vec<&str> = content.split_inclusive('\n').collect();
+    if raw_lines.is_empty() {
+        return None;
+    }
+    let total = raw_lines.len();
+    let start_line = (start_line.max(1) as usize).min(total);
+    let end = if end_line <= 0 {
+        total
+    } else {
+        (end_line as usize).clamp(start_line, total)
+    };
+    let mut text = String::new();
+    for line in &raw_lines[start_line - 1..end] {
+        text.push_str(line);
+    }
+    Some(LineSlice { start_line, text })
+}
+
+/// Converts a loaded `TutorialFile` into a full-context `DiffFile` and hunk count for Diff mode.
+pub fn build_diff_from_tutorial(file: &TutorialFile) -> BuiltDiff {
+    build_diff_from_parts(PatchSource {
+        path: &file.path,
+        old_path: "",
+        change_type: file.change_type,
+        language: &file.language,
+        before_content: &file.before_content,
+        after_content: &file.after_content,
+        unified_diff: &file.unified_diff,
+        omitted_reason: "",
+        force_unchanged: false,
+    })
+}
+
+/// Converts a loaded `TutorialFile` into an unchanged single-column `DiffFile` for Full files mode.
+pub fn build_full_file_for_tutorial(file: &TutorialFile) -> Option<DiffFile> {
+    let content = tutorial_display_content(file);
+    let mut diff_file = DiffFile::unchanged(file.path.clone(), content);
+    if !file.language.is_empty() {
+        diff_file = diff_file.with_language(file.language.clone());
+    }
+    Some(diff_file)
+}
+
+/// Converts one inclusive 1-based line slice of a `TutorialFile` into a `DiffFile::excerpts` view.
+pub fn build_excerpt_file_for_tutorial(
+    file: &TutorialFile,
+    start_line: i32,
+    end_line: i32,
+) -> Option<DiffFile> {
+    let content = tutorial_display_content(file);
+    let slice = slice_one_based_lines(content, start_line, end_line)?;
+    let mut diff_file =
+        DiffFile::excerpts(file.path.clone(), [(slice.start_line, slice.text.as_str())]);
+    if !file.language.is_empty() {
+        diff_file = diff_file.with_language(file.language.clone());
+    }
+    Some(diff_file)
+}
+
+/// Extracts an inclusive 1-based line snippet from a `TutorialFile` for inline Q&A anchors.
+pub fn extract_tutorial_code_snippet(
+    file: &TutorialFile,
+    side: pb::CommentSide,
+    start_line: i32,
+    end_line: i32,
+) -> String {
+    if start_line <= 0 {
+        return String::new();
+    }
+    let content = match side {
+        pb::CommentSide::Before => &file.before_content,
+        pb::CommentSide::After => &file.after_content,
+        pb::CommentSide::File | pb::CommentSide::General | pb::CommentSide::Unspecified => {
+            tutorial_display_content(file)
+        }
+    };
+    let Some(mut slice) = slice_one_based_lines(content, start_line, end_line) else {
+        return String::new();
+    };
+    while slice.text.ends_with(['\n', '\r']) {
+        slice.text.pop();
+    }
+    slice.text
 }
 
 #[cfg(test)]
@@ -493,5 +592,163 @@ mod tests {
         let cmp_df = cmp_built.file.expect("compare unchanged");
         assert_eq!(cmp_df.status(), DiffFileStatus::Unchanged);
         assert_eq!(cmp_df.source_lines().count(), 1);
+    }
+
+    #[test]
+    fn tutorial_diff_full_excerpt_and_snippet_table() {
+        let modified = TutorialFile {
+            id: 1,
+            tutorial_id: "tut_1".to_string(),
+            step_index: 1,
+            path: "src/lib.rs".to_string(),
+            change_type: pb::FileChangeType::Modified,
+            language: "rust".to_string(),
+            before_content: "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n".to_string(),
+            after_content: "fn a() {}\nfn b2() {}\nfn c() {}\nfn d() {}\n".to_string(),
+            ..Default::default()
+        };
+        let deleted = TutorialFile {
+            id: 2,
+            tutorial_id: "tut_1".to_string(),
+            step_index: 1,
+            path: "src/old.rs".to_string(),
+            change_type: pb::FileChangeType::Deleted,
+            language: "rust".to_string(),
+            before_content: "line1\nline2\nline3\n".to_string(),
+            ..Default::default()
+        };
+        let empty = TutorialFile {
+            id: 3,
+            tutorial_id: "tut_1".to_string(),
+            step_index: 0,
+            path: ".gitkeep".to_string(),
+            change_type: pb::FileChangeType::Added,
+            ..Default::default()
+        };
+
+        let diff_built = build_diff_from_tutorial(&modified);
+        assert_eq!(diff_built.hunk_count, 1);
+        let diff_df = diff_built.file.expect("tutorial diff");
+        assert_eq!(diff_df.status(), DiffFileStatus::Modified);
+        assert_eq!(diff_df.language(), "rust");
+
+        struct ExcerptCase<'a> {
+            name: &'a str,
+            file: &'a TutorialFile,
+            start: i32,
+            end: i32,
+            want_line_numbers: &'a [usize],
+            want_empty: bool,
+        }
+        let excerpt_cases = [
+            ExcerptCase {
+                name: "modified inclusive middle slice preserves 1-based numbers",
+                file: &modified,
+                start: 2,
+                end: 3,
+                want_line_numbers: &[2, 3],
+                want_empty: false,
+            },
+            ExcerptCase {
+                name: "deleted file slice uses before_content",
+                file: &deleted,
+                start: 2,
+                end: 3,
+                want_line_numbers: &[2, 3],
+                want_empty: false,
+            },
+            ExcerptCase {
+                name: "zero bounds defaults to full range",
+                file: &deleted,
+                start: 0,
+                end: 0,
+                want_line_numbers: &[1, 2, 3],
+                want_empty: false,
+            },
+            ExcerptCase {
+                name: "out-of-range start clamps cleanly to final line",
+                file: &deleted,
+                start: 99,
+                end: 120,
+                want_line_numbers: &[3],
+                want_empty: false,
+            },
+            ExcerptCase {
+                name: "empty file returns None for excerpt",
+                file: &empty,
+                start: 1,
+                end: 5,
+                want_line_numbers: &[],
+                want_empty: true,
+            },
+        ];
+        for case in excerpt_cases {
+            let got = build_excerpt_file_for_tutorial(case.file, case.start, case.end);
+            if case.want_empty {
+                assert!(got.is_none(), "case '{}'", case.name);
+            } else {
+                let df = got.unwrap_or_else(|| panic!("case '{}' expected excerpt", case.name));
+                assert_eq!(
+                    df.status(),
+                    DiffFileStatus::Unchanged,
+                    "case '{}'",
+                    case.name
+                );
+                let line_nums: Vec<usize> = df.source_lines().map(|(pos, _)| pos.line()).collect();
+                assert_eq!(line_nums, case.want_line_numbers, "case '{}'", case.name);
+            }
+        }
+
+        let full_deleted = build_full_file_for_tutorial(&deleted).expect("full deleted");
+        assert_eq!(full_deleted.source_lines().count(), 3);
+        let full_empty = build_full_file_for_tutorial(&empty).expect("full empty");
+        assert_eq!(full_empty.source_lines().count(), 0);
+
+        struct SnippetCase<'a> {
+            name: &'a str,
+            file: &'a TutorialFile,
+            side: pb::CommentSide,
+            start: i32,
+            end: i32,
+            want: &'a str,
+        }
+        let snippet_cases = [
+            SnippetCase {
+                name: "before side reads before_content",
+                file: &modified,
+                side: pb::CommentSide::Before,
+                start: 2,
+                end: 2,
+                want: "fn b() {}",
+            },
+            SnippetCase {
+                name: "after side reads after_content range",
+                file: &modified,
+                side: pb::CommentSide::After,
+                start: 2,
+                end: 3,
+                want: "fn b2() {}\nfn c() {}",
+            },
+            SnippetCase {
+                name: "file side on deleted uses before_content",
+                file: &deleted,
+                side: pb::CommentSide::File,
+                start: 1,
+                end: 2,
+                want: "line1\nline2",
+            },
+            SnippetCase {
+                name: "non-positive start returns empty snippet",
+                file: &modified,
+                side: pb::CommentSide::File,
+                start: 0,
+                end: 2,
+                want: "",
+            },
+        ];
+        for case in snippet_cases {
+            let got = extract_tutorial_code_snippet(case.file, case.side, case.start, case.end);
+            assert_eq!(got, case.want, "case '{}'", case.name);
+        }
     }
 }

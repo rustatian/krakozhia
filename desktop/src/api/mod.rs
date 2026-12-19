@@ -1,6 +1,7 @@
 pub mod client;
 pub mod error;
 pub mod reviews;
+pub mod tutorials;
 pub mod url;
 
 pub use client::{
@@ -19,5 +20,14 @@ pub use reviews::{
     ReviewRevisionInfo, ReviewStreamEvent, ReviewStreamItem, ReviewSummary, ReviewTestEntry,
     StartReviewAuditParams, SubmitFixPlanParams, SyncBranchResult, can_interact_with_fix_queue,
     is_actionable_finding, is_blocking_audit_status, is_terminal_audit_status, relative_time_label,
+};
+pub use tutorials::{
+    CreateTutorialCommentInput, ListTutorialsFilter, TutorialArchiveDownload, TutorialCallout,
+    TutorialCheck, TutorialComment, TutorialCommentThread, TutorialComparisonCard,
+    TutorialDetailData, TutorialEventDelta, TutorialEventSubscription, TutorialExplorer,
+    TutorialExplorerItem, TutorialFile, TutorialFileMeta, TutorialInitialState, TutorialNote,
+    TutorialOmittedItem, TutorialRecord, TutorialScope, TutorialScopeItem, TutorialSection,
+    TutorialSourceGroup, TutorialSourceLink, TutorialStep, TutorialStreamItem, TutorialSummaryItem,
+    TutorialVisual, is_active_tutorial_status,
 };
 pub use url::{NormalizedTarget, normalize_grpc_url};
