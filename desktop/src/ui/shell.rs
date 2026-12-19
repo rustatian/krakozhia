@@ -43,6 +43,10 @@ use super::review::{
 use super::settings_view::{SettingsEvent, SettingsView};
 use super::status_bar::{ReviewBarMetrics, StatusBarHandlers, StatusBarProps, render_status_bar};
 use super::titlebar::{TitlebarHandlers, TitlebarProps, render_titlebar};
+use super::tutorial::{
+    TutorialBarMetrics, TutorialDetailEvent, TutorialDetailView, TutorialsInboxEvent,
+    TutorialsInboxView, parse_tutorial_notification_tag,
+};
 
 const DEFAULT_META_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_META_RETRY_BACKOFF: Duration = Duration::from_secs(10);
@@ -80,6 +84,9 @@ pub struct AppShell {
     pub(crate) reviews_inbox: Entity<ReviewsInboxView>,
     pub(crate) review_detail: Option<Entity<ReviewDetailView>>,
     review_detail_sub: Option<Subscription>,
+    pub(crate) tutorials_inbox: Entity<TutorialsInboxView>,
+    pub(crate) tutorial_detail: Option<Entity<TutorialDetailView>>,
+    tutorial_detail_sub: Option<Subscription>,
     window_handle: gpui::AnyWindowHandle,
     search_open: bool,
     pub(crate) focus_handle: FocusHandle,
@@ -171,6 +178,7 @@ impl AppShell {
             cx.new(|cx| SettingsView::new(&settings, &settings_path, false, window, cx));
         let command_search = cx.new(|cx| CommandSearch::new(window, cx));
         let reviews_inbox = cx.new(|cx| ReviewsInboxView::new(false, window, cx));
+        let tutorials_inbox = cx.new(|cx| TutorialsInboxView::new(false, window, cx));
 
         let settings_sub = cx.subscribe_in(
             &settings_view,
@@ -225,6 +233,16 @@ impl AppShell {
             },
         );
 
+        let tutorials_sub = cx.subscribe_in(
+            &tutorials_inbox,
+            window,
+            |this, _, event: &TutorialsInboxEvent, window, cx| match event {
+                TutorialsInboxEvent::OpenTutorial { id } => {
+                    this.navigate(AppRoute::TutorialDetail { id: id.clone() }, window, cx);
+                }
+            },
+        );
+
         let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
             if this.settings.theme == ThemePreference::System {
                 if let Err(err) = apply_theme(ThemePreference::System, Some(window), cx) {
@@ -237,10 +255,19 @@ impl AppShell {
         let notif_shell = cx.entity().downgrade();
         let notif_window = window.window_handle();
         cx.on_system_notification_response(move |resp, cx| {
-            if let Some(review_id) = parse_review_notification_tag(resp.tag.as_ref()) {
-                let route = AppRoute::ReviewDetail {
+            let tag = resp.tag.as_ref();
+            let route = parse_review_notification_tag(tag)
+                .map(|review_id| AppRoute::ReviewDetail {
                     id: review_id.to_string(),
-                };
+                })
+                .or_else(|| {
+                    parse_tutorial_notification_tag(tag).map(|tutorial_id| {
+                        AppRoute::TutorialDetail {
+                            id: tutorial_id.to_string(),
+                        }
+                    })
+                });
+            if let Some(route) = route {
                 let _ = notif_window.update(cx, |_, window, cx| {
                     cx.activate(true);
                     window.activate_window();
@@ -270,6 +297,9 @@ impl AppShell {
             reviews_inbox,
             review_detail: None,
             review_detail_sub: None,
+            tutorials_inbox,
+            tutorial_detail: None,
+            tutorial_detail_sub: None,
             window_handle: window.window_handle(),
             search_open: false,
             focus_handle: cx.focus_handle(),
@@ -278,6 +308,7 @@ impl AppShell {
                 settings_sub,
                 search_sub,
                 reviews_sub,
+                tutorials_sub,
                 appearance_sub,
             ],
         };
@@ -397,7 +428,16 @@ impl AppShell {
             }
             inbox.reset_for_connection(true, cx);
         });
+        self.tutorials_inbox.update(cx, |inbox, cx| {
+            if endpoint_changed {
+                inbox.clear_project_filter(window, cx);
+            }
+            inbox.reset_for_connection(true, cx);
+        });
         if let Some(detail) = &self.review_detail {
+            detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
+        }
+        if let Some(detail) = &self.tutorial_detail {
             detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
         }
         self.workspace_store
@@ -420,7 +460,12 @@ impl AppShell {
             .update(cx, |search, cx| search.clear(window, cx));
         self.reviews_inbox
             .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
+        self.tutorials_inbox
+            .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
         if let Some(detail) = &self.review_detail {
+            detail.update(cx, |view, cx| view.reset_for_connection(false, window, cx));
+        }
+        if let Some(detail) = &self.tutorial_detail {
             detail.update(cx, |view, cx| view.reset_for_connection(false, window, cx));
         }
         cx.notify();
@@ -466,34 +511,142 @@ impl AppShell {
         self.review_detail_sub = Some(sub);
     }
 
-    fn focus_active_view(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.route, AppRoute::ReviewDetail { .. })
-            && let Some(detail) = &self.review_detail
-        {
-            detail.read(cx).focus_handle(cx).focus(window, cx);
-        } else {
-            self.focus_handle.focus(window, cx);
+    fn ensure_tutorial_detail(
+        &mut self,
+        tutorial_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_tutorial = self
+            .tutorial_detail
+            .as_ref()
+            .is_some_and(|d| d.read(cx).tutorial_id() == tutorial_id);
+        if same_tutorial {
+            return;
         }
+        let connected = self.has_configured_client();
+        let id = tutorial_id.to_string();
+        let detail = cx.new(|cx| TutorialDetailView::new(id, connected, window, cx));
+        let sub = cx.subscribe_in(
+            &detail,
+            window,
+            |this, _, event: &TutorialDetailEvent, window, cx| match event {
+                TutorialDetailEvent::OpenReview {
+                    id,
+                    file_path,
+                    line,
+                } => {
+                    this.navigate_to_review_with_jump(
+                        id.clone(),
+                        file_path.clone(),
+                        *line,
+                        window,
+                        cx,
+                    );
+                }
+                TutorialDetailEvent::Deleted => {
+                    this.tutorial_detail_sub = None;
+                    this.tutorial_detail = None;
+                    this.apply_navigation(AppRoute::Tutorials, NavTransition::History, window, cx);
+                }
+            },
+        );
+        self.tutorial_detail = Some(detail);
+        self.tutorial_detail_sub = Some(sub);
     }
 
-    fn confirm_leave_review_then(
+    fn navigate_to_review_with_jump(
+        &mut self,
+        review_id: String,
+        file_path: Option<String>,
+        line: Option<i32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_leave_unsaved_then(window, cx, move |this, window, cx| {
+            let route = AppRoute::ReviewDetail {
+                id: review_id.clone(),
+            };
+            let closed_dialogs = if this.route != route {
+                this.apply_navigation(route, NavTransition::Record, window, cx)
+            } else {
+                this.ensure_review_detail(&review_id, window, cx);
+                false
+            };
+            if let (Some(path), Some(detail)) = (&file_path, &this.review_detail) {
+                let target_line = line.unwrap_or(1).max(1);
+                detail.update(cx, |view, cx| {
+                    view.queue_external_file_jump(path.clone(), target_line, window, cx);
+                });
+            }
+            closed_dialogs
+        });
+    }
+
+    fn focus_active_view(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.route {
+            AppRoute::ReviewDetail { .. } => {
+                if let Some(detail) = &self.review_detail {
+                    detail.read(cx).focus_handle(cx).focus(window, cx);
+                    return;
+                }
+            }
+            AppRoute::TutorialDetail { .. } => {
+                if let Some(detail) = &self.tutorial_detail {
+                    detail.read(cx).focus_handle(cx).focus(window, cx);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.focus_handle.focus(window, cx);
+    }
+
+    fn confirm_leave_unsaved_then(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         on_proceed: impl Fn(&mut Self, &mut Window, &mut Context<Self>) -> bool + Clone + 'static,
     ) {
-        if matches!(self.route, AppRoute::ReviewDetail { .. })
-            && let Some(detail) = &self.review_detail
-            && detail.read(cx).has_unsent_drafts(cx)
-        {
+        struct DraftPrompt {
+            title: &'static str,
+            description: &'static str,
+        }
+
+        let prompt = match &self.route {
+            AppRoute::ReviewDetail { .. }
+                if self
+                    .review_detail
+                    .as_ref()
+                    .is_some_and(|d| d.read(cx).has_unsent_drafts(cx)) =>
+            {
+                Some(DraftPrompt {
+                    title: "Discard unsent review drafts?",
+                    description: "Leaving this review discards unsent comment or question drafts.",
+                })
+            }
+            AppRoute::TutorialDetail { .. }
+                if self
+                    .tutorial_detail
+                    .as_ref()
+                    .is_some_and(|d| d.read(cx).has_unsent_drafts(cx)) =>
+            {
+                Some(DraftPrompt {
+                    title: "Discard unsent tutorial drafts?",
+                    description: "Leaving this tutorial discards unsent question or reply drafts.",
+                })
+            }
+            _ => None,
+        };
+        if let Some(prompt) = prompt {
             let weak: WeakEntity<Self> = cx.entity().downgrade();
             window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
                 let weak = weak.clone();
                 let on_proceed = on_proceed.clone();
                 alert
                     .confirm()
-                    .title("Discard unsent review drafts?")
-                    .description("Leaving this review discards unsent comment or question drafts.")
+                    .title(prompt.title)
+                    .description(prompt.description)
                     .ok_text("Discard and leave")
                     .ok_variant(ButtonVariant::Danger)
                     .cancel_text("Stay")
@@ -510,23 +663,23 @@ impl AppShell {
         let _ = on_proceed(self, window, cx);
     }
 
-    /// Switches the active view route, confirming before discarding unsent review drafts.
+    /// Switches the active view route, confirming before discarding unsent review or tutorial drafts.
     pub fn navigate(&mut self, route: AppRoute, window: &mut Window, cx: &mut Context<Self>) {
         if self.route == route {
             self.close_command_search(window, cx);
             return;
         }
-        self.confirm_leave_review_then(window, cx, move |this, window, cx| {
+        self.confirm_leave_unsaved_then(window, cx, move |this, window, cx| {
             this.navigate_confirmed(route.clone(), window, cx)
         });
     }
 
-    /// Steps backward in navigation history, prompting before discarding unsent review drafts.
+    /// Steps backward in navigation history, prompting before discarding unsent review or tutorial drafts.
     pub fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.nav_history.can_back() {
             return;
         }
-        self.confirm_leave_review_then(window, cx, |this, window, cx| {
+        self.confirm_leave_unsaved_then(window, cx, |this, window, cx| {
             let Some(target) = this.nav_history.go_back(this.route.clone()) else {
                 return false;
             };
@@ -534,12 +687,12 @@ impl AppShell {
         });
     }
 
-    /// Steps forward in navigation history, prompting before discarding unsent review drafts.
+    /// Steps forward in navigation history, prompting before discarding unsent review or tutorial drafts.
     pub fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.nav_history.can_forward() {
             return;
         }
-        self.confirm_leave_review_then(window, cx, |this, window, cx| {
+        self.confirm_leave_unsaved_then(window, cx, |this, window, cx| {
             let Some(target) = this.nav_history.go_forward(this.route.clone()) else {
                 return false;
             };
@@ -572,9 +725,11 @@ impl AppShell {
         if transition == NavTransition::Record && self.route != route {
             self.nav_history.push(self.route.clone());
         }
-        let leaving_detail = matches!(self.route, AppRoute::ReviewDetail { .. })
-            && self.route != route
-            && self.review_detail.is_some();
+        let leaving_detail = self.route != route
+            && ((matches!(self.route, AppRoute::ReviewDetail { .. })
+                && self.review_detail.is_some())
+                || (matches!(self.route, AppRoute::TutorialDetail { .. })
+                    && self.tutorial_detail.is_some()));
         self.close_command_search(window, cx);
         let closed_dialogs = leaving_detail && window.has_active_dialog(cx);
         if closed_dialogs {
@@ -583,19 +738,40 @@ impl AppShell {
         let connected = self.has_configured_client();
         match &route {
             AppRoute::ReviewDetail { id } => {
+                self.tutorial_detail_sub = None;
+                self.tutorial_detail = None;
                 self.ensure_review_detail(id, window, cx);
             }
             AppRoute::Reviews => {
                 self.review_detail_sub = None;
                 self.review_detail = None;
+                self.tutorial_detail_sub = None;
+                self.tutorial_detail = None;
                 self.reviews_inbox.update(cx, |inbox, cx| {
                     inbox.set_connected(connected, cx);
                     inbox.reload(cx);
                 });
             }
+            AppRoute::TutorialDetail { id } => {
+                self.review_detail_sub = None;
+                self.review_detail = None;
+                self.ensure_tutorial_detail(id, window, cx);
+            }
+            AppRoute::Tutorials => {
+                self.review_detail_sub = None;
+                self.review_detail = None;
+                self.tutorial_detail_sub = None;
+                self.tutorial_detail = None;
+                self.tutorials_inbox.update(cx, |inbox, cx| {
+                    inbox.set_connected(connected, cx);
+                    inbox.refresh_active_view(cx);
+                });
+            }
             _ => {
                 self.review_detail_sub = None;
                 self.review_detail = None;
+                self.tutorial_detail_sub = None;
+                self.tutorial_detail = None;
             }
         }
         self.route = route;
@@ -662,7 +838,12 @@ impl AppShell {
             .update(cx, |store, cx| store.disconnect(cx));
         self.reviews_inbox
             .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
+        self.tutorials_inbox
+            .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
         if let Some(detail) = &self.review_detail {
+            detail.update(cx, |view, cx| view.disconnect_for_connection(cx));
+        }
+        if let Some(detail) = &self.tutorial_detail {
             detail.update(cx, |view, cx| view.disconnect_for_connection(cx));
         }
     }
@@ -682,7 +863,14 @@ impl AppShell {
         self.connection_state = ConnectionState::Connecting;
         self.reviews_inbox
             .update(cx, |inbox, cx| inbox.reset_for_connection(true, cx));
-        if self.review_detail.is_some() {
+        self.tutorials_inbox
+            .update(cx, |inbox, cx| inbox.reset_for_connection(true, cx));
+        if self.review_detail.is_some() || self.tutorial_detail.is_some() {
+            struct ActiveDetailViews {
+                review: Option<Entity<ReviewDetailView>>,
+                tutorial: Option<Entity<TutorialDetailView>>,
+            }
+
             let window_handle = self.window_handle;
             let shell_weak = cx.entity().downgrade();
             cx.defer(move |cx| {
@@ -692,12 +880,19 @@ impl AppShell {
                 if !connected {
                     return;
                 }
-                let Ok(Some(detail)) = shell_weak.read_with(cx, |s, _| s.review_detail.clone())
-                else {
+                let Ok(details) = shell_weak.read_with(cx, |s, _| ActiveDetailViews {
+                    review: s.review_detail.clone(),
+                    tutorial: s.tutorial_detail.clone(),
+                }) else {
                     return;
                 };
                 let _ = window_handle.update(cx, |_, window, cx| {
-                    detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
+                    if let Some(detail) = details.review {
+                        detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
+                    }
+                    if let Some(detail) = details.tutorial {
+                        detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
+                    }
                 });
             });
         }
@@ -732,6 +927,10 @@ impl AppShell {
                             this.meta_task = None;
                             if matches!(this.route, AppRoute::Reviews) {
                                 this.reviews_inbox.update(cx, |inbox, cx| {
+                                    inbox.reload_if_needed_on_recovery(cx);
+                                });
+                            } else if matches!(this.route, AppRoute::Tutorials) {
+                                this.tutorials_inbox.update(cx, |inbox, cx| {
                                     inbox.reload_if_needed_on_recovery(cx);
                                 });
                             }
@@ -993,7 +1192,11 @@ impl AppShell {
                 .as_ref()
                 .and_then(|detail| detail.read(cx).review_title())
                 .or_else(|| workspace.review_title(id)),
-            AppRoute::TutorialDetail { id } => workspace.tutorial_title(id),
+            AppRoute::TutorialDetail { id } => self
+                .tutorial_detail
+                .as_ref()
+                .and_then(|detail| detail.read(cx).tutorial_title())
+                .or_else(|| workspace.tutorial_title(id)),
             _ => None,
         }
     }
@@ -1020,6 +1223,33 @@ impl AppShell {
                         file_count: summary.file_count.max(0) as usize,
                         added_lines: summary.added_lines,
                         deleted_lines: summary.deleted_lines,
+                    })
+            })
+    }
+
+    fn active_tutorial_metrics(
+        &self,
+        workspace: &WorkspaceState,
+        cx: &gpui::App,
+    ) -> Option<TutorialBarMetrics> {
+        let AppRoute::TutorialDetail { id } = &self.route else {
+            return None;
+        };
+        self.tutorial_detail
+            .as_ref()
+            .and_then(|detail| detail.read(cx).bar_metrics())
+            .or_else(|| {
+                workspace
+                    .tutorials
+                    .iter()
+                    .find(|t| &t.id == id)
+                    .map(|summary| TutorialBarMetrics {
+                        project: summary.project.clone(),
+                        step_label: "Overview".to_string(),
+                        completed_steps: summary.completed_step_count.max(0) as usize,
+                        total_steps: summary.step_count.max(0) as usize,
+                        mode_label: "Guided",
+                        build_mode: false,
                     })
             })
     }
@@ -1090,20 +1320,20 @@ impl AppShell {
                     )
                 }
             }
-            AppRoute::Tutorials => phase_placeholder(
-                "Learn the PR Tutorials",
-                "Guided PR walkthroughs and interactive codebase tours.",
-                "Select a tutorial or open a krakozhia://tutorials/<id> link.",
-                "Phase 5",
-                palette,
-            ),
-            AppRoute::TutorialDetail { id } => phase_placeholder(
-                &format!("Tutorial {id}"),
-                "Step-by-step guided code excerpts and Q&A.",
-                &format!("Target tutorial ID: {id}"),
-                "Phase 5",
-                palette,
-            ),
+            AppRoute::Tutorials => self.tutorials_inbox.clone().into_any_element(),
+            AppRoute::TutorialDetail { id } => {
+                if let Some(detail) = &self.tutorial_detail {
+                    detail.clone().into_any_element()
+                } else {
+                    phase_placeholder(
+                        &format!("Tutorial {id}"),
+                        "Loading tutorial workbench...",
+                        &format!("Target tutorial ID: {id}"),
+                        "Loading",
+                        palette,
+                    )
+                }
+            }
             AppRoute::Document { id } => phase_placeholder(
                 &format!("Document: {id}"),
                 "Revisioned Markdown viewer with Merman diagrams and linked records.",
@@ -1182,6 +1412,7 @@ impl Render for AppShell {
             let workspace = &self.workspace_store.read(cx).state;
             let detail_title = self.detail_title(workspace, cx);
             let active_review_metrics = self.active_review_metrics(workspace, cx);
+            let active_tutorial_metrics = self.active_tutorial_metrics(workspace, cx);
 
             let on_navigate: NavigateHandler = {
                 let shell = shell_weak.clone();
@@ -1277,6 +1508,7 @@ impl Render for AppShell {
                     connection_state: &self.connection_state,
                     workspace,
                     active_review_metrics,
+                    active_tutorial_metrics,
                     palette,
                 },
                 StatusBarHandlers {
@@ -1297,7 +1529,10 @@ impl Render for AppShell {
 
         let content = self.render_content(palette, cx);
         let workspace_body = match &self.route {
-            AppRoute::Reviews | AppRoute::ReviewDetail { .. } => div()
+            AppRoute::Reviews
+            | AppRoute::ReviewDetail { .. }
+            | AppRoute::Tutorials
+            | AppRoute::TutorialDetail { .. } => div()
                 .id("krakozhia-workspace-fixed")
                 .flex_1()
                 .h_full()

@@ -5,6 +5,8 @@ pub mod inbox;
 pub mod overview;
 pub mod step;
 pub mod visuals;
+#[cfg(test)]
+mod workbench_tests;
 
 pub use detail::TutorialDetailView;
 pub use inbox::{TutorialStatusFilter, TutorialsInboxEvent, TutorialsInboxView};

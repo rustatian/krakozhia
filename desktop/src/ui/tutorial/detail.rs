@@ -25,6 +25,10 @@ use crate::api::{
 use crate::pb;
 use crate::state::BoundedLru;
 use crate::theme::GruvboxPalette;
+use crate::ui::actions::{
+    NextTutorialStep, PrevTutorialStep, TUTORIAL_DETAIL_CONTEXT, ToggleBuildMode, TutorialModeDiff,
+    TutorialModeFull, TutorialModeGuided,
+};
 use crate::ui::diff_builder::{
     build_diff_from_tutorial, build_excerpt_file_for_tutorial, build_full_file_for_tutorial,
     extract_tutorial_code_snippet,
@@ -86,7 +90,7 @@ pub(super) struct TutorialThreadComposerEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum WatchStreamState {
+pub(super) enum WatchStreamState {
     Connecting,
     Connected,
     Reconnecting(String),
@@ -186,7 +190,7 @@ pub struct TutorialDetailView {
     action_task: Option<Task<()>>,
     archive_task: Option<Task<()>>,
     debounced_refresh_task: Option<Task<()>>,
-    step_files_cache: BoundedLru<StepFileCacheKey, Vec<TutorialFile>>,
+    pub(super) step_files_cache: BoundedLru<StepFileCacheKey, Vec<TutorialFile>>,
     step_files_tasks: HashMap<StepFileCacheKey, Task<()>>,
     step_files_errors: HashMap<StepFileCacheKey, String>,
     pub(super) selected_file_path: Option<String>,
@@ -211,7 +215,7 @@ pub struct TutorialDetailView {
     pub(super) worker_status: pb::WorkerPresenceStatus,
     pub(super) workers: i32,
     pub(super) replying_comment_id: i64,
-    watch_stream_state: WatchStreamState,
+    pub(super) watch_stream_state: WatchStreamState,
     stream_had_initial_state: bool,
     stream_interrupted: bool,
     watch_subscription: Option<TutorialEventSubscription>,
@@ -381,6 +385,11 @@ impl TutorialDetailView {
         &self.tutorial_id
     }
 
+    /// Returns the loaded tutorial title for window breadcrumbs when available.
+    pub fn tutorial_title(&self) -> Option<&str> {
+        self.detail.as_ref().map(|d| d.tutorial.title.as_str())
+    }
+
     pub fn selection(&self) -> TutorialSelection {
         self.selection
     }
@@ -520,6 +529,25 @@ impl TutorialDetailView {
             self.watch_stream_state = WatchStreamState::Reconnecting("disconnected".to_string());
             cx.notify();
         }
+    }
+
+    /// Drops the live stream and clears active requests when a connection attempt fails.
+    pub fn disconnect_for_connection(&mut self, cx: &mut Context<Self>) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.load_task = None;
+        self.action_task = None;
+        self.archive_task = None;
+        self.debounced_refresh_task = None;
+        self.step_files_tasks.clear();
+        self.watch_subscription = None;
+        self.watch_pump_task = None;
+        self.connected = false;
+        self.loading = false;
+        self.busy = false;
+        self.downloading_archive = false;
+        self.stream_interrupted = true;
+        self.watch_stream_state = WatchStreamState::Reconnecting("disconnected".to_string());
+        cx.notify();
     }
 
     /// Restarts the per-tutorial `WatchTutorialEvents` gRPC subscription cleanly.
@@ -2152,7 +2180,26 @@ impl Render for TutorialDetailView {
 
             return v_flex()
                 .id("tut-detail-root")
+                .key_context(TUTORIAL_DETAIL_CONTEXT)
                 .track_focus(&self.focus_handle)
+                .on_action(cx.listener(|this, _: &PrevTutorialStep, window, cx| {
+                    this.step_prev(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &NextTutorialStep, window, cx| {
+                    this.step_next(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &ToggleBuildMode, _, cx| {
+                    this.toggle_build_mode(cx);
+                }))
+                .on_action(cx.listener(|this, _: &TutorialModeGuided, window, cx| {
+                    this.set_code_mode(TutorialCodeMode::Guided, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &TutorialModeDiff, window, cx| {
+                    this.set_code_mode(TutorialCodeMode::Diff, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &TutorialModeFull, window, cx| {
+                    this.set_code_mode(TutorialCodeMode::Full, window, cx);
+                }))
                 .size_full()
                 .min_h_0()
                 .overflow_hidden()

@@ -22,6 +22,12 @@ actions!(
         MoveSelectionDown,
         ConfirmSelection,
         FocusFileFilter,
+        PrevTutorialStep,
+        NextTutorialStep,
+        ToggleBuildMode,
+        TutorialModeGuided,
+        TutorialModeDiff,
+        TutorialModeFull,
     ]
 );
 
@@ -31,8 +37,10 @@ pub const SHELL_CONTEXT: &str = "Shell";
 pub const SEARCH_CONTEXT: &str = "CommandSearch";
 /// Key context attached to the Review Detail workbench container.
 pub const REVIEW_DETAIL_CONTEXT: &str = "ReviewDetail";
+/// Key context attached to the Tutorial Detail workbench container.
+pub const TUTORIAL_DETAIL_CONTEXT: &str = "TutorialDetail";
 
-/// Registers desktop keyboard shortcuts, isolating `[` and `/` from text inputs.
+/// Registers desktop keyboard shortcuts, isolating `[` and `/` and tutorial hotkeys from text inputs.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-b", ToggleRail, Some(SHELL_CONTEXT)),
@@ -40,6 +48,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-[", NavigateBack, Some(SHELL_CONTEXT)),
         KeyBinding::new("cmd-]", NavigateForward, Some(SHELL_CONTEXT)),
         KeyBinding::new("/", FocusFileFilter, Some("ReviewDetail && !Input")),
+        KeyBinding::new("p", PrevTutorialStep, Some("TutorialDetail && !Input")),
+        KeyBinding::new("n", NextTutorialStep, Some("TutorialDetail && !Input")),
+        KeyBinding::new("b", ToggleBuildMode, Some("TutorialDetail && !Input")),
+        KeyBinding::new("1", TutorialModeGuided, Some("TutorialDetail && !Input")),
+        KeyBinding::new("2", TutorialModeDiff, Some("TutorialDetail && !Input")),
+        KeyBinding::new("3", TutorialModeFull, Some("TutorialDetail && !Input")),
         KeyBinding::new("cmd-k", OpenCommandSearch, Some(SHELL_CONTEXT)),
         KeyBinding::new("cmd-,", OpenSettings, Some(SHELL_CONTEXT)),
         KeyBinding::new("cmd-q", QuitApp, Some(SHELL_CONTEXT)),

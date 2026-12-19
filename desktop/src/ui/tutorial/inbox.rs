@@ -178,14 +178,14 @@ fn project_workspace_tutorials(
 
 /// Interactive Learn the PR tutorials inbox bound to live `WorkspaceStore` state with gRPC fallback.
 pub struct TutorialsInboxView {
-    project_filter: String,
+    pub(super) project_filter: String,
     project_filter_input: Entity<InputState>,
-    status_filter: TutorialStatusFilter,
-    tutorials: Vec<TutorialSummaryItem>,
+    pub(super) status_filter: TutorialStatusFilter,
+    pub(super) tutorials: Vec<TutorialSummaryItem>,
     known_projects: BTreeSet<String>,
-    loading: bool,
-    error: Option<String>,
-    busy: bool,
+    pub(super) loading: bool,
+    pub(super) error: Option<String>,
+    pub(super) busy: bool,
     connected: bool,
     workspace_store: Option<Entity<WorkspaceStore>>,
     last_workspace_tutorials: Vec<WorkspaceTutorialItem>,
@@ -304,7 +304,8 @@ impl TutorialsInboxView {
         true
     }
 
-    fn refresh_active_view(&mut self, cx: &mut Context<Self>) {
+    /// Refreshes visible tutorials from `WorkspaceStore` when eligible, or reloads via gRPC otherwise.
+    pub fn refresh_active_view(&mut self, cx: &mut Context<Self>) {
         if self.try_project_from_workspace(cx) {
             cx.notify();
         } else {

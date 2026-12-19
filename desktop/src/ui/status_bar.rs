@@ -18,6 +18,7 @@ use crate::theme::{GruvboxPalette, MONO_FONT, ToneStyle};
 
 use super::UrlHandler;
 use super::rail::{NavigateHandler, ToggleHandler};
+use super::tutorial::TutorialBarMetrics;
 
 /// Contextual diff metrics displayed on the right side of the status bar when viewing a review.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub struct StatusBarProps<'a> {
     pub connection_state: &'a ConnectionState,
     pub workspace: &'a WorkspaceState,
     pub active_review_metrics: Option<ReviewBarMetrics>,
+    pub active_tutorial_metrics: Option<TutorialBarMetrics>,
     pub palette: GruvboxPalette,
 }
 
@@ -400,8 +402,12 @@ pub fn render_status_bar(props: StatusBarProps<'_>, handlers: StatusBarHandlers)
             )
         });
 
-    let context_metrics = match (props.route, &props.active_review_metrics) {
-        (AppRoute::ReviewDetail { .. }, Some(metrics)) => format!(
+    let context_metrics = match (
+        props.route,
+        &props.active_review_metrics,
+        &props.active_tutorial_metrics,
+    ) {
+        (AppRoute::ReviewDetail { .. }, Some(metrics), _) => format!(
             "{} · rev {} · {} files · +{} -{}",
             metrics.project,
             metrics.revision,
@@ -409,6 +415,18 @@ pub fn render_status_bar(props: StatusBarProps<'_>, handlers: StatusBarHandlers)
             metrics.added_lines,
             metrics.deleted_lines
         ),
+        (AppRoute::TutorialDetail { .. }, _, Some(metrics)) => {
+            let build_suffix = if metrics.build_mode { " · Build" } else { "" };
+            format!(
+                "{} · {} · {}/{} done · {}{}",
+                metrics.project,
+                metrics.step_label,
+                metrics.completed_steps,
+                metrics.total_steps,
+                metrics.mode_label,
+                build_suffix
+            )
+        }
         _ => match &workspace.stats {
             Some(stats) => format!(
                 "{} docs · {} notes · {} rules · {} rev",
