@@ -12,9 +12,11 @@ use krakozhia_desktop::api::{
 };
 use krakozhia_desktop::pb::knowledge_service_server::{KnowledgeService, KnowledgeServiceServer};
 use krakozhia_desktop::pb::ops_service_server::{OpsService, OpsServiceServer};
+use krakozhia_desktop::pb::workspace_service_server::{WorkspaceService, WorkspaceServiceServer};
 use krakozhia_desktop::pb::{
     GetMetaRequest, GetMetaResponse, SearchHit, SearchRequest, SearchResponse, StoreStats,
-    WatchJobsRequest, WatchJobsResponse,
+    WatchJobsRequest, WatchJobsResponse, WatchWorkspaceRequest, WatchWorkspaceResponse,
+    WorkspaceHealth, WorkspaceSnapshot, watch_workspace_response,
 };
 use krakozhia_desktop::state::{AppRoute, DesktopSettings};
 use krakozhia_desktop::theme::{ThemePreference, apply_theme, register_bundled_fonts};
@@ -148,6 +150,47 @@ impl KnowledgeService for MockKnowledgeService {
     }
 }
 
+struct MockWorkspaceService {
+    shutdown: watch::Receiver<bool>,
+}
+
+#[tonic::async_trait]
+impl WorkspaceService for MockWorkspaceService {
+    async fn watch_workspace(
+        &self,
+        request: Request<WatchWorkspaceRequest>,
+    ) -> Result<Response<BoxStream<WatchWorkspaceResponse>>, Status> {
+        require_bearer(&request)?;
+        let mut shutdown = self.shutdown.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(WatchWorkspaceResponse {
+                    payload: Some(watch_workspace_response::Payload::Snapshot(
+                        WorkspaceSnapshot {
+                            seq: 1,
+                            health: Some(WorkspaceHealth {
+                                version: "0.9.0-test".to_string(),
+                                database_status: "ok".to_string(),
+                                inference_status: "ok".to_string(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    )),
+                }))
+                .await;
+            tokio::select! {
+                _ = tx.closed() => {}
+                _ = shutdown.wait_for(|&stopped| stopped) => {}
+            }
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        )))
+    }
+}
+
 struct MockGrpcServer {
     grpc_url: String,
     shutdown_tx: watch::Sender<bool>,
@@ -183,10 +226,17 @@ impl MockGrpcServer {
                     .accept_compressed(CompressionEncoding::Gzip)
                     .send_compressed(CompressionEncoding::Gzip);
 
+                let ws_svc = WorkspaceServiceServer::new(MockWorkspaceService {
+                    shutdown: shutdown_rx.clone(),
+                })
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip);
+
                 let mut server_shutdown = shutdown_rx;
                 tonic::transport::Server::builder()
                     .add_service(ops_svc)
                     .add_service(kb_svc)
+                    .add_service(ws_svc)
                     .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                         let _ = server_shutdown.wait_for(|&stopped| stopped).await;
                     })

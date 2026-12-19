@@ -2,6 +2,7 @@ use gpui::{AppContext as _, QuitMode, WindowBounds, WindowOptions, px, size};
 use gpui_component::WindowExt as _;
 use gpui_component::notification::{Notification, NotificationType};
 use krakozhia_desktop::api::GrpcClient;
+use krakozhia_desktop::assets::DesktopAssets;
 use krakozhia_desktop::state::{DesktopSettings, default_settings_path};
 use krakozhia_desktop::theme::{apply_theme, register_bundled_fonts};
 use krakozhia_desktop::ui::{AppShell, bind_keys, install_menus};
@@ -33,7 +34,7 @@ fn main() -> anyhow::Result<()> {
 
     let (url_tx, url_rx) = async_channel::unbounded::<String>();
     let app = gpui_platform::application()
-        .with_assets(gpui_kit_assets::Assets)
+        .with_assets(DesktopAssets)
         .with_quit_mode(QuitMode::LastWindowClosed);
     app.on_open_urls(move |urls| {
         for raw_url in urls {
@@ -59,7 +60,13 @@ fn main() -> anyhow::Result<()> {
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(820.)), cx)),
             window_min_size: Some(size(px(900.), px(620.))),
-            ..gpui_component::TitleBar::window_options()
+            titlebar: Some(gpui::TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: Some(gpui::point(px(12.), px(12.))),
+            }),
+            app_owns_titlebar_drag: true,
+            ..Default::default()
         };
 
         let open_task = cx.open_window(window_options, move |window, cx| {

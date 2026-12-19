@@ -1,22 +1,27 @@
 pub mod actions;
 pub mod command_search;
+pub mod dashboard;
 pub mod diff_builder;
 pub mod mermaid;
 pub mod rail;
 pub mod review;
 pub mod settings_view;
 pub mod shell;
+pub mod status_bar;
 pub mod titlebar;
 
 pub use actions::{
-    CloseOverlay, ConfirmSelection, CycleTheme, MoveSelectionDown, MoveSelectionUp, NavigateHome,
-    NavigateJobs, NavigateLearnings, NavigateResources, NavigateReviews, NavigateTutorials,
-    OpenCommandSearch, OpenSettings, QuitApp, SEARCH_CONTEXT, SHELL_CONTEXT, ToggleRail, bind_keys,
-    install_menus,
+    CloseOverlay, ConfirmSelection, CycleTheme, MoveSelectionDown, MoveSelectionUp, NavigateBack,
+    NavigateForward, NavigateHome, NavigateJobs, NavigateLearnings, NavigateResources,
+    NavigateReviews, NavigateTutorials, OpenCommandSearch, OpenSettings, QuitApp, SEARCH_CONTEXT,
+    SHELL_CONTEXT, ToggleRail, bind_keys, install_menus,
 };
-pub use command_search::{CommandSearch, CommandSearchEvent};
+pub use command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
 pub use settings_view::{SettingsEvent, SettingsView};
 pub use shell::AppShell;
+
+/// Shared callback opening an external URL from child components.
+pub type UrlHandler = std::rc::Rc<dyn Fn(String, &mut gpui::Window, &mut gpui::App)>;
 
 pub(crate) fn push_toast(
     window: &mut gpui::Window,
