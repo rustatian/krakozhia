@@ -123,12 +123,21 @@ func TestWorkspaceSummariesAndRecentActivity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateReview open: %v", err)
 	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     rev.ID,
+		SummaryMD:    "Ready for audit.",
+		ReadingOrder: []string{"main.go"},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes open: %v", err)
+	}
 	if _, err := s.AddReviewComment(ctx, &store.AddReviewCommentInput{
-		ReviewID: rev.ID,
-		Author:   store.CommentAuthorHuman,
-		FilePath: "main.go",
-		Side:     store.SideAfter,
-		Body:     "Explain main",
+		ReviewID:  rev.ID,
+		Author:    store.CommentAuthorHuman,
+		FilePath:  "main.go",
+		Side:      store.SideAfter,
+		StartLine: 1,
+		EndLine:   1,
+		Body:      "Explain main",
 	}); err != nil {
 		t.Fatalf("AddReviewComment: %v", err)
 	}
@@ -192,6 +201,7 @@ func TestWorkspaceSummariesAndRecentActivity(t *testing.T) {
 		TutorialID: tut.ID,
 		StepIndex:  0,
 		Author:     store.CommentAuthorHuman,
+		Side:       store.TutorialCommentSideGeneral,
 		Body:       "Why step 0?",
 	}); err != nil {
 		t.Fatalf("AddTutorialComment: %v", err)
