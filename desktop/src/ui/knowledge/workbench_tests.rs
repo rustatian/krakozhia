@@ -620,24 +620,24 @@ fn filter_jobs_for_request(
     project: &str,
     status: i32,
 ) -> FilteredJobsPage {
-    let filtered: Vec<pb::EnrichmentJob> = jobs
-        .iter()
-        .filter(|job| {
-            (project.is_empty() || job.project == project)
-                && (status == pb::JobStatus::Unspecified as i32 || job.status == status)
-        })
-        .cloned()
-        .collect();
     let mut counts_by_status: HashMap<String, i64> = HashMap::new();
-    for job in &filtered {
-        let key = match pb::JobStatus::try_from(job.status) {
-            Ok(pb::JobStatus::Pending) => "pending",
-            Ok(pb::JobStatus::Running) => "running",
-            Ok(pb::JobStatus::Done) => "done",
-            Ok(pb::JobStatus::Failed) => "failed",
-            _ => continue,
-        };
-        *counts_by_status.entry(key.to_string()).or_insert(0) += 1;
+    let mut filtered = Vec::new();
+    for job in jobs {
+        if !project.is_empty() && job.project != project {
+            continue;
+        }
+        if let Some(key) = match pb::JobStatus::try_from(job.status) {
+            Ok(pb::JobStatus::Pending) => Some("pending"),
+            Ok(pb::JobStatus::Running) => Some("running"),
+            Ok(pb::JobStatus::Done) => Some("done"),
+            Ok(pb::JobStatus::Failed) => Some("failed"),
+            _ => None,
+        } {
+            *counts_by_status.entry(key.to_string()).or_insert(0) += 1;
+        }
+        if status == pb::JobStatus::Unspecified as i32 || job.status == status {
+            filtered.push(job.clone());
+        }
     }
     FilteredJobsPage {
         jobs: filtered,
@@ -2106,7 +2106,14 @@ fn jobs_active_only_stream_pause_resume_and_stop_on_leave(cx: &mut TestAppContex
             let calls = &h.server.state.lock().expect("lock state").list_jobs_calls;
             calls.len() == 1
                 && calls[0].status == pb::JobStatus::Failed as i32
-                && visual_cx.read_entity(&view, |v, _| v.jobs().len() == 1 && v.jobs()[0].id == 102)
+                && visual_cx.read_entity(&view, |v, _| {
+                    v.jobs().len() == 1
+                        && v.jobs()[0].id == 102
+                        && v.snapshot.counts.failed == 1
+                        && v.snapshot.counts.running == 1
+                        && v.snapshot.counts.done == 1
+                        && v.snapshot.counts.pending == 0
+                })
         },
     );
     assert_eq!(h.server.active_jobs_streams(), 0);

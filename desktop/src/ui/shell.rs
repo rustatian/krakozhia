@@ -1883,6 +1883,7 @@ impl Render for AppShell {
                         .flex()
                         .items_start()
                         .justify_center()
+                        .px(px(16.))
                         .pt(px(88.))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.close_command_search(window, cx);
@@ -1890,6 +1891,9 @@ impl Render for AppShell {
                         .child(
                             div()
                                 .id("command-search-dialog-shell")
+                                .w_full()
+                                .max_w(px(720.))
+                                .min_w_0()
                                 .on_click(|_, _, cx| {
                                     cx.stop_propagation();
                                 })

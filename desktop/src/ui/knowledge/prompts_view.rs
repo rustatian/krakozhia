@@ -6,18 +6,18 @@ use gpui::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Task, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::clipboard::Clipboard;
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{BuiltinSkillItem, GrpcClient, PromptTemplateItem, PromptsCatalog};
 use crate::assets::{ICON_MICRO, lucide_icon};
-use crate::theme::{MONO_FONT, ThemePalette};
-use crate::ui::review::badges::tone_pill;
-
-use super::{render_empty_section, render_error_banner, render_section_card};
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
+    grouped_card, neutral_badge, pane_header, section_header, surface_card, tone_badge,
+};
 
 /// Events emitted from `PromptsView` to `AppShell`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,102 +225,116 @@ impl gpui::Render for PromptsView {
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let has_catalog = self.catalog.is_some();
 
-        let header = h_flex()
+        let view_expand = cx.entity();
+        let view_collapse = cx.entity();
+        let view_agents = cx.entity();
+
+        let right_actions = h_flex()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .w(px(220.))
+                    .min_w_0()
+                    .child(Input::new(&self.filter_input).small()),
+            )
+            .child(action_button(
+                ActionButtonSpec {
+                    id: "prompts-expand-all".into(),
+                    label: Some("Expand all".into()),
+                    icon: None,
+                    variant: ActionVariant::Secondary,
+                    size: ActionSize::Standard,
+                    disabled: !has_catalog,
+                    tooltip: None,
+                    palette,
+                },
+                move |_window, cx| {
+                    view_expand.update(cx, |this, cx| this.expand_all(cx));
+                },
+            ))
+            .child(action_button(
+                ActionButtonSpec {
+                    id: "prompts-collapse-all".into(),
+                    label: Some("Collapse all".into()),
+                    icon: None,
+                    variant: ActionVariant::Secondary,
+                    size: ActionSize::Standard,
+                    disabled: !has_catalog,
+                    tooltip: None,
+                    palette,
+                },
+                move |_window, cx| {
+                    view_collapse.update(cx, |this, cx| this.collapse_all(cx));
+                },
+            ))
+            .child(action_button(
+                ActionButtonSpec {
+                    id: "prompts-edit-agents".into(),
+                    label: Some("Edit AGENTS.md".into()),
+                    icon: Some(IconName::ScrollText),
+                    variant: ActionVariant::Primary,
+                    size: ActionSize::Standard,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                move |_window, cx| {
+                    view_agents.update(cx, |_, cx| cx.emit(PromptsViewEvent::OpenInstructions));
+                },
+            ))
+            .into_any_element();
+
+        let header = div()
             .w_full()
-            .px(px(20.))
-            .py(px(12.))
+            .min_w_0()
+            .px(px(Metrics::PAGE_EDGE))
+            .py(px(8.))
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(10.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(lucide_icon(IconName::FileCode, px(18.), palette.accent))
-                    .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child("Agent Prompts & Injected Skills"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.fg_muted)
-                                    .child("Base reviewer prompt templates and bundled Krakozhia skills served over gRPC."),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .child(div().w(px(240.)).child(Input::new(&self.filter_input).small()))
-                    .child(
-                        Button::new("prompts-expand-all")
-                            .outline()
-                            .small()
-                            .disabled(!has_catalog)
-                            .label("Expand all")
-                            .on_click(cx.listener(|this, _, _, cx| this.expand_all(cx))),
-                    )
-                    .child(
-                        Button::new("prompts-collapse-all")
-                            .outline()
-                            .small()
-                            .disabled(!has_catalog)
-                            .label("Collapse all")
-                            .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
-                    )
-                    .child(
-                        Button::new("prompts-edit-agents")
-                            .debug_selector(|| "prompts-edit-agents".to_string())
-                            .primary()
-                            .small()
-                            .icon(lucide_icon(
-                                IconName::ScrollText,
-                                px(ICON_MICRO),
-                                palette.fg,
-                            ))
-                            .label("Edit AGENTS.md")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(PromptsViewEvent::OpenInstructions);
-                            })),
-                    ),
-            );
+            .child(pane_header(
+                "Agent prompts & skills",
+                Some(
+                    "Base reviewer prompt templates and bundled Krakozhia skills served over gRPC."
+                        .into(),
+                ),
+                None,
+                Some(right_actions),
+                palette,
+            ));
 
-        let mut body = v_flex().w_full().max_w(px(1100.)).gap(px(14.));
+        let mut body = v_flex()
+            .w_full()
+            .min_w_0()
+            .max_w(px(1100.))
+            .gap(px(Metrics::SECTION_GAP));
 
         if let Some(err) = &self.error {
-            body = body.child(render_error_banner("prompts-view-error", err, palette));
+            body = body.child(error_panel(
+                "prompts-view-error",
+                err.clone(),
+                palette,
+                None,
+            ));
         } else if !self.connected {
-            body = body.child(render_section_card(
-                "Connection Required",
-                None,
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Unplug,
+                "Connection required",
+                "Connect to Krakozhia in Settings to inspect prompt templates and skills.",
                 None,
                 palette,
-                render_empty_section(
-                    "Connect to Krakozhia in Settings to inspect prompt templates and skills.",
-                    palette,
-                ),
-            ));
+            )));
         } else if self.loading && self.catalog.is_none() {
-            body = body.child(render_section_card(
-                "Loading Prompts",
-                None,
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::FileCode,
+                "Loading prompts",
+                "Fetching OpsService.GetPrompts...",
                 None,
                 palette,
-                render_empty_section("Fetching OpsService.GetPrompts...", palette),
-            ));
+            )));
         }
 
         if let Some(cat) = &self.catalog {
@@ -329,38 +343,52 @@ impl gpui::Render for PromptsView {
                 .iter()
                 .filter(|tpl| self.matches_template(tpl))
                 .collect();
-            let templates_body = if filtered_templates.is_empty() {
-                render_empty_section("No prompt templates match the active filter.", palette)
+            let templates_card = if filtered_templates.is_empty() {
+                surface_card(palette)
+                    .child(empty_state(
+                        IconName::FileCode,
+                        "No matching templates",
+                        "No prompt templates match the active filter.",
+                        None,
+                        palette,
+                    ))
+                    .into_any_element()
             } else {
-                v_flex()
-                    .gap(px(8.))
-                    .children(filtered_templates.iter().enumerate().map(|(idx, tpl)| {
+                let rows = filtered_templates
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, tpl)| {
                         let expanded = self.expanded_templates.contains(&tpl.id);
                         let toggle_id = tpl.id.clone();
                         v_flex()
-                            .rounded(px(6.))
-                            .bg(palette.surface_2)
-                            .border_1()
-                            .border_color(palette.border_subtle)
+                            .w_full()
+                            .min_w_0()
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.))
-                                    .px(px(10.))
-                                    .py(px(8.))
+                                    .px(px(14.))
+                                    .py(px(6.))
                                     .child(
                                         h_flex()
                                             .id(SharedString::from(format!("prompt-tpl-{idx}")))
                                             .flex_1()
                                             .min_w_0()
+                                            .px(px(6.))
+                                            .py(px(4.))
+                                            .ml(px(-6.))
+                                            .rounded(px(Metrics::RADIUS_SM))
                                             .items_center()
                                             .gap(px(8.))
                                             .cursor_pointer()
+                                            .hover(move |s| s.bg(palette.hover))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.toggle_template(toggle_id.clone(), cx);
                                             }))
-                                            .child(lucide_icon(
+                                            .child(div().flex_shrink_0().child(lucide_icon(
                                                 if expanded {
                                                     IconName::ChevronDown
                                                 } else {
@@ -368,66 +396,68 @@ impl gpui::Render for PromptsView {
                                                 },
                                                 px(ICON_MICRO),
                                                 palette.fg_muted,
-                                            ))
+                                            )))
                                             .child(
                                                 div()
-                                                    .text_sm()
+                                                    .min_w_0()
+                                                    .text_size(px(Metrics::TYPE_UI))
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(palette.fg)
                                                     .truncate()
                                                     .child(tpl.title.clone()),
                                             )
                                             .child(
-                                                tone_pill(
-                                                    tpl.id.clone(),
-                                                    palette.bg,
-                                                    palette.border,
-                                                    palette.fg_muted,
-                                                )
-                                                .font_family(MONO_FONT),
+                                                neutral_badge(tpl.id.clone(), palette)
+                                                    .font_family(MONO_FONT),
                                             ),
                                     )
                                     .child(
-                                        Clipboard::new(SharedString::from(format!(
-                                            "copy-tpl-{idx}"
-                                        )))
-                                        .value(tpl.body_md.clone())
-                                        .tooltip("Copy prompt template"),
+                                        div().flex_shrink_0().child(
+                                            Clipboard::new(SharedString::from(format!(
+                                                "copy-tpl-{idx}"
+                                            )))
+                                            .value(tpl.body_md.clone())
+                                            .tooltip("Copy prompt template"),
+                                        ),
                                     ),
                             )
                             .when(expanded, |el| {
                                 el.child(
                                     v_flex()
-                                        .px(px(12.))
-                                        .pb(px(12.))
-                                        .pt(px(4.))
+                                        .w_full()
+                                        .min_w_0()
+                                        .px(px(14.))
+                                        .pb(px(14.))
+                                        .pt(px(8.))
                                         .border_t_1()
                                         .border_color(palette.border_subtle)
                                         .gap(px(8.))
                                         .when(!tpl.description.trim().is_empty(), |col| {
                                             col.child(
                                                 div()
-                                                    .text_xs()
+                                                    .text_size(px(Metrics::TYPE_DESC))
                                                     .text_color(palette.fg_muted)
                                                     .child(tpl.description.clone()),
                                             )
                                         })
                                         .child(
                                             div()
-                                                .p(px(10.))
-                                                .rounded(px(6.))
+                                                .p(px(12.))
+                                                .rounded(px(Metrics::RADIUS_MD))
                                                 .bg(palette.bg)
                                                 .border_1()
                                                 .border_color(palette.border)
                                                 .font_family(MONO_FONT)
-                                                .text_xs()
+                                                .text_size(px(Metrics::TYPE_DESC))
                                                 .text_color(palette.fg)
                                                 .child(tpl.body_md.clone()),
                                         ),
                                 )
                             })
-                    }))
-                    .into_any_element()
+                            .into_any_element()
+                    })
+                    .collect();
+                grouped_card(rows, palette)
             };
 
             let filtered_skills: Vec<&BuiltinSkillItem> = cat
@@ -435,38 +465,52 @@ impl gpui::Render for PromptsView {
                 .iter()
                 .filter(|skill| self.matches_skill(skill))
                 .collect();
-            let skills_body = if filtered_skills.is_empty() {
-                render_empty_section("No bundled skills match the active filter.", palette)
+            let skills_card = if filtered_skills.is_empty() {
+                surface_card(palette)
+                    .child(empty_state(
+                        IconName::Sparkles,
+                        "No matching skills",
+                        "No bundled skills match the active filter.",
+                        None,
+                        palette,
+                    ))
+                    .into_any_element()
             } else {
-                v_flex()
-                    .gap(px(8.))
-                    .children(filtered_skills.iter().enumerate().map(|(idx, skill)| {
+                let rows = filtered_skills
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, skill)| {
                         let expanded = self.expanded_skills.contains(&skill.name);
                         let toggle_name = skill.name.clone();
                         v_flex()
-                            .rounded(px(6.))
-                            .bg(palette.surface_2)
-                            .border_1()
-                            .border_color(palette.border_subtle)
+                            .w_full()
+                            .min_w_0()
                             .child(
                                 h_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .items_center()
                                     .justify_between()
                                     .gap(px(8.))
-                                    .px(px(10.))
-                                    .py(px(8.))
+                                    .px(px(14.))
+                                    .py(px(6.))
                                     .child(
                                         h_flex()
                                             .id(SharedString::from(format!("prompt-skill-{idx}")))
                                             .flex_1()
                                             .min_w_0()
+                                            .px(px(6.))
+                                            .py(px(4.))
+                                            .ml(px(-6.))
+                                            .rounded(px(Metrics::RADIUS_SM))
                                             .items_center()
                                             .gap(px(8.))
                                             .cursor_pointer()
+                                            .hover(move |s| s.bg(palette.hover))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.toggle_skill(toggle_name.clone(), cx);
                                             }))
-                                            .child(lucide_icon(
+                                            .child(div().flex_shrink_0().child(lucide_icon(
                                                 if expanded {
                                                     IconName::ChevronDown
                                                 } else {
@@ -474,17 +518,20 @@ impl gpui::Render for PromptsView {
                                                 },
                                                 px(ICON_MICRO),
                                                 palette.fg_muted,
-                                            ))
-                                            .child(tone_pill(
+                                            )))
+                                            .child(tone_badge(
                                                 "skill",
-                                                palette.ai_bg,
-                                                palette.ai_border,
-                                                palette.ai,
+                                                ToneStyle {
+                                                    bg: palette.ai_bg,
+                                                    border: palette.ai_border,
+                                                    fg: palette.ai,
+                                                },
                                             ))
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .font_family(MONO_FONT)
-                                                    .text_xs()
+                                                    .text_size(px(Metrics::TYPE_DESC))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(palette.fg)
                                                     .child(skill.name.clone()),
@@ -494,7 +541,7 @@ impl gpui::Render for PromptsView {
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .text_xs()
+                                                        .text_size(px(Metrics::TYPE_DESC))
                                                         .text_color(palette.fg_muted)
                                                         .truncate()
                                                         .child(skill.description.clone()),
@@ -502,59 +549,79 @@ impl gpui::Render for PromptsView {
                                             }),
                                     )
                                     .child(
-                                        Clipboard::new(SharedString::from(format!(
-                                            "copy-skill-{idx}"
-                                        )))
-                                        .value(skill.content_md.clone())
-                                        .tooltip("Copy injected skill"),
+                                        div().flex_shrink_0().child(
+                                            Clipboard::new(SharedString::from(format!(
+                                                "copy-skill-{idx}"
+                                            )))
+                                            .value(skill.content_md.clone())
+                                            .tooltip("Copy injected skill"),
+                                        ),
                                     ),
                             )
                             .when(expanded, |el| {
                                 el.child(
                                     v_flex()
-                                        .px(px(12.))
-                                        .pb(px(12.))
+                                        .w_full()
+                                        .min_w_0()
+                                        .px(px(14.))
+                                        .pb(px(14.))
                                         .pt(px(8.))
                                         .border_t_1()
                                         .border_color(palette.border_subtle)
                                         .child(
                                             div()
-                                                .p(px(10.))
-                                                .rounded(px(6.))
+                                                .p(px(12.))
+                                                .rounded(px(Metrics::RADIUS_MD))
                                                 .bg(palette.bg)
                                                 .border_1()
                                                 .border_color(palette.border)
                                                 .font_family(MONO_FONT)
-                                                .text_xs()
+                                                .text_size(px(Metrics::TYPE_DESC))
                                                 .text_color(palette.fg)
                                                 .child(skill.content_md.clone()),
                                         ),
                                 )
                             })
-                    }))
-                    .into_any_element()
+                            .into_any_element()
+                    })
+                    .collect();
+                grouped_card(rows, palette)
             };
 
             body = body
-                .child(render_section_card(
-                    "Base Reviewer Prompt Templates",
-                    Some(filtered_templates.len()),
-                    None,
-                    palette,
-                    templates_body,
-                ))
-                .child(render_section_card(
-                    "Injected Skills (Bundled in Krakozhia)",
-                    Some(filtered_skills.len()),
-                    None,
-                    palette,
-                    skills_body,
-                ));
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(Metrics::LABEL_GAP))
+                        .child(section_header(
+                            format!(
+                                "Base reviewer prompt templates ({})",
+                                filtered_templates.len()
+                            ),
+                            None,
+                            palette,
+                        ))
+                        .child(templates_card),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(Metrics::LABEL_GAP))
+                        .child(section_header(
+                            format!("Injected skills ({})", filtered_skills.len()),
+                            None,
+                            palette,
+                        ))
+                        .child(skills_card),
+                );
         }
 
         v_flex()
             .id("prompts-view")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .child(header)
@@ -562,9 +629,10 @@ impl gpui::Render for PromptsView {
                 div()
                     .id("prompts-view-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(20.))
+                    .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
     }
