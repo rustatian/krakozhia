@@ -634,7 +634,7 @@ pub(super) fn paint_draw_list(
         origin: bounds.origin,
         vb_x: vp.view_box.x,
         vb_y: vp.view_box.y,
-        sans_font: window.text_style().font_family.clone(),
+        sans_font: window.text_style().font_family,
     };
 
     if let Some(bg) = vp.canvas

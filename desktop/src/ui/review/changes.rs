@@ -833,7 +833,7 @@ impl ReviewDetailView {
         let view_drag_down = view.clone();
         let view_drag_move = view.clone();
         let view_drag_up = view.clone();
-        let view_drag_out = view.clone();
+        let view_drag_out = view;
 
         let resize_handle = div()
             .id("review-changes-resize-handle")
