@@ -6,7 +6,6 @@ use gpui::{
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, px,
 };
-use gpui_component::clipboard::Clipboard;
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -17,8 +16,8 @@ use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGloba
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::UrlHandler;
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
-    neutral_badge, pane_header, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, copy_button, empty_state,
+    error_panel, neutral_badge, pane_header, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::rail::NavigateHandler;
@@ -359,10 +358,14 @@ impl NoteView {
         });
 
         let right_actions = self.note.as_ref().map(|note| {
-            Clipboard::new("note-copy-md")
-                .value(note.content.clone())
-                .tooltip("Copy Markdown")
-                .into_any_element()
+            copy_button(
+                "note-copy-md",
+                note.content.clone(),
+                ActionSize::Standard,
+                palette,
+            )
+            .tooltip("Copy Markdown")
+            .into_any_element()
         });
         let view_proj = cx.entity();
 

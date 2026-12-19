@@ -970,7 +970,7 @@ impl Render for CommandSearch {
                             label: None,
                             icon: Some(IconName::X),
                             variant: ActionVariant::Ghost,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: false,
                             tooltip: Some("Close (Esc)".into()),
                             palette,

@@ -17,7 +17,7 @@ use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 
 use super::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, StatTileSpec, action_button,
-    grouped_card, neutral_badge, pane_header, section_header, stat_tile, status_dot, surface_card,
+    grouped_card, neutral_badge, pane_header, section_header, stat_tile, status_pill, surface_card,
     tone_badge,
 };
 use super::knowledge::learning_category_label;
@@ -517,26 +517,7 @@ fn render_dashboard_header(
     let right_actions = h_flex()
         .items_center()
         .gap(px(8.))
-        .child(
-            h_flex()
-                .h(px(Metrics::BTN_H))
-                .items_center()
-                .gap(px(6.))
-                .px(px(10.))
-                .rounded(px(Metrics::RADIUS_MD))
-                .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .child(status_dot(badge.dot))
-                .child(
-                    div()
-                        .text_size(px(Metrics::TYPE_META))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(palette.fg_muted)
-                        .whitespace_nowrap()
-                        .child(badge.label),
-                ),
-        )
+        .child(status_pill(None, badge.dot, badge.label, palette))
         .child(action_button(
             ActionButtonSpec {
                 id: "dashboard-open-search".into(),

@@ -365,7 +365,7 @@ impl ReviewDetailView {
                                 IconName::PanelLeftOpen
                             }),
                             variant: ActionVariant::Secondary,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: false,
                             tooltip: None,
                             palette,
@@ -438,7 +438,7 @@ impl ReviewDetailView {
                             label: None,
                             icon: Some(IconName::ChevronUp),
                             variant: ActionVariant::Secondary,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: diff_empty,
                             tooltip: Some("Previous change".into()),
                             palette,
@@ -459,7 +459,7 @@ impl ReviewDetailView {
                             label: None,
                             icon: Some(IconName::ChevronDown),
                             variant: ActionVariant::Secondary,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: diff_empty,
                             tooltip: Some("Next change".into()),
                             palette,
@@ -535,10 +535,12 @@ impl ReviewDetailView {
                             .items_center()
                             .gap_1()
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.file_filter_input).small()),
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.file_filter_input)
+                                        .small()
+                                        .h(px(Metrics::ROW_BTN_H))
+                                        .rounded(px(Metrics::RADIUS_SM)),
+                                ),
                             )
                             .when(!self.file_filter_input.read(cx).value().is_empty(), |el| {
                                 let view = view.clone();

@@ -6,9 +6,8 @@ use gpui::{
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, px,
 };
-use gpui_component::button::Button;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
@@ -22,9 +21,9 @@ use crate::state::{
 };
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
-    empty_state, error_panel, grouped_card, neutral_badge, pane_header, segmented_control,
-    status_dot, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
+    action_button, dropdown_button, empty_state, error_panel, grouped_card, neutral_badge,
+    pane_header, segmented_control, status_pill, surface_card, tone_badge,
 };
 use crate::ui::review::badges::now_unix_secs;
 
@@ -547,25 +546,7 @@ impl gpui::Render for JobsView {
                 label: "Offline",
             },
         };
-        let status_badge = h_flex()
-            .h(px(Metrics::ROW_BTN_H))
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(6.))
-            .px(px(8.))
-            .rounded(px(Metrics::RADIUS_SM))
-            .bg(palette.surface_2)
-            .border_1()
-            .border_color(palette.border_subtle)
-            .child(status_dot(chip.dot))
-            .child(
-                div()
-                    .text_size(px(Metrics::TYPE_META))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(palette.fg_muted)
-                    .whitespace_nowrap()
-                    .child(chip.label),
-            );
+        let status_badge = status_pill(None, chip.dot, chip.label, palette);
 
         let entity = cx.entity();
         let projects: Vec<String> = self.known_projects.iter().cloned().collect();
@@ -575,36 +556,41 @@ impl gpui::Render for JobsView {
         } else {
             format!("Project: {current_project}")
         };
-        let project_menu = Button::new("jobs-project-filter")
-            .outline()
-            .small()
-            .label(project_label)
-            .dropdown_menu(move |mut menu, _, _| {
-                let all_entity = entity.clone();
+        let project_menu = dropdown_button(DropdownButtonSpec {
+            id: "jobs-project-filter".into(),
+            label: project_label.into(),
+            icon: None,
+            size: ActionSize::Standard,
+            disabled: false,
+            tooltip: Some("Filter jobs by project".into()),
+            palette,
+        })
+        .dropdown_menu(move |mut menu, _, _| {
+            let all_entity = entity.clone();
+            menu = menu.item(
+                PopupMenuItem::new("All projects")
+                    .checked(current_project.is_empty())
+                    .on_click(move |_, _, cx| {
+                        all_entity.update(cx, |this, cx| {
+                            this.set_project_filter(String::new(), cx);
+                        });
+                    }),
+            );
+            for proj in &projects {
+                let target_proj = proj.clone();
+                let row_entity = entity.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("All projects")
-                        .checked(current_project.is_empty())
+                    PopupMenuItem::new(proj.clone())
+                        .checked(current_project == *proj)
                         .on_click(move |_, _, cx| {
-                            all_entity.update(cx, |this, cx| {
-                                this.set_project_filter(String::new(), cx);
+                            row_entity.update(cx, |this, cx| {
+                                this.set_project_filter(target_proj.clone(), cx);
                             });
                         }),
                 );
-                for proj in &projects {
-                    let target_proj = proj.clone();
-                    let row_entity = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(proj.clone())
-                            .checked(current_project == *proj)
-                            .on_click(move |_, _, cx| {
-                                row_entity.update(cx, |this, cx| {
-                                    this.set_project_filter(target_proj.clone(), cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+            }
+            menu
+        });
 
         let counts = &active_snapshot.counts;
         let segment_options = JobStatusFilter::ALL

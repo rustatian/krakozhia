@@ -425,7 +425,7 @@ impl ReviewDetailView {
                         el.child(
                             Button::new(SharedString::from(format!("finding-jump-{fid}")))
                                 .link()
-                                .xsmall()
+                                .small()
                                 .label(loc_label)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.jump_to_file_line(

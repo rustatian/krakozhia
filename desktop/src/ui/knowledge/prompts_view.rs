@@ -6,7 +6,6 @@ use gpui::{
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Task, Window, div, px,
 };
-use gpui_component::clipboard::Clipboard;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -15,8 +14,9 @@ use crate::api::{BuiltinSkillItem, GrpcClient, PromptTemplateItem, PromptsCatalo
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
-    grouped_card, neutral_badge, pane_header, section_header, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, copy_button, empty_state,
+    error_panel, grouped_card, neutral_badge, pane_header, section_header, surface_card,
+    tone_badge,
 };
 
 /// Events emitted from `PromptsView` to `AppShell`.
@@ -235,10 +235,12 @@ impl gpui::Render for PromptsView {
             .items_center()
             .gap(px(8.))
             .child(
-                div()
-                    .w(px(220.))
-                    .min_w_0()
-                    .child(Input::new(&self.filter_input).small()),
+                div().w(px(220.)).min_w_0().child(
+                    Input::new(&self.filter_input)
+                        .small()
+                        .h(px(Metrics::BTN_H))
+                        .rounded(px(Metrics::RADIUS_MD)),
+                ),
             )
             .child(action_button(
                 ActionButtonSpec {
@@ -413,10 +415,12 @@ impl gpui::Render for PromptsView {
                                     )
                                     .child(
                                         div().flex_shrink_0().child(
-                                            Clipboard::new(SharedString::from(format!(
-                                                "copy-tpl-{idx}"
-                                            )))
-                                            .value(tpl.body_md.clone())
+                                            copy_button(
+                                                format!("copy-tpl-{idx}"),
+                                                tpl.body_md.clone(),
+                                                ActionSize::Row,
+                                                palette,
+                                            )
                                             .tooltip("Copy prompt template"),
                                         ),
                                     ),
@@ -550,10 +554,12 @@ impl gpui::Render for PromptsView {
                                     )
                                     .child(
                                         div().flex_shrink_0().child(
-                                            Clipboard::new(SharedString::from(format!(
-                                                "copy-skill-{idx}"
-                                            )))
-                                            .value(skill.content_md.clone())
+                                            copy_button(
+                                                format!("copy-skill-{idx}"),
+                                                skill.content_md.clone(),
+                                                ActionSize::Row,
+                                                palette,
+                                            )
                                             .tooltip("Copy injected skill"),
                                         ),
                                     ),

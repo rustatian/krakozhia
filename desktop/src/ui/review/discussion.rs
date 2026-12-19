@@ -181,7 +181,7 @@ impl ReviewDetailView {
                                         "{id_scope}-comment-jump-{root_id}"
                                     )))
                                     .link()
-                                    .xsmall()
+                                    .small()
                                     .label(loc)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.jump_to_file_line(

@@ -10,7 +10,6 @@ use gpui::{
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_component::clipboard::Clipboard;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -27,8 +26,9 @@ use crate::pb;
 use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
-    neutral_badge, pane_header, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, action_button,
+    copy_button, dropdown_button, empty_state, error_panel, neutral_badge, pane_header,
+    surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -853,6 +853,7 @@ impl gpui::Render for ResourcesView {
             "resources-project-filter",
             self.project_filter.clone(),
             project_options,
+            palette,
             Rc::new(move |next, _, cx| {
                 proj_entity.update(cx, |this, cx| {
                     this.project_filter = next;
@@ -867,6 +868,7 @@ impl gpui::Render for ResourcesView {
             "resources-lang-filter",
             self.language_filter.clone(),
             lang_options,
+            palette,
             Rc::new(move |next, _, cx| {
                 lang_entity.update(cx, |this, cx| {
                     this.language_filter = next;
@@ -878,42 +880,47 @@ impl gpui::Render for ResourcesView {
         let topic_options: Vec<String> = self.known_topics.iter().cloned().collect();
         let active_topic = self.topic_filter.clone();
         let topic_entity = cx.entity();
-        let topic_menu = Button::new("resources-topic-filter")
-            .outline()
-            .small()
-            .label(if active_topic.is_empty() {
-                "All topics".to_string()
+        let topic_menu = dropdown_button(DropdownButtonSpec {
+            id: "resources-topic-filter".into(),
+            label: if active_topic.is_empty() {
+                "All topics".into()
             } else {
-                format!("Topic: {active_topic}")
-            })
-            .dropdown_menu(move |mut menu, _, _| {
-                let e_all = topic_entity.clone();
+                format!("Topic: {active_topic}").into()
+            },
+            icon: None,
+            size: ActionSize::Standard,
+            disabled: false,
+            tooltip: None,
+            palette,
+        })
+        .dropdown_menu(move |mut menu, _, _| {
+            let e_all = topic_entity.clone();
+            menu = menu.item(
+                PopupMenuItem::new("All topics")
+                    .checked(active_topic.is_empty())
+                    .on_click(move |_, _, cx| {
+                        e_all.update(cx, |this, cx| {
+                            this.topic_filter.clear();
+                            this.reload(true, cx);
+                        });
+                    }),
+            );
+            for topic in &topic_options {
+                let target = topic.clone();
+                let e_t = topic_entity.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("All topics")
-                        .checked(active_topic.is_empty())
+                    PopupMenuItem::new(topic.clone())
+                        .checked(active_topic == *topic)
                         .on_click(move |_, _, cx| {
-                            e_all.update(cx, |this, cx| {
-                                this.topic_filter.clear();
+                            e_t.update(cx, |this, cx| {
+                                this.topic_filter = target.clone();
                                 this.reload(true, cx);
                             });
                         }),
                 );
-                for topic in &topic_options {
-                    let target = topic.clone();
-                    let e_t = topic_entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(topic.clone())
-                            .checked(active_topic == *topic)
-                            .on_click(move |_, _, cx| {
-                                e_t.update(cx, |this, cx| {
-                                    this.topic_filter = target.clone();
-                                    this.reload(true, cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+            }
+            menu
+        });
 
         let has_active_filters = self.project_filter != ProjectScopeFilter::All
             || self.language_filter != LanguageScopeFilter::All
@@ -977,10 +984,12 @@ impl gpui::Render for ResourcesView {
                     .child(lang_menu)
                     .child(topic_menu)
                     .child(
-                        div()
-                            .w(px(220.))
-                            .min_w_0()
-                            .child(Input::new(&self.query_input).small()),
+                        div().w(px(220.)).min_w_0().child(
+                            Input::new(&self.query_input)
+                                .small()
+                                .h(px(Metrics::BTN_H))
+                                .rounded(px(Metrics::RADIUS_MD)),
+                        ),
                     )
                     .when(has_active_filters, |el| {
                         let view_clear = view_clear.clone();
@@ -1074,42 +1083,47 @@ impl ResourcesView {
         let cur_proj = self.form_project.clone();
         let entity = cx.entity();
 
-        let project_picker = Button::new("resource-form-project")
-            .outline()
-            .small()
-            .label(if cur_proj.trim().is_empty() {
-                "General (all projects)".to_string()
+        let project_picker = dropdown_button(DropdownButtonSpec {
+            id: "resource-form-project".into(),
+            label: if cur_proj.trim().is_empty() {
+                "General (all projects)".into()
             } else {
-                cur_proj.clone()
-            })
-            .dropdown_menu(move |mut menu, _, _| {
-                let e_g = entity.clone();
+                cur_proj.clone().into()
+            },
+            icon: None,
+            size: ActionSize::Standard,
+            disabled: false,
+            tooltip: None,
+            palette,
+        })
+        .dropdown_menu(move |mut menu, _, _| {
+            let e_g = entity.clone();
+            menu = menu.item(
+                PopupMenuItem::new("General (all projects)")
+                    .checked(cur_proj.trim().is_empty())
+                    .on_click(move |_, _, cx| {
+                        e_g.update(cx, |this, cx| {
+                            this.form_project.clear();
+                            cx.notify();
+                        });
+                    }),
+            );
+            for p in &project_options {
+                let target = p.clone();
+                let e_p = entity.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("General (all projects)")
-                        .checked(cur_proj.trim().is_empty())
+                    PopupMenuItem::new(p.clone())
+                        .checked(cur_proj == *p)
                         .on_click(move |_, _, cx| {
-                            e_g.update(cx, |this, cx| {
-                                this.form_project.clear();
+                            e_p.update(cx, |this, cx| {
+                                this.form_project = target.clone();
                                 cx.notify();
                             });
                         }),
                 );
-                for p in &project_options {
-                    let target = p.clone();
-                    let e_p = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(p.clone())
-                            .checked(cur_proj == *p)
-                            .on_click(move |_, _, cx| {
-                                e_p.update(cx, |this, cx| {
-                                    this.form_project = target.clone();
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+            }
+            menu
+        });
 
         let view_cancel = cx.entity();
         let view_submit = cx.entity();
@@ -1187,7 +1201,12 @@ impl ResourcesView {
                                             .text_color(palette.fg_muted)
                                             .child("Title"),
                                     )
-                                    .child(Input::new(&self.form_inputs.title).small()),
+                                    .child(
+                                        Input::new(&self.form_inputs.title)
+                                            .small()
+                                            .h(px(Metrics::BTN_H))
+                                            .rounded(px(Metrics::RADIUS_MD)),
+                                    ),
                             )
                             .child(
                                 v_flex()
@@ -1200,7 +1219,12 @@ impl ResourcesView {
                                             .text_color(palette.fg_muted)
                                             .child("URL (http/https)"),
                                     )
-                                    .child(Input::new(&self.form_inputs.url).small()),
+                                    .child(
+                                        Input::new(&self.form_inputs.url)
+                                            .small()
+                                            .h(px(Metrics::BTN_H))
+                                            .rounded(px(Metrics::RADIUS_MD)),
+                                    ),
                             ),
                     )
                     .child(
@@ -1233,7 +1257,12 @@ impl ResourcesView {
                                                 .text_color(palette.fg_muted)
                                                 .child("ID slug (optional)"),
                                         )
-                                        .child(Input::new(&self.form_inputs.id).small()),
+                                        .child(
+                                            Input::new(&self.form_inputs.id)
+                                                .small()
+                                                .h(px(Metrics::BTN_H))
+                                                .rounded(px(Metrics::RADIUS_MD)),
+                                        ),
                                 )
                             })
                             .child(
@@ -1247,7 +1276,12 @@ impl ResourcesView {
                                             .text_color(palette.fg_muted)
                                             .child("Languages (CSV)"),
                                     )
-                                    .child(Input::new(&self.form_inputs.languages).small()),
+                                    .child(
+                                        Input::new(&self.form_inputs.languages)
+                                            .small()
+                                            .h(px(Metrics::BTN_H))
+                                            .rounded(px(Metrics::RADIUS_MD)),
+                                    ),
                             )
                             .child(
                                 v_flex()
@@ -1260,7 +1294,12 @@ impl ResourcesView {
                                             .text_color(palette.fg_muted)
                                             .child("Topics (CSV)"),
                                     )
-                                    .child(Input::new(&self.form_inputs.topics).small()),
+                                    .child(
+                                        Input::new(&self.form_inputs.topics)
+                                            .small()
+                                            .h(px(Metrics::BTN_H))
+                                            .rounded(px(Metrics::RADIUS_MD)),
+                                    ),
                             ),
                     )
                     .child(
@@ -1446,10 +1485,12 @@ impl ResourcesView {
                                             )),
                                     )
                                     .child(
-                                        Clipboard::new(SharedString::from(format!(
-                                            "res-copy-{idx}"
-                                        )))
-                                        .value(item.url.clone())
+                                        copy_button(
+                                            format!("res-copy-{idx}"),
+                                            item.url.clone(),
+                                            ActionSize::Row,
+                                            palette,
+                                        )
                                         .tooltip("Copy URL"),
                                     )
                                     .child(action_button(

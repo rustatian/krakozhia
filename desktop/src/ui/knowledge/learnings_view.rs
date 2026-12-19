@@ -9,7 +9,7 @@ use gpui::{
     Subscription, Task, Window, div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant};
+use gpui_component::button::ButtonVariant;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -30,9 +30,9 @@ use crate::state::{
 };
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
-    disclosure_button, empty_state, error_panel, neutral_badge, pane_header, segmented_control,
-    surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
+    action_button, disclosure_button, dropdown_button, empty_state, error_panel, neutral_badge,
+    pane_header, segmented_control, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -1368,6 +1368,7 @@ impl gpui::Render for LearningsView {
             "learnings-project-filter",
             self.project_filter.clone(),
             project_options,
+            palette,
             Rc::new(move |next, _, cx| {
                 proj_entity.update(cx, |this, cx| {
                     this.project_filter = next;
@@ -1382,6 +1383,7 @@ impl gpui::Render for LearningsView {
             "learnings-lang-filter",
             self.language_filter.clone(),
             lang_options,
+            palette,
             Rc::new(move |next, _, cx| {
                 lang_entity.update(cx, |this, cx| {
                     this.language_filter = next;
@@ -1392,26 +1394,31 @@ impl gpui::Render for LearningsView {
 
         let active_cat = self.category_filter;
         let cat_entity = cx.entity();
-        let cat_menu = Button::new("learnings-category-filter")
-            .outline()
-            .small()
-            .label(active_cat.label())
-            .dropdown_menu(move |mut menu, _, _| {
-                for opt in LearningCategoryFilter::ALL {
-                    let e_c = cat_entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(opt.label())
-                            .checked(active_cat == opt)
-                            .on_click(move |_, _, cx| {
-                                e_c.update(cx, |this, cx| {
-                                    this.category_filter = opt;
-                                    this.reload(true, cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let cat_menu = dropdown_button(DropdownButtonSpec {
+            id: "learnings-category-filter".into(),
+            label: active_cat.label().into(),
+            icon: None,
+            size: ActionSize::Standard,
+            disabled: false,
+            tooltip: None,
+            palette,
+        })
+        .dropdown_menu(move |mut menu, _, _| {
+            for opt in LearningCategoryFilter::ALL {
+                let e_c = cat_entity.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(opt.label())
+                        .checked(active_cat == opt)
+                        .on_click(move |_, _, cx| {
+                            e_c.update(cx, |this, cx| {
+                                this.category_filter = opt;
+                                this.reload(true, cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        });
 
         let has_active_filters = self.status_filter != LearningStatusFilter::All
             || self.project_filter != ProjectScopeFilter::All
@@ -1483,10 +1490,12 @@ impl gpui::Render for LearningsView {
                     .child(lang_menu)
                     .child(cat_menu)
                     .child(
-                        div()
-                            .w(px(220.))
-                            .min_w_0()
-                            .child(Input::new(&self.query_input).small()),
+                        div().w(px(220.)).min_w_0().child(
+                            Input::new(&self.query_input)
+                                .small()
+                                .h(px(Metrics::BTN_H))
+                                .rounded(px(Metrics::RADIUS_MD)),
+                        ),
                     )
                     .when(has_active_filters, |el| {
                         let view_clear = view_clear.clone();
@@ -1817,84 +1826,99 @@ impl LearningsView {
         let entity = cx.entity();
 
         let picker_proj = props.project.clone();
-        let project_picker = Button::new("learning-form-project")
-            .outline()
-            .small()
-            .label(if props.project.trim().is_empty() {
-                "General (all projects)".to_string()
+        let project_picker = dropdown_button(DropdownButtonSpec {
+            id: "learning-form-project".into(),
+            label: if props.project.trim().is_empty() {
+                "General (all projects)".into()
             } else {
-                props.project.clone()
-            })
-            .dropdown_menu(move |mut menu, _, _| {
-                let e_gen = entity.clone();
+                props.project.clone().into()
+            },
+            icon: None,
+            size: ActionSize::Standard,
+            disabled: false,
+            tooltip: None,
+            palette,
+        })
+        .dropdown_menu(move |mut menu, _, _| {
+            let e_gen = entity.clone();
+            menu = menu.item(
+                PopupMenuItem::new("General (all projects)")
+                    .checked(picker_proj.trim().is_empty())
+                    .on_click(move |_, _, cx| {
+                        e_gen.update(cx, |this, cx| {
+                            this.set_panel_project(String::new(), cx);
+                        });
+                    }),
+            );
+            for proj in &project_options {
+                let target = proj.clone();
+                let e_p = entity.clone();
                 menu = menu.item(
-                    PopupMenuItem::new("General (all projects)")
-                        .checked(picker_proj.trim().is_empty())
+                    PopupMenuItem::new(proj.clone())
+                        .checked(picker_proj == *proj)
                         .on_click(move |_, _, cx| {
-                            e_gen.update(cx, |this, cx| {
-                                this.set_panel_project(String::new(), cx);
+                            e_p.update(cx, |this, cx| {
+                                this.set_panel_project(target.clone(), cx);
                             });
                         }),
                 );
-                for proj in &project_options {
-                    let target = proj.clone();
-                    let e_p = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(proj.clone())
-                            .checked(picker_proj == *proj)
-                            .on_click(move |_, _, cx| {
-                                e_p.update(cx, |this, cx| {
-                                    this.set_panel_project(target.clone(), cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+            }
+            menu
+        });
 
         let cat_entity = cx.entity();
         let current_category = props.category;
-        let category_picker = Button::new("learning-form-category")
-            .outline()
-            .small()
-            .label(learning_category_label(current_category))
-            .dropdown_menu(move |mut menu, _, _| {
-                for cat in MUTABLE_LEARNING_CATEGORIES {
-                    let e_c = cat_entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(learning_category_label(cat))
-                            .checked(current_category == cat)
-                            .on_click(move |_, _, cx| {
-                                e_c.update(cx, |this, cx| {
-                                    this.set_panel_category(cat, cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let category_picker = dropdown_button(DropdownButtonSpec {
+            id: "learning-form-category".into(),
+            label: learning_category_label(current_category).into(),
+            icon: None,
+            size: ActionSize::Standard,
+            disabled: false,
+            tooltip: None,
+            palette,
+        })
+        .dropdown_menu(move |mut menu, _, _| {
+            for cat in MUTABLE_LEARNING_CATEGORIES {
+                let e_c = cat_entity.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(learning_category_label(cat))
+                        .checked(current_category == cat)
+                        .on_click(move |_, _, cx| {
+                            e_c.update(cx, |this, cx| {
+                                this.set_panel_category(cat, cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        });
 
         let status_entity = cx.entity();
         let current_status = props.status;
-        let status_picker = Button::new("learning-form-status")
-            .outline()
-            .small()
-            .label(learning_status_style(current_status, palette).label)
-            .dropdown_menu(move |mut menu, _, _| {
-                for st in [pb::LearningStatus::Active, pb::LearningStatus::Candidate] {
-                    let e_s = status_entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(learning_status_style(st, palette).label)
-                            .checked(current_status == st)
-                            .on_click(move |_, _, cx| {
-                                e_s.update(cx, |this, cx| {
-                                    this.set_panel_status(st, cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let status_picker = dropdown_button(DropdownButtonSpec {
+            id: "learning-form-status".into(),
+            label: learning_status_style(current_status, palette).label.into(),
+            icon: None,
+            size: ActionSize::Standard,
+            disabled: false,
+            tooltip: None,
+            palette,
+        })
+        .dropdown_menu(move |mut menu, _, _| {
+            for st in [pb::LearningStatus::Active, pb::LearningStatus::Candidate] {
+                let e_s = status_entity.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(learning_status_style(st, palette).label)
+                        .checked(current_status == st)
+                        .on_click(move |_, _, cx| {
+                            e_s.update(cx, |this, cx| {
+                                this.set_panel_status(st, cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        });
 
         let regen_sources = props.source_ids.clone();
         let view_close = cx.entity();
@@ -2024,7 +2048,12 @@ impl LearningsView {
                                                         "ID slug (optional)"
                                                     }),
                                             )
-                                            .child(Input::new(&self.form_inputs.id).small()),
+                                            .child(
+                                                Input::new(&self.form_inputs.id)
+                                                    .small()
+                                                    .h(px(Metrics::BTN_H))
+                                                    .rounded(px(Metrics::RADIUS_MD)),
+                                            ),
                                     )
                                     .child(
                                         v_flex()
@@ -2037,7 +2066,12 @@ impl LearningsView {
                                                     .text_color(palette.fg_muted)
                                                     .child("Title"),
                                             )
-                                            .child(Input::new(&self.form_inputs.title).small()),
+                                            .child(
+                                                Input::new(&self.form_inputs.title)
+                                                    .small()
+                                                    .h(px(Metrics::BTN_H))
+                                                    .rounded(px(Metrics::RADIUS_MD)),
+                                            ),
                                     ),
                             )
                             .child(
@@ -2091,7 +2125,12 @@ impl LearningsView {
                                                     .text_color(palette.fg_muted)
                                                     .child("Languages (CSV)"),
                                             )
-                                            .child(Input::new(&self.form_inputs.languages).small()),
+                                            .child(
+                                                Input::new(&self.form_inputs.languages)
+                                                    .small()
+                                                    .h(px(Metrics::BTN_H))
+                                                    .rounded(px(Metrics::RADIUS_MD)),
+                                            ),
                                     ),
                             )
                             .child(
@@ -2524,15 +2563,20 @@ impl LearningsView {
                                 .border_1()
                                 .border_color(palette.border_subtle)
                                 .child(
-                                    Button::new(SharedString::from(format!(
-                                        "learning-scope-proj-{idx}"
-                                    )))
-                                    .outline()
-                                    .xsmall()
-                                    .label(if scope_proj.trim().is_empty() {
-                                        "General".to_string()
-                                    } else {
-                                        scope_proj.clone()
+                                    dropdown_button(DropdownButtonSpec {
+                                        id: SharedString::from(format!(
+                                            "learning-scope-proj-{idx}"
+                                        )),
+                                        label: if scope_proj.trim().is_empty() {
+                                            "General".into()
+                                        } else {
+                                            scope_proj.clone().into()
+                                        },
+                                        icon: None,
+                                        size: ActionSize::Row,
+                                        disabled: false,
+                                        tooltip: None,
+                                        palette,
                                     })
                                     .dropdown_menu(
                                         move |mut menu, _, _| {
@@ -2567,10 +2611,12 @@ impl LearningsView {
                                     ),
                                 )
                                 .child(
-                                    div()
-                                        .w(px(200.))
-                                        .min_w_0()
-                                        .child(Input::new(&self.scope_langs_input).small()),
+                                    div().w(px(200.)).min_w_0().child(
+                                        Input::new(&self.scope_langs_input)
+                                            .small()
+                                            .h(px(Metrics::ROW_BTN_H))
+                                            .rounded(px(Metrics::RADIUS_SM)),
+                                    ),
                                 )
                                 .child(action_button(
                                     ActionButtonSpec {

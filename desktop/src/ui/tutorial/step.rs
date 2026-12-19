@@ -6,7 +6,6 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::clipboard::Clipboard;
 use gpui_component::input::{Input, Textarea};
 use gpui_component::list::ListItem;
 use gpui_component::text::TextView;
@@ -27,8 +26,8 @@ use crate::ui::code_diff::{
 };
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
-    disclosure_button, empty_state, error_panel, neutral_badge, section_header, segmented_control,
-    status_dot, surface_card, tone_badge,
+    copy_button, disclosure_button, empty_state, error_panel, neutral_badge, section_header,
+    segmented_control, status_dot, surface_card, tone_badge,
 };
 use crate::ui::review::badges::{file_change_style, now_unix_secs};
 
@@ -617,9 +616,13 @@ impl TutorialDetailView {
                                         .font_family(MONO_FONT),
                                 )
                                 .child(
-                                    Clipboard::new("tut-step-copy-sha")
-                                        .value(step.commit_sha.clone())
-                                        .tooltip("Copy commit SHA"),
+                                    copy_button(
+                                        "tut-step-copy-sha",
+                                        step.commit_sha.clone(),
+                                        ActionSize::Row,
+                                        palette,
+                                    )
+                                    .tooltip("Copy commit SHA"),
                                 ),
                         )
                     }),
@@ -651,7 +654,7 @@ impl TutorialDetailView {
                                     IconName::Eye
                                 }),
                                 variant: ActionVariant::Secondary,
-                                size: ActionSize::Row,
+                                size: ActionSize::Standard,
                                 disabled: false,
                                 tooltip: None,
                                 palette,
@@ -675,7 +678,7 @@ impl TutorialDetailView {
                                 } else {
                                     ActionVariant::Ghost
                                 },
-                                size: ActionSize::Row,
+                                size: ActionSize::Standard,
                                 disabled: false,
                                 tooltip: None,
                                 palette,
@@ -704,7 +707,7 @@ impl TutorialDetailView {
                                 IconName::Check
                             }),
                             variant: ActionVariant::Secondary,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: self.busy,
                             tooltip: None,
                             palette,
@@ -1117,10 +1120,12 @@ impl TutorialDetailView {
                     )
                     .child(
                         div().flex_shrink_0().child(
-                            Clipboard::new(SharedString::from(format!(
-                                "tut-sec-cmd-copy-{step_index}-{idx}"
-                            )))
-                            .value(sec.command.clone())
+                            copy_button(
+                                format!("tut-sec-cmd-copy-{step_index}-{idx}"),
+                                sec.command.clone(),
+                                ActionSize::Row,
+                                palette,
+                            )
                             .tooltip("Copy command"),
                         ),
                     ),
@@ -1472,10 +1477,12 @@ impl TutorialDetailView {
                         .items_center()
                         .gap(px(4.))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.file_filter_input).small()),
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.file_filter_input)
+                                    .small()
+                                    .h(px(Metrics::ROW_BTN_H))
+                                    .rounded(px(Metrics::RADIUS_SM)),
+                            ),
                         )
                         .when(!query.is_empty(), |el| {
                             el.child(action_button(
@@ -1745,7 +1752,7 @@ impl TutorialDetailView {
                                 IconName::PanelLeftOpen
                             }),
                             variant: ActionVariant::Secondary,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: false,
                             tooltip: None,
                             palette,
@@ -1800,7 +1807,7 @@ impl TutorialDetailView {
                                 label: None,
                                 icon: Some(IconName::ChevronUp),
                                 variant: ActionVariant::Secondary,
-                                size: ActionSize::Row,
+                                size: ActionSize::Standard,
                                 disabled: diff_empty,
                                 tooltip: Some("Previous change".into()),
                                 palette,
@@ -1817,7 +1824,7 @@ impl TutorialDetailView {
                                 label: None,
                                 icon: Some(IconName::ChevronDown),
                                 variant: ActionVariant::Secondary,
-                                size: ActionSize::Row,
+                                size: ActionSize::Standard,
                                 disabled: diff_empty,
                                 tooltip: Some("Next change".into()),
                                 palette,
@@ -2179,11 +2186,12 @@ fn render_verification_checks(step: &TutorialStep, palette: ThemePalette) -> Opt
                         )
                         .child(
                             div().flex_shrink_0().child(
-                                Clipboard::new(SharedString::from(format!(
-                                    "tut-check-cmd-{}-{idx}",
-                                    step.step_index
-                                )))
-                                .value(check.command.clone())
+                                copy_button(
+                                    format!("tut-check-cmd-{}-{idx}", step.step_index),
+                                    check.command.clone(),
+                                    ActionSize::Row,
+                                    palette,
+                                )
                                 .tooltip("Copy check command"),
                             ),
                         ),
@@ -2215,11 +2223,12 @@ fn render_verification_checks(step: &TutorialStep, palette: ThemePalette) -> Opt
                             )
                             .child(
                                 div().flex_shrink_0().child(
-                                    Clipboard::new(SharedString::from(format!(
-                                        "tut-check-out-{}-{idx}",
-                                        step.step_index
-                                    )))
-                                    .value(check.output_excerpt.clone())
+                                    copy_button(
+                                        format!("tut-check-out-{}-{idx}", step.step_index),
+                                        check.output_excerpt.clone(),
+                                        ActionSize::Row,
+                                        palette,
+                                    )
                                     .tooltip("Copy output"),
                                 ),
                             ),

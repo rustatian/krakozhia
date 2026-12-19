@@ -1,10 +1,14 @@
+use std::time::Duration;
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, App, ClipboardItem, Div, Hsla, InteractiveElement, Interactivity, IntoElement,
+    ParentElement as _, RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _,
+    StyleRefinement, Styled, Window, div, px,
 };
+use gpui_component::menu::DropdownMenu;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{h_flex, v_flex};
+use gpui_component::{Selectable, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::assets::{ICON_MICRO, ICON_NAV, ICON_ROW, lucide_icon};
@@ -200,6 +204,234 @@ pub fn action_button(
         .into_any_element()
 }
 
+/// Configuration for a unified dropdown trigger button matching `action_button`.
+pub struct DropdownButtonSpec {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub icon: Option<IconName>,
+    pub size: ActionSize,
+    pub disabled: bool,
+    pub tooltip: Option<SharedString>,
+    pub palette: ThemePalette,
+}
+
+/// Selectable dropdown trigger element that implements `gpui_component::menu::DropdownMenu`
+/// with exact `kit::action_button` heights, radii, font weights, and OpenCode colors.
+#[derive(IntoElement)]
+pub struct DropdownTrigger {
+    base: Stateful<Div>,
+    spec: DropdownButtonSpec,
+    selected: bool,
+}
+
+impl Styled for DropdownTrigger {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.base.style()
+    }
+}
+
+impl InteractiveElement for DropdownTrigger {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.base.interactivity()
+    }
+}
+
+impl Selectable for DropdownTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.selected
+    }
+}
+
+impl DropdownMenu for DropdownTrigger {}
+
+impl RenderOnce for DropdownTrigger {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let colors = resolve_button_colors(ActionVariant::Secondary, self.spec.palette);
+        let style = resolve_button_size(self.spec.size, true);
+        let disabled = self.spec.disabled;
+        let selected = self.selected;
+        let debug_id = self.spec.id.clone();
+        let chevron_size = px(match self.spec.size {
+            ActionSize::Standard => 13.0,
+            ActionSize::Row => 12.0,
+        });
+        let bg = if selected { colors.hover_bg } else { colors.bg };
+        let border = if selected {
+            colors.hover_border
+        } else {
+            colors.border
+        };
+
+        self.base
+            .debug_selector(move || debug_id.to_string())
+            .h(px(style.height))
+            .px(px(style.pad_x))
+            .flex_shrink_0()
+            .max_w_full()
+            .overflow_hidden()
+            .rounded(px(style.radius))
+            .border_1()
+            .border_color(border)
+            .bg(bg)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .text_size(px(style.font_size))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(colors.fg)
+            .whitespace_nowrap()
+            .when(!disabled, |el| {
+                el.cursor_pointer().hover(move |s| {
+                    s.bg(colors.hover_bg)
+                        .border_color(colors.hover_border)
+                        .text_color(colors.hover_fg)
+                })
+            })
+            .when(disabled, |el| el.opacity(0.45))
+            .when_some(self.spec.tooltip, |el, tip| {
+                el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            })
+            .when_some(self.spec.icon, |el, icon| {
+                el.child(lucide_icon(icon, px(style.icon_size), colors.icon))
+            })
+            .child(div().min_w_0().truncate().child(self.spec.label))
+            .child(lucide_icon(
+                IconName::ChevronDown,
+                chevron_size,
+                self.spec.palette.fg_muted,
+            ))
+    }
+}
+
+/// Renders a unified dropdown button matching `action_button` pixel-for-pixel.
+pub fn dropdown_button(spec: DropdownButtonSpec) -> DropdownTrigger {
+    let base = div().id(spec.id.clone());
+    DropdownTrigger {
+        base,
+        spec,
+        selected: false,
+    }
+}
+
+/// Renders a standardized `28px` live-status pill for pane headers (`Dashboard`, `Jobs`).
+pub fn status_pill(
+    id: Option<SharedString>,
+    dot_color: Hsla,
+    label: impl Into<SharedString>,
+    palette: ThemePalette,
+) -> AnyElement {
+    let pill = h_flex()
+        .h(px(Metrics::BTN_H))
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(6.))
+        .px(px(10.))
+        .rounded(px(Metrics::RADIUS_MD))
+        .bg(palette.surface_2)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .child(status_dot(dot_color))
+        .child(
+            div()
+                .text_size(px(Metrics::TYPE_DESC))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(palette.fg_muted)
+                .whitespace_nowrap()
+                .child(label.into()),
+        );
+    match id {
+        Some(el_id) => pill.id(el_id).into_any_element(),
+        None => pill.into_any_element(),
+    }
+}
+
+/// Copy-to-clipboard button matching `action_button` heights and copied checkmark feedback.
+#[derive(IntoElement)]
+pub struct CopyButton {
+    id: SharedString,
+    value: SharedString,
+    size: ActionSize,
+    tooltip: Option<SharedString>,
+    palette: ThemePalette,
+}
+
+impl CopyButton {
+    pub fn tooltip(mut self, tip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tip.into());
+        self
+    }
+}
+
+impl RenderOnce for CopyButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let copied = window.use_keyed_state(
+            SharedString::from(format!("copy-btn-state:{}", self.id)),
+            cx,
+            |_, _| false,
+        );
+        let is_copied = *copied.read(cx);
+        let value = self.value;
+        action_button(
+            ActionButtonSpec {
+                id: self.id,
+                label: None,
+                icon: Some(if is_copied {
+                    IconName::Check
+                } else {
+                    IconName::Copy
+                }),
+                variant: ActionVariant::Ghost,
+                size: self.size,
+                disabled: false,
+                tooltip: Some(if is_copied {
+                    "Copied".into()
+                } else {
+                    self.tooltip.unwrap_or_else(|| "Copy".into())
+                }),
+                palette: self.palette,
+            },
+            move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+                copied.update(cx, |flag, cx| {
+                    *flag = true;
+                    cx.notify();
+                });
+                let copied_reset = copied.downgrade();
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    let _ = copied_reset.update(cx, |flag, cx| {
+                        *flag = false;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            },
+        )
+    }
+}
+
+/// Builds a unified copy-to-clipboard button matching `action_button` heights and feedback.
+pub fn copy_button(
+    id: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    size: ActionSize,
+    palette: ThemePalette,
+) -> CopyButton {
+    CopyButton {
+        id: id.into(),
+        value: value.into(),
+        size,
+        tooltip: None,
+        palette,
+    }
+}
+
 /// Renders a left-aligned disclosure toggle that never stretches or centers inside a `v_flex()`.
 pub fn disclosure_button(
     id: impl Into<SharedString>,
@@ -304,7 +536,7 @@ pub fn segmented_control(
         track = track.child(
             div()
                 .id(seg_id)
-                .h(px(Metrics::ROW_BTN_H))
+                .h(px(22.))
                 .px(px(10.))
                 .rounded(px(Metrics::RADIUS_SM))
                 .flex()
@@ -593,16 +825,16 @@ pub fn grouped_card(rows: Vec<AnyElement>, palette: ThemePalette) -> AnyElement 
     surface_card(palette).child(stack).into_any_element()
 }
 
-/// Renders a quiet non-clickable status badge (`4px` radius, `12px` medium).
+/// Renders a quiet non-clickable status badge (`22px` height, `4px` radius, `12px` medium).
 pub fn tone_badge(label: impl Into<SharedString>, tone: ToneStyle) -> Div {
     h_flex()
+        .h(px(22.))
         .flex_shrink_0()
         .max_w_full()
         .overflow_hidden()
         .items_center()
         .gap(px(4.))
         .px(px(7.))
-        .py(px(2.))
         .rounded(px(Metrics::RADIUS_SM))
         .bg(tone.bg)
         .border_1()

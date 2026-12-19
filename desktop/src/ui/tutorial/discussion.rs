@@ -5,7 +5,6 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use gpui_component::clipboard::Clipboard;
 use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
 use gpui_component::{h_flex, v_flex};
@@ -15,8 +14,8 @@ use crate::api::{CodeReference, TutorialCommentThread, TutorialNote, relative_ti
 use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, neutral_badge,
-    section_header, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, copy_button,
+    neutral_badge, section_header, surface_card, tone_badge,
 };
 use crate::ui::review::badges::{comment_status_style, now_unix_secs};
 
@@ -171,10 +170,12 @@ impl TutorialDetailView {
                                         .gap(px(4.))
                                         .when(!snippet.trim().is_empty(), |el| {
                                             el.child(
-                                                Clipboard::new(SharedString::from(format!(
-                                                    "copy-{ref_key}"
-                                                )))
-                                                .value(snippet.clone())
+                                                copy_button(
+                                                    format!("copy-{ref_key}"),
+                                                    snippet.clone(),
+                                                    ActionSize::Row,
+                                                    palette,
+                                                )
                                                 .tooltip("Copy snippet"),
                                             )
                                         })
@@ -489,10 +490,12 @@ impl TutorialDetailView {
                             )
                             .child(
                                 div().flex_shrink_0().child(
-                                    Clipboard::new(SharedString::from(format!(
-                                        "{id_prefix}-copy-snippet-{cid}"
-                                    )))
-                                    .value(root.code_snippet.clone())
+                                    copy_button(
+                                        format!("{id_prefix}-copy-snippet-{cid}"),
+                                        root.code_snippet.clone(),
+                                        ActionSize::Row,
+                                        palette,
+                                    )
                                     .tooltip("Copy snippet"),
                                 ),
                             ),

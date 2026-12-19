@@ -8,13 +8,13 @@ use gpui::{
     px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant};
+use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::{AlertDialog, DialogClose, DialogFooter};
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
@@ -25,8 +25,9 @@ use crate::pb;
 use crate::state::AppRoute;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
-    empty_state, neutral_badge, segmented_control, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
+    action_button, dropdown_button, empty_state, neutral_badge, segmented_control, surface_card,
+    tone_badge,
 };
 use crate::ui::push_toast;
 
@@ -138,32 +139,37 @@ impl ReviewDetailView {
             let active_rev = current_rev;
             let revisions = detail.revisions.clone();
             let entity = view.clone();
-            Button::new("review-revision-select")
-                .outline()
-                .small()
-                .label(format!("r{active_rev}"))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for rev in revisions.iter().rev() {
-                        let rev_num = rev.revision;
-                        let short: String = rev.head_sha.chars().take(7).collect();
-                        let label = if short.is_empty() {
-                            format!("r{rev_num}")
-                        } else {
-                            format!("r{rev_num} ({short})")
-                        };
-                        let entity = entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(label)
-                                .checked(rev_num == active_rev)
-                                .on_click(move |_, window, cx| {
-                                    entity.update(cx, |this, cx| {
-                                        this.select_revision(rev_num, window, cx);
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                })
+            dropdown_button(DropdownButtonSpec {
+                id: "review-revision-select".into(),
+                label: format!("r{active_rev}").into(),
+                icon: None,
+                size: ActionSize::Standard,
+                disabled: false,
+                tooltip: Some("Switch review revision".into()),
+                palette,
+            })
+            .dropdown_menu(move |mut menu, _, _| {
+                for rev in revisions.iter().rev() {
+                    let rev_num = rev.revision;
+                    let short: String = rev.head_sha.chars().take(7).collect();
+                    let label = if short.is_empty() {
+                        format!("r{rev_num}")
+                    } else {
+                        format!("r{rev_num} ({short})")
+                    };
+                    let entity = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(rev_num == active_rev)
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.select_revision(rev_num, window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
         });
 
         let compare_candidates: Vec<_> = detail
@@ -181,36 +187,41 @@ impl ReviewDetailView {
                 } else {
                     "Base diff".to_string()
                 };
-                Button::new("review-compare-select")
-                    .outline()
-                    .small()
-                    .label(label)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        let entity_base = entity.clone();
+                dropdown_button(DropdownButtonSpec {
+                    id: "review-compare-select".into(),
+                    label: label.into(),
+                    icon: None,
+                    size: ActionSize::Standard,
+                    disabled: false,
+                    tooltip: Some("Compare against another revision".into()),
+                    palette,
+                })
+                .dropdown_menu(move |mut menu, _, _| {
+                    let entity_base = entity.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Base diff")
+                            .checked(cmp_rev == 0)
+                            .on_click(move |_, window, cx| {
+                                entity_base.update(cx, |this, cx| {
+                                    this.select_compare_revision(0, window, cx);
+                                });
+                            }),
+                    );
+                    for rev in compare_candidates.iter().rev() {
+                        let rnum = rev.revision;
+                        let entity_cmp = entity.clone();
                         menu = menu.item(
-                            PopupMenuItem::new("Base diff")
-                                .checked(cmp_rev == 0)
+                            PopupMenuItem::new(format!("vs r{rnum}"))
+                                .checked(cmp_rev == rnum)
                                 .on_click(move |_, window, cx| {
-                                    entity_base.update(cx, |this, cx| {
-                                        this.select_compare_revision(0, window, cx);
+                                    entity_cmp.update(cx, |this, cx| {
+                                        this.select_compare_revision(rnum, window, cx);
                                     });
                                 }),
                         );
-                        for rev in compare_candidates.iter().rev() {
-                            let rnum = rev.revision;
-                            let entity_cmp = entity.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(format!("vs r{rnum}"))
-                                    .checked(cmp_rev == rnum)
-                                    .on_click(move |_, window, cx| {
-                                        entity_cmp.update(cx, |this, cx| {
-                                            this.select_compare_revision(rnum, window, cx);
-                                        });
-                                    }),
-                            );
-                        }
-                        menu
-                    })
+                    }
+                    menu
+                })
             });
 
         let top_bar = h_flex()
@@ -294,7 +305,7 @@ impl ReviewDetailView {
                             label: Some("Sync branch".into()),
                             icon: Some(IconName::RefreshCw),
                             variant: ActionVariant::Secondary,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: self.busy || is_archived,
                             tooltip: is_archived.then_some(
                                 "Reopen this archived review to sync the branch.".into(),
@@ -314,7 +325,7 @@ impl ReviewDetailView {
                             label: Some("Learn PR".into()),
                             icon: Some(IconName::BookOpen),
                             variant: ActionVariant::Secondary,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: self.busy,
                             tooltip: None,
                             palette,
@@ -334,7 +345,7 @@ impl ReviewDetailView {
                                 label: Some("Reopen".into()),
                                 icon: Some(IconName::RotateCcw),
                                 variant: ActionVariant::Secondary,
-                                size: ActionSize::Row,
+                                size: ActionSize::Standard,
                                 disabled: self.busy,
                                 tooltip: None,
                                 palette,
@@ -358,7 +369,7 @@ impl ReviewDetailView {
                                 } else {
                                     ActionVariant::Secondary
                                 },
-                                size: ActionSize::Row,
+                                size: ActionSize::Standard,
                                 disabled: self.busy || approve_reason.is_some(),
                                 tooltip: approve_reason.map(SharedString::from),
                                 palette,
@@ -378,7 +389,7 @@ impl ReviewDetailView {
                                 label: Some("Archive".into()),
                                 icon: Some(IconName::Archive),
                                 variant: ActionVariant::Secondary,
-                                size: ActionSize::Row,
+                                size: ActionSize::Standard,
                                 disabled: self.busy,
                                 tooltip: None,
                                 palette,
@@ -396,7 +407,7 @@ impl ReviewDetailView {
                             label: Some("Delete".into()),
                             icon: Some(IconName::Trash),
                             variant: ActionVariant::Danger,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: self.busy,
                             tooltip: None,
                             palette,

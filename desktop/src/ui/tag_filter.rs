@@ -96,6 +96,10 @@ pub fn render_project_combobox(
 
     let mut combobox_el = Combobox::new(combobox)
         .small()
+        .h(px(Metrics::BTN_H))
+        .rounded(px(Metrics::RADIUS_MD))
+        .bg(palette.surface_2)
+        .border_color(palette.border)
         .icon(IconName::Tag)
         .placeholder("Filter projects...")
         .search_placeholder("Search projects...")

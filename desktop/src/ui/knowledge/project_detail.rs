@@ -905,7 +905,7 @@ fn render_benchmarks_card(
                             el.child(
                                 Button::new(SharedString::from(format!("proj-bench-doc-{idx}")))
                                     .link()
-                                    .xsmall()
+                                    .small()
                                     .label("Report")
                                     .on_click(move |_, window, cx| {
                                         nav(AppRoute::Document { id: doc_id.clone() }, window, cx);
@@ -1310,7 +1310,7 @@ fn render_jobs_card(
                             Some(route) => {
                                 Button::new(SharedString::from(format!("proj-job-{idx}")))
                                     .link()
-                                    .xsmall()
+                                    .small()
                                     .label(target_label)
                                     .on_click(move |_, window, cx| {
                                         nav(route.clone(), window, cx);

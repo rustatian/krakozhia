@@ -5,14 +5,13 @@ use gpui::{
     Task, Window, div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant};
-use gpui_component::clipboard::Clipboard;
+use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
 use gpui_component::text::TextView;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use tonic::Code;
 
@@ -22,9 +21,9 @@ use crate::pb;
 use crate::state::{WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
-    empty_state, error_panel, neutral_badge, pane_header, segmented_control, surface_card,
-    tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
+    action_button, copy_button, dropdown_button, empty_state, error_panel, neutral_badge,
+    pane_header, segmented_control, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -524,31 +523,36 @@ impl gpui::Render for InstructionsView {
             } else {
                 format!("r{viewing_rev} / r{latest_rev}")
             };
-            Button::new("instructions-rev-picker")
-                .outline()
-                .small()
-                .label(rev_label)
-                .dropdown_menu(move |mut menu, _, _| {
-                    for rev in (1..=latest_rev).rev() {
-                        let item_label = if rev == latest_rev {
-                            format!("r{rev} (latest)")
-                        } else {
-                            format!("r{rev}")
-                        };
-                        let entity = entity.clone();
-                        let target_rev = if rev == latest_rev { 0 } else { rev };
-                        menu = menu.item(
-                            PopupMenuItem::new(item_label)
-                                .checked(rev == viewing_rev)
-                                .on_click(move |_, window, cx| {
-                                    entity.update(cx, |this, cx| {
-                                        this.select_revision(target_rev, window, cx);
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                })
+            dropdown_button(DropdownButtonSpec {
+                id: "instructions-rev-picker".into(),
+                label: rev_label.into(),
+                icon: None,
+                size: ActionSize::Standard,
+                disabled: false,
+                tooltip: Some("Switch instructions revision".into()),
+                palette,
+            })
+            .dropdown_menu(move |mut menu, _, _| {
+                for rev in (1..=latest_rev).rev() {
+                    let item_label = if rev == latest_rev {
+                        format!("r{rev} (latest)")
+                    } else {
+                        format!("r{rev}")
+                    };
+                    let entity = entity.clone();
+                    let target_rev = if rev == latest_rev { 0 } else { rev };
+                    menu = menu.item(
+                        PopupMenuItem::new(item_label)
+                            .checked(rev == viewing_rev)
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.select_revision(target_rev, window, cx);
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
         });
 
         let view_mode = cx.entity();
@@ -606,9 +610,13 @@ impl gpui::Render for InstructionsView {
             .when_some(revision_picker, |el, picker| el.child(picker))
             .when(self.loaded.is_some(), |el| {
                 el.child(
-                    Clipboard::new("instructions-copy-md")
-                        .value(editor_value.clone())
-                        .tooltip("Copy AGENTS.md"),
+                    copy_button(
+                        "instructions-copy-md",
+                        editor_value.clone(),
+                        ActionSize::Standard,
+                        palette,
+                    )
+                    .tooltip("Copy AGENTS.md"),
                 )
             })
             .into_any_element();
