@@ -5431,3 +5431,67 @@ fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppC
         },
     );
 }
+
+#[gpui::test]
+async fn overview_tab_cards_keep_full_height_and_scroll_with_toc(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "review detail loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| view.detail.is_some())
+    });
+
+    // Replace design doc with 15 verbose sections so content overflows a standard window height.
+    let mut big_md = String::new();
+    for i in 1..=15 {
+        big_md.push_str(&format!(
+            "## Section {i}\n\nParagraph one explaining architectural decision {i} in detail.\n\n- Detail item A for section {i}\n- Detail item B for section {i}\n- Detail item C for section {i}\n\n"
+        ));
+    }
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            if let Some(detail) = view.detail.as_mut() {
+                if let Some(doc) = detail.design_doc.as_mut() {
+                    doc.content_md = big_md;
+                }
+            }
+            view.set_tab(ReviewTab::Overview, window, cx);
+        });
+    });
+    draw_frames(visual_cx, 3);
+
+    let max_scroll_y = visual_cx.read_entity(&detail_entity, |view, _| {
+        view.overview_scroll_handle.max_offset().y
+    });
+    assert!(
+        max_scroll_y > gpui::px(200.),
+        "overview scroll container should overflow vertically instead of shrinking cards, got max_offset.y={max_scroll_y:?}"
+    );
+
+    visual_cx.update(|_, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.overview_scroll_handle.scroll_to_top_of_item(10);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let scrolled_y = visual_cx.read_entity(&detail_entity, |view, _| {
+        view.overview_scroll_handle.offset().y
+    });
+    assert!(
+        scrolled_y < gpui::px(0.),
+        "scrolling overview to a later TOC section must move scroll offset upward, got {scrolled_y:?}"
+    );
+}

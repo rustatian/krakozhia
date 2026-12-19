@@ -536,23 +536,24 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                         ),
                 )
                 .child(
-                    v_flex()
+                    div()
                         .id("rail-scroll-area")
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
                         .overflow_x_hidden()
-                        .gap(px(14.))
-                        .child(groups_el)
-                        .when(show_quick_jump, |el| {
-                            el.child(
-                                div()
-                                    .pt(px(8.))
-                                    .border_t_1()
-                                    .border_color(palette.border_subtle)
-                                    .child(quick_jump_el),
-                            )
-                        }),
+                        .child(v_flex().w_full().gap(px(14.)).child(groups_el).when(
+                            show_quick_jump,
+                            |el| {
+                                el.child(
+                                    div()
+                                        .pt(px(8.))
+                                        .border_t_1()
+                                        .border_color(palette.border_subtle)
+                                        .child(quick_jump_el),
+                                )
+                            },
+                        )),
                 ),
         )
         .child(
