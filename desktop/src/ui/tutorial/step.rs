@@ -7,10 +7,6 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::clipboard::Clipboard;
-use gpui_component::diff::{
-    Diff, DiffAnnotation, DiffChangeIndicator, DiffDecoration, DiffGutterMarker,
-    DiffHoverHighlight, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
-};
 use gpui_component::input::{Input, Textarea};
 use gpui_component::list::ListItem;
 use gpui_component::tab::{Tab, TabBar};
@@ -26,6 +22,10 @@ use crate::api::{
 use crate::assets::{FileTypeIcon, ICON_MICRO, ICON_ROW, lucide_icon};
 use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
+use crate::ui::code_diff::{
+    Diff, DiffAnnotation, DiffChangeIndicator, DiffDecoration, DiffGutterMarker,
+    DiffHoverHighlight, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
+};
 use crate::ui::review::badges::{file_change_style, now_unix_secs, status_pill, tone_pill};
 
 use super::detail::{GuidedDiffKey, TutorialDetailView, TutorialInlineComposerState};

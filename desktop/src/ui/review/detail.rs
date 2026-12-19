@@ -11,7 +11,6 @@ use gpui::{
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::dialog::AlertDialog;
-use gpui_component::diff::{DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::notification::NotificationType;
 use gpui_component::resizable::ResizableState;
@@ -29,7 +28,10 @@ use crate::pb;
 use crate::state::{AppRoute, CachedFileEntry, ReviewFileCache, ReviewFileCacheKey};
 use crate::theme::ThemePalette;
 use crate::ui::actions::{FocusFileFilter, REVIEW_DETAIL_CONTEXT};
-use crate::ui::diff_builder::{build_diff_from_compare, build_diff_from_review};
+use crate::ui::code_diff::{
+    DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState, build_diff_from_compare,
+    build_diff_from_review,
+};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 

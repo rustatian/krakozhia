@@ -8,7 +8,6 @@ use std::time::Duration;
 use gpui::{AppContext as _, Entity, SharedString, SystemNotificationResponse, TestAppContext};
 use gpui_component::Root;
 use gpui_component::WindowExt as _;
-use gpui_component::diff::{DiffLineRange, DiffMode, DiffSide};
 use gpui_component::tree::TreeItem;
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -27,6 +26,7 @@ use crate::pb::tutorial_service_server::{TutorialService, TutorialServiceServer}
 use crate::state::{AppRoute, DesktopSettings, ReviewFileCacheKey, WorkspaceStoreGlobal};
 use crate::test_support::{draw_frames, pump_until};
 use crate::theme::{ThemePreference, apply_theme, register_bundled_fonts};
+use crate::ui::code_diff::{DiffLineRange, DiffMode, DiffSide};
 use crate::ui::review::{
     InboxStatusFilter, ReviewTab, detail::WatchStreamState, header::valid_http_url,
     review_notification_tag,

@@ -11,10 +11,9 @@ mod workbench_tests;
 pub use detail::TutorialDetailView;
 pub use inbox::{TutorialStatusFilter, TutorialsInboxEvent, TutorialsInboxView};
 
-use gpui_component::diff::DiffSide;
-
 use crate::pb;
 use crate::theme::{ThemePalette, ToneStyle};
+use crate::ui::code_diff::DiffSide;
 
 use super::review::badges::BadgeColors;
 
@@ -87,7 +86,7 @@ pub fn format_short_sha(sha: &str) -> String {
     sha.trim().chars().take(7).collect()
 }
 
-/// Maps tutorial comment side to `gpui_component::diff::DiffSide`.
+/// Maps tutorial comment side to `code_diff::DiffSide`.
 pub fn tutorial_comment_side_to_diff(side: pb::CommentSide) -> DiffSide {
     match side {
         pb::CommentSide::Before => DiffSide::Original,

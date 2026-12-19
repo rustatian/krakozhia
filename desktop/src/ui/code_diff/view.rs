@@ -1,0 +1,1451 @@
+use std::collections::HashMap;
+use std::hash::{Hash as _, Hasher as _};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, Axis, ClipboardItem, Entity, FocusHandle, Focusable as _, Hsla,
+    InteractiveElement as _, IntoElement, ListState, ParentElement as _, Pixels, Refineable as _,
+    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, StyleRefinement,
+    Styled, StyledText, Window, div, list, px,
+};
+use gpui_component::input::Copy as CopyAction;
+use gpui_component::scroll::{ScrollableMask, Scrollbar};
+use gpui_component::{ActiveTheme as _, Icon, ThemeMode, h_flex, v_flex};
+use gpui_kit_assets::IconName;
+
+use crate::assets::{ICON_MICRO, lucide_icon};
+use crate::theme::{MONO_FONT, ThemePalette};
+use crate::ui::kit::{Metrics, neutral_badge};
+
+use super::highlight::{HighlightedDocument, merge_line_highlights};
+use super::model::{
+    DiffAnnotation, DiffChangeIndicator, DiffDecoration, DiffDocument, DiffFileStatus,
+    DiffGutterMarker, DiffHoverHighlight, DiffLine, DiffLineKind, DiffLinePosition, DiffLineRange,
+    DiffSide,
+};
+use super::state::{DiffState, DisplayRow, FoldKey};
+
+/// Key context attached to the `Diff` root container for `Cmd+C` line-selection copy.
+pub const CODE_DIFF_CONTEXT: &str = "CodeDiff";
+
+const LINE_HEIGHT_PX: f32 = 22.0;
+const LINE_NUM_WIDTH_PX: f32 = 42.0;
+const ADD_BTN_WIDTH_PX: f32 = 20.0;
+const MARKER_SLOT_WIDTH_PX: f32 = 20.0;
+
+type HeaderSlotFn = Rc<dyn Fn(&DiffDocument, &mut Window, &mut App) -> AnyElement>;
+type GutterMarkerFn = Rc<dyn Fn(&DiffGutterMarker, &mut Window, &mut App) -> AnyElement>;
+type AnnotationRenderFn = Rc<dyn Fn(&DiffAnnotation, &mut Window, &mut App) -> AnyElement>;
+type AddAnnotationFn = Rc<dyn Fn(&DiffLineRange, &mut Window, &mut App)>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct LineAnchorKey {
+    path: SharedString,
+    side: DiffSide,
+    line: usize,
+}
+
+#[derive(Default)]
+struct OverlayIndex {
+    line_annotations: HashMap<LineAnchorKey, Vec<DiffAnnotation>>,
+    file_annotations: HashMap<SharedString, Vec<DiffAnnotation>>,
+    gutter_markers: HashMap<LineAnchorKey, Vec<DiffGutterMarker>>,
+    decorations: HashMap<SharedString, Vec<DiffDecoration>>,
+    annotation_fingerprint: u64,
+}
+
+impl OverlayIndex {
+    fn build(
+        annotations: Vec<DiffAnnotation>,
+        gutter_markers: Vec<DiffGutterMarker>,
+        decorations: Vec<DiffDecoration>,
+    ) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        annotations.len().hash(&mut hasher);
+        let mut line_annotations: HashMap<LineAnchorKey, Vec<DiffAnnotation>> = HashMap::new();
+        let mut file_annotations: HashMap<SharedString, Vec<DiffAnnotation>> = HashMap::new();
+
+        for ann in annotations {
+            ann.id().hash(&mut hasher);
+            ann.path().hash(&mut hasher);
+            if let Some(pos) = ann.position() {
+                pos.side().hash(&mut hasher);
+                pos.line().hash(&mut hasher);
+                let key = LineAnchorKey {
+                    path: pos.path().clone(),
+                    side: pos.side(),
+                    line: pos.line(),
+                };
+                line_annotations.entry(key).or_default().push(ann);
+            } else {
+                file_annotations
+                    .entry(ann.path().clone())
+                    .or_default()
+                    .push(ann);
+            }
+        }
+
+        let mut marker_map: HashMap<LineAnchorKey, Vec<DiffGutterMarker>> = HashMap::new();
+        for marker in gutter_markers {
+            let pos = marker.position();
+            let key = LineAnchorKey {
+                path: pos.path().clone(),
+                side: pos.side(),
+                line: pos.line(),
+            };
+            marker_map.entry(key).or_default().push(marker);
+        }
+
+        let mut dec_map: HashMap<SharedString, Vec<DiffDecoration>> = HashMap::new();
+        for dec in decorations {
+            dec_map
+                .entry(dec.range().path().clone())
+                .or_default()
+                .push(dec);
+        }
+
+        Self {
+            line_annotations,
+            file_annotations,
+            gutter_markers: marker_map,
+            decorations: dec_map,
+            annotation_fingerprint: hasher.finish(),
+        }
+    }
+
+    fn decoration_bg(&self, path: &SharedString, side: DiffSide, line: usize) -> Option<Hsla> {
+        let decs = self.decorations.get(path)?;
+        for dec in decs {
+            let range = dec.range();
+            if range.side() == range.end_side()
+                && range.side() == side
+                && line >= range.start()
+                && line <= range.end()
+            {
+                return dec.background();
+            }
+        }
+        None
+    }
+
+    fn annotated_row_indices(&self, state: &DiffState) -> Vec<usize> {
+        let mut rows = Vec::new();
+        for path in self.file_annotations.keys() {
+            if let Some(row_ix) = state.file_header_row(path) {
+                rows.push(row_ix);
+            }
+        }
+        for key in self.line_annotations.keys() {
+            let pos = DiffLinePosition::new(key.path.clone(), key.side, key.line);
+            if let Some(row_ix) = state.find_row_for_position(&pos) {
+                rows.push(row_ix);
+            }
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+}
+
+struct RenderConfig {
+    show_line_numbers: bool,
+    syntax_highlight: bool,
+    soft_wrap: bool,
+    change_indicator: DiffChangeIndicator,
+    hover_highlight: DiffHoverHighlight,
+    header_prefix: Option<HeaderSlotFn>,
+    header_suffix: Option<HeaderSlotFn>,
+    render_gutter_marker: Option<GutterMarkerFn>,
+    render_annotation: Option<AnnotationRenderFn>,
+    on_add_annotation: Option<AddAnnotationFn>,
+    overlays: OverlayIndex,
+    horizontal_scroll: ScrollHandle,
+}
+
+/// Virtualized OpenCode-styled code diff viewer supporting Unified and Split modes, annotations, and inline word diffs.
+#[derive(IntoElement)]
+pub struct Diff {
+    state: Entity<DiffState>,
+    style: StyleRefinement,
+    show_line_numbers: bool,
+    syntax_highlight: bool,
+    soft_wrap: bool,
+    change_indicator: DiffChangeIndicator,
+    hover_highlight: DiffHoverHighlight,
+    header_prefix: Option<HeaderSlotFn>,
+    header_suffix: Option<HeaderSlotFn>,
+    gutter_markers: Vec<DiffGutterMarker>,
+    render_gutter_marker: Option<GutterMarkerFn>,
+    decorations: Vec<DiffDecoration>,
+    annotations: Vec<DiffAnnotation>,
+    render_annotation: Option<AnnotationRenderFn>,
+    on_add_annotation: Option<AddAnnotationFn>,
+}
+
+impl Diff {
+    pub fn new(state: &Entity<DiffState>) -> Self {
+        Self {
+            state: state.clone(),
+            style: StyleRefinement::default(),
+            show_line_numbers: true,
+            syntax_highlight: true,
+            soft_wrap: false,
+            change_indicator: DiffChangeIndicator::Bars,
+            hover_highlight: DiffHoverHighlight::Both,
+            header_prefix: None,
+            header_suffix: None,
+            gutter_markers: Vec::new(),
+            render_gutter_marker: None,
+            decorations: Vec::new(),
+            annotations: Vec::new(),
+            render_annotation: None,
+            on_add_annotation: None,
+        }
+    }
+
+    pub fn line_number(mut self, show: bool) -> Self {
+        self.show_line_numbers = show;
+        self
+    }
+
+    pub fn syntax_highlight(mut self, enabled: bool) -> Self {
+        self.syntax_highlight = enabled;
+        self
+    }
+
+    pub fn soft_wrap(mut self, wrap: bool) -> Self {
+        self.soft_wrap = wrap;
+        self
+    }
+
+    pub fn change_indicator(mut self, indicator: DiffChangeIndicator) -> Self {
+        self.change_indicator = indicator;
+        self
+    }
+
+    pub fn hover_highlight(mut self, hover: DiffHoverHighlight) -> Self {
+        self.hover_highlight = hover;
+        self
+    }
+
+    pub fn render_header_prefix<E, F>(mut self, f: F) -> Self
+    where
+        E: IntoElement,
+        F: Fn(&DiffDocument, &mut Window, &mut App) -> E + 'static,
+    {
+        self.header_prefix = Some(Rc::new(move |doc, window, cx| {
+            f(doc, window, cx).into_any_element()
+        }));
+        self
+    }
+
+    pub fn render_header_suffix<E, F>(mut self, f: F) -> Self
+    where
+        E: IntoElement,
+        F: Fn(&DiffDocument, &mut Window, &mut App) -> E + 'static,
+    {
+        self.header_suffix = Some(Rc::new(move |doc, window, cx| {
+            f(doc, window, cx).into_any_element()
+        }));
+        self
+    }
+
+    pub fn gutter_markers(mut self, markers: Vec<DiffGutterMarker>) -> Self {
+        self.gutter_markers = markers;
+        self
+    }
+
+    pub fn render_gutter_marker<E, F>(mut self, f: F) -> Self
+    where
+        E: IntoElement,
+        F: Fn(&DiffGutterMarker, &mut Window, &mut App) -> E + 'static,
+    {
+        self.render_gutter_marker = Some(Rc::new(move |m, window, cx| {
+            f(m, window, cx).into_any_element()
+        }));
+        self
+    }
+
+    pub fn decorations(mut self, decorations: Vec<DiffDecoration>) -> Self {
+        self.decorations = decorations;
+        self
+    }
+
+    pub fn annotations(mut self, annotations: Vec<DiffAnnotation>) -> Self {
+        self.annotations = annotations;
+        self
+    }
+
+    pub fn render_annotation<E, F>(mut self, f: F) -> Self
+    where
+        E: IntoElement,
+        F: Fn(&DiffAnnotation, &mut Window, &mut App) -> E + 'static,
+    {
+        self.render_annotation = Some(Rc::new(move |ann, window, cx| {
+            f(ann, window, cx).into_any_element()
+        }));
+        self
+    }
+
+    pub fn on_add_annotation<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&DiffLineRange, &mut Window, &mut App) + 'static,
+    {
+        self.on_add_annotation = Some(Rc::new(f));
+        self
+    }
+}
+
+impl Styled for Diff {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+struct RenderStateSnapshot {
+    list_state: ListState,
+    horizontal_scroll: ScrollHandle,
+    focus_handle: FocusHandle,
+    estimated_content_width: Pixels,
+    has_rows: bool,
+}
+
+impl RenderOnce for Diff {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let overlays = OverlayIndex::build(self.annotations, self.gutter_markers, self.decorations);
+        let snapshot = {
+            let state = self.state.read(cx);
+            let annotated_rows = overlays.annotated_row_indices(state);
+            state.sync_annotations(overlays.annotation_fingerprint, annotated_rows);
+            RenderStateSnapshot {
+                list_state: state.list_state(),
+                horizontal_scroll: state.horizontal_scroll(),
+                focus_handle: state.focus_handle(cx),
+                estimated_content_width: state.estimated_content_width(),
+                has_rows: !state.rows().is_empty(),
+            }
+        };
+
+        let horizontal = snapshot.horizontal_scroll.clone();
+        let vertical_list = snapshot.list_state.clone();
+        let entity_uid = self.state.entity_id().as_u64();
+        let soft_wrap = self.soft_wrap;
+
+        let cfg = Rc::new(RenderConfig {
+            show_line_numbers: self.show_line_numbers,
+            syntax_highlight: self.syntax_highlight,
+            soft_wrap,
+            change_indicator: self.change_indicator,
+            hover_highlight: self.hover_highlight,
+            header_prefix: self.header_prefix,
+            header_suffix: self.header_suffix,
+            render_gutter_marker: self.render_gutter_marker,
+            render_annotation: self.render_annotation,
+            on_add_annotation: self.on_add_annotation,
+            overlays,
+            horizontal_scroll: horizontal.clone(),
+        });
+
+        let state_for_rows = self.state.clone();
+        let state_for_copy = self.state.clone();
+        let palette = ThemePalette::for_mode(cx.theme().mode);
+
+        let viewport_w = horizontal.bounds().size.width;
+        let list_el = list(snapshot.list_state, move |ix, window, cx| {
+            render_list_row(ix, &state_for_rows, &cfg, window, cx)
+        })
+        .h_full()
+        .when(soft_wrap, |el| el.w_full())
+        .when(!soft_wrap, |el| {
+            let target_w = snapshot.estimated_content_width.max(viewport_w);
+            el.min_w_full().w(target_w)
+        });
+
+        let tracked_strip = div()
+            .id(("code-diff-strip", entity_uid))
+            .size_full()
+            .overflow_x_hidden()
+            .when(!soft_wrap, |el| el.track_scroll(&horizontal))
+            .child(list_el);
+
+        let mut root = div()
+            .id(("code-diff-root", entity_uid))
+            .relative()
+            .key_context(CODE_DIFF_CONTEXT)
+            .track_focus(&snapshot.focus_handle)
+            .on_action(move |_: &CopyAction, _window, cx| {
+                let text = state_for_copy.read(cx).selected_text();
+                if text.is_empty() {
+                    cx.propagate();
+                } else {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            })
+            .bg(palette.bg)
+            .text_color(palette.fg)
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(tracked_strip)
+            .when(!soft_wrap && snapshot.has_rows, |el| {
+                el.child(
+                    ScrollableMask::new(Axis::Horizontal, &horizontal)
+                        .id(("code-diff-hmask", entity_uid)),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(Scrollbar::vertical(&vertical_list).viewport_from_layout()),
+            )
+            .when(!soft_wrap && snapshot.has_rows, |el| {
+                el.child(Scrollbar::horizontal(&horizontal))
+            });
+
+        root.style().refine(&self.style);
+        root
+    }
+}
+
+struct RowSnapshot {
+    row: DisplayRow,
+    doc: DiffDocument,
+    collapsed: bool,
+}
+
+fn pin_to_viewport(el: gpui::Div, cfg: &RenderConfig) -> gpui::Div {
+    if cfg.soft_wrap {
+        return el.w_full();
+    }
+    let viewport_w = cfg.horizontal_scroll.bounds().size.width;
+    let offset_x = cfg.horizontal_scroll.offset().x;
+    if viewport_w > px(0.) {
+        el.w(viewport_w).ml(-offset_x)
+    } else {
+        el.w_full()
+    }
+}
+
+fn render_list_row(
+    ix: usize,
+    state_entity: &Entity<DiffState>,
+    cfg: &Rc<RenderConfig>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let mode = cx.theme().mode;
+    let dark = mode == ThemeMode::Dark;
+    let palette = ThemePalette::for_mode(mode);
+    let highlight_theme = Arc::clone(&cx.theme().highlight_theme);
+    let weak_state = state_entity.downgrade();
+
+    let Some(snap) = ({
+        let state = state_entity.read(cx);
+        state.rows().get(ix).cloned().and_then(|row| {
+            let file_ix = match &row {
+                DisplayRow::FileHeader { file_ix }
+                | DisplayRow::HunkHeader { file_ix, .. }
+                | DisplayRow::Fold { file_ix, .. }
+                | DisplayRow::UnifiedLine { file_ix, .. }
+                | DisplayRow::SplitLine { file_ix, .. } => *file_ix,
+            };
+            let doc = state.files().get(file_ix).cloned()?;
+            let collapsed = state.is_file_collapsed(doc.path());
+            Some(RowSnapshot {
+                row,
+                doc,
+                collapsed,
+            })
+        })
+    }) else {
+        return div().into_any_element();
+    };
+    let RowSnapshot {
+        row,
+        doc,
+        collapsed,
+    } = snap;
+
+    match row {
+        DisplayRow::FileHeader { file_ix } => render_file_header_row(
+            ix,
+            file_ix,
+            &doc,
+            collapsed,
+            state_entity,
+            cfg,
+            palette,
+            window,
+            cx,
+        ),
+        DisplayRow::HunkHeader { header, .. } => render_hunk_header_row(header, cfg, palette),
+        DisplayRow::Fold {
+            segment_ix,
+            start_line_ix,
+            hidden_count,
+            ..
+        } => render_fold_row(
+            ix,
+            FoldKey {
+                doc_id: doc.doc_id(),
+                segment_ix,
+                start_line_ix,
+            },
+            hidden_count,
+            state_entity,
+            cfg,
+            palette,
+        ),
+        DisplayRow::UnifiedLine {
+            segment_ix,
+            line_ix,
+            ..
+        } => {
+            let highlighted = cfg.syntax_highlight.then(|| {
+                DiffState::ensure_highlighted(&doc, dark, highlight_theme, weak_state, cx)
+            });
+            let highlighted_doc = highlighted.flatten();
+            render_unified_line_row(
+                ix,
+                &doc,
+                segment_ix,
+                line_ix,
+                highlighted_doc.as_deref(),
+                state_entity,
+                cfg,
+                palette,
+                window,
+                cx,
+            )
+        }
+        DisplayRow::SplitLine {
+            segment_ix,
+            left_line_ix,
+            right_line_ix,
+            ..
+        } => {
+            let highlighted = cfg.syntax_highlight.then(|| {
+                DiffState::ensure_highlighted(&doc, dark, highlight_theme, weak_state, cx)
+            });
+            let highlighted_doc = highlighted.flatten();
+            render_split_line_row(
+                ix,
+                &doc,
+                segment_ix,
+                left_line_ix,
+                right_line_ix,
+                highlighted_doc.as_deref(),
+                state_entity,
+                cfg,
+                palette,
+                window,
+                cx,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_file_header_row(
+    row_ix: usize,
+    file_ix: usize,
+    doc: &DiffDocument,
+    collapsed: bool,
+    state_entity: &Entity<DiffState>,
+    cfg: &Rc<RenderConfig>,
+    palette: ThemePalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let entity_toggle = state_entity.clone();
+    let chevron = if collapsed {
+        IconName::ChevronRight
+    } else {
+        IconName::ChevronDown
+    };
+    let display_path = match doc.old_path() {
+        Some(old) if old != doc.path() => format!("{old} -> {}", doc.path()),
+        _ => doc.path().to_string(),
+    };
+    let prefix_el = cfg.header_prefix.as_ref().map(|f| f(doc, window, cx));
+    let suffix_el = cfg.header_suffix.as_ref().map(|f| f(doc, window, cx));
+
+    let header = pin_to_viewport(
+        h_flex()
+            .min_w_0()
+            .min_h(px(36.))
+            .px(px(12.))
+            .py(px(6.))
+            .mt(if row_ix == 0 { px(0.) } else { px(8.) })
+            .bg(palette.surface)
+            .border_t_1()
+            .border_b_1()
+            .border_color(palette.border)
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .id(("code-diff-collapse", row_ix))
+                            .w(px(20.))
+                            .h(px(20.))
+                            .flex_shrink_0()
+                            .rounded(px(Metrics::RADIUS_SM))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.hover))
+                            .on_click(move |_, _window, cx| {
+                                entity_toggle.update(cx, |s, cx| {
+                                    s.toggle_file_collapsed(file_ix, cx);
+                                });
+                            })
+                            .child(lucide_icon(chevron, px(ICON_MICRO), palette.fg_muted)),
+                    )
+                    .when_some(prefix_el, |el, p| el.child(div().flex_shrink_0().child(p)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(MONO_FONT)
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(palette.fg)
+                            .child(display_path),
+                    ),
+            )
+            .when_some(suffix_el, |el, s| el.child(div().flex_shrink_0().child(s))),
+        cfg,
+    );
+
+    let file_anns = cfg.overlays.file_annotations.get(doc.path());
+    if let (Some(anns), Some(render_ann)) = (file_anns, &cfg.render_annotation)
+        && !anns.is_empty()
+    {
+        let mut stack = v_flex().w_full().min_w_0().child(header);
+        for ann in anns {
+            stack = stack.child(pin_to_viewport(
+                div()
+                    .min_w_0()
+                    .px(px(14.))
+                    .py(px(8.))
+                    .bg(palette.surface)
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .child(render_ann(ann, window, cx)),
+                cfg,
+            ));
+        }
+        return stack.into_any_element();
+    }
+
+    header.into_any_element()
+}
+
+fn render_hunk_header_row(
+    header: SharedString,
+    cfg: &RenderConfig,
+    palette: ThemePalette,
+) -> AnyElement {
+    pin_to_viewport(
+        h_flex()
+            .min_w_0()
+            .h(px(24.))
+            .px(px(14.))
+            .items_center()
+            .bg(palette.diff_hunk_bg)
+            .border_y_1()
+            .border_color(palette.border_subtle)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(MONO_FONT)
+                    .text_size(px(Metrics::TYPE_META))
+                    .text_color(palette.fg_muted)
+                    .child(header),
+            ),
+        cfg,
+    )
+    .into_any_element()
+}
+
+fn render_fold_row(
+    row_ix: usize,
+    fold_key: FoldKey,
+    hidden_count: usize,
+    state_entity: &Entity<DiffState>,
+    cfg: &RenderConfig,
+    palette: ThemePalette,
+) -> AnyElement {
+    let entity_expand = state_entity.clone();
+    let label = if hidden_count == 1 {
+        "Expand 1 hidden line".to_string()
+    } else {
+        format!("Expand {hidden_count} hidden lines")
+    };
+    pin_to_viewport(
+        h_flex()
+            .min_w_0()
+            .h(px(26.))
+            .px(px(14.))
+            .items_center()
+            .gap(px(8.))
+            .bg(palette.diff_hunk_bg)
+            .border_y_1()
+            .border_color(palette.border_subtle)
+            .child(
+                div()
+                    .id(("code-diff-fold", row_ix))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .rounded(px(Metrics::RADIUS_SM))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .hover(move |s| s.bg(palette.surface_2))
+                    .on_click(move |_, _window, cx| {
+                        entity_expand.update(cx, |s, cx| {
+                            s.expand_fold(fold_key, cx);
+                        });
+                    })
+                    .child(lucide_icon(
+                        IconName::UnfoldVertical,
+                        px(ICON_MICRO),
+                        palette.fg_muted,
+                    ))
+                    .child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .text_size(px(Metrics::TYPE_META))
+                            .text_color(palette.fg_muted)
+                            .child(label),
+                    ),
+            ),
+        cfg,
+    )
+    .into_any_element()
+}
+
+struct LineColors {
+    row_bg: Hsla,
+    bar_color: Hsla,
+    sign_char: &'static str,
+    sign_color: Hsla,
+    emphasis_bg: Option<Hsla>,
+}
+
+fn resolve_line_colors(kind: DiffLineKind, palette: ThemePalette) -> LineColors {
+    match kind {
+        DiffLineKind::Added => LineColors {
+            row_bg: palette.diff_add_bg,
+            bar_color: palette.diff_add_fg,
+            sign_char: "+",
+            sign_color: palette.diff_add_fg,
+            emphasis_bg: Some(palette.diff_add_strong_bg),
+        },
+        DiffLineKind::Deleted => LineColors {
+            row_bg: palette.diff_del_bg,
+            bar_color: palette.diff_del_fg,
+            sign_char: "-",
+            sign_color: palette.diff_del_fg,
+            emphasis_bg: Some(palette.diff_del_strong_bg),
+        },
+        DiffLineKind::Context => LineColors {
+            row_bg: gpui::transparent_black(),
+            bar_color: gpui::transparent_black(),
+            sign_char: " ",
+            sign_color: palette.fg_subtle,
+            emphasis_bg: None,
+        },
+    }
+}
+
+fn build_code_element(
+    line: &DiffLine,
+    side: DiffSide,
+    line_no: Option<usize>,
+    highlighted: Option<&HighlightedDocument>,
+    emphasis_bg: Option<Hsla>,
+    soft_wrap: bool,
+    palette: ThemePalette,
+) -> AnyElement {
+    let text_str = line.text.as_ref();
+    let syntax_spans = highlighted
+        .and_then(|h| line_no.map(|n| h.line_spans(side, n)))
+        .unwrap_or(&[]);
+    let runs = merge_line_highlights(text_str, syntax_spans, &line.emphasis_ranges, emphasis_bg);
+
+    let styled_text = if runs.is_empty() {
+        StyledText::new(if text_str.is_empty() {
+            SharedString::from(" ")
+        } else {
+            line.text.clone()
+        })
+    } else {
+        StyledText::new(line.text.clone()).with_highlights(runs)
+    };
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .px(px(8.))
+        .font_family(MONO_FONT)
+        .text_size(px(Metrics::TYPE_DESC))
+        .line_height(px(LINE_HEIGHT_PX))
+        .text_color(palette.fg)
+        .when(!soft_wrap, |el| el.whitespace_nowrap())
+        .child(styled_text)
+        .into_any_element()
+}
+
+#[derive(Clone, Copy)]
+struct LineAnchor {
+    side: DiffSide,
+    line: usize,
+}
+
+fn line_anchor_side_and_number(line: &DiffLine) -> Option<LineAnchor> {
+    match line.kind {
+        DiffLineKind::Deleted => line.old_line.map(|line| LineAnchor {
+            side: DiffSide::Original,
+            line,
+        }),
+        DiffLineKind::Added | DiffLineKind::Context => line
+            .new_line
+            .map(|line| LineAnchor {
+                side: DiffSide::Modified,
+                line,
+            })
+            .or_else(|| {
+                line.old_line.map(|line| LineAnchor {
+                    side: DiffSide::Original,
+                    line,
+                })
+            }),
+    }
+}
+
+fn collect_annotations_for_line<'a>(
+    overlays: &'a OverlayIndex,
+    path: &SharedString,
+    old_line: Option<usize>,
+    new_line: Option<usize>,
+    kind: DiffLineKind,
+) -> Vec<&'a DiffAnnotation> {
+    let mut out = Vec::new();
+    if let Some(n) = old_line
+        && kind != DiffLineKind::Added
+        && let Some(anns) = overlays.line_annotations.get(&LineAnchorKey {
+            path: path.clone(),
+            side: DiffSide::Original,
+            line: n,
+        })
+    {
+        out.extend(anns.iter());
+    }
+    if let Some(n) = new_line
+        && kind != DiffLineKind::Deleted
+        && let Some(anns) = overlays.line_annotations.get(&LineAnchorKey {
+            path: path.clone(),
+            side: DiffSide::Modified,
+            line: n,
+        })
+    {
+        out.extend(anns.iter());
+    }
+    out
+}
+
+fn render_marker_slot(
+    markers: Vec<&DiffGutterMarker>,
+    cfg: &RenderConfig,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::Div {
+    let mut slot = h_flex()
+        .min_w(px(MARKER_SLOT_WIDTH_PX))
+        .h(px(LINE_HEIGHT_PX))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(2.));
+    if let Some(render_fn) = &cfg.render_gutter_marker {
+        for marker in markers {
+            slot = slot.child(render_fn(marker, window, cx));
+        }
+    }
+    slot
+}
+
+#[derive(Clone, Copy)]
+struct LineSelectionState {
+    old: bool,
+    new: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_unified_line_row(
+    row_ix: usize,
+    doc: &DiffDocument,
+    segment_ix: usize,
+    line_ix: usize,
+    highlighted: Option<&HighlightedDocument>,
+    state_entity: &Entity<DiffState>,
+    cfg: &Rc<RenderConfig>,
+    palette: ThemePalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let line = &doc.segments()[segment_ix].lines[line_ix];
+    let colors = resolve_line_colors(line.kind, palette);
+    let anchor = line_anchor_side_and_number(line);
+    let primary_side = anchor.map_or(DiffSide::Modified, |a| a.side);
+    let primary_line_no = anchor.map(|a| a.line);
+
+    let sel = {
+        let state = state_entity.read(cx);
+        LineSelectionState {
+            old: line
+                .old_line
+                .is_some_and(|n| state.is_line_selected(doc.path(), DiffSide::Original, n)),
+            new: line
+                .new_line
+                .is_some_and(|n| state.is_line_selected(doc.path(), DiffSide::Modified, n)),
+        }
+    };
+    let selected = sel.old || sel.new;
+
+    let dec_bg = primary_line_no.and_then(|n| {
+        cfg.overlays
+            .decoration_bg(doc.path(), primary_side, n)
+            .or_else(|| {
+                line.old_line.and_then(|old_n| {
+                    cfg.overlays
+                        .decoration_bg(doc.path(), DiffSide::Original, old_n)
+                })
+            })
+    });
+
+    let effective_bg = if selected {
+        palette.info_bg
+    } else if let Some(bg) = dec_bg {
+        bg
+    } else {
+        colors.row_bg
+    };
+
+    let single_column = doc.status() == DiffFileStatus::Unchanged;
+    let mut markers: Vec<&DiffGutterMarker> = Vec::new();
+    if let Some(old_n) = line.old_line
+        && line.kind != DiffLineKind::Added
+        && let Some(found) = cfg.overlays.gutter_markers.get(&LineAnchorKey {
+            path: doc.path().clone(),
+            side: DiffSide::Original,
+            line: old_n,
+        })
+    {
+        markers.extend(found.iter());
+    }
+    if let Some(new_n) = line.new_line
+        && line.kind != DiffLineKind::Deleted
+        && let Some(found) = cfg.overlays.gutter_markers.get(&LineAnchorKey {
+            path: doc.path().clone(),
+            side: DiffSide::Modified,
+            line: new_n,
+        })
+    {
+        markers.extend(found.iter());
+    }
+    let marker_slot = render_marker_slot(markers, cfg, window, cx);
+
+    let hover_line = matches!(
+        cfg.hover_highlight,
+        DiffHoverHighlight::Line | DiffHoverHighlight::Both
+    );
+    let hover_line_number = matches!(
+        cfg.hover_highlight,
+        DiffHoverHighlight::LineNumber | DiffHoverHighlight::Both
+    );
+
+    let add_anchor = if sel.old && !sel.new {
+        line.old_line.map(|line| LineAnchor {
+            side: DiffSide::Original,
+            line,
+        })
+    } else {
+        anchor
+    };
+
+    let add_btn = if let (Some(on_add), Some(add_anchor)) = (&cfg.on_add_annotation, add_anchor) {
+        let on_add = Rc::clone(on_add);
+        let state_add = state_entity.clone();
+        let path_add = doc.path().clone();
+        div()
+            .id(("code-diff-add", row_ix))
+            .w(px(ADD_BTN_WIDTH_PX))
+            .h(px(LINE_HEIGHT_PX))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(palette.fg_subtle)
+            .opacity(0.65)
+            .hover(move |s| s.opacity(1.0).bg(palette.hover).text_color(palette.accent))
+            .on_click(move |_, window, cx| {
+                let pos = DiffLinePosition::new(path_add.clone(), add_anchor.side, add_anchor.line);
+                let range = state_add.read(cx).range_for_add_button(pos);
+                on_add(&range, window, cx);
+            })
+            .child(Icon::new(IconName::Plus).size(px(11.)))
+            .into_any_element()
+    } else {
+        div()
+            .w(px(ADD_BTN_WIDTH_PX))
+            .flex_shrink_0()
+            .into_any_element()
+    };
+
+    let num_cell = |id_tag: &'static str, num: Option<usize>, click_side: DiffSide| {
+        let entity_sel = state_entity.clone();
+        let path_sel = doc.path().clone();
+        let cell_selected = match click_side {
+            DiffSide::Original => sel.old,
+            DiffSide::Modified => sel.new,
+        };
+        div()
+            .id((id_tag, row_ix))
+            .w(px(LINE_NUM_WIDTH_PX))
+            .flex_shrink_0()
+            .pr(px(8.))
+            .text_right()
+            .font_family(MONO_FONT)
+            .text_size(px(Metrics::TYPE_META))
+            .line_height(px(LINE_HEIGHT_PX))
+            .text_color(if cell_selected {
+                palette.fg
+            } else {
+                palette.fg_subtle
+            })
+            .when_some(num, |el, n| {
+                el.cursor_pointer()
+                    .when(hover_line_number, |el| {
+                        el.hover(move |s| s.bg(palette.hover).text_color(palette.fg))
+                    })
+                    .on_click(move |ev, _window, cx| {
+                        let shift = ev.modifiers().shift;
+                        entity_sel.update(cx, |s, cx| {
+                            s.select_line_click(
+                                DiffLinePosition::new(path_sel.clone(), click_side, n),
+                                shift,
+                                cx,
+                            );
+                        });
+                    })
+                    .child(n.to_string())
+            })
+    };
+
+    let code_el = build_code_element(
+        line,
+        primary_side,
+        primary_line_no,
+        highlighted,
+        colors.emphasis_bg,
+        cfg.soft_wrap,
+        palette,
+    );
+
+    let line_row = h_flex()
+        .w_full()
+        .min_w_0()
+        .min_h(px(LINE_HEIGHT_PX))
+        .items_start()
+        .bg(effective_bg)
+        .when(hover_line && !selected, |el| {
+            el.hover(move |s| s.bg(palette.hover))
+        })
+        .when(cfg.change_indicator == DiffChangeIndicator::Bars, |el| {
+            el.child(
+                div()
+                    .w(px(3.))
+                    .h_full()
+                    .min_h(px(LINE_HEIGHT_PX))
+                    .flex_shrink_0()
+                    .bg(colors.bar_color),
+            )
+        })
+        .child(add_btn)
+        .child(marker_slot)
+        .when(cfg.show_line_numbers && !single_column, |el| {
+            el.child(num_cell(
+                "code-diff-old-ln",
+                line.old_line,
+                DiffSide::Original,
+            ))
+            .child(num_cell(
+                "code-diff-new-ln",
+                line.new_line,
+                DiffSide::Modified,
+            ))
+        })
+        .when(cfg.show_line_numbers && single_column, |el| {
+            el.child(num_cell("code-diff-ln", primary_line_no, primary_side))
+        })
+        .when(
+            cfg.change_indicator == DiffChangeIndicator::Signs
+                || (!single_column && cfg.change_indicator == DiffChangeIndicator::Bars),
+            |el| {
+                el.child(
+                    div()
+                        .w(px(14.))
+                        .flex_shrink_0()
+                        .text_center()
+                        .font_family(MONO_FONT)
+                        .text_size(px(Metrics::TYPE_DESC))
+                        .line_height(px(LINE_HEIGHT_PX))
+                        .text_color(colors.sign_color)
+                        .child(colors.sign_char),
+                )
+            },
+        )
+        .child(code_el);
+
+    let anns = collect_annotations_for_line(
+        &cfg.overlays,
+        doc.path(),
+        line.old_line,
+        line.new_line,
+        line.kind,
+    );
+    if !anns.is_empty()
+        && let Some(render_ann) = &cfg.render_annotation
+    {
+        let mut stack = v_flex().w_full().min_w_0().child(line_row);
+        for ann in anns {
+            stack = stack.child(pin_to_viewport(
+                div()
+                    .min_w_0()
+                    .px(px(16.))
+                    .py(px(8.))
+                    .bg(palette.surface)
+                    .border_y_1()
+                    .border_color(palette.border_subtle)
+                    .child(render_ann(ann, window, cx)),
+                cfg,
+            ));
+        }
+        return stack.into_any_element();
+    }
+
+    line_row.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_split_side_cell(
+    row_ix: usize,
+    id_suffix: &'static str,
+    side: DiffSide,
+    doc: &DiffDocument,
+    line: Option<&DiffLine>,
+    highlighted: Option<&HighlightedDocument>,
+    state_entity: &Entity<DiffState>,
+    cfg: &Rc<RenderConfig>,
+    palette: ThemePalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(line) = line else {
+        return div()
+            .flex_1()
+            .min_w_0()
+            .min_h(px(LINE_HEIGHT_PX))
+            .bg(palette.surface)
+            .into_any_element();
+    };
+
+    let line_no = match side {
+        DiffSide::Original => line.old_line,
+        DiffSide::Modified => line.new_line,
+    };
+    let colors = resolve_line_colors(line.kind, palette);
+    let selected =
+        line_no.is_some_and(|n| state_entity.read(cx).is_line_selected(doc.path(), side, n));
+    let dec_bg = line_no.and_then(|n| cfg.overlays.decoration_bg(doc.path(), side, n));
+    let effective_bg = if selected {
+        palette.info_bg
+    } else if let Some(bg) = dec_bg {
+        bg
+    } else {
+        colors.row_bg
+    };
+
+    let markers: Vec<&DiffGutterMarker> = line_no
+        .and_then(|n| {
+            cfg.overlays.gutter_markers.get(&LineAnchorKey {
+                path: doc.path().clone(),
+                side,
+                line: n,
+            })
+        })
+        .map(|v| v.iter().collect())
+        .unwrap_or_default();
+    let marker_slot = render_marker_slot(markers, cfg, window, cx);
+
+    let hover_line = matches!(
+        cfg.hover_highlight,
+        DiffHoverHighlight::Line | DiffHoverHighlight::Both
+    );
+    let hover_line_number = matches!(
+        cfg.hover_highlight,
+        DiffHoverHighlight::LineNumber | DiffHoverHighlight::Both
+    );
+
+    let add_btn = if let (Some(on_add), Some(num)) = (&cfg.on_add_annotation, line_no) {
+        let on_add = Rc::clone(on_add);
+        let state_add = state_entity.clone();
+        let path_add = doc.path().clone();
+        div()
+            .id((id_suffix, row_ix))
+            .w(px(ADD_BTN_WIDTH_PX))
+            .h(px(LINE_HEIGHT_PX))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(palette.fg_subtle)
+            .opacity(0.65)
+            .hover(move |s| s.opacity(1.0).bg(palette.hover).text_color(palette.accent))
+            .on_click(move |_, window, cx| {
+                let pos = DiffLinePosition::new(path_add.clone(), side, num);
+                let range = state_add.read(cx).range_for_add_button(pos);
+                on_add(&range, window, cx);
+            })
+            .child(Icon::new(IconName::Plus).size(px(11.)))
+            .into_any_element()
+    } else {
+        div()
+            .w(px(ADD_BTN_WIDTH_PX))
+            .flex_shrink_0()
+            .into_any_element()
+    };
+
+    let entity_sel = state_entity.clone();
+    let path_sel = doc.path().clone();
+    let ln_id = match side {
+        DiffSide::Original => "code-diff-split-old-ln",
+        DiffSide::Modified => "code-diff-split-new-ln",
+    };
+
+    let code_el = build_code_element(
+        line,
+        side,
+        line_no,
+        highlighted,
+        colors.emphasis_bg,
+        cfg.soft_wrap,
+        palette,
+    );
+
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h(px(LINE_HEIGHT_PX))
+        .items_start()
+        .bg(effective_bg)
+        .when(hover_line && !selected, |el| {
+            el.hover(move |s| s.bg(palette.hover))
+        })
+        .when(cfg.change_indicator == DiffChangeIndicator::Bars, |el| {
+            el.child(
+                div()
+                    .w(px(3.))
+                    .h_full()
+                    .min_h(px(LINE_HEIGHT_PX))
+                    .flex_shrink_0()
+                    .bg(colors.bar_color),
+            )
+        })
+        .child(add_btn)
+        .child(marker_slot)
+        .when(cfg.show_line_numbers, |el| {
+            el.child(
+                div()
+                    .id((ln_id, row_ix))
+                    .w(px(LINE_NUM_WIDTH_PX))
+                    .flex_shrink_0()
+                    .pr(px(8.))
+                    .text_right()
+                    .font_family(MONO_FONT)
+                    .text_size(px(Metrics::TYPE_META))
+                    .line_height(px(LINE_HEIGHT_PX))
+                    .text_color(if selected {
+                        palette.fg
+                    } else {
+                        palette.fg_subtle
+                    })
+                    .when_some(line_no, |cell, n| {
+                        cell.cursor_pointer()
+                            .when(hover_line_number, |el| {
+                                el.hover(move |s| s.bg(palette.hover).text_color(palette.fg))
+                            })
+                            .on_click(move |ev, _window, cx| {
+                                let shift = ev.modifiers().shift;
+                                entity_sel.update(cx, |s, cx| {
+                                    s.select_line_click(
+                                        DiffLinePosition::new(path_sel.clone(), side, n),
+                                        shift,
+                                        cx,
+                                    );
+                                });
+                            })
+                            .child(n.to_string())
+                    }),
+            )
+        })
+        .when(cfg.change_indicator == DiffChangeIndicator::Signs, |el| {
+            el.child(
+                div()
+                    .w(px(14.))
+                    .flex_shrink_0()
+                    .text_center()
+                    .font_family(MONO_FONT)
+                    .text_size(px(Metrics::TYPE_DESC))
+                    .line_height(px(LINE_HEIGHT_PX))
+                    .text_color(colors.sign_color)
+                    .child(colors.sign_char),
+            )
+        })
+        .child(code_el)
+        .into_any_element()
+}
+
+struct SplitAnnotationEntry<'a> {
+    side: DiffSide,
+    ann: &'a DiffAnnotation,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_split_line_row(
+    row_ix: usize,
+    doc: &DiffDocument,
+    segment_ix: usize,
+    left_line_ix: Option<usize>,
+    right_line_ix: Option<usize>,
+    highlighted: Option<&HighlightedDocument>,
+    state_entity: &Entity<DiffState>,
+    cfg: &Rc<RenderConfig>,
+    palette: ThemePalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let lines = &doc.segments()[segment_ix].lines;
+    let left_line = left_line_ix.map(|i| &lines[i]);
+    let right_line = right_line_ix.map(|i| &lines[i]);
+
+    let left_cell = render_split_side_cell(
+        row_ix,
+        "code-diff-split-add-left",
+        DiffSide::Original,
+        doc,
+        left_line,
+        highlighted,
+        state_entity,
+        cfg,
+        palette,
+        window,
+        cx,
+    );
+    let right_cell = render_split_side_cell(
+        row_ix,
+        "code-diff-split-add-right",
+        DiffSide::Modified,
+        doc,
+        right_line,
+        highlighted,
+        state_entity,
+        cfg,
+        palette,
+        window,
+        cx,
+    );
+
+    let split_row = h_flex()
+        .w_full()
+        .min_w_0()
+        .items_stretch()
+        .child(left_cell)
+        .child(div().w(px(1.)).flex_shrink_0().bg(palette.border_subtle))
+        .child(right_cell);
+
+    let mut anns: Vec<SplitAnnotationEntry<'_>> = Vec::new();
+    let mut has_original = false;
+    if let Some(old_n) = left_line.and_then(|l| l.old_line)
+        && let Some(found) = cfg.overlays.line_annotations.get(&LineAnchorKey {
+            path: doc.path().clone(),
+            side: DiffSide::Original,
+            line: old_n,
+        })
+    {
+        has_original = true;
+        anns.extend(found.iter().map(|ann| SplitAnnotationEntry {
+            side: DiffSide::Original,
+            ann,
+        }));
+    }
+    if let Some(new_n) = right_line.and_then(|l| l.new_line)
+        && let Some(found) = cfg.overlays.line_annotations.get(&LineAnchorKey {
+            path: doc.path().clone(),
+            side: DiffSide::Modified,
+            line: new_n,
+        })
+    {
+        anns.extend(found.iter().map(|ann| SplitAnnotationEntry {
+            side: DiffSide::Modified,
+            ann,
+        }));
+    }
+
+    if !anns.is_empty()
+        && let Some(render_ann) = &cfg.render_annotation
+    {
+        let mut stack = v_flex().w_full().min_w_0().child(split_row);
+        for entry in anns {
+            let side_label = match entry.side {
+                DiffSide::Original => "Original",
+                DiffSide::Modified => "Modified",
+            };
+            stack = stack.child(pin_to_viewport(
+                v_flex()
+                    .min_w_0()
+                    .px(px(16.))
+                    .py(px(8.))
+                    .gap(px(6.))
+                    .bg(palette.surface)
+                    .border_y_1()
+                    .border_color(palette.border_subtle)
+                    .when(has_original, |el| {
+                        el.child(h_flex().child(neutral_badge(side_label, palette)))
+                    })
+                    .child(render_ann(entry.ann, window, cx)),
+                cfg,
+            ));
+        }
+        return stack.into_any_element();
+    }
+
+    split_row.into_any_element()
+}
