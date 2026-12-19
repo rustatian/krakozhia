@@ -25,8 +25,8 @@ use crate::state::AppRoute;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
-    SelectMenuOption, SelectMenuSpec, action_button, empty_state, neutral_badge,
-    segmented_control, select_menu, surface_card, tone_badge,
+    SelectMenuOption, SelectMenuSpec, action_button, empty_state, neutral_badge, segmented_control,
+    select_menu, surface_card, tone_badge,
 };
 use crate::ui::push_toast;
 
@@ -201,8 +201,10 @@ impl ReviewDetailView {
                 options.push(SelectMenuOption::new("Base diff", cmp_rev == 0));
                 for rev in compare_candidates.iter().rev() {
                     let short: String = rev.head_sha.chars().take(7).collect();
-                    let opt =
-                        SelectMenuOption::new(format!("vs r{}", rev.revision), cmp_rev == rev.revision);
+                    let opt = SelectMenuOption::new(
+                        format!("vs r{}", rev.revision),
+                        cmp_rev == rev.revision,
+                    );
                     options.push(if short.is_empty() {
                         opt
                     } else {

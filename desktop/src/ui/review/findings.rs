@@ -182,8 +182,8 @@ impl ReviewDetailView {
                     ));
             if expanded {
                 for finding in &hidden {
-                    hidden_section =
-                        hidden_section.child(self.render_finding_card(finding, card_ctx, window, cx));
+                    hidden_section = hidden_section
+                        .child(self.render_finding_card(finding, card_ctx, window, cx));
                 }
             }
             list = list.child(hidden_section);

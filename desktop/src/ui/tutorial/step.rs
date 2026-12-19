@@ -1336,7 +1336,13 @@ impl TutorialDetailView {
                             move |ann, window, cx| {
                                 let pal = ThemePalette::for_mode(cx.theme().mode);
                                 entity_ann.update(cx, |this, cx| {
-                                    this.render_step_diff_annotation(ann, &ann_prefix, pal, window, cx)
+                                    this.render_step_diff_annotation(
+                                        ann,
+                                        &ann_prefix,
+                                        pal,
+                                        window,
+                                        cx,
+                                    )
                                 })
                             }
                         })

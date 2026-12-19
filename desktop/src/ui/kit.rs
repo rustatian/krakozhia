@@ -618,9 +618,10 @@ pub fn select_menu(
                                         palette.fg_subtle,
                                     ))
                                     .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&search).appearance(false).small(),
-                                        ),
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&search).appearance(false).small()),
                                     ),
                             ),
                     )
@@ -1633,7 +1634,11 @@ mod tests {
         }
 
         impl Render for SelectHarness {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 let palette = ThemePalette::for_mode(ThemeMode::Dark);
                 let active = self.selected.get().unwrap_or(0);
                 let options = self
@@ -1643,27 +1648,24 @@ mod tests {
                     .map(|(idx, label)| SelectMenuOption::new(*label, idx == active))
                     .collect();
                 let selected = Rc::clone(&self.selected);
-                div()
-                    .size_full()
-                    .p(px(24.))
-                    .child(select_menu(
-                        SelectMenuSpec::new(
-                            DropdownButtonSpec {
-                                id: "test-select".into(),
-                                label: self.labels[active].into(),
-                                icon: None,
-                                size: ActionSize::Standard,
-                                disabled: false,
-                                tooltip: None,
-                                palette,
-                            },
-                            options,
-                        )
-                        .search_placeholder("Search items..."),
-                        move |idx, _, _| {
-                            selected.set(Some(idx));
+                div().size_full().p(px(24.)).child(select_menu(
+                    SelectMenuSpec::new(
+                        DropdownButtonSpec {
+                            id: "test-select".into(),
+                            label: self.labels[active].into(),
+                            icon: None,
+                            size: ActionSize::Standard,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
                         },
-                    ))
+                        options,
+                    )
+                    .search_placeholder("Search items..."),
+                    move |idx, _, _| {
+                        selected.set(Some(idx));
+                    },
+                ))
             }
         }
 

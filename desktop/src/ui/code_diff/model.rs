@@ -1681,8 +1681,16 @@ mod tests {
                         .collect()
                 })
                 .collect();
-            assert_eq!(got_del, case.expected_del_spans, "case '{}' deleted", case.name);
-            assert_eq!(got_add, case.expected_add_spans, "case '{}' added", case.name);
+            assert_eq!(
+                got_del, case.expected_del_spans,
+                "case '{}' deleted",
+                case.name
+            );
+            assert_eq!(
+                got_add, case.expected_add_spans,
+                "case '{}' added",
+                case.name
+            );
         }
     }
 

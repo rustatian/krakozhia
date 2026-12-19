@@ -47,30 +47,34 @@ impl ReviewDetailView {
     ) -> AnyElement {
         let now = now_unix_secs();
         let view = cx.entity();
-        let mut content = v_flex().w_full().min_w_0().gap(px(14.)).child(composer_card(
-            ComposerCardSpec {
-                title: Some("Add a general comment".into()),
-                location: None,
-                header_hint: None,
-                footer_hint: Some("Cmd/Ctrl+Enter to post".into()),
-                submit_id: "discussion-post-general".into(),
-                submit_label: "Post comment".into(),
-                submit_icon: Some(IconName::Send),
-                submit_variant: ActionVariant::Secondary,
-                button_size: ActionSize::Standard,
-                disabled: self.busy,
-                palette,
-            },
-            &self.general_composer,
-            None,
-            move |window, cx| {
-                view.update(cx, |this, cx| {
-                    this.submit_general_comment(window, cx);
-                });
-            },
-            window,
-            cx,
-        ));
+        let mut content = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(14.))
+            .child(composer_card(
+                ComposerCardSpec {
+                    title: Some("Add a general comment".into()),
+                    location: None,
+                    header_hint: None,
+                    footer_hint: Some("Cmd/Ctrl+Enter to post".into()),
+                    submit_id: "discussion-post-general".into(),
+                    submit_label: "Post comment".into(),
+                    submit_icon: Some(IconName::Send),
+                    submit_variant: ActionVariant::Secondary,
+                    button_size: ActionSize::Standard,
+                    disabled: self.busy,
+                    palette,
+                },
+                &self.general_composer,
+                None,
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.submit_general_comment(window, cx);
+                    });
+                },
+                window,
+                cx,
+            ));
 
         if detail.comments.is_empty() {
             content = content.child(surface_card(palette).child(empty_state(
@@ -82,9 +86,9 @@ impl ReviewDetailView {
             )));
         } else {
             for thread in &detail.comments {
-                content = content.child(self.render_comment_thread_card(
-                    thread, false, now, palette, window, cx,
-                ));
+                content = content.child(
+                    self.render_comment_thread_card(thread, false, now, palette, window, cx),
+                );
             }
         }
 
@@ -332,41 +336,44 @@ impl ReviewDetailView {
         }
 
         if reply_open && let Some(entry) = self.reply_composers.get(&root_id) {
-            card = card.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .pt(px(8.))
-                    .border_t_1()
-                    .border_color(palette.border_subtle)
-                    .gap(px(8.))
-                    .child(recessed_textarea(
-                        &entry.input,
-                        self.busy,
-                        palette,
-                        window,
-                        cx,
-                    ))
-                    .child(h_flex().items_center().justify_end().gap(px(6.)).child(
-                        action_button(
-                            ActionButtonSpec {
-                                id: SharedString::from(format!("{id_scope}-reply-send-{root_id}")),
-                                label: Some("Send reply".into()),
-                                icon: Some(IconName::Send),
-                                variant: ActionVariant::Secondary,
-                                size: ActionSize::Row,
-                                disabled: self.busy,
-                                tooltip: None,
-                                palette,
-                            },
-                            move |window, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.submit_reply_comment(root_id, window, cx);
-                                });
-                            },
-                        ),
-                    )),
-            );
+            card =
+                card.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
+                        .gap(px(8.))
+                        .child(recessed_textarea(
+                            &entry.input,
+                            self.busy,
+                            palette,
+                            window,
+                            cx,
+                        ))
+                        .child(h_flex().items_center().justify_end().gap(px(6.)).child(
+                            action_button(
+                                ActionButtonSpec {
+                                    id: SharedString::from(format!(
+                                        "{id_scope}-reply-send-{root_id}"
+                                    )),
+                                    label: Some("Send reply".into()),
+                                    icon: Some(IconName::Send),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: self.busy,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.submit_reply_comment(root_id, window, cx);
+                                    });
+                                },
+                            ),
+                        )),
+                );
         }
 
         surface_card(palette).child(card).into_any_element()
