@@ -63,7 +63,6 @@ struct ProjectLiveSignature {
     review_count: usize,
     tutorial_count: usize,
     candidate_count: usize,
-    jobs_sampled_at: Option<i64>,
 }
 
 fn project_signature(state: &WorkspaceState, project: &str) -> ProjectLiveSignature {
@@ -84,7 +83,6 @@ fn project_signature(state: &WorkspaceState, project: &str) -> ProjectLiveSignat
             .iter()
             .filter(|l| l.project == project)
             .count(),
-        jobs_sampled_at: state.jobs.sampled_at,
     }
 }
 
@@ -176,6 +174,22 @@ impl ProjectDetailView {
         cx.notify();
     }
 
+    /// Reloads project detail after connection recovery when missing or errored.
+    pub fn reload_if_needed_on_recovery(&mut self, cx: &mut Context<Self>) {
+        self.connected = true;
+        if self.load_task.is_none() && (self.error.is_some() || self.detail.is_none()) {
+            self.reload(self.detail.is_none(), cx);
+        }
+    }
+
+    fn active_project_slug(&self) -> &str {
+        self.detail
+            .as_ref()
+            .map(|d| d.project.trim())
+            .filter(|p| !p.is_empty())
+            .unwrap_or(&self.project)
+    }
+
     fn reload(&mut self, show_spinner: bool, cx: &mut Context<Self>) {
         if !self.connected {
             return;
@@ -200,6 +214,15 @@ impl ProjectDetailView {
                 this.load_task = None;
                 match result {
                     Ok(data) => {
+                        if let Some(ws) = &this.workspace_store {
+                            let canonical = data.project.trim();
+                            let key = if canonical.is_empty() {
+                                &this.project
+                            } else {
+                                canonical
+                            };
+                            this.last_signature = project_signature(&ws.read(cx).state, key);
+                        }
                         this.detail = Some(data);
                         this.error = None;
                     }
@@ -227,7 +250,8 @@ impl ProjectDetailView {
         if !self.connected {
             return;
         }
-        let next_sig = project_signature(&ws.read(cx).state, &self.project);
+        let canonical = self.active_project_slug().to_string();
+        let next_sig = project_signature(&ws.read(cx).state, &canonical);
         if next_sig == self.last_signature {
             return;
         }
@@ -581,11 +605,17 @@ impl gpui::Render for ProjectDetailView {
                 body = body.child(render_resources_card(&detail.resources, palette));
             }
             if !detail.jobs.is_empty() {
+                let queue_entity = cx.entity();
                 body = body.child(render_jobs_card(
                     &detail.jobs,
                     now,
                     palette,
                     Rc::clone(&nav_handler),
+                    Rc::new(move |_, cx| {
+                        queue_entity.update(cx, |this, cx| {
+                            this.open_filtered(ProjectFilterTarget::Jobs, cx);
+                        });
+                    }),
                 ));
             }
         }
@@ -1223,6 +1253,7 @@ fn render_jobs_card(
     now: i64,
     palette: GruvboxPalette,
     on_navigate: NavigateHandler,
+    on_open_queue: crate::ui::rail::ToggleHandler,
 ) -> AnyElement {
     let rows = v_flex()
         .gap(px(6.))
@@ -1298,12 +1329,11 @@ fn render_jobs_card(
         }))
         .into_any_element();
 
-    let all_jobs_nav = Rc::clone(&on_navigate);
     let right_slot = Button::new("proj-open-jobs")
         .link()
         .xsmall()
         .label("View queue")
-        .on_click(move |_, window, cx| all_jobs_nav(AppRoute::Jobs, window, cx))
+        .on_click(move |_, window, cx| on_open_queue(window, cx))
         .into_any_element();
 
     render_section_card(

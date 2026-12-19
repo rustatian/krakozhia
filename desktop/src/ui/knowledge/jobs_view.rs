@@ -107,7 +107,7 @@ fn project_workspace_jobs(
     status: JobStatusFilter,
 ) -> JobsStreamSnapshot {
     let target_status = status.to_proto();
-    let jobs = ws
+    let jobs: Vec<EnrichmentJobItem> = ws
         .jobs
         .iter()
         .filter(|j| project.is_empty() || j.project == project)
@@ -128,14 +128,30 @@ fn project_workspace_jobs(
             updated_at: j.updated_at,
         })
         .collect();
-    JobsStreamSnapshot {
-        jobs,
-        counts: JobStatusCounts {
+    let filtered = !project.trim().is_empty() || target_status != pb::JobStatus::Unspecified;
+    let counts = if filtered {
+        let mut counts = JobStatusCounts::default();
+        for job in &jobs {
+            match job.status {
+                pb::JobStatus::Pending => counts.pending += 1,
+                pb::JobStatus::Running => counts.running += 1,
+                pb::JobStatus::Done => counts.done += 1,
+                pb::JobStatus::Failed => counts.failed += 1,
+                pb::JobStatus::Unspecified => {}
+            }
+        }
+        counts
+    } else {
+        JobStatusCounts {
             pending: ws.pending,
             running: ws.running,
             done: ws.done,
             failed: ws.failed,
-        },
+        }
+    };
+    JobsStreamSnapshot {
+        jobs,
+        counts,
         sampled_at: ws.sampled_at,
     }
 }
@@ -152,6 +168,7 @@ pub struct JobsView {
     known_projects: BTreeSet<String>,
     pub(crate) expanded_errors: HashSet<i64>,
     pub(crate) stream_health: JobsStreamHealth,
+    pub(crate) list_error: Option<String>,
     stream_generation: u64,
     list_generation: u64,
     watch_task: Option<Task<()>>,
@@ -188,6 +205,7 @@ impl JobsView {
             } else {
                 JobsStreamHealth::Disconnected
             },
+            list_error: None,
             stream_generation: 0,
             list_generation: 0,
             watch_task: None,
@@ -226,10 +244,10 @@ impl JobsView {
             return;
         }
         self.project_filter = trimmed;
-        self.has_stream_frame = false;
         if self.paused {
             self.load_once_while_paused(cx);
         } else {
+            self.has_stream_frame = false;
             self.sync_stream(cx);
         }
         cx.notify();
@@ -241,10 +259,10 @@ impl JobsView {
             return;
         }
         self.status_filter = status;
-        self.has_stream_frame = false;
         if self.paused {
             self.load_once_while_paused(cx);
         } else {
+            self.has_stream_frame = false;
             self.sync_stream(cx);
         }
         cx.notify();
@@ -253,6 +271,21 @@ impl JobsView {
     /// Toggles live `WatchJobs` stream pause/resume without discarding the frozen table.
     pub fn toggle_pause(&mut self, cx: &mut Context<Self>) {
         self.paused = !self.paused;
+        self.list_error = None;
+        if self.paused && !self.has_stream_frame {
+            self.snapshot = self
+                .workspace_store
+                .as_ref()
+                .map(|ws| {
+                    project_workspace_jobs(
+                        &ws.read(cx).state.jobs,
+                        &self.project_filter,
+                        self.status_filter,
+                    )
+                })
+                .unwrap_or_default();
+            self.has_stream_frame = true;
+        }
         self.sync_stream(cx);
         cx.notify();
     }
@@ -272,6 +305,7 @@ impl JobsView {
         self.has_stream_frame = false;
         self.snapshot = JobsStreamSnapshot::default();
         self.expanded_errors.clear();
+        self.list_error = None;
         if clear_filters {
             self.project_filter.clear();
             self.known_projects.clear();
@@ -306,8 +340,10 @@ impl JobsView {
 
     fn sync_stream(&mut self, cx: &mut Context<Self>) {
         self.stream_generation = self.stream_generation.wrapping_add(1);
+        self.list_generation = self.list_generation.wrapping_add(1);
         let stream_gen = self.stream_generation;
         self.watch_task = None;
+        self.list_task = None;
 
         if !self.connected {
             self.stream_health = JobsStreamHealth::Disconnected;
@@ -346,6 +382,7 @@ impl JobsView {
                         }
                         StreamEvent::Item(snap) => {
                             this.stream_health = JobsStreamHealth::Live;
+                            this.list_error = None;
                             for job in &snap.jobs {
                                 let proj = job.project.trim();
                                 if !proj.is_empty() {
@@ -394,7 +431,7 @@ impl JobsView {
         self.list_task = Some(cx.spawn(async move |view, cx| {
             let outcome = call.recv().await;
             let _ = view.update(cx, |this, cx| {
-                if this.list_generation != list_gen || !this.connected {
+                if this.list_generation != list_gen || !this.connected || !this.paused {
                     return;
                 }
                 this.list_task = None;
@@ -412,9 +449,10 @@ impl JobsView {
                             sampled_at: this.snapshot.sampled_at,
                         };
                         this.has_stream_frame = true;
+                        this.list_error = None;
                     }
                     Err(err) => {
-                        this.stream_health = JobsStreamHealth::Failed(err.to_string());
+                        this.list_error = Some(err.to_string());
                     }
                 }
                 cx.notify();
@@ -470,7 +508,10 @@ impl gpui::Render for JobsView {
             JobsStreamHealth::Paused => {
                 tone_pill("Paused", palette.warn_bg, palette.warn_border, palette.warn)
             }
-            JobsStreamHealth::Connecting | JobsStreamHealth::Idle => tone_pill(
+            JobsStreamHealth::Idle => {
+                tone_pill("Idle", palette.surface_2, palette.border, palette.fg_muted)
+            }
+            JobsStreamHealth::Connecting => tone_pill(
                 "Connecting",
                 palette.info_bg,
                 palette.info_border,
@@ -672,6 +713,8 @@ impl gpui::Render for JobsView {
 
         if let JobsStreamHealth::Failed(err) = &self.stream_health {
             body = body.child(render_error_banner("jobs-stream-error", err, palette));
+        } else if let Some(err) = &self.list_error {
+            body = body.child(render_error_banner("jobs-list-error", err, palette));
         } else if let JobsStreamHealth::Reconnecting(msg) = &self.stream_health {
             body = body.child(
                 div()

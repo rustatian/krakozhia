@@ -19,15 +19,17 @@ pub use project_detail::{ProjectDetailEvent, ProjectDetailView, ProjectFilterTar
 pub use prompts_view::{PromptsView, PromptsViewEvent};
 pub use resources_view::{ResourcesView, ResourcesViewEvent, build_list_resources_filter};
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, InteractiveElement as _, IntoElement as _, ParentElement as _, SharedString,
-    Styled as _, div, px,
+    AnyElement, App, ClickEvent, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::notification::NotificationType;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -36,10 +38,10 @@ use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::AppRoute;
 use crate::theme::{GruvboxPalette, MONO_FONT};
-use crate::ui::UrlHandler;
 use crate::ui::rail::NavigateHandler;
 use crate::ui::review::badges::{BadgeColors, status_pill, tone_pill};
 use crate::ui::review::valid_http_url;
+use crate::ui::{UrlHandler, push_toast};
 
 /// Maximum number of learnings selectable for a single AI consolidation merge.
 pub const MAX_MERGE_LEARNINGS: usize = 6;
@@ -334,9 +336,128 @@ pub fn benchmark_status_style(status: pb::BenchmarkStatus, palette: GruvboxPalet
     }
 }
 
-/// Returns the human-readable lowercase label for a `KnowledgeRecordKind`.
-pub fn record_kind_label(kind: &KnowledgeRecordKind) -> &str {
-    kind.label()
+pub(crate) fn open_safe_markdown_link(
+    url: &SharedString,
+    _event: &ClickEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(safe) = valid_http_url(url.as_ref()) {
+        cx.open_url(&safe);
+    } else {
+        push_toast(
+            window,
+            NotificationType::Warning,
+            "Blocked unsafe external URL",
+            cx,
+        );
+    }
+}
+
+pub(crate) fn collect_project_options(
+    known_projects: &BTreeSet<String>,
+    filter: &ProjectScopeFilter,
+    extra: Option<&str>,
+) -> Vec<String> {
+    let mut set = known_projects.clone();
+    if let ProjectScopeFilter::Project(p) = filter
+        && !p.trim().is_empty()
+    {
+        set.insert(p.trim().to_string());
+    }
+    if let Some(p) = extra
+        && !p.trim().is_empty()
+    {
+        set.insert(p.trim().to_string());
+    }
+    set.into_iter().collect()
+}
+
+pub(crate) type ProjectScopeSelect = Rc<dyn Fn(ProjectScopeFilter, &mut Window, &mut App)>;
+pub(crate) type LanguageScopeSelect = Rc<dyn Fn(LanguageScopeFilter, &mut Window, &mut App)>;
+
+pub(crate) fn render_project_scope_menu(
+    id: &'static str,
+    active: ProjectScopeFilter,
+    options: Vec<String>,
+    on_select: ProjectScopeSelect,
+) -> AnyElement {
+    Button::new(id)
+        .outline()
+        .small()
+        .label(active.label())
+        .dropdown_menu(move |mut menu, _, _| {
+            let cb_all = Rc::clone(&on_select);
+            menu = menu.item(
+                PopupMenuItem::new("All projects")
+                    .checked(active == ProjectScopeFilter::All)
+                    .on_click(move |_, window, cx| {
+                        cb_all(ProjectScopeFilter::All, window, cx);
+                    }),
+            );
+            let cb_gen = Rc::clone(&on_select);
+            menu = menu.item(
+                PopupMenuItem::new("General only")
+                    .checked(active == ProjectScopeFilter::GeneralOnly)
+                    .on_click(move |_, window, cx| {
+                        cb_gen(ProjectScopeFilter::GeneralOnly, window, cx);
+                    }),
+            );
+            for proj in &options {
+                let target = ProjectScopeFilter::Project(proj.clone());
+                let checked = active == target;
+                let cb_proj = Rc::clone(&on_select);
+                menu = menu.item(PopupMenuItem::new(proj.clone()).checked(checked).on_click(
+                    move |_, window, cx| {
+                        cb_proj(target.clone(), window, cx);
+                    },
+                ));
+            }
+            menu
+        })
+        .into_any_element()
+}
+
+pub(crate) fn render_language_scope_menu(
+    id: &'static str,
+    active: LanguageScopeFilter,
+    options: Vec<String>,
+    on_select: LanguageScopeSelect,
+) -> AnyElement {
+    Button::new(id)
+        .outline()
+        .small()
+        .label(active.label())
+        .dropdown_menu(move |mut menu, _, _| {
+            let cb_all = Rc::clone(&on_select);
+            menu = menu.item(
+                PopupMenuItem::new("All languages")
+                    .checked(active == LanguageScopeFilter::All)
+                    .on_click(move |_, window, cx| {
+                        cb_all(LanguageScopeFilter::All, window, cx);
+                    }),
+            );
+            let cb_none = Rc::clone(&on_select);
+            menu = menu.item(
+                PopupMenuItem::new("Language-agnostic")
+                    .checked(active == LanguageScopeFilter::AgnosticOnly)
+                    .on_click(move |_, window, cx| {
+                        cb_none(LanguageScopeFilter::AgnosticOnly, window, cx);
+                    }),
+            );
+            for lang in &options {
+                let target = LanguageScopeFilter::Language(lang.clone());
+                let checked = active == target;
+                let cb_lang = Rc::clone(&on_select);
+                menu = menu.item(PopupMenuItem::new(lang.clone()).checked(checked).on_click(
+                    move |_, window, cx| {
+                        cb_lang(target.clone(), window, cx);
+                    },
+                ));
+            }
+            menu
+        })
+        .into_any_element()
 }
 
 pub(crate) fn render_error_banner(
@@ -416,18 +537,6 @@ pub(crate) fn render_section_card(
         .into_any_element()
 }
 
-struct DisplayLinkRow {
-    kind: KnowledgeRecordKind,
-    id: String,
-    project: String,
-    title: String,
-    relation: String,
-    direction: String,
-    note: String,
-    distance: Option<f64>,
-    url: String,
-}
-
 #[derive(Hash, PartialEq, Eq)]
 struct LinkDedupKey {
     kind: String,
@@ -437,7 +546,7 @@ struct LinkDedupKey {
 fn collect_structural_rows(
     links: &[RecordLinkItem],
     graph_links: &[RelatedRecordItem],
-) -> Vec<DisplayLinkRow> {
+) -> Vec<RelatedRecordItem> {
     let mut seen: HashSet<LinkDedupKey> = HashSet::new();
     let mut out = Vec::new();
     for rec in graph_links {
@@ -446,17 +555,7 @@ fn collect_structural_rows(
             id: rec.id.clone(),
         };
         seen.insert(key);
-        out.push(DisplayLinkRow {
-            kind: rec.kind.clone(),
-            id: rec.id.clone(),
-            project: rec.project.clone(),
-            title: rec.title.clone(),
-            relation: rec.relation.clone(),
-            direction: rec.direction.clone(),
-            note: rec.note.clone(),
-            distance: rec.distance,
-            url: rec.url.clone(),
-        });
+        out.push(rec.clone());
     }
     for link in links {
         let key = LinkDedupKey {
@@ -466,16 +565,13 @@ fn collect_structural_rows(
         if !seen.insert(key) {
             continue;
         }
-        out.push(DisplayLinkRow {
+        out.push(RelatedRecordItem {
             kind: link.source_kind.clone(),
             id: link.source_id.clone(),
-            project: String::new(),
-            title: String::new(),
             relation: link.relation.clone(),
             direction: "incoming".to_string(),
             note: link.note.clone(),
-            distance: None,
-            url: String::new(),
+            ..Default::default()
         });
     }
     out
@@ -483,24 +579,12 @@ fn collect_structural_rows(
 
 fn render_link_row(
     row_id: String,
-    row: DisplayLinkRow,
+    row: RelatedRecordItem,
     palette: GruvboxPalette,
     on_navigate: NavigateHandler,
     on_open_url: UrlHandler,
 ) -> AnyElement {
-    let rec = RelatedRecordItem {
-        kind: row.kind.clone(),
-        id: row.id.clone(),
-        project: row.project,
-        title: row.title.clone(),
-        relation: row.relation.clone(),
-        direction: row.direction.clone(),
-        note: row.note.clone(),
-        distance: row.distance,
-        url: row.url,
-        ..Default::default()
-    };
-    let target = route_for_related_record(&rec);
+    let target = route_for_related_record(&row);
     let label = if !row.title.trim().is_empty() {
         row.title
     } else {
@@ -648,23 +732,13 @@ pub(crate) fn render_related_records_card(
                 .child(format!("Semantic neighbors ({})", semantic.len())),
         );
         for (idx, rec) in semantic.iter().enumerate() {
+            let mut row = rec.clone();
+            if row.relation.is_empty() {
+                row.relation = "similar".to_string();
+            }
             body = body.child(render_link_row(
                 format!("{id_prefix}-sem-{idx}"),
-                DisplayLinkRow {
-                    kind: rec.kind.clone(),
-                    id: rec.id.clone(),
-                    project: rec.project.clone(),
-                    title: rec.title.clone(),
-                    relation: if rec.relation.is_empty() {
-                        "similar".to_string()
-                    } else {
-                        rec.relation.clone()
-                    },
-                    direction: rec.direction.clone(),
-                    note: rec.note.clone(),
-                    distance: rec.distance,
-                    url: rec.url.clone(),
-                },
+                row,
                 palette,
                 Rc::clone(&on_navigate),
                 Rc::clone(&on_open_url),
@@ -803,27 +877,93 @@ mod tests {
     #[test]
     fn knowledge_badge_helpers_table() {
         let palette = GruvboxPalette::for_mode(ThemeMode::Dark);
-        assert_eq!(
-            learning_status_style(pb::LearningStatus::Candidate, palette).label,
-            "candidate"
-        );
-        assert_eq!(
-            learning_status_style(pb::LearningStatus::Promoted, palette).label,
-            "promoted"
-        );
-        assert_eq!(
-            learning_category_label(pb::LearningCategory::Workflow),
-            "workflow"
-        );
-        assert_eq!(
-            job_status_style(pb::JobStatus::Running, palette).label,
-            "running"
-        );
-        assert_eq!(
-            benchmark_status_style(pb::BenchmarkStatus::Kept, palette).label,
-            "kept"
-        );
-        assert_eq!(record_kind_label(&KnowledgeRecordKind::Doc), "doc");
+
+        struct LearningStatusCase {
+            status: pb::LearningStatus,
+            want: &'static str,
+        }
+        let status_cases = [
+            LearningStatusCase {
+                status: pb::LearningStatus::Candidate,
+                want: "candidate",
+            },
+            LearningStatusCase {
+                status: pb::LearningStatus::Promoted,
+                want: "promoted",
+            },
+            LearningStatusCase {
+                status: pb::LearningStatus::Active,
+                want: "active",
+            },
+        ];
+        for case in status_cases {
+            assert_eq!(learning_status_style(case.status, palette).label, case.want);
+        }
+
+        struct CategoryCase {
+            category: pb::LearningCategory,
+            want: &'static str,
+        }
+        let category_cases = [
+            CategoryCase {
+                category: pb::LearningCategory::Workflow,
+                want: "workflow",
+            },
+            CategoryCase {
+                category: pb::LearningCategory::Engineering,
+                want: "engineering",
+            },
+        ];
+        for case in category_cases {
+            assert_eq!(learning_category_label(case.category), case.want);
+        }
+
+        struct JobCase {
+            status: pb::JobStatus,
+            want: &'static str,
+        }
+        let job_cases = [
+            JobCase {
+                status: pb::JobStatus::Running,
+                want: "running",
+            },
+            JobCase {
+                status: pb::JobStatus::Failed,
+                want: "failed",
+            },
+        ];
+        for case in job_cases {
+            assert_eq!(job_status_style(case.status, palette).label, case.want);
+        }
+
+        struct BenchmarkCase {
+            status: pb::BenchmarkStatus,
+            want: &'static str,
+        }
+        let bench_cases = [
+            BenchmarkCase {
+                status: pb::BenchmarkStatus::Baseline,
+                want: "baseline",
+            },
+            BenchmarkCase {
+                status: pb::BenchmarkStatus::Kept,
+                want: "kept",
+            },
+            BenchmarkCase {
+                status: pb::BenchmarkStatus::Reverted,
+                want: "reverted",
+            },
+            BenchmarkCase {
+                status: pb::BenchmarkStatus::Info,
+                want: "info",
+            },
+        ];
+        for case in bench_cases {
+            assert_eq!(
+                benchmark_status_style(case.status, palette).label,
+                case.want
+            );
+        }
     }
 }
 

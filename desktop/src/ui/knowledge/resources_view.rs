@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
@@ -32,8 +33,9 @@ use crate::ui::review::badges::{now_unix_secs, tone_pill};
 use crate::ui::review::valid_http_url;
 
 use super::{
-    LanguageScopeFilter, ProjectScopeFilter, render_empty_section, render_error_banner,
-    resolve_scope_filter,
+    LanguageScopeFilter, ProjectScopeFilter, collect_project_options, open_safe_markdown_link,
+    render_empty_section, render_error_banner, render_language_scope_menu,
+    render_project_scope_menu, resolve_scope_filter,
 };
 
 const RESOURCES_LIST_LIMIT: i32 = 200;
@@ -105,6 +107,18 @@ fn workspace_resources_signature(state: &WorkspaceState) -> ResourcesWorkspaceSi
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ResourceFormSnapshot {
+    id: String,
+    project: String,
+    title: String,
+    url: String,
+    languages: String,
+    topics: String,
+    when_to_read: String,
+    notes: String,
+}
+
 /// Curated Reading Resources browser, creator, editor, and filter workbench.
 pub struct ResourcesView {
     pub(crate) project_filter: ProjectScopeFilter,
@@ -120,6 +134,7 @@ pub struct ResourcesView {
     pub(crate) editing_id: Option<String>,
     pub(crate) form_project: String,
     pub(crate) form_error: Option<String>,
+    form_baseline: Option<ResourceFormSnapshot>,
     pub(crate) form_inputs: ResourceFormInputs,
     pub(crate) loading: bool,
     pub(crate) busy: bool,
@@ -208,6 +223,7 @@ impl ResourcesView {
             editing_id: None,
             form_project: String::new(),
             form_error: None,
+            form_baseline: None,
             form_inputs,
             loading: false,
             busy: false,
@@ -233,21 +249,50 @@ impl ResourcesView {
         &self.resources
     }
 
-    /// Returns true if an open resource form has unsaved user edits.
+    fn current_form_snapshot(&self, cx: &App) -> ResourceFormSnapshot {
+        ResourceFormSnapshot {
+            id: self.form_inputs.id.read(cx).value().to_string(),
+            project: self.form_project.clone(),
+            title: self.form_inputs.title.read(cx).value().to_string(),
+            url: self.form_inputs.url.read(cx).value().to_string(),
+            languages: self.form_inputs.languages.read(cx).value().to_string(),
+            topics: self.form_inputs.topics.read(cx).value().to_string(),
+            when_to_read: self.form_inputs.when_to_read.read(cx).value().to_string(),
+            notes: self.form_inputs.notes.read(cx).value().to_string(),
+        }
+    }
+
+    /// Returns true if an open resource form differs from the values loaded when opened.
     pub fn has_unsaved_drafts(&self, cx: &App) -> bool {
         if !self.form_open {
             return false;
         }
-        !self.form_inputs.title.read(cx).value().trim().is_empty()
-            || !self.form_inputs.url.read(cx).value().trim().is_empty()
-            || !self
-                .form_inputs
-                .when_to_read
-                .read(cx)
-                .value()
-                .trim()
-                .is_empty()
-            || !self.form_inputs.notes.read(cx).value().trim().is_empty()
+        let current = self.current_form_snapshot(cx);
+        self.form_baseline
+            .as_ref()
+            .is_none_or(|baseline| *baseline != current)
+    }
+
+    /// Discards open resource form state when confirmed leaving `/resources`.
+    pub fn discard_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form_open = false;
+        self.editing_id = None;
+        self.form_project.clear();
+        self.form_error = None;
+        self.form_baseline = None;
+        for input in [
+            &self.form_inputs.id,
+            &self.form_inputs.title,
+            &self.form_inputs.url,
+            &self.form_inputs.languages,
+            &self.form_inputs.topics,
+        ] {
+            input.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        for textarea in [&self.form_inputs.when_to_read, &self.form_inputs.notes] {
+            textarea.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        cx.notify();
     }
 
     /// Tracks active route state and loads resources when navigating to `AppRoute::Resources`.
@@ -320,7 +365,9 @@ impl ResourcesView {
         self.resources.clear();
         self.form_open = false;
         self.editing_id = None;
+        self.form_project.clear();
         self.form_error = None;
+        self.form_baseline = None;
         self.loading = false;
         self.busy = false;
         self.error = None;
@@ -563,7 +610,7 @@ impl ResourcesView {
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.form_inputs
             .languages
-            .update(cx, |i, cx| i.set_value(default_lang, window, cx));
+            .update(cx, |i, cx| i.set_value(default_lang.clone(), window, cx));
         self.form_inputs.topics.update(cx, |i, cx| {
             i.set_value(self.topic_filter.clone(), window, cx)
         });
@@ -573,6 +620,16 @@ impl ResourcesView {
         self.form_inputs
             .notes
             .update(cx, |i, cx| i.set_value("", window, cx));
+        self.form_baseline = Some(ResourceFormSnapshot {
+            id: String::new(),
+            project: self.form_project.clone(),
+            title: String::new(),
+            url: String::new(),
+            languages: default_lang,
+            topics: self.topic_filter.clone(),
+            when_to_read: String::new(),
+            notes: String::new(),
+        });
         cx.notify();
     }
 
@@ -586,6 +643,8 @@ impl ResourcesView {
         self.editing_id = Some(item.id.clone());
         self.form_error = None;
         self.form_project = item.project.clone();
+        let langs_csv = format_csv_tokens(&item.languages);
+        let topics_csv = format_csv_tokens(&item.topics);
         self.form_inputs
             .id
             .update(cx, |i, cx| i.set_value(item.id.clone(), window, cx));
@@ -596,10 +655,10 @@ impl ResourcesView {
             .url
             .update(cx, |i, cx| i.set_value(item.url.clone(), window, cx));
         self.form_inputs.languages.update(cx, |i, cx| {
-            i.set_value(format_csv_tokens(&item.languages), window, cx);
+            i.set_value(langs_csv.clone(), window, cx);
         });
         self.form_inputs.topics.update(cx, |i, cx| {
-            i.set_value(format_csv_tokens(&item.topics), window, cx);
+            i.set_value(topics_csv.clone(), window, cx);
         });
         self.form_inputs.when_to_read.update(cx, |i, cx| {
             i.set_value(item.when_to_read.clone(), window, cx)
@@ -607,6 +666,16 @@ impl ResourcesView {
         self.form_inputs
             .notes
             .update(cx, |i, cx| i.set_value(item.notes.clone(), window, cx));
+        self.form_baseline = Some(ResourceFormSnapshot {
+            id: item.id.clone(),
+            project: item.project.clone(),
+            title: item.title.clone(),
+            url: item.url.clone(),
+            languages: langs_csv,
+            topics: topics_csv,
+            when_to_read: item.when_to_read.clone(),
+            notes: item.notes.clone(),
+        });
         cx.notify();
     }
 
@@ -671,6 +740,7 @@ impl ResourcesView {
                         this.form_open = false;
                         this.editing_id = None;
                         this.form_error = None;
+                        this.form_baseline = None;
                         let verb = if is_edit { "Updated" } else { "Saved" };
                         push_toast(
                             window,
@@ -745,6 +815,7 @@ impl ResourcesView {
                         if this.editing_id.as_deref() == Some(&id) {
                             this.form_open = false;
                             this.editing_id = None;
+                            this.form_baseline = None;
                         }
                         push_toast(
                             window,
@@ -765,18 +836,7 @@ impl ResourcesView {
     }
 
     fn project_options(&self, extra: Option<&str>) -> Vec<String> {
-        let mut set = self.known_projects.clone();
-        if let ProjectScopeFilter::Project(p) = &self.project_filter
-            && !p.trim().is_empty()
-        {
-            set.insert(p.trim().to_string());
-        }
-        if let Some(p) = extra
-            && !p.trim().is_empty()
-        {
-            set.insert(p.trim().to_string());
-        }
-        set.into_iter().collect()
+        collect_project_options(&self.known_projects, &self.project_filter, extra)
     }
 }
 
@@ -786,100 +846,32 @@ impl gpui::Render for ResourcesView {
         let now = now_unix_secs();
 
         let project_options = self.project_options(None);
-        let active_proj = self.project_filter.clone();
         let proj_entity = cx.entity();
-        let project_menu = Button::new("resources-project-filter")
-            .outline()
-            .small()
-            .label(active_proj.label())
-            .dropdown_menu(move |mut menu, _, _| {
-                let e_all = proj_entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("All projects")
-                        .checked(active_proj == ProjectScopeFilter::All)
-                        .on_click(move |_, _, cx| {
-                            e_all.update(cx, |this, cx| {
-                                this.project_filter = ProjectScopeFilter::All;
-                                this.reload(true, cx);
-                            });
-                        }),
-                );
-                let e_gen = proj_entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("General only")
-                        .checked(active_proj == ProjectScopeFilter::GeneralOnly)
-                        .on_click(move |_, _, cx| {
-                            e_gen.update(cx, |this, cx| {
-                                this.project_filter = ProjectScopeFilter::GeneralOnly;
-                                this.reload(true, cx);
-                            });
-                        }),
-                );
-                for proj in &project_options {
-                    let target = proj.clone();
-                    let e_p = proj_entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(proj.clone())
-                            .checked(active_proj == ProjectScopeFilter::Project(proj.clone()))
-                            .on_click(move |_, _, cx| {
-                                e_p.update(cx, |this, cx| {
-                                    this.project_filter =
-                                        ProjectScopeFilter::Project(target.clone());
-                                    this.reload(true, cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let project_menu = render_project_scope_menu(
+            "resources-project-filter",
+            self.project_filter.clone(),
+            project_options,
+            Rc::new(move |next, _, cx| {
+                proj_entity.update(cx, |this, cx| {
+                    this.project_filter = next;
+                    this.reload(true, cx);
+                });
+            }),
+        );
 
         let lang_options: Vec<String> = self.known_languages.iter().cloned().collect();
-        let active_lang = self.language_filter.clone();
         let lang_entity = cx.entity();
-        let lang_menu = Button::new("resources-lang-filter")
-            .outline()
-            .small()
-            .label(active_lang.label())
-            .dropdown_menu(move |mut menu, _, _| {
-                let e_all = lang_entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("All languages")
-                        .checked(active_lang == LanguageScopeFilter::All)
-                        .on_click(move |_, _, cx| {
-                            e_all.update(cx, |this, cx| {
-                                this.language_filter = LanguageScopeFilter::All;
-                                this.reload(true, cx);
-                            });
-                        }),
-                );
-                let e_none = lang_entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("Language-agnostic")
-                        .checked(active_lang == LanguageScopeFilter::AgnosticOnly)
-                        .on_click(move |_, _, cx| {
-                            e_none.update(cx, |this, cx| {
-                                this.language_filter = LanguageScopeFilter::AgnosticOnly;
-                                this.reload(true, cx);
-                            });
-                        }),
-                );
-                for lang in &lang_options {
-                    let target = lang.clone();
-                    let e_l = lang_entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(lang.clone())
-                            .checked(active_lang == LanguageScopeFilter::Language(lang.clone()))
-                            .on_click(move |_, _, cx| {
-                                e_l.update(cx, |this, cx| {
-                                    this.language_filter =
-                                        LanguageScopeFilter::Language(target.clone());
-                                    this.reload(true, cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let lang_menu = render_language_scope_menu(
+            "resources-lang-filter",
+            self.language_filter.clone(),
+            lang_options,
+            Rc::new(move |next, _, cx| {
+                lang_entity.update(cx, |this, cx| {
+                    this.language_filter = next;
+                    this.reload(true, cx);
+                });
+            }),
+        );
 
         let topic_options: Vec<String> = self.known_topics.iter().cloned().collect();
         let active_topic = self.topic_filter.clone();
@@ -1469,11 +1461,12 @@ impl ResourcesView {
                         .border_color(palette.border_subtle)
                         .child(
                             TextView::markdown(
-                                SharedString::from(format!("res-notes-md-{idx}")),
+                                SharedString::from(format!("res-notes-md-{}", item.id)),
                                 item.notes.clone(),
                             )
                             .plugin(self.mermaid_plugin.clone())
-                            .selectable(true),
+                            .selectable(true)
+                            .on_link_click(open_safe_markdown_link),
                         ),
                 )
             })

@@ -15,8 +15,9 @@ use gpui_component::tab::{Tab, TabBar};
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
+use tonic::Code;
 
-use crate::api::{GlobalInstructionsItem, GrpcClient, relative_time_label};
+use crate::api::{ApiError, GlobalInstructionsItem, GrpcClient, relative_time_label};
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::{WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
@@ -25,7 +26,9 @@ use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 use crate::ui::review::badges::{now_unix_secs, tone_pill};
 
-use super::{render_empty_section, render_error_banner, render_section_card};
+use super::{
+    open_safe_markdown_link, render_empty_section, render_error_banner, render_section_card,
+};
 
 /// Display and editing modes for Global Instructions (`AGENTS.md`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -329,17 +332,43 @@ impl InstructionsView {
                 this.load_task = None;
                 match outcome {
                     Ok(fetched) => {
+                        let silent_dirty = !show_spinner && this.has_unsaved_edits(cx);
                         this.latest_revision = fetched.latest_revision;
-                        this.viewing_revision = fetched.instructions.revision;
-                        this.loaded_content = fetched.instructions.content_md.clone();
-                        this.loaded = Some(fetched.instructions);
+                        this.error = None;
+                        this.save_error = None;
+                        this.stale = false;
+                        if silent_dirty {
+                            if fetched.instructions.revision > this.viewing_revision {
+                                this.remote_update_available = true;
+                            } else if fetched.instructions.revision == this.viewing_revision
+                                && let Some(item) = &mut this.loaded
+                            {
+                                item.created_at = fetched.instructions.created_at;
+                            }
+                        } else {
+                            this.viewing_revision = fetched.instructions.revision;
+                            this.loaded_content = fetched.instructions.content_md.clone();
+                            this.loaded = Some(fetched.instructions);
+                            this.remote_update_available = false;
+                            let content = this.loaded_content.clone();
+                            this.editor_state
+                                .update(cx, |state, cx| state.set_value(content, window, cx));
+                        }
+                    }
+                    Err(ApiError::Status {
+                        code: Code::NotFound,
+                        ..
+                    }) if rev == 0 => {
+                        this.latest_revision = 0;
+                        this.viewing_revision = 0;
+                        this.loaded_content.clear();
+                        this.loaded = Some(GlobalInstructionsItem::default());
                         this.error = None;
                         this.save_error = None;
                         this.stale = false;
                         this.remote_update_available = false;
-                        let content = this.loaded_content.clone();
                         this.editor_state
-                            .update(cx, |state, cx| state.set_value(content, window, cx));
+                            .update(cx, |state, cx| state.set_value("", window, cx));
                     }
                     Err(err) => {
                         this.error = Some(err.to_string());
@@ -358,6 +387,14 @@ impl InstructionsView {
             .update(cx, |state, cx| state.set_value(original, window, cx));
         self.save_error = None;
         self.notice = None;
+        if self.remote_update_available {
+            self.remote_update_available = false;
+            if self.is_active {
+                self.load_revision(0, false, window, cx);
+                return;
+            }
+            self.stale = true;
+        }
         cx.notify();
     }
 
@@ -366,6 +403,8 @@ impl InstructionsView {
         if !self.connected || self.saving || !self.can_edit() {
             return;
         }
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.load_task = None;
         let content_md = self.editor_state.read(cx).value().to_string();
         let conn_gen = self.connection_generation;
         self.saving = true;
@@ -730,7 +769,8 @@ impl gpui::Render for InstructionsView {
                                     md,
                                 )
                                 .plugin(self.mermaid_plugin.clone())
-                                .selectable(true),
+                                .selectable(true)
+                                .on_link_click(open_safe_markdown_link),
                             ),
                     );
                 }
@@ -885,9 +925,32 @@ mod tests {
             );
         }
 
-        assert_eq!(InstructionsMode::from_index(0), InstructionsMode::Rendered);
-        assert_eq!(InstructionsMode::from_index(1), InstructionsMode::Raw);
-        assert_eq!(InstructionsMode::from_index(2), InstructionsMode::Edit);
-        assert_eq!(InstructionsMode::Edit.label(), "Edit");
+        struct ModeCase {
+            idx: usize,
+            mode: InstructionsMode,
+            label: &'static str,
+        }
+        let mode_cases = [
+            ModeCase {
+                idx: 0,
+                mode: InstructionsMode::Rendered,
+                label: "Rendered",
+            },
+            ModeCase {
+                idx: 1,
+                mode: InstructionsMode::Raw,
+                label: "Raw",
+            },
+            ModeCase {
+                idx: 2,
+                mode: InstructionsMode::Edit,
+                label: "Edit",
+            },
+        ];
+        for case in mode_cases {
+            let parsed = InstructionsMode::from_index(case.idx);
+            assert_eq!(parsed, case.mode);
+            assert_eq!(parsed.label(), case.label);
+        }
     }
 }

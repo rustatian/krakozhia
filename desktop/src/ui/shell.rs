@@ -975,12 +975,22 @@ impl AppShell {
         if closed_dialogs {
             window.close_all_dialogs(cx);
         }
-        if leaving_route
-            && matches!(self.route, AppRoute::Instructions)
-            && self.instructions_view.read(cx).has_unsaved_edits(cx)
-        {
-            self.instructions_view
-                .update(cx, |view, cx| view.reset_draft(window, cx));
+        if leaving_route {
+            match &self.route {
+                AppRoute::Instructions if self.instructions_view.read(cx).has_unsaved_edits(cx) => {
+                    self.instructions_view
+                        .update(cx, |view, cx| view.reset_draft(window, cx));
+                }
+                AppRoute::Learnings if self.learnings_view.read(cx).has_unsaved_drafts(cx) => {
+                    self.learnings_view
+                        .update(cx, |view, cx| view.discard_drafts(window, cx));
+                }
+                AppRoute::Resources if self.resources_view.read(cx).has_unsaved_drafts(cx) => {
+                    self.resources_view
+                        .update(cx, |view, cx| view.discard_drafts(window, cx));
+                }
+                _ => {}
+            }
         }
 
         if !matches!(route, AppRoute::ReviewDetail { .. }) {
@@ -1236,10 +1246,41 @@ impl AppShell {
                                         view.reload_if_needed_on_recovery(cx);
                                     });
                                 }
+                                AppRoute::Project { .. } => {
+                                    if let Some(detail) = &this.project_detail {
+                                        detail.update(cx, |view, cx| {
+                                            view.reload_if_needed_on_recovery(cx);
+                                        });
+                                    }
+                                }
+                                AppRoute::Document { .. } => {
+                                    if let Some(doc) = &this.document_view {
+                                        doc.update(cx, |view, cx| {
+                                            view.reload_if_needed_on_recovery(cx);
+                                        });
+                                    }
+                                }
+                                AppRoute::Note { .. } => {
+                                    if let Some(note) = &this.note_view {
+                                        note.update(cx, |view, cx| {
+                                            view.reload_if_needed_on_recovery(cx);
+                                        });
+                                    }
+                                }
                                 AppRoute::Instructions => {
                                     let window_handle = this.window_handle;
                                     let instructions = this.instructions_view.clone();
+                                    let shell_weak = cx.entity().downgrade();
                                     cx.defer(move |cx| {
+                                        let still_active = shell_weak
+                                            .read_with(cx, |s, _| {
+                                                s.connection_generation == generation
+                                                    && s.has_configured_client()
+                                            })
+                                            .unwrap_or(false);
+                                        if !still_active {
+                                            return;
+                                        }
                                         let _ = window_handle.update(cx, |_, window, cx| {
                                             instructions.update(cx, |view, cx| {
                                                 view.reload_if_needed_on_recovery(window, cx);

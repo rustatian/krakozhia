@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
@@ -36,8 +37,9 @@ use crate::ui::review::badges::{now_unix_secs, status_pill, tone_pill};
 
 use super::{
     LEARNING_CONTENT_SOFT_LIMIT, LanguageScopeFilter, MAX_MERGE_LEARNINGS, ProjectScopeFilter,
-    learning_category_label, learning_status_style, render_empty_section, render_error_banner,
-    resolve_scope_filter,
+    collect_project_options, learning_category_label, learning_status_style,
+    open_safe_markdown_link, render_empty_section, render_error_banner, render_language_scope_menu,
+    render_project_scope_menu, resolve_scope_filter,
 };
 
 const LEARNINGS_LIST_LIMIT: i32 = 200;
@@ -150,6 +152,22 @@ const MUTABLE_LEARNING_CATEGORIES: [pb::LearningCategory; 5] = [
     pb::LearningCategory::Discussion,
 ];
 
+struct StatusFilterSpec {
+    all_statuses: bool,
+    status: pb::LearningStatus,
+}
+
+struct ActivePanelProps {
+    title: &'static str,
+    project: String,
+    category: pb::LearningCategory,
+    status: pb::LearningStatus,
+    drafting: bool,
+    loaded: bool,
+    warnings: Vec<String>,
+    source_ids: Vec<String>,
+}
+
 /// Builds a `ListLearningsFilter` aligned with backend `parseScopeFilter` and `all_statuses` rules.
 pub fn build_list_learnings_filter(
     status: LearningStatusFilter,
@@ -159,13 +177,31 @@ pub fn build_list_learnings_filter(
     query: &str,
 ) -> ListLearningsFilter {
     let scope = resolve_scope_filter(project, language);
-    let (all_statuses, pb_status) = match status {
-        LearningStatusFilter::All => (true, pb::LearningStatus::Unspecified),
-        LearningStatusFilter::Candidate => (false, pb::LearningStatus::Candidate),
-        LearningStatusFilter::Active => (false, pb::LearningStatus::Active),
-        LearningStatusFilter::Promoted => (false, pb::LearningStatus::Promoted),
-        LearningStatusFilter::Archived => (false, pb::LearningStatus::Archived),
-        LearningStatusFilter::Rejected => (false, pb::LearningStatus::Rejected),
+    let status_spec = match status {
+        LearningStatusFilter::All => StatusFilterSpec {
+            all_statuses: true,
+            status: pb::LearningStatus::Unspecified,
+        },
+        LearningStatusFilter::Candidate => StatusFilterSpec {
+            all_statuses: false,
+            status: pb::LearningStatus::Candidate,
+        },
+        LearningStatusFilter::Active => StatusFilterSpec {
+            all_statuses: false,
+            status: pb::LearningStatus::Active,
+        },
+        LearningStatusFilter::Promoted => StatusFilterSpec {
+            all_statuses: false,
+            status: pb::LearningStatus::Promoted,
+        },
+        LearningStatusFilter::Archived => StatusFilterSpec {
+            all_statuses: false,
+            status: pb::LearningStatus::Archived,
+        },
+        LearningStatusFilter::Rejected => StatusFilterSpec {
+            all_statuses: false,
+            status: pb::LearningStatus::Rejected,
+        },
     };
     ListLearningsFilter {
         project: scope.project,
@@ -174,8 +210,8 @@ pub fn build_list_learnings_filter(
         languages_none: scope.languages_none,
         include_agnostic: scope.include_agnostic,
         category: category.to_proto(),
-        status: pb_status,
-        all_statuses,
+        status: status_spec.status,
+        all_statuses: status_spec.all_statuses,
         q: query.trim().to_string(),
         limit: LEARNINGS_LIST_LIMIT,
         include_overlaps: true,
@@ -279,7 +315,7 @@ pub struct LearningsView {
     pub(crate) form_inputs: LearningFormInputs,
     pub(crate) save_warning: Option<SaveWarningNotice>,
     pub(crate) form_error: Option<String>,
-    pending_ids: HashSet<String>,
+    pub(crate) pending_item_tasks: HashMap<String, Task<()>>,
     pub(crate) loading: bool,
     pub(crate) busy: bool,
     pub(crate) error: Option<String>,
@@ -295,7 +331,7 @@ pub struct LearningsView {
     ws_debounce_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     draft_task: Option<Task<()>>,
-    action_task: Option<Task<()>>,
+    submit_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -380,7 +416,7 @@ impl LearningsView {
             form_inputs,
             save_warning: None,
             form_error: None,
-            pending_ids: HashSet::new(),
+            pending_item_tasks: HashMap::new(),
             loading: false,
             busy: false,
             error: None,
@@ -396,7 +432,7 @@ impl LearningsView {
             ws_debounce_task: None,
             load_task: None,
             draft_task: None,
-            action_task: None,
+            submit_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -411,18 +447,58 @@ impl LearningsView {
         &self.selected_merge_ids
     }
 
-    /// Returns true if a Create form has typed text or an AI merge draft is open.
+    /// Returns true if a Create form, AI merge draft, or inline scope editor has unsaved edits.
     pub fn has_unsaved_drafts(&self, cx: &App) -> bool {
+        let scope_dirty = self.editing_scope_id.as_ref().is_some_and(|edit_id| {
+            let next_langs = parse_csv_tokens(self.scope_langs_input.read(cx).value().as_ref());
+            self.learnings
+                .iter()
+                .find(|l| &l.id == edit_id)
+                .is_some_and(|l| {
+                    self.editing_scope_project.trim() != l.project.trim()
+                        || next_langs != l.languages
+                })
+        });
+        if scope_dirty {
+            return true;
+        }
         match &self.panel {
             ActiveLearningPanel::None => false,
             ActiveLearningPanel::Create { .. } => {
+                let default_lang = match &self.language_filter {
+                    LanguageScopeFilter::Language(l) => l.as_str(),
+                    LanguageScopeFilter::All | LanguageScopeFilter::AgnosticOnly => "",
+                };
                 !self.form_inputs.title.read(cx).value().trim().is_empty()
                     || !self.form_inputs.content.read(cx).value().trim().is_empty()
                     || !self.form_inputs.id.read(cx).value().trim().is_empty()
                     || !self.form_inputs.evidence.read(cx).value().trim().is_empty()
+                    || self.form_inputs.languages.read(cx).value().trim() != default_lang
             }
             ActiveLearningPanel::MergeDraft { loaded, .. } => *loaded,
         }
+    }
+
+    /// Discards open create, AI merge, and inline scope drafts when confirmed leaving `/learnings`.
+    pub fn discard_drafts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.draft_task = None;
+        self.panel = ActiveLearningPanel::None;
+        self.editing_scope_id = None;
+        self.editing_scope_project.clear();
+        self.form_error = None;
+        self.save_warning = None;
+        for input in [
+            &self.form_inputs.id,
+            &self.form_inputs.title,
+            &self.form_inputs.languages,
+            &self.scope_langs_input,
+        ] {
+            input.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        for textarea in [&self.form_inputs.content, &self.form_inputs.evidence] {
+            textarea.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        cx.notify();
     }
 
     /// Tracks active route state and loads learnings when entering `AppRoute::Learnings`.
@@ -492,7 +568,7 @@ impl LearningsView {
         self.ws_debounce_task = None;
         self.load_task = None;
         self.draft_task = None;
-        self.action_task = None;
+        self.submit_task = None;
         self.learnings.clear();
         self.overlaps.clear();
         self.selected_merge_ids.clear();
@@ -500,7 +576,7 @@ impl LearningsView {
         self.panel = ActiveLearningPanel::None;
         self.save_warning = None;
         self.form_error = None;
-        self.pending_ids.clear();
+        self.pending_item_tasks.clear();
         self.loading = false;
         self.busy = false;
         self.error = None;
@@ -537,8 +613,8 @@ impl LearningsView {
         self.ws_debounce_task = None;
         self.load_task = None;
         self.draft_task = None;
-        self.action_task = None;
-        self.pending_ids.clear();
+        self.submit_task = None;
+        self.pending_item_tasks.clear();
         self.loading = false;
         self.busy = false;
         self.connected = false;
@@ -762,6 +838,9 @@ impl LearningsView {
     }
 
     pub(crate) fn submit_create_learning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected || self.busy {
+            return;
+        }
         let ActiveLearningPanel::Create {
             project,
             category,
@@ -799,14 +878,14 @@ impl LearningsView {
         self.busy = true;
         self.form_error = None;
         let call = cx.read_global::<GrpcClient, _>(|client, _| client.save_learning(params));
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
+        self.submit_task = Some(cx.spawn_in(window, async move |view, cx| {
             let outcome = call.recv().await;
             let _ = view.update_in(cx, |this, window, cx| {
                 if this.connection_generation != conn_gen {
                     return;
                 }
                 this.busy = false;
-                this.action_task = None;
+                this.submit_task = None;
                 match outcome {
                     Ok(res) => {
                         let pb_learning = res.learning.to_pb();
@@ -844,11 +923,24 @@ impl LearningsView {
 
     /// Starts `KnowledgeService.DraftLearningMerge` for the currently checked learning IDs.
     pub fn start_merge_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected_merge_ids.len() < 2 || self.selected_merge_ids.len() > MAX_MERGE_LEARNINGS
+        let source_ids = self.selected_merge_ids.clone();
+        self.start_merge_draft_for_ids(source_ids, window, cx);
+    }
+
+    fn start_merge_draft_for_ids(
+        &mut self,
+        source_ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.connected
+            || self.busy
+            || self.draft_task.is_some()
+            || source_ids.len() < 2
+            || source_ids.len() > MAX_MERGE_LEARNINGS
         {
             return;
         }
-        let source_ids = self.selected_merge_ids.clone();
         let conn_gen = self.connection_generation;
         self.form_error = None;
         self.save_warning = None;
@@ -936,6 +1028,9 @@ impl LearningsView {
     }
 
     pub(crate) fn submit_apply_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected || self.busy {
+            return;
+        }
         let ActiveLearningPanel::MergeDraft {
             source_ids,
             project,
@@ -981,14 +1076,14 @@ impl LearningsView {
         self.busy = true;
         self.form_error = None;
         let call = cx.read_global::<GrpcClient, _>(|client, _| client.apply_learning_merge(params));
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
+        self.submit_task = Some(cx.spawn_in(window, async move |view, cx| {
             let outcome = call.recv().await;
             let _ = view.update_in(cx, |this, window, cx| {
                 if this.connection_generation != conn_gen {
                     return;
                 }
                 this.busy = false;
-                this.action_task = None;
+                this.submit_task = None;
                 match outcome {
                     Ok(res) => {
                         let pb_learning = res.learning.to_pb();
@@ -1028,23 +1123,21 @@ impl LearningsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_ids.contains(&id) || !self.connected {
+        if self.pending_item_tasks.contains_key(&id) || !self.connected {
             return;
         }
         let conn_gen = self.connection_generation;
-        self.pending_ids.insert(id.clone());
         let call = cx.read_global::<GrpcClient, _>(|client, _| {
             client.update_learning_status(id.clone(), status)
         });
-        let id_for_call = id;
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
+        let id_for_call = id.clone();
+        let task = cx.spawn_in(window, async move |view, cx| {
             let outcome = call.recv().await;
             let _ = view.update_in(cx, |this, window, cx| {
-                this.pending_ids.remove(&id_for_call);
                 if this.connection_generation != conn_gen {
                     return;
                 }
-                this.action_task = None;
+                this.pending_item_tasks.remove(&id_for_call);
                 match outcome {
                     Ok(pb_learning) => {
                         let new_status = pb::LearningStatus::try_from(pb_learning.status)
@@ -1072,7 +1165,8 @@ impl LearningsView {
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.pending_item_tasks.insert(id, task);
         cx.notify();
     }
 
@@ -1099,24 +1193,23 @@ impl LearningsView {
         let Some(id) = self.editing_scope_id.clone() else {
             return;
         };
-        if self.pending_ids.contains(&id) || !self.connected {
+        if self.pending_item_tasks.contains_key(&id) || !self.connected {
             return;
         }
         let project = self.editing_scope_project.trim().to_string();
         let languages = parse_csv_tokens(self.scope_langs_input.read(cx).value().as_ref());
         let conn_gen = self.connection_generation;
-        self.pending_ids.insert(id.clone());
+        let id_for_call = id.clone();
         let call = cx.read_global::<GrpcClient, _>(|client, _| {
-            client.update_learning_scope(id.clone(), project, languages)
+            client.update_learning_scope(id_for_call.clone(), project, languages)
         });
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
+        let task = cx.spawn_in(window, async move |view, cx| {
             let outcome = call.recv().await;
             let _ = view.update_in(cx, |this, window, cx| {
-                this.pending_ids.remove(&id);
                 if this.connection_generation != conn_gen {
                     return;
                 }
-                this.action_task = None;
+                this.pending_item_tasks.remove(&id);
                 match outcome {
                     Ok(updated) => {
                         let pb_learning = updated.to_pb();
@@ -1135,7 +1228,8 @@ impl LearningsView {
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.pending_item_tasks.insert(id_for_call, task);
         cx.notify();
     }
 
@@ -1167,20 +1261,20 @@ impl LearningsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_ids.contains(&id) || !self.connected {
+        if self.pending_item_tasks.contains_key(&id) || !self.connected {
             return;
         }
         let conn_gen = self.connection_generation;
-        self.pending_ids.insert(id.clone());
-        let call = cx.read_global::<GrpcClient, _>(|client, _| client.delete_learning(id.clone()));
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
+        let id_for_call = id.clone();
+        let call = cx
+            .read_global::<GrpcClient, _>(|client, _| client.delete_learning(id_for_call.clone()));
+        let task = cx.spawn_in(window, async move |view, cx| {
             let outcome = call.recv().await;
             let _ = view.update_in(cx, |this, window, cx| {
-                this.pending_ids.remove(&id);
                 if this.connection_generation != conn_gen {
                     return;
                 }
-                this.action_task = None;
+                this.pending_item_tasks.remove(&id);
                 match outcome {
                     Ok(_) => {
                         this.selected_merge_ids.retain(|s| s != &id);
@@ -1201,23 +1295,13 @@ impl LearningsView {
                 }
                 cx.notify();
             });
-        }));
+        });
+        self.pending_item_tasks.insert(id_for_call, task);
         cx.notify();
     }
 
     fn project_options(&self, include_extra: Option<&str>) -> Vec<String> {
-        let mut set = self.known_projects.clone();
-        if let ProjectScopeFilter::Project(p) = &self.project_filter
-            && !p.trim().is_empty()
-        {
-            set.insert(p.trim().to_string());
-        }
-        if let Some(extra) = include_extra
-            && !extra.trim().is_empty()
-        {
-            set.insert(extra.trim().to_string());
-        }
-        set.into_iter().collect()
+        collect_project_options(&self.known_projects, &self.project_filter, include_extra)
     }
 }
 
@@ -1266,99 +1350,32 @@ impl gpui::Render for LearningsView {
             }));
 
         let project_options = self.project_options(None);
-        let active_proj = self.project_filter.clone();
-        let project_menu = Button::new("learnings-project-filter")
-            .outline()
-            .small()
-            .label(active_proj.label())
-            .dropdown_menu(move |mut menu, _, _| {
-                let e_all = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("All projects")
-                        .checked(active_proj == ProjectScopeFilter::All)
-                        .on_click(move |_, _, cx| {
-                            e_all.update(cx, |this, cx| {
-                                this.project_filter = ProjectScopeFilter::All;
-                                this.reload(true, cx);
-                            });
-                        }),
-                );
-                let e_gen = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("General only")
-                        .checked(active_proj == ProjectScopeFilter::GeneralOnly)
-                        .on_click(move |_, _, cx| {
-                            e_gen.update(cx, |this, cx| {
-                                this.project_filter = ProjectScopeFilter::GeneralOnly;
-                                this.reload(true, cx);
-                            });
-                        }),
-                );
-                for proj in &project_options {
-                    let target = proj.clone();
-                    let e_p = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(proj.clone())
-                            .checked(active_proj == ProjectScopeFilter::Project(proj.clone()))
-                            .on_click(move |_, _, cx| {
-                                e_p.update(cx, |this, cx| {
-                                    this.project_filter =
-                                        ProjectScopeFilter::Project(target.clone());
-                                    this.reload(true, cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let proj_entity = entity;
+        let project_menu = render_project_scope_menu(
+            "learnings-project-filter",
+            self.project_filter.clone(),
+            project_options,
+            Rc::new(move |next, _, cx| {
+                proj_entity.update(cx, |this, cx| {
+                    this.project_filter = next;
+                    this.reload(true, cx);
+                });
+            }),
+        );
 
         let lang_options: Vec<String> = self.known_languages.iter().cloned().collect();
-        let active_lang = self.language_filter.clone();
         let lang_entity = cx.entity();
-        let lang_menu = Button::new("learnings-lang-filter")
-            .outline()
-            .small()
-            .label(active_lang.label())
-            .dropdown_menu(move |mut menu, _, _| {
-                let e_all = lang_entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("All languages")
-                        .checked(active_lang == LanguageScopeFilter::All)
-                        .on_click(move |_, _, cx| {
-                            e_all.update(cx, |this, cx| {
-                                this.language_filter = LanguageScopeFilter::All;
-                                this.reload(true, cx);
-                            });
-                        }),
-                );
-                let e_none = lang_entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("Language-agnostic")
-                        .checked(active_lang == LanguageScopeFilter::AgnosticOnly)
-                        .on_click(move |_, _, cx| {
-                            e_none.update(cx, |this, cx| {
-                                this.language_filter = LanguageScopeFilter::AgnosticOnly;
-                                this.reload(true, cx);
-                            });
-                        }),
-                );
-                for lang in &lang_options {
-                    let target = lang.clone();
-                    let e_l = lang_entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(lang.clone())
-                            .checked(active_lang == LanguageScopeFilter::Language(lang.clone()))
-                            .on_click(move |_, _, cx| {
-                                e_l.update(cx, |this, cx| {
-                                    this.language_filter =
-                                        LanguageScopeFilter::Language(target.clone());
-                                    this.reload(true, cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let lang_menu = render_language_scope_menu(
+            "learnings-lang-filter",
+            self.language_filter.clone(),
+            lang_options,
+            Rc::new(move |next, _, cx| {
+                lang_entity.update(cx, |this, cx| {
+                    this.language_filter = next;
+                    this.reload(true, cx);
+                });
+            }),
+        );
 
         let active_cat = self.category_filter;
         let cat_entity = cx.entity();
@@ -1686,30 +1703,21 @@ impl LearningsView {
 
     fn render_active_panel(&self, palette: GruvboxPalette, cx: &Context<Self>) -> AnyElement {
         let is_merge = matches!(self.panel, ActiveLearningPanel::MergeDraft { .. });
-        let (
-            title_text,
-            current_project,
-            current_category,
-            current_status,
-            drafting,
-            loaded,
-            warnings,
-            source_ids,
-        ) = match &self.panel {
+        let props = match &self.panel {
             ActiveLearningPanel::Create {
                 project,
                 category,
                 status,
-            } => (
-                "Create Learning",
-                project.clone(),
-                *category,
-                *status,
-                false,
-                true,
-                Vec::new(),
-                Vec::new(),
-            ),
+            } => ActivePanelProps {
+                title: "Create Learning",
+                project: project.clone(),
+                category: *category,
+                status: *status,
+                drafting: false,
+                loaded: true,
+                warnings: Vec::new(),
+                source_ids: Vec::new(),
+            },
             ActiveLearningPanel::MergeDraft {
                 source_ids,
                 project,
@@ -1718,37 +1726,38 @@ impl LearningsView {
                 warnings,
                 drafting,
                 loaded,
-            } => (
-                "AI Merge Preview",
-                project.clone(),
-                *category,
-                *status,
-                *drafting,
-                *loaded,
-                warnings.clone(),
-                source_ids.clone(),
-            ),
+            } => ActivePanelProps {
+                title: "AI Merge Preview",
+                project: project.clone(),
+                category: *category,
+                status: *status,
+                drafting: *drafting,
+                loaded: *loaded,
+                warnings: warnings.clone(),
+                source_ids: source_ids.clone(),
+            },
             ActiveLearningPanel::None => return div().into_any_element(),
         };
 
         let content_chars = self.form_inputs.content.read(cx).value().chars().count();
         let over_soft_limit = content_chars > LEARNING_CONTENT_SOFT_LIMIT;
-        let project_options = self.project_options(Some(&current_project));
+        let project_options = self.project_options(Some(&props.project));
         let entity = cx.entity();
 
+        let picker_proj = props.project.clone();
         let project_picker = Button::new("learning-form-project")
             .outline()
             .small()
-            .label(if current_project.trim().is_empty() {
+            .label(if props.project.trim().is_empty() {
                 "General (all projects)".to_string()
             } else {
-                current_project.clone()
+                props.project.clone()
             })
             .dropdown_menu(move |mut menu, _, _| {
                 let e_gen = entity.clone();
                 menu = menu.item(
                     PopupMenuItem::new("General (all projects)")
-                        .checked(current_project.trim().is_empty())
+                        .checked(picker_proj.trim().is_empty())
                         .on_click(move |_, _, cx| {
                             e_gen.update(cx, |this, cx| {
                                 this.set_panel_project(String::new(), cx);
@@ -1760,7 +1769,7 @@ impl LearningsView {
                     let e_p = entity.clone();
                     menu = menu.item(
                         PopupMenuItem::new(proj.clone())
-                            .checked(current_project == *proj)
+                            .checked(picker_proj == *proj)
                             .on_click(move |_, _, cx| {
                                 e_p.update(cx, |this, cx| {
                                     this.set_panel_project(target.clone(), cx);
@@ -1772,6 +1781,7 @@ impl LearningsView {
             });
 
         let cat_entity = cx.entity();
+        let current_category = props.category;
         let category_picker = Button::new("learning-form-category")
             .outline()
             .small()
@@ -1793,6 +1803,7 @@ impl LearningsView {
             });
 
         let status_entity = cx.entity();
+        let current_status = props.status;
         let status_picker = Button::new("learning-form-status")
             .outline()
             .small()
@@ -1813,6 +1824,8 @@ impl LearningsView {
                 menu
             });
 
+        let regen_sources = props.source_ids.clone();
+
         v_flex()
             .id("learning-active-panel")
             .p(px(16.))
@@ -1831,7 +1844,7 @@ impl LearningsView {
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.fg)
-                            .child(title_text),
+                            .child(props.title),
                     )
                     .child(
                         Button::new("learning-panel-close")
@@ -1847,7 +1860,7 @@ impl LearningsView {
                             })),
                     ),
             )
-            .when(is_merge && !source_ids.is_empty(), |el| {
+            .when(is_merge && !props.source_ids.is_empty(), |el| {
                 el.child(
                     h_flex()
                         .flex_wrap()
@@ -1856,9 +1869,9 @@ impl LearningsView {
                             div()
                                 .text_xs()
                                 .text_color(palette.fg_muted)
-                                .child(format!("Replaces {} sources:", source_ids.len())),
+                                .child(format!("Replaces {} sources:", props.source_ids.len())),
                         )
-                        .children(source_ids.iter().map(|sid| {
+                        .children(props.source_ids.iter().map(|sid| {
                             tone_pill(
                                 sid.clone(),
                                 palette.surface_2,
@@ -1869,7 +1882,7 @@ impl LearningsView {
                         })),
                 )
             })
-            .when(!warnings.is_empty(), |el| {
+            .when(!props.warnings.is_empty(), |el| {
                 el.child(
                     div()
                         .p(px(10.))
@@ -1879,20 +1892,20 @@ impl LearningsView {
                         .border_color(palette.warn_border)
                         .text_xs()
                         .text_color(palette.warn)
-                        .child(warnings.join(" ")),
+                        .child(props.warnings.join(" ")),
                 )
             })
             .when_some(self.form_error.as_ref(), |el, err| {
                 el.child(render_error_banner("learning-panel-error", err, palette))
             })
-            .child(if drafting {
+            .child(if props.drafting {
                 div()
                     .py(px(18.))
                     .text_xs()
                     .text_color(palette.fg_muted)
                     .child("Synthesizing consolidated learning draft with server AI...")
                     .into_any_element()
-            } else if !loaded {
+            } else if !props.loaded {
                 div()
                     .text_xs()
                     .text_color(palette.fg_muted)
@@ -2014,10 +2027,14 @@ impl LearningsView {
                                     Button::new("learning-merge-regenerate")
                                         .outline()
                                         .small()
-                                        .disabled(self.busy)
+                                        .disabled(!self.connected || self.busy)
                                         .label("Regenerate")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.start_merge_draft(window, cx);
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_merge_draft_for_ids(
+                                                regen_sources.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         })),
                                 )
                             })
@@ -2090,7 +2107,7 @@ impl LearningsView {
     ) -> AnyElement {
         let st_style = learning_status_style(item.status, palette);
         let editable = is_merge_eligible(item.status);
-        let is_pending = self.pending_ids.contains(&item.id);
+        let is_pending = self.pending_item_tasks.contains_key(&item.id);
         let is_selected = self.selected_merge_ids.contains(&item.id);
         let merge_full = self.selected_merge_ids.len() >= MAX_MERGE_LEARNINGS && !is_selected;
         let show_evidence = self.expanded_evidence.contains(&item.id);
@@ -2206,11 +2223,12 @@ impl LearningsView {
             )
             .child(
                 TextView::markdown(
-                    SharedString::from(format!("learning-md-{idx}")),
+                    SharedString::from(format!("learning-md-{}", item.id)),
                     item.content.clone(),
                 )
                 .plugin(self.mermaid_plugin.clone())
-                .selectable(true),
+                .selectable(true)
+                .on_link_click(open_safe_markdown_link),
             )
             .when(!item.evidence.trim().is_empty(), |el| {
                 el.child(
@@ -2247,11 +2265,15 @@ impl LearningsView {
                                     .border_color(palette.border_subtle)
                                     .child(
                                         TextView::markdown(
-                                            SharedString::from(format!("learning-ev-md-{idx}")),
+                                            SharedString::from(format!(
+                                                "learning-ev-md-{}",
+                                                item.id
+                                            )),
                                             item.evidence.clone(),
                                         )
                                         .plugin(self.mermaid_plugin.clone())
-                                        .selectable(true),
+                                        .selectable(true)
+                                        .on_link_click(open_safe_markdown_link),
                                     ),
                             )
                         }),

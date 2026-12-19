@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,6 +27,7 @@ use crate::pb::workspace_service_server::{WorkspaceService, WorkspaceServiceServ
 use crate::state::{AppRoute, DesktopSettings};
 use crate::test_support::{draw_frames, pump_until};
 use crate::theme::{ThemePreference, apply_theme, register_bundled_fonts};
+use crate::ui::review::valid_http_url;
 use crate::ui::{AppShell, bind_keys};
 
 const VALID_TOKEN: &str = "krakozhia-kb-test-token";
@@ -91,6 +92,20 @@ impl Drop for StreamActiveGuard {
     }
 }
 
+#[derive(Clone)]
+struct HeldStatusGate {
+    target_id: String,
+    entered: Arc<AtomicBool>,
+    release: watch::Receiver<bool>,
+}
+
+#[derive(Clone)]
+struct HeldListJobsGate {
+    entered: Arc<AtomicBool>,
+    release: watch::Receiver<bool>,
+    fail_after_release: bool,
+}
+
 #[derive(Default)]
 struct MockKbState {
     project_details: HashMap<String, pb::GetProjectDetailResponse>,
@@ -113,6 +128,8 @@ struct MockKbState {
     next_resource_id: u32,
     next_learning_id: u32,
     fail_next_save_instructions: bool,
+    held_status: Option<HeldStatusGate>,
+    held_list_jobs: Option<HeldListJobsGate>,
     project_detail_calls: Vec<String>,
     document_calls: Vec<RecordedDocumentCall>,
     link_calls: Vec<RecordedLinkCall>,
@@ -678,8 +695,19 @@ impl OpsService for MockOps {
     ) -> Result<Response<pb::ListJobsResponse>, Status> {
         require_bearer(&request)?;
         let req = request.into_inner();
-        let mut guard = self.state.lock().expect("lock state");
-        guard.list_jobs_calls.push(req.clone());
+        let held_gate = {
+            let mut guard = self.state.lock().expect("lock state");
+            guard.list_jobs_calls.push(req.clone());
+            guard.held_list_jobs.take()
+        };
+        if let Some(mut gate) = held_gate {
+            gate.entered.store(true, Ordering::SeqCst);
+            let _ = gate.release.wait_for(|&released| released).await;
+            if gate.fail_after_release {
+                return Err(Status::unavailable("simulated stale paused list error"));
+            }
+        }
+        let guard = self.state.lock().expect("lock state");
         let page = filter_jobs_for_request(&guard.jobs, &req.project, req.status);
         Ok(Response::new(pb::ListJobsResponse {
             jobs: page.jobs,
@@ -855,8 +883,11 @@ impl KnowledgeService for MockKnowledge {
                 .find(|item| item.revision == rev)
                 .cloned()
         };
+        let Some(instructions) = item else {
+            return Err(Status::not_found("global instructions not found"));
+        };
         Ok(Response::new(pb::GetGlobalInstructionsResponse {
-            instructions: item,
+            instructions: Some(instructions),
             latest_revision,
         }))
     }
@@ -1045,6 +1076,22 @@ impl KnowledgeService for MockKnowledge {
     ) -> Result<Response<pb::UpdateLearningStatusResponse>, Status> {
         require_bearer(&request)?;
         let req = request.into_inner();
+        let held_gate = {
+            let mut guard = self.state.lock().expect("lock state");
+            if guard
+                .held_status
+                .as_ref()
+                .is_some_and(|gate| gate.target_id == req.id)
+            {
+                guard.held_status.take()
+            } else {
+                None
+            }
+        };
+        if let Some(mut gate) = held_gate {
+            gate.entered.store(true, Ordering::SeqCst);
+            let _ = gate.release.wait_for(|&released| released).await;
+        }
         let mut guard = self.state.lock().expect("lock state");
         let item = guard
             .learnings
@@ -2354,4 +2401,385 @@ fn resources_filters_fake_clock_debounce_create_edit_url_validation_delete(
             !v.resources().iter().any(|r| r.id == created.id)
         })
     });
+}
+
+#[gpui::test]
+fn learnings_concurrent_item_mutations_and_discard_cleanup(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+
+    navigate_shell(&h.shell, visual_cx, AppRoute::Learnings);
+    let view = visual_cx.read_entity(&h.shell, |this, _| this.learnings_view.clone());
+    pump_until(visual_cx, "learnings loaded", || {
+        visual_cx.read_entity(&view, |v, _| v.learnings().len() == 2)
+    });
+
+    // Hold learn-1's status update while learn-2 completes concurrently.
+    let entered = Arc::new(AtomicBool::new(false));
+    let (release_tx, release_rx) = watch::channel(false);
+    h.server.state.lock().expect("lock state").held_status = Some(HeldStatusGate {
+        target_id: "learn-1".to_string(),
+        entered: Arc::clone(&entered),
+        release: release_rx,
+    });
+
+    visual_cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.update_status(
+                "learn-1".to_string(),
+                pb::LearningStatus::Active,
+                window,
+                cx,
+            );
+            v.update_status(
+                "learn-2".to_string(),
+                pb::LearningStatus::Archived,
+                window,
+                cx,
+            );
+            // Duplicate call for in-flight learn-1 must be ignored.
+            v.update_status(
+                "learn-1".to_string(),
+                pb::LearningStatus::Rejected,
+                window,
+                cx,
+            );
+        });
+    });
+
+    pump_until(
+        visual_cx,
+        "learn-2 finishes while learn-1 stays pending",
+        || {
+            entered.load(Ordering::SeqCst)
+                && visual_cx.read_entity(&view, |v, _| {
+                    v.pending_item_tasks.contains_key("learn-1")
+                        && !v.pending_item_tasks.contains_key("learn-2")
+                        && v.learnings()
+                            .iter()
+                            .any(|l| l.id == "learn-2" && l.status == pb::LearningStatus::Archived)
+                })
+        },
+    );
+
+    let _ = release_tx.send(true);
+    pump_until(
+        visual_cx,
+        "learn-1 finishes after release without losing Archived learn-2",
+        || {
+            visual_cx.read_entity(&view, |v, _| {
+                v.pending_item_tasks.is_empty()
+                    && v.learnings()
+                        .iter()
+                        .any(|l| l.id == "learn-1" && l.status == pb::LearningStatus::Active)
+                    && v.learnings()
+                        .iter()
+                        .any(|l| l.id == "learn-2" && l.status == pb::LearningStatus::Archived)
+            })
+        },
+    );
+
+    // Dirty Create form (including languages) triggers confirm and clears completely on confirmed leave.
+    visual_cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_create_form(window, cx);
+            v.form_inputs
+                .languages
+                .update(cx, |i, cx| i.set_value("rust", window, cx));
+        });
+    });
+    visual_cx.read_entity(&view, |v, cx| assert!(v.has_unsaved_drafts(cx)));
+
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |this, cx| this.navigate(AppRoute::Home, window, cx));
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        assert!(h.shell.update(cx, |this, cx| this.navigate_confirmed(
+            AppRoute::Home,
+            window,
+            cx
+        )));
+        assert_eq!(h.shell.read(cx).route(), &AppRoute::Home);
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.read_entity(&view, |v, cx| {
+        assert!(!v.has_unsaved_drafts(cx));
+        assert_eq!(v.panel, ActiveLearningPanel::None);
+        assert!(v.form_inputs.languages.read(cx).value().is_empty());
+    });
+}
+
+#[gpui::test]
+fn instructions_empty_db_not_found_edit_save_and_discard(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+    h.server
+        .state
+        .lock()
+        .expect("lock state")
+        .instructions
+        .clear();
+
+    navigate_shell(&h.shell, visual_cx, AppRoute::Instructions);
+    let view = visual_cx.read_entity(&h.shell, |this, _| this.instructions_view.clone());
+    pump_until(visual_cx, "empty instructions initialized at r0", || {
+        visual_cx.read_entity(&view, |v, _| {
+            v.loaded.is_some()
+                && v.viewing_revision == 0
+                && v.latest_revision == 0
+                && v.error.is_none()
+        })
+    });
+
+    visual_cx.read_entity(&view, |v, cx| {
+        assert!(v.can_edit());
+        assert!(!v.has_unsaved_edits(cx));
+    });
+
+    visual_cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.editor_state
+                .update(cx, |ed, cx| ed.set_value("# First AGENTS.md", window, cx));
+            assert!(v.has_unsaved_edits(cx));
+            v.save(window, cx);
+        });
+    });
+    pump_until(visual_cx, "first instructions revision r1 saved", || {
+        visual_cx.read_entity(&view, |v, cx| {
+            !v.saving
+                && v.viewing_revision == 1
+                && v.latest_revision == 1
+                && !v.has_unsaved_edits(cx)
+                && v.save_error.is_none()
+        })
+    });
+
+    // Confirmed leave while dirty resets draft back to saved r1 content.
+    visual_cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.editor_state
+                .update(cx, |ed, cx| ed.set_value("# Unsaved draft", window, cx));
+        });
+        assert!(view.read(cx).has_unsaved_edits(cx));
+        h.shell.update(cx, |this, cx| {
+            this.navigate_confirmed(AppRoute::Home, window, cx)
+        });
+        assert_eq!(h.shell.read(cx).route(), &AppRoute::Home);
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.read_entity(&view, |v, cx| {
+        assert!(!v.has_unsaved_edits(cx));
+        assert_eq!(
+            v.editor_state.read(cx).value().as_ref(),
+            "# First AGENTS.md"
+        );
+    });
+}
+
+#[gpui::test]
+fn resources_edit_dirty_detection_and_discard_cleanup(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+
+    navigate_shell(&h.shell, visual_cx, AppRoute::Resources);
+    let view = visual_cx.read_entity(&h.shell, |this, _| this.resources_view.clone());
+    pump_until(visual_cx, "resources loaded", || {
+        visual_cx.read_entity(&view, |v, _| !v.resources().is_empty())
+    });
+
+    let item = visual_cx.read_entity(&view, |v, _| v.resources()[0].clone());
+    visual_cx.update(|window, cx| {
+        view.update(cx, |v, cx| v.open_edit_form(&item, window, cx));
+    });
+    visual_cx.read_entity(&view, |v, cx| {
+        assert!(v.form_open);
+        assert!(
+            !v.has_unsaved_drafts(cx),
+            "untouched edit form must not trigger dirty guard"
+        );
+    });
+
+    // Untouched edit form allows immediate navigation without a modal dialog.
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |this, cx| this.navigate(AppRoute::Home, window, cx));
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(h.shell.read(cx).route(), &AppRoute::Home);
+    });
+
+    // Navigate back and verify edits to individual fields mark the form dirty.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Resources);
+    visual_cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_edit_form(&item, window, cx);
+            v.form_inputs
+                .topics
+                .update(cx, |i, cx| i.set_value("gpui, layout", window, cx));
+        });
+    });
+    visual_cx.read_entity(&view, |v, cx| assert!(v.has_unsaved_drafts(cx)));
+
+    visual_cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.form_inputs
+                .topics
+                .update(cx, |i, cx| i.set_value("gpui", window, cx));
+        });
+    });
+    visual_cx.read_entity(&view, |v, cx| assert!(!v.has_unsaved_drafts(cx)));
+
+    visual_cx.update(|_window, cx| {
+        view.update(cx, |v, _| {
+            v.form_project = "beta".to_string();
+        });
+    });
+    visual_cx.read_entity(&view, |v, cx| assert!(v.has_unsaved_drafts(cx)));
+
+    // Dirty Edit form opens confirm dialog and clears baseline + fields on confirmed leave.
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |this, cx| this.navigate(AppRoute::Home, window, cx));
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        assert_eq!(h.shell.read(cx).route(), &AppRoute::Resources);
+        assert!(h.shell.update(cx, |this, cx| this.navigate_confirmed(
+            AppRoute::Home,
+            window,
+            cx
+        )));
+        assert_eq!(h.shell.read(cx).route(), &AppRoute::Home);
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.read_entity(&view, |v, cx| {
+        assert!(!v.form_open);
+        assert!(!v.has_unsaved_drafts(cx));
+        assert!(v.form_inputs.title.read(cx).value().is_empty());
+        assert!(v.form_inputs.topics.read(cx).value().is_empty());
+        assert!(v.form_inputs.notes.read(cx).value().is_empty());
+    });
+}
+
+#[gpui::test]
+fn jobs_resume_ignores_inflight_paused_list_response(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+
+    navigate_shell(&h.shell, visual_cx, AppRoute::Jobs);
+    let view = visual_cx.read_entity(&h.shell, |this, _| this.jobs_view.clone());
+    pump_until(visual_cx, "jobs WatchJobs stream live", || {
+        h.server.active_jobs_streams() == 1
+            && visual_cx.read_entity(&view, |v, _| {
+                v.jobs().len() == 2 && matches!(v.stream_health, JobsStreamHealth::Live)
+            })
+    });
+
+    visual_cx.update_entity(&view, |v, cx| v.toggle_pause(cx));
+    pump_until(visual_cx, "jobs paused", || {
+        h.server.active_jobs_streams() == 0
+            && visual_cx.read_entity(&view, |v, _| {
+                matches!(v.stream_health, JobsStreamHealth::Paused)
+            })
+    });
+
+    // Trigger paused ListJobs and hold it on the mock server while resuming.
+    let entered = Arc::new(AtomicBool::new(false));
+    let (release_tx, release_rx) = watch::channel(false);
+    h.server.state.lock().expect("lock state").held_list_jobs = Some(HeldListJobsGate {
+        entered: Arc::clone(&entered),
+        release: release_rx,
+        fail_after_release: true,
+    });
+    visual_cx.update_entity(&view, |v, cx| {
+        v.set_status_filter(JobStatusFilter::Failed, cx)
+    });
+    pump_until(visual_cx, "paused ListJobs reached server", || {
+        entered.load(Ordering::SeqCst)
+    });
+
+    // Resume live streaming before the stale ListJobs call resolves, then release the stale call.
+    visual_cx.update_entity(&view, |v, cx| {
+        v.toggle_pause(cx);
+        v.set_status_filter(JobStatusFilter::All, cx);
+    });
+    pump_until(
+        visual_cx,
+        "resumed live stream running with All jobs",
+        || {
+            h.server.active_jobs_streams() == 1
+                && visual_cx.read_entity(&view, |v, _| {
+                    matches!(v.stream_health, JobsStreamHealth::Live) && v.jobs().len() == 2
+                })
+        },
+    );
+
+    let _ = release_tx.send(true);
+    draw_frames(visual_cx, 3);
+    visual_cx.read_entity(&view, |v, _| {
+        assert!(
+            v.list_error.is_none(),
+            "stale paused list failure must be ignored after resume"
+        );
+        assert!(matches!(v.stream_health, JobsStreamHealth::Live));
+        assert_eq!(v.jobs().len(), 2);
+    });
+}
+
+#[test]
+fn valid_http_url_scheme_and_host_table() {
+    struct UrlCase {
+        input: &'static str,
+        expected: Option<&'static str>,
+    }
+
+    let cases = [
+        UrlCase {
+            input: "https://example.com/docs",
+            expected: Some("https://example.com/docs"),
+        },
+        UrlCase {
+            input: "  http://localhost:8080/path?x=1  ",
+            expected: Some("http://localhost:8080/path?x=1"),
+        },
+        UrlCase {
+            input: "javascript:alert(1)",
+            expected: None,
+        },
+        UrlCase {
+            input: "data:text/html,<script>",
+            expected: None,
+        },
+        UrlCase {
+            input: "file:///etc/passwd",
+            expected: None,
+        },
+        UrlCase {
+            input: "ftp://example.com/file",
+            expected: None,
+        },
+        UrlCase {
+            input: "",
+            expected: None,
+        },
+        UrlCase {
+            input: "https://",
+            expected: None,
+        },
+        UrlCase {
+            input: "not a url",
+            expected: None,
+        },
+    ];
+
+    for case in cases {
+        assert_eq!(
+            valid_http_url(case.input).as_deref(),
+            case.expected,
+            "case input: {:?}",
+            case.input
+        );
+    }
 }

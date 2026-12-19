@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::pb::{
-    self, BuiltinInjectedSkill, EnrichmentJob, GetPromptsRequest, GetPromptsResponse, JobStatus,
+    BuiltinInjectedSkill, EnrichmentJob, GetPromptsRequest, GetPromptsResponse, JobStatus,
     ListJobsRequest, ListJobsResponse, PromptTemplate, WatchJobsRequest, WatchJobsResponse,
 };
 
@@ -233,7 +233,6 @@ impl GrpcClient {
 
     /// Subscribes to filtered job updates over `OpsService.WatchJobs` with reconnect backoff.
     pub fn watch_jobs_filtered(&self, filter: WatchJobsFilter) -> JobsWatchSubscription {
-        let _ = pb::JobStatus::Unspecified;
         self.spawn_watch_stream(
             32,
             DEFAULT_INITIAL_BACKOFF,

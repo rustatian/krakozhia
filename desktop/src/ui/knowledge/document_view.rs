@@ -26,7 +26,8 @@ use crate::ui::rail::NavigateHandler;
 use crate::ui::review::badges::{now_unix_secs, tone_pill};
 
 use super::{
-    render_empty_section, render_error_banner, render_related_records_card, render_section_card,
+    open_safe_markdown_link, render_empty_section, render_error_banner,
+    render_related_records_card, render_section_card,
 };
 
 /// Events emitted from `DocumentView` to `AppShell`.
@@ -152,12 +153,21 @@ impl DocumentView {
         cx.notify();
     }
 
+    /// Reloads document details after connection recovery when missing or errored.
+    pub fn reload_if_needed_on_recovery(&mut self, cx: &mut Context<Self>) {
+        self.connected = true;
+        if self.load_task.is_none() && (self.error.is_some() || self.detail.is_none()) {
+            self.reload(self.detail.is_none(), cx);
+        }
+    }
+
     pub(crate) fn select_revision(&mut self, revision: i32, cx: &mut Context<Self>) {
-        if self.selected_revision == revision
-            || self
-                .detail
-                .as_ref()
-                .is_some_and(|d| d.revision == revision && revision > 0)
+        if self.error.is_none()
+            && (self.selected_revision == revision
+                || self
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.revision == revision && revision > 0))
         {
             return;
         }
@@ -206,8 +216,20 @@ impl DocumentView {
                         Some(doc) => {
                             this.detail = Some(doc);
                             this.error = None;
-                            this.links = links_res.unwrap_or_default();
-                            this.related = related_res.unwrap_or_default();
+                            match links_res {
+                                Ok(links) => this.links = links,
+                                Err(err) => tracing::warn!(
+                                    document_id = %this.document_id,
+                                    "list_links failed: {err}"
+                                ),
+                            }
+                            match related_res {
+                                Ok(related) => this.related = related,
+                                Err(err) => tracing::warn!(
+                                    document_id = %this.document_id,
+                                    "find_related failed: {err}"
+                                ),
+                            }
                         }
                         None => {
                             this.error = Some(format!(
@@ -370,7 +392,8 @@ impl gpui::Render for DocumentView {
                             markdown_content,
                         )
                         .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
+                        .selectable(true)
+                        .on_link_click(open_safe_markdown_link),
                     ),
             );
 
