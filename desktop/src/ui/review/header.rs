@@ -15,7 +15,8 @@ use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::tab::{Tab, TabBar};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit_assets::IconName;
 
 use crate::api::{
     GrpcClient, ReviewAuditDetail, ReviewAuditRunPrompt, ReviewDetail, is_actionable_finding,
@@ -23,7 +24,7 @@ use crate::api::{
 };
 use crate::pb;
 use crate::state::AppRoute;
-use crate::theme::GruvboxPalette;
+use crate::theme::{GruvboxPalette, MONO_FONT};
 use crate::ui::push_toast;
 
 use super::badges::{
@@ -200,7 +201,7 @@ impl ReviewDetailView {
                     .child(
                         div()
                             .text_xs()
-                            .font_family("OpenMono")
+                            .font_family(MONO_FONT)
                             .text_color(palette.fg_muted)
                             .child(format!(
                                 "{} <- {}",
@@ -241,6 +242,7 @@ impl ReviewDetailView {
                         Button::new("review-learn-pr")
                             .outline()
                             .xsmall()
+                            .icon(IconName::BookOpen)
                             .label("Learn PR")
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -252,6 +254,7 @@ impl ReviewDetailView {
                             Button::new("review-reopen")
                                 .outline()
                                 .xsmall()
+                                .icon(IconName::RotateCcw)
                                 .label("Reopen")
                                 .disabled(self.busy)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -264,6 +267,7 @@ impl ReviewDetailView {
                             Button::new("review-approve")
                                 .success()
                                 .xsmall()
+                                .icon(IconName::Check)
                                 .label("Approve")
                                 .disabled(self.busy || approve_reason.is_some())
                                 .when_some(approve_reason, |btn, reason| btn.tooltip(reason))
@@ -277,6 +281,7 @@ impl ReviewDetailView {
                             Button::new("review-archive")
                                 .outline()
                                 .xsmall()
+                                .icon(IconName::Archive)
                                 .label("Archive")
                                 .disabled(self.busy)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -288,7 +293,7 @@ impl ReviewDetailView {
                         Button::new("review-delete")
                             .danger()
                             .xsmall()
-                            .icon(IconName::Delete)
+                            .icon(IconName::Trash)
                             .label("Delete")
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -378,7 +383,7 @@ impl ReviewDetailView {
                                     Button::new("notice-dismiss")
                                         .ghost()
                                         .xsmall()
-                                        .icon(IconName::Close)
+                                        .icon(IconName::X)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.pending_revision_notice = None;
                                             cx.notify();
@@ -599,6 +604,7 @@ impl ReviewDetailView {
                     Button::new("audit-cancel")
                         .danger()
                         .xsmall()
+                        .icon(IconName::Square)
                         .label("Cancel audit")
                         .disabled(self.busy || is_archived)
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -614,6 +620,7 @@ impl ReviewDetailView {
                 Button::new("audit-run-full")
                     .outline()
                     .xsmall()
+                    .icon(IconName::Play)
                     .label("Run full audit")
                     .disabled(self.busy || is_draft || is_archived)
                     .when(is_archived, |b| {
@@ -634,6 +641,7 @@ impl ReviewDetailView {
                     Button::new("audit-run-delta")
                         .outline()
                         .xsmall()
+                        .icon(IconName::Play)
                         .label("Re-check delta")
                         .disabled(self.busy || is_draft || is_archived)
                         .when(is_archived, |b| {

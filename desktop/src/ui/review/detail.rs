@@ -29,7 +29,9 @@ use crate::pb;
 use crate::state::{AppRoute, CachedFileEntry, ReviewFileCache, ReviewFileCacheKey};
 use crate::theme::GruvboxPalette;
 use crate::ui::actions::{FocusFileFilter, REVIEW_DETAIL_CONTEXT};
-use crate::ui::diff_builder::{build_diff_file_from_compare, build_diff_file_from_review};
+use crate::ui::diff_builder::{
+    build_diff_file_from_compare, build_diff_file_from_review, count_diff_hunks,
+};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 
@@ -1116,6 +1118,13 @@ impl ReviewDetailView {
                 call,
                 |cmp| CachedFileEntry {
                     diff: build_diff_file_from_compare(&cmp),
+                    hunk_count: count_diff_hunks(
+                        &cmp.before_content,
+                        &cmp.after_content,
+                        "",
+                        cmp.change_type,
+                        cmp.unchanged,
+                    ),
                     omitted_reason: cmp.omitted_reason,
                     before_content: cmp.before_content,
                     after_content: cmp.after_content,
@@ -1132,6 +1141,13 @@ impl ReviewDetailView {
                 call,
                 |file| CachedFileEntry {
                     diff: build_diff_file_from_review(&file),
+                    hunk_count: count_diff_hunks(
+                        &file.before_content,
+                        &file.after_content,
+                        &file.unified_diff,
+                        file.change_type,
+                        false,
+                    ),
                     omitted_reason: file.omitted_reason,
                     before_content: file.before_content,
                     after_content: file.after_content,

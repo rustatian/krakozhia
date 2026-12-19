@@ -180,6 +180,31 @@ fn build_diff_file_from_parts(src: PatchSource<'_>) -> Option<DiffFile> {
     None
 }
 
+/// Counts collapsible change hunks (`3` context lines) for header navigation badges.
+pub fn count_diff_hunks(
+    before_content: &str,
+    after_content: &str,
+    unified_diff: &str,
+    change_type: pb::FileChangeType,
+    force_unchanged: bool,
+) -> usize {
+    if force_unchanged || change_type == pb::FileChangeType::Context {
+        return 0;
+    }
+    if !before_content.is_empty() || !after_content.is_empty() {
+        if before_content == after_content {
+            return 0;
+        }
+        return TextDiff::from_lines(before_content, after_content)
+            .grouped_ops(3)
+            .len();
+    }
+    unified_diff
+        .lines()
+        .filter(|line| line.starts_with("@@ "))
+        .count()
+}
+
 /// Converts a loaded `ReviewFile` snapshot into a full-context `DiffFile` for `DiffState`.
 pub fn build_diff_file_from_review(file: &ReviewFile) -> Option<DiffFile> {
     build_diff_file_from_parts(PatchSource {
@@ -437,5 +462,104 @@ mod tests {
         let cmp_df = build_diff_file_from_compare(&cmp_unchanged).expect("compare unchanged");
         assert_eq!(cmp_df.status(), DiffFileStatus::Unchanged);
         assert_eq!(cmp_df.source_lines().count(), 1);
+    }
+
+    #[test]
+    fn count_diff_hunks_table() {
+        struct Case {
+            name: &'static str,
+            before: &'static str,
+            after: &'static str,
+            unified_diff: &'static str,
+            change_type: pb::FileChangeType,
+            force_unchanged: bool,
+            expected: usize,
+        }
+
+        let separated_before = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n";
+        let separated_after = "l1-edit\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12-edit\n";
+        let adjacent_before = "a1\na2\na3\na4\na5\na6\n";
+        let adjacent_after = "a1-edit\na2\na3\na4\na5-edit\na6\n";
+
+        let cases = [
+            Case {
+                name: "equal before and after has zero hunks",
+                before: "same\n",
+                after: "same\n",
+                unified_diff: "",
+                change_type: pb::FileChangeType::Modified,
+                force_unchanged: false,
+                expected: 0,
+            },
+            Case {
+                name: "context file returns zero even when contents differ",
+                before: "old\n",
+                after: "new\n",
+                unified_diff: "",
+                change_type: pb::FileChangeType::Context,
+                force_unchanged: false,
+                expected: 0,
+            },
+            Case {
+                name: "force unchanged returns zero even when contents differ",
+                before: "old\n",
+                after: "new\n",
+                unified_diff: "",
+                change_type: pb::FileChangeType::Modified,
+                force_unchanged: true,
+                expected: 0,
+            },
+            Case {
+                name: "pure added file has one hunk",
+                before: "",
+                after: "line1\nline2\n",
+                unified_diff: "",
+                change_type: pb::FileChangeType::Added,
+                force_unchanged: false,
+                expected: 1,
+            },
+            Case {
+                name: "separated edits stay two distinct hunks",
+                before: separated_before,
+                after: separated_after,
+                unified_diff: "",
+                change_type: pb::FileChangeType::Modified,
+                force_unchanged: false,
+                expected: 2,
+            },
+            Case {
+                name: "edits within context radius merge into one hunk",
+                before: adjacent_before,
+                after: adjacent_after,
+                unified_diff: "",
+                change_type: pb::FileChangeType::Modified,
+                force_unchanged: false,
+                expected: 1,
+            },
+            Case {
+                name: "unified diff fallback counts @@ hunk markers",
+                before: "",
+                after: "",
+                unified_diff: "--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n-a\n+b\n@@ -20,2 +20,2 @@\n-c\n+d\n",
+                change_type: pb::FileChangeType::Modified,
+                force_unchanged: false,
+                expected: 2,
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                count_diff_hunks(
+                    case.before,
+                    case.after,
+                    case.unified_diff,
+                    case.change_type,
+                    case.force_unchanged,
+                ),
+                case.expected,
+                "case: {}",
+                case.name
+            );
+        }
     }
 }

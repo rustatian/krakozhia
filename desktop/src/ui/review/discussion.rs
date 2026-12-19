@@ -10,13 +10,13 @@ use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 
 use crate::api::{ReviewComment, ReviewCommentThread, ReviewDetail, relative_time_label};
 use crate::pb;
-use crate::theme::GruvboxPalette;
+use crate::theme::{GruvboxPalette, MONO_FONT};
 
 use super::badges::{comment_status_style, now_unix_secs, status_pill, tone_pill};
 use super::changes::comment_side_to_diff;
 use super::detail::ReviewDetailView;
 
-fn comment_author_label(author: pb::CommentAuthor) -> &'static str {
+pub(super) fn comment_author_label(author: pb::CommentAuthor) -> &'static str {
     match author {
         pb::CommentAuthor::Human => "human",
         pb::CommentAuthor::Agent => "agent",
@@ -243,7 +243,7 @@ impl ReviewDetailView {
                     .bg(palette.surface_2)
                     .border_1()
                     .border_color(palette.border)
-                    .font_family("OpenMono")
+                    .font_family(MONO_FONT)
                     .text_xs()
                     .text_color(palette.fg_muted)
                     .child(root.code_snippet.clone()),

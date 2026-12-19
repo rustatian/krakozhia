@@ -6,7 +6,10 @@ use gpui::{
     Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::diff::{Diff, DiffAnnotation, DiffLinePosition, DiffMode, DiffSide};
+use gpui_component::diff::{
+    Diff, DiffAnnotation, DiffChangeIndicator, DiffDecoration, DiffGutterMarker,
+    DiffHoverHighlight, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
+};
 use gpui_component::input::{Input, Textarea};
 use gpui_component::list::ListItem;
 use gpui_component::resizable::{h_resizable, resizable_panel};
@@ -15,7 +18,9 @@ use gpui_component::tree::{TreeEntry, TreeItem, tree};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
-use crate::api::{ReviewDetail, ReviewFileMeta, ReviewFinding, is_actionable_finding};
+use crate::api::{
+    ReviewAuditDetail, ReviewDetail, ReviewFileMeta, ReviewFinding, is_actionable_finding,
+};
 use crate::assets::{FileTypeIcon, ICON_MICRO, ICON_ROW, lucide_icon};
 use crate::pb;
 use crate::state::ReviewFileCacheKey;
@@ -25,6 +30,7 @@ use super::badges::{
     file_change_style, finding_severity_style, now_unix_secs, status_pill, tone_pill,
 };
 use super::detail::ReviewDetailView;
+use super::discussion::comment_author_label;
 
 #[derive(Default)]
 struct TreeCounts {
@@ -103,6 +109,99 @@ fn render_indent_guides(depth: usize, palette: GruvboxPalette) -> impl IntoEleme
                 .pl(px(5.))
                 .child(div().w(px(1.)).h_full().bg(guide_color))
         }))
+}
+
+fn build_diff_gutter_markers(
+    detail: &ReviewDetail,
+    revision_audit: Option<&ReviewAuditDetail>,
+    visible_files: &[&ReviewFileMeta],
+) -> Vec<DiffGutterMarker> {
+    let visible_paths: HashSet<&str> = visible_files.iter().map(|f| f.path.as_str()).collect();
+    let viewed_rev = detail.revision.revision;
+    let mut out = Vec::new();
+
+    if let Some(audit_detail) = revision_audit {
+        for finding in &audit_detail.findings {
+            if !is_actionable_finding(finding)
+                || finding.file_path.is_empty()
+                || !visible_paths.contains(finding.file_path.as_str())
+            {
+                continue;
+            }
+            let pos = DiffLinePosition::new(
+                SharedString::from(finding.file_path.clone()),
+                comment_side_to_diff(finding.side),
+                finding.start_line.max(1) as usize,
+            );
+            out.push(
+                DiffGutterMarker::new(("gutter-finding", finding.id as u64), pos)
+                    .with_label(format!("Finding: {}", finding.title)),
+            );
+        }
+    }
+
+    for thread in &detail.comments {
+        let root = &thread.root;
+        if root.revision != viewed_rev
+            || root.file_path.is_empty()
+            || root.side == pb::CommentSide::General
+            || !visible_paths.contains(root.file_path.as_str())
+        {
+            continue;
+        }
+        let pos = DiffLinePosition::new(
+            SharedString::from(root.file_path.clone()),
+            comment_side_to_diff(root.side),
+            root.start_line.max(1) as usize,
+        );
+        out.push(
+            DiffGutterMarker::new(("gutter-comment", root.id as u64), pos)
+                .with_label(format!("Comment by {}", comment_author_label(root.author))),
+        );
+    }
+
+    out
+}
+
+fn build_diff_decorations(
+    revision_audit: Option<&ReviewAuditDetail>,
+    visible_files: &[&ReviewFileMeta],
+    palette: GruvboxPalette,
+) -> Vec<DiffDecoration> {
+    let Some(audit_detail) = revision_audit else {
+        return Vec::new();
+    };
+    let visible_paths: HashSet<&str> = visible_files.iter().map(|f| f.path.as_str()).collect();
+    let mut out = Vec::new();
+
+    for finding in &audit_detail.findings {
+        if !is_actionable_finding(finding)
+            || finding.file_path.is_empty()
+            || !visible_paths.contains(finding.file_path.as_str())
+        {
+            continue;
+        }
+        let start = finding.start_line.max(1) as usize;
+        let end = finding.end_line.max(finding.start_line).max(1) as usize;
+        let tint = match finding.severity {
+            pb::FindingSeverity::Critical | pb::FindingSeverity::High => {
+                palette.danger_bg.opacity(0.35)
+            }
+            pb::FindingSeverity::Medium => palette.warn_bg.opacity(0.35),
+            _ => palette.info_bg.opacity(0.28),
+        };
+        out.push(
+            DiffDecoration::new(DiffLineRange::new(
+                SharedString::from(finding.file_path.clone()),
+                comment_side_to_diff(finding.side),
+                start,
+                end,
+            ))
+            .with_background(tint),
+        );
+    }
+
+    out
 }
 
 enum DirNodeChild {
@@ -220,6 +319,11 @@ impl ReviewDetailView {
                         Button::new("changes-toggle-files")
                             .outline()
                             .xsmall()
+                            .icon(if self.files_pane_open {
+                                IconName::PanelLeftClose
+                            } else {
+                                IconName::PanelLeftOpen
+                            })
                             .label(if self.files_pane_open {
                                 "Hide files"
                             } else {
@@ -233,6 +337,7 @@ impl ReviewDetailView {
                     .child(
                         Button::new("changes-mode-focused")
                             .xsmall()
+                            .icon(IconName::FileCode)
                             .label("Focused")
                             .when(self.focused_mode, ButtonVariants::primary)
                             .when(!self.focused_mode, ButtonVariants::ghost)
@@ -243,6 +348,7 @@ impl ReviewDetailView {
                     .child(
                         Button::new("changes-mode-stream")
                             .xsmall()
+                            .icon(IconName::Files)
                             .label("Stream")
                             .when(!self.focused_mode, ButtonVariants::primary)
                             .when(self.focused_mode, ButtonVariants::ghost)
@@ -253,6 +359,7 @@ impl ReviewDetailView {
                     .child(
                         Button::new("changes-diff-unified")
                             .xsmall()
+                            .icon(IconName::Rows2)
                             .label("Unified")
                             .when(self.diff_mode == DiffMode::Unified, ButtonVariants::primary)
                             .when(self.diff_mode != DiffMode::Unified, ButtonVariants::ghost)
@@ -263,6 +370,7 @@ impl ReviewDetailView {
                     .child(
                         Button::new("changes-diff-split")
                             .xsmall()
+                            .icon(IconName::Columns2)
                             .label("Split")
                             .when(self.diff_mode == DiffMode::Split, ButtonVariants::primary)
                             .when(self.diff_mode != DiffMode::Split, ButtonVariants::ghost)
@@ -273,6 +381,7 @@ impl ReviewDetailView {
                     .child(
                         Button::new("changes-show-full")
                             .xsmall()
+                            .icon(IconName::UnfoldVertical)
                             .label("Show full")
                             .when(self.show_full_context, ButtonVariants::primary)
                             .when(!self.show_full_context, Button::outline)
@@ -814,7 +923,7 @@ impl ReviewDetailView {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_family("OpenMono")
+                                    .font_family(MONO_FONT)
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.fg)
                                     .child(current_path),
@@ -828,6 +937,7 @@ impl ReviewDetailView {
                                 el.child(
                                     Button::new("focused-toggle-viewed")
                                         .xsmall()
+                                        .when(current_viewed, |b| b.icon(IconName::Check))
                                         .label(if current_viewed {
                                             "Viewed"
                                         } else {
@@ -850,6 +960,7 @@ impl ReviewDetailView {
                                 Button::new("focused-prev-file")
                                     .outline()
                                     .xsmall()
+                                    .icon(IconName::ChevronLeft)
                                     .label("Previous")
                                     .disabled(prev_path.is_none())
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -862,6 +973,7 @@ impl ReviewDetailView {
                                 Button::new("focused-next-file")
                                     .outline()
                                     .xsmall()
+                                    .icon(IconName::ChevronRight)
                                     .label("Next")
                                     .disabled(next_path.is_none())
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1031,6 +1143,7 @@ impl ReviewDetailView {
                                     Button::new("stream-retry-failed")
                                         .outline()
                                         .xsmall()
+                                        .icon(IconName::RotateCcw)
                                         .label("Retry failed")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.retry_failed_files(window, cx);
@@ -1043,10 +1156,15 @@ impl ReviewDetailView {
             None
         };
 
-        let annotations = if compare_mode {
-            Vec::new()
+        let (annotations, gutter_markers, decorations) = if compare_mode {
+            (Vec::new(), Vec::new(), Vec::new())
         } else {
-            self.build_diff_annotations(detail, &visible_files)
+            let revision_audit = self.revision_audit(detail);
+            (
+                self.build_diff_annotations(detail, &visible_files),
+                build_diff_gutter_markers(detail, revision_audit, &visible_files),
+                build_diff_decorations(revision_audit, &visible_files, palette),
+            )
         };
 
         let diff_files_count = self.diff_state.read(cx).files().len();
@@ -1061,30 +1179,90 @@ impl ReviewDetailView {
             .line_number(true)
             .syntax_highlight(true)
             .soft_wrap(false)
+            .change_indicator(DiffChangeIndicator::Bars)
+            .hover_highlight(DiffHoverHighlight::Both)
+            .render_header_prefix(|diff_file, _window, cx| {
+                let palette = GruvboxPalette::for_mode(cx.theme().mode);
+                FileTypeIcon::for_path(diff_file.path()).render(px(ICON_ROW), palette)
+            })
             .render_header_suffix(move |diff_file, _window, cx| {
                 let path = diff_file.path().to_string();
                 let view = entity_header.read(cx);
                 let Some(detail) = &view.detail else {
                     return h_flex().into_any_element();
                 };
+                let palette = GruvboxPalette::for_mode(cx.theme().mode);
                 let compare_mode = view.compare_revision > 0;
                 let focused_mode = view.focused_mode;
+                let diff_state = view.diff_state.clone();
                 let meta = view
                     .active_files_meta(detail)
                     .iter()
                     .find(|f| f.path == path);
                 let file_id = meta.map_or(0, |m| m.id);
                 let viewed = meta.is_some_and(|m| m.viewed);
+                let hunk_count = meta
+                    .and_then(|m| {
+                        view.file_cache
+                            .peek(&view.cache_key_for_meta(detail, m))
+                            .map(|entry| entry.hunk_count)
+                    })
+                    .unwrap_or(0);
                 let busy = view.busy;
                 let entity_view = entity_header.clone();
 
                 h_flex()
                     .items_center()
                     .gap(px(6.))
+                    .when(hunk_count > 0, |el| {
+                        let hunk_label = if hunk_count == 1 {
+                            "1 hunk".to_string()
+                        } else {
+                            format!("{hunk_count} hunks")
+                        };
+                        let prev_state = diff_state.clone();
+                        let next_state = diff_state.clone();
+                        el.child(
+                            div()
+                                .text_xs()
+                                .font_family(MONO_FONT)
+                                .text_color(palette.fg_subtle)
+                                .child(hunk_label),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("hdr-prev-hunk-{path}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(lucide_icon(
+                                    IconName::ChevronUp,
+                                    px(ICON_MICRO),
+                                    palette.fg_muted,
+                                ))
+                                .tooltip("Previous change")
+                                .on_click(move |_, _, cx| {
+                                    prev_state.update(cx, |state, cx| state.previous_change(cx));
+                                }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("hdr-next-hunk-{path}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(lucide_icon(
+                                    IconName::ChevronDown,
+                                    px(ICON_MICRO),
+                                    palette.fg_muted,
+                                ))
+                                .tooltip("Next change")
+                                .on_click(move |_, _, cx| {
+                                    next_state.update(cx, |state, cx| state.next_change(cx));
+                                }),
+                        )
+                    })
                     .when(!compare_mode && !focused_mode && file_id > 0, |el| {
                         el.child(
                             Button::new(SharedString::from(format!("hdr-viewed-{file_id}")))
                                 .xsmall()
+                                .when(viewed, |b| b.icon(IconName::Check))
                                 .label(if viewed { "Viewed" } else { "Mark viewed" })
                                 .when(viewed, ButtonVariants::success)
                                 .when(!viewed, Button::outline)
@@ -1101,6 +1279,22 @@ impl ReviewDetailView {
 
         if !compare_mode {
             diff_el = diff_el
+                .gutter_markers(gutter_markers)
+                .render_gutter_marker(|marker, _window, cx| {
+                    let palette = GruvboxPalette::for_mode(cx.theme().mode);
+                    let label = marker.label().clone();
+                    let (icon, color) = if label.as_ref().starts_with("Finding:") {
+                        (IconName::ShieldAlert, palette.danger)
+                    } else {
+                        (IconName::MessageSquare, palette.warn)
+                    };
+                    Button::new(marker.id().clone())
+                        .ghost()
+                        .xsmall()
+                        .icon(lucide_icon(icon, px(11.), color))
+                        .tooltip(label)
+                })
+                .decorations(decorations)
                 .annotations(annotations)
                 .render_annotation(move |ann, window, cx| {
                     entity_ann.update(cx, |this, cx| this.render_diff_annotation(ann, window, cx))
@@ -1230,7 +1424,7 @@ impl ReviewDetailView {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_family("OpenMono")
+                                        .font_family(MONO_FONT)
                                         .text_color(palette.accent)
                                         .child(format!("New comment on {loc}")),
                                 )
@@ -1616,5 +1810,133 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn build_diff_gutter_markers_and_decorations_table() {
+        use crate::api::{ReviewComment, ReviewCommentThread, ReviewRevision};
+
+        let visible_meta = meta("src/lib.rs", false);
+        let detail = ReviewDetail {
+            revision: ReviewRevision {
+                revision: 2,
+                ..Default::default()
+            },
+            comments: vec![
+                ReviewCommentThread {
+                    root: ReviewComment {
+                        id: 20,
+                        revision: 2,
+                        file_path: "src/lib.rs".to_string(),
+                        side: pb::CommentSide::After,
+                        start_line: 4,
+                        end_line: 4,
+                        author: pb::CommentAuthor::Human,
+                        ..Default::default()
+                    },
+                    replies: Vec::new(),
+                },
+                ReviewCommentThread {
+                    root: ReviewComment {
+                        id: 21,
+                        revision: 1,
+                        file_path: "src/lib.rs".to_string(),
+                        side: pb::CommentSide::After,
+                        start_line: 8,
+                        end_line: 8,
+                        author: pb::CommentAuthor::Agent,
+                        ..Default::default()
+                    },
+                    replies: Vec::new(),
+                },
+                ReviewCommentThread {
+                    root: ReviewComment {
+                        id: 22,
+                        revision: 2,
+                        file_path: "src/lib.rs".to_string(),
+                        side: pb::CommentSide::General,
+                        start_line: 1,
+                        end_line: 1,
+                        author: pb::CommentAuthor::Human,
+                        ..Default::default()
+                    },
+                    replies: Vec::new(),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let audit = ReviewAuditDetail {
+            findings: vec![
+                ReviewFinding {
+                    id: 10,
+                    file_path: "src/lib.rs".to_string(),
+                    side: pb::CommentSide::After,
+                    start_line: 4,
+                    end_line: 7,
+                    severity: pb::FindingSeverity::High,
+                    title: "Missing bounds check".to_string(),
+                    triage_status: pb::FindingTriageStatus::Confirmed,
+                    ..Default::default()
+                },
+                ReviewFinding {
+                    id: 11,
+                    file_path: "src/lib.rs".to_string(),
+                    side: pb::CommentSide::After,
+                    start_line: 12,
+                    end_line: 12,
+                    severity: pb::FindingSeverity::Low,
+                    title: "Dismissed item".to_string(),
+                    triage_status: pb::FindingTriageStatus::Dismissed,
+                    ..Default::default()
+                },
+                ReviewFinding {
+                    id: 12,
+                    file_path: "src/hidden.rs".to_string(),
+                    side: pb::CommentSide::Before,
+                    start_line: 2,
+                    end_line: 3,
+                    severity: pb::FindingSeverity::Medium,
+                    title: "Filtered out file".to_string(),
+                    triage_status: pb::FindingTriageStatus::Confirmed,
+                    ..Default::default()
+                },
+                ReviewFinding {
+                    id: 13,
+                    file_path: "src/lib.rs".to_string(),
+                    side: pb::CommentSide::Before,
+                    start_line: 15,
+                    end_line: 16,
+                    severity: pb::FindingSeverity::Medium,
+                    title: "Medium warning".to_string(),
+                    triage_status: pb::FindingTriageStatus::Confirmed,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let visible = [&visible_meta];
+        let markers = build_diff_gutter_markers(&detail, Some(&audit), &visible);
+        assert_eq!(markers.len(), 3);
+        assert_eq!(markers[0].label().as_ref(), "Finding: Missing bounds check");
+        assert_eq!(markers[0].position().line(), 4);
+        assert_eq!(markers[0].position().side(), DiffSide::Modified);
+        assert_eq!(markers[1].label().as_ref(), "Finding: Medium warning");
+        assert_eq!(markers[1].position().side(), DiffSide::Original);
+        assert_eq!(markers[2].label().as_ref(), "Comment by human");
+        assert_eq!(markers[2].position().line(), 4);
+
+        let palette = GruvboxPalette::for_mode(gpui_component::ThemeMode::Dark);
+        let decs = build_diff_decorations(Some(&audit), &visible, palette);
+        assert_eq!(decs.len(), 2);
+        assert_eq!(decs[0].range().start(), 4);
+        assert_eq!(decs[0].range().end(), 7);
+        assert_eq!(decs[0].range().side(), DiffSide::Modified);
+        assert_eq!(decs[0].background(), Some(palette.danger_bg.opacity(0.35)));
+        assert_eq!(decs[1].range().start(), 15);
+        assert_eq!(decs[1].range().end(), 16);
+        assert_eq!(decs[1].range().side(), DiffSide::Original);
+        assert_eq!(decs[1].background(), Some(palette.warn_bg.opacity(0.35)));
     }
 }
