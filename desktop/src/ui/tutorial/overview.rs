@@ -13,7 +13,7 @@ use gpui_kit_assets::IconName;
 
 use crate::api::TutorialDetailData;
 use crate::assets::{ICON_MICRO, lucide_icon};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::review::badges::tone_pill;
 use crate::ui::review::{ReviewDiagramProps, render_review_diagram, valid_http_url};
 
@@ -24,7 +24,7 @@ impl TutorialDetailView {
     pub(super) fn render_overview_page(
         &self,
         detail: &TutorialDetailData,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let tut = &detail.tutorial;
@@ -33,11 +33,14 @@ impl TutorialDetailView {
         let has_diagram = !tut.diagram.nodes.is_empty() || !tut.diagram.edges.is_empty();
         let has_scope = !tut.scope.included.is_empty() || !tut.scope.omitted.is_empty();
 
-        let mut content = v_flex().w_full().max_w(px(1120.)).gap(px(16.));
+        let mut content = v_flex().w_full().min_w_0().max_w(px(1120.)).gap(px(16.));
 
         if has_intro {
             content = content.child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .p(px(14.))
                     .rounded(px(8.))
                     .bg(palette.surface)
@@ -107,6 +110,9 @@ impl TutorialDetailView {
         if !tut.overview_md.trim().is_empty() {
             content = content.child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .p(px(16.))
                     .rounded(px(8.))
                     .bg(palette.surface)
@@ -145,7 +151,7 @@ impl TutorialDetailView {
         }
 
         if has_scope {
-            let mut included_col = v_flex().flex_1().min_w(px(320.)).gap(px(8.)).child(
+            let mut included_col = v_flex().flex_1().min_w(px(260.)).gap(px(8.)).child(
                 div()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -195,7 +201,7 @@ impl TutorialDetailView {
                 );
             }
 
-            let mut omitted_col = v_flex().flex_1().min_w(px(320.)).gap(px(8.)).child(
+            let mut omitted_col = v_flex().flex_1().min_w(px(260.)).gap(px(8.)).child(
                 div()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -300,6 +306,9 @@ impl TutorialDetailView {
 
             content = content.child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .p(px(14.))
                     .rounded(px(8.))
                     .bg(palette.surface)
@@ -387,6 +396,9 @@ impl TutorialDetailView {
 
             content = content.child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .p(px(14.))
                     .rounded(px(8.))
                     .bg(palette.surface)
@@ -419,9 +431,11 @@ impl TutorialDetailView {
         div()
             .id("tut-overview-scroll")
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .h_full()
             .overflow_y_scroll()
+            .overflow_x_hidden()
             .track_scroll(&self.overview_scroll_handle)
             .p(px(24.))
             .child(content)

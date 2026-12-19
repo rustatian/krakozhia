@@ -24,7 +24,7 @@ use crate::api::{
 use crate::assets::{FileTypeIcon, ICON_ROW, lucide_icon};
 use crate::pb;
 use crate::state::ReviewFileCacheKey;
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 
 use super::badges::{
     file_change_style, finding_severity_style, now_unix_secs, status_pill, tone_pill,
@@ -95,7 +95,7 @@ fn compute_folder_indicators(
     map
 }
 
-fn render_indent_guides(depth: usize, palette: GruvboxPalette) -> impl IntoElement {
+fn render_indent_guides(depth: usize, palette: ThemePalette) -> impl IntoElement {
     let guide_color = palette.border.opacity(0.6);
     h_flex()
         .items_center()
@@ -186,7 +186,7 @@ fn build_diff_gutter_markers(
 fn build_diff_decorations(
     revision_audit: Option<&ReviewAuditDetail>,
     visible_paths: &HashSet<&str>,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
 ) -> Vec<DiffDecoration> {
     let Some(audit_detail) = revision_audit else {
         return Vec::new();
@@ -316,7 +316,7 @@ impl ReviewDetailView {
     pub(super) fn render_changes_tab(
         &self,
         detail: &ReviewDetail,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let filtered = self.filtered_files(detail, cx);
@@ -337,6 +337,8 @@ impl ReviewDetailView {
             .border_color(palette.border)
             .child(
                 h_flex()
+                    .min_w_0()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .child(
@@ -503,6 +505,7 @@ impl ReviewDetailView {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .child(Input::new(&self.file_filter_input).small()),
                             )
                             .when(!self.file_filter_input.read(cx).value().is_empty(), |el| {
@@ -557,7 +560,7 @@ impl ReviewDetailView {
                             .child(tree(
                                 &self.tree_state,
                                 move |ix, entry: &TreeEntry, selected, _, cx| {
-                                    let palette = GruvboxPalette::for_mode(cx.theme().mode);
+                                    let palette = ThemePalette::for_mode(cx.theme().mode);
                                     let item = entry.item();
                                     let id_str = item.id.as_ref();
                                     if let Some(path) = id_str.strip_prefix("file:") {
@@ -786,6 +789,7 @@ impl ReviewDetailView {
             v_flex()
                 .flex_1()
                 .size_full()
+                .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
                 .child(main_pane),
@@ -793,16 +797,24 @@ impl ReviewDetailView {
 
         v_flex()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .size_full()
+            .overflow_hidden()
             .child(toolbar)
             .child(
-                div().flex_1().min_h_0().size_full().child(
-                    h_resizable("review-changes-split")
-                        .with_state(&self.resizable_state)
-                        .child(sidebar_panel)
-                        .child(right_panel),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(
+                        h_resizable("review-changes-split")
+                            .with_state(&self.resizable_state)
+                            .child(sidebar_panel)
+                            .child(right_panel),
+                    ),
             )
             .into_any_element()
     }
@@ -841,7 +853,7 @@ impl ReviewDetailView {
         &self,
         detail: &ReviewDetail,
         filtered: &[&ReviewFileMeta],
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if filtered.is_empty() {
@@ -873,6 +885,8 @@ impl ReviewDetailView {
 
             Some(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .flex_wrap()
@@ -884,15 +898,26 @@ impl ReviewDetailView {
                     .border_color(palette.border)
                     .child(
                         h_flex()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
                             .gap_2()
-                            .child(div().text_xs().text_color(palette.fg_muted).child(format!(
-                                "File {} of {}",
-                                active_idx + 1,
-                                filtered.len()
-                            )))
                             .child(
                                 div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(palette.fg_muted)
+                                    .child(format!(
+                                        "File {} of {}",
+                                        active_idx + 1,
+                                        filtered.len()
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_xs()
                                     .font_family(MONO_FONT)
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1072,6 +1097,10 @@ impl ReviewDetailView {
         {
             Some(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
                     .px(px(14.))
                     .py(px(6.))
                     .gap(px(10.))
@@ -1157,22 +1186,18 @@ impl ReviewDetailView {
             .change_indicator(DiffChangeIndicator::Bars)
             .hover_highlight(DiffHoverHighlight::Both)
             .render_header_prefix(|diff_file, _window, cx| {
-                let palette = GruvboxPalette::for_mode(cx.theme().mode);
+                let palette = ThemePalette::for_mode(cx.theme().mode);
                 FileTypeIcon::for_path(diff_file.path()).render(px(ICON_ROW), palette)
             })
             .render_header_suffix(move |diff_file, _window, cx| {
-                let path = diff_file.path().to_string();
                 let view = entity_header.read(cx);
                 let Some(detail) = &view.detail else {
                     return h_flex().into_any_element();
                 };
-                let palette = GruvboxPalette::for_mode(cx.theme().mode);
+                let palette = ThemePalette::for_mode(cx.theme().mode);
                 let compare_mode = view.compare_revision > 0;
                 let focused_mode = view.focused_mode;
-                let meta = view
-                    .active_files_meta(detail)
-                    .iter()
-                    .find(|f| f.path == path);
+                let meta = view.active_file_meta_by_path(detail, diff_file.path().as_ref());
                 let file_id = meta.map_or(0, |m| m.id);
                 let viewed = meta.is_some_and(|m| m.viewed);
                 let hunk_count = meta
@@ -1225,7 +1250,7 @@ impl ReviewDetailView {
             diff_el = diff_el
                 .gutter_markers(overlays.gutter_markers)
                 .render_gutter_marker(move |marker, _window, cx| {
-                    let palette = GruvboxPalette::for_mode(cx.theme().mode);
+                    let palette = ThemePalette::for_mode(cx.theme().mode);
                     let label = marker.label().clone();
                     let is_finding = matches!(
                         marker.id(),
@@ -1270,8 +1295,10 @@ impl ReviewDetailView {
 
         v_flex()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .size_full()
+            .overflow_hidden()
             .when_some(focused_header, |el, h| el.child(h))
             .when_some(status_strip, |el, s| el.child(s))
             .child(if diff_files_count == 0 {
@@ -1359,7 +1386,7 @@ impl ReviewDetailView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         match ann.id() {
             ElementId::Name(name) if name == "ann-composer" => {
                 if let Some(composer) = &self.inline_composer {
@@ -1459,7 +1486,7 @@ impl ReviewDetailView {
     fn render_inline_finding_badge(
         &self,
         finding: &ReviewFinding,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let sev = finding_severity_style(finding.severity, palette);
@@ -1888,7 +1915,7 @@ mod tests {
         assert_eq!(markers[2].label().as_ref(), "Comment by human");
         assert_eq!(markers[2].position().line(), 4);
 
-        let palette = GruvboxPalette::for_mode(gpui_component::ThemeMode::Dark);
+        let palette = ThemePalette::for_mode(gpui_component::ThemeMode::Dark);
         let decs = build_diff_decorations(Some(&audit), &visible_paths, palette);
         assert_eq!(decs.len(), 2);
         assert_eq!(decs[0].range().start(), 4);

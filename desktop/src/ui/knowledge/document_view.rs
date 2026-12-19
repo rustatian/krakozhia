@@ -19,7 +19,7 @@ use crate::api::{
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::UrlHandler;
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::rail::NavigateHandler;
@@ -278,7 +278,7 @@ impl DocumentView {
 
 impl gpui::Render for DocumentView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let entity = cx.entity();
 
@@ -429,7 +429,7 @@ impl gpui::Render for DocumentView {
 }
 
 impl DocumentView {
-    fn render_header(&self, now: i64, palette: GruvboxPalette, cx: &Context<Self>) -> AnyElement {
+    fn render_header(&self, now: i64, palette: ThemePalette, cx: &Context<Self>) -> AnyElement {
         let title = self
             .detail
             .as_ref()

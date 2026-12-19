@@ -25,7 +25,7 @@ use crate::api::{
 };
 use crate::assets::{FileTypeIcon, ICON_MICRO, ICON_ROW, lucide_icon};
 use crate::pb;
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::review::badges::{file_change_style, now_unix_secs, status_pill, tone_pill};
 
 use super::detail::{GuidedDiffKey, TutorialDetailView, TutorialInlineComposerState};
@@ -130,7 +130,7 @@ pub(super) fn build_tutorial_file_tree_items(paths: &[String]) -> Vec<TreeItem> 
     into_tree_items_from_children(root.children)
 }
 
-fn render_indent_guides(depth: usize, palette: GruvboxPalette) -> gpui::Div {
+fn render_indent_guides(depth: usize, palette: ThemePalette) -> gpui::Div {
     let mut guides = h_flex().items_center().flex_shrink_0();
     for _ in 0..depth {
         guides = guides.child(
@@ -192,7 +192,7 @@ fn build_overlays_for_file(
     min_line: i32,
     max_line: i32,
     build_hidden: bool,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
 ) -> DiffOverlaySet {
     let mut annotations = Vec::new();
     let mut gutter_markers = Vec::new();
@@ -319,7 +319,7 @@ fn render_build_mode_veil(
     step_index: i32,
     section_id: &str,
     subtitle: &str,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     cx: &Context<TutorialDetailView>,
 ) -> gpui::Div {
     v_flex()
@@ -388,7 +388,7 @@ impl TutorialDetailView {
         &self,
         ann: &DiffAnnotation,
         ann_prefix: &str,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         match ann.id() {
@@ -493,7 +493,7 @@ impl TutorialDetailView {
         &self,
         detail: &TutorialDetailData,
         step: &TutorialStep,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let step_index = step.step_index;
@@ -531,6 +531,8 @@ impl TutorialDetailView {
             }));
 
         let sub_header = h_flex()
+            .w_full()
+            .min_w_0()
             .flex_shrink_0()
             .items_center()
             .justify_between()
@@ -543,11 +545,14 @@ impl TutorialDetailView {
             .border_color(palette.border_subtle)
             .child(
                 h_flex()
+                    .min_w_0()
                     .items_center()
                     .gap(px(8.))
                     .flex_wrap()
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.fg)
@@ -609,8 +614,8 @@ impl TutorialDetailView {
                                 .label("Checks & Q&A")
                                 .when(self.checks_drawer_open, ButtonVariants::primary)
                                 .when(!self.checks_drawer_open, Button::outline)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_checks_drawer(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_checks_drawer(window.viewport_size().width, cx);
                                 })),
                         )
                     })
@@ -664,6 +669,7 @@ impl TutorialDetailView {
 
         v_flex()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .h_full()
             .overflow_hidden()
@@ -682,15 +688,18 @@ impl TutorialDetailView {
         step_notes: &[&TutorialNote],
         step_threads: &[&TutorialCommentThread],
         build_hidden: bool,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let step_index = step.step_index;
-        let mut content = v_flex().w_full().max_w(px(1120.)).gap(px(16.));
+        let mut content = v_flex().w_full().min_w_0().max_w(px(1120.)).gap(px(16.));
 
         if !step.summary_md.trim().is_empty() {
             content = content.child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .p(px(14.))
                     .rounded(px(8.))
                     .bg(palette.surface)
@@ -714,6 +723,9 @@ impl TutorialDetailView {
         if let Some(err) = files_error {
             content = content.child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
@@ -724,6 +736,8 @@ impl TutorialDetailView {
                     .border_color(palette.danger_border)
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(palette.danger)
                             .child(err.to_string()),
@@ -843,9 +857,11 @@ impl TutorialDetailView {
                 "tut-guided-scroll-{step_index}"
             )))
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .h_full()
             .overflow_y_scroll()
+            .overflow_x_hidden()
             .track_scroll(&self.guided_scroll_handle)
             .p(px(24.))
             .child(content)
@@ -864,7 +880,7 @@ impl TutorialDetailView {
         step_notes: &[&TutorialNote],
         step_threads: &[&TutorialCommentThread],
         build_hidden: bool,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let loc = if sec.file_path.is_empty() {
@@ -880,6 +896,9 @@ impl TutorialDetailView {
         let hint_open = self.expanded_hints.contains(&hint_key);
 
         let mut card = v_flex()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .p(px(14.))
             .rounded(px(8.))
             .bg(palette.surface)
@@ -888,12 +907,16 @@ impl TutorialDetailView {
             .gap(px(10.))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .flex_wrap()
                     .gap(px(8.))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.fg)
@@ -905,6 +928,8 @@ impl TutorialDetailView {
                         let start_l = sec.start_line.max(1);
                         el.child(
                             h_flex()
+                                .min_w_0()
+                                .flex_wrap()
                                 .items_center()
                                 .gap(px(6.))
                                 .child(
@@ -914,6 +939,8 @@ impl TutorialDetailView {
                                         palette.border,
                                         palette.fg_muted,
                                     )
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(MONO_FONT),
                                 )
                                 .child(
@@ -1221,11 +1248,11 @@ impl TutorialDetailView {
                         .change_indicator(DiffChangeIndicator::Bars)
                         .hover_highlight(DiffHoverHighlight::Both)
                         .render_header_prefix(|df, _, cx| {
-                            let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                            let pal = ThemePalette::for_mode(cx.theme().mode);
                             FileTypeIcon::for_path(df.path()).render(px(ICON_ROW), pal)
                         })
                         .render_header_suffix(move |_, _, cx| {
-                            let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                            let pal = ThemePalette::for_mode(cx.theme().mode);
                             let ch = file_change_style(file_change, pal);
                             h_flex()
                                 .items_center()
@@ -1259,7 +1286,7 @@ impl TutorialDetailView {
                         })
                         .gutter_markers(overlays.gutter_markers)
                         .render_gutter_marker(move |marker, _, cx| {
-                            let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                            let pal = ThemePalette::for_mode(cx.theme().mode);
                             let is_note = matches!(
                                 marker.id(),
                                 ElementId::NamedInteger(name, _) if name == "gutter-tut-note"
@@ -1287,7 +1314,7 @@ impl TutorialDetailView {
                         .render_annotation({
                             let ann_prefix = format!("tut-ann-{step_index}-{sec_key}");
                             move |ann, _, cx| {
-                                let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                                let pal = ThemePalette::for_mode(cx.theme().mode);
                                 entity_ann.update(cx, |this, cx| {
                                     this.render_step_diff_annotation(ann, &ann_prefix, pal, cx)
                                 })
@@ -1338,7 +1365,7 @@ impl TutorialDetailView {
         step_notes: &[&TutorialNote],
         step_threads: &[&TutorialCommentThread],
         build_hidden: bool,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let step_index = step.step_index;
@@ -1378,230 +1405,244 @@ impl TutorialDetailView {
             .or_else(|| filtered_metas.first().map(|m| m.path.clone()));
         let entity_tree = cx.entity();
 
-        let left_tree = v_flex()
-            .w(px(240.))
-            .flex_shrink_0()
-            .h_full()
-            .min_h_0()
-            .bg(palette.surface)
-            .border_r_1()
-            .border_color(palette.border)
-            .p(px(10.))
-            .gap(px(8.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.file_filter_input).small()),
-                    )
-                    .when(!query.is_empty(), |el| {
-                        el.child(
-                            Button::new("tut-file-filter-clear")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::X)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.file_filter_input.update(cx, |input, cx| {
-                                        input.clean(window, cx);
-                                    });
-                                })),
+        let left_tree = self.files_pane_open.then(|| {
+            v_flex()
+                .w(px(204.))
+                .flex_shrink_0()
+                .h_full()
+                .min_h_0()
+                .bg(palette.surface)
+                .border_r_1()
+                .border_color(palette.border)
+                .p(px(10.))
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.file_filter_input).small()),
                         )
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(tree(
-                        &self.tree_state,
-                        move |ix, entry: &TreeEntry, selected, _, cx| {
-                            let pal = GruvboxPalette::for_mode(cx.theme().mode);
-                            let item = entry.item();
-                            let id_str = item.id.as_ref();
-                            if let Some(path) = id_str.strip_prefix("file:") {
-                                let click_path = path.to_string();
-                                let entity_click = entity_tree.clone();
-                                let info = tree_info.get(path).copied();
-                                let ch = info.map(|ct| file_change_style(ct, pal)).unwrap_or_else(
-                                    || file_change_style(pb::FileChangeType::Modified, pal),
-                                );
-                                let counts = counts_by_file.get(path).copied().unwrap_or_default();
-                                ListItem::new(SharedString::from(format!("tut-tree-row-{ix}")))
-                                    .selected(selected)
-                                    .pl(px(6.))
-                                    .pr(px(6.))
-                                    .py(px(2.))
-                                    .on_click(move |_, window, cx| {
-                                        entity_click.update(cx, |this, cx| {
-                                            this.select_file_by_path(&click_path, window, cx);
+                        .when(!query.is_empty(), |el| {
+                            el.child(
+                                Button::new("tut-file-filter-clear")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::X)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.file_filter_input.update(cx, |input, cx| {
+                                            input.clean(window, cx);
                                         });
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(4.))
-                                            .child(
-                                                h_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .items_center()
-                                                    .gap(px(5.))
-                                                    .child(render_indent_guides(entry.depth(), pal))
-                                                    .child(
-                                                        FileTypeIcon::for_path(path)
-                                                            .render(px(ICON_ROW), pal),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .text_xs()
-                                                            .truncate()
-                                                            .text_color(if selected {
-                                                                pal.fg
-                                                            } else {
-                                                                pal.fg_muted
-                                                            })
-                                                            .child(item.label.clone()),
-                                                    ),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .flex_shrink_0()
-                                                    .items_center()
-                                                    .gap(px(4.))
-                                                    .when(counts.notes > 0, |row| {
-                                                        row.child(
-                                                            h_flex()
-                                                                .items_center()
-                                                                .gap(px(2.))
-                                                                .child(lucide_icon(
-                                                                    IconName::Info,
-                                                                    px(10.5),
-                                                                    pal.info,
-                                                                ))
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .font_family(MONO_FONT)
-                                                                        .text_color(pal.info)
-                                                                        .child(format!(
-                                                                            "{}",
-                                                                            counts.notes
-                                                                        )),
-                                                                ),
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(tree(
+                            &self.tree_state,
+                            move |ix, entry: &TreeEntry, selected, _, cx| {
+                                let pal = ThemePalette::for_mode(cx.theme().mode);
+                                let item = entry.item();
+                                let id_str = item.id.as_ref();
+                                if let Some(path) = id_str.strip_prefix("file:") {
+                                    let click_path = path.to_string();
+                                    let entity_click = entity_tree.clone();
+                                    let info = tree_info.get(path).copied();
+                                    let ch =
+                                        info.map(|ct| file_change_style(ct, pal)).unwrap_or_else(
+                                            || file_change_style(pb::FileChangeType::Modified, pal),
+                                        );
+                                    let counts =
+                                        counts_by_file.get(path).copied().unwrap_or_default();
+                                    ListItem::new(SharedString::from(format!("tut-tree-row-{ix}")))
+                                        .selected(selected)
+                                        .pl(px(6.))
+                                        .pr(px(6.))
+                                        .py(px(2.))
+                                        .on_click(move |_, window, cx| {
+                                            entity_click.update(cx, |this, cx| {
+                                                this.select_file_by_path(&click_path, window, cx);
+                                            });
+                                        })
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(4.))
+                                                .child(
+                                                    h_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .items_center()
+                                                        .gap(px(5.))
+                                                        .child(render_indent_guides(
+                                                            entry.depth(),
+                                                            pal,
+                                                        ))
+                                                        .child(
+                                                            FileTypeIcon::for_path(path)
+                                                                .render(px(ICON_ROW), pal),
                                                         )
-                                                    })
-                                                    .when(counts.open_comments > 0, |row| {
-                                                        row.child(
-                                                            h_flex()
-                                                                .items_center()
-                                                                .gap(px(2.))
-                                                                .child(lucide_icon(
-                                                                    IconName::MessageSquare,
-                                                                    px(10.5),
-                                                                    pal.warn,
-                                                                ))
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .font_family(MONO_FONT)
-                                                                        .text_color(pal.warn)
-                                                                        .child(format!(
-                                                                            "{}",
-                                                                            counts.open_comments
-                                                                        )),
-                                                                ),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .w(px(14.))
-                                                            .flex()
-                                                            .justify_center()
-                                                            .text_xs()
-                                                            .font_family(MONO_FONT)
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(ch.fg)
-                                                            .child(ch.label),
-                                                    ),
-                                            ),
-                                    )
-                            } else {
-                                let dir_prefix =
-                                    item.id.as_ref().strip_prefix("dir:").unwrap_or("");
-                                let has_activity = counts_by_file.iter().any(|(p, c)| {
-                                    (c.notes > 0 || c.open_comments > 0)
-                                        && (dir_prefix.is_empty()
-                                            || p.starts_with(&format!("{dir_prefix}/")))
-                                });
-                                ListItem::new(SharedString::from(format!("tut-tree-dir-{ix}")))
-                                    .selected(selected)
-                                    .pl(px(6.))
-                                    .pr(px(6.))
-                                    .py(px(2.))
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(4.))
-                                            .child(
-                                                h_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .items_center()
-                                                    .gap(px(5.))
-                                                    .child(render_indent_guides(entry.depth(), pal))
-                                                    .child(lucide_icon(
-                                                        if entry.is_expanded() {
-                                                            IconName::ChevronDown
-                                                        } else {
-                                                            IconName::ChevronRight
-                                                        },
-                                                        px(11.5),
-                                                        pal.fg_subtle,
-                                                    ))
-                                                    .child(lucide_icon(
-                                                        if entry.is_expanded() {
-                                                            IconName::FolderOpen
-                                                        } else {
-                                                            IconName::Folder
-                                                        },
-                                                        px(ICON_ROW),
-                                                        pal.fg_muted,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .text_xs()
-                                                            .truncate()
-                                                            .text_color(pal.fg_muted)
-                                                            .child(item.label.clone()),
-                                                    ),
-                                            )
-                                            .when(has_activity, |row| {
-                                                row.child(
-                                                    div()
-                                                        .w(px(6.))
-                                                        .h(px(6.))
-                                                        .rounded(px(999.))
-                                                        .bg(pal.aqua),
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .truncate()
+                                                                .text_color(if selected {
+                                                                    pal.fg
+                                                                } else {
+                                                                    pal.fg_muted
+                                                                })
+                                                                .child(item.label.clone()),
+                                                        ),
                                                 )
-                                            }),
-                                    )
-                            }
-                        },
-                    )),
-            );
+                                                .child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .when(counts.notes > 0, |row| {
+                                                            row.child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap(px(2.))
+                                                                    .child(lucide_icon(
+                                                                        IconName::Info,
+                                                                        px(10.5),
+                                                                        pal.info,
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_family(MONO_FONT)
+                                                                            .text_color(pal.info)
+                                                                            .child(format!(
+                                                                                "{}",
+                                                                                counts.notes
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .when(counts.open_comments > 0, |row| {
+                                                            row.child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap(px(2.))
+                                                                    .child(lucide_icon(
+                                                                        IconName::MessageSquare,
+                                                                        px(10.5),
+                                                                        pal.warn,
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_xs()
+                                                                            .font_family(MONO_FONT)
+                                                                            .text_color(pal.warn)
+                                                                            .child(format!(
+                                                                                "{}",
+                                                                                counts
+                                                                                    .open_comments
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .w(px(14.))
+                                                                .flex()
+                                                                .justify_center()
+                                                                .text_xs()
+                                                                .font_family(MONO_FONT)
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(ch.fg)
+                                                                .child(ch.label),
+                                                        ),
+                                                ),
+                                        )
+                                } else {
+                                    let dir_prefix =
+                                        item.id.as_ref().strip_prefix("dir:").unwrap_or("");
+                                    let has_activity = counts_by_file.iter().any(|(p, c)| {
+                                        (c.notes > 0 || c.open_comments > 0)
+                                            && (dir_prefix.is_empty()
+                                                || p.starts_with(&format!("{dir_prefix}/")))
+                                    });
+                                    ListItem::new(SharedString::from(format!("tut-tree-dir-{ix}")))
+                                        .selected(selected)
+                                        .pl(px(6.))
+                                        .pr(px(6.))
+                                        .py(px(2.))
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(4.))
+                                                .child(
+                                                    h_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .items_center()
+                                                        .gap(px(5.))
+                                                        .child(render_indent_guides(
+                                                            entry.depth(),
+                                                            pal,
+                                                        ))
+                                                        .child(lucide_icon(
+                                                            if entry.is_expanded() {
+                                                                IconName::ChevronDown
+                                                            } else {
+                                                                IconName::ChevronRight
+                                                            },
+                                                            px(11.5),
+                                                            pal.fg_subtle,
+                                                        ))
+                                                        .child(lucide_icon(
+                                                            if entry.is_expanded() {
+                                                                IconName::FolderOpen
+                                                            } else {
+                                                                IconName::Folder
+                                                            },
+                                                            px(ICON_ROW),
+                                                            pal.fg_muted,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .truncate()
+                                                                .text_color(pal.fg_muted)
+                                                                .child(item.label.clone()),
+                                                        ),
+                                                )
+                                                .when(has_activity, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .w(px(6.))
+                                                            .h(px(6.))
+                                                            .rounded(px(999.))
+                                                            .bg(pal.aqua),
+                                                    )
+                                                }),
+                                        )
+                                }
+                            },
+                        )),
+                )
+        });
 
         let selected_meta = selected_path
             .as_deref()
@@ -1611,6 +1652,8 @@ impl TutorialDetailView {
             .and_then(|sel| step_files.and_then(|files| files.iter().find(|f| f.path == sel)));
 
         let diff_toolbar = h_flex()
+            .w_full()
+            .min_w_0()
             .flex_shrink_0()
             .items_center()
             .justify_between()
@@ -1621,72 +1664,97 @@ impl TutorialDetailView {
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border_subtle)
-            .child(h_flex().items_center().gap(px(6.)).when(
-                self.code_mode == TutorialCodeMode::Diff,
-                |el| {
-                    el.child(
-                        Button::new("tut-diff-unified")
-                            .xsmall()
-                            .label("Unified")
-                            .when(self.diff_mode == DiffMode::Unified, ButtonVariants::primary)
-                            .when(self.diff_mode != DiffMode::Unified, ButtonVariants::ghost)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_diff_mode(DiffMode::Unified, cx);
-                            })),
-                    )
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
                     .child(
-                        Button::new("tut-diff-split")
-                            .xsmall()
-                            .label("Split")
-                            .when(self.diff_mode == DiffMode::Split, ButtonVariants::primary)
-                            .when(self.diff_mode != DiffMode::Split, ButtonVariants::ghost)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_diff_mode(DiffMode::Split, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tut-diff-full-context")
-                            .xsmall()
-                            .icon(IconName::UnfoldVertical)
-                            .label("Show full")
-                            .when(self.show_full_context, ButtonVariants::primary)
-                            .when(!self.show_full_context, Button::outline)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_full_context(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tut-diff-prev-hunk")
+                        Button::new("tut-toggle-files-pane")
                             .outline()
                             .xsmall()
-                            .icon(IconName::ChevronUp)
-                            .tooltip("Previous change")
-                            .disabled(self.diff_state.read(cx).files().is_empty())
+                            .icon(if self.files_pane_open {
+                                IconName::PanelLeftClose
+                            } else {
+                                IconName::PanelLeftOpen
+                            })
+                            .label(if self.files_pane_open {
+                                "Hide files"
+                            } else {
+                                "Files"
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.diff_state.update(cx, |s, cx| s.previous_change(cx));
+                                this.toggle_files_pane(cx);
                             })),
                     )
-                    .child(
-                        Button::new("tut-diff-next-hunk")
-                            .outline()
-                            .xsmall()
-                            .icon(IconName::ChevronDown)
-                            .tooltip("Next change")
-                            .disabled(self.diff_state.read(cx).files().is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.diff_state.update(cx, |s, cx| s.next_change(cx));
-                            })),
-                    )
-                },
-            ))
+                    .when(self.code_mode == TutorialCodeMode::Diff, |el| {
+                        el.child(
+                            Button::new("tut-diff-unified")
+                                .xsmall()
+                                .label("Unified")
+                                .when(self.diff_mode == DiffMode::Unified, ButtonVariants::primary)
+                                .when(self.diff_mode != DiffMode::Unified, ButtonVariants::ghost)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_diff_mode(DiffMode::Unified, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("tut-diff-split")
+                                .xsmall()
+                                .label("Split")
+                                .when(self.diff_mode == DiffMode::Split, ButtonVariants::primary)
+                                .when(self.diff_mode != DiffMode::Split, ButtonVariants::ghost)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_diff_mode(DiffMode::Split, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("tut-diff-full-context")
+                                .xsmall()
+                                .icon(IconName::UnfoldVertical)
+                                .label("Show full")
+                                .when(self.show_full_context, ButtonVariants::primary)
+                                .when(!self.show_full_context, Button::outline)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_full_context(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("tut-diff-prev-hunk")
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::ChevronUp)
+                                .tooltip("Previous change")
+                                .disabled(self.diff_state.read(cx).files().is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.diff_state.update(cx, |s, cx| s.previous_change(cx));
+                                })),
+                        )
+                        .child(
+                            Button::new("tut-diff-next-hunk")
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::ChevronDown)
+                                .tooltip("Next change")
+                                .disabled(self.diff_state.read(cx).files().is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.diff_state.update(cx, |s, cx| s.next_change(cx));
+                                })),
+                        )
+                    }),
+            )
             .when_some(selected_meta, |el, meta| {
                 let ch = file_change_style(meta.change_type, palette);
                 el.child(
                     h_flex()
+                        .min_w_0()
                         .items_center()
                         .gap(px(6.))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_xs()
                                 .font_family(MONO_FONT)
                                 .text_color(palette.fg_muted)
@@ -1694,6 +1762,7 @@ impl TutorialDetailView {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .font_family(MONO_FONT)
                                 .text_color(palette.ok)
@@ -1701,6 +1770,7 @@ impl TutorialDetailView {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .font_family(MONO_FONT)
                                 .text_color(palette.danger)
@@ -1835,11 +1905,11 @@ impl TutorialDetailView {
                 .change_indicator(DiffChangeIndicator::Bars)
                 .hover_highlight(DiffHoverHighlight::Both)
                 .render_header_prefix(|df, _, cx| {
-                    let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                    let pal = ThemePalette::for_mode(cx.theme().mode);
                     FileTypeIcon::for_path(df.path()).render(px(ICON_ROW), pal)
                 })
                 .render_header_suffix(move |_, _, cx| {
-                    let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                    let pal = ThemePalette::for_mode(cx.theme().mode);
                     h_flex()
                         .items_center()
                         .gap(px(6.))
@@ -1874,7 +1944,7 @@ impl TutorialDetailView {
                 })
                 .gutter_markers(overlays.gutter_markers)
                 .render_gutter_marker(move |marker, _, cx| {
-                    let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                    let pal = ThemePalette::for_mode(cx.theme().mode);
                     let is_note = matches!(
                         marker.id(),
                         ElementId::NamedInteger(name, _) if name == "gutter-tut-note"
@@ -1900,7 +1970,7 @@ impl TutorialDetailView {
                 .decorations(overlays.decorations)
                 .annotations(overlays.annotations)
                 .render_annotation(move |ann, _, cx| {
-                    let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                    let pal = ThemePalette::for_mode(cx.theme().mode);
                     entity_ann.update(cx, |this, cx| {
                         this.render_step_diff_annotation(ann, "tut-ann-split", pal, cx)
                     })
@@ -1942,7 +2012,7 @@ impl TutorialDetailView {
             .child(center_body);
 
         let checks_drawer = self.checks_drawer_open.then(|| {
-            let mut col = v_flex().gap(px(12.));
+            let mut col = v_flex().w_full().min_w_0().gap(px(12.));
             if let Some(checks) = render_verification_checks(step, palette) {
                 col = col.child(checks);
             }
@@ -1952,11 +2022,13 @@ impl TutorialDetailView {
                 .id(SharedString::from(format!(
                     "tut-drawer-scroll-{step_index}"
                 )))
-                .w(px(360.))
+                .w(px(300.))
                 .flex_shrink_0()
                 .h_full()
+                .min_w_0()
                 .min_h_0()
                 .overflow_y_scroll()
+                .overflow_x_hidden()
                 .bg(palette.surface)
                 .border_l_1()
                 .border_color(palette.border)
@@ -1966,17 +2038,18 @@ impl TutorialDetailView {
 
         h_flex()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .child(left_tree)
+            .when_some(left_tree, |el, tree_pane| el.child(tree_pane))
             .child(center_pane)
             .when_some(checks_drawer, |el, drawer| el.child(drawer))
             .into_any_element()
     }
 }
 
-fn render_verification_checks(step: &TutorialStep, palette: GruvboxPalette) -> Option<gpui::Div> {
+fn render_verification_checks(step: &TutorialStep, palette: ThemePalette) -> Option<gpui::Div> {
     if step.checks.is_empty() {
         return None;
     }

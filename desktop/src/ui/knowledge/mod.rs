@@ -37,7 +37,7 @@ use crate::api::{KnowledgeRecordKind, RecordLinkItem, RelatedRecordItem, Related
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::AppRoute;
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::rail::NavigateHandler;
 use crate::ui::review::badges::{BadgeColors, status_pill, tone_pill};
 use crate::ui::review::valid_http_url;
@@ -222,8 +222,8 @@ pub fn route_for_related_record(rec: &RelatedRecordItem) -> RelatedTarget {
     }
 }
 
-/// Returns badge label and Gruvbox palette styling for a `LearningStatus`.
-pub fn learning_status_style(status: pb::LearningStatus, palette: GruvboxPalette) -> BadgeColors {
+/// Returns badge label and OpenCode palette styling for a `LearningStatus`.
+pub fn learning_status_style(status: pb::LearningStatus, palette: ThemePalette) -> BadgeColors {
     match status {
         pb::LearningStatus::Active => BadgeColors {
             label: "active",
@@ -276,8 +276,8 @@ pub fn learning_category_label(category: pb::LearningCategory) -> &'static str {
     }
 }
 
-/// Returns badge label and Gruvbox palette styling for an enrichment `JobStatus`.
-pub fn job_status_style(status: pb::JobStatus, palette: GruvboxPalette) -> BadgeColors {
+/// Returns badge label and OpenCode palette styling for an enrichment `JobStatus`.
+pub fn job_status_style(status: pb::JobStatus, palette: ThemePalette) -> BadgeColors {
     match status {
         pb::JobStatus::Done => BadgeColors {
             label: "done",
@@ -306,8 +306,8 @@ pub fn job_status_style(status: pb::JobStatus, palette: GruvboxPalette) -> Badge
     }
 }
 
-/// Returns badge label and Gruvbox palette styling for a `BenchmarkStatus`.
-pub fn benchmark_status_style(status: pb::BenchmarkStatus, palette: GruvboxPalette) -> BadgeColors {
+/// Returns badge label and OpenCode palette styling for a `BenchmarkStatus`.
+pub fn benchmark_status_style(status: pb::BenchmarkStatus, palette: ThemePalette) -> BadgeColors {
     match status {
         pb::BenchmarkStatus::Baseline => BadgeColors {
             label: "baseline",
@@ -463,7 +463,7 @@ pub(crate) fn render_language_scope_menu(
 pub(crate) fn render_error_banner(
     id: &'static str,
     message: &str,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
 ) -> AnyElement {
     h_flex()
         .id(id)
@@ -491,7 +491,7 @@ pub(crate) fn render_error_banner(
         .into_any_element()
 }
 
-pub(crate) fn render_empty_section(message: &str, palette: GruvboxPalette) -> AnyElement {
+pub(crate) fn render_empty_section(message: &str, palette: ThemePalette) -> AnyElement {
     div()
         .py(px(10.))
         .text_xs()
@@ -504,7 +504,7 @@ pub(crate) fn render_section_card(
     title: impl Into<String>,
     count: Option<usize>,
     right_slot: Option<AnyElement>,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     body: AnyElement,
 ) -> AnyElement {
     let heading = match count {
@@ -580,7 +580,7 @@ fn collect_structural_rows(
 fn render_link_row(
     row_id: String,
     row: RelatedRecordItem,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: NavigateHandler,
     on_open_url: UrlHandler,
 ) -> AnyElement {
@@ -691,7 +691,7 @@ pub(crate) fn render_related_records_card(
     title: &str,
     links: &[RecordLinkItem],
     related: &RelatedRecordsResult,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: NavigateHandler,
     on_open_url: UrlHandler,
 ) -> Option<AnyElement> {
@@ -876,7 +876,7 @@ mod tests {
 
     #[test]
     fn knowledge_badge_helpers_table() {
-        let palette = GruvboxPalette::for_mode(ThemeMode::Dark);
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
 
         struct LearningStatusCase {
             status: pb::LearningStatus,

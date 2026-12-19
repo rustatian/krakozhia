@@ -10,7 +10,7 @@ use gpui_kit_assets::IconName;
 use crate::api::TutorialDetailData;
 use crate::assets::{ICON_MICRO, ICON_ROW, lucide_icon};
 use crate::pb;
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::review::badges::{status_pill, tone_pill};
 
 use super::detail::TutorialDetailView;
@@ -48,7 +48,7 @@ impl TutorialDetailView {
     pub(super) fn render_workbench_header(
         &self,
         detail: &TutorialDetailData,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let tut = &detail.tutorial;
@@ -81,6 +81,8 @@ impl TutorialDetailView {
         };
 
         let top_row = h_flex()
+            .w_full()
+            .min_w_0()
             .items_center()
             .justify_between()
             .flex_wrap()
@@ -91,9 +93,29 @@ impl TutorialDetailView {
                     .gap(px(8.))
                     .flex_wrap()
                     .min_w_0()
+                    .child(
+                        Button::new("tut-toggle-curriculum")
+                            .outline()
+                            .xsmall()
+                            .icon(if self.curriculum_rail_open {
+                                IconName::PanelLeftClose
+                            } else {
+                                IconName::PanelLeftOpen
+                            })
+                            .tooltip(if self.curriculum_rail_open {
+                                "Hide curriculum"
+                            } else {
+                                "Show curriculum"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_curriculum_rail(cx);
+                            })),
+                    )
                     .child(lucide_icon(IconName::BookOpen, px(ICON_ROW), palette.aqua))
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_base()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.fg)
@@ -228,6 +250,8 @@ impl TutorialDetailView {
         let status_strip = if !tut.error_message.is_empty() {
             Some(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .gap(px(6.))
                     .px(px(10.))
@@ -236,13 +260,15 @@ impl TutorialDetailView {
                     .bg(palette.danger_bg)
                     .border_1()
                     .border_color(palette.danger_border)
-                    .child(lucide_icon(
+                    .child(div().flex_shrink_0().child(lucide_icon(
                         IconName::CircleAlert,
                         px(ICON_MICRO),
                         palette.danger,
-                    ))
+                    )))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(palette.danger)
                             .child(tut.error_message.clone()),
@@ -251,6 +277,8 @@ impl TutorialDetailView {
         } else if tut.status != pb::TutorialStatus::Ready && !tut.status_message.is_empty() {
             Some(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .gap(px(6.))
                     .px(px(10.))
@@ -259,9 +287,15 @@ impl TutorialDetailView {
                     .bg(palette.info_bg)
                     .border_1()
                     .border_color(palette.info_border)
-                    .child(lucide_icon(IconName::Loader, px(ICON_MICRO), palette.info))
+                    .child(div().flex_shrink_0().child(lucide_icon(
+                        IconName::Loader,
+                        px(ICON_MICRO),
+                        palette.info,
+                    )))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(palette.info)
                             .child(tut.status_message.clone()),
@@ -272,6 +306,8 @@ impl TutorialDetailView {
         };
 
         v_flex()
+            .w_full()
+            .min_w_0()
             .flex_shrink_0()
             .px(px(18.))
             .py(px(12.))
@@ -287,7 +323,7 @@ impl TutorialDetailView {
     pub(super) fn render_step_rail(
         &self,
         detail: &TutorialDetailData,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let total_steps = detail.steps.len();
@@ -451,7 +487,7 @@ impl TutorialDetailView {
         };
 
         v_flex()
-            .w(px(248.))
+            .w(px(216.))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -491,7 +527,7 @@ impl TutorialDetailView {
                             .rounded(px(999.))
                             .bg(palette.surface_3)
                             .overflow_hidden()
-                            .child(div().h_full().w(px(224. * pct)).rounded(px(999.)).bg(
+                            .child(div().h_full().w(gpui::relative(pct)).rounded(px(999.)).bg(
                                 if total_steps > 0 && completed_steps >= total_steps {
                                     palette.ok
                                 } else {

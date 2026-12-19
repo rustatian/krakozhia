@@ -10,7 +10,7 @@ use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 
 use crate::api::{ReviewComment, ReviewCommentThread, ReviewDetail, relative_time_label};
 use crate::pb;
-use crate::theme::{GruvboxPalette, MONO_FONT, ToneStyle};
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 
 use super::badges::{comment_status_style, now_unix_secs, status_pill, tone_pill};
 use super::changes::comment_side_to_diff;
@@ -24,7 +24,7 @@ pub(super) fn comment_author_label(author: pb::CommentAuthor) -> &'static str {
     }
 }
 
-fn render_comment_author_pill(author: pb::CommentAuthor, palette: GruvboxPalette) -> gpui::Div {
+fn render_comment_author_pill(author: pb::CommentAuthor, palette: ThemePalette) -> gpui::Div {
     let tone = if author == pb::CommentAuthor::Agent {
         ToneStyle {
             bg: palette.ai_bg,
@@ -45,7 +45,7 @@ impl ReviewDetailView {
     pub(super) fn render_discussion_tab(
         &self,
         detail: &ReviewDetail,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let now = now_unix_secs();
@@ -122,7 +122,7 @@ impl ReviewDetailView {
         thread: &ReviewCommentThread,
         compact_inline: bool,
         now: i64,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let root = &thread.root;
@@ -348,7 +348,7 @@ impl ReviewDetailView {
         id_prefix: &str,
         source_revision: Option<i32>,
         comment: &ReviewComment,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut box_el = v_flex().gap(px(6.)).child(

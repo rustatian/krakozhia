@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, ScrollStrategy,
@@ -24,7 +25,7 @@ use crate::api::{
 };
 use crate::pb;
 use crate::state::BoundedLru;
-use crate::theme::GruvboxPalette;
+use crate::theme::ThemePalette;
 use crate::ui::actions::{
     NextTutorialStep, PrevTutorialStep, TUTORIAL_DETAIL_CONTEXT, ToggleBuildMode, TutorialModeDiff,
     TutorialModeFull, TutorialModeGuided,
@@ -39,8 +40,8 @@ use crate::ui::push_toast;
 use super::discussion::CommentStatusFilter;
 use super::step::build_tutorial_file_tree_items;
 use super::{
-    TutorialBarMetrics, TutorialCodeMode, TutorialDetailEvent, TutorialSelection,
-    tutorial_comment_side_to_diff, tutorial_notification_tag,
+    TutorialCodeMode, TutorialDetailEvent, TutorialSelection, tutorial_comment_side_to_diff,
+    tutorial_notification_tag,
 };
 
 const STEP_CACHE_CAPACITY: usize = 16;
@@ -200,6 +201,8 @@ pub struct TutorialDetailView {
     pub(super) selected_file_path: Option<String>,
     pub(super) diff_mode: DiffMode,
     pub(super) show_full_context: bool,
+    pub(super) curriculum_rail_open: bool,
+    pub(super) files_pane_open: bool,
     pub(super) checks_drawer_open: bool,
     pub(super) diff_state: Entity<DiffState>,
     pub(super) tree_state: Entity<TreeState>,
@@ -347,6 +350,8 @@ impl TutorialDetailView {
             selected_file_path: None,
             diff_mode: DiffMode::Unified,
             show_full_context: false,
+            curriculum_rail_open: true,
+            files_pane_open: true,
             checks_drawer_open: false,
             diff_state,
             tree_state,
@@ -464,23 +469,6 @@ impl TutorialDetailView {
         }
         self.reply_composers.values().any(|entry| {
             entry.open_slot.is_some() && !entry.input.read(cx).value().trim().is_empty()
-        })
-    }
-
-    /// Returns contextual progress and mode metrics for the bottom workspace `StatusBar`.
-    pub fn bar_metrics(&self) -> Option<TutorialBarMetrics> {
-        let detail = self.detail.as_ref()?;
-        let step_label = match self.selection {
-            TutorialSelection::Overview => "Overview".to_string(),
-            TutorialSelection::Step(idx) => format!("Step {idx}"),
-        };
-        Some(TutorialBarMetrics {
-            project: detail.tutorial.project.clone(),
-            step_label,
-            completed_steps: detail.steps.iter().filter(|s| s.completed).count(),
-            total_steps: detail.steps.len(),
-            mode_label: self.code_mode.label(),
-            build_mode: self.build_mode,
         })
     }
 
@@ -790,8 +778,31 @@ impl TutorialDetailView {
         cx.notify();
     }
 
-    pub(super) fn toggle_checks_drawer(&mut self, cx: &mut Context<Self>) {
-        self.checks_drawer_open = !self.checks_drawer_open;
+    pub(super) fn toggle_curriculum_rail(&mut self, cx: &mut Context<Self>) {
+        self.curriculum_rail_open = !self.curriculum_rail_open;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_files_pane(&mut self, cx: &mut Context<Self>) {
+        self.files_pane_open = !self.files_pane_open;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_checks_drawer(
+        &mut self,
+        viewport_width: gpui::Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let opening = !self.checks_drawer_open;
+        self.checks_drawer_open = opening;
+        if opening {
+            if viewport_width < px(1360.) {
+                self.files_pane_open = false;
+            }
+            if viewport_width < px(1120.) {
+                self.curriculum_rail_open = false;
+            }
+        }
         cx.notify();
     }
 
@@ -1069,11 +1080,7 @@ impl TutorialDetailView {
                             build_excerpt_file_for_tutorial(file, sec.start_line, sec.end_line)
                     {
                         let line_count = df.source_lines().count();
-                        let state = cx.new(|cx| {
-                            let mut ds = DiffState::new(vec![df], cx);
-                            ds.set_mode(DiffMode::Unified, cx);
-                            ds
-                        });
+                        let state = cx.new(|cx| DiffState::new(vec![df], cx));
                         self.guided_diffs.insert(
                             key,
                             CachedGuidedDiff {
@@ -1098,11 +1105,7 @@ impl TutorialDetailView {
                         && let Some(df) = build_excerpt_file_for_tutorial(file, 0, 0)
                     {
                         let line_count = df.source_lines().count();
-                        let state = cx.new(|cx| {
-                            let mut ds = DiffState::new(vec![df], cx);
-                            ds.set_mode(DiffMode::Unified, cx);
-                            ds
-                        });
+                        let state = cx.new(|cx| DiffState::new(vec![df], cx));
                         self.guided_diffs.insert(
                             key,
                             CachedGuidedDiff {
@@ -2160,7 +2163,7 @@ impl TutorialDetailView {
 
 impl Render for TutorialDetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
 
         if let Some(detail) = self.detail.clone() {
             let main_content = match self.selection {
@@ -2203,10 +2206,13 @@ impl Render for TutorialDetailView {
                 .child(
                     h_flex()
                         .flex_1()
+                        .min_w_0()
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
-                        .child(self.render_step_rail(&detail, palette, cx))
+                        .when(self.curriculum_rail_open, |el| {
+                            el.child(self.render_step_rail(&detail, palette, cx))
+                        })
                         .child(main_content),
                 );
         }

@@ -2,18 +2,21 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{Disableable as _, Sizable as _, TitleBar, h_flex};
+use gpui_component::{TitleBar, h_flex};
 use gpui_kit_assets::IconName;
 
-use super::rail::{NavigateHandler, ToggleHandler};
 use crate::api::ConnectionState;
-use crate::assets::{ICON_MICRO, ICON_TOOLBAR, lucide_icon};
+use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::state::{AppRoute, WorkspaceStreamStatus};
-use crate::theme::{GruvboxPalette, MONO_FONT, ThemePreference};
+use crate::theme::{ThemePalette, ThemePreference, ToneStyle};
+
+use super::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, keycap, tone_badge,
+};
+use super::rail::{NavigateHandler, ToggleHandler};
 
 /// Input parameters for rendering the unified `38px` macOS window titlebar.
 pub struct TitlebarProps<'a> {
@@ -25,7 +28,7 @@ pub struct TitlebarProps<'a> {
     pub can_forward: bool,
     pub rail_collapsed: bool,
     pub theme_pref: ThemePreference,
-    pub palette: GruvboxPalette,
+    pub palette: ThemePalette,
 }
 
 /// Interactive handlers invoked by titlebar navigation and utility controls.
@@ -41,44 +44,48 @@ pub struct TitlebarHandlers {
 
 struct WarningPill {
     label: String,
-    fg: Hsla,
-    bg: Hsla,
-    border: Hsla,
+    tone: ToneStyle,
 }
 
 fn warning_pill_style(
     connection_state: &ConnectionState,
     stream_status: &WorkspaceStreamStatus,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
 ) -> Option<WarningPill> {
     if let ConnectionState::Failed(_) = connection_state {
         return Some(WarningPill {
             label: "Connection Error".to_string(),
-            fg: palette.danger,
-            bg: palette.danger_bg,
-            border: palette.danger_border,
+            tone: ToneStyle {
+                fg: palette.danger,
+                bg: palette.danger_bg,
+                border: palette.danger_border,
+            },
         });
     }
     if let ConnectionState::Reconnecting { attempt, .. } = connection_state {
         return Some(WarningPill {
             label: format!("Reconnecting #{attempt}"),
-            fg: palette.warn,
-            bg: palette.warn_bg,
-            border: palette.warn_border,
+            tone: ToneStyle {
+                fg: palette.warn,
+                bg: palette.warn_bg,
+                border: palette.warn_border,
+            },
         });
     }
     if let WorkspaceStreamStatus::Reconnecting { attempt, .. } = stream_status {
         return Some(WarningPill {
             label: format!("Stream Reconnecting #{attempt}"),
-            fg: palette.warn,
-            bg: palette.warn_bg,
-            border: palette.warn_border,
+            tone: ToneStyle {
+                fg: palette.warn,
+                bg: palette.warn_bg,
+                border: palette.warn_border,
+            },
         });
     }
     None
 }
 
-/// Renders the `38px` Linear/OpenCode-style macOS titlebar with history, clickable breadcrumbs, and `Cmd+K`.
+/// Renders the flat `38px` Hex / OpenCode macOS titlebar with history, clickable breadcrumbs, and `Cmd+K`.
 pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> AnyElement {
     let palette = props.palette;
     let segments = props.route.breadcrumb_segments(props.detail_title);
@@ -119,13 +126,13 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
                     .flex_shrink_0()
                     .px(px(5.))
                     .py(px(2.))
-                    .rounded(px(4.))
-                    .text_xs()
+                    .rounded(px(Metrics::RADIUS_SM))
+                    .text_size(px(Metrics::TYPE_DESC))
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(palette.fg_muted)
                     .whitespace_nowrap()
                     .cursor_pointer()
-                    .hover(|s| s.bg(palette.surface_3).text_color(palette.fg))
+                    .hover(|s| s.bg(palette.hover).text_color(palette.fg))
                     .on_click(move |_, window, cx| on_navigate(target.clone(), window, cx))
                     .child(seg.label),
             );
@@ -136,7 +143,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
                     .when(is_last, |el| el.min_w_0().truncate())
                     .px(px(4.))
                     .py(px(2.))
-                    .text_xs()
+                    .text_size(px(Metrics::TYPE_DESC))
                     .font_weight(if is_last {
                         gpui::FontWeight::SEMIBOLD
                     } else {
@@ -158,62 +165,64 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
 
     TitleBar::new()
         .h(px(38.))
+        .bg(palette.bg_deep)
+        .border_b_0()
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .items_center()
                 .justify_between()
-                .pr_3()
+                .pr(px(Metrics::PANEL_INSET))
                 .gap_3()
                 .child(
                     h_flex()
+                        .flex_1()
                         .items_center()
                         .gap_1()
                         .min_w_0()
-                        .child(
-                            Button::new("titlebar-toggle-rail")
-                                .ghost()
-                                .xsmall()
-                                .icon(lucide_icon(toggle_icon, px(ICON_TOOLBAR), palette.fg_muted))
-                                .tooltip("Toggle sidebar (Cmd+B or [)")
-                                .on_click(move |_, window, cx| on_toggle_rail(window, cx)),
-                        )
-                        .child(
-                            Button::new("titlebar-nav-back")
-                                .ghost()
-                                .xsmall()
-                                .disabled(!props.can_back)
-                                .icon(lucide_icon(
-                                    IconName::ArrowLeft,
-                                    px(ICON_TOOLBAR),
-                                    if props.can_back {
-                                        palette.fg_muted
-                                    } else {
-                                        palette.fg_subtle
-                                    },
-                                ))
-                                .tooltip("Back (Cmd+[)")
-                                .on_click(move |_, window, cx| on_back(window, cx)),
-                        )
-                        .child(
-                            Button::new("titlebar-nav-forward")
-                                .ghost()
-                                .xsmall()
-                                .disabled(!props.can_forward)
-                                .icon(lucide_icon(
-                                    IconName::ArrowRight,
-                                    px(ICON_TOOLBAR),
-                                    if props.can_forward {
-                                        palette.fg_muted
-                                    } else {
-                                        palette.fg_subtle
-                                    },
-                                ))
-                                .tooltip("Forward (Cmd+])")
-                                .on_click(move |_, window, cx| on_forward(window, cx)),
-                        )
+                        .child(action_button(
+                            ActionButtonSpec {
+                                id: SharedString::from("titlebar-toggle-rail"),
+                                label: None,
+                                icon: Some(toggle_icon),
+                                variant: ActionVariant::Ghost,
+                                size: ActionSize::Row,
+                                disabled: false,
+                                tooltip: Some("Toggle sidebar (Cmd+B or [)".into()),
+                                palette,
+                            },
+                            move |window, cx| on_toggle_rail(window, cx),
+                        ))
+                        .child(action_button(
+                            ActionButtonSpec {
+                                id: SharedString::from("titlebar-nav-back"),
+                                label: None,
+                                icon: Some(IconName::ArrowLeft),
+                                variant: ActionVariant::Ghost,
+                                size: ActionSize::Row,
+                                disabled: !props.can_back,
+                                tooltip: Some("Back (Cmd+[)".into()),
+                                palette,
+                            },
+                            move |window, cx| on_back(window, cx),
+                        ))
+                        .child(action_button(
+                            ActionButtonSpec {
+                                id: SharedString::from("titlebar-nav-forward"),
+                                label: None,
+                                icon: Some(IconName::ArrowRight),
+                                variant: ActionVariant::Ghost,
+                                size: ActionSize::Row,
+                                disabled: !props.can_forward,
+                                tooltip: Some("Forward (Cmd+])".into()),
+                                palette,
+                            },
+                            move |window, cx| on_forward(window, cx),
+                        ))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .w(px(1.))
                                 .h(px(14.))
                                 .mx(px(4.))
@@ -226,19 +235,9 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
                                     .id("titlebar-warning-pill")
                                     .flex_shrink_0()
                                     .ml(px(6.))
-                                    .px(px(8.))
-                                    .py(px(2.))
-                                    .rounded(px(999.))
-                                    .border_1()
-                                    .border_color(pill.border)
-                                    .bg(pill.bg)
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(pill.fg)
-                                    .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_click(move |_, window, cx| on_warning_settings(window, cx))
-                                    .child(pill.label),
+                                    .child(tone_badge(pill.label, pill.tone)),
                             )
                         }),
                 )
@@ -250,10 +249,10 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
                         .child(
                             div()
                                 .id("titlebar-search-trigger")
-                                .h(px(25.))
-                                .px(px(9.))
-                                .rounded(px(6.))
-                                .bg(palette.surface_2)
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(px(Metrics::RADIUS_MD))
+                                .bg(palette.bg)
                                 .border_1()
                                 .border_color(palette.border)
                                 .flex()
@@ -261,53 +260,48 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
                                 .gap(px(8.))
                                 .cursor_pointer()
                                 .hover(|s| {
-                                    s.bg(palette.surface_elevated)
-                                        .border_color(palette.border_strong)
+                                    s.bg(palette.surface).border_color(palette.border_strong)
                                 })
                                 .on_click(move |_, window, cx| on_open_search(window, cx))
-                                .child(lucide_icon(IconName::Search, px(13.5), palette.fg_muted))
+                                .child(lucide_icon(IconName::Search, px(13.), palette.fg_muted))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(Metrics::TYPE_DESC))
                                         .text_color(palette.fg_muted)
                                         .whitespace_nowrap()
                                         .child("Search or jump..."),
                                 )
-                                .child(
-                                    div()
-                                        .px(px(5.))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(palette.surface_3)
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(10.5))
-                                        .text_color(palette.fg_muted)
-                                        .child("⌘K"),
+                                .child(keycap("⌘K", palette)),
+                        )
+                        .child(action_button(
+                            ActionButtonSpec {
+                                id: SharedString::from("titlebar-theme-cycle"),
+                                label: None,
+                                icon: Some(theme_icon),
+                                variant: ActionVariant::Ghost,
+                                size: ActionSize::Row,
+                                disabled: false,
+                                tooltip: Some(
+                                    format!("Theme: {} (click to cycle)", props.theme_pref.label())
+                                        .into(),
                                 ),
-                        )
-                        .child(
-                            Button::new("titlebar-theme-cycle")
-                                .ghost()
-                                .xsmall()
-                                .icon(lucide_icon(theme_icon, px(ICON_TOOLBAR), palette.fg_muted))
-                                .tooltip(format!(
-                                    "Theme: {} (click to cycle)",
-                                    props.theme_pref.label()
-                                ))
-                                .on_click(move |_, window, cx| on_cycle_theme(window, cx)),
-                        )
-                        .child(
-                            Button::new("titlebar-settings")
-                                .ghost()
-                                .xsmall()
-                                .icon(lucide_icon(
-                                    IconName::Settings,
-                                    px(ICON_TOOLBAR),
-                                    palette.fg_muted,
-                                ))
-                                .tooltip("Connection & Settings (Cmd+,)")
-                                .on_click(move |_, window, cx| on_open_settings(window, cx)),
-                        ),
+                                palette,
+                            },
+                            move |window, cx| on_cycle_theme(window, cx),
+                        ))
+                        .child(action_button(
+                            ActionButtonSpec {
+                                id: SharedString::from("titlebar-settings"),
+                                label: None,
+                                icon: Some(IconName::Settings),
+                                variant: ActionVariant::Ghost,
+                                size: ActionSize::Row,
+                                disabled: false,
+                                tooltip: Some("Connection & Settings (Cmd+,)".into()),
+                                palette,
+                            },
+                            move |window, cx| on_open_settings(window, cx),
+                        )),
                 ),
         )
         .into_any_element()

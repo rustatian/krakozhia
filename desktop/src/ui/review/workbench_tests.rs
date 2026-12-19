@@ -1522,7 +1522,7 @@ fn open_connected_shell(
         register_bundled_fonts(cx).expect("register OpenMono fonts");
         gpui_component::init(cx);
         bind_keys(cx);
-        apply_theme(ThemePreference::Dark, None, cx).expect("apply Gruvbox Dark theme");
+        apply_theme(ThemePreference::Dark, None, cx).expect("apply OpenCode Dark theme");
         cx.set_global(GrpcClient::new().expect("create GrpcClient"));
     });
 

@@ -14,7 +14,7 @@ use crate::api::{ConnectionState, ReviewSummary, relative_time_label};
 use crate::assets::{ICON_NAV, ICON_ROW, lucide_icon};
 use crate::pb;
 use crate::state::{AppRoute, WorkspaceActivityEntry, WorkspaceState, WorkspaceStreamStatus};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 
 use super::knowledge::learning_category_label;
 use super::rail::{NavigateHandler, ToggleHandler};
@@ -29,7 +29,7 @@ pub struct DashboardProps<'a> {
     pub workspace: &'a WorkspaceState,
     pub pending_learning_ids: &'a HashSet<String>,
     pub now_epoch_secs: i64,
-    pub palette: GruvboxPalette,
+    pub palette: ThemePalette,
 }
 
 /// Interactive handlers attached to Dashboard cards and inline actions.
@@ -98,7 +98,7 @@ pub(crate) struct KpiCardSpec<'a> {
     pub title: &'a str,
     pub value: String,
     pub subtitle: String,
-    pub palette: GruvboxPalette,
+    pub palette: ThemePalette,
 }
 
 pub(crate) fn kpi_card(
@@ -108,8 +108,9 @@ pub(crate) fn kpi_card(
     let palette = spec.palette;
     div()
         .id(spec.id)
-        .min_w(px(160.))
+        .min_w(px(150.))
         .flex_1()
+        .overflow_hidden()
         .p(px(12.))
         .rounded(px(6.))
         .bg(palette.surface)
@@ -123,22 +124,33 @@ pub(crate) fn kpi_card(
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(
             v_flex()
+                .min_w_0()
                 .gap(px(6.))
                 .child(
                     h_flex()
+                        .min_w_0()
                         .items_center()
                         .justify_between()
+                        .gap(px(6.))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(palette.fg_muted)
                                 .child(spec.title.to_string()),
                         )
-                        .child(lucide_icon(spec.icon, px(ICON_ROW), spec.accent)),
+                        .child(div().flex_shrink_0().child(lucide_icon(
+                            spec.icon,
+                            px(ICON_ROW),
+                            spec.accent,
+                        ))),
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .font_family(MONO_FONT)
                         .text_xl()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -147,6 +159,7 @@ pub(crate) fn kpi_card(
                 )
                 .child(
                     div()
+                        .min_w_0()
                         .text_size(px(11.))
                         .text_color(palette.fg_subtle)
                         .truncate()
@@ -170,13 +183,15 @@ struct EmptyStateCardSpec<'a> {
 
 fn empty_state_card(
     spec: EmptyStateCardSpec<'_>,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_action: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let action_id = spec.action_id;
     v_flex()
         .w_full()
+        .min_w_0()
         .max_w(px(760.))
+        .overflow_hidden()
         .p(px(20.))
         .rounded(px(8.))
         .bg(palette.surface)
@@ -185,10 +200,15 @@ fn empty_state_card(
         .gap(px(12.))
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(8.))
                 .child(
                     div()
+                        .min_w_0()
                         .text_lg()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(palette.fg)
@@ -242,7 +262,7 @@ fn empty_state_card(
 fn render_review_attention_row(
     summary: &ReviewSummary,
     now_epoch_secs: i64,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: NavigateHandler,
 ) -> AnyElement {
     let id = summary.review.id.clone();
@@ -293,6 +313,9 @@ fn render_review_attention_row(
 
     div()
         .id(gpui::SharedString::from(format!("dashboard-review:{id}")))
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .p(px(10.))
         .rounded(px(6.))
         .bg(palette.surface_2)
@@ -314,6 +337,9 @@ fn render_review_attention_row(
         })
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .items_start()
                 .justify_between()
                 .gap(px(10.))
@@ -343,12 +369,16 @@ fn render_review_attention_row(
                                 )
                                 .child(
                                     h_flex()
+                                        .w_full()
+                                        .min_w_0()
                                         .items_center()
                                         .gap(px(6.))
                                         .flex_wrap()
                                         .when(!summary.review.project.is_empty(), |el| {
                                             el.child(
                                                 div()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .px(px(5.))
                                                     .py(px(1.))
                                                     .rounded(px(4.))
@@ -362,6 +392,7 @@ fn render_review_attention_row(
                                         .when(!summary.review.branch.is_empty(), |el| {
                                             el.child(
                                                 div()
+                                                    .min_w_0()
                                                     .font_family(MONO_FONT)
                                                     .text_size(px(10.5))
                                                     .text_color(palette.fg_subtle)
@@ -534,7 +565,7 @@ fn render_connection_gate(
     }
 }
 
-fn stream_badge(status: &WorkspaceStreamStatus, palette: GruvboxPalette) -> StreamBadge {
+fn stream_badge(status: &WorkspaceStreamStatus, palette: ThemePalette) -> StreamBadge {
     match status {
         WorkspaceStreamStatus::Live { last_seq } => StreamBadge {
             dot: palette.ok,
@@ -565,7 +596,7 @@ fn stream_badge(status: &WorkspaceStreamStatus, palette: GruvboxPalette) -> Stre
 
 fn render_dashboard_header(
     workspace: &WorkspaceState,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_open_search: ToggleHandler,
 ) -> AnyElement {
     let open_reviews = workspace.open_review_count();
@@ -576,11 +607,15 @@ fn render_dashboard_header(
 
     h_flex()
         .w_full()
+        .min_w_0()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_3()
         .child(
             v_flex()
+                .flex_1()
+                .min_w_0()
                 .gap(px(4.))
                 .child(
                     div()
@@ -591,6 +626,8 @@ fn render_dashboard_header(
                 )
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .font_family(MONO_FONT)
                         .text_xs()
                         .text_color(palette.fg_muted)
@@ -601,6 +638,8 @@ fn render_dashboard_header(
         )
         .child(
             h_flex()
+                .flex_shrink_0()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .child(
@@ -766,12 +805,15 @@ fn render_needs_attention_card(
         attention_reviews.len() + workspace.tutorials.len() + usize::from(failed_jobs > 0);
     let has_attention_items = attention_count > 0;
 
-    let mut attention_list = v_flex().gap(px(8.));
+    let mut attention_list = v_flex().w_full().min_w_0().gap(px(8.));
     if failed_jobs > 0 {
         let on_jobs = Rc::clone(on_navigate);
         attention_list = attention_list.child(
             div()
                 .id("dashboard-failed-jobs-alert")
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .p(px(10.))
                 .rounded(px(6.))
                 .bg(palette.danger_bg)
@@ -781,19 +823,26 @@ fn render_needs_attention_card(
                 .on_click(move |_, window, cx| on_jobs(AppRoute::Jobs, window, cx))
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.))
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(lucide_icon(
+                                .child(div().flex_shrink_0().child(lucide_icon(
                                     IconName::TriangleAlert,
                                     px(ICON_ROW),
                                     palette.danger,
-                                ))
+                                )))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(palette.danger)
@@ -806,6 +855,8 @@ fn render_needs_attention_card(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .text_xs()
                                 .text_color(palette.danger)
                                 .child("Inspect Jobs ->"),
@@ -835,6 +886,9 @@ fn render_needs_attention_card(
         attention_list = attention_list.child(
             div()
                 .id(gpui::SharedString::from(format!("dashboard-tutorial:{id}")))
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .p(px(9.))
                 .rounded(px(6.))
                 .bg(palette.surface_2)
@@ -850,17 +904,25 @@ fn render_needs_attention_card(
                 })
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .items_center()
                         .justify_between()
                         .gap(px(8.))
                         .child(
                             h_flex()
+                                .flex_1()
                                 .items_center()
                                 .gap(px(8.))
                                 .min_w_0()
-                                .child(lucide_icon(IconName::BookOpen, px(ICON_ROW), palette.aqua))
+                                .child(div().flex_shrink_0().child(lucide_icon(
+                                    IconName::BookOpen,
+                                    px(ICON_ROW),
+                                    palette.aqua,
+                                )))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(palette.fg)
@@ -870,6 +932,8 @@ fn render_needs_attention_card(
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .font_family(MONO_FONT)
                                 .text_size(px(11.))
                                 .text_color(palette.fg_muted)
@@ -903,6 +967,8 @@ fn render_needs_attention_card(
     v_flex()
         .id("dashboard-needs-attention")
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .p(px(14.))
         .rounded(px(8.))
         .bg(palette.surface)
@@ -959,7 +1025,7 @@ fn render_candidate_learnings_card(
 ) -> AnyElement {
     let palette = props.palette;
     let workspace = props.workspace;
-    let mut triage_list = v_flex().gap(px(8.));
+    let mut triage_list = v_flex().w_full().min_w_0().gap(px(8.));
 
     if workspace.candidate_learnings.is_empty() {
         triage_list = triage_list.child(
@@ -998,6 +1064,9 @@ fn render_candidate_learnings_card(
                     .id(gpui::SharedString::from(format!(
                         "dashboard-candidate:{id}"
                     )))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .p(px(10.))
                     .rounded(px(6.))
                     .bg(palette.surface_2)
@@ -1006,6 +1075,9 @@ fn render_candidate_learnings_card(
                     .gap(px(6.))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
                             .items_start()
                             .justify_between()
                             .gap(px(8.))
@@ -1024,12 +1096,16 @@ fn render_candidate_learnings_card(
                                     )
                                     .child(
                                         h_flex()
+                                            .w_full()
+                                            .min_w_0()
                                             .items_center()
                                             .gap(px(6.))
                                             .flex_wrap()
                                             .when(!learning.project.is_empty(), |el| {
                                                 el.child(
                                                     div()
+                                                        .min_w_0()
+                                                        .truncate()
                                                         .px(px(5.))
                                                         .py(px(1.))
                                                         .rounded(px(4.))
@@ -1119,6 +1195,8 @@ fn render_candidate_learnings_card(
                     .when(!learning.content.trim().is_empty(), |el| {
                         el.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(palette.fg_muted)
                                 .truncate()
@@ -1134,6 +1212,8 @@ fn render_candidate_learnings_card(
     v_flex()
         .id("dashboard-candidate-learnings")
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .p(px(14.))
         .rounded(px(8.))
         .bg(palette.surface)
@@ -1193,7 +1273,7 @@ struct WorkersSummary<'a> {
 
 fn render_workers_pulse_card(
     workspace: &WorkspaceState,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: &NavigateHandler,
 ) -> AnyElement {
     let summary = match &workspace.health {
@@ -1214,6 +1294,8 @@ fn render_workers_pulse_card(
     v_flex()
         .id("dashboard-workers-pulse")
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .p(px(14.))
         .rounded(px(8.))
         .bg(palette.surface)
@@ -1222,10 +1304,15 @@ fn render_workers_pulse_card(
         .gap(px(10.))
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .items_center()
                 .justify_between()
+                .gap(px(8.))
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(palette.fg)
@@ -1244,16 +1331,22 @@ fn render_workers_pulse_card(
         )
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .gap(px(8.))
                 .child(
                     v_flex()
                         .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .p(px(8.))
                         .rounded(px(6.))
                         .bg(palette.surface_2)
                         .gap(px(2.))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(10.5))
                                 .text_color(palette.fg_subtle)
                                 .child("Review Agents"),
@@ -1270,12 +1363,16 @@ fn render_workers_pulse_card(
                 .child(
                     v_flex()
                         .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
                         .p(px(8.))
                         .rounded(px(6.))
                         .bg(palette.surface_2)
                         .gap(px(2.))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(px(10.5))
                                 .text_color(palette.fg_subtle)
                                 .child("Tutorial Workers"),
@@ -1291,17 +1388,19 @@ fn render_workers_pulse_card(
                 ),
         )
         .child(
-            div()
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap_x(px(8.))
+                .gap_y(px(2.))
                 .font_family(MONO_FONT)
                 .text_size(px(11.))
                 .text_color(palette.fg_muted)
-                .child(format!(
-                    "DB: {} · Inference: {} · Run: {} · Pend: {}",
-                    summary.db_status,
-                    summary.inf_status,
-                    workspace.jobs.running,
-                    workspace.jobs.pending
-                )),
+                .child(format!("DB: {}", summary.db_status))
+                .child(format!("Inference: {}", summary.inf_status))
+                .child(format!("Run: {}", workspace.jobs.running))
+                .child(format!("Pend: {}", workspace.jobs.pending)),
         )
         .into_any_element()
 }
@@ -1309,7 +1408,7 @@ fn render_workers_pulse_card(
 fn render_activity_card(props: &DashboardProps<'_>, on_navigate: &NavigateHandler) -> AnyElement {
     let palette = props.palette;
     let workspace = props.workspace;
-    let mut activity_rows = v_flex().gap(px(6.));
+    let mut activity_rows = v_flex().w_full().min_w_0().gap(px(6.));
 
     if workspace.recent_activity.is_empty() {
         activity_rows = activity_rows.child(
@@ -1339,6 +1438,9 @@ fn render_activity_card(props: &DashboardProps<'_>, on_navigate: &NavigateHandle
             activity_rows = activity_rows.child(
                 div()
                     .id(("dashboard-activity", idx))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .p(px(8.))
                     .rounded(px(6.))
                     .bg(palette.surface_2)
@@ -1399,6 +1501,8 @@ fn render_activity_card(props: &DashboardProps<'_>, on_navigate: &NavigateHandle
     v_flex()
         .id("dashboard-activity-feed")
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .p(px(14.))
         .rounded(px(8.))
         .bg(palette.surface)
@@ -1418,7 +1522,7 @@ fn render_activity_card(props: &DashboardProps<'_>, on_navigate: &NavigateHandle
 
 fn render_projects_section(
     workspace: &WorkspaceState,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: &NavigateHandler,
 ) -> AnyElement {
     let mut project_cards = h_flex().w_full().flex_wrap().gap(px(10.));
@@ -1437,8 +1541,9 @@ fn render_projects_section(
                 .id(gpui::SharedString::from(format!(
                     "dashboard-project:{project_name}"
                 )))
-                .min_w(px(250.))
+                .min_w(px(240.))
                 .flex_1()
+                .overflow_hidden()
                 .p(px(12.))
                 .rounded(px(8.))
                 .bg(palette.surface)
@@ -1460,24 +1565,30 @@ fn render_projects_section(
                 })
                 .child(
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap(px(8.))
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.))
                                 .child(
                                     h_flex()
+                                        .flex_1()
                                         .items_center()
                                         .gap(px(7.))
                                         .min_w_0()
-                                        .child(lucide_icon(
+                                        .child(div().flex_shrink_0().child(lucide_icon(
                                             IconName::FolderGit2,
                                             px(ICON_NAV),
                                             palette.accent,
-                                        ))
+                                        )))
                                         .child(
                                             div()
+                                                .min_w_0()
                                                 .text_sm()
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(palette.fg)
@@ -1488,6 +1599,8 @@ fn render_projects_section(
                                 .when(active_total > 0, |el| {
                                     el.child(
                                         div()
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .px(px(6.))
                                             .py(px(1.))
                                             .rounded(px(999.))
@@ -1501,6 +1614,8 @@ fn render_projects_section(
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(MONO_FONT)
                                 .text_size(px(11.))
                                 .text_color(palette.fg_muted)
@@ -1514,6 +1629,8 @@ fn render_projects_section(
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(MONO_FONT)
                                 .text_size(px(11.))
                                 .text_color(palette.fg_subtle)
@@ -1532,6 +1649,7 @@ fn render_projects_section(
     v_flex()
         .id("dashboard-projects")
         .w_full()
+        .min_w_0()
         .gap(px(10.))
         .child(
             h_flex()
@@ -1602,14 +1720,16 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
     let kpi_strip = render_kpi_strip(&props, &handlers);
     let left_col = v_flex()
         .flex_1()
-        .min_w(px(360.))
+        .min_w(px(320.))
+        .overflow_hidden()
         .gap(px(16.))
         .child(render_needs_attention_card(&props, &handlers.on_navigate))
         .child(render_candidate_learnings_card(&props, &handlers));
     let right_col = v_flex()
         .flex_1()
-        .min_w(px(280.))
+        .min_w(px(260.))
         .max_w(px(380.))
+        .overflow_hidden()
         .gap(px(16.))
         .child(render_workers_pulse_card(
             workspace,
@@ -1622,12 +1742,15 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
 
     v_flex()
         .w_full()
+        .min_w_0()
         .max_w(px(1220.))
         .gap(px(16.))
         .when_some(reconnect_banner, |el, banner| {
             let on_settings = Rc::clone(&on_settings_banner);
             el.child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .p(px(10.))
                     .rounded(px(6.))
                     .bg(palette.warn_bg)
@@ -1638,6 +1761,8 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
                     .gap(px(10.))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .text_color(palette.warn)
                             .truncate()
@@ -1647,13 +1772,15 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
                             )),
                     )
                     .child(
-                        Button::new("dashboard-reconnect-settings")
-                            .outline()
-                            .xsmall()
-                            .label("Settings")
-                            .on_click(move |_, window, cx| {
-                                on_settings(AppRoute::Settings, window, cx)
-                            }),
+                        div().flex_shrink_0().child(
+                            Button::new("dashboard-reconnect-settings")
+                                .outline()
+                                .xsmall()
+                                .label("Settings")
+                                .on_click(move |_, window, cx| {
+                                    on_settings(AppRoute::Settings, window, cx)
+                                }),
+                        ),
                     ),
             )
         })
@@ -1662,6 +1789,7 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .flex_wrap()
                 .items_start()
                 .gap(px(16.))
