@@ -18,6 +18,7 @@ use crate::state::{
 };
 use crate::theme::{GruvboxPalette, MONO_FONT};
 
+use super::knowledge::learning_category_label;
 use super::rail::{NavigateHandler, ToggleHandler};
 
 /// Callback invoked when triaging a candidate learning inline (`Active` or `Rejected`).
@@ -85,28 +86,17 @@ fn icon_for_activity(kind: pb::WorkspaceActivityKind) -> IconName {
     }
 }
 
-fn learning_category_label(cat: pb::LearningCategory) -> &'static str {
-    match cat {
-        pb::LearningCategory::Style => "style",
-        pb::LearningCategory::Discussion => "discussion",
-        pb::LearningCategory::Workflow => "workflow",
-        pb::LearningCategory::Engineering => "engineering",
-        pb::LearningCategory::Communication => "communication",
-        pb::LearningCategory::Unspecified => "general",
-    }
+pub(crate) struct KpiCardSpec<'a> {
+    pub id: &'static str,
+    pub icon: IconName,
+    pub accent: Hsla,
+    pub title: &'a str,
+    pub value: String,
+    pub subtitle: String,
+    pub palette: GruvboxPalette,
 }
 
-struct KpiCardSpec<'a> {
-    id: &'static str,
-    icon: IconName,
-    accent: Hsla,
-    title: &'a str,
-    value: String,
-    subtitle: String,
-    palette: GruvboxPalette,
-}
-
-fn kpi_card(
+pub(crate) fn kpi_card(
     spec: KpiCardSpec<'_>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {

@@ -2,6 +2,7 @@ pub mod actions;
 pub mod command_search;
 pub mod dashboard;
 pub mod diff_builder;
+pub mod knowledge;
 pub mod mermaid;
 pub mod rail;
 pub mod review;
