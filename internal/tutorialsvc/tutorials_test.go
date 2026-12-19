@@ -276,6 +276,7 @@ func TestTutorialHubHasSubscribers(t *testing.T) {
 		{
 			name: "empty tutorial id returns false",
 			setup: func(t *testing.T) (*tutorialEventHub, string) {
+				t.Helper()
 				h := newTutorialEventHub(0)
 				t.Cleanup(h.close)
 				h.subscribeTutorial("tut_1", false)
@@ -286,6 +287,7 @@ func TestTutorialHubHasSubscribers(t *testing.T) {
 		{
 			name: "no room or global workers returns false",
 			setup: func(t *testing.T) (*tutorialEventHub, string) {
+				t.Helper()
 				h := newTutorialEventHub(0)
 				t.Cleanup(h.close)
 				return h, "tut_1"
@@ -295,6 +297,7 @@ func TestTutorialHubHasSubscribers(t *testing.T) {
 		{
 			name: "different room only returns false",
 			setup: func(t *testing.T) (*tutorialEventHub, string) {
+				t.Helper()
 				h := newTutorialEventHub(0)
 				t.Cleanup(h.close)
 				h.subscribeTutorial("tut_other", false)
@@ -305,6 +308,7 @@ func TestTutorialHubHasSubscribers(t *testing.T) {
 		{
 			name: "matching room viewer returns true",
 			setup: func(t *testing.T) (*tutorialEventHub, string) {
+				t.Helper()
 				h := newTutorialEventHub(0)
 				t.Cleanup(h.close)
 				h.subscribeTutorial("tut_1", false)
@@ -315,6 +319,7 @@ func TestTutorialHubHasSubscribers(t *testing.T) {
 		{
 			name: "global worker returns true for any tutorial id",
 			setup: func(t *testing.T) (*tutorialEventHub, string) {
+				t.Helper()
 				h := newTutorialEventHub(0)
 				t.Cleanup(h.close)
 				h.subscribeGlobalWorker()
@@ -324,7 +329,7 @@ func TestTutorialHubHasSubscribers(t *testing.T) {
 		},
 		{
 			name: "closed hub returns false",
-			setup: func(t *testing.T) (*tutorialEventHub, string) {
+			setup: func(*testing.T) (*tutorialEventHub, string) {
 				h := newTutorialEventHub(0)
 				h.subscribeTutorial("tut_1", false)
 				h.close()
