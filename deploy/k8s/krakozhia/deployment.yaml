@@ -55,7 +55,7 @@ spec:
             - name: KRAKOZHIA_EMBED_MODEL
               value: gemini-embedding-2
             - name: KRAKOZHIA_CHAT_MODEL
-              value: gemini-4-hydrogen
+              value: gemini-helium
             - name: KRAKOZHIA_RERANK_MODEL
               value: semantic-ranker-default-004
             - name: GOOGLE_APPLICATION_CREDENTIALS

@@ -26,12 +26,12 @@ import (
 )
 
 const (
-	// DefaultLocation is the Vertex AI location used for Gemini 4, gemini-embedding-2, and Discovery Engine Ranking.
+	// DefaultLocation is the Vertex AI location used for Gemini Helium, gemini-embedding-2, and Discovery Engine Ranking.
 	DefaultLocation = "global"
 	// DefaultEmbedModel is the Vertex AI multimodal/text embedding model with native MRL 1024-dim output.
 	DefaultEmbedModel = "gemini-embedding-2"
-	// DefaultChatModel is the Vertex AI Gemini 4 model used for structured enrichment tasks.
-	DefaultChatModel = "gemini-4-hydrogen"
+	// DefaultChatModel is the Vertex AI Gemini Helium model used for structured enrichment tasks.
+	DefaultChatModel = "gemini-helium"
 	// DefaultRerankModel is the Vertex AI Discovery Engine cross-encoder reranker model.
 	DefaultRerankModel = "semantic-ranker-default-004"
 	// DefaultEmbedDimension matches the pgvector vector(1024) HNSW columns.
@@ -45,8 +45,6 @@ const (
 	vertexAuthScope               = "https://www.googleapis.com/auth/cloud-platform"
 	defaultDiscoveryEngineBaseURL = "https://discoveryengine.googleapis.com"
 	defaultTimeout                = 60 * time.Second
-	defaultChatTemperature        = float32(0.2)
-	defaultChatTopP               = float32(0.95)
 	chatThinkingHeadroom          = 1024
 	maxEmbedBatchItems            = 32
 	maxEmbedBatchRunes            = 32000
@@ -280,14 +278,12 @@ func (c *Client) embedBatch(ctx context.Context, inputs []string) ([][]float32, 
 	return out, nil
 }
 
-// ChatJSON sends a low-thinking Gemini 4 request with JSON MIME type enforcement and returns the trimmed JSON text.
+// ChatJSON sends a low-thinking Gemini Helium request with JSON MIME type enforcement and returns the trimmed JSON text.
 func (c *Client) ChatJSON(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
 	cfg := &genai.GenerateContentConfig{
-		Temperature:      new(defaultChatTemperature),
-		TopP:             new(defaultChatTopP),
 		ResponseMIMEType: "application/json",
 		ThinkingConfig: &genai.ThinkingConfig{
 			ThinkingLevel: genai.ThinkingLevelLow,
@@ -297,7 +293,7 @@ func (c *Client) ChatJSON(ctx context.Context, systemPrompt, userPrompt string, 
 		cfg.SystemInstruction = genai.NewContentFromText(systemPrompt, genai.RoleUser)
 	}
 	if maxTokens > 0 {
-		// Gemini 4 includes low-level thinking tokens in MaxOutputTokens, so add fixed headroom.
+		// Gemini Helium includes low-level thinking tokens in MaxOutputTokens, so add fixed headroom.
 		total := min(maxTokens, math.MaxInt32-chatThinkingHeadroom) + chatThinkingHeadroom
 		cfg.MaxOutputTokens = int32(total)
 	}
