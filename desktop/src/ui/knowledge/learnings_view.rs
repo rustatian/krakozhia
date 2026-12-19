@@ -204,7 +204,7 @@ fn is_merge_eligible(status: pb::LearningStatus) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ActiveLearningPanel {
+pub(crate) enum ActiveLearningPanel {
     None,
     Create {
         project: String,
@@ -222,18 +222,18 @@ enum ActiveLearningPanel {
     },
 }
 
-struct LearningFormInputs {
-    id: Entity<InputState>,
-    title: Entity<InputState>,
-    languages: Entity<InputState>,
-    content: Entity<TextareaState>,
-    evidence: Entity<TextareaState>,
+pub(crate) struct LearningFormInputs {
+    pub(crate) id: Entity<InputState>,
+    pub(crate) title: Entity<InputState>,
+    pub(crate) languages: Entity<InputState>,
+    pub(crate) content: Entity<TextareaState>,
+    pub(crate) evidence: Entity<TextareaState>,
 }
 
-struct SaveWarningNotice {
-    saved_id: String,
-    warning: String,
-    similar: Vec<SimilarLearningItem>,
+pub(crate) struct SaveWarningNotice {
+    pub(crate) saved_id: String,
+    pub(crate) warning: String,
+    pub(crate) similar: Vec<SimilarLearningItem>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -260,30 +260,32 @@ fn workspace_learnings_signature(state: &WorkspaceState) -> LearningsWorkspaceSi
 
 /// Interactive Learnings curation, overlap inspection, and 2-step AI merge workbench.
 pub struct LearningsView {
-    status_filter: LearningStatusFilter,
-    project_filter: ProjectScopeFilter,
-    language_filter: LanguageScopeFilter,
-    category_filter: LearningCategoryFilter,
-    query: String,
-    query_input: Entity<InputState>,
+    pub(crate) status_filter: LearningStatusFilter,
+    pub(crate) project_filter: ProjectScopeFilter,
+    pub(crate) language_filter: LanguageScopeFilter,
+    pub(crate) category_filter: LearningCategoryFilter,
+    pub(crate) query: String,
+    pub(crate) query_input: Entity<InputState>,
     learnings: Vec<LearningItem>,
-    overlaps: HashMap<String, Vec<SimilarLearningItem>>,
+    pub(crate) overlaps: HashMap<String, Vec<SimilarLearningItem>>,
     known_projects: BTreeSet<String>,
     known_languages: BTreeSet<String>,
     expanded_evidence: HashSet<String>,
     selected_merge_ids: Vec<String>,
-    editing_scope_id: Option<String>,
-    editing_scope_project: String,
-    scope_langs_input: Entity<InputState>,
-    panel: ActiveLearningPanel,
-    form_inputs: LearningFormInputs,
-    save_warning: Option<SaveWarningNotice>,
-    form_error: Option<String>,
+    pub(crate) editing_scope_id: Option<String>,
+    pub(crate) editing_scope_project: String,
+    pub(crate) scope_langs_input: Entity<InputState>,
+    pub(crate) panel: ActiveLearningPanel,
+    pub(crate) form_inputs: LearningFormInputs,
+    pub(crate) save_warning: Option<SaveWarningNotice>,
+    pub(crate) form_error: Option<String>,
     pending_ids: HashSet<String>,
-    loading: bool,
-    busy: bool,
-    error: Option<String>,
+    pub(crate) loading: bool,
+    pub(crate) busy: bool,
+    pub(crate) error: Option<String>,
     connected: bool,
+    is_active: bool,
+    stale: bool,
     load_generation: u64,
     connection_generation: u64,
     last_ws_sig: LearningsWorkspaceSignature,
@@ -383,6 +385,8 @@ impl LearningsView {
             busy: false,
             error: None,
             connected,
+            is_active: false,
+            stale: false,
             load_generation: 0,
             connection_generation: 0,
             last_ws_sig: initial_sig,
@@ -421,14 +425,24 @@ impl LearningsView {
         }
     }
 
-    /// Loads learnings when entering `AppRoute::Learnings` if not yet populated.
-    pub fn activate(&mut self, cx: &mut Context<Self>) {
-        if self.connected && self.learnings.is_empty() && self.load_task.is_none() {
-            self.reload(true, cx);
+    /// Tracks active route state and loads learnings when entering `AppRoute::Learnings`.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.is_active == active {
+            return;
+        }
+        self.is_active = active;
+        if active
+            && self.connected
+            && (self.learnings.is_empty() || self.stale || self.error.is_some())
+            && self.load_task.is_none()
+        {
+            let show_spinner = self.learnings.is_empty();
+            self.stale = false;
+            self.reload(show_spinner, cx);
         }
     }
 
-    /// Applies an external project filter (for example from `ProjectDetailView`) and reloads.
+    /// Applies an external project filter (for example from `ProjectDetailView`) and reloads when active.
     pub fn set_project_filter(
         &mut self,
         project: String,
@@ -447,11 +461,21 @@ impl LearningsView {
             self.known_projects.insert(trimmed.clone());
             ProjectScopeFilter::Project(trimmed)
         };
-        if self.project_filter == next && !self.learnings.is_empty() {
+        if self.project_filter == next
+            && !self.learnings.is_empty()
+            && !self.stale
+            && self.error.is_none()
+        {
             return;
         }
         self.project_filter = next;
-        self.reload(true, cx);
+        if self.is_active {
+            self.stale = false;
+            self.reload(true, cx);
+        } else {
+            self.stale = true;
+            cx.notify();
+        }
     }
 
     /// Resets lists and filters across connection switches.
@@ -481,6 +505,7 @@ impl LearningsView {
         self.busy = false;
         self.error = None;
         self.connected = connected;
+        self.stale = connected && !self.is_active;
         if clear_filters {
             self.project_filter = ProjectScopeFilter::All;
             self.language_filter = LanguageScopeFilter::All;
@@ -497,7 +522,7 @@ impl LearningsView {
             ingest_ws_projects(state, &mut self.known_projects);
             self.last_ws_sig = workspace_learnings_signature(state);
         }
-        if connected {
+        if connected && self.is_active {
             self.reload(true, cx);
         } else {
             cx.notify();
@@ -520,15 +545,20 @@ impl LearningsView {
         cx.notify();
     }
 
-    /// Reloads learnings on reconnect recovery if previously empty or errored.
+    /// Reloads learnings on reconnect recovery while active if missing, stale, or errored.
     pub fn reload_if_needed_on_recovery(&mut self, cx: &mut Context<Self>) {
         self.connected = true;
-        if self.load_task.is_none() && (self.error.is_some() || self.learnings.is_empty()) {
-            self.reload(true, cx);
+        if self.is_active
+            && self.load_task.is_none()
+            && (self.error.is_some() || self.stale || self.learnings.is_empty())
+        {
+            let show_spinner = self.learnings.is_empty();
+            self.stale = false;
+            self.reload(show_spinner, cx);
         }
     }
 
-    fn reload(&mut self, show_spinner: bool, cx: &mut Context<Self>) {
+    pub(crate) fn reload(&mut self, show_spinner: bool, cx: &mut Context<Self>) {
         if !self.connected {
             return;
         }
@@ -584,6 +614,7 @@ impl LearningsView {
                         }
                         this.learnings = res.learnings;
                         this.overlaps = res.overlaps;
+                        this.stale = false;
                         this.error = None;
                     }
                     Err(err) => {
@@ -608,6 +639,11 @@ impl LearningsView {
         }
         self.last_ws_sig = next_sig;
         if !self.connected {
+            cx.notify();
+            return;
+        }
+        if !self.is_active {
+            self.stale = true;
             cx.notify();
             return;
         }
@@ -657,7 +693,7 @@ impl LearningsView {
         self.reload(true, cx);
     }
 
-    fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.query_debounce_task = None;
         self.status_filter = LearningStatusFilter::All;
         self.project_filter = ProjectScopeFilter::All;
@@ -669,7 +705,12 @@ impl LearningsView {
         self.reload(true, cx);
     }
 
-    fn toggle_merge_id(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_merge_id(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !toggle_merge_selection(&mut self.selected_merge_ids, &id, MAX_MERGE_LEARNINGS) {
             push_toast(
                 window,
@@ -682,7 +723,7 @@ impl LearningsView {
         cx.notify();
     }
 
-    fn open_create_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_create_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.draft_task = None;
         self.form_error = None;
         self.save_warning = None;
@@ -720,7 +761,7 @@ impl LearningsView {
         cx.notify();
     }
 
-    fn submit_create_learning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_create_learning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ActiveLearningPanel::Create {
             project,
             category,
@@ -894,7 +935,7 @@ impl LearningsView {
         self.form_error = None;
     }
 
-    fn submit_apply_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_apply_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ActiveLearningPanel::MergeDraft {
             source_ids,
             project,
@@ -980,7 +1021,7 @@ impl LearningsView {
         cx.notify();
     }
 
-    fn update_status(
+    pub(crate) fn update_status(
         &mut self,
         id: String,
         status: pb::LearningStatus,
@@ -1035,7 +1076,7 @@ impl LearningsView {
         cx.notify();
     }
 
-    fn open_scope_editor(
+    pub(crate) fn open_scope_editor(
         &mut self,
         learning: &LearningItem,
         window: &mut Window,
@@ -1054,7 +1095,7 @@ impl LearningsView {
         cx.notify();
     }
 
-    fn save_scope_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn save_scope_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.editing_scope_id.clone() else {
             return;
         };
@@ -1120,7 +1161,12 @@ impl LearningsView {
         });
     }
 
-    fn delete_confirmed(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn delete_confirmed(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.pending_ids.contains(&id) || !self.connected {
             return;
         }

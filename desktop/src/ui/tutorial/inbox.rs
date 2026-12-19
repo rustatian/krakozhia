@@ -178,7 +178,7 @@ fn project_workspace_tutorials(
 
 /// Interactive Learn the PR tutorials inbox bound to live `WorkspaceStore` state with gRPC fallback.
 pub struct TutorialsInboxView {
-    pub(super) project_filter: String,
+    pub(crate) project_filter: String,
     project_filter_input: Entity<InputState>,
     pub(super) status_filter: TutorialStatusFilter,
     pub(super) tutorials: Vec<TutorialSummaryItem>,

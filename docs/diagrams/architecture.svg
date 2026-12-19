@@ -82,7 +82,7 @@
   <rect x="40" y="428" width="94" height="18" rx="4" fill="#e4f1ef" stroke="#8fc4be" stroke-width="0.9"/>
   <text x="87" y="440.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#185c56">Desktop</text>
   <text x="142" y="440.5" class="mono code">krakozhia-desktop (macOS)</text>
-  <text x="42" y="459" class="sans muted">GPUI dashboard, reviews, Cmd+K, WatchWorkspace</text>
+  <text x="42" y="459" class="sans muted">GPUI dashboard, reviews, tutorials, KB, ops, Cmd+K</text>
 
   <!-- Card 1C: HTMX + Pierre Web UI -->
   <rect x="28" y="486" width="314" height="106" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>

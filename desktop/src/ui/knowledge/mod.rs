@@ -826,3 +826,6 @@ mod tests {
         assert_eq!(record_kind_label(&KnowledgeRecordKind::Doc), "doc");
     }
 }
+
+#[cfg(test)]
+mod workbench_tests;

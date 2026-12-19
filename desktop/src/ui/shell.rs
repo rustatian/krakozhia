@@ -13,7 +13,7 @@ use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::notification::NotificationType;
-use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex};
 
 use crate::api::{ConnectionConfig, ConnectionState, GrpcClient, ServerMeta, normalize_grpc_url};
 use crate::pb;
@@ -26,19 +26,22 @@ use crate::theme::{
 };
 
 use super::actions::{
-    CycleTheme, NavigateBack, NavigateForward, NavigateHome, NavigateJobs, NavigateLearnings,
-    NavigateResources, NavigateReviews, NavigateTutorials, OpenCommandSearch, OpenSettings,
-    QuitApp, SHELL_CONTEXT, ToggleRail,
+    CycleTheme, NavigateBack, NavigateForward, NavigateHome, NavigateInstructions, NavigateJobs,
+    NavigateLearnings, NavigatePrompts, NavigateResources, NavigateReviews, NavigateTutorials,
+    OpenCommandSearch, OpenSettings, QuitApp, SHELL_CONTEXT, ToggleRail,
 };
 use super::command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
-use super::dashboard::{
-    DashboardHandlers, DashboardProps, render_dashboard, render_project_overview,
+use super::dashboard::{DashboardHandlers, DashboardProps, render_dashboard};
+use super::knowledge::{
+    DocumentView, DocumentViewEvent, InstructionsView, JobsView, JobsViewEvent, LearningsView,
+    LearningsViewEvent, NoteView, NoteViewEvent, ProjectDetailEvent, ProjectDetailView,
+    ProjectFilterTarget, PromptsView, PromptsViewEvent, ResourcesView, ResourcesViewEvent,
 };
 use super::push_toast;
 use super::rail::{NavigateHandler, RailHandlers, RailProps, ToggleHandler, render_rail};
 use super::review::{
     ReviewDetailEvent, ReviewDetailView, ReviewsInboxEvent, ReviewsInboxView,
-    parse_review_notification_tag,
+    parse_review_notification_tag, valid_http_url,
 };
 use super::settings_view::{SettingsEvent, SettingsView};
 use super::status_bar::{ReviewBarMetrics, StatusBarHandlers, StatusBarProps, render_status_bar};
@@ -87,6 +90,17 @@ pub struct AppShell {
     pub(crate) tutorials_inbox: Entity<TutorialsInboxView>,
     pub(crate) tutorial_detail: Option<Entity<TutorialDetailView>>,
     tutorial_detail_sub: Option<Subscription>,
+    pub(crate) project_detail: Option<Entity<ProjectDetailView>>,
+    project_detail_sub: Option<Subscription>,
+    pub(crate) document_view: Option<Entity<DocumentView>>,
+    document_view_sub: Option<Subscription>,
+    pub(crate) note_view: Option<Entity<NoteView>>,
+    note_view_sub: Option<Subscription>,
+    pub(crate) instructions_view: Entity<InstructionsView>,
+    pub(crate) prompts_view: Entity<PromptsView>,
+    pub(crate) jobs_view: Entity<JobsView>,
+    pub(crate) learnings_view: Entity<LearningsView>,
+    pub(crate) resources_view: Entity<ResourcesView>,
     window_handle: gpui::AnyWindowHandle,
     search_open: bool,
     pub(crate) focus_handle: FocusHandle,
@@ -99,64 +113,40 @@ impl Focusable for AppShell {
     }
 }
 
-fn phase_placeholder(
-    title: &str,
-    subtitle: &str,
-    detail: &str,
-    phase_note: &str,
-    palette: GruvboxPalette,
-) -> AnyElement {
-    v_flex()
-        .w_full()
-        .max_w(px(820.))
-        .p(px(20.))
-        .rounded(px(10.))
-        .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
-        .gap(px(10.))
-        .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.fg)
-                        .child(title.to_string()),
-                )
-                .child(
-                    div()
-                        .px(px(8.))
-                        .py(px(2.))
-                        .rounded(px(999.))
-                        .bg(palette.info_bg)
-                        .border_1()
-                        .border_color(palette.info_border)
-                        .text_xs()
-                        .text_color(palette.info)
-                        .child(phase_note.to_string()),
-                ),
-        )
-        .child(
-            div()
-                .text_sm()
-                .text_color(palette.fg_muted)
-                .child(subtitle.to_string()),
-        )
-        .child(
-            div()
-                .p(px(10.))
-                .rounded(px(6.))
-                .bg(palette.surface_2)
-                .border_1()
-                .border_color(palette.border)
-                .text_xs()
-                .text_color(palette.fg)
-                .child(detail.to_string()),
-        )
-        .into_any_element()
+struct WindowBoundViews {
+    review_detail: Option<Entity<ReviewDetailView>>,
+    tutorial_detail: Option<Entity<TutorialDetailView>>,
+    instructions: Entity<InstructionsView>,
+    learnings: Entity<LearningsView>,
+    resources: Entity<ResourcesView>,
+}
+
+fn reset_window_bound_views(
+    views: WindowBoundViews,
+    connected: bool,
+    clear_filters: bool,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    if let Some(detail) = views.review_detail {
+        detail.update(cx, |view, cx| {
+            view.reset_for_connection(connected, window, cx)
+        });
+    }
+    if let Some(detail) = views.tutorial_detail {
+        detail.update(cx, |view, cx| {
+            view.reset_for_connection(connected, window, cx)
+        });
+    }
+    views.instructions.update(cx, |view, cx| {
+        view.reset_for_connection(connected, window, cx);
+    });
+    views.learnings.update(cx, |view, cx| {
+        view.reset_for_connection(connected, clear_filters, window, cx);
+    });
+    views.resources.update(cx, |view, cx| {
+        view.reset_for_connection(connected, clear_filters, window, cx);
+    });
 }
 
 impl AppShell {
@@ -179,6 +169,11 @@ impl AppShell {
         let command_search = cx.new(|cx| CommandSearch::new(window, cx));
         let reviews_inbox = cx.new(|cx| ReviewsInboxView::new(false, window, cx));
         let tutorials_inbox = cx.new(|cx| TutorialsInboxView::new(false, window, cx));
+        let instructions_view = cx.new(|cx| InstructionsView::new(false, window, cx));
+        let prompts_view = cx.new(|cx| PromptsView::new(false, window, cx));
+        let jobs_view = cx.new(|cx| JobsView::new(false, cx));
+        let learnings_view = cx.new(|cx| LearningsView::new(false, window, cx));
+        let resources_view = cx.new(|cx| ResourcesView::new(false, window, cx));
 
         let settings_sub = cx.subscribe_in(
             &settings_view,
@@ -208,7 +203,7 @@ impl AppShell {
                 }
                 CommandSearchEvent::OpenExternalUrl(external_url) => {
                     this.close_command_search(window, cx);
-                    cx.open_url(external_url);
+                    this.open_safe_external_url(external_url, window, cx);
                 }
                 CommandSearchEvent::RunAction(action) => {
                     this.close_command_search(window, cx);
@@ -239,6 +234,49 @@ impl AppShell {
             |this, _, event: &TutorialsInboxEvent, window, cx| match event {
                 TutorialsInboxEvent::OpenTutorial { id } => {
                     this.navigate(AppRoute::TutorialDetail { id: id.clone() }, window, cx);
+                }
+            },
+        );
+
+        let prompts_sub = cx.subscribe_in(
+            &prompts_view,
+            window,
+            |this, _, event: &PromptsViewEvent, window, cx| match event {
+                PromptsViewEvent::OpenInstructions => {
+                    this.navigate(AppRoute::Instructions, window, cx);
+                }
+            },
+        );
+
+        let jobs_sub = cx.subscribe_in(
+            &jobs_view,
+            window,
+            |this, _, event: &JobsViewEvent, window, cx| match event {
+                JobsViewEvent::Navigate(route) => {
+                    this.navigate(route.clone(), window, cx);
+                }
+            },
+        );
+
+        let learnings_sub = cx.subscribe_in(
+            &learnings_view,
+            window,
+            |this, _, event: &LearningsViewEvent, window, cx| match event {
+                LearningsViewEvent::Navigate(route) => {
+                    this.navigate(route.clone(), window, cx);
+                }
+            },
+        );
+
+        let resources_sub = cx.subscribe_in(
+            &resources_view,
+            window,
+            |this, _, event: &ResourcesViewEvent, window, cx| match event {
+                ResourcesViewEvent::Navigate(route) => {
+                    this.navigate(route.clone(), window, cx);
+                }
+                ResourcesViewEvent::OpenExternalUrl(external_url) => {
+                    this.open_safe_external_url(external_url, window, cx);
                 }
             },
         );
@@ -300,6 +338,17 @@ impl AppShell {
             tutorials_inbox,
             tutorial_detail: None,
             tutorial_detail_sub: None,
+            project_detail: None,
+            project_detail_sub: None,
+            document_view: None,
+            document_view_sub: None,
+            note_view: None,
+            note_view_sub: None,
+            instructions_view,
+            prompts_view,
+            jobs_view,
+            learnings_view,
+            resources_view,
             window_handle: window.window_handle(),
             search_open: false,
             focus_handle: cx.focus_handle(),
@@ -309,6 +358,10 @@ impl AppShell {
                 search_sub,
                 reviews_sub,
                 tutorials_sub,
+                prompts_sub,
+                jobs_sub,
+                learnings_sub,
+                resources_sub,
                 appearance_sub,
             ],
         };
@@ -422,24 +475,20 @@ impl AppShell {
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
         let endpoint_changed = prev_grpc_url.trim() != cfg.grpc_url.trim();
-        self.reviews_inbox.update(cx, |inbox, cx| {
-            if endpoint_changed {
-                inbox.clear_project_filter(window, cx);
-            }
-            inbox.reset_for_connection(true, cx);
-        });
-        self.tutorials_inbox.update(cx, |inbox, cx| {
-            if endpoint_changed {
-                inbox.clear_project_filter(window, cx);
-            }
-            inbox.reset_for_connection(true, cx);
-        });
-        if let Some(detail) = &self.review_detail {
-            detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
+        if endpoint_changed {
+            self.reviews_inbox
+                .update(cx, |inbox, cx| inbox.clear_project_filter(window, cx));
+            self.tutorials_inbox
+                .update(cx, |inbox, cx| inbox.clear_project_filter(window, cx));
         }
-        if let Some(detail) = &self.tutorial_detail {
-            detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
-        }
+        self.reset_persistent_non_window_views(true, endpoint_changed, cx);
+        reset_window_bound_views(
+            self.window_bound_views(),
+            true,
+            endpoint_changed,
+            window,
+            cx,
+        );
         self.workspace_store
             .update(cx, |store, cx| store.connect(cx));
         self.settings_view.update(cx, |sv, cx| {
@@ -458,17 +507,58 @@ impl AppShell {
         self.connection_state = ConnectionState::Disconnected;
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
-        self.reviews_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
-        self.tutorials_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
-        if let Some(detail) = &self.review_detail {
-            detail.update(cx, |view, cx| view.reset_for_connection(false, window, cx));
-        }
-        if let Some(detail) = &self.tutorial_detail {
-            detail.update(cx, |view, cx| view.reset_for_connection(false, window, cx));
-        }
+        self.reset_persistent_non_window_views(false, false, cx);
+        reset_window_bound_views(self.window_bound_views(), false, false, window, cx);
         cx.notify();
+    }
+
+    fn window_bound_views(&self) -> WindowBoundViews {
+        WindowBoundViews {
+            review_detail: self.review_detail.clone(),
+            tutorial_detail: self.tutorial_detail.clone(),
+            instructions: self.instructions_view.clone(),
+            learnings: self.learnings_view.clone(),
+            resources: self.resources_view.clone(),
+        }
+    }
+
+    fn reset_persistent_non_window_views(
+        &self,
+        connected: bool,
+        clear_filters: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.reviews_inbox
+            .update(cx, |inbox, cx| inbox.reset_for_connection(connected, cx));
+        self.tutorials_inbox
+            .update(cx, |inbox, cx| inbox.reset_for_connection(connected, cx));
+        self.prompts_view
+            .update(cx, |view, cx| view.reset_for_connection(connected, cx));
+        self.jobs_view.update(cx, |view, cx| {
+            view.reset_for_connection(connected, clear_filters, cx);
+        });
+        if let Some(detail) = &self.project_detail {
+            detail.update(cx, |view, cx| view.reset_for_connection(connected, cx));
+        }
+        if let Some(doc) = &self.document_view {
+            doc.update(cx, |view, cx| view.reset_for_connection(connected, cx));
+        }
+        if let Some(note) = &self.note_view {
+            note.update(cx, |view, cx| view.reset_for_connection(connected, cx));
+        }
+    }
+
+    fn open_safe_external_url(&self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(safe) = valid_http_url(raw_url) {
+            cx.open_url(&safe);
+        } else {
+            push_toast(
+                window,
+                NotificationType::Warning,
+                "Blocked unsafe external URL",
+                cx,
+            );
+        }
     }
 
     fn has_configured_client(&self) -> bool {
@@ -555,6 +645,142 @@ impl AppShell {
         self.tutorial_detail_sub = Some(sub);
     }
 
+    fn ensure_project_detail(
+        &mut self,
+        project_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_project = self
+            .project_detail
+            .as_ref()
+            .is_some_and(|v| v.read(cx).project_name() == project_name);
+        if same_project {
+            return;
+        }
+        let connected = self.has_configured_client();
+        let name = project_name.to_string();
+        let detail = cx.new(|cx| ProjectDetailView::new(name, connected, cx));
+        let sub = cx.subscribe_in(
+            &detail,
+            window,
+            |this, _, event: &ProjectDetailEvent, window, cx| match event {
+                ProjectDetailEvent::Navigate(next) => {
+                    this.navigate(next.clone(), window, cx);
+                }
+                ProjectDetailEvent::OpenFiltered { target, project } => {
+                    this.open_filtered_for_project(*target, project.clone(), window, cx);
+                }
+            },
+        );
+        self.project_detail = Some(detail);
+        self.project_detail_sub = Some(sub);
+    }
+
+    fn ensure_document_view(
+        &mut self,
+        document_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_doc = self
+            .document_view
+            .as_ref()
+            .is_some_and(|v| v.read(cx).document_id() == document_id);
+        if same_doc {
+            return;
+        }
+        let connected = self.has_configured_client();
+        let id = document_id.to_string();
+        let view = cx.new(|cx| DocumentView::new(id, connected, cx));
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &DocumentViewEvent, window, cx| match event {
+                DocumentViewEvent::Navigate(next) => {
+                    this.navigate(next.clone(), window, cx);
+                }
+                DocumentViewEvent::OpenExternalUrl(external_url) => {
+                    this.open_safe_external_url(external_url, window, cx);
+                }
+            },
+        );
+        self.document_view = Some(view);
+        self.document_view_sub = Some(sub);
+    }
+
+    fn ensure_note_view(&mut self, note_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let same_note = self
+            .note_view
+            .as_ref()
+            .is_some_and(|v| v.read(cx).note_id() == note_id);
+        if same_note {
+            return;
+        }
+        let connected = self.has_configured_client();
+        let id = note_id.to_string();
+        let view = cx.new(|cx| NoteView::new(id, connected, cx));
+        let sub = cx.subscribe_in(
+            &view,
+            window,
+            |this, _, event: &NoteViewEvent, window, cx| match event {
+                NoteViewEvent::Navigate(next) => {
+                    this.navigate(next.clone(), window, cx);
+                }
+                NoteViewEvent::OpenExternalUrl(external_url) => {
+                    this.open_safe_external_url(external_url, window, cx);
+                }
+            },
+        );
+        self.note_view = Some(view);
+        self.note_view_sub = Some(sub);
+    }
+
+    fn open_filtered_for_project(
+        &mut self,
+        target: ProjectFilterTarget,
+        project: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_leave_unsaved_then(window, cx, move |this, window, cx| {
+            let project_name = project.clone();
+            let route = match target {
+                ProjectFilterTarget::Reviews => {
+                    this.reviews_inbox.update(cx, |inbox, cx| {
+                        inbox.set_project_filter_with_input(project_name, window, cx);
+                    });
+                    AppRoute::Reviews
+                }
+                ProjectFilterTarget::Tutorials => {
+                    this.tutorials_inbox.update(cx, |inbox, cx| {
+                        inbox.set_project_filter_with_input(project_name, window, cx);
+                    });
+                    AppRoute::Tutorials
+                }
+                ProjectFilterTarget::Learnings => {
+                    this.learnings_view.update(cx, |view, cx| {
+                        view.set_project_filter(project_name, window, cx);
+                    });
+                    AppRoute::Learnings
+                }
+                ProjectFilterTarget::Resources => {
+                    this.resources_view.update(cx, |view, cx| {
+                        view.set_project_filter(project_name, window, cx);
+                    });
+                    AppRoute::Resources
+                }
+                ProjectFilterTarget::Jobs => {
+                    this.jobs_view.update(cx, |view, cx| {
+                        view.set_project_filter(project_name, cx);
+                    });
+                    AppRoute::Jobs
+                }
+            };
+            this.apply_navigation(route, NavTransition::Record, window, cx)
+        });
+    }
+
     fn navigate_to_review_with_jump(
         &mut self,
         review_id: String,
@@ -634,6 +860,24 @@ impl AppShell {
                 Some(DraftPrompt {
                     title: "Discard unsent tutorial drafts?",
                     description: "Leaving this tutorial discards unsent question or reply drafts.",
+                })
+            }
+            AppRoute::Instructions if self.instructions_view.read(cx).has_unsaved_edits(cx) => {
+                Some(DraftPrompt {
+                    title: "Discard unsaved AGENTS.md edits?",
+                    description: "Leaving global instructions discards your unsaved AGENTS.md edits.",
+                })
+            }
+            AppRoute::Learnings if self.learnings_view.read(cx).has_unsaved_drafts(cx) => {
+                Some(DraftPrompt {
+                    title: "Discard unsaved learning draft?",
+                    description: "Leaving learnings discards your unsaved form or AI merge draft.",
+                })
+            }
+            AppRoute::Resources if self.resources_view.read(cx).has_unsaved_drafts(cx) => {
+                Some(DraftPrompt {
+                    title: "Discard unsaved resource draft?",
+                    description: "Leaving curated resources discards your unsaved resource form draft.",
                 })
             }
             _ => None,
@@ -725,54 +969,87 @@ impl AppShell {
         if transition == NavTransition::Record && self.route != route {
             self.nav_history.push(self.route.clone());
         }
-        let leaving_detail = self.route != route
-            && ((matches!(self.route, AppRoute::ReviewDetail { .. })
-                && self.review_detail.is_some())
-                || (matches!(self.route, AppRoute::TutorialDetail { .. })
-                    && self.tutorial_detail.is_some()));
+        let leaving_route = self.route != route;
         self.close_command_search(window, cx);
-        let closed_dialogs = leaving_detail && window.has_active_dialog(cx);
+        let closed_dialogs = leaving_route && window.has_active_dialog(cx);
         if closed_dialogs {
             window.close_all_dialogs(cx);
         }
+        if leaving_route
+            && matches!(self.route, AppRoute::Instructions)
+            && self.instructions_view.read(cx).has_unsaved_edits(cx)
+        {
+            self.instructions_view
+                .update(cx, |view, cx| view.reset_draft(window, cx));
+        }
+
+        if !matches!(route, AppRoute::ReviewDetail { .. }) {
+            self.review_detail_sub = None;
+            self.review_detail = None;
+        }
+        if !matches!(route, AppRoute::TutorialDetail { .. }) {
+            self.tutorial_detail_sub = None;
+            self.tutorial_detail = None;
+        }
+        if !matches!(route, AppRoute::Project { .. }) {
+            self.project_detail_sub = None;
+            self.project_detail = None;
+        }
+        if !matches!(route, AppRoute::Document { .. }) {
+            self.document_view_sub = None;
+            self.document_view = None;
+        }
+        if !matches!(route, AppRoute::Note { .. }) {
+            self.note_view_sub = None;
+            self.note_view = None;
+        }
+
+        let is_instructions = matches!(route, AppRoute::Instructions);
+        let is_prompts = matches!(route, AppRoute::Prompts);
+        let is_jobs = matches!(route, AppRoute::Jobs);
+        let is_learnings = matches!(route, AppRoute::Learnings);
+        let is_resources = matches!(route, AppRoute::Resources);
+        self.instructions_view
+            .update(cx, |view, cx| view.set_active(is_instructions, window, cx));
+        self.prompts_view
+            .update(cx, |view, cx| view.set_active(is_prompts, cx));
+        self.jobs_view
+            .update(cx, |view, cx| view.set_active(is_jobs, cx));
+        self.learnings_view
+            .update(cx, |view, cx| view.set_active(is_learnings, cx));
+        self.resources_view
+            .update(cx, |view, cx| view.set_active(is_resources, cx));
+
         let connected = self.has_configured_client();
         match &route {
             AppRoute::ReviewDetail { id } => {
-                self.tutorial_detail_sub = None;
-                self.tutorial_detail = None;
                 self.ensure_review_detail(id, window, cx);
             }
             AppRoute::Reviews => {
-                self.review_detail_sub = None;
-                self.review_detail = None;
-                self.tutorial_detail_sub = None;
-                self.tutorial_detail = None;
                 self.reviews_inbox.update(cx, |inbox, cx| {
                     inbox.set_connected(connected, cx);
                     inbox.reload(cx);
                 });
             }
             AppRoute::TutorialDetail { id } => {
-                self.review_detail_sub = None;
-                self.review_detail = None;
                 self.ensure_tutorial_detail(id, window, cx);
             }
             AppRoute::Tutorials => {
-                self.review_detail_sub = None;
-                self.review_detail = None;
-                self.tutorial_detail_sub = None;
-                self.tutorial_detail = None;
                 self.tutorials_inbox.update(cx, |inbox, cx| {
                     inbox.set_connected(connected, cx);
                     inbox.refresh_active_view(cx);
                 });
             }
-            _ => {
-                self.review_detail_sub = None;
-                self.review_detail = None;
-                self.tutorial_detail_sub = None;
-                self.tutorial_detail = None;
+            AppRoute::Project { name } => {
+                self.ensure_project_detail(name, window, cx);
             }
+            AppRoute::Document { id } => {
+                self.ensure_document_view(id, window, cx);
+            }
+            AppRoute::Note { id } => {
+                self.ensure_note_view(id, window, cx);
+            }
+            _ => {}
         }
         self.route = route;
         self.focus_active_view(window, cx);
@@ -846,6 +1123,25 @@ impl AppShell {
         if let Some(detail) = &self.tutorial_detail {
             detail.update(cx, |view, cx| view.disconnect_for_connection(cx));
         }
+        if let Some(detail) = &self.project_detail {
+            detail.update(cx, |view, cx| view.disconnect_for_connection(cx));
+        }
+        if let Some(doc) = &self.document_view {
+            doc.update(cx, |view, cx| view.disconnect_for_connection(cx));
+        }
+        if let Some(note) = &self.note_view {
+            note.update(cx, |view, cx| view.disconnect_for_connection(cx));
+        }
+        self.instructions_view
+            .update(cx, |view, cx| view.disconnect_for_connection(cx));
+        self.prompts_view
+            .update(cx, |view, cx| view.disconnect_for_connection(cx));
+        self.jobs_view
+            .update(cx, |view, cx| view.disconnect_for_connection(cx));
+        self.learnings_view
+            .update(cx, |view, cx| view.disconnect_for_connection(cx));
+        self.resources_view
+            .update(cx, |view, cx| view.disconnect_for_connection(cx));
     }
 
     /// Configures `GrpcClient`, runs `OpsService.GetMeta`, and starts `WorkspaceService.WatchWorkspace`.
@@ -861,41 +1157,25 @@ impl AppShell {
             return false;
         }
         self.connection_state = ConnectionState::Connecting;
-        self.reviews_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(true, cx));
-        self.tutorials_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(true, cx));
-        if self.review_detail.is_some() || self.tutorial_detail.is_some() {
-            struct ActiveDetailViews {
-                review: Option<Entity<ReviewDetailView>>,
-                tutorial: Option<Entity<TutorialDetailView>>,
-            }
+        self.reset_persistent_non_window_views(true, false, cx);
 
-            let window_handle = self.window_handle;
-            let shell_weak = cx.entity().downgrade();
-            cx.defer(move |cx| {
-                let connected = shell_weak
-                    .read_with(cx, |s, _| s.has_configured_client())
-                    .unwrap_or(false);
-                if !connected {
-                    return;
-                }
-                let Ok(details) = shell_weak.read_with(cx, |s, _| ActiveDetailViews {
-                    review: s.review_detail.clone(),
-                    tutorial: s.tutorial_detail.clone(),
-                }) else {
-                    return;
-                };
-                let _ = window_handle.update(cx, |_, window, cx| {
-                    if let Some(detail) = details.review {
-                        detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
-                    }
-                    if let Some(detail) = details.tutorial {
-                        detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
-                    }
-                });
+        let window_handle = self.window_handle;
+        let shell_weak = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let connected = shell_weak
+                .read_with(cx, |s, _| s.has_configured_client())
+                .unwrap_or(false);
+            if !connected {
+                return;
+            }
+            let Ok(views) = shell_weak.read_with(cx, |s, _| s.window_bound_views()) else {
+                return;
+            };
+            let _ = window_handle.update(cx, |_, window, cx| {
+                reset_window_bound_views(views, true, false, window, cx);
             });
-        }
+        });
+
         self.refresh_meta(cx);
         self.workspace_store
             .update(cx, |store, cx| store.connect(cx));
@@ -925,14 +1205,49 @@ impl AppShell {
                         Ok(meta) => {
                             this.connection_state = ConnectionState::Connected(Box::new(meta));
                             this.meta_task = None;
-                            if matches!(this.route, AppRoute::Reviews) {
-                                this.reviews_inbox.update(cx, |inbox, cx| {
-                                    inbox.reload_if_needed_on_recovery(cx);
-                                });
-                            } else if matches!(this.route, AppRoute::Tutorials) {
-                                this.tutorials_inbox.update(cx, |inbox, cx| {
-                                    inbox.reload_if_needed_on_recovery(cx);
-                                });
+                            match &this.route {
+                                AppRoute::Reviews => {
+                                    this.reviews_inbox.update(cx, |inbox, cx| {
+                                        inbox.reload_if_needed_on_recovery(cx);
+                                    });
+                                }
+                                AppRoute::Tutorials => {
+                                    this.tutorials_inbox.update(cx, |inbox, cx| {
+                                        inbox.reload_if_needed_on_recovery(cx);
+                                    });
+                                }
+                                AppRoute::Prompts => {
+                                    this.prompts_view.update(cx, |view, cx| {
+                                        view.reload_if_needed_on_recovery(cx);
+                                    });
+                                }
+                                AppRoute::Jobs => {
+                                    this.jobs_view.update(cx, |view, cx| {
+                                        view.reload_if_needed_on_recovery(cx);
+                                    });
+                                }
+                                AppRoute::Learnings => {
+                                    this.learnings_view.update(cx, |view, cx| {
+                                        view.reload_if_needed_on_recovery(cx);
+                                    });
+                                }
+                                AppRoute::Resources => {
+                                    this.resources_view.update(cx, |view, cx| {
+                                        view.reload_if_needed_on_recovery(cx);
+                                    });
+                                }
+                                AppRoute::Instructions => {
+                                    let window_handle = this.window_handle;
+                                    let instructions = this.instructions_view.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = window_handle.update(cx, |_, window, cx| {
+                                            instructions.update(cx, |view, cx| {
+                                                view.reload_if_needed_on_recovery(window, cx);
+                                            });
+                                        });
+                                    });
+                                }
+                                _ => {}
                             }
                         }
                         Err(err) if err.is_retryable() => {
@@ -1181,7 +1496,7 @@ impl AppShell {
         }));
     }
 
-    fn detail_title<'a>(
+    pub(crate) fn detail_title<'a>(
         &'a self,
         workspace: &'a WorkspaceState,
         cx: &'a gpui::App,
@@ -1197,6 +1512,14 @@ impl AppShell {
                 .as_ref()
                 .and_then(|detail| detail.read(cx).tutorial_title())
                 .or_else(|| workspace.tutorial_title(id)),
+            AppRoute::Document { .. } => self
+                .document_view
+                .as_ref()
+                .and_then(|view| view.read(cx).document_title()),
+            AppRoute::Note { .. } => self
+                .note_view
+                .as_ref()
+                .and_then(|view| view.read(cx).note_name()),
             _ => None,
         }
     }
@@ -1255,9 +1578,9 @@ impl AppShell {
     }
 
     fn render_content(&self, palette: GruvboxPalette, cx: &mut Context<Self>) -> AnyElement {
-        let shell_weak = cx.entity().downgrade();
         match &self.route {
             AppRoute::Home => {
+                let shell_weak = cx.entity().downgrade();
                 let shell_nav = shell_weak.clone();
                 let shell_search = shell_weak.clone();
                 let shell_triage = shell_weak;
@@ -1292,107 +1615,33 @@ impl AppShell {
                 )
             }
             AppRoute::Settings => self.settings_view.clone().into_any_element(),
-            AppRoute::Project { name } => {
-                let workspace = &self.workspace_store.read(cx).state;
-                render_project_overview(
-                    name,
-                    workspace,
-                    current_epoch_secs(),
-                    palette,
-                    Rc::new(move |route, window, cx| {
-                        let _ = shell_weak.update(cx, |this, cx| {
-                            this.navigate(route, window, cx);
-                        });
-                    }),
-                )
-            }
+            AppRoute::Project { .. } => self.project_detail.as_ref().map_or_else(
+                || div().into_any_element(),
+                |v| v.clone().into_any_element(),
+            ),
             AppRoute::Reviews => self.reviews_inbox.clone().into_any_element(),
-            AppRoute::ReviewDetail { id } => {
-                if let Some(detail) = &self.review_detail {
-                    detail.clone().into_any_element()
-                } else {
-                    phase_placeholder(
-                        &format!("Review {id}"),
-                        "Loading review workbench...",
-                        &format!("Target review ID: {id}"),
-                        "Loading",
-                        palette,
-                    )
-                }
-            }
+            AppRoute::ReviewDetail { .. } => self.review_detail.as_ref().map_or_else(
+                || div().into_any_element(),
+                |v| v.clone().into_any_element(),
+            ),
             AppRoute::Tutorials => self.tutorials_inbox.clone().into_any_element(),
-            AppRoute::TutorialDetail { id } => {
-                if let Some(detail) = &self.tutorial_detail {
-                    detail.clone().into_any_element()
-                } else {
-                    phase_placeholder(
-                        &format!("Tutorial {id}"),
-                        "Loading tutorial workbench...",
-                        &format!("Target tutorial ID: {id}"),
-                        "Loading",
-                        palette,
-                    )
-                }
-            }
-            AppRoute::Document { id } => phase_placeholder(
-                &format!("Document: {id}"),
-                "Revisioned Markdown viewer with Merman diagrams and linked records.",
-                &format!("Target document ID: {id}"),
-                "Phase 6",
-                palette,
+            AppRoute::TutorialDetail { .. } => self.tutorial_detail.as_ref().map_or_else(
+                || div().into_any_element(),
+                |v| v.clone().into_any_element(),
             ),
-            AppRoute::Note { id } => phase_placeholder(
-                &format!("Note: {id}"),
-                "Memory note details and graph links.",
-                &format!("Target note ID: {id}"),
-                "Phase 6",
-                palette,
+            AppRoute::Document { .. } => self.document_view.as_ref().map_or_else(
+                || div().into_any_element(),
+                |v| v.clone().into_any_element(),
             ),
-            AppRoute::Learnings => phase_placeholder(
-                "Learnings",
-                "Candidate curation, similarity overlap review, and AI consolidation.",
-                "Use Cmd+K to jump straight to any learning.",
-                "Phase 6",
-                palette,
+            AppRoute::Note { .. } => self.note_view.as_ref().map_or_else(
+                || div().into_any_element(),
+                |v| v.clone().into_any_element(),
             ),
-            AppRoute::Resources => phase_placeholder(
-                "Curated Resources",
-                "Saved external articles, documentation links, and topic filters.",
-                "Filter and browse curated engineering references.",
-                "Phase 6",
-                palette,
-            ),
-            AppRoute::Instructions => phase_placeholder(
-                "Global Instructions",
-                "Revisioned system guidelines rendered and edited directly over gRPC.",
-                "Supports rendered, raw, and editing modes.",
-                "Phase 6",
-                palette,
-            ),
-            AppRoute::Prompts => phase_placeholder(
-                "Prompts",
-                "Base review audit prompt templates and bundled agent skills.",
-                "Read via OpsService.GetPrompts.",
-                "Phase 6",
-                palette,
-            ),
-            AppRoute::Jobs => {
-                let jobs = &self.workspace_store.read(cx).state.jobs;
-                phase_placeholder(
-                    "Enrichment Jobs",
-                    "Live streaming WorkspaceService.WatchWorkspace queue counters.",
-                    &format!(
-                        "Live counts: Pending: {}, Running: {}, Done: {}, Failed: {} ({} active)",
-                        jobs.pending,
-                        jobs.running,
-                        jobs.done,
-                        jobs.failed,
-                        jobs.pending + jobs.running,
-                    ),
-                    "Phase 6",
-                    palette,
-                )
-            }
+            AppRoute::Learnings => self.learnings_view.clone().into_any_element(),
+            AppRoute::Resources => self.resources_view.clone().into_any_element(),
+            AppRoute::Instructions => self.instructions_view.clone().into_any_element(),
+            AppRoute::Prompts => self.prompts_view.clone().into_any_element(),
+            AppRoute::Jobs => self.jobs_view.clone().into_any_element(),
         }
     }
 }
@@ -1529,23 +1778,20 @@ impl Render for AppShell {
 
         let content = self.render_content(palette, cx);
         let workspace_body = match &self.route {
-            AppRoute::Reviews
-            | AppRoute::ReviewDetail { .. }
-            | AppRoute::Tutorials
-            | AppRoute::TutorialDetail { .. } => div()
-                .id("krakozhia-workspace-fixed")
-                .flex_1()
-                .h_full()
-                .min_h_0()
-                .overflow_hidden()
-                .child(content)
-                .into_any_element(),
-            _ => div()
+            AppRoute::Home | AppRoute::Settings => div()
                 .id("krakozhia-workspace-scroll")
                 .flex_1()
                 .h_full()
                 .overflow_y_scroll()
                 .p(px(24.))
+                .child(content)
+                .into_any_element(),
+            _ => div()
+                .id("krakozhia-workspace-fixed")
+                .flex_1()
+                .h_full()
+                .min_h_0()
+                .overflow_hidden()
                 .child(content)
                 .into_any_element(),
         };
@@ -1586,6 +1832,12 @@ impl Render for AppShell {
             }))
             .on_action(cx.listener(|this, _: &NavigateResources, window, cx| {
                 this.navigate(AppRoute::Resources, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateInstructions, window, cx| {
+                this.navigate(AppRoute::Instructions, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigatePrompts, window, cx| {
+                this.navigate(AppRoute::Prompts, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NavigateJobs, window, cx| {
                 this.navigate(AppRoute::Jobs, window, cx);

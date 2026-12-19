@@ -53,12 +53,12 @@ fn latest_doc_activity_seq(state: &WorkspaceState, document_id: &str) -> u64 {
 /// Revisioned Markdown document viewer with `merman` diagrams and graph/semantic links.
 pub struct DocumentView {
     document_id: String,
-    selected_revision: i32,
-    detail: Option<DocumentItem>,
-    links: Vec<RecordLinkItem>,
-    related: RelatedRecordsResult,
-    loading: bool,
-    error: Option<String>,
+    pub(crate) selected_revision: i32,
+    pub(crate) detail: Option<DocumentItem>,
+    pub(crate) links: Vec<RecordLinkItem>,
+    pub(crate) related: RelatedRecordsResult,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
     connected: bool,
     load_generation: u64,
     connection_generation: u64,
@@ -152,7 +152,7 @@ impl DocumentView {
         cx.notify();
     }
 
-    fn select_revision(&mut self, revision: i32, cx: &mut Context<Self>) {
+    pub(crate) fn select_revision(&mut self, revision: i32, cx: &mut Context<Self>) {
         if self.selected_revision == revision
             || self
                 .detail
@@ -245,7 +245,7 @@ impl DocumentView {
         }
     }
 
-    fn navigate(&self, route: AppRoute, cx: &mut Context<Self>) {
+    pub(crate) fn navigate(&self, route: AppRoute, cx: &mut Context<Self>) {
         cx.emit(DocumentViewEvent::Navigate(route));
     }
 
@@ -309,6 +309,7 @@ impl gpui::Render for DocumentView {
                 body = body.child(
                     h_flex()
                         .id("doc-historical-banner")
+                        .debug_selector(|| "doc-historical-banner".to_string())
                         .items_center()
                         .justify_between()
                         .gap(px(10.))

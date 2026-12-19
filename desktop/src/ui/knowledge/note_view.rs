@@ -48,11 +48,11 @@ fn latest_note_activity_seq(state: &WorkspaceState, note_id: &str) -> u64 {
 /// Memory note Markdown viewer with live update sync and graph links.
 pub struct NoteView {
     note_id: String,
-    note: Option<NoteItem>,
-    links: Vec<RecordLinkItem>,
-    related: RelatedRecordsResult,
-    loading: bool,
-    error: Option<String>,
+    pub(crate) note: Option<NoteItem>,
+    pub(crate) links: Vec<RecordLinkItem>,
+    pub(crate) related: RelatedRecordsResult,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
     connected: bool,
     load_generation: u64,
     connection_generation: u64,
@@ -209,7 +209,7 @@ impl NoteView {
         self.reload(false, cx);
     }
 
-    fn navigate(&self, route: AppRoute, cx: &mut Context<Self>) {
+    pub(crate) fn navigate(&self, route: AppRoute, cx: &mut Context<Self>) {
         cx.emit(NoteViewEvent::Navigate(route));
     }
 

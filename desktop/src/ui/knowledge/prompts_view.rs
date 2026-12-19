@@ -29,14 +29,15 @@ impl EventEmitter<PromptsViewEvent> for PromptsView {}
 
 /// Read-only inspector for base reviewer prompt templates and bundled agent skills.
 pub struct PromptsView {
-    catalog: Option<PromptsCatalog>,
-    filter_input: Entity<InputState>,
-    filter_query: String,
+    pub(crate) catalog: Option<PromptsCatalog>,
+    pub(crate) filter_input: Entity<InputState>,
+    pub(crate) filter_query: String,
     expanded_templates: HashSet<String>,
     expanded_skills: HashSet<String>,
-    loading: bool,
-    error: Option<String>,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
     connected: bool,
+    is_active: bool,
     load_generation: u64,
     connection_generation: u64,
     load_task: Option<Task<()>>,
@@ -66,6 +67,7 @@ impl PromptsView {
             loading: false,
             error: None,
             connected,
+            is_active: false,
             load_generation: 0,
             connection_generation: 0,
             load_task: None,
@@ -73,9 +75,17 @@ impl PromptsView {
         }
     }
 
-    /// Loads `OpsService.GetPrompts` when first activated or when missing after recovery.
-    pub fn activate(&mut self, cx: &mut Context<Self>) {
-        if self.connected && self.catalog.is_none() && self.load_task.is_none() {
+    /// Tracks active route state and loads `OpsService.GetPrompts` when entering `/prompts`.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.is_active == active {
+            return;
+        }
+        self.is_active = active;
+        if active
+            && self.connected
+            && (self.catalog.is_none() || self.error.is_some())
+            && self.load_task.is_none()
+        {
             self.reload(cx);
         }
     }
@@ -91,7 +101,7 @@ impl PromptsView {
         self.loading = false;
         self.error = None;
         self.connected = connected;
-        if connected {
+        if connected && self.is_active {
             self.reload(cx);
         } else {
             cx.notify();
@@ -108,10 +118,13 @@ impl PromptsView {
         cx.notify();
     }
 
-    /// Triggers reload on connection recovery when no catalog has been loaded yet.
+    /// Triggers reload on connection recovery when currently active and missing or errored.
     pub fn reload_if_needed_on_recovery(&mut self, cx: &mut Context<Self>) {
         self.connected = true;
-        if self.catalog.is_none() && self.load_task.is_none() {
+        if self.is_active
+            && (self.catalog.is_none() || self.error.is_some())
+            && self.load_task.is_none()
+        {
             self.reload(cx);
         }
     }
@@ -185,7 +198,7 @@ impl PromptsView {
         cx.notify();
     }
 
-    fn matches_template(&self, tpl: &PromptTemplateItem) -> bool {
+    pub(crate) fn matches_template(&self, tpl: &PromptTemplateItem) -> bool {
         if self.filter_query.is_empty() {
             return true;
         }
@@ -196,7 +209,7 @@ impl PromptsView {
             || tpl.body_md.to_ascii_lowercase().contains(q)
     }
 
-    fn matches_skill(&self, skill: &BuiltinSkillItem) -> bool {
+    pub(crate) fn matches_skill(&self, skill: &BuiltinSkillItem) -> bool {
         if self.filter_query.is_empty() {
             return true;
         }
@@ -270,6 +283,7 @@ impl gpui::Render for PromptsView {
                     )
                     .child(
                         Button::new("prompts-edit-agents")
+                            .debug_selector(|| "prompts-edit-agents".to_string())
                             .primary()
                             .small()
                             .icon(lucide_icon(

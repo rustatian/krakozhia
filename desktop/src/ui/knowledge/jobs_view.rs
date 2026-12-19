@@ -148,10 +148,10 @@ pub struct JobsView {
     is_active: bool,
     connected: bool,
     has_stream_frame: bool,
-    snapshot: JobsStreamSnapshot,
+    pub(crate) snapshot: JobsStreamSnapshot,
     known_projects: BTreeSet<String>,
-    expanded_errors: HashSet<i64>,
-    stream_health: JobsStreamHealth,
+    pub(crate) expanded_errors: HashSet<i64>,
+    pub(crate) stream_health: JobsStreamHealth,
     stream_generation: u64,
     list_generation: u64,
     watch_task: Option<Task<()>>,
@@ -422,7 +422,7 @@ impl JobsView {
         }));
     }
 
-    fn toggle_error_expanded(&mut self, job_id: i64, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_error_expanded(&mut self, job_id: i64, cx: &mut Context<Self>) {
         if !self.expanded_errors.remove(&job_id) {
             self.expanded_errors.insert(job_id);
         }

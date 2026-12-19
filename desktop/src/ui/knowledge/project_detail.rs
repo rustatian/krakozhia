@@ -91,9 +91,9 @@ fn project_signature(state: &WorkspaceState, project: &str) -> ProjectLiveSignat
 /// Live project dashboard powered by `KnowledgeService.GetProjectDetail` and `WorkspaceStore`.
 pub struct ProjectDetailView {
     project: String,
-    detail: Option<ProjectDetailData>,
-    loading: bool,
-    error: Option<String>,
+    pub(crate) detail: Option<ProjectDetailData>,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
     connected: bool,
     load_generation: u64,
     connection_generation: u64,
@@ -252,7 +252,7 @@ impl ProjectDetailView {
         cx.emit(ProjectDetailEvent::Navigate(route));
     }
 
-    fn open_filtered(&self, target: ProjectFilterTarget, cx: &mut Context<Self>) {
+    pub(crate) fn open_filtered(&self, target: ProjectFilterTarget, cx: &mut Context<Self>) {
         let project = self
             .detail
             .as_ref()
@@ -311,6 +311,7 @@ impl ProjectDetailView {
                     .gap(px(6.))
                     .child(
                         Button::new("proj-filter-reviews")
+                            .debug_selector(|| "proj-filter-reviews".to_string())
                             .outline()
                             .small()
                             .label("Reviews")

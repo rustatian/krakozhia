@@ -77,21 +77,24 @@ fn latest_instructions_activity_seq(state: &WorkspaceState) -> u64 {
 
 /// Versioned Global Instructions (`AGENTS.md`) viewer and editor backed by gRPC.
 pub struct InstructionsView {
-    editor_state: Entity<TextareaState>,
+    pub(crate) editor_state: Entity<TextareaState>,
     mermaid_plugin: MermaidMarkdownPlugin,
-    loaded: Option<GlobalInstructionsItem>,
+    pub(crate) loaded: Option<GlobalInstructionsItem>,
     loaded_content: String,
-    viewing_revision: i32,
-    latest_revision: i32,
+    pub(crate) viewing_revision: i32,
+    pub(crate) latest_revision: i32,
     requested_revision: i32,
     mode: InstructionsMode,
-    remote_update_available: bool,
+    pub(crate) remote_update_available: bool,
     last_activity_seq: u64,
-    loading: bool,
-    saving: bool,
-    error: Option<String>,
-    notice: Option<String>,
+    pub(crate) loading: bool,
+    pub(crate) saving: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) save_error: Option<String>,
+    pub(crate) notice: Option<String>,
     connected: bool,
+    is_active: bool,
+    stale: bool,
     load_generation: u64,
     connection_generation: u64,
     load_task: Option<Task<()>>,
@@ -139,8 +142,11 @@ impl InstructionsView {
             loading: false,
             saving: false,
             error: None,
+            save_error: None,
             notice: None,
             connected,
+            is_active: false,
+            stale: false,
             load_generation: 0,
             connection_generation: 0,
             load_task: None,
@@ -177,14 +183,29 @@ impl InstructionsView {
         cx.notify();
     }
 
-    /// Triggers initial load when navigating to `AppRoute::Instructions`.
-    pub fn activate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connected && self.loaded.is_none() && self.load_task.is_none() {
-            self.load_revision(0, true, window, cx);
+    /// Tracks active route state and loads latest instructions lazily when entering `/instructions`.
+    pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_active == active {
+            return;
+        }
+        self.is_active = active;
+        if active
+            && self.connected
+            && (self.loaded.is_none() || self.stale || self.error.is_some())
+            && self.load_task.is_none()
+        {
+            if self.has_unsaved_edits(cx) {
+                self.stale = false;
+                self.remote_update_available = true;
+                cx.notify();
+                return;
+            }
+            self.stale = false;
+            self.load_revision(self.requested_revision, true, window, cx);
         }
     }
 
-    /// Clears cached revisions and reloads when switching server endpoints.
+    /// Clears cached revisions and reloads when active or marks state stale for lazy load.
     pub fn reset_for_connection(
         &mut self,
         connected: bool,
@@ -204,8 +225,10 @@ impl InstructionsView {
         self.loading = false;
         self.saving = false;
         self.error = None;
+        self.save_error = None;
         self.notice = None;
         self.connected = connected;
+        self.stale = connected && !self.is_active;
         self.last_activity_seq = self
             .workspace_store
             .as_ref()
@@ -213,7 +236,7 @@ impl InstructionsView {
             .unwrap_or(0);
         self.editor_state
             .update(cx, |state, cx| state.set_value("", window, cx));
-        if connected {
+        if connected && self.is_active {
             self.load_revision(0, true, window, cx);
         } else {
             cx.notify();
@@ -232,10 +255,20 @@ impl InstructionsView {
         cx.notify();
     }
 
-    /// Reloads latest revision after connection recovery if nothing is loaded yet.
+    /// Reloads latest revision after connection recovery while active if missing or stale.
     pub fn reload_if_needed_on_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.connected = true;
-        if self.loaded.is_none() && self.load_task.is_none() {
+        if self.is_active
+            && (self.loaded.is_none() || self.stale || self.error.is_some())
+            && self.load_task.is_none()
+        {
+            if self.has_unsaved_edits(cx) {
+                self.stale = false;
+                self.remote_update_available = true;
+                cx.notify();
+                return;
+            }
+            self.stale = false;
             self.load_revision(self.requested_revision, true, window, cx);
         }
     }
@@ -301,6 +334,8 @@ impl InstructionsView {
                         this.loaded_content = fetched.instructions.content_md.clone();
                         this.loaded = Some(fetched.instructions);
                         this.error = None;
+                        this.save_error = None;
+                        this.stale = false;
                         this.remote_update_available = false;
                         let content = this.loaded_content.clone();
                         this.editor_state
@@ -321,6 +356,7 @@ impl InstructionsView {
         let original = self.loaded_content.clone();
         self.editor_state
             .update(cx, |state, cx| state.set_value(original, window, cx));
+        self.save_error = None;
         self.notice = None;
         cx.notify();
     }
@@ -333,7 +369,7 @@ impl InstructionsView {
         let content_md = self.editor_state.read(cx).value().to_string();
         let conn_gen = self.connection_generation;
         self.saving = true;
-        self.error = None;
+        self.save_error = None;
         self.notice = None;
         let call = cx.read_global::<GrpcClient, _>(|client, _| {
             client.save_global_instructions(content_md.clone(), "human".to_string())
@@ -385,7 +421,7 @@ impl InstructionsView {
                     }
                     Err(err) => {
                         let msg = err.to_string();
-                        this.error = Some(msg.clone());
+                        this.save_error = Some(msg.clone());
                         push_toast(window, NotificationType::Error, msg, cx);
                     }
                 }
@@ -415,6 +451,10 @@ impl InstructionsView {
         if self.has_unsaved_edits(cx) {
             self.remote_update_available = true;
             cx.notify();
+            return;
+        }
+        if !self.is_active {
+            self.stale = true;
             return;
         }
         if self.can_edit() {
@@ -570,6 +610,9 @@ impl gpui::Render for InstructionsView {
         if let Some(err) = &self.error {
             body = body.child(render_error_banner("instructions-view-error", err, palette));
         }
+        if let Some(err) = &self.save_error {
+            body = body.child(render_error_banner("instructions-save-error", err, palette));
+        }
         if let Some(notice) = &self.notice {
             body = body.child(
                 h_flex()
@@ -615,6 +658,7 @@ impl gpui::Render for InstructionsView {
             body = body.child(
                 h_flex()
                     .id("instructions-historical-banner")
+                    .debug_selector(|| "instructions-historical-banner".to_string())
                     .items_center()
                     .justify_between()
                     .gap(px(10.))

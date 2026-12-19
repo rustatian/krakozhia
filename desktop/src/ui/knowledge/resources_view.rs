@@ -75,14 +75,14 @@ pub fn build_list_resources_filter(
     }
 }
 
-struct ResourceFormInputs {
-    id: Entity<InputState>,
-    title: Entity<InputState>,
-    url: Entity<InputState>,
-    languages: Entity<InputState>,
-    topics: Entity<InputState>,
-    when_to_read: Entity<TextareaState>,
-    notes: Entity<TextareaState>,
+pub(crate) struct ResourceFormInputs {
+    pub(crate) id: Entity<InputState>,
+    pub(crate) title: Entity<InputState>,
+    pub(crate) url: Entity<InputState>,
+    pub(crate) languages: Entity<InputState>,
+    pub(crate) topics: Entity<InputState>,
+    pub(crate) when_to_read: Entity<TextareaState>,
+    pub(crate) notes: Entity<TextareaState>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -107,24 +107,26 @@ fn workspace_resources_signature(state: &WorkspaceState) -> ResourcesWorkspaceSi
 
 /// Curated Reading Resources browser, creator, editor, and filter workbench.
 pub struct ResourcesView {
-    project_filter: ProjectScopeFilter,
-    language_filter: LanguageScopeFilter,
-    topic_filter: String,
-    query: String,
-    query_input: Entity<InputState>,
+    pub(crate) project_filter: ProjectScopeFilter,
+    pub(crate) language_filter: LanguageScopeFilter,
+    pub(crate) topic_filter: String,
+    pub(crate) query: String,
+    pub(crate) query_input: Entity<InputState>,
     resources: Vec<ResourceItem>,
     known_projects: BTreeSet<String>,
     known_languages: BTreeSet<String>,
     known_topics: BTreeSet<String>,
-    form_open: bool,
-    editing_id: Option<String>,
-    form_project: String,
-    form_error: Option<String>,
-    form_inputs: ResourceFormInputs,
-    loading: bool,
-    busy: bool,
-    error: Option<String>,
+    pub(crate) form_open: bool,
+    pub(crate) editing_id: Option<String>,
+    pub(crate) form_project: String,
+    pub(crate) form_error: Option<String>,
+    pub(crate) form_inputs: ResourceFormInputs,
+    pub(crate) loading: bool,
+    pub(crate) busy: bool,
+    pub(crate) error: Option<String>,
     connected: bool,
+    is_active: bool,
+    stale: bool,
     load_generation: u64,
     connection_generation: u64,
     last_ws_sig: ResourcesWorkspaceSignature,
@@ -211,6 +213,8 @@ impl ResourcesView {
             busy: false,
             error: None,
             connected,
+            is_active: false,
+            stale: false,
             load_generation: 0,
             connection_generation: 0,
             last_ws_sig: initial_sig,
@@ -246,14 +250,24 @@ impl ResourcesView {
             || !self.form_inputs.notes.read(cx).value().trim().is_empty()
     }
 
-    /// Loads resources when navigating to `AppRoute::Resources`.
-    pub fn activate(&mut self, cx: &mut Context<Self>) {
-        if self.connected && self.resources.is_empty() && self.load_task.is_none() {
-            self.reload(true, cx);
+    /// Tracks active route state and loads resources when navigating to `AppRoute::Resources`.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.is_active == active {
+            return;
+        }
+        self.is_active = active;
+        if active
+            && self.connected
+            && (self.resources.is_empty() || self.stale || self.error.is_some())
+            && self.load_task.is_none()
+        {
+            let show_spinner = self.resources.is_empty();
+            self.stale = false;
+            self.reload(show_spinner, cx);
         }
     }
 
-    /// Applies an external project filter (for example from `ProjectDetailView`) and reloads.
+    /// Applies an external project filter (for example from `ProjectDetailView`) and reloads when active.
     pub fn set_project_filter(
         &mut self,
         project: String,
@@ -272,11 +286,21 @@ impl ResourcesView {
             self.known_projects.insert(trimmed.clone());
             ProjectScopeFilter::Project(trimmed)
         };
-        if self.project_filter == next && !self.resources.is_empty() {
+        if self.project_filter == next
+            && !self.resources.is_empty()
+            && !self.stale
+            && self.error.is_none()
+        {
             return;
         }
         self.project_filter = next;
-        self.reload(true, cx);
+        if self.is_active {
+            self.stale = false;
+            self.reload(true, cx);
+        } else {
+            self.stale = true;
+            cx.notify();
+        }
     }
 
     /// Resets cached resources across connection switches.
@@ -301,6 +325,7 @@ impl ResourcesView {
         self.busy = false;
         self.error = None;
         self.connected = connected;
+        self.stale = connected && !self.is_active;
         if clear_filters {
             self.project_filter = ProjectScopeFilter::All;
             self.language_filter = LanguageScopeFilter::All;
@@ -322,7 +347,7 @@ impl ResourcesView {
             }
             self.last_ws_sig = workspace_resources_signature(state);
         }
-        if connected {
+        if connected && self.is_active {
             self.reload(true, cx);
         } else {
             cx.notify();
@@ -343,15 +368,20 @@ impl ResourcesView {
         cx.notify();
     }
 
-    /// Reloads resources on reconnect recovery when previously empty or errored.
+    /// Reloads resources on reconnect recovery while active if missing, stale, or errored.
     pub fn reload_if_needed_on_recovery(&mut self, cx: &mut Context<Self>) {
         self.connected = true;
-        if self.load_task.is_none() && (self.error.is_some() || self.resources.is_empty()) {
-            self.reload(true, cx);
+        if self.is_active
+            && self.load_task.is_none()
+            && (self.error.is_some() || self.stale || self.resources.is_empty())
+        {
+            let show_spinner = self.resources.is_empty();
+            self.stale = false;
+            self.reload(show_spinner, cx);
         }
     }
 
-    fn reload(&mut self, show_spinner: bool, cx: &mut Context<Self>) {
+    pub(crate) fn reload(&mut self, show_spinner: bool, cx: &mut Context<Self>) {
         if !self.connected {
             return;
         }
@@ -414,6 +444,7 @@ impl ResourcesView {
                             }
                         }
                         this.resources = res.resources;
+                        this.stale = false;
                         this.error = None;
                     }
                     Err(err) => {
@@ -444,6 +475,11 @@ impl ResourcesView {
         }
         self.last_ws_sig = next_sig;
         if !self.connected {
+            cx.notify();
+            return;
+        }
+        if !self.is_active {
+            self.stale = true;
             cx.notify();
             return;
         }
@@ -493,7 +529,7 @@ impl ResourcesView {
         self.reload(true, cx);
     }
 
-    fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.query_debounce_task = None;
         self.project_filter = ProjectScopeFilter::All;
         self.language_filter = LanguageScopeFilter::All;
@@ -504,7 +540,7 @@ impl ResourcesView {
         self.reload(true, cx);
     }
 
-    fn open_create_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_create_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form_open = true;
         self.editing_id = None;
         self.form_error = None;
@@ -540,7 +576,12 @@ impl ResourcesView {
         cx.notify();
     }
 
-    fn open_edit_form(&mut self, item: &ResourceItem, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_edit_form(
+        &mut self,
+        item: &ResourceItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.form_open = true;
         self.editing_id = Some(item.id.clone());
         self.form_error = None;
@@ -569,7 +610,7 @@ impl ResourcesView {
         cx.notify();
     }
 
-    fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.connected || self.busy {
             return;
         }
@@ -679,7 +720,12 @@ impl ResourcesView {
         });
     }
 
-    fn delete_confirmed(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn delete_confirmed(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy || !self.connected {
             return;
         }
