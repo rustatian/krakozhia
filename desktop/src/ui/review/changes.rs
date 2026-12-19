@@ -6,7 +6,7 @@ use gpui::{
     ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, Textarea};
+use gpui_component::input::Input;
 use gpui_component::list::ListItem;
 use gpui_component::text::TextView;
 use gpui_component::tree::{TreeEntry, TreeItem, tree};
@@ -25,9 +25,9 @@ use crate::ui::code_diff::{
     DiffHoverHighlight, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
 };
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
-    empty_state, error_panel, neutral_badge, segmented_control, status_dot, surface_card,
-    tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
+    SegmentOption, action_button, composer_card, empty_state, error_panel, neutral_badge,
+    segmented_control, status_dot, surface_card, tone_badge,
 };
 
 use super::badges::{file_change_style, finding_severity_style, now_unix_secs};
@@ -1543,7 +1543,7 @@ impl ReviewDetailView {
     pub(super) fn render_diff_annotation(
         &self,
         ann: &DiffAnnotation,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ThemePalette::for_mode(cx.theme().mode);
@@ -1559,88 +1559,39 @@ impl ReviewDetailView {
                         )
                     };
                     let view = cx.entity();
-                    return surface_card(palette)
-                        .border_color(palette.accent)
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .min_w_0()
-                                .p(px(10.))
-                                .gap(px(8.))
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(Metrics::TYPE_DESC))
-                                                .font_family(MONO_FONT)
-                                                .text_color(palette.accent)
-                                                .child(format!("New comment on {loc}")),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(Metrics::TYPE_META))
-                                                .text_color(palette.fg_subtle)
-                                                .child("Cmd/Ctrl+Enter to post"),
-                                        ),
-                                )
-                                .child(
-                                    Textarea::new(&composer.input)
-                                        .disabled(self.busy || self.is_switching_view()),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(px(6.))
-                                        .child(action_button(
-                                            ActionButtonSpec {
-                                                id: "inline-composer-cancel".into(),
-                                                label: Some("Cancel".into()),
-                                                icon: None,
-                                                variant: ActionVariant::Ghost,
-                                                size: ActionSize::Row,
-                                                disabled: false,
-                                                tooltip: None,
-                                                palette,
-                                            },
-                                            {
-                                                let view = view.clone();
-                                                move |_, cx| {
-                                                    view.update(cx, |this, cx| {
-                                                        this.cancel_inline_composer(cx);
-                                                    });
-                                                }
-                                            },
-                                        ))
-                                        .child(action_button(
-                                            ActionButtonSpec {
-                                                id: "inline-composer-submit".into(),
-                                                label: Some("Comment".into()),
-                                                icon: Some(IconName::Send),
-                                                variant: ActionVariant::Primary,
-                                                size: ActionSize::Row,
-                                                disabled: self.busy || self.is_switching_view(),
-                                                tooltip: None,
-                                                palette,
-                                            },
-                                            move |window, cx| {
-                                                view.update(cx, |this, cx| {
-                                                    this.submit_inline_comment(window, cx);
-                                                });
-                                            },
-                                        )),
-                                ),
-                        )
-                        .into_any_element();
+                    let cancel_view = view.clone();
+                    return composer_card(
+                        ComposerCardSpec {
+                            title: Some("New comment".into()),
+                            location: Some(loc.into()),
+                            header_hint: None,
+                            footer_hint: Some("Cmd/Ctrl+Enter to post".into()),
+                            submit_id: "inline-composer-submit".into(),
+                            submit_label: "Comment".into(),
+                            submit_icon: Some(IconName::Send),
+                            submit_variant: ActionVariant::Secondary,
+                            button_size: ActionSize::Row,
+                            disabled: self.busy || self.is_switching_view(),
+                            palette,
+                        },
+                        &composer.input,
+                        Some(ComposerCancelSpec {
+                            id: "inline-composer-cancel".into(),
+                            label: "Cancel".into(),
+                            on_click: Box::new(move |_, cx| {
+                                cancel_view.update(cx, |this, cx| {
+                                    this.cancel_inline_composer(cx);
+                                });
+                            }),
+                        }),
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.submit_inline_comment(window, cx);
+                            });
+                        },
+                        window,
+                        cx,
+                    );
                 }
             }
             ElementId::NamedInteger(name, raw_id) if name == "ann-comment" => {
@@ -1653,6 +1604,7 @@ impl ReviewDetailView {
                         true,
                         now_unix_secs(),
                         palette,
+                        window,
                         cx,
                     );
                 }

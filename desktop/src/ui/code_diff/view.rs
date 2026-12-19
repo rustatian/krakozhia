@@ -664,8 +664,8 @@ fn render_file_header_row(
                 div()
                     .min_w_0()
                     .px(px(14.))
-                    .py(px(8.))
-                    .bg(palette.surface)
+                    .py(px(10.))
+                    .bg(palette.bg)
                     .border_b_1()
                     .border_color(palette.border_subtle)
                     .child(render_ann(ann, window, cx)),
@@ -1307,8 +1307,8 @@ fn render_unified_line_row(
                 div()
                     .min_w_0()
                     .px(px(16.))
-                    .py(px(8.))
-                    .bg(palette.surface)
+                    .py(px(10.))
+                    .bg(palette.bg)
                     .border_y_1()
                     .border_color(palette.border_subtle)
                     .child(render_ann(ann, window, cx)),
@@ -1620,9 +1620,9 @@ fn render_split_line_row(
                 v_flex()
                     .min_w_0()
                     .px(px(16.))
-                    .py(px(8.))
+                    .py(px(10.))
                     .gap(px(6.))
-                    .bg(palette.surface)
+                    .bg(palette.bg)
                     .border_y_1()
                     .border_color(palette.border_subtle)
                     .when(has_original, |el| {

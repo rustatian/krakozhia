@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, Textarea};
+use gpui_component::input::Input;
 use gpui_component::list::ListItem;
 use gpui_component::text::TextView;
 use gpui_component::tree::{TreeEntry, TreeItem, tree};
@@ -25,9 +25,10 @@ use crate::ui::code_diff::{
     DiffHoverHighlight, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
 };
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
-    copy_button, disclosure_button, empty_state, error_panel, neutral_badge, section_header,
-    segmented_control, status_dot, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
+    SegmentOption, action_button, composer_card, copy_button, disclosure_button, empty_state,
+    error_panel, neutral_badge, section_header, segmented_control, status_dot, surface_card,
+    tone_badge,
 };
 use crate::ui::review::badges::{file_change_style, now_unix_secs};
 
@@ -401,6 +402,7 @@ impl TutorialDetailView {
         ann: &DiffAnnotation,
         ann_prefix: &str,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         match ann.id() {
@@ -415,85 +417,39 @@ impl TutorialDetailView {
                         format!("{}:{}", composer.file_path, composer.start_line)
                     };
                     let view = cx.entity();
-                    return surface_card(palette)
-                        .border_color(palette.accent)
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .min_w_0()
-                                .p(px(10.))
-                                .gap(px(8.))
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(Metrics::TYPE_DESC))
-                                                .font_family(MONO_FONT)
-                                                .text_color(palette.accent)
-                                                .child(format!("Ask question on {loc}")),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(Metrics::TYPE_META))
-                                                .text_color(palette.fg_subtle)
-                                                .child("Cmd/Ctrl+Enter to post"),
-                                        ),
-                                )
-                                .child(Textarea::new(&composer.input).disabled(self.busy))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(px(6.))
-                                        .child(action_button(
-                                            ActionButtonSpec {
-                                                id: "tut-inline-cancel".into(),
-                                                label: Some("Cancel".into()),
-                                                icon: None,
-                                                variant: ActionVariant::Ghost,
-                                                size: ActionSize::Row,
-                                                disabled: false,
-                                                tooltip: None,
-                                                palette,
-                                            },
-                                            {
-                                                let view = view.clone();
-                                                move |_, cx| {
-                                                    view.update(cx, |this, cx| {
-                                                        this.cancel_inline_composer(cx);
-                                                    });
-                                                }
-                                            },
-                                        ))
-                                        .child(action_button(
-                                            ActionButtonSpec {
-                                                id: "tut-inline-submit".into(),
-                                                label: Some("Ask".into()),
-                                                icon: Some(IconName::Send),
-                                                variant: ActionVariant::Primary,
-                                                size: ActionSize::Row,
-                                                disabled: self.busy,
-                                                tooltip: None,
-                                                palette,
-                                            },
-                                            move |window, cx| {
-                                                view.update(cx, |this, cx| {
-                                                    this.submit_inline_question(window, cx);
-                                                });
-                                            },
-                                        )),
-                                ),
-                        )
-                        .into_any_element();
+                    let cancel_view = view.clone();
+                    return composer_card(
+                        ComposerCardSpec {
+                            title: Some("Ask question".into()),
+                            location: Some(loc.into()),
+                            header_hint: None,
+                            footer_hint: Some("Cmd/Ctrl+Enter to post".into()),
+                            submit_id: "tut-inline-submit".into(),
+                            submit_label: "Ask".into(),
+                            submit_icon: Some(IconName::Send),
+                            submit_variant: ActionVariant::Secondary,
+                            button_size: ActionSize::Row,
+                            disabled: self.busy,
+                            palette,
+                        },
+                        &composer.input,
+                        Some(ComposerCancelSpec {
+                            id: "tut-inline-cancel".into(),
+                            label: "Cancel".into(),
+                            on_click: Box::new(move |_, cx| {
+                                cancel_view.update(cx, |this, cx| {
+                                    this.cancel_inline_composer(cx);
+                                });
+                            }),
+                        }),
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.submit_inline_question(window, cx);
+                            });
+                        },
+                        window,
+                        cx,
+                    );
                 }
             }
             ElementId::NamedInteger(name, raw_id) if name == "ann-tut-note" => {
@@ -520,6 +476,7 @@ impl TutorialDetailView {
                             now: now_unix_secs(),
                         },
                         palette,
+                        window,
                         cx,
                     );
                 }
@@ -534,6 +491,7 @@ impl TutorialDetailView {
         detail: &TutorialDetailData,
         step: &TutorialStep,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let step_index = step.step_index;
@@ -730,6 +688,7 @@ impl TutorialDetailView {
                 &step_threads,
                 build_hidden,
                 palette,
+                window,
                 cx,
             ),
             TutorialCodeMode::Diff | TutorialCodeMode::Full => self.render_split_step_workbench(
@@ -742,6 +701,7 @@ impl TutorialDetailView {
                 &step_threads,
                 build_hidden,
                 palette,
+                window,
                 cx,
             ),
         };
@@ -768,6 +728,7 @@ impl TutorialDetailView {
         step_threads: &[&TutorialCommentThread],
         build_hidden: bool,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let step_index = step.step_index;
@@ -827,6 +788,7 @@ impl TutorialDetailView {
                 step_threads,
                 build_hidden,
                 palette,
+                window,
                 cx,
             ));
         }
@@ -864,6 +826,7 @@ impl TutorialDetailView {
                 step_threads,
                 build_hidden,
                 palette,
+                window,
                 cx,
             ));
         }
@@ -893,7 +856,7 @@ impl TutorialDetailView {
             content = content.child(checks_el);
         }
 
-        content = content.child(self.render_qa_panel(step_index, false, palette, cx));
+        content = content.child(self.render_qa_panel(step_index, false, palette, window, cx));
 
         div()
             .id(SharedString::from(format!(
@@ -925,6 +888,7 @@ impl TutorialDetailView {
         step_threads: &[&TutorialCommentThread],
         build_hidden: bool,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let loc = if sec.file_path.is_empty() {
@@ -1229,6 +1193,7 @@ impl TutorialDetailView {
                             now: now_unix_secs(),
                         },
                         palette,
+                        window,
                         cx,
                     ));
                 }
@@ -1368,10 +1333,10 @@ impl TutorialDetailView {
                         .annotations(overlays.annotations)
                         .render_annotation({
                             let ann_prefix = format!("tut-ann-{step_index}-{sec_key}");
-                            move |ann, _, cx| {
+                            move |ann, window, cx| {
                                 let pal = ThemePalette::for_mode(cx.theme().mode);
                                 entity_ann.update(cx, |this, cx| {
-                                    this.render_step_diff_annotation(ann, &ann_prefix, pal, cx)
+                                    this.render_step_diff_annotation(ann, &ann_prefix, pal, window, cx)
                                 })
                             }
                         })
@@ -1421,6 +1386,7 @@ impl TutorialDetailView {
         step_threads: &[&TutorialCommentThread],
         build_hidden: bool,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let step_index = step.step_index;
@@ -1927,6 +1893,7 @@ impl TutorialDetailView {
                             now: now_unix_secs(),
                         },
                         palette,
+                        window,
                         cx,
                     ));
                 }
@@ -2058,10 +2025,10 @@ impl TutorialDetailView {
                 })
                 .decorations(overlays.decorations)
                 .annotations(overlays.annotations)
-                .render_annotation(move |ann, _, cx| {
+                .render_annotation(move |ann, window, cx| {
                     let pal = ThemePalette::for_mode(cx.theme().mode);
                     entity_ann.update(cx, |this, cx| {
-                        this.render_step_diff_annotation(ann, "tut-ann-split", pal, cx)
+                        this.render_step_diff_annotation(ann, "tut-ann-split", pal, window, cx)
                     })
                 })
                 .on_add_annotation(move |range, window, cx| {
@@ -2107,7 +2074,7 @@ impl TutorialDetailView {
             if let Some(checks) = render_verification_checks(step, palette) {
                 col = col.child(checks);
             }
-            col = col.child(self.render_qa_panel(step_index, false, palette, cx));
+            col = col.child(self.render_qa_panel(step_index, false, palette, window, cx));
 
             div()
                 .id(SharedString::from(format!(

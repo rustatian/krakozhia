@@ -2968,7 +2968,7 @@ impl ReviewDetailView {
 }
 
 impl Render for ReviewDetailView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let view = cx.entity();
 
@@ -3069,9 +3069,9 @@ impl Render for ReviewDetailView {
             });
             let tab_body = match self.active_tab {
                 ReviewTab::Changes => self.render_changes_tab(detail, palette, cx),
-                ReviewTab::Findings => self.render_findings_tab(detail, palette, cx),
+                ReviewTab::Findings => self.render_findings_tab(detail, palette, window, cx),
                 ReviewTab::Overview => self.render_overview_tab(detail, palette, cx),
-                ReviewTab::Discussion => self.render_discussion_tab(detail, palette, cx),
+                ReviewTab::Discussion => self.render_discussion_tab(detail, palette, window, cx),
             };
             v_flex()
                 .flex_1()

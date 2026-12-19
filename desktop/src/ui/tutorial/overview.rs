@@ -3,7 +3,7 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::text::TextView;
@@ -26,6 +26,7 @@ impl TutorialDetailView {
         &self,
         detail: &TutorialDetailData,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let tut = &detail.tutorial;
@@ -423,7 +424,7 @@ impl TutorialDetailView {
             );
         }
 
-        content = content.child(self.render_qa_panel(0, true, palette, cx));
+        content = content.child(self.render_qa_panel(0, true, palette, window, cx));
 
         div()
             .id("tut-overview-scroll")

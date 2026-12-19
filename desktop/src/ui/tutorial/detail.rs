@@ -2162,17 +2162,19 @@ impl TutorialDetailView {
 }
 
 impl Render for TutorialDetailView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(cx.theme().mode);
 
         if let Some(detail) = self.detail.clone() {
             let main_content = match self.selection {
-                TutorialSelection::Overview => self.render_overview_page(&detail, palette, cx),
+                TutorialSelection::Overview => {
+                    self.render_overview_page(&detail, palette, window, cx)
+                }
                 TutorialSelection::Step(step_idx) => {
                     if let Some(step) = detail.steps.iter().find(|s| s.step_index == step_idx) {
-                        self.render_step_page(&detail, step, palette, cx)
+                        self.render_step_page(&detail, step, palette, window, cx)
                     } else {
-                        self.render_overview_page(&detail, palette, cx)
+                        self.render_overview_page(&detail, palette, window, cx)
                     }
                 }
             };

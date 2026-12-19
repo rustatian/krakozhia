@@ -3,9 +3,8 @@ use std::collections::HashSet;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
 use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -15,7 +14,7 @@ use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, copy_button,
-    neutral_badge, section_header, surface_card, tone_badge,
+    neutral_badge, recessed_textarea, section_header, surface_card, tone_badge,
 };
 use crate::ui::review::badges::{comment_status_style, now_unix_secs};
 
@@ -324,6 +323,7 @@ impl TutorialDetailView {
         thread: &TutorialCommentThread,
         opts: CommentCardOptions<'_>,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let root = &thread.root;
@@ -581,8 +581,17 @@ impl TutorialDetailView {
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .gap(px(6.))
-                    .child(Textarea::new(&entry.input).disabled(self.busy))
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
+                    .gap(px(8.))
+                    .child(recessed_textarea(
+                        &entry.input,
+                        self.busy,
+                        palette,
+                        window,
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .items_center()
@@ -662,6 +671,7 @@ impl TutorialDetailView {
         step_index: i32,
         is_overview: bool,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let now = now_unix_secs();
@@ -770,24 +780,20 @@ impl TutorialDetailView {
                         now,
                     },
                     palette,
+                    window,
                     cx,
                 ));
             }
             panel = panel.child(threads);
         }
 
-        let submit_variant = if self.inline_composer.is_none() {
-            ActionVariant::Primary
-        } else {
-            ActionVariant::Secondary
-        };
         let composer_box = v_flex()
             .w_full()
             .min_w_0()
             .pt(px(8.))
             .border_t_1()
             .border_color(palette.border_subtle)
-            .gap(px(6.))
+            .gap(px(8.))
             .child(
                 h_flex()
                     .w_full()
@@ -810,7 +816,13 @@ impl TutorialDetailView {
                             .child("Cmd/Ctrl+Enter to send"),
                     ),
             )
-            .child(Textarea::new(composer_entity).disabled(self.busy))
+            .child(recessed_textarea(
+                composer_entity,
+                self.busy,
+                palette,
+                window,
+                cx,
+            ))
             .child(h_flex().justify_end().child(action_button(
                 ActionButtonSpec {
                     id: SharedString::from(if is_overview {
@@ -820,7 +832,7 @@ impl TutorialDetailView {
                     }),
                     label: Some("Ask".into()),
                     icon: Some(IconName::Send),
-                    variant: submit_variant,
+                    variant: ActionVariant::Secondary,
                     size: ActionSize::Standard,
                     disabled: self.busy,
                     tooltip: None,

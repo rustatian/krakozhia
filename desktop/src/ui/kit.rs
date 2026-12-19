@@ -3,11 +3,12 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Div, FontWeight, Hsla, InteractiveElement,
-    Interactivity, IntoElement, ParentElement as _, RenderOnce, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div, px,
+    Anchor, AnyElement, App, ClipboardItem, Div, Entity, Focusable as _, FontWeight, Hsla,
+    InteractiveElement, Interactivity, IntoElement, ParentElement as _, RenderOnce, ScrollHandle,
+    SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div,
+    px,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::popover::Popover;
 use gpui_component::scroll::Scrollbar;
 use gpui_component::tooltip::Tooltip;
@@ -990,6 +991,183 @@ pub fn section_header(
             el.child(div().flex_shrink_0().child(right))
         })
         .into_any_element()
+}
+
+/// Optional cancel button displayed beside the submit action in `composer_card`.
+pub struct ComposerCancelSpec {
+    pub id: SharedString,
+    pub label: SharedString,
+    pub on_click: ActionCallback,
+}
+
+/// Configuration for a calm neutral Hex-style comment or question composer card.
+pub struct ComposerCardSpec {
+    pub title: Option<SharedString>,
+    pub location: Option<SharedString>,
+    pub header_hint: Option<SharedString>,
+    pub footer_hint: Option<SharedString>,
+    pub submit_id: SharedString,
+    pub submit_label: SharedString,
+    pub submit_icon: Option<IconName>,
+    pub submit_variant: ActionVariant,
+    pub button_size: ActionSize,
+    pub disabled: bool,
+    pub palette: ThemePalette,
+}
+
+/// Renders a recessed neutral textarea container without a neon outer focus ring.
+pub fn recessed_textarea(
+    input: &Entity<TextareaState>,
+    disabled: bool,
+    palette: ThemePalette,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(Metrics::RADIUS_MD))
+        .bg(palette.bg)
+        .border_1()
+        .border_color(if focused {
+            palette.border_strong
+        } else {
+            palette.border
+        })
+        .child(Textarea::new(input).appearance(false).disabled(disabled))
+        .into_any_element()
+}
+
+/// Renders a calm neutral composer card matching the Hex macOS dark card layout.
+pub fn composer_card(
+    spec: ComposerCardSpec,
+    input: &Entity<TextareaState>,
+    cancel: Option<ComposerCancelSpec>,
+    on_submit: impl Fn(&mut Window, &mut App) + 'static,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    let palette = spec.palette;
+    let has_header = spec.title.is_some() || spec.location.is_some();
+    let mut inner = v_flex().w_full().min_w_0();
+
+    if has_header {
+        inner = inner.child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .px(px(14.))
+                .py(px(10.))
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .when_some(spec.title, |el, title| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(Metrics::TYPE_UI))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.fg)
+                                    .child(title),
+                            )
+                        })
+                        .when_some(spec.location, |el, loc| {
+                            el.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(Metrics::TYPE_DESC))
+                                    .text_color(palette.fg_muted)
+                                    .child(loc),
+                            )
+                        }),
+                )
+                .when_some(spec.header_hint, |el, hint| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(Metrics::TYPE_META))
+                            .text_color(palette.fg_subtle)
+                            .child(hint),
+                    )
+                }),
+        );
+    }
+
+    let mut actions = h_flex().flex_shrink_0().items_center().gap(px(6.));
+    if let Some(cancel_spec) = cancel {
+        let on_cancel = cancel_spec.on_click;
+        actions = actions.child(action_button(
+            ActionButtonSpec {
+                id: cancel_spec.id,
+                label: Some(cancel_spec.label),
+                icon: None,
+                variant: ActionVariant::Ghost,
+                size: spec.button_size,
+                disabled: false,
+                tooltip: None,
+                palette,
+            },
+            move |window, cx| on_cancel(window, cx),
+        ));
+    }
+    actions = actions.child(action_button(
+        ActionButtonSpec {
+            id: spec.submit_id,
+            label: Some(spec.submit_label),
+            icon: spec.submit_icon,
+            variant: spec.submit_variant,
+            size: spec.button_size,
+            disabled: spec.disabled,
+            tooltip: None,
+            palette,
+        },
+        on_submit,
+    ));
+
+    inner = inner.child(
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .px(px(14.))
+            .py(px(12.))
+            .gap(px(10.))
+            .child(recessed_textarea(input, spec.disabled, palette, window, cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(match spec.footer_hint {
+                        Some(hint) => div()
+                            .text_size(px(Metrics::TYPE_META))
+                            .text_color(palette.fg_subtle)
+                            .child(hint)
+                            .into_any_element(),
+                        None => div().into_any_element(),
+                    })
+                    .child(actions),
+            ),
+    );
+
+    surface_card(palette).child(inner).into_any_element()
 }
 
 /// Returns a standard `8px` radius card with subtle hairline border sitting on `bg_base`.

@@ -1,10 +1,9 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -18,7 +17,7 @@ use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::code_diff::DiffSide;
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, disclosure_button,
-    empty_state, neutral_badge, section_header, surface_card, tone_badge,
+    empty_state, neutral_badge, recessed_textarea, section_header, surface_card, tone_badge,
 };
 
 use super::badges::{
@@ -58,6 +57,7 @@ impl ReviewDetailView {
         &self,
         detail: &ReviewDetail,
         palette: ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(audit_detail) = self.revision_audit(detail) else {
@@ -153,7 +153,7 @@ impl ReviewDetailView {
             )));
         } else {
             for finding in &active {
-                list = list.child(self.render_finding_card(finding, card_ctx, cx));
+                list = list.child(self.render_finding_card(finding, card_ctx, window, cx));
             }
         }
 
@@ -181,7 +181,7 @@ impl ReviewDetailView {
             if expanded {
                 for finding in &hidden {
                     hidden_section =
-                        hidden_section.child(self.render_finding_card(finding, card_ctx, cx));
+                        hidden_section.child(self.render_finding_card(finding, card_ctx, window, cx));
                 }
             }
             list = list.child(hidden_section);
@@ -347,6 +347,7 @@ impl ReviewDetailView {
         &self,
         finding: &ReviewFinding,
         ctx: FindingCardContext<'_>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let FindingCardContext {
@@ -754,11 +755,9 @@ impl ReviewDetailView {
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .p(px(10.))
-                    .rounded(px(Metrics::RADIUS_MD))
-                    .bg(palette.bg)
-                    .border_1()
-                    .border_color(palette.border_strong)
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
                     .gap(px(8.))
                     .when(!can_mutate, |el| {
                         el.child(
@@ -768,7 +767,13 @@ impl ReviewDetailView {
                                 .child("Audit is no longer active."),
                         )
                     })
-                    .child(Textarea::new(&entry.input).disabled(self.busy || !can_mutate))
+                    .child(recessed_textarea(
+                        &entry.input,
+                        self.busy || !can_mutate,
+                        palette,
+                        window,
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .items_center()

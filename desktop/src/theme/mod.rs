@@ -419,6 +419,7 @@ pub(crate) fn apply_prepared_theme(
     Theme::change(prepared.mode, window, cx);
     Theme::update(cx, |theme| {
         theme.apply_config(&prepared.config);
+        theme.focus_ring = false;
     });
     prepared.mode
 }

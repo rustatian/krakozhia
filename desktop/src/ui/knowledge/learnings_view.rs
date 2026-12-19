@@ -1941,7 +1941,7 @@ impl LearningsView {
 
         surface_card(palette)
             .id("learning-active-panel")
-            .border_color(palette.accent)
+            .border_color(palette.border_strong)
             .p(px(16.))
             .child(
                 v_flex()
