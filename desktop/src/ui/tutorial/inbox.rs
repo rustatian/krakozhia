@@ -40,6 +40,15 @@ use crate::ui::tag_filter::{
 use super::tutorial_status_style;
 
 const INBOX_FETCH_LIMIT: i32 = 200;
+const COL_STATUS_W: f32 = 88.0;
+const COL_STEPS_LABEL_W: f32 = 74.0;
+const COL_OPEN_COMMENTS_W: f32 = 84.0;
+const COL_TIME_W: f32 = 40.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TutorialInboxColumnLayout {
+    show_open_comments: bool,
+}
 
 /// Events emitted from `TutorialsInboxView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -797,6 +806,9 @@ fn render_step_progress(completed: i32, total: i32, palette: ThemePalette) -> gp
         )
         .child(
             div()
+                .w(px(COL_STEPS_LABEL_W))
+                .flex_shrink_0()
+                .text_right()
                 .whitespace_nowrap()
                 .text_size(px(Metrics::TYPE_DESC))
                 .font_family(MONO_FONT)
@@ -931,6 +943,9 @@ impl Render for TutorialsInboxView {
         } else {
             let busy = self.busy;
             let warn_tone = palette.warn_tone();
+            let layout = TutorialInboxColumnLayout {
+                show_open_comments: self.tutorials.iter().any(|t| t.open_comment_count > 0),
+            };
             let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(self.tutorials.len());
             for row in &self.tutorials {
                 let id = row.tutorial.id.clone();
@@ -1031,29 +1046,42 @@ impl Render for TutorialsInboxView {
 
                 let view_del = view.clone();
                 let right = h_flex()
-                    .min_w_0()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(8.))
-                    .flex_wrap()
-                    .child(tone_badge(st_style.label, st_style.into()))
+                    .child(
+                        tone_badge(st_style.label, st_style.into())
+                            .w(px(COL_STATUS_W))
+                            .justify_center(),
+                    )
                     .child(render_step_progress(
                         row.completed_step_count,
                         row.step_count,
                         palette,
                     ))
-                    .when(row.open_comment_count > 0, |el| {
-                        el.child(
+                    .when(layout.show_open_comments, |el| {
+                        el.child(if row.open_comment_count > 0 {
                             tone_badge(format!("{} open", row.open_comment_count), warn_tone)
+                                .w(px(COL_OPEN_COMMENTS_W))
+                                .justify_center()
                                 .child(lucide_icon(
                                     IconName::MessageSquare,
                                     px(ICON_MICRO),
                                     palette.warn,
-                                )),
-                        )
+                                ))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w(px(COL_OPEN_COMMENTS_W))
+                                .flex_shrink_0()
+                                .into_any_element()
+                        })
                     })
                     .child(
                         div()
+                            .w(px(COL_TIME_W))
                             .flex_shrink_0()
+                            .text_right()
                             .whitespace_nowrap()
                             .text_size(px(Metrics::TYPE_DESC))
                             .font_family(MONO_FONT)
@@ -1082,7 +1110,6 @@ impl Render for TutorialsInboxView {
                     h_flex()
                         .w_full()
                         .min_w_0()
-                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(12.))

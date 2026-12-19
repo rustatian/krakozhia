@@ -35,6 +35,77 @@ use crate::ui::tag_filter::{
 use super::badges::{audit_status_style, can_approve_summary, now_unix_secs, review_status_style};
 
 const INBOX_FETCH_LIMIT: i32 = 200;
+const COL_STATUS_COMPACT_W: f32 = 78.0;
+const COL_STATUS_WIDE_W: f32 = 136.0;
+const COL_OPEN_COMMENTS_W: f32 = 76.0;
+const COL_AUDIT_COMPACT_W: f32 = 88.0;
+const COL_AUDIT_WIDE_W: f32 = 128.0;
+const COL_REVIEWER_PROGRESS_W: f32 = 38.0;
+const COL_CONFIRMED_W: f32 = 98.0;
+const COL_DIFF_ADD_W: f32 = 58.0;
+const COL_DIFF_DEL_W: f32 = 50.0;
+const COL_DIFF_FILES_W: f32 = 42.0;
+const COL_TIME_W: f32 = 36.0;
+const COL_APPROVE_BTN_W: f32 = 86.0;
+const COL_ACTION_BTN_W: f32 = 84.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ReviewInboxColumnLayout {
+    status_w: f32,
+    show_open_comments: bool,
+    audit_w: f32,
+    show_reviewer_progress: bool,
+    show_confirmed: bool,
+    show_approve: bool,
+}
+
+impl ReviewInboxColumnLayout {
+    fn from_summaries(summaries: &[ReviewSummary]) -> Self {
+        let status_w = if summaries
+            .iter()
+            .any(|s| s.review.status == pb::ReviewStatus::ChangesRequested)
+        {
+            COL_STATUS_WIDE_W
+        } else {
+            COL_STATUS_COMPACT_W
+        };
+        let show_open_comments = summaries.iter().any(|s| s.open_comment_count > 0);
+        let audit_w = if summaries.iter().any(|s| {
+            s.audit_summary.as_ref().is_some_and(|a| {
+                matches!(
+                    a.status,
+                    pb::AuditStatus::AwaitingTriage
+                        | pb::AuditStatus::RebuttalRunning
+                        | pb::AuditStatus::AwaitingHuman
+                        | pb::AuditStatus::FixesApproved
+                )
+            })
+        }) {
+            COL_AUDIT_WIDE_W
+        } else {
+            COL_AUDIT_COMPACT_W
+        };
+        let show_reviewer_progress = summaries.iter().any(|s| {
+            s.audit_summary
+                .as_ref()
+                .is_some_and(|a| is_blocking_audit_status(a.status))
+        });
+        let show_confirmed = summaries.iter().any(|s| {
+            s.audit_summary
+                .as_ref()
+                .is_some_and(|a| a.confirmed_count > 0)
+        });
+        let show_approve = summaries.iter().any(can_approve_summary);
+        Self {
+            status_w,
+            show_open_comments,
+            audit_w,
+            show_reviewer_progress,
+            show_confirmed,
+            show_approve,
+        }
+    }
+}
 
 /// Events emitted from `ReviewsInboxView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -825,6 +896,7 @@ impl Render for ReviewsInboxView {
                 .into_any_element()
         } else {
             let warn_tone = palette.warn_tone();
+            let layout = ReviewInboxColumnLayout::from_summaries(&self.reviews);
             let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(self.reviews.len());
             for summary in &self.reviews {
                 let review_id = summary.review.id.clone();
@@ -834,45 +906,38 @@ impl Render for ReviewsInboxView {
                 let is_archived = summary.review.status == pb::ReviewStatus::Archived;
                 let rev_style = review_status_style(summary.review.status, palette);
 
-                let audit_cell = if let Some(audit) = &summary.audit_summary {
-                    let st = audit_status_style(audit.status, palette);
-                    h_flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(tone_badge(st.label, st.into()))
-                        .when(audit.confirmed_count > 0, |el| {
-                            el.child(tone_badge(
-                                format!("{} confirmed", audit.confirmed_count),
-                                warn_tone,
-                            ))
-                        })
-                        .when(is_blocking_audit_status(audit.status), |el| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(Metrics::TYPE_DESC))
-                                    .text_color(palette.ai)
-                                    .child(format!(
-                                        "{}/{}",
-                                        audit.done_reviewers, audit.total_reviewers
-                                    )),
-                            )
-                        })
-                        .into_any_element()
-                } else {
-                    div()
+                let audit_status_cell = match &summary.audit_summary {
+                    Some(audit) => {
+                        let st = audit_status_style(audit.status, palette);
+                        tone_badge(st.label, st.into())
+                            .w(px(layout.audit_w))
+                            .justify_center()
+                            .into_any_element()
+                    }
+                    None => div()
+                        .w(px(layout.audit_w))
                         .flex_shrink_0()
+                        .flex()
+                        .justify_center()
                         .text_size(px(Metrics::TYPE_DESC))
                         .text_color(palette.fg_subtle)
                         .child("No audit")
-                        .into_any_element()
+                        .into_any_element(),
                 };
+                let reviewer_progress_cell = summary
+                    .audit_summary
+                    .as_ref()
+                    .filter(|a| is_blocking_audit_status(a.status))
+                    .map(|a| format!("{}/{}", a.done_reviewers, a.total_reviewers));
+                let confirmed_count = summary
+                    .audit_summary
+                    .as_ref()
+                    .map_or(0, |a| a.confirmed_count);
 
                 rows.push(
                     h_flex()
                         .w_full()
                         .min_w_0()
-                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(12.))
@@ -881,7 +946,8 @@ impl Render for ReviewsInboxView {
                         .child(
                             v_flex()
                                 .flex_1()
-                                .min_w(px(220.))
+                                .min_w(px(180.))
+                                .overflow_hidden()
                                 .gap(px(4.))
                                 .child(
                                     h_flex()
@@ -945,18 +1011,60 @@ impl Render for ReviewsInboxView {
                         )
                         .child(
                             h_flex()
-                                .min_w_0()
-                                .flex_wrap()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(tone_badge(rev_style.label, rev_style.into()))
-                                .when(summary.open_comment_count > 0, |el| {
-                                    el.child(tone_badge(
-                                        format!("{} open", summary.open_comment_count),
-                                        warn_tone,
-                                    ))
+                                .child(
+                                    tone_badge(rev_style.label, rev_style.into())
+                                        .w(px(layout.status_w))
+                                        .justify_center(),
+                                )
+                                .when(layout.show_open_comments, |el| {
+                                    el.child(if summary.open_comment_count > 0 {
+                                        tone_badge(
+                                            format!("{} open", summary.open_comment_count),
+                                            warn_tone,
+                                        )
+                                        .w(px(COL_OPEN_COMMENTS_W))
+                                        .justify_center()
+                                        .into_any_element()
+                                    } else {
+                                        div()
+                                            .w(px(COL_OPEN_COMMENTS_W))
+                                            .flex_shrink_0()
+                                            .into_any_element()
+                                    })
                                 })
-                                .child(audit_cell)
+                                .child(audit_status_cell)
+                                .when(layout.show_reviewer_progress, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(COL_REVIEWER_PROGRESS_W))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .whitespace_nowrap()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .text_color(palette.ai)
+                                            .child(reviewer_progress_cell.unwrap_or_default()),
+                                    )
+                                })
+                                .when(layout.show_confirmed, |el| {
+                                    el.child(if confirmed_count > 0 {
+                                        tone_badge(
+                                            format!("{confirmed_count} confirmed"),
+                                            warn_tone,
+                                        )
+                                        .w(px(COL_CONFIRMED_W))
+                                        .justify_center()
+                                        .into_any_element()
+                                    } else {
+                                        div()
+                                            .w(px(COL_CONFIRMED_W))
+                                            .flex_shrink_0()
+                                            .into_any_element()
+                                    })
+                                })
                                 .child(
                                     h_flex()
                                         .flex_shrink_0()
@@ -966,115 +1074,142 @@ impl Render for ReviewsInboxView {
                                         .font_family(MONO_FONT)
                                         .child(
                                             div()
+                                                .w(px(COL_DIFF_ADD_W))
+                                                .text_right()
+                                                .whitespace_nowrap()
                                                 .text_color(palette.ok)
                                                 .child(format!("+{}", summary.added_lines)),
                                         )
                                         .child(
                                             div()
+                                                .w(px(COL_DIFF_DEL_W))
+                                                .text_right()
+                                                .whitespace_nowrap()
                                                 .text_color(palette.danger)
                                                 .child(format!("-{}", summary.deleted_lines)),
                                         )
                                         .child(
                                             div()
+                                                .w(px(COL_DIFF_FILES_W))
+                                                .text_right()
+                                                .whitespace_nowrap()
                                                 .text_color(palette.fg_subtle)
                                                 .child(format!("({}f)", summary.file_count)),
                                         ),
                                 )
                                 .child(
                                     div()
+                                        .w(px(COL_TIME_W))
                                         .flex_shrink_0()
+                                        .text_right()
                                         .whitespace_nowrap()
+                                        .font_family(MONO_FONT)
                                         .text_size(px(Metrics::TYPE_DESC))
                                         .text_color(palette.fg_subtle)
                                         .child(relative_time_label(summary.review.updated_at, now)),
                                 )
-                                .when(show_approve, |el| {
-                                    let id = review_id.clone();
-                                    let view = view.clone();
-                                    el.child(action_button(
-                                        ActionButtonSpec {
-                                            id: SharedString::from(format!(
-                                                "inbox-approve-{review_id}"
-                                            )),
-                                            label: Some("Approve".into()),
-                                            icon: Some(IconName::Check),
-                                            variant: ActionVariant::Secondary,
-                                            size: ActionSize::Row,
-                                            disabled: busy,
-                                            tooltip: None,
-                                            palette,
-                                        },
-                                        move |window, cx| {
-                                            view.update(cx, |this, cx| {
-                                                this.update_row_status(
-                                                    id.clone(),
-                                                    pb::ReviewStatus::Approved,
-                                                    current_rev,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ))
+                                .when(layout.show_approve, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(COL_APPROVE_BTN_W))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .when(show_approve, |slot| {
+                                                let id = review_id.clone();
+                                                let view = view.clone();
+                                                slot.child(action_button(
+                                                    ActionButtonSpec {
+                                                        id: SharedString::from(format!(
+                                                            "inbox-approve-{review_id}"
+                                                        )),
+                                                        label: Some("Approve".into()),
+                                                        icon: Some(IconName::Check),
+                                                        variant: ActionVariant::Secondary,
+                                                        size: ActionSize::Row,
+                                                        disabled: busy,
+                                                        tooltip: None,
+                                                        palette,
+                                                    },
+                                                    move |window, cx| {
+                                                        view.update(cx, |this, cx| {
+                                                            this.update_row_status(
+                                                                id.clone(),
+                                                                pb::ReviewStatus::Approved,
+                                                                current_rev,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
+                                            }),
+                                    )
                                 })
-                                .when(!is_archived, |el| {
-                                    let id = review_id.clone();
-                                    let view = view.clone();
-                                    el.child(action_button(
-                                        ActionButtonSpec {
-                                            id: SharedString::from(format!(
-                                                "inbox-archive-{review_id}"
-                                            )),
-                                            label: Some("Archive".into()),
-                                            icon: Some(IconName::Archive),
-                                            variant: ActionVariant::Secondary,
-                                            size: ActionSize::Row,
-                                            disabled: busy,
-                                            tooltip: None,
-                                            palette,
-                                        },
-                                        move |window, cx| {
-                                            view.update(cx, |this, cx| {
-                                                this.update_row_status(
-                                                    id.clone(),
-                                                    pb::ReviewStatus::Archived,
-                                                    current_rev,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ))
-                                })
-                                .when(is_archived, |el| {
-                                    let id = review_id.clone();
-                                    let view = view.clone();
-                                    el.child(action_button(
-                                        ActionButtonSpec {
-                                            id: SharedString::from(format!(
-                                                "inbox-reopen-{review_id}"
-                                            )),
-                                            label: Some("Reopen".into()),
-                                            icon: Some(IconName::RotateCcw),
-                                            variant: ActionVariant::Secondary,
-                                            size: ActionSize::Row,
-                                            disabled: busy,
-                                            tooltip: None,
-                                            palette,
-                                        },
-                                        move |window, cx| {
-                                            view.update(cx, |this, cx| {
-                                                this.update_row_status(
-                                                    id.clone(),
-                                                    pb::ReviewStatus::Open,
-                                                    current_rev,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ))
-                                }),
+                                .child(
+                                    div()
+                                        .w(px(COL_ACTION_BTN_W))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .child(if !is_archived {
+                                            let id = review_id.clone();
+                                            let view = view.clone();
+                                            action_button(
+                                                ActionButtonSpec {
+                                                    id: SharedString::from(format!(
+                                                        "inbox-archive-{review_id}"
+                                                    )),
+                                                    label: Some("Archive".into()),
+                                                    icon: Some(IconName::Archive),
+                                                    variant: ActionVariant::Secondary,
+                                                    size: ActionSize::Row,
+                                                    disabled: busy,
+                                                    tooltip: None,
+                                                    palette,
+                                                },
+                                                move |window, cx| {
+                                                    view.update(cx, |this, cx| {
+                                                        this.update_row_status(
+                                                            id.clone(),
+                                                            pb::ReviewStatus::Archived,
+                                                            current_rev,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )
+                                        } else {
+                                            let id = review_id.clone();
+                                            let view = view.clone();
+                                            action_button(
+                                                ActionButtonSpec {
+                                                    id: SharedString::from(format!(
+                                                        "inbox-reopen-{review_id}"
+                                                    )),
+                                                    label: Some("Reopen".into()),
+                                                    icon: Some(IconName::RotateCcw),
+                                                    variant: ActionVariant::Secondary,
+                                                    size: ActionSize::Row,
+                                                    disabled: busy,
+                                                    tooltip: None,
+                                                    palette,
+                                                },
+                                                move |window, cx| {
+                                                    view.update(cx, |this, cx| {
+                                                        this.update_row_status(
+                                                            id.clone(),
+                                                            pb::ReviewStatus::Open,
+                                                            current_rev,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            )
+                                        }),
+                                ),
                         )
                         .into_any_element(),
                 );
@@ -1145,5 +1280,119 @@ mod tests {
                 .map(|r| r.review.id)
                 .collect();
         assert_eq!(projected_ids, vec!["rev_1", "rev_2"]);
+    }
+
+    #[test]
+    fn review_inbox_column_layout_table() {
+        use crate::api::{ReviewAuditSummary, ReviewInfo};
+
+        let make_row =
+            |status: pb::ReviewStatus,
+             open_comments: i32,
+             audit: Option<(pb::AuditStatus, i32)>| ReviewSummary {
+                review: ReviewInfo {
+                    status,
+                    ..Default::default()
+                },
+                open_comment_count: open_comments,
+                audit_summary: audit.map(|(audit_status, confirmed_count)| ReviewAuditSummary {
+                    status: audit_status,
+                    confirmed_count,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+        struct LayoutCase {
+            name: &'static str,
+            rows: Vec<ReviewSummary>,
+            expected: ReviewInboxColumnLayout,
+        }
+
+        let cases = [
+            LayoutCase {
+                name: "archived compact rows keep compact widths",
+                rows: vec![
+                    make_row(
+                        pb::ReviewStatus::Archived,
+                        0,
+                        Some((pb::AuditStatus::Cancelled, 0)),
+                    ),
+                    make_row(
+                        pb::ReviewStatus::Archived,
+                        0,
+                        Some((pb::AuditStatus::Completed, 0)),
+                    ),
+                ],
+                expected: ReviewInboxColumnLayout {
+                    status_w: COL_STATUS_COMPACT_W,
+                    show_open_comments: false,
+                    audit_w: COL_AUDIT_COMPACT_W,
+                    show_reviewer_progress: false,
+                    show_confirmed: false,
+                    show_approve: false,
+                },
+            },
+            LayoutCase {
+                name: "changes requested widens status column and permits approve when clear",
+                rows: vec![make_row(pb::ReviewStatus::ChangesRequested, 0, None)],
+                expected: ReviewInboxColumnLayout {
+                    status_w: COL_STATUS_WIDE_W,
+                    show_open_comments: false,
+                    audit_w: COL_AUDIT_COMPACT_W,
+                    show_reviewer_progress: false,
+                    show_confirmed: false,
+                    show_approve: true,
+                },
+            },
+            LayoutCase {
+                name: "blocking audit enables wide audit and progress columns",
+                rows: vec![make_row(
+                    pb::ReviewStatus::Open,
+                    0,
+                    Some((pb::AuditStatus::AwaitingTriage, 0)),
+                )],
+                expected: ReviewInboxColumnLayout {
+                    status_w: COL_STATUS_COMPACT_W,
+                    show_open_comments: false,
+                    audit_w: COL_AUDIT_WIDE_W,
+                    show_reviewer_progress: true,
+                    show_confirmed: false,
+                    show_approve: false,
+                },
+            },
+            LayoutCase {
+                name: "open comments confirmed findings and approvable row enable optional columns",
+                rows: vec![
+                    make_row(
+                        pb::ReviewStatus::Open,
+                        2,
+                        Some((pb::AuditStatus::Completed, 5)),
+                    ),
+                    make_row(
+                        pb::ReviewStatus::Open,
+                        0,
+                        Some((pb::AuditStatus::Completed, 0)),
+                    ),
+                ],
+                expected: ReviewInboxColumnLayout {
+                    status_w: COL_STATUS_COMPACT_W,
+                    show_open_comments: true,
+                    audit_w: COL_AUDIT_COMPACT_W,
+                    show_reviewer_progress: false,
+                    show_confirmed: true,
+                    show_approve: true,
+                },
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                ReviewInboxColumnLayout::from_summaries(&case.rows),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
     }
 }

@@ -170,8 +170,28 @@ fn empty_state_card(
         .into_any_element()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReviewAttentionColumnLayout {
+    show_open_comments: bool,
+    show_unfixed_findings: bool,
+}
+
+impl ReviewAttentionColumnLayout {
+    fn from_reviews(reviews: &[&ReviewSummary]) -> Self {
+        Self {
+            show_open_comments: reviews.iter().any(|r| r.open_comment_count > 0),
+            show_unfixed_findings: reviews.iter().any(|r| {
+                r.audit_summary
+                    .as_ref()
+                    .is_some_and(|a| (a.confirmed_count - a.fixed_count) > 0)
+            }),
+        }
+    }
+}
+
 fn render_review_attention_row(
     summary: &ReviewSummary,
+    layout: ReviewAttentionColumnLayout,
     now_epoch_secs: i64,
     palette: ThemePalette,
     on_navigate: NavigateHandler,
@@ -324,18 +344,27 @@ fn render_review_attention_row(
                                 .text_size(px(Metrics::TYPE_META))
                                 .child(
                                     div()
+                                        .w(px(52.))
+                                        .text_right()
+                                        .whitespace_nowrap()
                                         .text_color(palette.ok)
                                         .child(format!("+{}", summary.added_lines)),
                                 )
                                 .child(
                                     div()
+                                        .w(px(46.))
+                                        .text_right()
+                                        .whitespace_nowrap()
                                         .text_color(palette.danger)
                                         .child(format!("-{}", summary.deleted_lines)),
                                 ),
                         )
-                        .when(summary.open_comment_count > 0, |el| {
-                            el.child(
+                        .when(layout.show_open_comments, |el| {
+                            el.child(if summary.open_comment_count > 0 {
                                 h_flex()
+                                    .w(px(44.))
+                                    .flex_shrink_0()
+                                    .justify_center()
                                     .items_center()
                                     .gap(px(4.))
                                     .px(px(6.))
@@ -355,12 +384,18 @@ fn render_review_attention_row(
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(palette.warn)
                                             .child(summary.open_comment_count.to_string()),
-                                    ),
-                            )
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div().w(px(44.)).flex_shrink_0().into_any_element()
+                            })
                         })
-                        .when(unfixed_findings > 0, |el| {
-                            el.child(
+                        .when(layout.show_unfixed_findings, |el| {
+                            el.child(if unfixed_findings > 0 {
                                 h_flex()
+                                    .w(px(44.))
+                                    .flex_shrink_0()
+                                    .justify_center()
                                     .items_center()
                                     .gap(px(4.))
                                     .px(px(6.))
@@ -380,8 +415,11 @@ fn render_review_attention_row(
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(palette.danger)
                                             .child(unfixed_findings.to_string()),
-                                    ),
-                            )
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div().w(px(44.)).flex_shrink_0().into_any_element()
+                            })
                         }),
                 ),
         )
@@ -738,9 +776,12 @@ fn render_needs_attention_card(
         );
     }
 
-    for summary in attention_reviews.into_iter().take(8) {
+    let visible_reviews: Vec<&ReviewSummary> = attention_reviews.into_iter().take(8).collect();
+    let review_layout = ReviewAttentionColumnLayout::from_reviews(&visible_reviews);
+    for summary in visible_reviews {
         rows.push(render_review_attention_row(
             summary,
+            review_layout,
             props.now_epoch_secs,
             palette,
             Rc::clone(on_navigate),
@@ -797,13 +838,18 @@ fn render_needs_attention_card(
                                         .child(title),
                                 ),
                         )
-                        .child(neutral_badge(
-                            format!(
-                                "{}/{} steps",
-                                tutorial.completed_step_count, tutorial.step_count
-                            ),
-                            palette,
-                        )),
+                        .child(
+                            neutral_badge(
+                                format!(
+                                    "{}/{} steps",
+                                    tutorial.completed_step_count, tutorial.step_count
+                                ),
+                                palette,
+                            )
+                            .w(px(78.))
+                            .justify_center()
+                            .font_family(MONO_FONT),
+                        ),
                 )
                 .into_any_element(),
         );
