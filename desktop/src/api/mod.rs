@@ -1,5 +1,7 @@
 pub mod client;
 pub mod error;
+pub mod knowledge;
+pub mod ops;
 pub mod reviews;
 pub mod tutorials;
 pub mod url;
@@ -10,6 +12,20 @@ pub use client::{
     StreamSubscription, WorkspaceStreamItem, WorkspaceWatchSubscription,
 };
 pub use error::ApiError;
+pub use knowledge::{
+    ApplyLearningMergeParams, ApplyLearningMergeResult, BenchmarkItem, DocumentFetchResult,
+    DocumentItem, DraftLearningMergeResult, GitHubItemRecord, GitHubRepoItem,
+    GlobalInstructionsFetch, GlobalInstructionsItem, KnowledgeRecordKind, LearningFacetsData,
+    LearningItem, LearningsListResult, ListLearningsFilter, ListResourcesFilter, NoteItem,
+    ProjectDetailData, RecordLinkItem, RelatedRecordItem, RelatedRecordsResult, ResourceFacetsData,
+    ResourceItem, ResourcesListResult, SaveGlobalInstructionsResult, SaveLearningParams,
+    SaveLearningResult, SaveResourceParams, SimilarLearningItem, format_benchmark_delta,
+    format_benchmark_value, format_csv_tokens, parse_csv_tokens,
+};
+pub use ops::{
+    BuiltinSkillItem, EnrichmentJobItem, JobStatusCounts, JobsListPage, JobsStreamSnapshot,
+    JobsWatchSubscription, ListJobsFilter, PromptTemplateItem, PromptsCatalog, WatchJobsFilter,
+};
 pub use reviews::{
     CodeReference, CompareFileResult, CompareReviewFileParams, CreateReviewCommentParams,
     CreatedTutorial, GetReviewParams, InjectedContextItem, ListReviewsFilter, ReviewAudit,
