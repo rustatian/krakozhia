@@ -1,16 +1,23 @@
 pub mod document_view;
 pub mod instructions_view;
 pub mod jobs_view;
+pub mod learnings_view;
 pub mod note_view;
 pub mod project_detail;
 pub mod prompts_view;
+pub mod resources_view;
 
 pub use document_view::{DocumentView, DocumentViewEvent};
 pub use instructions_view::{InstructionsMode, InstructionsView, can_edit_instructions};
 pub use jobs_view::{JobStatusFilter, JobsStreamHealth, JobsView, JobsViewEvent};
+pub use learnings_view::{
+    LearningCategoryFilter, LearningStatusFilter, LearningsView, LearningsViewEvent,
+    build_list_learnings_filter, toggle_merge_selection,
+};
 pub use note_view::{NoteView, NoteViewEvent};
 pub use project_detail::{ProjectDetailEvent, ProjectDetailView, ProjectFilterTarget};
 pub use prompts_view::{PromptsView, PromptsViewEvent};
+pub use resources_view::{ResourcesView, ResourcesViewEvent, build_list_resources_filter};
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -40,6 +47,114 @@ pub const MAX_MERGE_LEARNINGS: usize = 6;
 pub const LEARNING_CONTENT_SOFT_LIMIT: usize = 600;
 /// Canonical token representing project-agnostic (`general`) records in gRPC filters.
 pub const GENERAL_PROJECT_TOKEN: &str = "general";
+
+/// Shared project scope selector used by Learnings and Curated Resources filters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProjectScopeFilter {
+    #[default]
+    All,
+    GeneralOnly,
+    Project(String),
+}
+
+impl ProjectScopeFilter {
+    /// Returns a concise display label for filter dropdown triggers.
+    pub fn label(&self) -> String {
+        match self {
+            Self::All => "All projects".to_string(),
+            Self::GeneralOnly => "General only".to_string(),
+            Self::Project(p) => format!("Project: {p}"),
+        }
+    }
+}
+
+/// Shared language scope selector used by Learnings and Curated Resources filters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LanguageScopeFilter {
+    #[default]
+    All,
+    AgnosticOnly,
+    Language(String),
+}
+
+impl LanguageScopeFilter {
+    /// Returns a concise display label for filter dropdown triggers.
+    pub fn label(&self) -> String {
+        match self {
+            Self::All => "All languages".to_string(),
+            Self::AgnosticOnly => "Language-agnostic".to_string(),
+            Self::Language(lang) => format!("Language: {lang}"),
+        }
+    }
+}
+
+pub(crate) struct ResolvedScopeFilter {
+    pub project: String,
+    pub include_general: bool,
+    pub languages: Vec<String>,
+    pub languages_none: bool,
+    pub include_agnostic: bool,
+}
+
+pub(crate) fn resolve_scope_filter(
+    project: &ProjectScopeFilter,
+    language: &LanguageScopeFilter,
+) -> ResolvedScopeFilter {
+    struct ProjectFields {
+        project: String,
+        include_general: bool,
+    }
+    let proj_fields = match project {
+        ProjectScopeFilter::All => ProjectFields {
+            project: String::new(),
+            include_general: true,
+        },
+        ProjectScopeFilter::GeneralOnly => ProjectFields {
+            project: GENERAL_PROJECT_TOKEN.to_string(),
+            include_general: false,
+        },
+        ProjectScopeFilter::Project(p) => ProjectFields {
+            project: p.trim().to_string(),
+            include_general: false,
+        },
+    };
+    struct LangFields {
+        languages: Vec<String>,
+        languages_none: bool,
+        include_agnostic: bool,
+    }
+    let lang_fields = match language {
+        LanguageScopeFilter::All => LangFields {
+            languages: Vec::new(),
+            languages_none: false,
+            include_agnostic: true,
+        },
+        LanguageScopeFilter::AgnosticOnly => LangFields {
+            languages: Vec::new(),
+            languages_none: true,
+            include_agnostic: false,
+        },
+        LanguageScopeFilter::Language(lang) => {
+            let trimmed = lang.trim().to_ascii_lowercase();
+            LangFields {
+                languages: if trimmed.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![trimmed]
+                },
+                languages_none: false,
+                include_agnostic: false,
+            }
+        }
+    };
+    ResolvedScopeFilter {
+        project: proj_fields.project,
+        include_general: proj_fields.include_general,
+        languages: lang_fields.languages,
+        languages_none: lang_fields.languages_none,
+        include_agnostic: lang_fields.include_agnostic,
+    }
+}
 
 /// Target resolved when clicking a graph link or semantic neighbor in a knowledge detail view.
 #[derive(Debug, Clone, PartialEq, Eq)]
