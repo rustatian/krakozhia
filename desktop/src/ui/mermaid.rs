@@ -3,20 +3,99 @@ use std::hash::{Hash as _, Hasher as _};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    App, AppContext as _, IntoElement, ParentElement as _, RenderImage, SharedString, Styled as _,
-    Window, div, img, px,
+    App, AppContext as _, InteractiveElement as _, IntoElement, ParentElement as _, RenderImage,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
+    img, px,
 };
+use gpui_component::scroll::Scrollbar;
 use gpui_component::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast};
-use gpui_component::{ActiveTheme as _, ThemeMode};
-use merman::Renderer;
-use merman::svg::SvgPipeline;
-use merman::theme::{Appearance, BuiltinPreset};
+use gpui_component::{ActiveTheme as _, ThemeMode, h_flex};
+use merman::svg::{RenderError as SvgRenderError, SvgPipeline};
+use merman::theme::{Appearance, ThemeCompiler, ThemeSelection};
+use merman::{DrawList, MermaidConfig, OperationControl, RenderError, Renderer};
 
 use crate::state::BoundedLru;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::Metrics;
 
+#[path = "mermaid_draw.rs"]
+mod mermaid_draw;
+
 const MERMAID_CACHE_CAPACITY: usize = 64;
+
+const OPENCODE_DARK_THEME_JSON: &str = r##"{
+  "schema_version": 2,
+  "extends": "studio",
+  "seed": {
+    "canvas": "#161616",
+    "surface": "#242424",
+    "ink": "#fafafa",
+    "accent": "#a2bcff",
+    "info": "#7698fd",
+    "success": "#6bd586",
+    "warn": "#f2cf76",
+    "danger": "#f17471"
+  },
+  "roles": {
+    "canvas": "#161616",
+    "surface.node": "#242424",
+    "surface.container": "#1d1d1d",
+    "surface.callout": "#2a2a2a",
+    "stroke.border": "#3a3a3a",
+    "stroke.connector": "#8c8c8c",
+    "stroke.guide": "#2e2e2e",
+    "text.primary": "#fafafa",
+    "text.muted": "#aeaeae",
+    "text.title": "#fafafa"
+  },
+  "typography": {
+    "base_size_px": 13.0
+  },
+  "form": {
+    "radius": 8,
+    "container_radius": 8,
+    "edge_style": "straight",
+    "edge_label_bg": "pill",
+    "elevation": "flat"
+  }
+}"##;
+
+const OPENCODE_LIGHT_THEME_JSON: &str = r##"{
+  "schema_version": 2,
+  "extends": "studio",
+  "seed": {
+    "canvas": "#ffffff",
+    "surface": "#f2f2f2",
+    "ink": "#161616",
+    "accent": "#3b5cf6",
+    "info": "#3250df",
+    "success": "#1d783c",
+    "warn": "#805711",
+    "danger": "#b82d35"
+  },
+  "roles": {
+    "canvas": "#ffffff",
+    "surface.node": "#f8f8f8",
+    "surface.container": "#fafafa",
+    "surface.callout": "#f2f2f2",
+    "stroke.border": "#d4d4d4",
+    "stroke.connector": "#6b6b6b",
+    "stroke.guide": "#e5e5e5",
+    "text.primary": "#161616",
+    "text.muted": "#5c5c5c",
+    "text.title": "#161616"
+  },
+  "typography": {
+    "base_size_px": 13.0
+  },
+  "form": {
+    "radius": 8,
+    "container_radius": 8,
+    "edge_style": "straight",
+    "edge_label_bg": "pill",
+    "elevation": "flat"
+  }
+}"##;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct MermaidCacheKey {
@@ -26,8 +105,14 @@ struct MermaidCacheKey {
 
 #[derive(Clone)]
 enum CachedMermaidBlock {
-    Rendered(Arc<RenderImage>),
+    DrawList(Arc<DrawList>),
+    SvgImage(Arc<RenderImage>),
     Failed(SharedString),
+}
+
+enum MermaidRenderOutput {
+    DrawList(Arc<DrawList>),
+    Svg(String),
 }
 
 struct MermaidCacheState {
@@ -47,41 +132,142 @@ fn hash_source(source: &str) -> u64 {
     hasher.finish()
 }
 
-fn cached_mermaid_renderer(mode: ThemeMode) -> Result<&'static Renderer, String> {
-    static DARK_RENDERER: OnceLock<Result<Renderer, String>> = OnceLock::new();
-    static LIGHT_RENDERER: OnceLock<Result<Renderer, String>> = OnceLock::new();
+fn opencode_mermaid_theme_json(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::Dark => OPENCODE_DARK_THEME_JSON,
+        ThemeMode::Light => OPENCODE_LIGHT_THEME_JSON,
+    }
+}
+
+struct MermaidRenderers {
+    draw: Renderer,
+    svg: Renderer,
+}
+
+fn cached_mermaid_renderers(mode: ThemeMode) -> Result<&'static MermaidRenderers, String> {
+    static DARK_RENDERERS: OnceLock<Result<MermaidRenderers, String>> = OnceLock::new();
+    static LIGHT_RENDERERS: OnceLock<Result<MermaidRenderers, String>> = OnceLock::new();
 
     let slot = match mode {
-        ThemeMode::Dark => &DARK_RENDERER,
-        ThemeMode::Light => &LIGHT_RENDERER,
+        ThemeMode::Dark => &DARK_RENDERERS,
+        ThemeMode::Light => &LIGHT_RENDERERS,
     };
     let result = slot.get_or_init(|| {
         let appearance = match mode {
             ThemeMode::Dark => Appearance::Dark,
             ThemeMode::Light => Appearance::Light,
         };
-        Renderer::builder()
-            .with_svg_pipeline(SvgPipeline::resvg_safe())
-            .with_theme_preset(BuiltinPreset::Studio, Some(appearance))
+        let compiled = ThemeCompiler::new()
+            .compile_json(
+                opencode_mermaid_theme_json(mode).as_bytes(),
+                Some(appearance),
+            )
+            .map_err(|err| format!("mermaid theme compile error: {err}"))?;
+        // Omit `SvgPipeline` on the DrawList renderer because `validate_svg_output_profile`
+        // rejects `resvg_safe` postprocessors for `NativeCompact` (`DrawList`), and configure
+        // classic SVG-label / linear-curve defaults required by `merman-render-flow` compact mode.
+        let draw_config = MermaidConfig::from_value(serde_json::json!({
+            "layout": "dagre",
+            "look": "classic",
+            "htmlLabels": false,
+            "flowchart": {
+                "htmlLabels": false,
+                "curve": "linear"
+            },
+            "class": { "htmlLabels": false },
+            "state": { "htmlLabels": false },
+            "er": { "htmlLabels": false }
+        }));
+        let draw = Renderer::builder()
+            .with_site_config(draw_config)
+            .with_native_theme(ThemeSelection::compiled(Arc::clone(&compiled)))
             .build()
-            .map_err(|err| format!("mermaid renderer error: {err}"))
+            .map_err(|err| format!("mermaid draw renderer error: {err}"))?;
+        let svg = Renderer::builder()
+            .with_svg_pipeline(SvgPipeline::resvg_safe())
+            .with_native_theme(ThemeSelection::compiled(compiled))
+            .build()
+            .map_err(|err| format!("mermaid svg renderer error: {err}"))?;
+        Ok(MermaidRenderers { draw, svg })
     });
     match result {
-        Ok(renderer) => Ok(renderer),
+        Ok(renderers) => Ok(renderers),
         Err(err) => Err(err.clone()),
     }
 }
 
-/// Renders Mermaid source to a resvg-safe Studio-themed SVG string using `merman`.
+/// Renders Mermaid source to an OpenCode-themed SVG string using `merman`.
 fn render_mermaid_svg(source: &str, mode: ThemeMode) -> Result<String, String> {
-    let renderer = cached_mermaid_renderer(mode)?;
-    let output = renderer
+    let renderers = cached_mermaid_renderers(mode)?;
+    let output = renderers
+        .svg
         .render_svg(source)
         .map_err(|err| format!("mermaid render error: {err}"))?;
     Ok(output.svg().to_string())
 }
 
-/// `TextView` plugin intercepting `mermaid` fenced code blocks into asynchronously rasterized GPUI images.
+/// Renders Mermaid source to a native `DrawList`, falling back to SVG for unsupported families.
+fn render_mermaid_output(source: &str, mode: ThemeMode) -> Result<MermaidRenderOutput, String> {
+    let renderers = cached_mermaid_renderers(mode)?;
+    let request = renderers
+        .draw
+        .default_draw_list_request()
+        .with_expand_markers(true);
+    match renderers
+        .draw
+        .render_draw_list_with(source, request, OperationControl::new())
+    {
+        Ok(draw_list) => Ok(MermaidRenderOutput::DrawList(Arc::new(draw_list))),
+        Err(RenderError::Svg(SvgRenderError::UnsupportedSvgOutputProfile { .. })) => {
+            render_mermaid_svg(source, mode).map(MermaidRenderOutput::Svg)
+        }
+        Err(err) => Err(format!("mermaid render error: {err}")),
+    }
+}
+
+fn wrap_scrollable_diagram(
+    source_hash: u64,
+    content: gpui::AnyElement,
+    palette: ThemePalette,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::AnyElement {
+    let scroll_handle = window.use_keyed_state(
+        SharedString::from(format!("mermaid-scroll-{source_hash:x}")),
+        cx,
+        |_, _| ScrollHandle::new(),
+    );
+    let handle = scroll_handle.read(cx).clone();
+    div()
+        .relative()
+        .my_2()
+        .w_full()
+        .min_w_0()
+        .rounded(px(Metrics::RADIUS_LG))
+        .bg(palette.bg)
+        .border_1()
+        .border_color(palette.border)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .id(SharedString::from(format!(
+                    "mermaid-scroll-vp-{source_hash:x}"
+                )))
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&handle)
+                .p(px(12.))
+                .pb(px(16.))
+                .child(content),
+        )
+        .child(Scrollbar::horizontal(&handle))
+        .into_any_element()
+}
+
+/// `TextView` plugin intercepting `mermaid` fenced code blocks into native GPUI `DrawList` canvases
+/// with OpenCode-themed SVG fallback for diagram families outside `native-compact`.
 #[derive(Clone)]
 pub struct MermaidMarkdownPlugin {
     state: Arc<Mutex<MermaidCacheState>>,
@@ -94,7 +280,7 @@ impl Default for MermaidMarkdownPlugin {
 }
 
 impl MermaidMarkdownPlugin {
-    /// Creates a shared Mermaid Markdown block plugin with a bounded image cache.
+    /// Creates a shared Mermaid Markdown block plugin with a bounded cache.
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(MermaidCacheState {
@@ -109,7 +295,7 @@ impl MermaidMarkdownPlugin {
             .my_2()
             .px(px(12.))
             .py(px(10.))
-            .rounded(px(8.))
+            .rounded(px(Metrics::RADIUS_LG))
             .bg(palette.surface)
             .border_1()
             .border_color(palette.border)
@@ -119,13 +305,14 @@ impl MermaidMarkdownPlugin {
             .into_any_element()
     }
 
-    /// Renders raw Mermaid source into a cached polychrome image, placeholder while rasterizing off-thread, or error diagnostic element.
+    /// Renders raw Mermaid source as a native GPUI `DrawList`, SVG fallback, placeholder, or error card.
     fn render_block(&self, source: &str, window: &mut Window, cx: &mut App) -> gpui::AnyElement {
         let mode = cx.theme().mode;
         let palette = ThemePalette::for_mode(mode);
+        let source_hash = hash_source(source);
         let key = MermaidCacheKey {
             dark: mode == ThemeMode::Dark,
-            source_hash: hash_source(source),
+            source_hash,
         };
 
         let lookup = {
@@ -144,20 +331,48 @@ impl MermaidMarkdownPlugin {
         };
 
         match lookup {
-            CacheLookup::Hit(CachedMermaidBlock::Rendered(rendered)) => div()
-                .my_2()
-                .p(px(10.))
-                .rounded(px(8.))
-                .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border)
-                .overflow_hidden()
-                .child(img(rendered).max_w_full())
-                .into_any_element(),
+            CacheLookup::Hit(CachedMermaidBlock::DrawList(draw_list)) => {
+                let sz = mermaid_draw::draw_list_size(&draw_list);
+                let paint_list = Arc::clone(&draw_list);
+                let diagram_canvas = canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        mermaid_draw::paint_draw_list(bounds, &paint_list, window, cx)
+                    },
+                )
+                .flex_shrink_0()
+                .w(px(sz.width))
+                .min_w(px(sz.width))
+                .h(px(sz.height));
+                wrap_scrollable_diagram(
+                    source_hash,
+                    diagram_canvas.into_any_element(),
+                    palette,
+                    window,
+                    cx,
+                )
+            }
+            CacheLookup::Hit(CachedMermaidBlock::SvgImage(rendered)) => {
+                // `gpui::SvgRenderer::render_single_frame(_, 1.0)` rasterizes at 2.0x (`SMOOTH_SVG_SCALE_FACTOR`).
+                let raw = rendered.size(0);
+                let w = px(raw.width.0 as f32 / 2.0);
+                let h = px(raw.height.0 as f32 / 2.0);
+                let mut image_el = img(rendered).flex_shrink_0();
+                if w > px(0.) && h > px(0.) {
+                    image_el = image_el.w(w).min_w(w).h(h);
+                }
+                wrap_scrollable_diagram(
+                    source_hash,
+                    image_el.into_any_element(),
+                    palette,
+                    window,
+                    cx,
+                )
+            }
             CacheLookup::Hit(CachedMermaidBlock::Failed(err)) => div()
                 .my_2()
                 .p(px(10.))
-                .rounded(px(8.))
+                .rounded(px(Metrics::RADIUS_LG))
                 .bg(palette.danger_bg)
                 .border_1()
                 .border_color(palette.danger_border)
@@ -187,21 +402,24 @@ impl MermaidMarkdownPlugin {
                 let executor = cx.background_executor().clone();
 
                 cx.spawn(async move |cx| {
-                    let rendered = executor
+                    let next_entry = executor
                         .spawn(async move {
-                            render_mermaid_svg(&source_owned, mode).and_then(|svg| {
-                                svg_renderer
-                                    .render_single_frame(svg.as_bytes(), 1.0)
-                                    .map_err(|err| {
-                                        format!("mermaid svg rasterization error: {err}")
-                                    })
-                            })
+                            match render_mermaid_output(&source_owned, mode) {
+                                Ok(MermaidRenderOutput::DrawList(list)) => {
+                                    CachedMermaidBlock::DrawList(list)
+                                }
+                                Ok(MermaidRenderOutput::Svg(svg)) => {
+                                    match svg_renderer.render_single_frame(svg.as_bytes(), 1.0) {
+                                        Ok(image) => CachedMermaidBlock::SvgImage(image),
+                                        Err(err) => CachedMermaidBlock::Failed(SharedString::from(
+                                            format!("mermaid svg rasterization error: {err}"),
+                                        )),
+                                    }
+                                }
+                                Err(err) => CachedMermaidBlock::Failed(SharedString::from(err)),
+                            }
                         })
                         .await;
-                    let next_entry = match rendered {
-                        Ok(image) => CachedMermaidBlock::Rendered(image),
-                        Err(err) => CachedMermaidBlock::Failed(SharedString::from(err)),
-                    };
                     let updated = {
                         let mut guard = state.lock().unwrap_or_else(|poison| poison.into_inner());
                         let was_in_flight = guard.in_flight.remove(&key);
@@ -270,25 +488,73 @@ impl MarkdownPlugin for MermaidMarkdownPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{Context, Render, size};
 
     #[test]
-    fn render_mermaid_svg_table() {
-        let flowchart = "flowchart LR\n  A[Start] --> B[End]";
-        let svg_dark =
-            render_mermaid_svg(flowchart, ThemeMode::Dark).expect("render dark mermaid svg");
+    fn opencode_themes_compile_and_render_draw_list_and_svg_fallback() {
+        ThemeCompiler::new()
+            .compile_json(OPENCODE_DARK_THEME_JSON.as_bytes(), Some(Appearance::Dark))
+            .expect("dark OpenCode theme v2 must compile");
+        ThemeCompiler::new()
+            .compile_json(
+                OPENCODE_LIGHT_THEME_JSON.as_bytes(),
+                Some(Appearance::Light),
+            )
+            .expect("light OpenCode theme v2 must compile");
+
+        let flow = "flowchart LR\n  A[\"POST /reviews\"] --> B{\"sameGradeInputs()?\"}\n  B -->|yes| C[\"storeGradeCache()\"]\n  B -->|no| D[\"Skip cache write\"]";
+        let renderers = cached_mermaid_renderers(ThemeMode::Dark).expect("dark renderers");
+        let draw_req = renderers
+            .draw
+            .default_draw_list_request()
+            .with_expand_markers(true);
+        let list = renderers
+            .draw
+            .render_draw_list_with(flow, draw_req, OperationControl::new())
+            .expect("flowchart must produce DrawList directly");
+        assert!(!list.groups().is_empty());
+        assert!(list.viewport().view_box.width > 0.0);
+        assert!(list.viewport().view_box.height > 0.0);
+        let has_edge_label_pill = list.groups().iter().any(|g| {
+            g.role == merman::draw_list::DrawRole::EdgeLabel
+                && g.items.iter().any(|item| {
+                    matches!(
+                        item,
+                        merman::draw_list::DrawItem::Rect { .. }
+                            | merman::draw_list::DrawItem::Path(_)
+                    )
+                })
+        });
+        assert!(
+            has_edge_label_pill,
+            "expected EdgeLabel group with background shape for edge_label_bg=\"pill\""
+        );
+        match render_mermaid_output(flow, ThemeMode::Dark).expect("dark flowchart draw list") {
+            MermaidRenderOutput::DrawList(_) => {}
+            MermaidRenderOutput::Svg(_) => panic!("expected DrawList for flowchart"),
+        }
+
+        let mindmap = "mindmap\n  root((Krakozhia))\n    Desktop\n      GPUI";
+        match render_mermaid_output(mindmap, ThemeMode::Dark).expect("mindmap fallback svg") {
+            MermaidRenderOutput::Svg(svg) => {
+                assert!(svg.contains("<svg"));
+                assert!(
+                    !svg.to_ascii_lowercase().contains("#0f141c"),
+                    "Studio navy canvas leaked into OpenCode SVG"
+                );
+            }
+            MermaidRenderOutput::DrawList(_) => {
+                // If upstream later adds mindmap DrawList support, that is also acceptable.
+            }
+        }
+
+        let svg_dark = render_mermaid_svg(flow, ThemeMode::Dark).expect("render dark svg");
+        let svg_light = render_mermaid_svg(flow, ThemeMode::Light).expect("render light svg");
         assert!(svg_dark.contains("<svg"));
-        assert!(svg_dark.contains("Start"));
-        assert!(svg_dark.contains("End"));
-
-        let svg_light =
-            render_mermaid_svg(flowchart, ThemeMode::Light).expect("render light mermaid svg");
         assert!(svg_light.contains("<svg"));
-        assert!(svg_light.contains("Start"));
-        assert!(svg_light.contains("End"));
+        assert!(!svg_dark.to_ascii_lowercase().contains("#0f141c"));
         assert_ne!(svg_dark, svg_light);
-
-        let invalid = render_mermaid_svg("", ThemeMode::Dark);
-        assert!(invalid.is_err());
+        assert!(render_mermaid_output("", ThemeMode::Dark).is_err());
     }
 
     #[test]
@@ -354,14 +620,14 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn render_block_caches_by_theme_errors_and_bounds_capacity(
+    async fn render_block_caches_draw_list_errors_and_scrolls_horizontally(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.update(|cx| {
             gpui_component::init(cx);
         });
         let plugin = MermaidMarkdownPlugin::new();
-        let valid_src = "flowchart LR\n  A[One] --> B[Two]";
+        let valid_src = "flowchart LR\n  A[One] --> B[Two] --> C[Three] --> D[Four] --> E[Five]";
         let light_valid_key = MermaidCacheKey {
             dark: false,
             source_hash: hash_source(valid_src),
@@ -377,7 +643,6 @@ mod tests {
         };
         let visual_cx = cx.add_empty_window();
 
-        // 1. Dark and Light renders enqueue in-flight immediately and complete asynchronously.
         visual_cx.update(|window, cx| {
             gpui_component::Theme::change(ThemeMode::Light, Some(window), cx);
             let _ = plugin.render_block(valid_src, window, cx);
@@ -398,17 +663,24 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
             assert!(guard.in_flight.is_empty());
-            assert!(matches!(
-                guard.entries.peek(&light_valid_key),
-                Some(CachedMermaidBlock::Rendered(_))
-            ));
-            assert!(matches!(
-                guard.entries.peek(&dark_valid_key),
-                Some(CachedMermaidBlock::Rendered(_))
-            ));
+            match guard.entries.peek(&light_valid_key) {
+                Some(CachedMermaidBlock::DrawList(_)) => {}
+                Some(CachedMermaidBlock::SvgImage(_)) => panic!("expected DrawList, got SvgImage"),
+                Some(CachedMermaidBlock::Failed(err)) => {
+                    panic!("expected DrawList for light, got Failed: {err}")
+                }
+                None => panic!("missing light cached entry"),
+            }
+            match guard.entries.peek(&dark_valid_key) {
+                Some(CachedMermaidBlock::DrawList(_)) => {}
+                Some(CachedMermaidBlock::SvgImage(_)) => panic!("expected DrawList, got SvgImage"),
+                Some(CachedMermaidBlock::Failed(err)) => {
+                    panic!("expected DrawList for dark, got Failed: {err}")
+                }
+                None => panic!("missing dark cached entry"),
+            }
         }
 
-        // 2. Render errors are cached so subsequent calls avoid re-invoking merman.
         visual_cx.update(|window, cx| {
             gpui_component::Theme::change(ThemeMode::Light, Some(window), cx);
             let _ = plugin.render_block(invalid_src, window, cx);
@@ -442,7 +714,6 @@ mod tests {
         };
         assert!(still_sentinel);
 
-        // 3. Rendering past MERMAID_CACHE_CAPACITY evicts oldest completed entries without looping in-flight keys.
         visual_cx.update(|window, cx| {
             gpui_component::Theme::change(ThemeMode::Dark, Some(window), cx);
             for idx in 0..(MERMAID_CACHE_CAPACITY + 4) {
@@ -458,5 +729,61 @@ mod tests {
         assert!(guard.in_flight.is_empty());
         assert_eq!(guard.entries.len(), MERMAID_CACHE_CAPACITY);
         assert!(guard.entries.peek(&light_valid_key).is_none());
+    }
+
+    #[gpui::test]
+    async fn render_block_draw_list_paints_and_scrolls_horizontally(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let plugin = MermaidMarkdownPlugin::new();
+        let valid_src = "flowchart LR\n  A[One] --> B[Two] --> C[Three] --> D[Four] --> E[Five]";
+
+        struct DiagramHost {
+            plugin: MermaidMarkdownPlugin,
+            source: &'static str,
+            handle: Option<ScrollHandle>,
+        }
+        impl Render for DiagramHost {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let source_hash = hash_source(self.source);
+                let el = self.plugin.render_block(self.source, window, cx);
+                let h = window.use_keyed_state(
+                    SharedString::from(format!("mermaid-scroll-{source_hash:x}")),
+                    cx,
+                    |_, _| ScrollHandle::new(),
+                );
+                self.handle = Some(h.read(cx).clone());
+                div().w(px(320.)).h(px(300.)).child(el)
+            }
+        }
+
+        let host_window = cx.add_window(|_, _| DiagramHost {
+            plugin: plugin.clone(),
+            source: valid_src,
+            handle: None,
+        });
+        let any_window: gpui::AnyWindowHandle = host_window.into();
+        cx.update(|cx| {
+            let _ = any_window.update(cx, |_, window, cx| {
+                window.resize(size(px(320.), px(300.)));
+                window.draw(cx).clear(cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let _ = any_window.update(cx, |_, window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        });
+        let max_x = host_window
+            .read_with(cx, |host, _| {
+                host.handle.as_ref().expect("scroll handle").max_offset().x
+            })
+            .expect("read handle");
+        assert!(
+            max_x > px(0.),
+            "wide DrawList diagram should overflow horizontally in a 320px host, got max_x={max_x:?}"
+        );
     }
 }
