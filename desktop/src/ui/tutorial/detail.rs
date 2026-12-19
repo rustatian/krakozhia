@@ -159,7 +159,10 @@ fn patch_tutorial_summary(target: &mut TutorialRecord, src: &TutorialRecord) {
     if !src.error_message.is_empty()
         || matches!(
             target.status,
-            pb::TutorialStatus::Ready | pb::TutorialStatus::Requested
+            pb::TutorialStatus::Ready
+                | pb::TutorialStatus::Requested
+                | pb::TutorialStatus::Generating
+                | pb::TutorialStatus::Cancelled
         )
     {
         target.error_message = src.error_message.clone();
@@ -186,10 +189,11 @@ pub struct TutorialDetailView {
     pub(super) error: Option<String>,
     connected: bool,
     load_generation: u64,
+    step_files_generation: u64,
     load_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
     archive_task: Option<Task<()>>,
-    debounced_refresh_task: Option<Task<()>>,
+    pub(super) debounced_refresh_task: Option<Task<()>>,
     pub(super) step_files_cache: BoundedLru<StepFileCacheKey, Vec<TutorialFile>>,
     step_files_tasks: HashMap<StepFileCacheKey, Task<()>>,
     step_files_errors: HashMap<StepFileCacheKey, String>,
@@ -202,6 +206,7 @@ pub struct TutorialDetailView {
     pub(super) file_filter_input: Entity<InputState>,
     last_tree_paths: Vec<String>,
     last_diff_signature: Option<String>,
+    pub(super) current_diff_hunk_count: usize,
     pending_scroll_line: Option<DiffLinePosition>,
     pub(super) guided_diffs: HashMap<GuidedDiffKey, CachedGuidedDiff>,
     pub(super) expanded_hints: HashSet<String>,
@@ -331,6 +336,7 @@ impl TutorialDetailView {
             error: None,
             connected,
             load_generation: 0,
+            step_files_generation: 0,
             load_task: None,
             action_task: None,
             archive_task: None,
@@ -347,6 +353,7 @@ impl TutorialDetailView {
             file_filter_input,
             last_tree_paths: Vec::new(),
             last_diff_signature: None,
+            current_diff_hunk_count: 0,
             pending_scroll_line: None,
             guided_diffs: HashMap::new(),
             expanded_hints: HashSet::new(),
@@ -477,6 +484,16 @@ impl TutorialDetailView {
         })
     }
 
+    fn clear_step_file_state(&mut self) {
+        self.step_files_generation = self.step_files_generation.wrapping_add(1);
+        self.step_files_cache = BoundedLru::new(STEP_CACHE_CAPACITY);
+        self.step_files_tasks.clear();
+        self.step_files_errors.clear();
+        self.guided_diffs.clear();
+        self.last_diff_signature = None;
+        self.current_diff_hunk_count = 0;
+    }
+
     /// Updates connection state when switching endpoints and reloads detail + stream when connected.
     pub fn reset_for_connection(
         &mut self,
@@ -491,11 +508,7 @@ impl TutorialDetailView {
         self.debounced_refresh_task = None;
         self.watch_subscription = None;
         self.watch_pump_task = None;
-        self.step_files_cache = BoundedLru::new(STEP_CACHE_CAPACITY);
-        self.step_files_tasks.clear();
-        self.step_files_errors.clear();
-        self.guided_diffs.clear();
-        self.last_diff_signature = None;
+        self.clear_step_file_state();
         self.last_tree_paths.clear();
         self.detail = None;
         self.error = None;
@@ -511,29 +524,10 @@ impl TutorialDetailView {
         }
     }
 
-    /// Updates transient connection availability without clearing cached data on temporary drops.
-    pub fn set_connected(&mut self, connected: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connected == connected {
-            return;
-        }
-        self.connected = connected;
-        if connected {
-            self.reconnect_watch_stream(window, cx);
-            if self.detail.is_none() || self.error.is_some() {
-                self.reload(window, cx);
-            }
-        } else {
-            self.watch_subscription = None;
-            self.watch_pump_task = None;
-            self.stream_interrupted = true;
-            self.watch_stream_state = WatchStreamState::Reconnecting("disconnected".to_string());
-            cx.notify();
-        }
-    }
-
     /// Drops the live stream and clears active requests when a connection attempt fails.
     pub fn disconnect_for_connection(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
+        self.step_files_generation = self.step_files_generation.wrapping_add(1);
         self.load_task = None;
         self.action_task = None;
         self.archive_task = None;
@@ -638,7 +632,7 @@ impl TutorialDetailView {
         if self.step_files_cache.get(&key).is_some() || self.step_files_tasks.contains_key(&key) {
             return;
         }
-        let generation = self.load_generation;
+        let generation = self.step_files_generation;
         self.step_files_errors.remove(&key);
         let call = cx
             .global::<GrpcClient>()
@@ -647,10 +641,10 @@ impl TutorialDetailView {
         let task = cx.spawn_in(window, async move |view, cx| {
             let outcome = call.recv().await;
             let _ = view.update_in(cx, |this, window, cx| {
-                this.step_files_tasks.remove(&key_for_task);
-                if this.load_generation != generation {
+                if this.step_files_generation != generation {
                     return;
                 }
+                this.step_files_tasks.remove(&key_for_task);
                 match outcome {
                     Ok(files) => {
                         this.step_files_errors.remove(&key_for_task);
@@ -948,6 +942,7 @@ impl TutorialDetailView {
             };
             self.selection = TutorialSelection::Step(step_idx);
             self.code_mode = next_mode;
+            self.inline_composer = None;
             self.selected_file_path = Some(file_path.to_string());
             self.last_diff_signature = None;
             self.last_tree_paths.clear();
@@ -1143,8 +1138,15 @@ impl TutorialDetailView {
         let files_changed = self.last_diff_signature.as_deref() != Some(mode_sig.as_str());
         let diff_file = if files_changed {
             match self.code_mode {
-                TutorialCodeMode::Diff => build_diff_from_tutorial(file).file,
-                TutorialCodeMode::Full => build_full_file_for_tutorial(file),
+                TutorialCodeMode::Diff => {
+                    let built = build_diff_from_tutorial(file);
+                    self.current_diff_hunk_count = built.hunk_count;
+                    built.file
+                }
+                TutorialCodeMode::Full => {
+                    self.current_diff_hunk_count = 0;
+                    build_full_file_for_tutorial(file)
+                }
                 TutorialCodeMode::Guided => None,
             }
         } else {
@@ -1529,15 +1531,7 @@ impl TutorialDetailView {
             let weak: WeakEntity<Self> = cx.entity().downgrade();
             window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
                 let weak = weak.clone();
-                let sel_clone = InlineSelection {
-                    step_index: sel.step_index,
-                    file_path: sel.file_path.clone(),
-                    side: sel.side,
-                    start_line: sel.start_line,
-                    end_line: sel.end_line,
-                    code_snippet: sel.code_snippet.clone(),
-                    target_key: sel.target_key.clone(),
-                };
+                let sel_clone = sel.clone();
                 alert
                     .confirm()
                     .title("Discard unsent inline question?")
@@ -2042,6 +2036,7 @@ impl TutorialDetailView {
             }
         }
 
+        let prev_status = self.detail.as_ref().map(|d| d.tutorial.status);
         if let Some(summary) = &ev.tutorial_summary
             && let Some(d) = &mut self.detail
         {
@@ -2109,12 +2104,10 @@ impl TutorialDetailView {
                 return;
             }
             "tutorial.steps" => {
-                self.step_files_cache = BoundedLru::new(STEP_CACHE_CAPACITY);
-                self.guided_diffs.clear();
+                self.clear_step_file_state();
                 self.schedule_debounced_refresh(window, cx);
             }
             "tutorial.status" | "tutorial.requested" | "tutorial.cancelled" => {
-                let prev_status = self.detail.as_ref().map(|d| d.tutorial.status);
                 if let Some(d) = &mut self.detail {
                     if ev.status != pb::TutorialStatus::Unspecified {
                         d.tutorial.status = ev.status;
@@ -2128,7 +2121,10 @@ impl TutorialDetailView {
                         d.tutorial.error_message = ev.error_message.clone();
                     } else if matches!(
                         ev.status,
-                        pb::TutorialStatus::Ready | pb::TutorialStatus::Requested
+                        pb::TutorialStatus::Ready
+                            | pb::TutorialStatus::Requested
+                            | pb::TutorialStatus::Generating
+                            | pb::TutorialStatus::Cancelled
                     ) {
                         d.tutorial.error_message.clear();
                     }
@@ -2137,8 +2133,7 @@ impl TutorialDetailView {
                 if ev.status == pb::TutorialStatus::Ready
                     && prev_status != Some(pb::TutorialStatus::Ready)
                 {
-                    self.step_files_cache = BoundedLru::new(STEP_CACHE_CAPACITY);
-                    self.guided_diffs.clear();
+                    self.clear_step_file_state();
                     self.schedule_debounced_refresh(window, cx);
                     if self.last_notified_status != Some(pb::TutorialStatus::Ready) {
                         self.last_notified_status = Some(pb::TutorialStatus::Ready);

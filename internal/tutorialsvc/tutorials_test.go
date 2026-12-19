@@ -448,14 +448,6 @@ func TestTutorialLifecycleEventPublishAndCommentStatus(t *testing.T) {
 			t.Fatalf("%s: timed out waiting for viewer event", tc.name)
 		}
 
-		// Drain any presence event triggered by human comments before reading the next case.
-		if tc.author == store.CommentAuthorHuman {
-			select {
-			case <-viewerSub.ch:
-			default:
-			}
-		}
-
 		select {
 		case bev := <-busSub.Events():
 			if bev.Action != tc.evType || bev.Activity == nil || bev.Activity.Action != tc.activityAction || bev.Activity.Detail != comment.FilePath {

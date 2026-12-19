@@ -20,6 +20,13 @@ use crate::ui::review::badges::{comment_status_style, now_unix_secs, status_pill
 use super::detail::TutorialDetailView;
 use super::{comment_author_label, note_category_style};
 
+pub(super) struct CommentCardOptions<'a> {
+    pub id_prefix: &'a str,
+    pub compact: bool,
+    pub hide_code_snippet: bool,
+    pub now: i64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CommentStatusFilter {
     #[default]
@@ -274,8 +281,7 @@ impl TutorialDetailView {
     pub(super) fn render_comment_thread_card(
         &self,
         thread: &TutorialCommentThread,
-        compact: bool,
-        now: i64,
+        opts: CommentCardOptions<'_>,
         palette: GruvboxPalette,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -295,11 +301,13 @@ impl TutorialDetailView {
             "Resolve"
         };
         let cid = root.id;
+        let id_prefix = opts.id_prefix;
+        let now = opts.now;
         let jump_comment = root.clone();
         let reply_entry = self.reply_composers.get(&cid);
         let reply_open = reply_entry.is_some_and(|e| e.open);
         let root_refs = self.render_code_ref_chips(
-            &format!("tut-comment-{cid}"),
+            &format!("{id_prefix}-comment-{cid}"),
             &root.references,
             Some(root.step_index),
             palette,
@@ -307,7 +315,7 @@ impl TutorialDetailView {
         );
 
         let mut card = v_flex()
-            .p(px(if compact { 10. } else { 12. }))
+            .p(px(if opts.compact { 10. } else { 12. }))
             .rounded(px(8.))
             .bg(palette.surface)
             .border_1()
@@ -342,7 +350,7 @@ impl TutorialDetailView {
                             .when(!loc_label.is_empty(), |el| {
                                 el.child(
                                     Button::new(SharedString::from(format!(
-                                        "tut-comment-jump-{cid}"
+                                        "{id_prefix}-comment-jump-{cid}"
                                     )))
                                     .outline()
                                     .xsmall()
@@ -377,7 +385,7 @@ impl TutorialDetailView {
                             )
                             .child(
                                 Button::new(SharedString::from(format!(
-                                    "tut-comment-status-{cid}"
+                                    "{id_prefix}-comment-status-{cid}"
                                 )))
                                 .ghost()
                                 .xsmall()
@@ -391,38 +399,41 @@ impl TutorialDetailView {
                             ),
                     ),
             )
-            .when(!root.code_snippet.trim().is_empty(), |el| {
-                el.child(
-                    h_flex()
-                        .items_start()
-                        .justify_between()
-                        .gap(px(6.))
-                        .p(px(8.))
-                        .rounded(px(6.))
-                        .bg(palette.surface_2)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .font_family(MONO_FONT)
-                                .text_color(palette.fg_muted)
-                                .child(root.code_snippet.clone()),
-                        )
-                        .child(
-                            Clipboard::new(SharedString::from(format!(
-                                "copy-comment-snippet-{cid}"
-                            )))
-                            .value(root.code_snippet.clone())
-                            .tooltip("Copy snippet"),
-                        ),
-                )
-            })
+            .when(
+                !opts.hide_code_snippet && !root.code_snippet.trim().is_empty(),
+                |el| {
+                    el.child(
+                        h_flex()
+                            .items_start()
+                            .justify_between()
+                            .gap(px(6.))
+                            .p(px(8.))
+                            .rounded(px(6.))
+                            .bg(palette.surface_2)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .text_color(palette.fg_muted)
+                                    .child(root.code_snippet.clone()),
+                            )
+                            .child(
+                                Clipboard::new(SharedString::from(format!(
+                                    "{id_prefix}-copy-snippet-{cid}"
+                                )))
+                                .value(root.code_snippet.clone())
+                                .tooltip("Copy snippet"),
+                            ),
+                    )
+                },
+            )
             .child(
                 TextView::markdown(
-                    SharedString::from(format!("tut-comment-body-{cid}")),
+                    SharedString::from(format!("{id_prefix}-comment-body-{cid}")),
                     root.body.clone(),
                 )
                 .plugin(self.mermaid_plugin.clone())
@@ -439,7 +450,7 @@ impl TutorialDetailView {
             for reply in &thread.replies {
                 let rep_is_agent = reply.author == pb::CommentAuthor::Agent;
                 let rep_refs = self.render_code_ref_chips(
-                    &format!("tut-reply-{}", reply.id),
+                    &format!("{id_prefix}-reply-{}", reply.id),
                     &reply.references,
                     Some(reply.step_index),
                     palette,
@@ -479,7 +490,7 @@ impl TutorialDetailView {
                         )
                         .child(
                             TextView::markdown(
-                                SharedString::from(format!("tut-reply-body-{}", reply.id)),
+                                SharedString::from(format!("{id_prefix}-reply-body-{}", reply.id)),
                                 reply.body.clone(),
                             )
                             .plugin(self.mermaid_plugin.clone())
@@ -492,26 +503,31 @@ impl TutorialDetailView {
         }
 
         if reply_open && let Some(entry) = reply_entry {
-            card = card.child(
-                v_flex()
-                    .gap(px(6.))
-                    .child(Textarea::new(&entry.input).disabled(self.busy))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(6.))
-                            .child(
-                                Button::new(SharedString::from(format!("tut-reply-cancel-{cid}")))
+            card =
+                card.child(
+                    v_flex()
+                        .gap(px(6.))
+                        .child(Textarea::new(&entry.input).disabled(self.busy))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.))
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "{id_prefix}-reply-cancel-{cid}"
+                                    )))
                                     .ghost()
                                     .xsmall()
                                     .label("Cancel")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.close_reply_composer(cid, cx);
                                     })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("tut-reply-submit-{cid}")))
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "{id_prefix}-reply-submit-{cid}"
+                                    )))
                                     .primary()
                                     .xsmall()
                                     .label("Reply")
@@ -519,13 +535,13 @@ impl TutorialDetailView {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.submit_reply(cid, window, cx);
                                     })),
-                            ),
-                    ),
-            );
+                                ),
+                        ),
+                );
         } else {
             card = card.child(
                 h_flex().child(
-                    Button::new(SharedString::from(format!("tut-reply-open-{cid}")))
+                    Button::new(SharedString::from(format!("{id_prefix}-reply-open-{cid}")))
                         .ghost()
                         .xsmall()
                         .icon(IconName::MessageSquare)
@@ -640,10 +656,25 @@ impl TutorialDetailView {
                     "No questions in this view yet. Ask below or click a code gutter line.",
                 ));
         } else {
+            let id_prefix = if is_overview {
+                "tut-qa-overview"
+            } else {
+                "tut-qa-step"
+            };
+            let hide_code_snippet = !is_overview && !self.is_step_revealed(step_index);
             let mut threads = v_flex().gap(px(8.));
             for thread in visible_threads {
-                threads =
-                    threads.child(self.render_comment_thread_card(thread, false, now, palette, cx));
+                threads = threads.child(self.render_comment_thread_card(
+                    thread,
+                    CommentCardOptions {
+                        id_prefix,
+                        compact: false,
+                        hide_code_snippet,
+                        now,
+                    },
+                    palette,
+                    cx,
+                ));
             }
             panel = panel.child(threads);
         }
@@ -725,13 +756,13 @@ pub(super) fn open_question_counts_for_step(
             } else {
                 t.root.step_index == step_index
             };
-            matches_scope && t.root.status != pb::CommentStatus::Resolved
+            matches_scope && t.root.status == pb::CommentStatus::Open
         })
         .count()
 }
 
 pub(super) fn note_ids_rendered_in_sections(
-    sections: &[crate::api::TutorialSection],
+    sections: &[&crate::api::TutorialSection],
     notes: &[&TutorialNote],
 ) -> HashSet<i64> {
     let mut covered = HashSet::new();

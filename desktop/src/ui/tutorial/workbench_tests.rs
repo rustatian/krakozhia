@@ -23,10 +23,7 @@ use crate::pb::workspace_service_server::{WorkspaceService, WorkspaceServiceServ
 use crate::state::{AppRoute, DesktopSettings};
 use crate::test_support::{draw_frames, pump_until};
 use crate::theme::{ThemePreference, apply_theme, register_bundled_fonts};
-use crate::ui::{
-    AppShell, NextTutorialStep, PrevTutorialStep, ToggleBuildMode, TutorialModeDiff,
-    TutorialModeFull, TutorialModeGuided, bind_keys,
-};
+use crate::ui::{AppShell, NextTutorialStep, PrevTutorialStep, bind_keys};
 
 use super::detail::{ExplorerKey, StepFileCacheKey, WatchStreamState};
 use super::{
@@ -1883,27 +1880,33 @@ fn tutorial_workbench_step_lazy_lru_modes_build_mode_visuals_and_completion(
         "Step 1 must hit BoundedLru cache on revisit"
     );
 
-    // `2`, `3`, `1` keyboard bindings + actions switch Diff -> Full -> Guided modes.
-    visual_cx.dispatch_action(TutorialModeDiff);
+    // `2`, `3`, `1` keyboard bindings switch Diff -> Full -> Guided modes while `tut-detail-root` has focus.
+    visual_cx.update(|window, cx| {
+        let focus = tut_entity.read(cx).focus_handle.clone();
+        focus.focus(window, cx);
+    });
+    draw_frames(visual_cx, 1);
+
+    visual_cx.simulate_keystrokes("2");
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&tut_entity, |tut, _| {
         assert_eq!(tut.code_mode(), TutorialCodeMode::Diff);
     });
 
-    visual_cx.dispatch_action(TutorialModeFull);
+    visual_cx.simulate_keystrokes("3");
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&tut_entity, |tut, _| {
         assert_eq!(tut.code_mode(), TutorialCodeMode::Full);
     });
 
-    visual_cx.dispatch_action(TutorialModeGuided);
+    visual_cx.simulate_keystrokes("1");
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&tut_entity, |tut, _| {
         assert_eq!(tut.code_mode(), TutorialCodeMode::Guided);
     });
 
-    // Build Mode hides code until revealed while preserving `skip_risk` notes and status bar flag.
-    visual_cx.dispatch_action(ToggleBuildMode);
+    // `b` toggles Build Mode, hiding code until revealed while keeping `skip_risk` notes visible.
+    visual_cx.simulate_keystrokes("b");
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&tut_entity, |tut, _| {
         assert!(tut.build_mode());
@@ -1920,6 +1923,38 @@ fn tutorial_workbench_step_lazy_lru_modes_build_mode_visuals_and_completion(
         assert!(metrics.build_mode);
         assert_eq!(metrics.step_label, "Step 1");
     });
+
+    // Focusing an Input/Textarea suppresses tutorial single-key shortcuts (`b`, `n`, `p`, `1..3`).
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.step_composer.update(cx, |input, cx| {
+                input.focus(window, cx);
+            });
+        });
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.simulate_keystrokes("b n");
+    draw_frames(visual_cx, 1);
+    visual_cx.read_entity(&tut_entity, |tut, cx| {
+        assert!(
+            tut.build_mode(),
+            "`b` must not toggle Build Mode while typing in composer"
+        );
+        assert_eq!(
+            tut.selection(),
+            TutorialSelection::Step(1),
+            "`n` must not advance step while typing in composer"
+        );
+        assert_eq!(tut.step_composer.read(cx).value(), "bn");
+    });
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.step_composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            tut.focus_handle.focus(window, cx);
+        });
+    });
+    draw_frames(visual_cx, 1);
 
     visual_cx.update(|window, cx| {
         tut_entity.update(cx, |tut, cx| {
@@ -2052,14 +2087,21 @@ fn tutorial_workbench_live_events_preserve_drafts_guard_navigation_and_notificat
         });
     });
 
-    // Emit live gRPC WatchTutorialEvents deltas: worker presence, worker reply, comment resolve, status update.
+    // Emit live gRPC WatchTutorialEvents deltas: presence, worker reply, comment resolve, status update.
     h.server.emit_tutorial_event(pb::TutorialEvent {
-        event: "worker.status".to_string(),
+        event: "presence".to_string(),
         tutorial_id: "tut_1".to_string(),
         worker_status: pb::WorkerPresenceStatus::Replying as i32,
         workers: 1,
         replying_comment_id: 301,
         ..Default::default()
+    });
+    pump_until(visual_cx, "presence event updated worker status", || {
+        visual_cx.read_entity(&tut_entity, |tut, _| {
+            tut.worker_status == pb::WorkerPresenceStatus::Replying
+                && tut.workers == 1
+                && tut.replying_comment_id == 301
+        })
     });
     h.server.emit_tutorial_event(pb::TutorialEvent {
         event: "comment.replied".to_string(),
@@ -2314,4 +2356,284 @@ fn tutorial_workbench_archive_streaming_export_and_retry_cancel(cx: &mut TestApp
     let guard = h.server.state.lock().expect("lock");
     assert_eq!(guard.cancel_calls, vec!["tut_2".to_string()]);
     assert_eq!(guard.retry_calls, vec!["tut_2".to_string()]);
+}
+
+#[gpui::test]
+fn tutorial_workbench_generating_to_ready_and_steps_replaced_live_refresh(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_2".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(
+        visual_cx,
+        "tut_2 generating detail and stream ready",
+        || {
+            visual_cx.read_entity(&h.shell, |shell, cx| {
+                shell.tutorial_detail.as_ref().is_some_and(|d| {
+                    let tut = d.read(cx);
+                    tut.detail.as_ref().is_some_and(|det| {
+                        det.tutorial.status == pb::TutorialStatus::Generating
+                            && det.files_meta.is_empty()
+                    }) && tut.watch_stream_state == WatchStreamState::Connected
+                })
+            })
+        },
+    );
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tut_2 detail");
+
+    let sync_before = (1..=12)
+        .map(|n| format!("// sync before {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let sync_after_v1 = [
+        "pub fn sync_v1() {",
+        "    reconcile();",
+        "}",
+        "// sync before 4",
+        "// sync before 5",
+        "// sync before 6",
+        "// sync before 7",
+        "// sync before 8",
+        "// sync before 9",
+        "// sync before 10",
+        "// sync before 11",
+        "// sync before 12",
+    ]
+    .join("\n")
+        + "\n";
+    let sync_diff_v1 = [
+        "--- a/src/sync.rs",
+        "+++ b/src/sync.rs",
+        "@@ -1,3 +1,3 @@",
+        "-// sync before 1",
+        "-// sync before 2",
+        "-// sync before 3",
+        "+pub fn sync_v1() {",
+        "+    reconcile();",
+        "+}",
+    ]
+    .join("\n")
+        + "\n";
+
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        let detail = guard.detail_by_id.get_mut("tut_2").expect("tut_2 detail");
+        let tut = detail.tutorial.as_mut().expect("tut_2 record");
+        tut.status = pb::TutorialStatus::Ready as i32;
+        tut.status_message = "Ready".to_string();
+        tut.error_message.clear();
+        detail.steps[0].sections = vec![pb::TutorialSection {
+            id: "sec-sync".to_string(),
+            title: "Sync loop".to_string(),
+            file_path: "src/sync.rs".to_string(),
+            start_line: 1,
+            end_line: 3,
+            ..Default::default()
+        }];
+        detail.files_meta = vec![pb::TutorialFileMeta {
+            id: 2001,
+            tutorial_id: "tut_2".to_string(),
+            step_index: 1,
+            path: "src/sync.rs".to_string(),
+            change_type: pb::FileChangeType::Modified as i32,
+            language: "rust".to_string(),
+            added_lines: 3,
+            deleted_lines: 3,
+        }];
+        guard.step_files.insert(
+            StepFileCacheKey {
+                tutorial_id: "tut_2".to_string(),
+                step_index: 1,
+            },
+            vec![pb::TutorialFile {
+                id: 2001,
+                tutorial_id: "tut_2".to_string(),
+                step_index: 1,
+                path: "src/sync.rs".to_string(),
+                change_type: pb::FileChangeType::Modified as i32,
+                language: "rust".to_string(),
+                added_lines: 3,
+                deleted_lines: 3,
+                before_content: sync_before.clone(),
+                after_content: sync_after_v1,
+                unified_diff: sync_diff_v1,
+            }],
+        );
+    }
+
+    // Emit Ready event WITH tutorial_summary attached (matches production publishTutorialLifecycleEvent).
+    h.server.emit_tutorial_event(pb::TutorialEvent {
+        event: "tutorial.status".to_string(),
+        tutorial_id: "tut_2".to_string(),
+        status: pb::TutorialStatus::Ready as i32,
+        status_message: "Ready".to_string(),
+        tutorial_summary: Some(pb::TutorialSummary {
+            url: "https://kb.example/tutorials/tut_2".to_string(),
+            tutorial: Some(pb::Tutorial {
+                id: "tut_2".to_string(),
+                status: pb::TutorialStatus::Ready as i32,
+                status_message: "Ready".to_string(),
+                ..Default::default()
+            }),
+            step_count: 1,
+            completed_step_count: 0,
+            open_comment_count: 0,
+        }),
+        ..Default::default()
+    });
+
+    pump_until(visual_cx, "Ready event scheduled debounced reload", || {
+        visual_cx.read_entity(&tut_entity, |tut, _| tut.debounced_refresh_task.is_some())
+    });
+    visual_cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+
+    pump_until(
+        visual_cx,
+        "tut_2 transitioned Generating -> Ready and reloaded new steps/files_meta",
+        || {
+            visual_cx.read_entity(&tut_entity, |tut, _| {
+                !tut.loading
+                    && tut.detail.as_ref().is_some_and(|d| {
+                        d.tutorial.status == pb::TutorialStatus::Ready && !d.files_meta.is_empty()
+                    })
+            })
+        },
+    );
+
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+        });
+    });
+    pump_until(visual_cx, "tut_2 step 1 Diff loaded with 1 hunk", || {
+        visual_cx.read_entity(&tut_entity, |tut, cx| {
+            tut.cached_step_files(1).is_some()
+                && tut.current_diff_hunk_count == 1
+                && !tut.diff_state.read(cx).files().is_empty()
+        })
+    });
+    draw_frames(visual_cx, 2);
+
+    let calls_before_steps = h
+        .server
+        .state
+        .lock()
+        .expect("lock")
+        .step_files_calls
+        .iter()
+        .filter(|c| c.tutorial_id == "tut_2" && c.step_index == 1)
+        .count();
+
+    // Mutate step 1 file with 2 disjoint hunks and emit `tutorial.steps` while viewing Diff mode.
+    let sync_after_v2 = [
+        "// updated step content",
+        "pub fn sync_v2() {",
+        "    reconcile();",
+        "// sync before 4",
+        "// sync before 5",
+        "// sync before 6",
+        "// sync before 7",
+        "// sync before 8",
+        "// sync before 9",
+        "// sync before 10",
+        "    verify_second_hunk();",
+        "}",
+    ]
+    .join("\n")
+        + "\n";
+    let sync_diff_v2 = [
+        "--- a/src/sync.rs",
+        "+++ b/src/sync.rs",
+        "@@ -1,3 +1,3 @@",
+        "-// sync before 1",
+        "-// sync before 2",
+        "-// sync before 3",
+        "+// updated step content",
+        "+pub fn sync_v2() {",
+        "+    reconcile();",
+        "@@ -11,2 +11,2 @@",
+        "-// sync before 11",
+        "-// sync before 12",
+        "+    verify_second_hunk();",
+        "+}",
+    ]
+    .join("\n")
+        + "\n";
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        guard.step_files.insert(
+            StepFileCacheKey {
+                tutorial_id: "tut_2".to_string(),
+                step_index: 1,
+            },
+            vec![pb::TutorialFile {
+                id: 2001,
+                tutorial_id: "tut_2".to_string(),
+                step_index: 1,
+                path: "src/sync.rs".to_string(),
+                change_type: pb::FileChangeType::Modified as i32,
+                language: "rust".to_string(),
+                added_lines: 5,
+                deleted_lines: 5,
+                before_content: sync_before,
+                after_content: sync_after_v2,
+                unified_diff: sync_diff_v2,
+            }],
+        );
+    }
+
+    h.server.emit_tutorial_event(pb::TutorialEvent {
+        event: "tutorial.steps".to_string(),
+        tutorial_id: "tut_2".to_string(),
+        ..Default::default()
+    });
+
+    pump_until(
+        visual_cx,
+        "tutorial.steps scheduled debounced reload",
+        || visual_cx.read_entity(&tut_entity, |tut, _| tut.debounced_refresh_task.is_some()),
+    );
+    visual_cx
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+
+    pump_until(
+        visual_cx,
+        "tutorial.steps invalidated Diff signature and reloaded updated step file",
+        || {
+            let calls_now = h
+                .server
+                .state
+                .lock()
+                .expect("lock")
+                .step_files_calls
+                .iter()
+                .filter(|c| c.tutorial_id == "tut_2" && c.step_index == 1)
+                .count();
+            calls_now > calls_before_steps
+                && visual_cx.read_entity(&tut_entity, |tut, _| {
+                    tut.cached_step_files(1).is_some_and(|files| {
+                        files
+                            .iter()
+                            .any(|f| f.after_content.contains("updated step content"))
+                    }) && tut.current_diff_hunk_count == 2
+                })
+        },
+    );
+    draw_frames(visual_cx, 2);
 }

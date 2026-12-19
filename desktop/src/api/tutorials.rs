@@ -888,6 +888,7 @@ impl GrpcClient {
 
             let mut filename = String::new();
             let mut total_bytes = 0i64;
+            let mut received_bytes = 0usize;
             let mut stream_err = None;
             loop {
                 match stream.message().await {
@@ -898,10 +899,11 @@ impl GrpcClient {
                         if chunk.total_bytes > 0 {
                             total_bytes = chunk.total_bytes;
                         }
-                        if !chunk.data.is_empty()
-                            && tx.send(ArchiveWriterMsg::Chunk(chunk.data)).await.is_err()
-                        {
-                            break;
+                        if !chunk.data.is_empty() {
+                            received_bytes = received_bytes.saturating_add(chunk.data.len());
+                            if tx.send(ArchiveWriterMsg::Chunk(chunk.data)).await.is_err() {
+                                break;
+                            }
                         }
                     }
                     Ok(None) => break,
@@ -909,6 +911,18 @@ impl GrpcClient {
                         stream_err = Some(ApiError::from(status));
                         break;
                     }
+                }
+            }
+
+            if stream_err.is_none() {
+                if received_bytes == 0 {
+                    stream_err = Some(ApiError::Transport(
+                        "archive stream ended without data".to_string(),
+                    ));
+                } else if total_bytes > 0 && received_bytes as i64 != total_bytes {
+                    stream_err = Some(ApiError::Transport(format!(
+                        "archive stream truncated: received {received_bytes} of {total_bytes} bytes"
+                    )));
                 }
             }
 
@@ -1434,6 +1448,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ok_path = dir.path().join("tour.tar.gz");
         let fail_path = dir.path().join("broken.tar.gz");
+        let truncated_path = dir.path().join("truncated.tar.gz");
+        let empty_path = dir.path().join("empty.tar.gz");
 
         let server = ScriptedTutorialServer::start(
             Vec::new(),
@@ -1458,6 +1474,14 @@ mod tests {
                     }),
                     Err(tonic::Status::internal("stream broke")),
                 ]),
+                ScriptedTutorialAttempt::ArchiveChunks(vec![Ok(
+                    pb::DownloadTutorialArchiveResponse {
+                        filename: "truncated.tar.gz".to_string(),
+                        data: b"partial-10".to_vec(),
+                        total_bytes: 100,
+                    },
+                )]),
+                ScriptedTutorialAttempt::ArchiveChunks(Vec::new()),
             ],
         );
         let client = connected_client(server.grpc_url.clone());
@@ -1487,6 +1511,27 @@ mod tests {
             .expect_err("download archive should fail");
         assert!(matches!(err, ApiError::Status { .. }));
         assert!(!fail_path.exists());
+
+        let call_trunc = client.download_tutorial_archive_to_path(
+            "tut_1".to_string(),
+            None,
+            truncated_path.clone(),
+        );
+        let err_trunc = cx
+            .spawn(async move |_| call_trunc.recv().await)
+            .await
+            .expect_err("truncated clean EOF should fail");
+        assert!(matches!(err_trunc, ApiError::Transport(_)));
+        assert!(!truncated_path.exists());
+
+        let call_empty =
+            client.download_tutorial_archive_to_path("tut_1".to_string(), None, empty_path.clone());
+        let err_empty = cx
+            .spawn(async move |_| call_empty.recv().await)
+            .await
+            .expect_err("empty clean EOF should fail");
+        assert!(matches!(err_empty, ApiError::Transport(_)));
+        assert!(!empty_path.exists());
 
         let leftover_temps: Vec<String> = std::fs::read_dir(dir.path())
             .expect("read tempdir")

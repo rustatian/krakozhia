@@ -20,12 +20,26 @@ use crate::ui::review::{ReviewDiagramProps, render_review_diagram};
 use super::detail::{ExplorerKey, TutorialDetailView};
 use super::semantic_tone_style;
 
-fn explorer_mode_meta(mode: pb::TutorialExplorerMode) -> (&'static str, IconName) {
+struct ExplorerModeMeta {
+    label: &'static str,
+    icon: IconName,
+}
+
+fn explorer_mode_meta(mode: pb::TutorialExplorerMode) -> ExplorerModeMeta {
     match mode {
-        pb::TutorialExplorerMode::Layout => ("Layout", IconName::Layers),
-        pb::TutorialExplorerMode::Matrix => ("Matrix", IconName::Grid2x2),
+        pb::TutorialExplorerMode::Layout => ExplorerModeMeta {
+            label: "Layout",
+            icon: IconName::Layers,
+        },
+        pb::TutorialExplorerMode::Matrix => ExplorerModeMeta {
+            label: "Matrix",
+            icon: IconName::Grid2x2,
+        },
         pb::TutorialExplorerMode::Presets | pb::TutorialExplorerMode::Unspecified => {
-            ("Presets", IconName::SlidersHorizontal)
+            ExplorerModeMeta {
+                label: "Presets",
+                icon: IconName::SlidersHorizontal,
+            }
         }
     }
 }
@@ -122,7 +136,10 @@ impl TutorialDetailView {
             step_index,
             visual_index,
         };
-        let (mode_label, mode_icon) = explorer_mode_meta(explorer.mode);
+        let ExplorerModeMeta {
+            label: mode_label,
+            icon: mode_icon,
+        } = explorer_mode_meta(explorer.mode);
         let selected_idx = self
             .explorer_selection
             .get(&key)

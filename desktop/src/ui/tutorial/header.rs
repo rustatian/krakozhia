@@ -144,6 +144,14 @@ impl TutorialDetailView {
                         )
                     })
                     .when(has_steps, |el| {
+                        let export_tooltip = match self.selection {
+                            TutorialSelection::Step(idx) => {
+                                format!("Export Step {idx} snapshot (.tar.gz)")
+                            }
+                            TutorialSelection::Overview => {
+                                "Export final tutorial snapshot (.tar.gz)".to_string()
+                            }
+                        };
                         el.child(
                             Button::new("tut-export-archive")
                                 .outline()
@@ -154,6 +162,7 @@ impl TutorialDetailView {
                                 } else {
                                     "Download .tar.gz"
                                 })
+                                .tooltip(export_tooltip)
                                 .disabled(self.downloading_archive || self.busy)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.prompt_and_download_archive(window, cx);

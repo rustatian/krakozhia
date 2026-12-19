@@ -29,7 +29,9 @@ use crate::theme::{GruvboxPalette, MONO_FONT};
 use crate::ui::review::badges::{file_change_style, now_unix_secs, status_pill, tone_pill};
 
 use super::detail::{GuidedDiffKey, TutorialDetailView, TutorialInlineComposerState};
-use super::discussion::{filter_visible_notes, lines_overlap, note_ids_rendered_in_sections};
+use super::discussion::{
+    CommentCardOptions, filter_visible_notes, lines_overlap, note_ids_rendered_in_sections,
+};
 use super::{
     TutorialCodeMode, callout_kind_style, comment_author_label, format_short_sha,
     tutorial_comment_side_to_diff,
@@ -316,6 +318,7 @@ fn build_overlays_for_file(
 fn render_build_mode_veil(
     step_index: i32,
     section_id: &str,
+    subtitle: &str,
     palette: GruvboxPalette,
     cx: &Context<TutorialDetailView>,
 ) -> gpui::Div {
@@ -336,11 +339,7 @@ fn render_build_mode_veil(
                     h_flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(lucide_icon(
-                            IconName::EyeOff,
-                            px(ICON_ROW),
-                            palette.accent,
-                        ))
+                        .child(lucide_icon(IconName::EyeOff, px(ICON_ROW), palette.accent))
                         .child(
                             v_flex()
                                 .gap(px(2.))
@@ -355,7 +354,7 @@ fn render_build_mode_veil(
                                     div()
                                         .text_xs()
                                         .text_color(palette.fg_muted)
-                                        .child("Implement from the goal, hints, and checks above, then reveal when ready."),
+                                        .child(subtitle.to_string()),
                                 ),
                         ),
                 )
@@ -372,11 +371,23 @@ fn render_build_mode_veil(
         )
 }
 
+fn collect_extra_guided_notes<'a>(
+    rendered_sections: &[&TutorialSection],
+    step_notes: &[&'a TutorialNote],
+    build_hidden: bool,
+) -> Vec<&'a TutorialNote> {
+    let covered_notes = note_ids_rendered_in_sections(rendered_sections, step_notes);
+    filter_visible_notes(step_notes, build_hidden)
+        .into_iter()
+        .filter(|n| !covered_notes.contains(&n.id))
+        .collect()
+}
+
 impl TutorialDetailView {
     pub(super) fn render_step_diff_annotation(
         &self,
         ann: &DiffAnnotation,
-        detail: &TutorialDetailData,
+        ann_prefix: &str,
         palette: GruvboxPalette,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -447,19 +458,27 @@ impl TutorialDetailView {
             }
             ElementId::NamedInteger(name, raw_id) if name == "ann-tut-note" => {
                 let nid = *raw_id as i64;
-                if let Some(note) = detail.notes.iter().find(|n| n.id == nid) {
+                if let Some(detail) = &self.detail
+                    && let Some(note) = detail.notes.iter().find(|n| n.id == nid)
+                {
                     return self
-                        .render_note_card(&format!("tut-ann-note-{nid}"), note, palette, cx)
+                        .render_note_card(&format!("{ann_prefix}-note-{nid}"), note, palette, cx)
                         .into_any_element();
                 }
             }
             ElementId::NamedInteger(name, raw_id) if name == "ann-tut-comment" => {
                 let cid = *raw_id as i64;
-                if let Some(thread) = detail.comments.iter().find(|t| t.root.id == cid) {
+                if let Some(detail) = &self.detail
+                    && let Some(thread) = detail.comments.iter().find(|t| t.root.id == cid)
+                {
                     return self.render_comment_thread_card(
                         thread,
-                        true,
-                        now_unix_secs(),
+                        CommentCardOptions {
+                            id_prefix: ann_prefix,
+                            compact: true,
+                            hide_code_snippet: false,
+                            now: now_unix_secs(),
+                        },
                         palette,
                         cx,
                     );
@@ -619,7 +638,6 @@ impl TutorialDetailView {
 
         let body = match self.code_mode {
             TutorialCodeMode::Guided => self.render_guided_step_body(
-                detail,
                 step,
                 step_files,
                 files_loading,
@@ -657,7 +675,6 @@ impl TutorialDetailView {
     #[allow(clippy::too_many_arguments)]
     fn render_guided_step_body(
         &self,
-        detail: &TutorialDetailData,
         step: &TutorialStep,
         step_files: Option<&Vec<TutorialFile>>,
         files_loading: bool,
@@ -735,7 +752,6 @@ impl TutorialDetailView {
                 sec.id.clone()
             };
             content = content.child(self.render_guided_section_card(
-                detail,
                 step_index,
                 idx,
                 sec,
@@ -760,19 +776,22 @@ impl TutorialDetailView {
                     .collect()
             })
             .unwrap_or_default();
-        for (idx, file) in unreferenced_files.iter().enumerate() {
-            let synthetic = TutorialSection {
+        let unreferenced_sections: Vec<TutorialSection> = unreferenced_files
+            .iter()
+            .enumerate()
+            .map(|(idx, file)| TutorialSection {
                 id: format!("unref-{idx}"),
                 title: format!("Additional file: {}", file.path),
                 file_path: file.path.clone(),
                 ..Default::default()
-            };
-            let sec_key = format!("unref-{idx}-{}", file.path);
+            })
+            .collect();
+        for (idx, synthetic) in unreferenced_sections.iter().enumerate() {
+            let sec_key = format!("unref-{idx}-{}", synthetic.file_path);
             content = content.child(self.render_guided_section_card(
-                detail,
                 step_index,
                 step.sections.len() + idx,
-                &synthetic,
+                synthetic,
                 &sec_key,
                 step_files,
                 false,
@@ -784,11 +803,9 @@ impl TutorialDetailView {
             ));
         }
 
-        let covered_notes = note_ids_rendered_in_sections(&step.sections, step_notes);
-        let extra_notes: Vec<&TutorialNote> = filter_visible_notes(step_notes, build_hidden)
-            .into_iter()
-            .filter(|n| !covered_notes.contains(&n.id) && !covered_paths.contains(&n.file_path))
-            .collect();
+        let mut rendered_sections: Vec<&TutorialSection> = step.sections.iter().collect();
+        rendered_sections.extend(unreferenced_sections.iter());
+        let extra_notes = collect_extra_guided_notes(&rendered_sections, step_notes, build_hidden);
         if !extra_notes.is_empty() {
             let mut extra_box = v_flex()
                 .p(px(14.))
@@ -838,7 +855,6 @@ impl TutorialDetailView {
     #[allow(clippy::too_many_arguments)]
     fn render_guided_section_card(
         &self,
-        detail: &TutorialDetailData,
         step_index: i32,
         idx: usize,
         sec: &TutorialSection,
@@ -1103,22 +1119,28 @@ impl TutorialDetailView {
                 card = card.child(render_build_mode_veil(
                     step_index,
                     &format!("{step_index}-{idx}"),
+                    "Implement from the goal, hints, and checks above, then reveal when ready.",
                     palette,
                     cx,
                 ));
                 for note in filter_visible_notes(&matching_notes, true) {
                     card = card.child(self.render_note_card(
-                        &format!("tut-build-skip-{step_index}-{idx}"),
+                        &format!("tut-build-skip-{step_index}-{idx}-{}", note.id),
                         note,
                         palette,
                         cx,
                     ));
                 }
+                let build_prefix = format!("tut-build-{step_index}-{idx}");
                 for thread in matching_threads {
                     card = card.child(self.render_comment_thread_card(
                         thread,
-                        true,
-                        now_unix_secs(),
+                        CommentCardOptions {
+                            id_prefix: &build_prefix,
+                            compact: true,
+                            hide_code_snippet: true,
+                            now: now_unix_secs(),
+                        },
                         palette,
                         cx,
                     ));
@@ -1263,11 +1285,11 @@ impl TutorialDetailView {
                         .decorations(overlays.decorations)
                         .annotations(overlays.annotations)
                         .render_annotation({
-                            let d = detail.clone();
+                            let ann_prefix = format!("tut-ann-{step_index}-{sec_key}");
                             move |ann, _, cx| {
                                 let pal = GruvboxPalette::for_mode(cx.theme().mode);
                                 entity_ann.update(cx, |this, cx| {
-                                    this.render_step_diff_annotation(ann, &d, pal, cx)
+                                    this.render_step_diff_annotation(ann, &ann_prefix, pal, cx)
                                 })
                             }
                         })
@@ -1342,7 +1364,7 @@ impl TutorialDetailView {
             counts_by_file.entry(n.file_path.clone()).or_default().notes += 1;
         }
         for t in step_threads {
-            if t.root.status != pb::CommentStatus::Resolved && !t.root.file_path.is_empty() {
+            if t.root.status == pb::CommentStatus::Open && !t.root.file_path.is_empty() {
                 counts_by_file
                     .entry(t.root.file_path.clone())
                     .or_default()
@@ -1688,219 +1710,227 @@ impl TutorialDetailView {
                 )
             });
 
-        let center_body =
-            if let Some(err) = files_error {
-                v_flex()
-                    .flex_1()
-                    .p(px(20.))
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.danger)
-                            .child(err.to_string()),
-                    )
-                    .child(
-                        h_flex().child(
-                            Button::new("tut-split-retry")
-                                .outline()
-                                .small()
-                                .icon(IconName::RotateCcw)
-                                .label("Retry loading step files")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.reload_step_files(step_index, window, cx);
-                                })),
-                        ),
-                    )
-                    .into_any_element()
-            } else if build_hidden {
-                let mut hidden_col = v_flex().flex_1().min_h_0().p(px(20.)).gap(px(12.)).child(
-                    render_build_mode_veil(step_index, &format!("split-{step_index}"), palette, cx),
-                );
-                if let Some(sel) = selected_path.as_deref() {
-                    for note in step_notes.iter().copied().filter(|n| {
-                        n.file_path == sel && n.category == pb::TutorialNoteCategory::SkipRisk
-                    }) {
-                        hidden_col = hidden_col.child(self.render_note_card(
-                            &format!("tut-split-skip-{step_index}"),
-                            note,
-                            palette,
-                            cx,
-                        ));
-                    }
-                    for thread in step_threads
-                        .iter()
-                        .copied()
-                        .filter(|t| t.root.file_path == sel)
-                    {
-                        hidden_col = hidden_col.child(self.render_comment_thread_card(
-                            thread,
-                            true,
-                            now_unix_secs(),
-                            palette,
-                            cx,
-                        ));
-                    }
-                }
-                hidden_col.into_any_element()
-            } else if files_loading && step_files.is_none() {
-                v_flex()
-                    .flex_1()
-                    .p(px(20.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(lucide_icon(
-                                IconName::Loader,
-                                px(ICON_ROW),
-                                palette.fg_muted,
-                            ))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(palette.fg_muted)
-                                    .child("Loading step files..."),
-                            ),
-                    )
-                    .into_any_element()
-            } else if let (Some(sel_path), Some(file)) = (selected_path.as_deref(), selected_file)
-                && !self.diff_state.read(cx).files().is_empty()
-            {
-                let overlays = build_overlays_for_file(
-                    step_notes,
-                    step_threads,
-                    self.inline_composer.as_ref(),
-                    "main",
-                    sel_path,
-                    file.change_type,
-                    self.code_mode,
-                    0,
-                    0,
-                    false,
+        let center_body = if let Some(err) = files_error {
+            v_flex()
+                .flex_1()
+                .p(px(20.))
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.danger)
+                        .child(err.to_string()),
+                )
+                .child(
+                    h_flex().child(
+                        Button::new("tut-split-retry")
+                            .outline()
+                            .small()
+                            .icon(IconName::RotateCcw)
+                            .label("Retry loading step files")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.reload_step_files(step_index, window, cx);
+                            })),
+                    ),
+                )
+                .into_any_element()
+        } else if build_hidden {
+            let mut hidden_col = v_flex().flex_1().min_h_0().p(px(20.)).gap(px(12.)).child(
+                render_build_mode_veil(
+                    step_index,
+                    &format!("split-{step_index}"),
+                    "Switch to Guided mode for goals and hints, or reveal this step when ready.",
                     palette,
-                );
-                let entity_ann = cx.entity();
-                let entity_add = cx.entity();
-                let diff_state_gutter = self.diff_state.clone();
-                let hunk_count = if self.code_mode == TutorialCodeMode::Diff {
-                    crate::ui::diff_builder::build_diff_from_tutorial(file).hunk_count
-                } else {
-                    0
-                };
-                let ch_style = file_change_style(file.change_type, palette);
-                let added_lines = file.added_lines;
-                let deleted_lines = file.deleted_lines;
-                let is_diff = self.code_mode == TutorialCodeMode::Diff;
-
-                Diff::new(&self.diff_state)
-                    .flex_1()
-                    .min_h_0()
-                    .size_full()
-                    .line_number(true)
-                    .syntax_highlight(true)
-                    .soft_wrap(false)
-                    .change_indicator(DiffChangeIndicator::Bars)
-                    .hover_highlight(DiffHoverHighlight::Both)
-                    .render_header_prefix(|df, _, cx| {
-                        let pal = GruvboxPalette::for_mode(cx.theme().mode);
-                        FileTypeIcon::for_path(df.path()).render(px(ICON_ROW), pal)
-                    })
-                    .render_header_suffix(move |_, _, cx| {
-                        let pal = GruvboxPalette::for_mode(cx.theme().mode);
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .when(is_diff && hunk_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(MONO_FONT)
-                                        .text_color(pal.fg_subtle)
-                                        .child(if hunk_count == 1 {
-                                            "1 hunk".to_string()
-                                        } else {
-                                            format!("{hunk_count} hunks")
-                                        }),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(MONO_FONT)
-                                    .text_color(pal.ok)
-                                    .child(format!("+{added_lines}")),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(MONO_FONT)
-                                    .text_color(pal.danger)
-                                    .child(format!("-{deleted_lines}")),
-                            )
-                            .child(status_pill(ch_style.label, ch_style))
-                    })
-                    .gutter_markers(overlays.gutter_markers)
-                    .render_gutter_marker(move |marker, _, cx| {
-                        let pal = GruvboxPalette::for_mode(cx.theme().mode);
-                        let is_note = matches!(
-                            marker.id(),
-                            ElementId::NamedInteger(name, _) if name == "gutter-tut-note"
-                        );
-                        let (icon, color) = if is_note {
-                            (IconName::Info, pal.info)
-                        } else {
-                            (IconName::MessageSquare, pal.warn)
-                        };
-                        let marker_pos = marker.position().clone();
-                        let ds = diff_state_gutter.clone();
-                        Button::new(marker.id().clone())
-                            .ghost()
-                            .xsmall()
-                            .icon(lucide_icon(icon, px(11.), color))
-                            .tooltip(marker.label().clone())
-                            .on_click(move |_, _, cx| {
-                                ds.update(cx, |s, cx| {
-                                    s.scroll_to_line(marker_pos.clone(), cx);
-                                });
-                            })
-                    })
-                    .decorations(overlays.decorations)
-                    .annotations(overlays.annotations)
-                    .render_annotation({
-                        let d = detail.clone();
-                        move |ann, _, cx| {
-                            let pal = GruvboxPalette::for_mode(cx.theme().mode);
-                            entity_ann.update(cx, |this, cx| {
-                                this.render_step_diff_annotation(ann, &d, pal, cx)
-                            })
-                        }
-                    })
-                    .on_add_annotation(move |range, window, cx| {
-                        entity_add.update(cx, |this, cx| {
-                            this.open_inline_composer(
-                                step_index,
-                                range,
-                                "main".to_string(),
-                                0,
-                                0,
-                                window,
-                                cx,
-                            );
-                        });
-                    })
-                    .into_any_element()
-            } else {
-                v_flex()
-                    .flex_1()
-                    .p(px(20.))
-                    .child(
-                        div().text_sm().text_color(palette.fg_muted).child(
-                            "Select a step file on the left to inspect code and annotations.",
+                    cx,
+                ),
+            );
+            if let Some(sel) = selected_path.as_deref() {
+                for note in step_notes.iter().copied().filter(|n| {
+                    n.file_path == sel && n.category == pb::TutorialNoteCategory::SkipRisk
+                }) {
+                    hidden_col = hidden_col.child(self.render_note_card(
+                        &format!("tut-split-skip-{step_index}-{}", note.id),
+                        note,
+                        palette,
+                        cx,
+                    ));
+                }
+                let split_prefix = format!("tut-split-build-{step_index}");
+                for thread in step_threads
+                    .iter()
+                    .copied()
+                    .filter(|t| t.root.file_path == sel)
+                {
+                    hidden_col = hidden_col.child(self.render_comment_thread_card(
+                        thread,
+                        CommentCardOptions {
+                            id_prefix: &split_prefix,
+                            compact: true,
+                            hide_code_snippet: true,
+                            now: now_unix_secs(),
+                        },
+                        palette,
+                        cx,
+                    ));
+                }
+            }
+            hidden_col.into_any_element()
+        } else if files_loading && step_files.is_none() {
+            v_flex()
+                .flex_1()
+                .p(px(20.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(lucide_icon(
+                            IconName::Loader,
+                            px(ICON_ROW),
+                            palette.fg_muted,
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(palette.fg_muted)
+                                .child("Loading step files..."),
                         ),
-                    )
-                    .into_any_element()
+                )
+                .into_any_element()
+        } else if let (Some(sel_path), Some(file)) = (selected_path.as_deref(), selected_file)
+            && !self.diff_state.read(cx).files().is_empty()
+        {
+            let overlays = build_overlays_for_file(
+                step_notes,
+                step_threads,
+                self.inline_composer.as_ref(),
+                "main",
+                sel_path,
+                file.change_type,
+                self.code_mode,
+                0,
+                0,
+                false,
+                palette,
+            );
+            let entity_ann = cx.entity();
+            let entity_add = cx.entity();
+            let diff_state_gutter = self.diff_state.clone();
+            let hunk_count = if self.code_mode == TutorialCodeMode::Diff {
+                self.current_diff_hunk_count
+            } else {
+                0
             };
+            let ch_style = file_change_style(file.change_type, palette);
+            let added_lines = file.added_lines;
+            let deleted_lines = file.deleted_lines;
+            let is_diff = self.code_mode == TutorialCodeMode::Diff;
+
+            Diff::new(&self.diff_state)
+                .flex_1()
+                .min_h_0()
+                .size_full()
+                .line_number(true)
+                .syntax_highlight(true)
+                .soft_wrap(false)
+                .change_indicator(DiffChangeIndicator::Bars)
+                .hover_highlight(DiffHoverHighlight::Both)
+                .render_header_prefix(|df, _, cx| {
+                    let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                    FileTypeIcon::for_path(df.path()).render(px(ICON_ROW), pal)
+                })
+                .render_header_suffix(move |_, _, cx| {
+                    let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(is_diff && hunk_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .text_color(pal.fg_subtle)
+                                    .child(if hunk_count == 1 {
+                                        "1 hunk".to_string()
+                                    } else {
+                                        format!("{hunk_count} hunks")
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(MONO_FONT)
+                                .text_color(pal.ok)
+                                .child(format!("+{added_lines}")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(MONO_FONT)
+                                .text_color(pal.danger)
+                                .child(format!("-{deleted_lines}")),
+                        )
+                        .child(status_pill(ch_style.label, ch_style))
+                })
+                .gutter_markers(overlays.gutter_markers)
+                .render_gutter_marker(move |marker, _, cx| {
+                    let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                    let is_note = matches!(
+                        marker.id(),
+                        ElementId::NamedInteger(name, _) if name == "gutter-tut-note"
+                    );
+                    let (icon, color) = if is_note {
+                        (IconName::Info, pal.info)
+                    } else {
+                        (IconName::MessageSquare, pal.warn)
+                    };
+                    let marker_pos = marker.position().clone();
+                    let ds = diff_state_gutter.clone();
+                    Button::new(marker.id().clone())
+                        .ghost()
+                        .xsmall()
+                        .icon(lucide_icon(icon, px(11.), color))
+                        .tooltip(marker.label().clone())
+                        .on_click(move |_, _, cx| {
+                            ds.update(cx, |s, cx| {
+                                s.scroll_to_line(marker_pos.clone(), cx);
+                            });
+                        })
+                })
+                .decorations(overlays.decorations)
+                .annotations(overlays.annotations)
+                .render_annotation(move |ann, _, cx| {
+                    let pal = GruvboxPalette::for_mode(cx.theme().mode);
+                    entity_ann.update(cx, |this, cx| {
+                        this.render_step_diff_annotation(ann, "tut-ann-split", pal, cx)
+                    })
+                })
+                .on_add_annotation(move |range, window, cx| {
+                    entity_add.update(cx, |this, cx| {
+                        this.open_inline_composer(
+                            step_index,
+                            range,
+                            "main".to_string(),
+                            0,
+                            0,
+                            window,
+                            cx,
+                        );
+                    });
+                })
+                .into_any_element()
+        } else {
+            v_flex()
+                .flex_1()
+                .p(px(20.))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.fg_muted)
+                        .child("Select a step file on the left to inspect code and annotations."),
+                )
+                .into_any_element()
+        };
 
         let center_pane = v_flex()
             .flex_1()
@@ -2055,4 +2085,78 @@ fn render_verification_checks(step: &TutorialStep, palette: GruvboxPalette) -> O
             )
             .child(table),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_note(
+        id: i64,
+        file_path: &str,
+        start_line: i32,
+        end_line: i32,
+        category: pb::TutorialNoteCategory,
+    ) -> TutorialNote {
+        TutorialNote {
+            id,
+            tutorial_id: "tut_test".to_string(),
+            step_index: 1,
+            file_path: file_path.to_string(),
+            start_line,
+            end_line,
+            order_index: id as i32,
+            category,
+            body_md: format!("Note {id}"),
+            references: Vec::new(),
+            created_at: None,
+        }
+    }
+
+    #[test]
+    fn guided_extra_notes_keep_out_of_range_and_skip_unreferenced_synthetic_duplicates() {
+        let covered_sec = TutorialSection {
+            id: "sec-1".to_string(),
+            title: "Core slice".to_string(),
+            file_path: "src/a.rs".to_string(),
+            start_line: 10,
+            end_line: 20,
+            ..Default::default()
+        };
+        let unref_sec = TutorialSection {
+            id: "unref-0".to_string(),
+            title: "Additional file".to_string(),
+            file_path: "src/extra.rs".to_string(),
+            start_line: 0,
+            end_line: 0,
+            ..Default::default()
+        };
+
+        let n_in_sec = sample_note(1, "src/a.rs", 12, 14, pb::TutorialNoteCategory::Why);
+        let n_out_of_sec = sample_note(2, "src/a.rs", 50, 60, pb::TutorialNoteCategory::Why);
+        let n_skip_out = sample_note(3, "src/a.rs", 70, 75, pb::TutorialNoteCategory::SkipRisk);
+        let n_extra_file = sample_note(4, "src/extra.rs", 3, 4, pb::TutorialNoteCategory::Gotcha);
+        let all_notes = [&n_in_sec, &n_out_of_sec, &n_skip_out, &n_extra_file];
+
+        let with_synthetic = [&covered_sec, &unref_sec];
+        let guided_ids: Vec<i64> = collect_extra_guided_notes(&with_synthetic, &all_notes, false)
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(guided_ids, vec![2, 3]);
+
+        let build_ids: Vec<i64> = collect_extra_guided_notes(&with_synthetic, &all_notes, true)
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(build_ids, vec![3]);
+
+        let without_synthetic = [&covered_sec];
+        let before_files_ids: Vec<i64> =
+            collect_extra_guided_notes(&without_synthetic, &all_notes, false)
+                .into_iter()
+                .map(|n| n.id)
+                .collect();
+        assert_eq!(before_files_ids, vec![2, 3, 4]);
+    }
 }

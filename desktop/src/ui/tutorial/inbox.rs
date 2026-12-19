@@ -627,7 +627,14 @@ impl TutorialsInboxView {
                         this.last_workspace_tutorials
                             .retain(|row| row.id != tutorial_id);
                         push_toast(window, NotificationType::Success, "Tutorial deleted.", cx);
-                        this.refresh_active_view(cx);
+                        let projecting_locally = this.workspace_store.as_ref().is_some_and(|ws| {
+                            can_project_from_workspace(&ws.read(cx).state, this.status_filter)
+                        });
+                        if projecting_locally {
+                            cx.notify();
+                        } else {
+                            this.reload(cx);
+                        }
                     }
                     Err(err) => {
                         push_toast(
