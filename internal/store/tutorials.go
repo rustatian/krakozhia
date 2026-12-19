@@ -1455,7 +1455,7 @@ func (s *Store) GetTutorialStepFiles(ctx context.Context, tutorialID string, ste
 		return nil, "", err
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, tutorial_id, step_index, path, change_type, language, added_lines, deleted_lines, before_content, after_content
+		SELECT id, tutorial_id, step_index, path, change_type, language, added_lines, deleted_lines, before_content, after_content, unified_diff
 		FROM tutorial_files
 		WHERE tutorial_id = $1 AND step_index = $2
 		ORDER BY path ASC`, id, stepIndex)
@@ -1469,7 +1469,7 @@ func (s *Store) GetTutorialStepFiles(ctx context.Context, tutorialID string, ste
 		var f TutorialFile
 		if err := rows.Scan(
 			&f.ID, &f.TutorialID, &f.StepIndex, &f.Path, &f.ChangeType, &f.Language,
-			&f.AddedLines, &f.DeletedLines, &f.BeforeContent, &f.AfterContent,
+			&f.AddedLines, &f.DeletedLines, &f.BeforeContent, &f.AfterContent, &f.UnifiedDiff,
 		); err != nil {
 			return nil, "", err
 		}

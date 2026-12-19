@@ -1520,3 +1520,77 @@ func TestEnumConversionsAndInvalidRejections(t *testing.T) {
 		}
 	})
 }
+
+func TestTutorialEventToProto(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name              string
+		ev                api.TutorialEvent
+		wantTutStatus     pb.TutorialStatus
+		wantCommentStatus pb.CommentStatus
+	}{
+		{
+			name: "tutorial.status maps to TutorialEvent.Status",
+			ev: api.TutorialEvent{
+				Event:      "tutorial.status",
+				TutorialID: "tut_1",
+				Status:     store.TutorialStatusReady,
+			},
+			wantTutStatus:     pb.TutorialStatus_TUTORIAL_STATUS_READY,
+			wantCommentStatus: pb.CommentStatus_COMMENT_STATUS_UNSPECIFIED,
+		},
+		{
+			name: "tutorial.steps leaves statuses unspecified",
+			ev: api.TutorialEvent{
+				Event:      "tutorial.steps",
+				TutorialID: "tut_1",
+			},
+			wantTutStatus:     pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED,
+			wantCommentStatus: pb.CommentStatus_COMMENT_STATUS_UNSPECIFIED,
+		},
+		{
+			name: "comment.status maps to CommentStatus",
+			ev: api.TutorialEvent{
+				Event:      "comment.status",
+				TutorialID: "tut_1",
+				Status:     store.CommentStatusResolved,
+			},
+			wantTutStatus:     pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED,
+			wantCommentStatus: pb.CommentStatus_COMMENT_STATUS_RESOLVED,
+		},
+		{
+			name: "comment.replied maps human reopen to CommentStatus",
+			ev: api.TutorialEvent{
+				Event:      "comment.replied",
+				TutorialID: "tut_1",
+				Status:     store.CommentStatusOpen,
+			},
+			wantTutStatus:     pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED,
+			wantCommentStatus: pb.CommentStatus_COMMENT_STATUS_OPEN,
+		},
+		{
+			name: "comment.replied maps agent addressed to CommentStatus",
+			ev: api.TutorialEvent{
+				Event:      "comment.replied",
+				TutorialID: "tut_1",
+				Status:     store.CommentStatusAddressed,
+			},
+			wantTutStatus:     pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED,
+			wantCommentStatus: pb.CommentStatus_COMMENT_STATUS_ADDRESSED,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := tutorialEventToProto(t.Context(), nil, &tc.ev)
+			if got.GetStatus() != tc.wantTutStatus {
+				t.Fatalf("Status = %v, want %v", got.GetStatus(), tc.wantTutStatus)
+			}
+			if got.GetCommentStatus() != tc.wantCommentStatus {
+				t.Fatalf("CommentStatus = %v, want %v", got.GetCommentStatus(), tc.wantCommentStatus)
+			}
+		})
+	}
+}

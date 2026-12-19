@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -255,4 +256,213 @@ func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 	}
 
 	hub.unsubscribeTutorial(browserSub)
+}
+
+func TestTutorialHubHasSubscribers(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		setup    func(*testing.T) (*tutorialEventHub, string)
+		wantSubs bool
+	}{
+		{
+			name: "nil hub returns false",
+			setup: func(*testing.T) (*tutorialEventHub, string) {
+				return nil, "tut_1"
+			},
+			wantSubs: false,
+		},
+		{
+			name: "empty tutorial id returns false",
+			setup: func(t *testing.T) (*tutorialEventHub, string) {
+				h := newTutorialEventHub(0)
+				t.Cleanup(h.close)
+				h.subscribeTutorial("tut_1", false)
+				return h, ""
+			},
+			wantSubs: false,
+		},
+		{
+			name: "no room or global workers returns false",
+			setup: func(t *testing.T) (*tutorialEventHub, string) {
+				h := newTutorialEventHub(0)
+				t.Cleanup(h.close)
+				return h, "tut_1"
+			},
+			wantSubs: false,
+		},
+		{
+			name: "different room only returns false",
+			setup: func(t *testing.T) (*tutorialEventHub, string) {
+				h := newTutorialEventHub(0)
+				t.Cleanup(h.close)
+				h.subscribeTutorial("tut_other", false)
+				return h, "tut_1"
+			},
+			wantSubs: false,
+		},
+		{
+			name: "matching room viewer returns true",
+			setup: func(t *testing.T) (*tutorialEventHub, string) {
+				h := newTutorialEventHub(0)
+				t.Cleanup(h.close)
+				h.subscribeTutorial("tut_1", false)
+				return h, "tut_1"
+			},
+			wantSubs: true,
+		},
+		{
+			name: "global worker returns true for any tutorial id",
+			setup: func(t *testing.T) (*tutorialEventHub, string) {
+				h := newTutorialEventHub(0)
+				t.Cleanup(h.close)
+				h.subscribeGlobalWorker()
+				return h, "tut_any"
+			},
+			wantSubs: true,
+		},
+		{
+			name: "closed hub returns false",
+			setup: func(t *testing.T) (*tutorialEventHub, string) {
+				h := newTutorialEventHub(0)
+				h.subscribeTutorial("tut_1", false)
+				h.close()
+				return h, "tut_1"
+			},
+			wantSubs: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hub, id := tc.setup(t)
+			if got := hub.hasSubscribers(id); got != tc.wantSubs {
+				t.Fatalf("hasSubscribers(%q) = %v, want %v", id, got, tc.wantSubs)
+			}
+		})
+	}
+}
+
+func TestTutorialLifecycleEventPublishAndCommentStatus(t *testing.T) {
+	t.Parallel()
+
+	bus := eventbus.New()
+	svc := New(Config{EventBus: bus})
+	t.Cleanup(svc.Close)
+
+	busSub := bus.Subscribe()
+	defer busSub.Close()
+
+	viewerSub, _ := svc.hub.subscribeTutorial("tut_live", false)
+	defer svc.hub.unsubscribeTutorial(viewerSub)
+
+	// 1. tutorial.steps reaches subscribed viewers when skipHub is not set.
+	svc.publishTutorialLifecycleEvent(t.Context(), &api.TutorialEvent{
+		Event:      "tutorial.steps",
+		TutorialID: "tut_live",
+		Project:    "krakozhia",
+	}, tutorialBusOpts{affectsProjects: true})
+
+	select {
+	case ev := <-viewerSub.ch:
+		if ev.Event != "tutorial.steps" || ev.TutorialID != "tut_live" {
+			t.Fatalf("viewer received = %+v, want tutorial.steps", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for tutorial.steps viewer event")
+	}
+	select {
+	case bev := <-busSub.Events():
+		if bev.Topic != eventbus.TopicTutorial || bev.Action != "tutorial.steps" || !bev.AffectsProjects {
+			t.Fatalf("bus event = %+v", bev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for tutorial.steps bus event")
+	}
+
+	// 2. comment lifecycle events carry parent status and activity metadata cleanly.
+	cases := []struct {
+		name           string
+		evType         string
+		parentStatus   string
+		author         string
+		parentID       *int64
+		activityAction string
+		wantStatus     string
+	}{
+		{
+			name:           "root human question",
+			evType:         "tutorial.comment.created",
+			parentStatus:   store.CommentStatusOpen,
+			author:         store.CommentAuthorHuman,
+			activityAction: "commented",
+			wantStatus:     "",
+		},
+		{
+			name:           "human reply reopens thread",
+			evType:         "comment.replied",
+			parentStatus:   store.CommentStatusOpen,
+			author:         store.CommentAuthorHuman,
+			parentID:       new(int64(10)),
+			activityAction: "replied",
+			wantStatus:     store.CommentStatusOpen,
+		},
+		{
+			name:           "agent reply addresses thread",
+			evType:         "comment.replied",
+			parentStatus:   store.CommentStatusAddressed,
+			author:         store.CommentAuthorAgent,
+			parentID:       new(int64(10)),
+			activityAction: "replied",
+			wantStatus:     store.CommentStatusAddressed,
+		},
+	}
+
+	for i, tc := range cases {
+		comment := store.TutorialComment{
+			ID:         int64(50 + i),
+			TutorialID: "tut_live",
+			StepIndex:  1,
+			ParentID:   tc.parentID,
+			FilePath:   "src/lib.rs",
+			Author:     tc.author,
+			Body:       "Reply body",
+		}
+		ev := newTutorialCommentLifecycleEvent(tc.evType, tc.parentStatus, comment)
+		svc.publishTutorialLifecycleEvent(t.Context(), ev, tutorialBusOpts{
+			affectsProjects: true,
+			activityAction:  tc.activityAction,
+			activityTitle:   "Tour",
+			activityDetail:  comment.FilePath,
+		})
+
+		select {
+		case got := <-viewerSub.ch:
+			if got.Event != tc.evType || got.Status != tc.wantStatus || got.AfterComment != comment.ID {
+				t.Fatalf("%s: viewer ev = (%q, status=%q, after=%d), want (%q, %q, %d)",
+					tc.name, got.Event, got.Status, got.AfterComment, tc.evType, tc.wantStatus, comment.ID)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s: timed out waiting for viewer event", tc.name)
+		}
+
+		// Drain any presence event triggered by human comments before reading the next case.
+		if tc.author == store.CommentAuthorHuman {
+			select {
+			case <-viewerSub.ch:
+			default:
+			}
+		}
+
+		select {
+		case bev := <-busSub.Events():
+			if bev.Action != tc.evType || bev.Activity == nil || bev.Activity.Action != tc.activityAction || bev.Activity.Detail != comment.FilePath {
+				t.Fatalf("%s: bus event = %+v", tc.name, bev)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s: timed out waiting for bus event", tc.name)
+		}
+	}
 }

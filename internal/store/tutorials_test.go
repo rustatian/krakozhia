@@ -99,6 +99,7 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 					Language:     "rust",
 					AddedLines:   3,
 					AfterContent: "pub fn lookup(path: &str) -> bool {\n    path.starts_with(\"/app\")\n}\n",
+					UnifiedDiff:  "@@ -0,0 +1,3 @@\n+pub fn lookup(path: &str) -> bool {\n+    path.starts_with(\"/app\")\n+}\n",
 				},
 			},
 		},
@@ -179,7 +180,11 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 		t.Fatalf("unexpected SaveTutorialNotesResult: %+v", res)
 	}
 
-	// Step completion toggle.
+	// Step completion toggle and lazy step file retrieval (must include unified_diff).
+	stepFiles, stepStatus, err := s.GetTutorialStepFiles(ctx, tut.ID, 1)
+	if err != nil || stepStatus != store.TutorialStatusReady || len(stepFiles) != 1 || stepFiles[0].UnifiedDiff == "" {
+		t.Fatalf("GetTutorialStepFiles = (len=%d, status=%q, err=%v)", len(stepFiles), stepStatus, err)
+	}
 	step1, err := s.SetTutorialStepCompleted(ctx, tut.ID, 1, true)
 	if err != nil || !step1.Completed {
 		t.Fatalf("SetTutorialStepCompleted: step=%+v err=%v", step1, err)
@@ -372,6 +377,7 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 					Language:     "rust",
 					AddedLines:   3,
 					AfterContent: "pub fn lookup(path: &str) -> bool {\n    path.starts_with(\"/app\")\n}\n",
+					UnifiedDiff:  "@@ -0,0 +1,3 @@\n+pub fn lookup(path: &str) -> bool {\n+    path.starts_with(\"/app\")\n+}\n",
 				},
 			},
 		},
