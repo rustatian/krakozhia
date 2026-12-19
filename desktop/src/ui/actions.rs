@@ -46,6 +46,7 @@ pub const TUTORIAL_DETAIL_CONTEXT: &str = "TutorialDetail";
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-b", ToggleRail, Some(SHELL_CONTEXT)),
+        KeyBinding::new("cmd-c", Copy, Some("CodeDiff && !Input")),
         KeyBinding::new("[", ToggleRail, Some("Shell && !Input")),
         KeyBinding::new("cmd-[", NavigateBack, Some(SHELL_CONTEXT)),
         KeyBinding::new("cmd-]", NavigateForward, Some(SHELL_CONTEXT)),

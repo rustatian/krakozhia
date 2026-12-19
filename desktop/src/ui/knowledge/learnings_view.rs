@@ -9,13 +9,12 @@ use gpui::{
     Subscription, Task, Window, div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonVariant};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
-use gpui_component::tab::{Tab, TabBar};
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -25,21 +24,25 @@ use crate::api::{
     ListLearningsFilter, SaveLearningParams, SimilarLearningItem, format_csv_tokens,
     parse_csv_tokens, relative_time_label,
 };
-use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::{
     AppRoute, WorkspaceLearningItem, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal,
 };
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
+    disclosure_button, empty_state, error_panel, neutral_badge, pane_header, segmented_control,
+    surface_card, tone_badge,
+};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
-use crate::ui::review::badges::{now_unix_secs, status_pill, tone_pill};
+use crate::ui::review::badges::now_unix_secs;
 
 use super::{
     LEARNING_CONTENT_SOFT_LIMIT, LanguageScopeFilter, MAX_MERGE_LEARNINGS, ProjectScopeFilter,
     collect_project_options, learning_category_label, learning_status_style,
-    open_safe_markdown_link, render_empty_section, render_error_banner, render_language_scope_menu,
-    render_project_scope_menu, resolve_scope_filter,
+    open_safe_markdown_link, render_language_scope_menu, render_project_scope_menu,
+    resolve_scope_filter,
 };
 
 const LEARNINGS_LIST_LIMIT: i32 = 200;
@@ -1326,7 +1329,7 @@ fn ingest_ws_projects(state: &WorkspaceState, target: &mut BTreeSet<String>) -> 
 
 impl gpui::Render for LearningsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let candidate_count = self
             .workspace_store
@@ -1335,21 +1338,29 @@ impl gpui::Render for LearningsView {
             .unwrap_or(0);
         let entity = cx.entity();
 
-        let status_tabs = TabBar::new("learnings-status-tabs")
-            .small()
-            .selected_index(self.status_filter.index())
-            .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                this.status_filter = LearningStatusFilter::from_index(*idx);
-                this.reload(true, cx);
-            }))
-            .children(LearningStatusFilter::ALL.into_iter().map(|opt| {
-                let label = if opt == LearningStatusFilter::Candidate && candidate_count > 0 {
-                    format!("Candidate ({candidate_count})")
-                } else {
-                    opt.label().to_string()
-                };
-                Tab::new().label(label)
-            }));
+        let view_tabs = cx.entity();
+        let status_tabs = segmented_control(
+            "learnings-status-tabs",
+            LearningStatusFilter::ALL
+                .into_iter()
+                .map(|opt| {
+                    let option = SegmentOption::new(opt.label());
+                    if opt == LearningStatusFilter::Candidate {
+                        option.with_nonzero_count(candidate_count)
+                    } else {
+                        option
+                    }
+                })
+                .collect(),
+            self.status_filter.index(),
+            palette,
+            move |idx, _window, cx| {
+                view_tabs.update(cx, |this, cx| {
+                    this.status_filter = LearningStatusFilter::from_index(idx);
+                    this.reload(true, cx);
+                });
+            },
+        );
 
         let project_options = self.project_options(None);
         let proj_entity = entity;
@@ -1408,135 +1419,138 @@ impl gpui::Render for LearningsView {
             || self.category_filter != LearningCategoryFilter::All
             || !self.query.is_empty();
 
+        let panel_open = !matches!(self.panel, ActiveLearningPanel::None);
+        let merge_ready = (2..=MAX_MERGE_LEARNINGS).contains(&self.selected_merge_ids.len())
+            && !self.busy
+            && self.connected;
+        let scope_open = self.editing_scope_id.is_some();
+
+        let view_new = cx.entity();
+        let view_clear = cx.entity();
+        let new_btn = action_button(
+            ActionButtonSpec {
+                id: "learnings-new-btn".into(),
+                label: Some("New learning".into()),
+                icon: Some(IconName::Plus),
+                variant: if panel_open || merge_ready || scope_open {
+                    ActionVariant::Secondary
+                } else {
+                    ActionVariant::Primary
+                },
+                size: ActionSize::Standard,
+                disabled: !self.connected || self.busy,
+                tooltip: None,
+                palette,
+            },
+            move |window, cx| {
+                view_new.update(cx, |this, cx| this.open_create_form(window, cx));
+            },
+        );
+
         let header = v_flex()
             .w_full()
-            .px(px(20.))
-            .py(px(12.))
+            .min_w_0()
+            .px(px(Metrics::PAGE_EDGE))
+            .py(px(8.))
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
-            .gap(px(10.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(lucide_icon(IconName::Sparkles, px(18.), palette.accent))
-                            .child(
-                                v_flex()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_lg()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.fg)
-                                            .child("Learnings"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.fg_muted)
-                                            .child(format!(
-                                                "{} learnings · select 2 to {} candidate/active rules to run AI merge",
-                                                self.learnings.len(),
-                                                MAX_MERGE_LEARNINGS
-                                            )),
-                                    ),
-                            ),
+            .gap(px(8.))
+            .child(pane_header(
+                "Learnings",
+                Some(
+                    format!(
+                        "{} learnings · select 2 to {} candidate/active rules to run AI merge",
+                        self.learnings.len(),
+                        MAX_MERGE_LEARNINGS
                     )
-                    .child(
-                        Button::new("learnings-new-btn")
-                            .primary()
-                            .small()
-                            .disabled(!self.connected || self.busy)
-                            .icon(lucide_icon(IconName::Plus, px(ICON_MICRO), palette.fg))
-                            .label("New learning")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_create_form(window, cx);
-                            })),
-                    ),
-            )
-            .child(status_tabs)
+                    .into(),
+                ),
+                None,
+                Some(new_btn),
+                palette,
+            ))
+            .child(h_flex().w_full().min_w_0().flex_wrap().child(status_tabs))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .pb(px(4.))
                     .items_center()
                     .flex_wrap()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(project_menu)
                     .child(lang_menu)
                     .child(cat_menu)
-                    .child(div().w(px(240.)).child(Input::new(&self.query_input).small()))
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .min_w_0()
+                            .child(Input::new(&self.query_input).small()),
+                    )
                     .when(has_active_filters, |el| {
-                        el.child(
-                            Button::new("learnings-clear-filters")
-                                .ghost()
-                                .small()
-                                .label("Clear filters")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clear_filters(window, cx);
-                                })),
-                        )
+                        let view_clear = view_clear.clone();
+                        el.child(action_button(
+                            ActionButtonSpec {
+                                id: "learnings-clear-filters".into(),
+                                label: Some("Clear filters".into()),
+                                icon: None,
+                                variant: ActionVariant::Ghost,
+                                size: ActionSize::Standard,
+                                disabled: false,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |window, cx| {
+                                view_clear.update(cx, |this, cx| this.clear_filters(window, cx));
+                            },
+                        ))
                     }),
             );
 
-        let mut body = v_flex().w_full().max_w(px(1140.)).gap(px(12.));
+        let mut body = v_flex().w_full().min_w_0().max_w(px(1140.)).gap(px(12.));
 
         if let Some(err) = &self.error {
-            body = body.child(render_error_banner("learnings-view-error", err, palette));
+            body = body.child(error_panel(
+                "learnings-view-error",
+                err.clone(),
+                palette,
+                None,
+            ));
         }
 
         if let Some(warn) = &self.save_warning {
             body = body.child(self.render_save_warning_banner(warn, palette, cx));
         }
 
-        if !matches!(self.panel, ActiveLearningPanel::None) {
+        if panel_open {
             body = body.child(self.render_active_panel(palette, cx));
         }
 
         if !self.connected {
-            body = body.child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(render_empty_section(
-                        "Connect to Krakozhia in Settings to curate learnings.",
-                        palette,
-                    )),
-            );
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Unplug,
+                "Connection required",
+                "Connect to Krakozhia in Settings to curate learnings.",
+                None,
+                palette,
+            )));
         } else if self.loading && self.learnings.is_empty() {
-            body = body.child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(render_empty_section(
-                        "Loading learnings and overlap matches...",
-                        palette,
-                    )),
-            );
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Sparkles,
+                "Loading learnings",
+                "Loading learnings and overlap matches...",
+                None,
+                palette,
+            )));
         } else if self.learnings.is_empty() {
-            body = body.child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(render_empty_section(
-                        "No learnings match the current filters.",
-                        palette,
-                    )),
-            );
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Sparkles,
+                "No matching learnings",
+                "No learnings match the current filters.",
+                None,
+                palette,
+            )));
         } else {
             for (idx, item) in self.learnings.iter().enumerate() {
                 body = body.child(self.render_learning_card(idx, item, now, palette, cx));
@@ -1545,13 +1559,16 @@ impl gpui::Render for LearningsView {
 
         let merge_bar = (!self.selected_merge_ids.is_empty()).then(|| {
             let count = self.selected_merge_ids.len();
-            let can_merge = (2..=MAX_MERGE_LEARNINGS).contains(&count) && !self.busy && self.connected;
+            let view_merge_clear = cx.entity();
+            let view_merge_draft = cx.entity();
+            let view_chip = cx.entity();
             h_flex()
                 .id("learnings-merge-bar")
                 .w_full()
-                .px(px(20.))
+                .min_w_0()
+                .px(px(Metrics::PAGE_EDGE))
                 .py(px(10.))
-                .bg(palette.surface_elevated)
+                .bg(palette.surface)
                 .border_t_1()
                 .border_color(palette.border_strong)
                 .items_center()
@@ -1565,26 +1582,38 @@ impl gpui::Render for LearningsView {
                         .items_center()
                         .flex_wrap()
                         .gap(px(6.))
-                        .child(tone_pill(
+                        .child(tone_badge(
                             format!("{count} selected"),
-                            palette.info_bg,
-                            palette.info_border,
-                            palette.info,
+                            ToneStyle {
+                                bg: palette.info_bg,
+                                border: palette.info_border,
+                                fg: palette.info,
+                            },
                         ))
                         .children(self.selected_merge_ids.iter().enumerate().map(|(ix, sid)| {
                             let remove_id = sid.clone();
-                            Button::new(SharedString::from(format!("merge-chip-{ix}")))
-                                .outline()
-                                .xsmall()
-                                .icon(IconName::X)
-                                .label(sid.clone())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.toggle_merge_id(remove_id.clone(), window, cx);
-                                }))
+                            let view_chip = view_chip.clone();
+                            action_button(
+                                ActionButtonSpec {
+                                    id: format!("merge-chip-{ix}").into(),
+                                    label: Some(sid.clone().into()),
+                                    icon: Some(IconName::X),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: false,
+                                    tooltip: Some("Remove from merge selection".into()),
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view_chip.update(cx, |this, cx| {
+                                        this.toggle_merge_id(remove_id.clone(), window, cx);
+                                    });
+                                },
+                            )
                         }))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .text_color(palette.fg_muted)
                                 .child(format!(
                                     "Select 2 to {MAX_MERGE_LEARNINGS} candidate/active rules to consolidate."
@@ -1593,35 +1622,55 @@ impl gpui::Render for LearningsView {
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
-                        .gap(px(6.))
-                        .child(
-                            Button::new("learnings-merge-clear")
-                                .ghost()
-                                .small()
-                                .label("Clear")
-                                .on_click(cx.listener(|this, _, _, cx| {
+                        .gap(px(8.))
+                        .child(action_button(
+                            ActionButtonSpec {
+                                id: "learnings-merge-clear".into(),
+                                label: Some("Clear".into()),
+                                icon: None,
+                                variant: ActionVariant::Ghost,
+                                size: ActionSize::Standard,
+                                disabled: false,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |_window, cx| {
+                                view_merge_clear.update(cx, |this, cx| {
                                     this.selected_merge_ids.clear();
                                     cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("learnings-merge-draft-btn")
-                                .primary()
-                                .small()
-                                .disabled(!can_merge)
-                                .icon(lucide_icon(IconName::Sparkles, px(ICON_MICRO), palette.fg))
-                                .label("Merge selected (AI)")
-                                .on_click(cx.listener(|this, _, window, cx| {
+                                });
+                            },
+                        ))
+                        .child(action_button(
+                            ActionButtonSpec {
+                                id: "learnings-merge-draft-btn".into(),
+                                label: Some("Merge selected (AI)".into()),
+                                icon: Some(IconName::Sparkles),
+                                variant: if !panel_open && merge_ready {
+                                    ActionVariant::Primary
+                                } else {
+                                    ActionVariant::Secondary
+                                },
+                                size: ActionSize::Standard,
+                                disabled: !merge_ready,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |window, cx| {
+                                view_merge_draft.update(cx, |this, cx| {
                                     this.start_merge_draft(window, cx);
-                                })),
-                        ),
+                                });
+                            },
+                        )),
                 )
         });
 
         v_flex()
             .id("learnings-view")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .child(header)
@@ -1629,9 +1678,10 @@ impl gpui::Render for LearningsView {
                 div()
                     .id("learnings-view-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(20.))
+                    .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
             .when_some(merge_bar, |el, bar| el.child(bar))
@@ -1642,44 +1692,59 @@ impl LearningsView {
     fn render_save_warning_banner(
         &self,
         warn: &SaveWarningNotice,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let view_dismiss = cx.entity();
         v_flex()
             .id("learnings-save-warning")
+            .w_full()
+            .min_w_0()
             .p(px(12.))
-            .rounded(px(8.))
+            .rounded(px(Metrics::RADIUS_MD))
             .bg(palette.warn_bg)
             .border_1()
             .border_color(palette.warn_border)
             .gap(px(6.))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_xs()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.warn)
                             .child(format!("Saved '{}' with similarity notice", warn.saved_id)),
                     )
-                    .child(
-                        Button::new("learnings-dismiss-warning")
-                            .ghost()
-                            .xsmall()
-                            .label("Dismiss")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: "learnings-dismiss-warning".into(),
+                            label: Some("Dismiss".into()),
+                            icon: None,
+                            variant: ActionVariant::Ghost,
+                            size: ActionSize::Row,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        move |_window, cx| {
+                            view_dismiss.update(cx, |this, cx| {
                                 this.save_warning = None;
                                 cx.notify();
-                            })),
-                    ),
+                            });
+                        },
+                    )),
             )
             .when(!warn.warning.trim().is_empty(), |el| {
                 el.child(
                     div()
-                        .text_xs()
+                        .text_size(px(Metrics::TYPE_DESC))
                         .text_color(palette.fg)
                         .child(warn.warning.clone()),
                 )
@@ -1687,14 +1752,18 @@ impl LearningsView {
             .when(!warn.similar.is_empty(), |el| {
                 el.child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .flex_wrap()
                         .gap(px(6.))
                         .children(warn.similar.iter().map(|sim| {
-                            tone_pill(
+                            tone_badge(
                                 format!("{} ({:.2})", sim.id, sim.distance),
-                                palette.surface,
-                                palette.warn_border,
-                                palette.warn,
+                                ToneStyle {
+                                    bg: palette.surface,
+                                    border: palette.warn_border,
+                                    fg: palette.warn,
+                                },
                             )
                             .font_family(MONO_FONT)
                         })),
@@ -1703,7 +1772,7 @@ impl LearningsView {
             .into_any_element()
     }
 
-    fn render_active_panel(&self, palette: GruvboxPalette, cx: &Context<Self>) -> AnyElement {
+    fn render_active_panel(&self, palette: ThemePalette, cx: &Context<Self>) -> AnyElement {
         let is_merge = matches!(self.panel, ActiveLearningPanel::MergeDraft { .. });
         let props = match &self.panel {
             ActiveLearningPanel::Create {
@@ -1828,242 +1897,320 @@ impl LearningsView {
             });
 
         let regen_sources = props.source_ids.clone();
+        let view_close = cx.entity();
+        let view_regen = cx.entity();
+        let view_submit = cx.entity();
 
-        v_flex()
+        surface_card(palette)
             .id("learning-active-panel")
-            .p(px(16.))
-            .rounded(px(8.))
-            .bg(palette.surface)
-            .border_1()
             .border_color(palette.accent)
-            .gap(px(10.))
+            .p(px(16.))
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.fg)
-                            .child(props.title),
-                    )
-                    .child(
-                        Button::new("learning-panel-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::X)
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.draft_task = None;
-                                this.panel = ActiveLearningPanel::None;
-                                this.form_error = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when(is_merge && !props.source_ids.is_empty(), |el| {
-                el.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.fg_muted)
-                                .child(format!("Replaces {} sources:", props.source_ids.len())),
-                        )
-                        .children(props.source_ids.iter().map(|sid| {
-                            tone_pill(
-                                sid.clone(),
-                                palette.surface_2,
-                                palette.border,
-                                palette.fg,
-                            )
-                            .font_family(MONO_FONT)
-                        })),
-                )
-            })
-            .when(!props.warnings.is_empty(), |el| {
-                el.child(
-                    div()
-                        .p(px(10.))
-                        .rounded(px(6.))
-                        .bg(palette.warn_bg)
-                        .border_1()
-                        .border_color(palette.warn_border)
-                        .text_xs()
-                        .text_color(palette.warn)
-                        .child(props.warnings.join(" ")),
-                )
-            })
-            .when_some(self.form_error.as_ref(), |el, err| {
-                el.child(render_error_banner("learning-panel-error", err, palette))
-            })
-            .child(if props.drafting {
-                div()
-                    .py(px(18.))
-                    .text_xs()
-                    .text_color(palette.fg_muted)
-                    .child("Synthesizing consolidated learning draft with server AI...")
-                    .into_any_element()
-            } else if !props.loaded {
-                div()
-                    .text_xs()
-                    .text_color(palette.fg_muted)
-                    .child("Draft failed to load.")
-                    .into_any_element()
-            } else {
                 v_flex()
-                    .gap(px(8.))
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(12.))
                     .child(
                         h_flex()
-                            .flex_wrap()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
                             .gap(px(8.))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w(px(220.))
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.fg_muted)
-                                            .child(if is_merge { "Target ID" } else { "ID slug (optional)" }),
-                                    )
-                                    .child(Input::new(&self.form_inputs.id).small()),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w(px(260.))
-                                    .gap(px(4.))
-                                    .child(div().text_xs().text_color(palette.fg_muted).child("Title"))
-                                    .child(Input::new(&self.form_inputs.title).small()),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .items_end()
-                            .gap(px(8.))
-                            .child(
-                                v_flex()
-                                    .gap(px(4.))
-                                    .child(div().text_xs().text_color(palette.fg_muted).child("Project"))
-                                    .child(project_picker),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap(px(4.))
-                                    .child(div().text_xs().text_color(palette.fg_muted).child("Category"))
-                                    .child(category_picker),
-                            )
-                            .child(
-                                v_flex()
-                                    .gap(px(4.))
-                                    .child(div().text_xs().text_color(palette.fg_muted).child("Status"))
-                                    .child(status_picker),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w(px(200.))
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.fg_muted)
-                                            .child("Languages (CSV)"),
-                                    )
-                                    .child(Input::new(&self.form_inputs.languages).small()),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(4.))
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.fg_muted)
-                                            .child("Rule content (Markdown)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_xs()
-                                            .text_color(if over_soft_limit {
-                                                palette.warn
-                                            } else {
-                                                palette.fg_subtle
-                                            })
-                                            .child(format!(
-                                                "{content_chars} / {LEARNING_CONTENT_SOFT_LIMIT} chars"
-                                            )),
-                                    ),
-                            )
-                            .child(Textarea::new(&self.form_inputs.content).disabled(self.busy)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(4.))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(palette.fg_muted)
-                                    .child("Evidence (optional)"),
+                                    .text_size(px(Metrics::TYPE_BODY))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.fg)
+                                    .child(props.title),
                             )
-                            .child(Textarea::new(&self.form_inputs.evidence).disabled(self.busy)),
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "learning-panel-close".into(),
+                                    label: Some("Cancel".into()),
+                                    icon: Some(IconName::X),
+                                    variant: ActionVariant::Ghost,
+                                    size: ActionSize::Row,
+                                    disabled: false,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |_window, cx| {
+                                    view_close.update(cx, |this, cx| {
+                                        this.draft_task = None;
+                                        this.panel = ActiveLearningPanel::None;
+                                        this.form_error = None;
+                                        cx.notify();
+                                    });
+                                },
+                            )),
                     )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.))
-                            .when(is_merge, |el| {
-                                el.child(
-                                    Button::new("learning-merge-regenerate")
-                                        .outline()
-                                        .small()
-                                        .disabled(!self.connected || self.busy)
-                                        .label("Regenerate")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.start_merge_draft_for_ids(
-                                                regen_sources.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
+                    .when(is_merge && !props.source_ids.is_empty(), |el| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(Metrics::TYPE_DESC))
+                                        .text_color(palette.fg_muted)
+                                        .child(format!(
+                                            "Replaces {} sources:",
+                                            props.source_ids.len()
+                                        )),
                                 )
-                            })
+                                .children(props.source_ids.iter().map(|sid| {
+                                    neutral_badge(sid.clone(), palette).font_family(MONO_FONT)
+                                })),
+                        )
+                    })
+                    .when(!props.warnings.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p(px(10.))
+                                .rounded(px(Metrics::RADIUS_MD))
+                                .bg(palette.warn_bg)
+                                .border_1()
+                                .border_color(palette.warn_border)
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.warn)
+                                .child(props.warnings.join(" ")),
+                        )
+                    })
+                    .when_some(self.form_error.as_ref(), |el, err| {
+                        el.child(error_panel("learning-panel-error", err.clone(), palette, None))
+                    })
+                    .child(if props.drafting {
+                        div()
+                            .py(px(18.))
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.fg_muted)
+                            .child("Synthesizing consolidated learning draft with server AI...")
+                            .into_any_element()
+                    } else if !props.loaded {
+                        div()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.fg_muted)
+                            .child("Draft failed to load.")
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(10.))
                             .child(
-                                Button::new("learning-panel-submit")
-                                    .primary()
-                                    .small()
-                                    .disabled(self.busy)
-                                    .label(if self.busy {
-                                        "Saving..."
-                                    } else if is_merge {
-                                        "Apply merge"
-                                    } else {
-                                        "Create learning"
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w(px(180.))
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(Metrics::TYPE_DESC))
+                                                    .text_color(palette.fg_muted)
+                                                    .child(if is_merge {
+                                                        "Target ID"
+                                                    } else {
+                                                        "ID slug (optional)"
+                                                    }),
+                                            )
+                                            .child(Input::new(&self.form_inputs.id).small()),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w(px(200.))
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(Metrics::TYPE_DESC))
+                                                    .text_color(palette.fg_muted)
+                                                    .child("Title"),
+                                            )
+                                            .child(Input::new(&self.form_inputs.title).small()),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .items_end()
+                                    .gap(px(8.))
+                                    .child(
+                                        v_flex()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(Metrics::TYPE_DESC))
+                                                    .text_color(palette.fg_muted)
+                                                    .child("Project"),
+                                            )
+                                            .child(project_picker),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(Metrics::TYPE_DESC))
+                                                    .text_color(palette.fg_muted)
+                                                    .child("Category"),
+                                            )
+                                            .child(category_picker),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(Metrics::TYPE_DESC))
+                                                    .text_color(palette.fg_muted)
+                                                    .child("Status"),
+                                            )
+                                            .child(status_picker),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w(px(160.))
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(Metrics::TYPE_DESC))
+                                                    .text_color(palette.fg_muted)
+                                                    .child("Languages (CSV)"),
+                                            )
+                                            .child(Input::new(&self.form_inputs.languages).small()),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(Metrics::TYPE_DESC))
+                                                    .text_color(palette.fg_muted)
+                                                    .child("Rule content (Markdown)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(Metrics::TYPE_META))
+                                                    .text_color(if over_soft_limit {
+                                                        palette.warn
+                                                    } else {
+                                                        palette.fg_subtle
+                                                    })
+                                                    .child(format!(
+                                                        "{content_chars} / {LEARNING_CONTENT_SOFT_LIMIT} chars"
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        Textarea::new(&self.form_inputs.content).disabled(self.busy),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .text_color(palette.fg_muted)
+                                            .child("Evidence (optional)"),
+                                    )
+                                    .child(
+                                        Textarea::new(&self.form_inputs.evidence)
+                                            .disabled(self.busy),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap(px(8.))
+                                    .when(is_merge, |el| {
+                                        let regen_sources = regen_sources.clone();
+                                        let view_regen = view_regen.clone();
+                                        el.child(action_button(
+                                            ActionButtonSpec {
+                                                id: "learning-merge-regenerate".into(),
+                                                label: Some("Regenerate".into()),
+                                                icon: Some(IconName::RotateCcw),
+                                                variant: ActionVariant::Secondary,
+                                                size: ActionSize::Standard,
+                                                disabled: !self.connected || self.busy,
+                                                tooltip: None,
+                                                palette,
+                                            },
+                                            move |window, cx| {
+                                                view_regen.update(cx, |this, cx| {
+                                                    this.start_merge_draft_for_ids(
+                                                        regen_sources.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ))
                                     })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if is_merge {
-                                            this.submit_apply_merge(window, cx);
-                                        } else {
-                                            this.submit_create_learning(window, cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .into_any_element()
-            })
+                                    .child(action_button(
+                                        ActionButtonSpec {
+                                            id: "learning-panel-submit".into(),
+                                            label: Some(
+                                                if self.busy {
+                                                    "Saving..."
+                                                } else if is_merge {
+                                                    "Apply merge"
+                                                } else {
+                                                    "Create learning"
+                                                }
+                                                .into(),
+                                            ),
+                                            icon: Some(IconName::Check),
+                                            variant: ActionVariant::Primary,
+                                            size: ActionSize::Standard,
+                                            disabled: self.busy,
+                                            tooltip: None,
+                                            palette,
+                                        },
+                                        move |window, cx| {
+                                            view_submit.update(cx, |this, cx| {
+                                                if is_merge {
+                                                    this.submit_apply_merge(window, cx);
+                                                } else {
+                                                    this.submit_create_learning(window, cx);
+                                                }
+                                            });
+                                        },
+                                    )),
+                            )
+                            .into_any_element()
+                    }),
+            )
             .into_any_element()
     }
 
@@ -2105,7 +2252,7 @@ impl LearningsView {
         idx: usize,
         item: &LearningItem,
         now: i64,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let st_style = learning_status_style(item.status, palette);
@@ -2117,410 +2264,527 @@ impl LearningsView {
         let is_editing_scope = self.editing_scope_id.as_deref() == Some(&item.id);
         let overlaps = self.overlaps.get(&item.id);
 
-        let id_select = item.id.clone();
-        let id_approve = item.id.clone();
-        let id_archive = item.id.clone();
-        let id_reject = item.id.clone();
-        let id_restore = item.id.clone();
-        let id_delete = item.id.clone();
-        let id_ev = item.id.clone();
-        let item_for_scope = item.clone();
-
+        let view = cx.entity();
         let project_pill = if item.project.trim().is_empty() {
-            tone_pill(
-                "general",
-                palette.surface_2,
-                palette.border,
-                palette.fg_muted,
-            )
-            .into_any_element()
+            neutral_badge("general", palette).into_any_element()
         } else {
             let proj = item.project.clone();
-            Button::new(SharedString::from(format!("learning-proj-{idx}")))
-                .outline()
-                .xsmall()
-                .label(proj.clone())
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(LearningsViewEvent::Navigate(AppRoute::Project {
-                        name: proj.clone(),
-                    }));
-                }))
-                .into_any_element()
+            let view_proj = view.clone();
+            action_button(
+                ActionButtonSpec {
+                    id: format!("learning-proj-{idx}").into(),
+                    label: Some(proj.clone().into()),
+                    icon: None,
+                    variant: ActionVariant::Secondary,
+                    size: ActionSize::Row,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                move |_window, cx| {
+                    view_proj.update(cx, |_, cx| {
+                        cx.emit(LearningsViewEvent::Navigate(AppRoute::Project {
+                            name: proj.clone(),
+                        }));
+                    });
+                },
+            )
         };
 
-        v_flex()
+        let panel_open = !matches!(self.panel, ActiveLearningPanel::None);
+        let merge_ready = (2..=MAX_MERGE_LEARNINGS).contains(&self.selected_merge_ids.len())
+            && !self.busy
+            && self.connected;
+
+        surface_card(palette)
             .id(SharedString::from(format!("learning-card-{idx}")))
-            .p(px(14.))
-            .rounded(px(8.))
-            .bg(palette.surface)
-            .border_1()
             .border_color(if is_selected {
                 palette.accent
             } else {
                 palette.border
             })
-            .gap(px(10.))
+            .p(px(14.))
             .child(
-                h_flex()
-                    .items_start()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.))
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(10.))
                     .child(
                         h_flex()
-                            .flex_1()
+                            .w_full()
                             .min_w_0()
-                            .items_center()
+                            .items_start()
+                            .justify_between()
                             .flex_wrap()
-                            .gap(px(6.))
-                            .when(editable, |el| {
-                                el.child(
-                                    Checkbox::new(SharedString::from(format!(
-                                        "learning-check-{idx}"
-                                    )))
-                                    .accessibility_label(format!("Select {} for merge", item.id))
-                                    .checked(is_selected)
-                                    .disabled(merge_full || is_pending)
-                                    .small()
-                                    .on_change(cx.listener(move |this, _, window, cx| {
-                                        this.toggle_merge_id(id_select.clone(), window, cx);
-                                    })),
-                                )
-                            })
+                            .gap(px(8.))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child(item.title.clone()),
-                            )
-                            .child(status_pill(st_style.label, st_style))
-                            .child(tone_pill(
-                                learning_category_label(item.category),
-                                palette.surface_2,
-                                palette.border,
-                                palette.fg_muted,
-                            ))
-                            .child(project_pill)
-                            .children(item.languages.iter().map(|lang| {
-                                tone_pill(
-                                    lang.clone(),
-                                    palette.ai_bg,
-                                    palette.ai_border,
-                                    palette.ai,
-                                )
-                                .font_family(MONO_FONT)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(palette.fg_subtle)
-                            .child(format!(
-                                "{} · {}",
-                                item.id,
-                                relative_time_label(item.updated_at, now)
-                            )),
-                    ),
-            )
-            .child(
-                TextView::markdown(
-                    SharedString::from(format!("learning-md-{}", item.id)),
-                    item.content.clone(),
-                )
-                .plugin(self.mermaid_plugin.clone())
-                .selectable(true)
-                .on_link_click(open_safe_markdown_link),
-            )
-            .when(!item.evidence.trim().is_empty(), |el| {
-                el.child(
-                    v_flex()
-                        .gap(px(6.))
-                        .child(
-                            Button::new(SharedString::from(format!("learning-ev-toggle-{idx}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(lucide_icon(
-                                    if show_evidence {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    },
-                                    px(ICON_MICRO),
-                                    palette.fg_muted,
-                                ))
-                                .label("Evidence")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.expanded_evidence.remove(&id_ev) {
-                                        this.expanded_evidence.insert(id_ev.clone());
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .when(show_evidence, |col| {
-                            col.child(
-                                div()
-                                    .p(px(10.))
-                                    .rounded(px(6.))
-                                    .bg(palette.surface_2)
-                                    .border_1()
-                                    .border_color(palette.border_subtle)
-                                    .child(
-                                        TextView::markdown(
-                                            SharedString::from(format!(
-                                                "learning-ev-md-{}",
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .when(editable, |el| {
+                                        let id_select = item.id.clone();
+                                        el.child(
+                                            Checkbox::new(SharedString::from(format!(
+                                                "learning-check-{idx}"
+                                            )))
+                                            .accessibility_label(format!(
+                                                "Select {} for merge",
                                                 item.id
-                                            )),
-                                            item.evidence.clone(),
+                                            ))
+                                            .checked(is_selected)
+                                            .disabled(merge_full || is_pending)
+                                            .small()
+                                            .on_change(cx.listener(move |this, _, window, cx| {
+                                                this.toggle_merge_id(id_select.clone(), window, cx);
+                                            })),
                                         )
-                                        .plugin(self.mermaid_plugin.clone())
-                                        .selectable(true)
-                                        .on_link_click(open_safe_markdown_link),
-                                    ),
-                            )
-                        }),
-                )
-            })
-            .when_some(overlaps.filter(|list| !list.is_empty()), |el, list| {
-                el.child(
-                    h_flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(palette.warn)
-                                .child("Overlaps:"),
-                        )
-                        .children(list.iter().enumerate().map(|(ov_ix, ov)| {
-                            let eligible = is_merge_eligible(ov.status);
-                            let checked = self.selected_merge_ids.contains(&ov.id);
-                            let label = format!("{} ({:.2})", ov.id, ov.distance);
-                            if eligible {
-                                let toggle_id = ov.id.clone();
-                                Button::new(SharedString::from(format!(
-                                    "learning-ov-{idx}-{ov_ix}"
-                                )))
-                                .outline()
-                                .xsmall()
-                                .label(if checked {
-                                    format!("Selected: {label}")
-                                } else {
-                                    label
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.toggle_merge_id(toggle_id.clone(), window, cx);
-                                }))
-                                .into_any_element()
-                            } else {
-                                tone_pill(label, palette.warn_bg, palette.warn_border, palette.warn)
-                                    .font_family(MONO_FONT)
-                                    .into_any_element()
-                            }
-                        })),
-                )
-            })
-            .when(is_editing_scope, |el| {
-                let scope_projects = self.project_options(Some(&self.editing_scope_project));
-                let scope_proj = self.editing_scope_project.clone();
-                let scope_entity = cx.entity();
-                el.child(
-                    h_flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .p(px(10.))
-                        .rounded(px(6.))
-                        .bg(palette.surface_2)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .child(
-                            Button::new(SharedString::from(format!("learning-scope-proj-{idx}")))
-                                .outline()
-                                .xsmall()
-                                .label(if scope_proj.trim().is_empty() {
-                                    "General".to_string()
-                                } else {
-                                    scope_proj.clone()
-                                })
-                                .dropdown_menu(move |mut menu, _, _| {
-                                    let e_g = scope_entity.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new("General")
-                                            .checked(scope_proj.trim().is_empty())
-                                            .on_click(move |_, _, cx| {
-                                                e_g.update(cx, |this, cx| {
-                                                    this.editing_scope_project.clear();
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    );
-                                    for p in &scope_projects {
-                                        let target = p.clone();
-                                        let e_p = scope_entity.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new(p.clone())
-                                                .checked(scope_proj == *p)
-                                                .on_click(move |_, _, cx| {
-                                                    e_p.update(cx, |this, cx| {
-                                                        this.editing_scope_project = target.clone();
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        );
-                                    }
-                                    menu
-                                }),
-                        )
-                        .child(
-                            div()
-                                .w(px(220.))
-                                .child(Input::new(&self.scope_langs_input).small()),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("learning-scope-save-{idx}")))
-                                .primary()
-                                .xsmall()
-                                .disabled(is_pending)
-                                .label("Save scope")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.save_scope_edit(window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("learning-scope-cancel-{idx}")))
-                                .ghost()
-                                .xsmall()
-                                .label("Cancel")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.editing_scope_id = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .when(item.status == pb::LearningStatus::Candidate, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!(
-                                        "learning-approve-{idx}"
-                                    )))
-                                    .outline()
-                                    .xsmall()
-                                    .disabled(is_pending)
-                                    .icon(lucide_icon(IconName::Check, px(12.5), palette.ok))
-                                    .label("Approve")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.update_status(
-                                            id_approve.clone(),
-                                            pb::LearningStatus::Active,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                                )
-                            })
-                            .when(item.status == pb::LearningStatus::Active, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!(
-                                        "learning-archive-{idx}"
-                                    )))
-                                    .outline()
-                                    .xsmall()
-                                    .disabled(is_pending)
-                                    .label("Archive")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.update_status(
-                                            id_archive.clone(),
-                                            pb::LearningStatus::Archived,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                                )
-                            })
-                            .when(editable, |row| {
-                                row.child(
-                                    Button::new(SharedString::from(format!(
-                                        "learning-reject-{idx}"
-                                    )))
-                                    .outline()
-                                    .xsmall()
-                                    .disabled(is_pending)
-                                    .label("Reject")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.update_status(
-                                            id_reject.clone(),
-                                            pb::LearningStatus::Rejected,
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                                )
-                            })
-                            .when(
-                                matches!(
-                                    item.status,
-                                    pb::LearningStatus::Archived | pb::LearningStatus::Rejected
-                                ),
-                                |row| {
-                                    row.child(
-                                        Button::new(SharedString::from(format!(
-                                            "learning-restore-{idx}"
-                                        )))
-                                        .outline()
-                                        .xsmall()
-                                        .disabled(is_pending)
-                                        .label("Restore")
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.update_status(
-                                                    id_restore.clone(),
-                                                    pb::LearningStatus::Active,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        ),
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(Metrics::TYPE_UI))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.fg)
+                                            .child(item.title.clone()),
                                     )
-                                },
+                                    .child(tone_badge(st_style.label, st_style.into()))
+                                    .child(neutral_badge(
+                                        learning_category_label(item.category),
+                                        palette,
+                                    ))
+                                    .child(project_pill)
+                                    .children(item.languages.iter().map(|lang| {
+                                        tone_badge(
+                                            lang.clone(),
+                                            ToneStyle {
+                                                bg: palette.ai_bg,
+                                                border: palette.ai_border,
+                                                fg: palette.ai,
+                                            },
+                                        )
+                                        .font_family(MONO_FONT)
+                                    })),
                             )
                             .child(
-                                Button::new(SharedString::from(format!("learning-delete-{idx}")))
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(is_pending)
-                                    .label("Delete")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.confirm_delete(id_delete.clone(), window, cx);
-                                    })),
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(Metrics::TYPE_META))
+                                    .text_color(palette.fg_subtle)
+                                    .child(format!(
+                                        "{} · {}",
+                                        item.id,
+                                        relative_time_label(item.updated_at, now)
+                                    )),
                             ),
                     )
-                    .when(editable, |el| {
+                    .child(
+                        TextView::markdown(
+                            SharedString::from(format!("learning-md-{}", item.id)),
+                            item.content.clone(),
+                        )
+                        .plugin(self.mermaid_plugin.clone())
+                        .selectable(true)
+                        .on_link_click(open_safe_markdown_link),
+                    )
+                    .when(!item.evidence.trim().is_empty(), |el| {
+                        let id_ev = item.id.clone();
+                        let view_ev = view.clone();
                         el.child(
-                            Button::new(SharedString::from(format!("learning-scope-btn-{idx}")))
-                                .ghost()
-                                .xsmall()
-                                .disabled(is_pending)
-                                .label("Edit scope")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_scope_editor(&item_for_scope, window, cx);
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .child(disclosure_button(
+                                    format!("learning-ev-toggle-{idx}"),
+                                    show_evidence,
+                                    "Evidence",
+                                    palette,
+                                    move |_window, cx| {
+                                        view_ev.update(cx, |this, cx| {
+                                            if !this.expanded_evidence.remove(&id_ev) {
+                                                this.expanded_evidence.insert(id_ev.clone());
+                                            }
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
+                                .when(show_evidence, |col| {
+                                    col.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .p(px(10.))
+                                            .rounded(px(Metrics::RADIUS_MD))
+                                            .bg(palette.surface_2)
+                                            .border_1()
+                                            .border_color(palette.border_subtle)
+                                            .child(
+                                                TextView::markdown(
+                                                    SharedString::from(format!(
+                                                        "learning-ev-md-{}",
+                                                        item.id
+                                                    )),
+                                                    item.evidence.clone(),
+                                                )
+                                                .plugin(self.mermaid_plugin.clone())
+                                                .selectable(true)
+                                                .on_link_click(open_safe_markdown_link),
+                                            ),
+                                    )
+                                }),
+                        )
+                    })
+                    .when_some(overlaps.filter(|list| !list.is_empty()), |el, list| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(Metrics::TYPE_DESC))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(palette.warn)
+                                        .child("Overlaps:"),
+                                )
+                                .children(list.iter().enumerate().map(|(ov_ix, ov)| {
+                                    let eligible = is_merge_eligible(ov.status);
+                                    let checked = self.selected_merge_ids.contains(&ov.id);
+                                    let label = format!("{} ({:.2})", ov.id, ov.distance);
+                                    if eligible {
+                                        let toggle_id = ov.id.clone();
+                                        let view_ov = view.clone();
+                                        action_button(
+                                            ActionButtonSpec {
+                                                id: format!("learning-ov-{idx}-{ov_ix}").into(),
+                                                label: Some(
+                                                    if checked {
+                                                        format!("Selected: {label}")
+                                                    } else {
+                                                        label
+                                                    }
+                                                    .into(),
+                                                ),
+                                                icon: None,
+                                                variant: ActionVariant::Secondary,
+                                                size: ActionSize::Row,
+                                                disabled: false,
+                                                tooltip: None,
+                                                palette,
+                                            },
+                                            move |window, cx| {
+                                                view_ov.update(cx, |this, cx| {
+                                                    this.toggle_merge_id(
+                                                        toggle_id.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                    } else {
+                                        tone_badge(
+                                            label,
+                                            ToneStyle {
+                                                bg: palette.warn_bg,
+                                                border: palette.warn_border,
+                                                fg: palette.warn,
+                                            },
+                                        )
+                                        .font_family(MONO_FONT)
+                                        .into_any_element()
+                                    }
                                 })),
                         )
-                    }),
+                    })
+                    .when(is_editing_scope, |el| {
+                        let scope_projects =
+                            self.project_options(Some(&self.editing_scope_project));
+                        let scope_proj = self.editing_scope_project.clone();
+                        let scope_entity = view.clone();
+                        let view_scope_save = view.clone();
+                        let view_scope_cancel = view.clone();
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .p(px(10.))
+                                .rounded(px(Metrics::RADIUS_MD))
+                                .bg(palette.surface_2)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "learning-scope-proj-{idx}"
+                                    )))
+                                    .outline()
+                                    .xsmall()
+                                    .label(if scope_proj.trim().is_empty() {
+                                        "General".to_string()
+                                    } else {
+                                        scope_proj.clone()
+                                    })
+                                    .dropdown_menu(
+                                        move |mut menu, _, _| {
+                                            let e_g = scope_entity.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new("General")
+                                                    .checked(scope_proj.trim().is_empty())
+                                                    .on_click(move |_, _, cx| {
+                                                        e_g.update(cx, |this, cx| {
+                                                            this.editing_scope_project.clear();
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            );
+                                            for p in &scope_projects {
+                                                let target = p.clone();
+                                                let e_p = scope_entity.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(p.clone())
+                                                        .checked(scope_proj == *p)
+                                                        .on_click(move |_, _, cx| {
+                                                            e_p.update(cx, |this, cx| {
+                                                                this.editing_scope_project =
+                                                                    target.clone();
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(200.))
+                                        .min_w_0()
+                                        .child(Input::new(&self.scope_langs_input).small()),
+                                )
+                                .child(action_button(
+                                    ActionButtonSpec {
+                                        id: format!("learning-scope-save-{idx}").into(),
+                                        label: Some("Save scope".into()),
+                                        icon: Some(IconName::Check),
+                                        variant: if !panel_open && !merge_ready {
+                                            ActionVariant::Primary
+                                        } else {
+                                            ActionVariant::Secondary
+                                        },
+                                        size: ActionSize::Row,
+                                        disabled: is_pending,
+                                        tooltip: None,
+                                        palette,
+                                    },
+                                    move |window, cx| {
+                                        view_scope_save.update(cx, |this, cx| {
+                                            this.save_scope_edit(window, cx);
+                                        });
+                                    },
+                                ))
+                                .child(action_button(
+                                    ActionButtonSpec {
+                                        id: format!("learning-scope-cancel-{idx}").into(),
+                                        label: Some("Cancel".into()),
+                                        icon: None,
+                                        variant: ActionVariant::Ghost,
+                                        size: ActionSize::Row,
+                                        disabled: false,
+                                        tooltip: None,
+                                        palette,
+                                    },
+                                    move |_window, cx| {
+                                        view_scope_cancel.update(cx, |this, cx| {
+                                            this.editing_scope_id = None;
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .when(item.status == pb::LearningStatus::Candidate, |row| {
+                                        let id_approve = item.id.clone();
+                                        let view_approve = view.clone();
+                                        row.child(action_button(
+                                            ActionButtonSpec {
+                                                id: format!("learning-approve-{idx}").into(),
+                                                label: Some("Approve".into()),
+                                                icon: Some(IconName::Check),
+                                                variant: ActionVariant::Secondary,
+                                                size: ActionSize::Row,
+                                                disabled: is_pending,
+                                                tooltip: None,
+                                                palette,
+                                            },
+                                            move |window, cx| {
+                                                view_approve.update(cx, |this, cx| {
+                                                    this.update_status(
+                                                        id_approve.clone(),
+                                                        pb::LearningStatus::Active,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ))
+                                    })
+                                    .when(item.status == pb::LearningStatus::Active, |row| {
+                                        let id_archive = item.id.clone();
+                                        let view_archive = view.clone();
+                                        row.child(action_button(
+                                            ActionButtonSpec {
+                                                id: format!("learning-archive-{idx}").into(),
+                                                label: Some("Archive".into()),
+                                                icon: None,
+                                                variant: ActionVariant::Secondary,
+                                                size: ActionSize::Row,
+                                                disabled: is_pending,
+                                                tooltip: None,
+                                                palette,
+                                            },
+                                            move |window, cx| {
+                                                view_archive.update(cx, |this, cx| {
+                                                    this.update_status(
+                                                        id_archive.clone(),
+                                                        pb::LearningStatus::Archived,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ))
+                                    })
+                                    .when(editable, |row| {
+                                        let id_reject = item.id.clone();
+                                        let view_reject = view.clone();
+                                        row.child(action_button(
+                                            ActionButtonSpec {
+                                                id: format!("learning-reject-{idx}").into(),
+                                                label: Some("Reject".into()),
+                                                icon: None,
+                                                variant: ActionVariant::Secondary,
+                                                size: ActionSize::Row,
+                                                disabled: is_pending,
+                                                tooltip: None,
+                                                palette,
+                                            },
+                                            move |window, cx| {
+                                                view_reject.update(cx, |this, cx| {
+                                                    this.update_status(
+                                                        id_reject.clone(),
+                                                        pb::LearningStatus::Rejected,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ))
+                                    })
+                                    .when(
+                                        matches!(
+                                            item.status,
+                                            pb::LearningStatus::Archived
+                                                | pb::LearningStatus::Rejected
+                                        ),
+                                        |row| {
+                                            let id_restore = item.id.clone();
+                                            let view_restore = view.clone();
+                                            row.child(action_button(
+                                                ActionButtonSpec {
+                                                    id: format!("learning-restore-{idx}").into(),
+                                                    label: Some("Restore".into()),
+                                                    icon: None,
+                                                    variant: ActionVariant::Secondary,
+                                                    size: ActionSize::Row,
+                                                    disabled: is_pending,
+                                                    tooltip: None,
+                                                    palette,
+                                                },
+                                                move |window, cx| {
+                                                    view_restore.update(cx, |this, cx| {
+                                                        this.update_status(
+                                                            id_restore.clone(),
+                                                            pb::LearningStatus::Active,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                },
+                                            ))
+                                        },
+                                    )
+                                    .child({
+                                        let id_delete = item.id.clone();
+                                        let view_delete = view.clone();
+                                        action_button(
+                                            ActionButtonSpec {
+                                                id: format!("learning-delete-{idx}").into(),
+                                                label: Some("Delete".into()),
+                                                icon: None,
+                                                variant: ActionVariant::Ghost,
+                                                size: ActionSize::Row,
+                                                disabled: is_pending,
+                                                tooltip: None,
+                                                palette,
+                                            },
+                                            move |window, cx| {
+                                                view_delete.update(cx, |this, cx| {
+                                                    this.confirm_delete(
+                                                        id_delete.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        )
+                                    }),
+                            )
+                            .when(editable, |el| {
+                                let item_for_scope = item.clone();
+                                let view_scope_btn = view.clone();
+                                el.child(action_button(
+                                    ActionButtonSpec {
+                                        id: format!("learning-scope-btn-{idx}").into(),
+                                        label: Some("Edit scope".into()),
+                                        icon: None,
+                                        variant: ActionVariant::Ghost,
+                                        size: ActionSize::Row,
+                                        disabled: is_pending,
+                                        tooltip: None,
+                                        palette,
+                                    },
+                                    move |window, cx| {
+                                        view_scope_btn.update(cx, |this, cx| {
+                                            this.open_scope_editor(&item_for_scope, window, cx);
+                                        });
+                                    },
+                                ))
+                            }),
+                    ),
             )
             .into_any_element()
     }

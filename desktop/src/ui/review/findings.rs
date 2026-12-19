@@ -4,21 +4,26 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::diff::DiffSide;
 use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
-use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{Sizable as _, h_flex, v_flex};
+use gpui_kit_assets::IconName;
 
 use crate::api::{
     CodeReference, ReviewDetail, ReviewFinding, can_interact_with_fix_queue, is_actionable_finding,
     is_terminal_audit_status, relative_time_label,
 };
 use crate::pb;
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
+use crate::ui::code_diff::DiffSide;
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, disclosure_button,
+    empty_state, neutral_badge, section_header, surface_card, tone_badge,
+};
 
 use super::badges::{
     finding_category_label, finding_severity_style, finding_stance_style, finding_triage_style,
-    now_unix_secs, status_pill, tone_pill,
+    now_unix_secs,
 };
 use super::changes::comment_side_to_diff;
 use super::detail::ReviewDetailView;
@@ -30,7 +35,7 @@ struct FindingCardContext<'a> {
     review_archived: bool,
     fix_queue_active: bool,
     now: i64,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
 }
 
 fn finding_author_label(author: pb::FindingMessageAuthor, reviewer: &str) -> String {
@@ -52,42 +57,29 @@ impl ReviewDetailView {
     pub(super) fn render_findings_tab(
         &self,
         detail: &ReviewDetail,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(audit_detail) = self.revision_audit(detail) else {
             return div()
                 .id("review-findings-empty-scroll")
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
                 .overflow_y_scroll()
-                .p(px(20.))
-                .child(
-                    v_flex()
-                        .p(px(16.))
-                        .rounded(px(8.))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.fg)
-                                .child("No audit results for this revision yet."),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.fg_muted)
-                                .child("Use Run full audit or Re-check delta in the header strip."),
-                        ),
-                )
+                .p(px(Metrics::PAGE_EDGE))
+                .child(surface_card(palette).child(empty_state(
+                    IconName::ShieldAlert,
+                    "No audit results yet",
+                    "Use Run full audit or Re-check delta in the header strip.",
+                    None,
+                    palette,
+                )))
                 .into_any_element();
         };
 
         let now = now_unix_secs();
+        let view = cx.entity();
         let audit = &audit_detail.audit;
         let audit_id = audit.id.clone();
 
@@ -129,46 +121,36 @@ impl ReviewDetailView {
             palette,
         };
 
-        let mut list = v_flex().gap(px(12.));
+        let mut list = v_flex().w_full().min_w_0().gap(px(12.));
         if !audit.triage_summary_md.trim().is_empty() {
             list = list.child(
-                v_flex()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.fg_muted)
-                            .child("Triage Summary"),
-                    )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("triage-summary-{}", audit.id)),
-                            audit.triage_summary_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    ),
+                surface_card(palette).child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(14.))
+                        .gap(px(8.))
+                        .child(section_header("Triage Summary", None, palette))
+                        .child(
+                            TextView::markdown(
+                                SharedString::from(format!("triage-summary-{}", audit.id)),
+                                audit.triage_summary_md.clone(),
+                            )
+                            .plugin(self.mermaid_plugin.clone())
+                            .selectable(true),
+                        ),
+                ),
             );
         }
 
         if active.is_empty() {
-            list = list.child(
-                div()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .text_sm()
-                    .text_color(palette.fg_muted)
-                    .child("No active findings in this audit."),
-            );
+            list = list.child(surface_card(palette).child(empty_state(
+                IconName::Check,
+                "No active findings",
+                "No active findings were reported in this audit.",
+                None,
+                palette,
+            )));
         } else {
             for finding in &active {
                 list = list.child(self.render_finding_card(finding, card_ctx, cx));
@@ -178,21 +160,24 @@ impl ReviewDetailView {
         if !hidden.is_empty() {
             let hidden_count = hidden.len();
             let expanded = self.dismissed_expanded;
-            let mut hidden_section = v_flex().gap(px(8.)).child(
-                h_flex().child(
-                    Button::new("findings-toggle-hidden")
-                        .outline()
-                        .small()
-                        .label(format!(
-                            "{} Dismissed & duplicate findings ({hidden_count})",
-                            if expanded { "Hide" } else { "Show" }
-                        ))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dismissed_expanded = !this.dismissed_expanded;
-                            cx.notify();
-                        })),
-                ),
-            );
+            let view = view.clone();
+            let mut hidden_section =
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .child(disclosure_button(
+                        "findings-toggle-hidden",
+                        expanded,
+                        format!("Dismissed & duplicate findings ({hidden_count})"),
+                        palette,
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
+                                this.dismissed_expanded = !this.dismissed_expanded;
+                                cx.notify();
+                            });
+                        },
+                    ));
             if expanded {
                 for finding in &hidden {
                     hidden_section =
@@ -205,35 +190,42 @@ impl ReviewDetailView {
         let scroll_area = div()
             .id("review-findings-scroll")
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(20.))
+            .p(px(Metrics::PAGE_EDGE))
             .child(list);
 
+        let ok_tone = palette.ok_tone();
         let sticky_bar = if audit.status == pb::AuditStatus::FixesApproved {
             Some(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_3()
-                    .px(px(20.))
+                    .gap(px(12.))
+                    .px(px(Metrics::PAGE_EDGE))
                     .py(px(10.))
                     .bg(palette.surface)
                     .border_t_1()
                     .border_color(palette.ok_border)
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .flex_wrap()
                             .items_center()
-                            .gap_2()
-                            .child(tone_pill(
-                                "Fix queue dispatched",
-                                palette.ok_bg,
-                                palette.ok_border,
-                                palette.ok,
-                            ))
-                            .child(div().text_xs().text_color(palette.fg_muted).child(format!(
-                                "{approved_count} finding(s) approved for the main agent to fix."
-                            ))),
+                            .gap(px(8.))
+                            .child(tone_badge("Fix queue dispatched", ok_tone))
+                            .child(
+                                div()
+                                    .text_size(px(Metrics::TYPE_DESC))
+                                    .text_color(palette.fg_muted)
+                                    .child(format!(
+                                        "{approved_count} finding(s) approved for the main agent to fix."
+                                    )),
+                            ),
                     )
                     .into_any_element(),
             )
@@ -241,66 +233,98 @@ impl ReviewDetailView {
             let aid_stage = audit_id.clone();
             let aid_none = audit_id.clone();
             let aid_approve = audit_id.clone();
+            let view_stage = view.clone();
+            let view_none = view.clone();
+            let view_approve = view;
             Some(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .flex_wrap()
-                    .gap_3()
-                    .px(px(20.))
+                    .gap(px(12.))
+                    .px(px(Metrics::PAGE_EDGE))
                     .py(px(10.))
                     .bg(palette.surface)
                     .border_t_1()
                     .border_color(palette.border_strong)
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .flex_wrap()
                             .items_center()
-                            .gap_2()
-                            .child(tone_pill(
-                                format!("{approved_count} queued"),
-                                palette.ok_bg,
-                                palette.ok_border,
-                                palette.ok,
-                            ))
-                            .child(div().text_xs().text_color(palette.fg_muted).child(format!(
-                                "{confirmed_count} confirmed / {} actionable",
-                                active.len()
-                            ))),
+                            .gap(px(8.))
+                            .child(tone_badge(format!("{approved_count} queued"), ok_tone))
+                            .child(
+                                div()
+                                    .text_size(px(Metrics::TYPE_DESC))
+                                    .text_color(palette.fg_muted)
+                                    .child(format!(
+                                        "{confirmed_count} confirmed / {} actionable",
+                                        active.len()
+                                    )),
+                            ),
                     )
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .flex_wrap()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("fix-queue-stage-confirmed")
-                                    .outline()
-                                    .small()
-                                    .label("Stage all confirmed")
-                                    .disabled(self.busy || confirmed_count == 0)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                            .gap(px(8.))
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "fix-queue-stage-confirmed".into(),
+                                    label: Some("Stage all confirmed".into()),
+                                    icon: None,
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Standard,
+                                    disabled: self.busy || confirmed_count == 0,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view_stage.update(cx, |this, cx| {
                                         this.stage_confirmed(aid_stage.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("fix-queue-none-needed")
-                                    .outline()
-                                    .small()
-                                    .label("No fixes needed")
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                    });
+                                },
+                            ))
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "fix-queue-none-needed".into(),
+                                    label: Some("No fixes needed".into()),
+                                    icon: None,
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Standard,
+                                    disabled: self.busy,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view_none.update(cx, |this, cx| {
                                         this.submit_fix_plan(aid_none.clone(), false, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("fix-queue-approve")
-                                    .primary()
-                                    .small()
-                                    .label(format!("Approve fix queue ({approved_count})"))
-                                    .disabled(self.busy || approved_count == 0)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                    });
+                                },
+                            ))
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "fix-queue-approve".into(),
+                                    label: Some(
+                                        format!("Approve fix queue ({approved_count})").into(),
+                                    ),
+                                    icon: Some(IconName::Check),
+                                    variant: ActionVariant::Primary,
+                                    size: ActionSize::Standard,
+                                    disabled: self.busy || approved_count == 0,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view_approve.update(cx, |this, cx| {
                                         this.submit_fix_plan(aid_approve.clone(), true, window, cx);
-                                    })),
-                            ),
+                                    });
+                                },
+                            )),
                     )
                     .into_any_element(),
             )
@@ -310,6 +334,7 @@ impl ReviewDetailView {
 
         v_flex()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .size_full()
             .child(scroll_area)
@@ -332,6 +357,7 @@ impl ReviewDetailView {
             palette,
         } = ctx;
         let fid = finding.id;
+        let view = cx.entity();
         let sev = finding_severity_style(finding.severity, palette);
         let triage = finding_triage_style(finding.triage_status, palette);
         let category = finding_category_label(finding.category);
@@ -340,78 +366,50 @@ impl ReviewDetailView {
             && finding.fixed_in_revision == 0
             && !is_terminal_audit_status(audit_status);
         let ask_open = self.ask_composers.get(&fid).is_some_and(|e| e.open);
+        let ok_tone = palette.ok_tone();
+        let ai_tone = palette.ai_tone();
 
         let mut card = v_flex()
+            .w_full()
+            .min_w_0()
             .p(px(14.))
-            .rounded(px(8.))
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
             .gap(px(8.))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .flex_wrap()
-                    .gap_2()
+                    .gap(px(8.))
                     .child(
                         h_flex()
+                            .min_w_0()
                             .items_center()
                             .flex_wrap()
                             .gap(px(6.))
-                            .child(status_pill(sev.label, sev))
-                            .child(tone_pill(
-                                category,
-                                palette.surface_2,
-                                palette.border,
-                                palette.fg_muted,
-                            ))
+                            .child(tone_badge(sev.label, sev.into()))
+                            .child(neutral_badge(category, palette))
                             .when(!finding.reviewer.is_empty(), |el| {
-                                el.child(tone_pill(
-                                    finding.reviewer.clone(),
-                                    palette.ai_bg,
-                                    palette.ai_border,
-                                    palette.ai,
-                                ))
+                                el.child(tone_badge(finding.reviewer.clone(), ai_tone))
                             })
-                            .child(status_pill(triage.label, triage))
+                            .child(tone_badge(triage.label, triage.into()))
                             .when_some(finding.duplicate_of_id, |el, dup| {
-                                el.child(tone_pill(
-                                    format!("duplicate of #{dup}"),
-                                    palette.surface_2,
-                                    palette.border,
-                                    palette.fg_muted,
-                                ))
+                                el.child(neutral_badge(format!("duplicate of #{dup}"), palette))
                             })
                             .when(finding.fixed_in_revision > 0, |el| {
-                                el.child(tone_pill(
+                                el.child(tone_badge(
                                     format!("fixed in r{}", finding.fixed_in_revision),
-                                    palette.ok_bg,
-                                    palette.ok_border,
-                                    palette.ok,
+                                    ok_tone,
                                 ))
                             })
                             .when(
                                 finding.human_decision == pb::FindingFixDecision::Approved,
-                                |el| {
-                                    el.child(tone_pill(
-                                        "queued for fix",
-                                        palette.ok_bg,
-                                        palette.ok_border,
-                                        palette.ok,
-                                    ))
-                                },
+                                |el| el.child(tone_badge("queued for fix", ok_tone)),
                             )
                             .when(
                                 finding.human_decision == pb::FindingFixDecision::Rejected,
-                                |el| {
-                                    el.child(tone_pill(
-                                        "skipped",
-                                        palette.surface_2,
-                                        palette.border_strong,
-                                        palette.fg_muted,
-                                    ))
-                                },
+                                |el| el.child(neutral_badge("skipped", palette)),
                             ),
                     )
                     .when(!finding.file_path.is_empty(), |el| {
@@ -444,7 +442,7 @@ impl ReviewDetailView {
             )
             .child(
                 div()
-                    .text_sm()
+                    .text_size(px(Metrics::TYPE_BODY))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(palette.fg)
                     .child(finding.title.clone()),
@@ -464,13 +462,15 @@ impl ReviewDetailView {
         if !finding.trigger_md.trim().is_empty() {
             card = card.child(
                 v_flex()
-                    .p(px(8.))
-                    .rounded(px(6.))
+                    .w_full()
+                    .min_w_0()
+                    .p(px(10.))
+                    .rounded(px(Metrics::RADIUS_MD))
                     .bg(palette.surface_2)
                     .gap(px(4.))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.fg_muted)
                             .child("Trigger"),
@@ -489,13 +489,15 @@ impl ReviewDetailView {
         if !finding.suggested_fix_md.trim().is_empty() {
             card = card.child(
                 v_flex()
-                    .p(px(8.))
-                    .rounded(px(6.))
+                    .w_full()
+                    .min_w_0()
+                    .p(px(10.))
+                    .rounded(px(Metrics::RADIUS_MD))
                     .bg(palette.surface_2)
                     .gap(px(4.))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.fg_muted)
                             .child("Suggested fix"),
@@ -514,15 +516,17 @@ impl ReviewDetailView {
         if !finding.main_agent_note.trim().is_empty() {
             card = card.child(
                 v_flex()
-                    .p(px(8.))
-                    .rounded(px(6.))
+                    .w_full()
+                    .min_w_0()
+                    .p(px(10.))
+                    .rounded(px(Metrics::RADIUS_MD))
                     .bg(palette.info_bg)
                     .border_1()
                     .border_color(palette.info_border)
                     .gap(px(4.))
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.info)
                             .child("Main agent triage note"),
@@ -551,6 +555,8 @@ impl ReviewDetailView {
 
         if !finding.messages.is_empty() {
             let mut thread_box = v_flex()
+                .w_full()
+                .min_w_0()
                 .pl(px(10.))
                 .border_l_2()
                 .border_color(palette.border_strong)
@@ -559,27 +565,34 @@ impl ReviewDetailView {
                 let stance = finding_stance_style(msg.stance, palette);
                 let mid = msg.id;
                 let mut row = v_flex()
+                    .w_full()
+                    .min_w_0()
                     .p(px(8.))
-                    .rounded(px(6.))
+                    .rounded(px(Metrics::RADIUS_MD))
                     .bg(palette.surface_2)
                     .gap(px(4.))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.fg)
                                     .child(finding_author_label(msg.author, &msg.reviewer)),
                             )
                             .when(msg.stance != pb::FindingStance::Unspecified, |el| {
-                                el.child(status_pill(stance.label, stance))
+                                el.child(tone_badge(stance.label, stance.into()))
                             })
                             .child(
                                 div()
-                                    .text_xs()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(Metrics::TYPE_META))
                                     .text_color(palette.fg_subtle)
                                     .child(relative_time_label(msg.created_at, now)),
                             ),
@@ -612,23 +625,33 @@ impl ReviewDetailView {
             } else {
                 finding.reviewer.as_str()
             };
-            let aid_app = audit_id.to_string();
-            let aid_rej = audit_id.to_string();
-            let aid_rst = audit_id.to_string();
-            let mut actions_row = h_flex().items_center().flex_wrap().gap_2();
+            let mut actions_row = h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .flex_wrap()
+                .gap(px(6.));
 
             if fix_queue_active {
+                let aid_app = audit_id.to_string();
+                let aid_rej = audit_id.to_string();
+                let view_app = view.clone();
+                let view_rej = view.clone();
                 actions_row = actions_row
-                    .child(
-                        Button::new(SharedString::from(format!("finding-queue-{fid}")))
-                            .outline()
-                            .xsmall()
-                            .label("Queue fix")
-                            .disabled(
-                                self.busy
-                                    || finding.human_decision == pb::FindingFixDecision::Approved,
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: SharedString::from(format!("finding-queue-{fid}")),
+                            label: Some("Queue fix".into()),
+                            icon: None,
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: self.busy
+                                || finding.human_decision == pb::FindingFixDecision::Approved,
+                            tooltip: None,
+                            palette,
+                        },
+                        move |window, cx| {
+                            view_app.update(cx, |this, cx| {
                                 this.set_finding_decision(
                                     aid_app.clone(),
                                     fid,
@@ -636,18 +659,23 @@ impl ReviewDetailView {
                                     window,
                                     cx,
                                 );
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("finding-skip-{fid}")))
-                            .outline()
-                            .xsmall()
-                            .label("Skip")
-                            .disabled(
-                                self.busy
-                                    || finding.human_decision == pb::FindingFixDecision::Rejected,
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            });
+                        },
+                    ))
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: SharedString::from(format!("finding-skip-{fid}")),
+                            label: Some("Skip".into()),
+                            icon: None,
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: self.busy
+                                || finding.human_decision == pb::FindingFixDecision::Rejected,
+                            tooltip: None,
+                            palette,
+                        },
+                        move |window, cx| {
+                            view_rej.update(cx, |this, cx| {
                                 this.set_finding_decision(
                                     aid_rej.clone(),
                                     fid,
@@ -655,18 +683,27 @@ impl ReviewDetailView {
                                     window,
                                     cx,
                                 );
-                            })),
-                    )
+                            });
+                        },
+                    ))
                     .when(
                         finding.human_decision != pb::FindingFixDecision::Pending,
                         |el| {
-                            el.child(
-                                Button::new(SharedString::from(format!("finding-reset-{fid}")))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Reset")
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                            let aid_rst = audit_id.to_string();
+                            let view_rst = view.clone();
+                            el.child(action_button(
+                                ActionButtonSpec {
+                                    id: SharedString::from(format!("finding-reset-{fid}")),
+                                    label: Some("Reset".into()),
+                                    icon: None,
+                                    variant: ActionVariant::Ghost,
+                                    size: ActionSize::Row,
+                                    disabled: self.busy,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view_rst.update(cx, |this, cx| {
                                         this.set_finding_decision(
                                             aid_rst.clone(),
                                             fid,
@@ -674,42 +711,58 @@ impl ReviewDetailView {
                                             window,
                                             cx,
                                         );
-                                    })),
-                            )
+                                    });
+                                },
+                            ))
                         },
                     );
             }
 
-            actions_row = actions_row.child(
-                Button::new(SharedString::from(format!("finding-ask-toggle-{fid}")))
-                    .outline()
-                    .xsmall()
-                    .label(if ask_open {
-                        "Cancel question".to_string()
-                    } else {
-                        format!("Ask {reviewer_label}")
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
+            let view_ask = view.clone();
+            actions_row = actions_row.child(action_button(
+                ActionButtonSpec {
+                    id: SharedString::from(format!("finding-ask-toggle-{fid}")),
+                    label: Some(
+                        if ask_open {
+                            "Cancel question".to_string()
+                        } else {
+                            format!("Ask {reviewer_label}")
+                        }
+                        .into(),
+                    ),
+                    icon: None,
+                    variant: ActionVariant::Secondary,
+                    size: ActionSize::Row,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                move |window, cx| {
+                    view_ask.update(cx, |this, cx| {
                         this.toggle_ask_composer(fid, window, cx);
-                    })),
-            );
+                    });
+                },
+            ));
             card = card.child(actions_row);
         }
 
         if ask_open && let Some(entry) = self.ask_composers.get(&fid) {
             let aid_send = audit_id.to_string();
+            let view_send = view.clone();
             card = card.child(
                 v_flex()
+                    .w_full()
+                    .min_w_0()
                     .p(px(10.))
-                    .rounded(px(6.))
-                    .bg(palette.surface_2)
+                    .rounded(px(Metrics::RADIUS_MD))
+                    .bg(palette.bg)
                     .border_1()
                     .border_color(palette.border_strong)
                     .gap(px(8.))
                     .when(!can_mutate, |el| {
                         el.child(
                             div()
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .text_color(palette.fg_muted)
                                 .child("Audit is no longer active."),
                         )
@@ -719,35 +772,49 @@ impl ReviewDetailView {
                         h_flex()
                             .items_center()
                             .justify_end()
-                            .gap_2()
+                            .gap(px(6.))
                             .when(!can_mutate, |el| {
-                                el.child(
-                                    Button::new(SharedString::from(format!(
-                                        "finding-ask-close-{fid}"
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Close")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.close_ask_composer(fid, window, cx);
-                                    })),
-                                )
+                                let view_close = view.clone();
+                                el.child(action_button(
+                                    ActionButtonSpec {
+                                        id: SharedString::from(format!("finding-ask-close-{fid}")),
+                                        label: Some("Close".into()),
+                                        icon: None,
+                                        variant: ActionVariant::Ghost,
+                                        size: ActionSize::Row,
+                                        disabled: false,
+                                        tooltip: None,
+                                        palette,
+                                    },
+                                    move |window, cx| {
+                                        view_close.update(cx, |this, cx| {
+                                            this.close_ask_composer(fid, window, cx);
+                                        });
+                                    },
+                                ))
                             })
-                            .child(
-                                Button::new(SharedString::from(format!("finding-ask-send-{fid}")))
-                                    .primary()
-                                    .xsmall()
-                                    .label("Send question")
-                                    .disabled(self.busy || !can_mutate)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: SharedString::from(format!("finding-ask-send-{fid}")),
+                                    label: Some("Send question".into()),
+                                    icon: Some(IconName::Send),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: self.busy || !can_mutate,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view_send.update(cx, |this, cx| {
                                         this.submit_ask_finding(aid_send.clone(), fid, window, cx);
-                                    })),
-                            ),
+                                    });
+                                },
+                            )),
                     ),
             );
         }
 
-        card.into_any_element()
+        surface_card(palette).child(card).into_any_element()
     }
 
     pub(super) fn render_code_ref_chips(
@@ -755,11 +822,12 @@ impl ReviewDetailView {
         id_prefix: &str,
         source_revision: Option<i32>,
         refs: &[CodeReference],
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut row = h_flex().flex_wrap().gap(px(6.));
-        let mut expanded_blocks = v_flex().gap(px(6.));
+        let view = cx.entity();
+        let mut row = h_flex().w_full().min_w_0().flex_wrap().gap(px(6.));
+        let mut expanded_blocks = v_flex().w_full().min_w_0().gap(px(6.));
         let mut has_expanded = false;
 
         for (idx, r) in refs.iter().enumerate() {
@@ -789,13 +857,20 @@ impl ReviewDetailView {
             if in_diff {
                 let jump_path = r.file_path.clone();
                 let jump_line = r.start_line.max(1);
-                row = row.child(
-                    Button::new(SharedString::from(ref_key.clone()))
-                        .outline()
-                        .xsmall()
-                        .label(label)
-                        .bg(palette.surface_2)
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                let view_jump = view.clone();
+                row = row.child(action_button(
+                    ActionButtonSpec {
+                        id: SharedString::from(ref_key.clone()),
+                        label: Some(label.into()),
+                        icon: None,
+                        variant: ActionVariant::Secondary,
+                        size: ActionSize::Row,
+                        disabled: false,
+                        tooltip: None,
+                        palette,
+                    },
+                    move |window, cx| {
+                        view_jump.update(cx, |this, cx| {
                             this.jump_to_file_line(
                                 source_revision,
                                 &jump_path,
@@ -804,72 +879,106 @@ impl ReviewDetailView {
                                 window,
                                 cx,
                             );
-                        })),
-                );
+                        });
+                    },
+                ));
                 if has_snippet {
                     let toggle_key = ref_key.clone();
-                    row = row.child(
-                        Button::new(SharedString::from(format!("{ref_key}-snippet-toggle")))
-                            .ghost()
-                            .xsmall()
-                            .label(if is_expanded {
-                                "Hide snippet"
-                            } else {
-                                "Snippet"
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                    let view_snip = view.clone();
+                    row = row.child(action_button(
+                        ActionButtonSpec {
+                            id: SharedString::from(format!("{ref_key}-snippet-toggle")),
+                            label: Some(
+                                if is_expanded {
+                                    "Hide snippet"
+                                } else {
+                                    "Snippet"
+                                }
+                                .into(),
+                            ),
+                            icon: None,
+                            variant: ActionVariant::Ghost,
+                            size: ActionSize::Row,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        move |_, cx| {
+                            view_snip.update(cx, |this, cx| {
                                 this.toggle_code_ref(toggle_key.clone(), cx);
-                            })),
-                    );
+                            });
+                        },
+                    ));
                 }
             } else if has_snippet {
                 let toggle_key = ref_key.clone();
-                row = row.child(
-                    Button::new(SharedString::from(ref_key))
-                        .outline()
-                        .xsmall()
-                        .label(if is_expanded {
-                            format!("{label} (hide snippet)")
-                        } else {
-                            format!("{label} (snippet)")
-                        })
-                        .bg(palette.surface_2)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                let view_snip = view.clone();
+                row = row.child(action_button(
+                    ActionButtonSpec {
+                        id: SharedString::from(ref_key.clone()),
+                        label: Some(
+                            if is_expanded {
+                                format!("{label} (hide snippet)")
+                            } else {
+                                format!("{label} (snippet)")
+                            }
+                            .into(),
+                        ),
+                        icon: None,
+                        variant: ActionVariant::Secondary,
+                        size: ActionSize::Row,
+                        disabled: false,
+                        tooltip: None,
+                        palette,
+                    },
+                    move |_, cx| {
+                        view_snip.update(cx, |this, cx| {
                             this.toggle_code_ref(toggle_key.clone(), cx);
-                        })),
-                );
+                        });
+                    },
+                ));
             } else {
-                row = row.child(
-                    Button::new(SharedString::from(ref_key))
-                        .outline()
-                        .xsmall()
-                        .label(label)
-                        .bg(palette.surface_2)
-                        .disabled(true)
-                        .tooltip("File is outside the active diff"),
-                );
+                row = row.child(action_button(
+                    ActionButtonSpec {
+                        id: SharedString::from(ref_key.clone()),
+                        label: Some(label.into()),
+                        icon: None,
+                        variant: ActionVariant::Secondary,
+                        size: ActionSize::Row,
+                        disabled: true,
+                        tooltip: Some("File is outside the active diff".into()),
+                        palette,
+                    },
+                    |_, _| {},
+                ));
             }
 
             if has_snippet && is_expanded {
                 has_expanded = true;
                 expanded_blocks = expanded_blocks.child(
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .p(px(8.))
-                        .rounded(px(6.))
-                        .bg(palette.surface_2)
+                        .rounded(px(Metrics::RADIUS_MD))
+                        .bg(palette.bg)
                         .border_1()
-                        .border_color(palette.border)
+                        .border_color(palette.border_subtle)
                         .gap(px(4.))
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_META))
                                 .font_family(MONO_FONT)
                                 .text_color(palette.fg_subtle)
                                 .child(line_suffix),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .id(SharedString::from(format!("{ref_key}-snippet-scroll")))
+                                .w_full()
+                                .min_w_0()
+                                .overflow_x_scroll()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .font_family(MONO_FONT)
                                 .text_color(palette.fg_muted)
                                 .child(r.snippet.clone()),
@@ -879,6 +988,8 @@ impl ReviewDetailView {
         }
 
         v_flex()
+            .w_full()
+            .min_w_0()
             .gap(px(6.))
             .child(row)
             .when(has_expanded, |el| el.child(expanded_blocks))

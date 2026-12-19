@@ -24,8 +24,8 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ClickEvent, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, Styled as _, Window, div, px,
+    AnyElement, App, ClickEvent, IntoElement as _, ParentElement as _, SharedString, Styled as _,
+    Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -34,12 +34,12 @@ use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{KnowledgeRecordKind, RecordLinkItem, RelatedRecordItem, RelatedRecordsResult};
-use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::AppRoute;
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
+use crate::ui::kit::{Metrics, grouped_card, neutral_badge, section_header, tone_badge};
 use crate::ui::rail::NavigateHandler;
-use crate::ui::review::badges::{BadgeColors, status_pill, tone_pill};
+use crate::ui::review::badges::BadgeColors;
 use crate::ui::review::valid_http_url;
 use crate::ui::{UrlHandler, push_toast};
 
@@ -222,8 +222,8 @@ pub fn route_for_related_record(rec: &RelatedRecordItem) -> RelatedTarget {
     }
 }
 
-/// Returns badge label and Gruvbox palette styling for a `LearningStatus`.
-pub fn learning_status_style(status: pb::LearningStatus, palette: GruvboxPalette) -> BadgeColors {
+/// Returns badge label and OpenCode palette styling for a `LearningStatus`.
+pub fn learning_status_style(status: pb::LearningStatus, palette: ThemePalette) -> BadgeColors {
     match status {
         pb::LearningStatus::Active => BadgeColors {
             label: "active",
@@ -276,8 +276,8 @@ pub fn learning_category_label(category: pb::LearningCategory) -> &'static str {
     }
 }
 
-/// Returns badge label and Gruvbox palette styling for an enrichment `JobStatus`.
-pub fn job_status_style(status: pb::JobStatus, palette: GruvboxPalette) -> BadgeColors {
+/// Returns badge label and OpenCode palette styling for an enrichment `JobStatus`.
+pub fn job_status_style(status: pb::JobStatus, palette: ThemePalette) -> BadgeColors {
     match status {
         pb::JobStatus::Done => BadgeColors {
             label: "done",
@@ -306,8 +306,8 @@ pub fn job_status_style(status: pb::JobStatus, palette: GruvboxPalette) -> Badge
     }
 }
 
-/// Returns badge label and Gruvbox palette styling for a `BenchmarkStatus`.
-pub fn benchmark_status_style(status: pb::BenchmarkStatus, palette: GruvboxPalette) -> BadgeColors {
+/// Returns badge label and OpenCode palette styling for a `BenchmarkStatus`.
+pub fn benchmark_status_style(status: pb::BenchmarkStatus, palette: ThemePalette) -> BadgeColors {
     match status {
         pb::BenchmarkStatus::Baseline => BadgeColors {
             label: "baseline",
@@ -460,83 +460,6 @@ pub(crate) fn render_language_scope_menu(
         .into_any_element()
 }
 
-pub(crate) fn render_error_banner(
-    id: &'static str,
-    message: &str,
-    palette: GruvboxPalette,
-) -> AnyElement {
-    h_flex()
-        .id(id)
-        .w_full()
-        .items_center()
-        .gap(px(8.))
-        .p(px(12.))
-        .rounded(px(8.))
-        .bg(palette.danger_bg)
-        .border_1()
-        .border_color(palette.danger_border)
-        .child(lucide_icon(
-            IconName::TriangleAlert,
-            px(ICON_MICRO),
-            palette.danger,
-        ))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_xs()
-                .text_color(palette.danger)
-                .child(message.to_string()),
-        )
-        .into_any_element()
-}
-
-pub(crate) fn render_empty_section(message: &str, palette: GruvboxPalette) -> AnyElement {
-    div()
-        .py(px(10.))
-        .text_xs()
-        .text_color(palette.fg_muted)
-        .child(message.to_string())
-        .into_any_element()
-}
-
-pub(crate) fn render_section_card(
-    title: impl Into<String>,
-    count: Option<usize>,
-    right_slot: Option<AnyElement>,
-    palette: GruvboxPalette,
-    body: AnyElement,
-) -> AnyElement {
-    let heading = match count {
-        Some(n) => format!("{} ({n})", title.into()),
-        None => title.into(),
-    };
-    v_flex()
-        .w_full()
-        .p(px(14.))
-        .rounded(px(8.))
-        .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
-        .gap(px(10.))
-        .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.fg)
-                        .child(heading),
-                )
-                .when_some(right_slot, |el, slot| el.child(slot)),
-        )
-        .child(body)
-        .into_any_element()
-}
-
 #[derive(Hash, PartialEq, Eq)]
 struct LinkDedupKey {
     kind: String,
@@ -580,7 +503,7 @@ fn collect_structural_rows(
 fn render_link_row(
     row_id: String,
     row: RelatedRecordItem,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: NavigateHandler,
     on_open_url: UrlHandler,
 ) -> AnyElement {
@@ -613,7 +536,7 @@ fn render_link_row(
             .on_click(move |_, window, cx| on_open_url(url.clone(), window, cx))
             .into_any_element(),
         RelatedTarget::None => div()
-            .text_xs()
+            .text_size(px(Metrics::TYPE_DESC))
             .font_family(MONO_FONT)
             .text_color(palette.fg)
             .child(label)
@@ -621,16 +544,14 @@ fn render_link_row(
     };
 
     h_flex()
+        .w_full()
+        .min_w_0()
         .items_center()
         .justify_between()
         .flex_wrap()
         .gap(px(8.))
-        .px(px(10.))
-        .py(px(7.))
-        .rounded(px(6.))
-        .bg(palette.surface_2)
-        .border_1()
-        .border_color(palette.border_subtle)
+        .px(px(14.))
+        .py(px(9.))
         .child(
             h_flex()
                 .flex_1()
@@ -638,27 +559,23 @@ fn render_link_row(
                 .items_center()
                 .flex_wrap()
                 .gap(px(6.))
-                .child(status_pill(
-                    row.kind.label(),
-                    BadgeColors {
-                        label: "",
-                        bg: palette.bg,
-                        border: palette.border,
-                        fg: palette.fg_muted,
-                    },
-                ))
-                .child(tone_pill(
+                .child(neutral_badge(row.kind.label(), palette))
+                .child(tone_badge(
                     relation_text,
-                    palette.info_bg,
-                    palette.info_border,
-                    palette.info,
+                    ToneStyle {
+                        bg: palette.info_bg,
+                        border: palette.info_border,
+                        fg: palette.info,
+                    },
                 ))
                 .child(target_widget)
                 .when(!row.id.is_empty(), |el| {
                     el.child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .font_family(MONO_FONT)
-                            .text_size(px(11.))
+                            .text_size(px(Metrics::TYPE_META))
                             .text_color(palette.fg_subtle)
                             .child(row.id),
                     )
@@ -666,18 +583,29 @@ fn render_link_row(
         )
         .child(
             h_flex()
+                .min_w_0()
                 .items_center()
                 .gap(px(6.))
                 .when(!row.note.trim().is_empty(), |el| {
-                    el.child(div().text_xs().text_color(palette.fg_muted).child(row.note))
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(280.))
+                            .truncate()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.fg_muted)
+                            .child(row.note),
+                    )
                 })
                 .when_some(row.distance, |el, dist| {
                     el.child(
-                        tone_pill(
+                        tone_badge(
                             format!("dist {dist:.2}"),
-                            palette.ai_bg,
-                            palette.ai_border,
-                            palette.ai,
+                            ToneStyle {
+                                bg: palette.ai_bg,
+                                border: palette.ai_border,
+                                fg: palette.ai,
+                            },
                         )
                         .font_family(MONO_FONT),
                     )
@@ -691,7 +619,7 @@ pub(crate) fn render_related_records_card(
     title: &str,
     links: &[RecordLinkItem],
     related: &RelatedRecordsResult,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: NavigateHandler,
     on_open_url: UrlHandler,
 ) -> Option<AnyElement> {
@@ -702,18 +630,23 @@ pub(crate) fn render_related_records_card(
     }
 
     let total = structural.len() + semantic.len();
-    let mut body = v_flex().gap(px(8.));
+    let mut rows: Vec<AnyElement> = Vec::new();
 
     if !structural.is_empty() {
-        body = body.child(
+        rows.push(
             div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .w_full()
+                .px(px(14.))
+                .py(px(7.))
+                .bg(palette.surface_2)
+                .text_size(px(Metrics::TYPE_META))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(palette.fg_muted)
-                .child(format!("Structural links ({})", structural.len())),
+                .child(format!("Structural links ({})", structural.len()))
+                .into_any_element(),
         );
         for (idx, row) in structural.into_iter().enumerate() {
-            body = body.child(render_link_row(
+            rows.push(render_link_row(
                 format!("{id_prefix}-struct-{idx}"),
                 row,
                 palette,
@@ -724,19 +657,24 @@ pub(crate) fn render_related_records_card(
     }
 
     if !semantic.is_empty() {
-        body = body.child(
+        rows.push(
             div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .w_full()
+                .px(px(14.))
+                .py(px(7.))
+                .bg(palette.surface_2)
+                .text_size(px(Metrics::TYPE_META))
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(palette.fg_muted)
-                .child(format!("Semantic neighbors ({})", semantic.len())),
+                .child(format!("Semantic neighbors ({})", semantic.len()))
+                .into_any_element(),
         );
         for (idx, rec) in semantic.iter().enumerate() {
             let mut row = rec.clone();
             if row.relation.is_empty() {
                 row.relation = "similar".to_string();
             }
-            body = body.child(render_link_row(
+            rows.push(render_link_row(
                 format!("{id_prefix}-sem-{idx}"),
                 row,
                 palette,
@@ -746,13 +684,15 @@ pub(crate) fn render_related_records_card(
         }
     }
 
-    Some(render_section_card(
-        title,
-        Some(total),
-        None,
-        palette,
-        body.into_any_element(),
-    ))
+    Some(
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(Metrics::LABEL_GAP))
+            .child(section_header(format!("{title} ({total})"), None, palette))
+            .child(grouped_card(rows, palette))
+            .into_any_element(),
+    )
 }
 
 #[cfg(test)]
@@ -876,7 +816,7 @@ mod tests {
 
     #[test]
     fn knowledge_badge_helpers_table() {
-        let palette = GruvboxPalette::for_mode(ThemeMode::Dark);
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
 
         struct LearningStatusCase {
             status: pb::LearningStatus,

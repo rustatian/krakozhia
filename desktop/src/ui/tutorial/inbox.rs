@@ -13,20 +13,24 @@ use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
-use gpui_component::tab::{Tab, TabBar};
-use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
     GrpcClient, ListTutorialsFilter, TutorialRecord, TutorialSummaryItem,
     is_active_tutorial_status, relative_time_label,
 };
-use crate::assets::{ICON_MICRO, ICON_ROW, lucide_icon};
+use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::{WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal, WorkspaceTutorialItem};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
+    empty_state, error_panel, grouped_card, neutral_badge, pane_header, segmented_control,
+    surface_card, tone_badge,
+};
 use crate::ui::push_toast;
-use crate::ui::review::badges::{now_unix_secs, status_pill, tone_pill};
+use crate::ui::review::badges::now_unix_secs;
 
 use super::tutorial_status_style;
 
@@ -668,7 +672,7 @@ impl TutorialsInboxView {
     }
 }
 
-fn render_step_progress(completed: i32, total: i32, palette: GruvboxPalette) -> gpui::Div {
+fn render_step_progress(completed: i32, total: i32, palette: ThemePalette) -> gpui::Div {
     let pct = if total > 0 {
         (completed.clamp(0, total) as f32 / total as f32).clamp(0.0, 1.0)
     } else {
@@ -680,6 +684,7 @@ fn render_step_progress(completed: i32, total: i32, palette: GruvboxPalette) -> 
         palette.aqua
     };
     h_flex()
+        .flex_shrink_0()
         .items_center()
         .gap(px(6.))
         .child(
@@ -699,7 +704,8 @@ fn render_step_progress(completed: i32, total: i32, palette: GruvboxPalette) -> 
         )
         .child(
             div()
-                .text_xs()
+                .whitespace_nowrap()
+                .text_size(px(Metrics::TYPE_DESC))
                 .font_family(MONO_FONT)
                 .text_color(palette.fg_muted)
                 .child(format!("{completed}/{total} steps")),
@@ -708,9 +714,9 @@ fn render_step_progress(completed: i32, total: i32, palette: GruvboxPalette) -> 
 
 impl Render for TutorialsInboxView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
-        let inbox_entity = cx.entity();
+        let view = cx.entity();
         let project_options = self.project_options();
         let active_project = self.project_filter.clone();
         let menu_project = active_project.clone();
@@ -721,269 +727,239 @@ impl Render for TutorialsInboxView {
             format!("Project: {active_project}")
         };
 
-        let status_tabs = TutorialStatusFilter::ALL_OPTIONS
-            .iter()
-            .fold(
-                TabBar::new("tutorials-status-tabs")
-                    .segmented()
-                    .small()
-                    .selected_index(active_status.index()),
-                |bar, option| bar.child(Tab::new().label(option.label())),
-            )
-            .on_click(cx.listener(|this, &idx, _, cx| {
-                this.set_status_filter(TutorialStatusFilter::from_index(idx), cx);
-            }));
+        let status_tabs = segmented_control(
+            "tutorials-status-tabs",
+            TutorialStatusFilter::ALL_OPTIONS
+                .iter()
+                .map(|option| SegmentOption::new(option.label()))
+                .collect(),
+            active_status.index(),
+            palette,
+            {
+                let view = view.clone();
+                move |idx, _, cx| {
+                    view.update(cx, |this, cx| {
+                        this.set_status_filter(TutorialStatusFilter::from_index(idx), cx);
+                    });
+                }
+            },
+        );
 
         let mut filter_bar = h_flex()
+            .w_full()
+            .min_w_0()
             .items_center()
             .justify_between()
             .flex_wrap()
-            .gap_3()
+            .gap(px(10.))
             .child(status_tabs);
 
         if !project_options.is_empty() {
-            let mut chips = h_flex().items_center().gap(px(4.)).flex_wrap().child(
-                Button::new("tutorials-chip-all")
-                    .when(active_project.is_empty(), |b| b.primary())
-                    .when(!active_project.is_empty(), |b| b.ghost())
-                    .xsmall()
-                    .label("All projects")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_project_filter_with_input(String::new(), window, cx);
-                    })),
-            );
+            let mut chips = h_flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(4.))
+                .flex_wrap()
+                .child(action_button(
+                    ActionButtonSpec {
+                        id: "tutorials-chip-all".into(),
+                        label: Some("All projects".into()),
+                        icon: active_project.is_empty().then_some(IconName::Check),
+                        variant: if active_project.is_empty() {
+                            ActionVariant::Secondary
+                        } else {
+                            ActionVariant::Ghost
+                        },
+                        size: ActionSize::Row,
+                        disabled: false,
+                        tooltip: None,
+                        palette,
+                    },
+                    {
+                        let view = view.clone();
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.set_project_filter_with_input(String::new(), window, cx);
+                            });
+                        }
+                    },
+                ));
             for proj in &project_options {
                 let is_selected = active_project == *proj;
                 let proj_val = proj.clone();
-                chips = chips.child(
-                    Button::new(SharedString::from(format!("tutorials-chip-{proj}")))
-                        .when(is_selected, |b| b.primary())
-                        .when(!is_selected, |b| b.outline())
-                        .xsmall()
-                        .label(proj.clone())
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                let view = view.clone();
+                chips = chips.child(action_button(
+                    ActionButtonSpec {
+                        id: SharedString::from(format!("tutorials-chip-{proj}")),
+                        label: Some(proj.clone().into()),
+                        icon: is_selected.then_some(IconName::Check),
+                        variant: if is_selected {
+                            ActionVariant::Secondary
+                        } else {
+                            ActionVariant::Ghost
+                        },
+                        size: ActionSize::Row,
+                        disabled: false,
+                        tooltip: None,
+                        palette,
+                    },
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
                             this.set_project_filter_with_input(proj_val.clone(), window, cx);
-                        })),
-                );
+                        });
+                    },
+                ));
             }
             filter_bar = filter_bar.child(chips);
         }
 
-        let header = v_flex()
-            .gap_3()
+        let right_controls = h_flex()
+            .min_w_0()
+            .max_w_full()
+            .items_center()
+            .gap(px(8.))
+            .flex_wrap()
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(lucide_icon(
-                                        IconName::BookOpen,
-                                        px(ICON_ROW),
-                                        palette.aqua,
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_xl()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.fg)
-                                            .child("Learn the PR Tutorials"),
-                                    ),
-                            )
-                            .child(div().text_xs().text_color(palette.fg_muted).child(
-                                "Interactive walkthroughs, scope budgets, diagrams, and live worker Q&A",
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                Button::new("tutorials-project-filter")
-                                    .outline()
-                                    .small()
-                                    .icon(IconName::Folder)
-                                    .label(project_label)
-                                    .dropdown_menu(move |mut menu, _, _| {
-                                        let entity = inbox_entity.clone();
-                                        let current_proj = menu_project.clone();
-                                        menu = menu.item(
-                                            PopupMenuItem::new("All projects")
-                                                .checked(current_proj.is_empty())
-                                                .on_click(move |_, window, cx| {
-                                                    entity.update(cx, |this, cx| {
-                                                        this.set_project_filter_with_input(
-                                                            String::new(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }),
-                                        );
-                                        for proj in &project_options {
-                                            let proj_val = proj.clone();
-                                            let is_selected = current_proj == proj_val;
-                                            let entity = inbox_entity.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(proj.clone())
-                                                    .checked(is_selected)
-                                                    .on_click(move |_, window, cx| {
-                                                        entity.update(cx, |this, cx| {
-                                                            this.set_project_filter_with_input(
-                                                                proj_val.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            );
-                                        }
-                                        menu
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(lucide_icon(
-                                        IconName::Search,
-                                        px(ICON_MICRO),
-                                        palette.fg_subtle,
-                                    ))
-                                    .child(
-                                        div()
-                                            .w(px(180.))
-                                            .child(Input::new(&self.project_filter_input).small()),
-                                    ),
-                            )
-                            .when(!active_project.is_empty(), |el| {
-                                el.child(
-                                    Button::new("tutorials-project-clear")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::X)
-                                        .label("Clear")
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                Button::new("tutorials-project-filter")
+                    .outline()
+                    .small()
+                    .icon(IconName::Folder)
+                    .label(project_label)
+                    .dropdown_menu({
+                        let view = view.clone();
+                        move |mut menu, _, _| {
+                            let entity = view.clone();
+                            let current_proj = menu_project.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new("All projects")
+                                    .checked(current_proj.is_empty())
+                                    .on_click(move |_, window, cx| {
+                                        entity.update(cx, |this, cx| {
                                             this.set_project_filter_with_input(
                                                 String::new(),
                                                 window,
                                                 cx,
                                             );
-                                        })),
-                                )
-                            }),
+                                        });
+                                    }),
+                            );
+                            for proj in &project_options {
+                                let proj_val = proj.clone();
+                                let is_selected = current_proj == proj_val;
+                                let entity = view.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(proj.clone())
+                                        .checked(is_selected)
+                                        .on_click(move |_, window, cx| {
+                                            entity.update(cx, |this, cx| {
+                                                this.set_project_filter_with_input(
+                                                    proj_val.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        }
+                    }),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(lucide_icon(
+                        IconName::Search,
+                        px(ICON_MICRO),
+                        palette.fg_subtle,
+                    ))
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .child(Input::new(&self.project_filter_input).small()),
                     ),
             )
+            .when(!active_project.is_empty(), |el| {
+                let view = view.clone();
+                el.child(action_button(
+                    ActionButtonSpec {
+                        id: "tutorials-project-clear".into(),
+                        label: Some("Clear".into()),
+                        icon: Some(IconName::X),
+                        variant: ActionVariant::Ghost,
+                        size: ActionSize::Standard,
+                        disabled: false,
+                        tooltip: None,
+                        palette,
+                    },
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.set_project_filter_with_input(String::new(), window, cx);
+                        });
+                    },
+                ))
+            })
+            .into_any_element();
+
+        let header = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(10.))
+            .child(pane_header(
+                "Learn the PR Tutorials",
+                Some(
+                    "Interactive walkthroughs, scope budgets, diagrams, and live worker Q&A".into(),
+                ),
+                None,
+                Some(right_controls),
+                palette,
+            ))
             .child(filter_bar);
 
         let body = if !self.connected && self.tutorials.is_empty() {
-            v_flex()
-                .p(px(20.))
-                .rounded(px(8.))
-                .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border)
-                .gap(px(6.))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(lucide_icon(
-                            IconName::WifiOff,
-                            px(ICON_ROW),
-                            palette.fg_muted,
-                        ))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.fg)
-                                .child("Connect to a server in Settings to load tutorials."),
-                        ),
-                )
+            surface_card(palette)
+                .child(empty_state(
+                    IconName::WifiOff,
+                    "Not connected",
+                    "Connect to a server in Settings to load tutorials.",
+                    None,
+                    palette,
+                ))
                 .into_any_element()
         } else if let Some(err) = &self.error {
-            v_flex()
-                .p(px(16.))
-                .rounded(px(8.))
-                .bg(palette.danger_bg)
-                .border_1()
-                .border_color(palette.danger_border)
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.danger)
-                        .child(err.clone()),
-                )
-                .child(
-                    h_flex().child(
-                        Button::new("tutorials-error-retry")
-                            .outline()
-                            .small()
-                            .icon(IconName::RotateCcw)
-                            .label("Retry")
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-                    ),
-                )
-                .into_any_element()
+            error_panel(
+                "tutorials-error",
+                err.clone(),
+                palette,
+                Some(Box::new(move |_, cx| {
+                    view.update(cx, |this, cx| this.reload(cx));
+                })),
+            )
         } else if self.tutorials.is_empty() && self.loading {
-            v_flex()
-                .p(px(24.))
-                .rounded(px(8.))
-                .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(lucide_icon(
-                            IconName::Loader,
-                            px(ICON_ROW),
-                            palette.fg_muted,
-                        ))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(palette.fg_muted)
-                                .child("Loading tutorials..."),
-                        ),
-                )
+            surface_card(palette)
+                .child(empty_state(
+                    IconName::Loader,
+                    "Loading tutorials",
+                    "Fetching Learn the PR walkthroughs from the server...",
+                    None,
+                    palette,
+                ))
                 .into_any_element()
         } else if self.tutorials.is_empty() {
-            v_flex()
-                .p(px(24.))
-                .rounded(px(8.))
-                .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border)
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.fg)
-                        .child("No tutorials match the current filter."),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.fg_muted)
-                        .child("Start a tutorial from any PR review using the Learn PR action."),
-                )
+            surface_card(palette)
+                .child(empty_state(
+                    IconName::BookOpen,
+                    "No matching tutorials",
+                    "Start a tutorial from any PR review using the Learn PR action.",
+                    None,
+                    palette,
+                ))
                 .into_any_element()
         } else {
             let busy = self.busy;
-            let mut list = v_flex().gap(px(8.));
+            let warn_tone = palette.warn_tone();
+            let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(self.tutorials.len());
             for row in &self.tutorials {
                 let id = row.tutorial.id.clone();
                 let title = if row.tutorial.title.is_empty() {
@@ -1019,8 +995,9 @@ impl Render for TutorialsInboxView {
                     None
                 };
 
-                let mut left = v_flex().flex_1().min_w_0().gap(px(4.)).child(
+                let mut left = v_flex().flex_1().min_w(px(220.)).gap(px(4.)).child(
                     h_flex()
+                        .min_w_0()
                         .items_center()
                         .gap(px(8.))
                         .flex_wrap()
@@ -1039,22 +1016,12 @@ impl Render for TutorialsInboxView {
                                 }),
                         )
                         .when(!row.tutorial.project.is_empty(), |el| {
-                            el.child(tone_pill(
-                                row.tutorial.project.clone(),
-                                palette.surface_2,
-                                palette.border,
-                                palette.fg_muted,
-                            ))
+                            el.child(neutral_badge(row.tutorial.project.clone(), palette))
                         })
                         .when(!row.tutorial.language.is_empty(), |el| {
                             el.child(
-                                tone_pill(
-                                    row.tutorial.language.clone(),
-                                    palette.surface_2,
-                                    palette.border_subtle,
-                                    palette.fg_subtle,
-                                )
-                                .font_family(MONO_FONT),
+                                neutral_badge(row.tutorial.language.clone(), palette)
+                                    .font_family(MONO_FONT),
                             )
                         }),
                 );
@@ -1062,7 +1029,8 @@ impl Render for TutorialsInboxView {
                 if let Some(sub) = secondary_text {
                     left = left.child(
                         div()
-                            .text_xs()
+                            .min_w_0()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .text_color(palette.fg_muted)
                             .truncate()
                             .child(sub),
@@ -1071,7 +1039,8 @@ impl Render for TutorialsInboxView {
                 if let Some(note) = state_note {
                     left = left.child(
                         div()
-                            .text_xs()
+                            .min_w_0()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .text_color(if note.is_error {
                                 palette.danger
                             } else {
@@ -1082,11 +1051,13 @@ impl Render for TutorialsInboxView {
                     );
                 }
 
+                let view_del = view.clone();
                 let right = h_flex()
+                    .min_w_0()
                     .items_center()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .flex_wrap()
-                    .child(status_pill(st_style.label, st_style))
+                    .child(tone_badge(st_style.label, st_style.into()))
                     .child(render_step_progress(
                         row.completed_step_count,
                         row.step_count,
@@ -1094,65 +1065,71 @@ impl Render for TutorialsInboxView {
                     ))
                     .when(row.open_comment_count > 0, |el| {
                         el.child(
-                            tone_pill(
-                                format!("{} open", row.open_comment_count),
-                                palette.warn_bg,
-                                palette.warn_border,
-                                palette.warn,
-                            )
-                            .child(lucide_icon(
-                                IconName::MessageSquare,
-                                px(ICON_MICRO),
-                                palette.warn,
-                            )),
+                            tone_badge(format!("{} open", row.open_comment_count), warn_tone)
+                                .child(lucide_icon(
+                                    IconName::MessageSquare,
+                                    px(ICON_MICRO),
+                                    palette.warn,
+                                )),
                         )
                     })
                     .child(
                         div()
-                            .w(px(72.))
-                            .text_xs()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .font_family(MONO_FONT)
                             .text_color(palette.fg_subtle)
                             .child(relative_time_label(row.tutorial.updated_at, now)),
                     )
-                    .child(
-                        Button::new(SharedString::from(format!("tutorial-inbox-delete-{id}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Trash)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: SharedString::from(format!("tutorial-inbox-delete-{id}")),
+                            label: None,
+                            icon: Some(IconName::Trash),
+                            variant: ActionVariant::Ghost,
+                            size: ActionSize::Row,
+                            disabled: busy,
+                            tooltip: Some("Delete tutorial".into()),
+                            palette,
+                        },
+                        move |window, cx| {
+                            view_del.update(cx, |this, cx| {
                                 this.open_delete_dialog(id.clone(), title.clone(), window, cx);
-                            })),
-                    );
+                            });
+                        },
+                    ));
 
-                list = list.child(
+                rows.push(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(12.))
-                        .px(px(14.))
+                        .px(px(16.))
                         .py(px(12.))
-                        .rounded(px(8.))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
                         .child(left)
-                        .child(right),
+                        .child(right)
+                        .into_any_element(),
                 );
             }
-            list.into_any_element()
+            grouped_card(rows, palette)
         };
 
         div()
             .id("tutorials-inbox-scroll")
             .size_full()
+            .min_w_0()
             .min_h_0()
+            .overflow_x_hidden()
             .overflow_y_scroll()
-            .p(px(24.))
+            .p(px(Metrics::PAGE_EDGE))
             .child(
                 v_flex()
                     .w_full()
+                    .min_w_0()
                     .max_w(px(1200.))
                     .gap(px(16.))
                     .child(header)

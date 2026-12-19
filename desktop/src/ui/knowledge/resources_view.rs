@@ -16,26 +16,28 @@ use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaSta
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
 use gpui_component::text::TextView;
-use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
     GrpcClient, ListResourcesFilter, ResourceItem, SaveResourceParams, format_csv_tokens,
     parse_csv_tokens, relative_time_label,
 };
-use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
+    neutral_badge, pane_header, surface_card, tone_badge,
+};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
-use crate::ui::review::badges::{now_unix_secs, tone_pill};
+use crate::ui::review::badges::now_unix_secs;
 use crate::ui::review::valid_http_url;
 
 use super::{
     LanguageScopeFilter, ProjectScopeFilter, collect_project_options, open_safe_markdown_link,
-    render_empty_section, render_error_banner, render_language_scope_menu,
-    render_project_scope_menu, resolve_scope_filter,
+    render_language_scope_menu, render_project_scope_menu, resolve_scope_filter,
 };
 
 const RESOURCES_LIST_LIMIT: i32 = 200;
@@ -842,7 +844,7 @@ impl ResourcesView {
 
 impl gpui::Render for ResourcesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
 
         let project_options = self.project_options(None);
@@ -918,84 +920,97 @@ impl gpui::Render for ResourcesView {
             || !self.topic_filter.is_empty()
             || !self.query.is_empty();
 
+        let view_add = cx.entity();
+        let view_clear = cx.entity();
+
+        let add_btn = action_button(
+            ActionButtonSpec {
+                id: "resources-add-btn".into(),
+                label: Some("Add resource".into()),
+                icon: Some(IconName::Plus),
+                variant: if self.form_open {
+                    ActionVariant::Secondary
+                } else {
+                    ActionVariant::Primary
+                },
+                size: ActionSize::Standard,
+                disabled: !self.connected || self.busy,
+                tooltip: None,
+                palette,
+            },
+            move |window, cx| {
+                view_add.update(cx, |this, cx| this.open_create_form(window, cx));
+            },
+        );
+
         let header = v_flex()
             .w_full()
-            .px(px(20.))
-            .py(px(12.))
+            .min_w_0()
+            .px(px(Metrics::PAGE_EDGE))
+            .py(px(8.))
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
-            .gap(px(10.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(lucide_icon(IconName::Bookmark, px(18.), palette.accent))
-                            .child(
-                                v_flex()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_lg()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.fg)
-                                            .child("Curated Resources"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.fg_muted)
-                                            .child(format!(
-                                                "{} references surfaced across project, language, and topic filters",
-                                                self.resources.len()
-                                            )),
-                                    ),
-                            ),
+            .gap(px(8.))
+            .child(pane_header(
+                "Curated resources",
+                Some(
+                    format!(
+                        "{} references surfaced across project, language, and topic filters",
+                        self.resources.len()
                     )
-                    .child(
-                        Button::new("resources-add-btn")
-                            .primary()
-                            .small()
-                            .disabled(!self.connected || self.busy)
-                            .icon(lucide_icon(IconName::Plus, px(ICON_MICRO), palette.fg))
-                            .label("Add resource")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_create_form(window, cx);
-                            })),
-                    ),
-            )
+                    .into(),
+                ),
+                None,
+                Some(add_btn),
+                palette,
+            ))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .pb(px(4.))
                     .items_center()
                     .flex_wrap()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(project_menu)
                     .child(lang_menu)
                     .child(topic_menu)
-                    .child(div().w(px(240.)).child(Input::new(&self.query_input).small()))
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .min_w_0()
+                            .child(Input::new(&self.query_input).small()),
+                    )
                     .when(has_active_filters, |el| {
-                        el.child(
-                            Button::new("resources-clear-filters")
-                                .ghost()
-                                .small()
-                                .label("Clear filters")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.clear_filters(window, cx);
-                                })),
-                        )
+                        let view_clear = view_clear.clone();
+                        el.child(action_button(
+                            ActionButtonSpec {
+                                id: "resources-clear-filters".into(),
+                                label: Some("Clear filters".into()),
+                                icon: None,
+                                variant: ActionVariant::Ghost,
+                                size: ActionSize::Standard,
+                                disabled: false,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |window, cx| {
+                                view_clear.update(cx, |this, cx| this.clear_filters(window, cx));
+                            },
+                        ))
                     }),
             );
 
-        let mut body = v_flex().w_full().max_w(px(1140.)).gap(px(12.));
+        let mut body = v_flex().w_full().min_w_0().max_w(px(1140.)).gap(px(12.));
 
         if let Some(err) = &self.error {
-            body = body.child(render_error_banner("resources-view-error", err, palette));
+            body = body.child(error_panel(
+                "resources-view-error",
+                err.clone(),
+                palette,
+                None,
+            ));
         }
 
         if self.form_open {
@@ -1003,44 +1018,29 @@ impl gpui::Render for ResourcesView {
         }
 
         if !self.connected {
-            body = body.child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(render_empty_section(
-                        "Connect to Krakozhia in Settings to manage curated resources.",
-                        palette,
-                    )),
-            );
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Unplug,
+                "Connection required",
+                "Connect to Krakozhia in Settings to manage curated resources.",
+                None,
+                palette,
+            )));
         } else if self.loading && self.resources.is_empty() {
-            body = body.child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(render_empty_section(
-                        "Loading curated reading resources...",
-                        palette,
-                    )),
-            );
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Bookmark,
+                "Loading resources",
+                "Loading curated reading resources...",
+                None,
+                palette,
+            )));
         } else if self.resources.is_empty() {
-            body = body.child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(render_empty_section(
-                        "No curated resources match the active filters.",
-                        palette,
-                    )),
-            );
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Bookmark,
+                "No curated resources",
+                "No curated resources match the active filters.",
+                None,
+                palette,
+            )));
         } else {
             for (idx, res) in self.resources.iter().enumerate() {
                 body = body.child(self.render_resource_card(idx, res, now, palette, cx));
@@ -1050,6 +1050,7 @@ impl gpui::Render for ResourcesView {
         v_flex()
             .id("resources-view")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .child(header)
@@ -1057,16 +1058,17 @@ impl gpui::Render for ResourcesView {
                 div()
                     .id("resources-view-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(20.))
+                    .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
     }
 }
 
 impl ResourcesView {
-    fn render_form_card(&self, palette: GruvboxPalette, cx: &Context<Self>) -> AnyElement {
+    fn render_form_card(&self, palette: ThemePalette, cx: &Context<Self>) -> AnyElement {
         let is_edit = self.editing_id.is_some();
         let project_options = self.project_options(Some(&self.form_project));
         let cur_proj = self.form_project.clone();
@@ -1109,169 +1111,216 @@ impl ResourcesView {
                 menu
             });
 
-        v_flex()
+        let view_cancel = cx.entity();
+        let view_submit = cx.entity();
+
+        surface_card(palette)
             .id("resource-form-card")
-            .p(px(16.))
-            .rounded(px(8.))
-            .bg(palette.surface)
-            .border_1()
             .border_color(palette.accent)
-            .gap(px(10.))
+            .p(px(16.))
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(12.))
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.fg)
-                            .child(if is_edit {
-                                "Edit Curated Resource"
-                            } else {
-                                "Add Curated Resource"
-                            }),
-                    )
-                    .child(
-                        Button::new("resource-form-cancel")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::X)
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.form_open = false;
-                                this.editing_id = None;
-                                this.form_error = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when_some(self.form_error.as_ref(), |el, err| {
-                el.child(render_error_banner("resource-form-error", err, palette))
-            })
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(220.))
-                            .gap(px(4.))
-                            .child(div().text_xs().text_color(palette.fg_muted).child("Title"))
-                            .child(Input::new(&self.form_inputs.title).small()),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(260.))
-                            .gap(px(4.))
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(palette.fg_muted)
-                                    .child("URL (http/https)"),
+                                    .text_size(px(Metrics::TYPE_BODY))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.fg)
+                                    .child(if is_edit {
+                                        "Edit curated resource"
+                                    } else {
+                                        "Add curated resource"
+                                    }),
                             )
-                            .child(Input::new(&self.form_inputs.url).small()),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .items_end()
-                    .gap(px(8.))
-                    .child(
-                        v_flex()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.fg_muted)
-                                    .child("Project"),
-                            )
-                            .child(project_picker),
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "resource-form-cancel".into(),
+                                    label: Some("Cancel".into()),
+                                    icon: Some(IconName::X),
+                                    variant: ActionVariant::Ghost,
+                                    size: ActionSize::Row,
+                                    disabled: false,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |_window, cx| {
+                                    view_cancel.update(cx, |this, cx| {
+                                        this.form_open = false;
+                                        this.editing_id = None;
+                                        this.form_error = None;
+                                        cx.notify();
+                                    });
+                                },
+                            )),
                     )
-                    .when(!is_edit, |el| {
-                        el.child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(160.))
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.fg_muted)
-                                        .child("ID slug (optional)"),
-                                )
-                                .child(Input::new(&self.form_inputs.id).small()),
-                        )
+                    .when_some(self.form_error.as_ref(), |el, err| {
+                        el.child(error_panel(
+                            "resource-form-error",
+                            err.clone(),
+                            palette,
+                            None,
+                        ))
                     })
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(180.))
-                            .gap(px(4.))
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap(px(8.))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.fg_muted)
-                                    .child("Languages (CSV)"),
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(180.))
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .text_color(palette.fg_muted)
+                                            .child("Title"),
+                                    )
+                                    .child(Input::new(&self.form_inputs.title).small()),
                             )
-                            .child(Input::new(&self.form_inputs.languages).small()),
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(200.))
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .text_color(palette.fg_muted)
+                                            .child("URL (http/https)"),
+                                    )
+                                    .child(Input::new(&self.form_inputs.url).small()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_end()
+                            .gap(px(8.))
+                            .child(
+                                v_flex()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .text_color(palette.fg_muted)
+                                            .child("Project"),
+                                    )
+                                    .child(project_picker),
+                            )
+                            .when(!is_edit, |el| {
+                                el.child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(150.))
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(px(Metrics::TYPE_DESC))
+                                                .text_color(palette.fg_muted)
+                                                .child("ID slug (optional)"),
+                                        )
+                                        .child(Input::new(&self.form_inputs.id).small()),
+                                )
+                            })
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(160.))
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .text_color(palette.fg_muted)
+                                            .child("Languages (CSV)"),
+                                    )
+                                    .child(Input::new(&self.form_inputs.languages).small()),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(160.))
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .text_color(palette.fg_muted)
+                                            .child("Topics (CSV)"),
+                                    )
+                                    .child(Input::new(&self.form_inputs.topics).small()),
+                            ),
                     )
                     .child(
                         v_flex()
-                            .flex_1()
-                            .min_w(px(180.))
+                            .w_full()
+                            .min_w_0()
                             .gap(px(4.))
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .text_color(palette.fg_muted)
-                                    .child("Topics (CSV)"),
+                                    .child("When to read"),
                             )
-                            .child(Input::new(&self.form_inputs.topics).small()),
+                            .child(
+                                Textarea::new(&self.form_inputs.when_to_read).disabled(self.busy),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(Metrics::TYPE_DESC))
+                                    .text_color(palette.fg_muted)
+                                    .child("Notes (Markdown, optional)"),
+                            )
+                            .child(Textarea::new(&self.form_inputs.notes).disabled(self.busy)),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_end()
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "resource-form-submit".into(),
+                                    label: Some(
+                                        if self.busy {
+                                            "Saving..."
+                                        } else if is_edit {
+                                            "Update resource"
+                                        } else {
+                                            "Save resource"
+                                        }
+                                        .into(),
+                                    ),
+                                    icon: Some(IconName::Check),
+                                    variant: ActionVariant::Primary,
+                                    size: ActionSize::Standard,
+                                    disabled: self.busy,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view_submit.update(cx, |this, cx| this.submit_form(window, cx));
+                                },
+                            )),
                     ),
-            )
-            .child(
-                v_flex()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.fg_muted)
-                            .child("When to read"),
-                    )
-                    .child(Textarea::new(&self.form_inputs.when_to_read).disabled(self.busy)),
-            )
-            .child(
-                v_flex()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.fg_muted)
-                            .child("Notes (Markdown, optional)"),
-                    )
-                    .child(Textarea::new(&self.form_inputs.notes).disabled(self.busy)),
-            )
-            .child(
-                h_flex().items_center().justify_end().child(
-                    Button::new("resource-form-submit")
-                        .primary()
-                        .small()
-                        .disabled(self.busy)
-                        .label(if self.busy {
-                            "Saving..."
-                        } else if is_edit {
-                            "Update resource"
-                        } else {
-                            "Save resource"
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.submit_form(window, cx);
-                        })),
-                ),
             )
             .into_any_element()
     }
@@ -1281,60 +1330,69 @@ impl ResourcesView {
         idx: usize,
         item: &ResourceItem,
         now: i64,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let safe_url = valid_http_url(&item.url);
         let id_del = item.id.clone();
         let title_del = item.title.clone();
         let item_for_edit = item.clone();
+        let view_proj = cx.entity();
+        let view_edit = cx.entity();
+        let view_del = cx.entity();
 
         let project_chip = if item.project.trim().is_empty() {
-            tone_pill(
-                "general",
-                palette.surface_2,
-                palette.border,
-                palette.fg_muted,
-            )
-            .into_any_element()
+            neutral_badge("general", palette).into_any_element()
         } else {
             let proj = item.project.clone();
-            Button::new(SharedString::from(format!("res-proj-{idx}")))
-                .outline()
-                .xsmall()
-                .label(proj.clone())
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(ResourcesViewEvent::Navigate(AppRoute::Project {
-                        name: proj.clone(),
-                    }));
-                }))
-                .into_any_element()
+            action_button(
+                ActionButtonSpec {
+                    id: format!("res-proj-{idx}").into(),
+                    label: Some(proj.clone().into()),
+                    icon: None,
+                    variant: ActionVariant::Secondary,
+                    size: ActionSize::Row,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                move |_window, cx| {
+                    view_proj.update(cx, |_, cx| {
+                        cx.emit(ResourcesViewEvent::Navigate(AppRoute::Project {
+                            name: proj.clone(),
+                        }));
+                    });
+                },
+            )
         };
 
-        v_flex()
+        surface_card(palette)
             .id(SharedString::from(format!("resource-card-{idx}")))
             .p(px(14.))
-            .rounded(px(8.))
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
-            .gap(px(8.))
             .child(
-                h_flex()
-                    .items_start()
-                    .justify_between()
-                    .flex_wrap()
+                v_flex()
+                    .w_full()
+                    .min_w_0()
                     .gap(px(8.))
                     .child(
                         h_flex()
-                            .flex_1()
+                            .w_full()
                             .min_w_0()
-                            .items_center()
+                            .items_start()
+                            .justify_between()
                             .flex_wrap()
-                            .gap(px(6.))
-                            .child(match safe_url {
-                                Some(url) => {
-                                    Button::new(SharedString::from(format!("res-link-{idx}")))
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .child(match safe_url {
+                                        Some(url) => Button::new(SharedString::from(format!(
+                                            "res-link-{idx}"
+                                        )))
                                         .link()
                                         .small()
                                         .icon(IconName::ExternalLink)
@@ -1344,132 +1402,155 @@ impl ResourcesView {
                                                 url.clone(),
                                             ));
                                         }))
-                                        .into_any_element()
-                                }
-                                None => div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child(item.title.clone())
-                                    .into_any_element(),
-                            })
-                            .child(project_chip)
-                            .children(item.languages.iter().map(|lang| {
-                                tone_pill(
-                                    lang.clone(),
-                                    palette.ai_bg,
-                                    palette.ai_border,
-                                    palette.ai,
-                                )
-                                .font_family(MONO_FONT)
-                            }))
-                            .children(item.topics.iter().map(|topic| {
-                                tone_pill(
-                                    topic.clone(),
-                                    palette.surface_2,
-                                    palette.border,
-                                    palette.fg_muted,
-                                )
-                            })),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.))
+                                        .into_any_element(),
+                                        None => div()
+                                            .min_w_0()
+                                            .text_size(px(Metrics::TYPE_UI))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.fg)
+                                            .child(item.title.clone())
+                                            .into_any_element(),
+                                    })
+                                    .child(project_chip)
+                                    .children(item.languages.iter().map(|lang| {
+                                        tone_badge(
+                                            lang.clone(),
+                                            ToneStyle {
+                                                bg: palette.ai_bg,
+                                                border: palette.ai_border,
+                                                fg: palette.ai,
+                                            },
+                                        )
+                                        .font_family(MONO_FONT)
+                                    }))
+                                    .children(
+                                        item.topics
+                                            .iter()
+                                            .map(|topic| neutral_badge(topic.clone(), palette)),
+                                    ),
+                            )
                             .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(palette.fg_subtle)
-                                    .child(format!(
-                                        "{} · {}",
-                                        item.id,
-                                        relative_time_label(item.updated_at, now)
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(Metrics::TYPE_META))
+                                            .text_color(palette.fg_subtle)
+                                            .child(format!(
+                                                "{} · {}",
+                                                item.id,
+                                                relative_time_label(item.updated_at, now)
+                                            )),
+                                    )
+                                    .child(
+                                        Clipboard::new(SharedString::from(format!(
+                                            "res-copy-{idx}"
+                                        )))
+                                        .value(item.url.clone())
+                                        .tooltip("Copy URL"),
+                                    )
+                                    .child(action_button(
+                                        ActionButtonSpec {
+                                            id: format!("res-edit-{idx}").into(),
+                                            label: Some("Edit".into()),
+                                            icon: None,
+                                            variant: ActionVariant::Secondary,
+                                            size: ActionSize::Row,
+                                            disabled: self.busy,
+                                            tooltip: None,
+                                            palette,
+                                        },
+                                        move |window, cx| {
+                                            view_edit.update(cx, |this, cx| {
+                                                this.open_edit_form(&item_for_edit, window, cx);
+                                            });
+                                        },
+                                    ))
+                                    .child(action_button(
+                                        ActionButtonSpec {
+                                            id: format!("res-del-{idx}").into(),
+                                            label: Some("Delete".into()),
+                                            icon: None,
+                                            variant: ActionVariant::Ghost,
+                                            size: ActionSize::Row,
+                                            disabled: self.busy,
+                                            tooltip: None,
+                                            palette,
+                                        },
+                                        move |window, cx| {
+                                            view_del.update(cx, |this, cx| {
+                                                this.confirm_delete(
+                                                    id_del.clone(),
+                                                    title_del.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
                                     )),
-                            )
-                            .child(
-                                Clipboard::new(SharedString::from(format!("res-copy-{idx}")))
-                                    .value(item.url.clone())
-                                    .tooltip("Copy URL"),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("res-edit-{idx}")))
-                                    .outline()
-                                    .xsmall()
-                                    .disabled(self.busy)
-                                    .label("Edit")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_edit_form(&item_for_edit, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("res-del-{idx}")))
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(self.busy)
-                                    .label("Delete")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.confirm_delete(
-                                            id_del.clone(),
-                                            title_del.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
                             ),
-                    ),
-            )
-            .when(!item.url.trim().is_empty(), |el| {
-                el.child(
-                    div()
-                        .font_family(MONO_FONT)
-                        .text_xs()
-                        .text_color(palette.fg_subtle)
-                        .truncate()
-                        .child(item.url.clone()),
-                )
-            })
-            .when(!item.when_to_read.trim().is_empty(), |el| {
-                el.child(
-                    h_flex()
-                        .items_start()
-                        .gap(px(6.))
-                        .child(
+                    )
+                    .when(!item.url.trim().is_empty(), |el| {
+                        el.child(
                             div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.fg_muted)
-                                .child("When to read:"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
                                 .min_w_0()
-                                .text_xs()
-                                .text_color(palette.fg)
-                                .child(item.when_to_read.clone()),
-                        ),
-                )
-            })
-            .when(!item.notes.trim().is_empty(), |el| {
-                el.child(
-                    div()
-                        .p(px(10.))
-                        .rounded(px(6.))
-                        .bg(palette.surface_2)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("res-notes-md-{}", item.id)),
-                                item.notes.clone(),
-                            )
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true)
-                            .on_link_click(open_safe_markdown_link),
-                        ),
-                )
-            })
+                                .font_family(MONO_FONT)
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.fg_subtle)
+                                .truncate()
+                                .child(item.url.clone()),
+                        )
+                    })
+                    .when(!item.when_to_read.trim().is_empty(), |el| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_start()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(Metrics::TYPE_DESC))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(palette.fg_muted)
+                                        .child("When to read:"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(Metrics::TYPE_DESC))
+                                        .text_color(palette.fg)
+                                        .child(item.when_to_read.clone()),
+                                ),
+                        )
+                    })
+                    .when(!item.notes.trim().is_empty(), |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p(px(10.))
+                                .rounded(px(Metrics::RADIUS_MD))
+                                .bg(palette.surface_2)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .child(
+                                    TextView::markdown(
+                                        SharedString::from(format!("res-notes-md-{}", item.id)),
+                                        item.notes.clone(),
+                                    )
+                                    .plugin(self.mermaid_plugin.clone())
+                                    .selectable(true)
+                                    .on_link_click(open_safe_markdown_link),
+                                ),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 }

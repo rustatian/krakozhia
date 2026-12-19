@@ -6,8 +6,8 @@ use gpui::{App, Hsla, Window, rgb, rgba};
 use gpui_component::{Theme, ThemeConfig, ThemeMode};
 use serde::{Deserialize, Serialize};
 
-const GRUVBOX_DARK_JSON: &str = include_str!("../../assets/themes/gruvbox-dark-medium.json");
-const GRUVBOX_LIGHT_JSON: &str = include_str!("../../assets/themes/gruvbox-light-medium.json");
+const OPENCODE_DARK_JSON: &str = include_str!("../../assets/themes/opencode-dark.json");
+const OPENCODE_LIGHT_JSON: &str = include_str!("../../assets/themes/opencode-light.json");
 
 const OPEN_MONO_REGULAR: &[u8] = include_bytes!("../../assets/fonts/OpenMono-Regular.ttf");
 const OPEN_MONO_MEDIUM: &[u8] = include_bytes!("../../assets/fonts/OpenMono-Medium.ttf");
@@ -16,13 +16,13 @@ const OPEN_MONO_MEDIUM_ITALIC: &[u8] =
 const OPEN_MONO_SEMI_BOLD: &[u8] = include_bytes!("../../assets/fonts/OpenMono-SemiBold.ttf");
 const OPEN_MONO_BOLD: &[u8] = include_bytes!("../../assets/fonts/OpenMono-Bold.ttf");
 
-/// User-selected theme mode persisted in settings.json.
+/// User-selected appearance preference persisted in settings.json.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemePreference {
-    #[default]
     Dark,
     Light,
+    #[default]
     System,
 }
 
@@ -55,32 +55,59 @@ impl ThemePreference {
     }
 }
 
-/// Foreground, background, and border color trio for diagram nodes and status pills.
-#[derive(Debug, Clone, Copy)]
+/// Foreground, background, and border color trio for diagram nodes and status badges.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToneStyle {
     pub bg: Hsla,
     pub border: Hsla,
     pub fg: Hsla,
 }
 
-/// Extended Gruvbox semantic palette matching the web CSS design tokens.
+/// OpenCode / Hex semantic color palette for light and dark macOS appearances.
 #[derive(Debug, Clone, Copy)]
-pub struct GruvboxPalette {
-    /// Background, surface, and hairline contrast tokens for the workspace chrome.
+pub struct ThemePalette {
+    /// Deep window backdrop behind the sidebar and raised content panel.
+    pub bg_deep: Hsla,
+    /// Primary content panel background (`bg_base`).
     pub bg: Hsla,
+    /// Subtle card and toolbar surface (`layer_01`).
     pub surface: Hsla,
+    /// Secondary control track and recessed surface (`layer_02`).
     pub surface_2: Hsla,
+    /// Elevated subtle fill and keycap surface (`layer_03`).
     pub surface_3: Hsla,
+    /// Raised card or selected segment surface.
     pub surface_elevated: Hsla,
+    /// Translucent pointer hover overlay.
     pub hover: Hsla,
+    /// Translucent pressed overlay.
+    pub pressed: Hsla,
+    /// Modal backdrop scrim overlay.
+    pub scrim: Hsla,
+    /// Standard control and panel hairline border.
     pub border: Hsla,
+    /// Subtle internal row divider hairline.
     pub border_subtle: Hsla,
+    /// Stronger emphasized border for hover and active controls.
     pub border_strong: Hsla,
+    /// Keyboard focus ring border.
+    pub border_focus: Hsla,
+    /// Primary body and heading text.
     pub fg: Hsla,
+    /// Secondary muted text and icons.
     pub fg_muted: Hsla,
+    /// Faint metadata, timestamps, and placeholders.
     pub fg_subtle: Hsla,
+    /// High-contrast solid primary action fill (at most one per screen).
+    pub primary_bg: Hsla,
+    /// High-contrast solid primary action foreground and icon color.
+    pub primary_fg: Hsla,
+    /// Interactive accent text and link color.
     pub accent: Hsla,
+    /// Foreground color rendered over solid accent fills.
     pub accent_fg: Hsla,
+    /// Brand highlight color.
+    pub brand: Hsla,
     pub ok: Hsla,
     pub ok_bg: Hsla,
     pub ok_border: Hsla,
@@ -98,6 +125,14 @@ pub struct GruvboxPalette {
     pub ai_border: Hsla,
     pub orange: Hsla,
     pub aqua: Hsla,
+    /// Diff line and word-level emphasis tokens aligned with OpenCode.
+    pub diff_add_bg: Hsla,
+    pub diff_add_strong_bg: Hsla,
+    pub diff_add_fg: Hsla,
+    pub diff_del_bg: Hsla,
+    pub diff_del_strong_bg: Hsla,
+    pub diff_del_fg: Hsla,
+    pub diff_hunk_bg: Hsla,
     pub diagram_cream: ToneStyle,
     pub diagram_yellow: ToneStyle,
     pub diagram_green: ToneStyle,
@@ -107,146 +142,219 @@ pub struct GruvboxPalette {
     pub diagram_neutral: ToneStyle,
 }
 
-impl GruvboxPalette {
-    /// Returns the Gruvbox Dark Medium or Light Medium semantic palette.
+impl ThemePalette {
+    /// Returns the OpenCode Dark or Light semantic palette.
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Dark => Self {
-                bg: rgb(0x282828).into(),
-                surface: rgb(0x1d2021).into(),
-                surface_2: rgb(0x2c2a29).into(),
-                surface_3: rgb(0x3c3836).into(),
-                surface_elevated: rgb(0x32302f).into(),
-                hover: rgb(0x504945).into(),
-                border: rgb(0x3c3836).into(),
-                border_subtle: rgba(0x3c383688).into(),
-                border_strong: rgb(0x504945).into(),
-                fg: rgb(0xebdbb2).into(),
-                fg_muted: rgb(0xa89984).into(),
-                fg_subtle: rgb(0x9d8f7c).into(),
-                accent: rgb(0x83a598).into(),
-                accent_fg: rgb(0x282828).into(),
-                ok: rgb(0xb8bb26).into(),
-                ok_bg: rgba(0x98971a24).into(),
-                ok_border: rgba(0xb8bb2657).into(),
-                warn: rgb(0xd79921).into(),
-                warn_bg: rgba(0xd7992124).into(),
-                warn_border: rgba(0xd799215c).into(),
-                danger: rgb(0xfb4934).into(),
-                danger_bg: rgba(0xcc241d2e).into(),
-                danger_border: rgba(0xfb493461).into(),
-                info: rgb(0x83a598).into(),
-                info_bg: rgba(0x4585882e).into(),
-                info_border: rgba(0x83a5985c).into(),
-                ai: rgb(0xd3869b).into(),
-                ai_bg: rgba(0xb1628629).into(),
-                ai_border: rgba(0xd3869b57).into(),
-                orange: rgb(0xfe8019).into(),
-                aqua: rgb(0x8ec07c).into(),
+                bg_deep: rgb(0x080808).into(),
+                bg: rgb(0x161616).into(),
+                surface: rgb(0x1d1d1d).into(),
+                surface_2: rgb(0x242424).into(),
+                surface_3: rgb(0x2e2e2e).into(),
+                surface_elevated: rgb(0x2a2a2a).into(),
+                hover: rgba(0xffffff0f).into(),
+                pressed: rgba(0xffffff1a).into(),
+                scrim: rgba(0x00000099).into(),
+                border: rgba(0xffffff1a).into(),
+                border_subtle: rgba(0xffffff14).into(),
+                border_strong: rgba(0xffffff33).into(),
+                border_focus: rgb(0xa2bcff).into(),
+                fg: rgb(0xfafafa).into(),
+                fg_muted: rgb(0xaeaeae).into(),
+                fg_subtle: rgb(0x8c8c8c).into(),
+                primary_bg: rgb(0xfafafa).into(),
+                primary_fg: rgb(0x161616).into(),
+                accent: rgb(0xa2bcff).into(),
+                accent_fg: rgb(0x161616).into(),
+                brand: rgb(0xfc533a).into(),
+                ok: rgb(0x6bd586).into(),
+                ok_bg: rgb(0x14361d).into(),
+                ok_border: rgb(0x1d783c).into(),
+                warn: rgb(0xf2cf76).into(),
+                warn_bg: rgb(0x332b18).into(),
+                warn_border: rgb(0xac8833).into(),
+                danger: rgb(0xf17471).into(),
+                danger_bg: rgb(0x361213).into(),
+                danger_border: rgb(0x97252b).into(),
+                info: rgb(0x7698fd).into(),
+                info_bg: rgb(0x021945).into(),
+                info_border: rgb(0x2c47c8).into(),
+                ai: rgb(0xedb2f1).into(),
+                ai_bg: rgba(0xedb2f11f).into(),
+                ai_border: rgba(0xedb2f14d).into(),
+                orange: rgb(0xffc1a4).into(),
+                aqua: rgb(0x93e9f6).into(),
+                diff_add_bg: rgb(0x011d02).into(),
+                diff_add_strong_bg: rgb(0x012902).into(),
+                diff_add_fg: rgb(0x6bd586).into(),
+                diff_del_bg: rgb(0x310401).into(),
+                diff_del_strong_bg: rgb(0x430501).into(),
+                diff_del_fg: rgb(0xf17471).into(),
+                diff_hunk_bg: rgb(0x181d2a).into(),
                 diagram_cream: ToneStyle {
-                    bg: rgba(0xd799211a).into(),
-                    border: rgba(0xebdbb266).into(),
-                    fg: rgb(0xebdbb2).into(),
+                    bg: rgb(0x242424).into(),
+                    border: rgba(0xffffff29).into(),
+                    fg: rgb(0xfafafa).into(),
                 },
                 diagram_yellow: ToneStyle {
-                    bg: rgba(0xd7992124).into(),
-                    border: rgba(0xd7992166).into(),
-                    fg: rgb(0xebdbb2).into(),
+                    bg: rgb(0x3a321d).into(),
+                    border: rgb(0xac8833).into(),
+                    fg: rgb(0xfafafa).into(),
                 },
                 diagram_green: ToneStyle {
-                    bg: rgba(0x98971a24).into(),
-                    border: rgba(0xb8bb265c).into(),
-                    fg: rgb(0xebdbb2).into(),
+                    bg: rgb(0x14361d).into(),
+                    border: rgb(0x1d783c).into(),
+                    fg: rgb(0xfafafa).into(),
                 },
                 diagram_aqua: ToneStyle {
-                    bg: rgba(0x689d6a24).into(),
-                    border: rgba(0x8ec07c5c).into(),
-                    fg: rgb(0xebdbb2).into(),
+                    bg: rgba(0x93e9f61a).into(),
+                    border: rgba(0x93e9f652).into(),
+                    fg: rgb(0xfafafa).into(),
                 },
                 diagram_orange: ToneStyle {
-                    bg: rgba(0xfe801924).into(),
-                    border: rgba(0xfe801966).into(),
-                    fg: rgb(0xebdbb2).into(),
+                    bg: rgba(0xffc1a41a).into(),
+                    border: rgba(0xffc1a452).into(),
+                    fg: rgb(0xfafafa).into(),
                 },
                 diagram_purple: ToneStyle {
-                    bg: rgba(0xb1628629).into(),
-                    border: rgba(0xd3869b5c).into(),
-                    fg: rgb(0xebdbb2).into(),
+                    bg: rgba(0x9e99f71f).into(),
+                    border: rgba(0x9e99f75c).into(),
+                    fg: rgb(0xfafafa).into(),
                 },
                 diagram_neutral: ToneStyle {
-                    bg: rgb(0x2c2a29).into(),
-                    border: rgb(0x504945).into(),
-                    fg: rgb(0xebdbb2).into(),
+                    bg: rgb(0x202020).into(),
+                    border: rgba(0xffffff1f).into(),
+                    fg: rgb(0xfafafa).into(),
                 },
             },
             ThemeMode::Light => Self {
-                bg: rgb(0xfbf1c7).into(),
-                surface: rgb(0xf2e5bc).into(),
-                surface_2: rgb(0xebdbb2).into(),
-                surface_3: rgb(0xd5c4a1).into(),
-                surface_elevated: rgb(0xf9eecf).into(),
-                hover: rgb(0xd5c4a1).into(),
-                border: rgb(0xd5c4a1).into(),
-                border_subtle: rgba(0xd5c4a18c).into(),
-                border_strong: rgb(0xbdae93).into(),
-                fg: rgb(0x282828).into(),
-                fg_muted: rgb(0x504945).into(),
-                fg_subtle: rgb(0x665c54).into(),
-                accent: rgb(0x076678).into(),
-                accent_fg: rgb(0xfbf1c7).into(),
-                ok: rgb(0x79740e).into(),
-                ok_bg: rgba(0x79740e1f).into(),
-                ok_border: rgba(0x79740e61).into(),
-                warn: rgb(0x7c4b00).into(),
-                warn_bg: rgba(0xb5761424).into(),
-                warn_border: rgba(0xb5761466).into(),
-                danger: rgb(0x9d0006).into(),
-                danger_bg: rgba(0x9d00061c).into(),
-                danger_border: rgba(0x9d00065c).into(),
-                info: rgb(0x076678).into(),
-                info_bg: rgba(0x0766781f).into(),
-                info_border: rgba(0x0766785c).into(),
-                ai: rgb(0x8f3f71).into(),
-                ai_bg: rgba(0x8f3f711f).into(),
-                ai_border: rgba(0x8f3f715c).into(),
-                orange: rgb(0xaf3a03).into(),
-                aqua: rgb(0x427b58).into(),
+                bg_deep: rgb(0xfafafa).into(),
+                bg: rgb(0xffffff).into(),
+                surface: rgb(0xfafafa).into(),
+                surface_2: rgb(0xf2f2f2).into(),
+                surface_3: rgb(0xeeeeee).into(),
+                surface_elevated: rgb(0xffffff).into(),
+                hover: rgba(0x0000000a).into(),
+                pressed: rgba(0x00000014).into(),
+                scrim: rgba(0x00000066).into(),
+                border: rgba(0x0000001a).into(),
+                border_subtle: rgba(0x00000014).into(),
+                border_strong: rgba(0x00000033).into(),
+                border_focus: rgb(0x7698fd).into(),
+                fg: rgb(0x161616).into(),
+                fg_muted: rgb(0x5c5c5c).into(),
+                fg_subtle: rgb(0x6b6b6b).into(),
+                primary_bg: rgb(0x242424).into(),
+                primary_fg: rgb(0xffffff).into(),
+                accent: rgb(0x3b5cf6).into(),
+                accent_fg: rgb(0xffffff).into(),
+                brand: rgb(0xfc533a).into(),
+                ok: rgb(0x1d783c).into(),
+                ok_bg: rgb(0xe7f9ea).into(),
+                ok_border: rgb(0xb8e9c1).into(),
+                warn: rgb(0x805711).into(),
+                warn_bg: rgb(0xfefaec).into(),
+                warn_border: rgb(0xf7e5b5).into(),
+                danger: rgb(0xb82d35).into(),
+                danger_bg: rgb(0xfceceb).into(),
+                danger_border: rgb(0xf2bbb7).into(),
+                info: rgb(0x3250df).into(),
+                info_bg: rgb(0xecf1fe).into(),
+                info_border: rgb(0xc3d4fd).into(),
+                ai: rgb(0x8c1896).into(),
+                ai_bg: rgba(0x8c189614).into(),
+                ai_border: rgba(0x8c189640).into(),
+                orange: rgb(0xb35624).into(),
+                aqua: rgb(0x006c85).into(),
+                diff_add_bg: rgb(0xefffee).into(),
+                diff_add_strong_bg: rgb(0xcdf4cc).into(),
+                diff_add_fg: rgb(0x1d783c).into(),
+                diff_del_bg: rgb(0xfef8f6).into(),
+                diff_del_strong_bg: rgb(0xfbd7d1).into(),
+                diff_del_fg: rgb(0xb82d35).into(),
+                diff_hunk_bg: rgb(0xebeef4).into(),
                 diagram_cream: ToneStyle {
-                    bg: rgb(0xf2e5bc).into(),
-                    border: rgb(0xbdae93).into(),
-                    fg: rgb(0x282828).into(),
+                    bg: rgb(0xf8f8f8).into(),
+                    border: rgba(0x00000024).into(),
+                    fg: rgb(0x161616).into(),
                 },
                 diagram_yellow: ToneStyle {
-                    bg: rgba(0xb5761424).into(),
-                    border: rgba(0xb5761466).into(),
-                    fg: rgb(0x282828).into(),
+                    bg: rgb(0xfefaec).into(),
+                    border: rgb(0xf7e5b5).into(),
+                    fg: rgb(0x161616).into(),
                 },
                 diagram_green: ToneStyle {
-                    bg: rgba(0x79740e1f).into(),
-                    border: rgba(0x79740e61).into(),
-                    fg: rgb(0x282828).into(),
+                    bg: rgb(0xe7f9ea).into(),
+                    border: rgb(0xb8e9c1).into(),
+                    fg: rgb(0x161616).into(),
                 },
                 diagram_aqua: ToneStyle {
-                    bg: rgba(0x427b581f).into(),
-                    border: rgba(0x427b5861).into(),
-                    fg: rgb(0x282828).into(),
+                    bg: rgba(0x007b8014).into(),
+                    border: rgba(0x007b8045).into(),
+                    fg: rgb(0x161616).into(),
                 },
                 diagram_orange: ToneStyle {
-                    bg: rgba(0xaf3a031c).into(),
-                    border: rgba(0xaf3a035c).into(),
-                    fg: rgb(0x282828).into(),
+                    bg: rgba(0xd1642714).into(),
+                    border: rgba(0xd1642745).into(),
+                    fg: rgb(0x161616).into(),
                 },
                 diagram_purple: ToneStyle {
-                    bg: rgba(0x8f3f711f).into(),
-                    border: rgba(0x8f3f715c).into(),
-                    fg: rgb(0x282828).into(),
+                    bg: rgba(0x5230c214).into(),
+                    border: rgba(0x5230c240).into(),
+                    fg: rgb(0x161616).into(),
                 },
                 diagram_neutral: ToneStyle {
-                    bg: rgb(0xebdbb2).into(),
-                    border: rgb(0xbdae93).into(),
-                    fg: rgb(0x282828).into(),
+                    bg: rgb(0xf2f2f2).into(),
+                    border: rgba(0x0000001f).into(),
+                    fg: rgb(0x161616).into(),
                 },
             },
+        }
+    }
+
+    /// Returns the success semantic badge tone.
+    pub fn ok_tone(self) -> ToneStyle {
+        ToneStyle {
+            bg: self.ok_bg,
+            border: self.ok_border,
+            fg: self.ok,
+        }
+    }
+
+    /// Returns the warning semantic badge tone.
+    pub fn warn_tone(self) -> ToneStyle {
+        ToneStyle {
+            bg: self.warn_bg,
+            border: self.warn_border,
+            fg: self.warn,
+        }
+    }
+
+    /// Returns the danger semantic badge tone.
+    pub fn danger_tone(self) -> ToneStyle {
+        ToneStyle {
+            bg: self.danger_bg,
+            border: self.danger_border,
+            fg: self.danger,
+        }
+    }
+
+    /// Returns the informational semantic badge tone.
+    pub fn info_tone(self) -> ToneStyle {
+        ToneStyle {
+            bg: self.info_bg,
+            border: self.info_border,
+            fg: self.info,
+        }
+    }
+
+    /// Returns the AI/agent semantic badge tone.
+    pub fn ai_tone(self) -> ToneStyle {
+        ToneStyle {
+            bg: self.ai_bg,
+            border: self.ai_border,
+            fg: self.ai,
         }
     }
 }
@@ -267,18 +375,18 @@ pub fn register_bundled_fonts(cx: &App) -> anyhow::Result<()> {
         .context("register bundled OpenMono fonts")
 }
 
-/// Parses the bundled Gruvbox Dark Medium theme configuration.
+/// Parses the bundled OpenCode Dark theme configuration.
 fn dark_theme_config() -> anyhow::Result<Rc<ThemeConfig>> {
-    serde_json::from_str::<ThemeConfig>(GRUVBOX_DARK_JSON)
+    serde_json::from_str::<ThemeConfig>(OPENCODE_DARK_JSON)
         .map(Rc::new)
-        .context("parse gruvbox-dark-medium.json")
+        .context("parse opencode-dark.json")
 }
 
-/// Parses the bundled Gruvbox Light Medium theme configuration.
+/// Parses the bundled OpenCode Light theme configuration.
 fn light_theme_config() -> anyhow::Result<Rc<ThemeConfig>> {
-    serde_json::from_str::<ThemeConfig>(GRUVBOX_LIGHT_JSON)
+    serde_json::from_str::<ThemeConfig>(OPENCODE_LIGHT_JSON)
         .map(Rc::new)
-        .context("parse gruvbox-light-medium.json")
+        .context("parse opencode-light.json")
 }
 
 pub(crate) struct PreparedTheme {
@@ -315,7 +423,7 @@ pub(crate) fn apply_prepared_theme(
     prepared.mode
 }
 
-/// Applies the requested Gruvbox theme preference to the active GPUI theme state.
+/// Applies the requested OpenCode theme preference to the active GPUI theme state.
 pub fn apply_theme(
     pref: ThemePreference,
     window: Option<&mut Window>,
@@ -331,22 +439,22 @@ mod tests {
 
     #[test]
     fn bundled_themes_deserialize_with_open_mono_font() {
-        let dark = dark_theme_config().expect("parse gruvbox dark config");
+        let dark = dark_theme_config().expect("parse opencode dark config");
         assert_eq!(dark.mode, ThemeMode::Dark);
-        assert_eq!(dark.font_size, Some(13.5));
+        assert_eq!(dark.font_size, Some(13.0));
         assert_eq!(dark.mono_font_family.as_deref(), Some("OpenMono"));
-        assert_eq!(dark.colors.background.as_deref(), Some("#282828"));
-        assert_eq!(dark.colors.foreground.as_deref(), Some("#ebdbb2"));
+        assert_eq!(dark.colors.background.as_deref(), Some("#161616"));
+        assert_eq!(dark.colors.foreground.as_deref(), Some("#fafafa"));
         let dark_hl = dark.highlight.as_ref().expect("dark highlight config");
         assert!(dark_hl.syntax.keyword.is_some());
         assert!(dark_hl.syntax.comment_doc.is_some());
 
-        let light = light_theme_config().expect("parse gruvbox light config");
+        let light = light_theme_config().expect("parse opencode light config");
         assert_eq!(light.mode, ThemeMode::Light);
-        assert_eq!(light.font_size, Some(13.5));
+        assert_eq!(light.font_size, Some(13.0));
         assert_eq!(light.mono_font_family.as_deref(), Some("OpenMono"));
-        assert_eq!(light.colors.background.as_deref(), Some("#fbf1c7"));
-        assert_eq!(light.colors.foreground.as_deref(), Some("#282828"));
+        assert_eq!(light.colors.background.as_deref(), Some("#ffffff"));
+        assert_eq!(light.colors.foreground.as_deref(), Some("#161616"));
         let light_hl = light.highlight.as_ref().expect("light highlight config");
         assert!(light_hl.syntax.keyword.is_some());
         assert!(light_hl.syntax.comment_doc.is_some());

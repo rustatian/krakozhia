@@ -51,7 +51,7 @@ impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
             grpc_url: DEFAULT_GRPC_URL.to_string(),
-            theme: ThemePreference::Dark,
+            theme: ThemePreference::default(),
             rail_collapsed: false,
         }
     }
@@ -256,7 +256,7 @@ mod tests {
 
         let missing = DesktopSettings::load_from(&path).expect("load missing settings");
         assert_eq!(missing.grpc_url, DEFAULT_GRPC_URL);
-        assert_eq!(missing.theme, ThemePreference::Dark);
+        assert_eq!(missing.theme, ThemePreference::System);
         assert!(!missing.rail_collapsed);
 
         let updated = DesktopSettings {

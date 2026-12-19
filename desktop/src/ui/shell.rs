@@ -22,7 +22,7 @@ use crate::state::{
     WorkspaceStreamStatus, read_api_token,
 };
 use crate::theme::{
-    GruvboxPalette, ThemePreference, apply_prepared_theme, apply_theme, prepare_theme,
+    ThemePalette, ThemePreference, apply_prepared_theme, apply_theme, prepare_theme,
 };
 
 use super::actions::{
@@ -32,6 +32,7 @@ use super::actions::{
 };
 use super::command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
 use super::dashboard::{DashboardHandlers, DashboardProps, render_dashboard};
+use super::kit::Metrics;
 use super::knowledge::{
     DocumentView, DocumentViewEvent, InstructionsView, JobsView, JobsViewEvent, LearningsView,
     LearningsViewEvent, NoteView, NoteViewEvent, ProjectDetailEvent, ProjectDetailView,
@@ -44,11 +45,11 @@ use super::review::{
     parse_review_notification_tag, valid_http_url,
 };
 use super::settings_view::{SettingsEvent, SettingsView};
-use super::status_bar::{ReviewBarMetrics, StatusBarHandlers, StatusBarProps, render_status_bar};
+use super::status_bar::{SidebarHealthHandlers, SidebarHealthProps, render_sidebar_health_footer};
 use super::titlebar::{TitlebarHandlers, TitlebarProps, render_titlebar};
 use super::tutorial::{
-    TutorialBarMetrics, TutorialDetailEvent, TutorialDetailView, TutorialsInboxEvent,
-    TutorialsInboxView, parse_tutorial_notification_tag,
+    TutorialDetailEvent, TutorialDetailView, TutorialsInboxEvent, TutorialsInboxView,
+    parse_tutorial_notification_tag,
 };
 
 const DEFAULT_META_RETRY_BACKOFF: Duration = Duration::from_millis(500);
@@ -1569,60 +1570,7 @@ impl AppShell {
         }
     }
 
-    fn active_review_metrics(
-        &self,
-        workspace: &WorkspaceState,
-        cx: &gpui::App,
-    ) -> Option<ReviewBarMetrics> {
-        let AppRoute::ReviewDetail { id } = &self.route else {
-            return None;
-        };
-        self.review_detail
-            .as_ref()
-            .and_then(|detail| detail.read(cx).status_bar_metrics())
-            .or_else(|| {
-                workspace
-                    .reviews
-                    .iter()
-                    .find(|r| &r.review.id == id)
-                    .map(|summary| ReviewBarMetrics {
-                        project: summary.review.project.clone(),
-                        revision: summary.review.current_revision,
-                        file_count: summary.file_count.max(0) as usize,
-                        added_lines: summary.added_lines,
-                        deleted_lines: summary.deleted_lines,
-                    })
-            })
-    }
-
-    fn active_tutorial_metrics(
-        &self,
-        workspace: &WorkspaceState,
-        cx: &gpui::App,
-    ) -> Option<TutorialBarMetrics> {
-        let AppRoute::TutorialDetail { id } = &self.route else {
-            return None;
-        };
-        self.tutorial_detail
-            .as_ref()
-            .and_then(|detail| detail.read(cx).bar_metrics())
-            .or_else(|| {
-                workspace
-                    .tutorials
-                    .iter()
-                    .find(|t| &t.id == id)
-                    .map(|summary| TutorialBarMetrics {
-                        project: summary.project.clone(),
-                        step_label: "Overview".to_string(),
-                        completed_steps: summary.completed_step_count.max(0) as usize,
-                        total_steps: summary.step_count.max(0) as usize,
-                        mode_label: "Guided",
-                        build_mode: false,
-                    })
-            })
-    }
-
-    fn render_content(&self, palette: GruvboxPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_content(&self, palette: ThemePalette, cx: &mut Context<Self>) -> AnyElement {
         match &self.route {
             AppRoute::Home => {
                 let shell_weak = cx.entity().downgrade();
@@ -1696,17 +1644,14 @@ impl Render for AppShell {
         struct ShellChrome {
             titlebar: AnyElement,
             rail: AnyElement,
-            status_bar: AnyElement,
         }
 
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let shell_weak = cx.entity().downgrade();
 
         let chrome = {
             let workspace = &self.workspace_store.read(cx).state;
             let detail_title = self.detail_title(workspace, cx);
-            let active_review_metrics = self.active_review_metrics(workspace, cx);
-            let active_tutorial_metrics = self.active_tutorial_metrics(workspace, cx);
 
             let on_navigate: NavigateHandler = {
                 let shell = shell_weak.clone();
@@ -1755,7 +1700,7 @@ impl Render for AppShell {
                         })
                     },
                     on_navigate: Rc::clone(&on_navigate),
-                    on_open_search: Rc::clone(&on_open_search),
+                    on_open_search,
                     on_cycle_theme: {
                         let shell = shell_weak.clone();
                         Rc::new(move |window, cx| {
@@ -1773,6 +1718,22 @@ impl Render for AppShell {
                 },
             );
 
+            let health_footer = render_sidebar_health_footer(
+                SidebarHealthProps {
+                    grpc_url: &self.settings.grpc_url,
+                    connection_state: &self.connection_state,
+                    workspace,
+                    collapsed: self.settings.rail_collapsed,
+                    palette,
+                },
+                SidebarHealthHandlers {
+                    on_navigate: Rc::clone(&on_navigate),
+                    on_open_url: Rc::new(move |url, _window, cx| {
+                        cx.open_url(&url);
+                    }),
+                },
+            );
+
             let rail = render_rail(
                 RailProps {
                     active_section: self.route.nav_section(),
@@ -1780,11 +1741,11 @@ impl Render for AppShell {
                     collapsed: self.settings.rail_collapsed,
                     active_reviews_expanded: self.active_reviews_expanded,
                     workspace,
-                    connection_state: &self.connection_state,
+                    health_footer,
                     palette,
                 },
                 RailHandlers {
-                    on_navigate: Rc::clone(&on_navigate),
+                    on_navigate,
                     on_toggle_collapse,
                     on_toggle_active_reviews: {
                         let shell = shell_weak;
@@ -1795,30 +1756,7 @@ impl Render for AppShell {
                 },
             );
 
-            let status_bar = render_status_bar(
-                StatusBarProps {
-                    route: &self.route,
-                    grpc_url: &self.settings.grpc_url,
-                    connection_state: &self.connection_state,
-                    workspace,
-                    active_review_metrics,
-                    active_tutorial_metrics,
-                    palette,
-                },
-                StatusBarHandlers {
-                    on_navigate,
-                    on_open_url: Rc::new(move |url, _window, cx| {
-                        cx.open_url(&url);
-                    }),
-                    on_open_search,
-                },
-            );
-
-            ShellChrome {
-                titlebar,
-                rail,
-                status_bar,
-            }
+            ShellChrome { titlebar, rail }
         };
 
         let content = self.render_content(palette, cx);
@@ -1826,20 +1764,47 @@ impl Render for AppShell {
             AppRoute::Home | AppRoute::Settings => div()
                 .id("krakozhia-workspace-scroll")
                 .flex_1()
-                .h_full()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
                 .overflow_y_scroll()
-                .p(px(24.))
+                .overflow_x_hidden()
+                .p(px(Metrics::PAGE_EDGE))
                 .child(content)
                 .into_any_element(),
             _ => div()
                 .id("krakozhia-workspace-fixed")
                 .flex_1()
-                .h_full()
+                .size_full()
+                .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
                 .child(content)
                 .into_any_element(),
         };
+
+        let content_panel = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .pr(px(Metrics::PANEL_INSET))
+            .pb(px(Metrics::PANEL_INSET))
+            .child(
+                div()
+                    .id("krakozhia-content-panel")
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .rounded(px(Metrics::RADIUS_LG))
+                    .bg(palette.bg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(workspace_body),
+            );
 
         div()
             .id("krakozhia-shell")
@@ -1892,7 +1857,7 @@ impl Render for AppShell {
             })
             .relative()
             .size_full()
-            .bg(palette.bg)
+            .bg(palette.bg_deep)
             .text_color(palette.fg)
             .flex()
             .flex_col()
@@ -1900,12 +1865,13 @@ impl Render for AppShell {
             .child(
                 h_flex()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .w_full()
+                    .overflow_hidden()
                     .child(chrome.rail)
-                    .child(workspace_body),
+                    .child(content_panel),
             )
-            .child(chrome.status_bar)
             .when(self.search_open, |el| {
                 el.child(
                     div()
@@ -1913,10 +1879,11 @@ impl Render for AppShell {
                         .occlude()
                         .absolute()
                         .inset_0()
-                        .bg(gpui::rgba(0x00000088))
+                        .bg(palette.scrim)
                         .flex()
                         .items_start()
                         .justify_center()
+                        .px(px(16.))
                         .pt(px(88.))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.close_command_search(window, cx);
@@ -1924,6 +1891,9 @@ impl Render for AppShell {
                         .child(
                             div()
                                 .id("command-search-dialog-shell")
+                                .w_full()
+                                .max_w(px(720.))
+                                .min_w_0()
                                 .on_click(|_, _, cx| {
                                     cx.stop_propagation();
                                 })
@@ -1966,7 +1936,7 @@ mod tests {
             register_bundled_fonts(cx).expect("register OpenMono fonts");
             gpui_component::init(cx);
             bind_keys(cx);
-            apply_theme(theme_pref, None, cx).expect("apply Gruvbox theme");
+            apply_theme(theme_pref, None, cx).expect("apply OpenCode theme");
             cx.set_global(GrpcClient::new().expect("create GrpcClient global"));
         });
 
@@ -2821,7 +2791,7 @@ mod tests {
         visual_cx.read_entity(&shell, |this, _| {
             assert!(!this.is_search_open());
             assert!(this.settings().rail_collapsed);
-            assert_eq!(this.settings().theme, ThemePreference::Dark);
+            assert_eq!(this.settings().theme, ThemePreference::System);
         });
 
         // Type "cycle theme", trigger offline search error, then press Enter directly on the surviving local command.
@@ -2846,7 +2816,7 @@ mod tests {
         draw_frames(visual_cx, 2);
         visual_cx.read_entity(&shell, |this, _| {
             assert!(!this.is_search_open());
-            assert_eq!(this.settings().theme, ThemePreference::Light);
+            assert_eq!(this.settings().theme, ThemePreference::Dark);
         });
     }
 }

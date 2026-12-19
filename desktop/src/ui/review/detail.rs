@@ -9,14 +9,14 @@ use gpui::{
     Window, div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::AlertDialog;
-use gpui_component::diff::{DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::notification::NotificationType;
 use gpui_component::resizable::ResizableState;
 use gpui_component::tree::TreeState;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit_assets::IconName;
 
 use crate::api::{
     CompareReviewFileParams, CreateReviewCommentParams, GetReviewParams, GrpcClient,
@@ -27,9 +27,16 @@ use crate::api::{
 };
 use crate::pb;
 use crate::state::{AppRoute, CachedFileEntry, ReviewFileCache, ReviewFileCacheKey};
-use crate::theme::GruvboxPalette;
+use crate::theme::ThemePalette;
 use crate::ui::actions::{FocusFileFilter, REVIEW_DETAIL_CONTEXT};
-use crate::ui::diff_builder::{build_diff_from_compare, build_diff_from_review};
+use crate::ui::code_diff::{
+    DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState, build_diff_from_compare,
+    build_diff_from_review,
+};
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
+    surface_card,
+};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 
@@ -37,6 +44,7 @@ use super::badges::{review_notification_tag, should_default_focused_mode};
 use super::changes::build_file_tree_items;
 
 const WATCH_REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
+const STREAM_SYNC_DEBOUNCE: Duration = Duration::from_millis(80);
 const MAX_CONCURRENT_FILE_FETCHES: usize = 8;
 pub(super) const MAX_STREAM_MODE_FILES: usize = 256;
 
@@ -236,6 +244,7 @@ pub struct ReviewDetailView {
     pub(super) dismissed_expanded: bool,
     last_tree_paths: Vec<String>,
     last_diff_keys: Vec<ReviewFileCacheKey>,
+    active_meta_index: HashMap<String, usize>,
     last_revealed_file_path: Option<String>,
     pub(super) stream_had_initial_state: bool,
     pub(super) stream_interrupted: bool,
@@ -243,6 +252,7 @@ pub struct ReviewDetailView {
     watch_subscription: Option<ReviewEventSubscription>,
     watch_pump_task: Option<Task<()>>,
     pub(super) debounced_refresh_task: Option<Task<()>>,
+    stream_sync_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     pub(super) action_task: Option<Task<()>>,
     pub(super) pending_viewed_updates: HashMap<i64, bool>,
@@ -366,6 +376,7 @@ impl ReviewDetailView {
             dismissed_expanded: false,
             last_tree_paths: Vec::new(),
             last_diff_keys: Vec::new(),
+            active_meta_index: HashMap::new(),
             last_revealed_file_path: None,
             stream_had_initial_state: false,
             stream_interrupted: false,
@@ -373,6 +384,7 @@ impl ReviewDetailView {
             watch_subscription: None,
             watch_pump_task: None,
             debounced_refresh_task: None,
+            stream_sync_task: None,
             load_task: None,
             action_task: None,
             pending_viewed_updates: HashMap::new(),
@@ -411,6 +423,7 @@ impl ReviewDetailView {
         self.watch_subscription = None;
         self.watch_pump_task = None;
         self.debounced_refresh_task = None;
+        self.stream_sync_task = None;
         self.load_task = None;
         self.action_task = None;
         self.file_load_tasks.clear();
@@ -429,6 +442,7 @@ impl ReviewDetailView {
         self.replying_comment_id = 0;
         self.last_tree_paths.clear();
         self.last_diff_keys.clear();
+        self.active_meta_index.clear();
         self.last_revealed_file_path = None;
         self.expanded_code_refs.clear();
         self.stream_had_initial_state = false;
@@ -687,35 +701,21 @@ impl ReviewDetailView {
         }
     }
 
+    pub(super) fn active_file_meta_by_path<'a>(
+        &self,
+        detail: &'a ReviewDetail,
+        path: &str,
+    ) -> Option<&'a ReviewFileMeta> {
+        let ix = *self.active_meta_index.get(path)?;
+        self.active_files_meta(detail).get(ix)
+    }
+
     /// Returns the loaded review title, if available.
     pub(crate) fn review_title(&self) -> Option<&str> {
         self.detail
             .as_ref()
             .map(|d| d.review.title.as_str())
             .filter(|title| !title.trim().is_empty())
-    }
-
-    /// Returns project, revision, non-context file count, and line delta totals for the bottom status bar.
-    pub(crate) fn status_bar_metrics(&self) -> Option<crate::ui::status_bar::ReviewBarMetrics> {
-        let detail = self.detail.as_ref()?;
-        let mut file_count = 0usize;
-        let mut added_lines = 0i32;
-        let mut deleted_lines = 0i32;
-        for file in self.active_files_meta(detail) {
-            if file.change_type == pb::FileChangeType::Context {
-                continue;
-            }
-            file_count += 1;
-            added_lines += file.added_lines;
-            deleted_lines += file.deleted_lines;
-        }
-        Some(crate::ui::status_bar::ReviewBarMetrics {
-            project: detail.review.project.clone(),
-            revision: detail.revision.revision,
-            file_count,
-            added_lines,
-            deleted_lines,
-        })
     }
 
     fn apply_loaded_detail(
@@ -759,6 +759,7 @@ impl ReviewDetailView {
         self.viewed_revision = next_revision;
         self.compare_revision = target_compare;
         if switching {
+            self.stream_sync_task = None;
             self.file_load_tasks.clear();
             self.file_errors.clear();
             self.pending_scroll_line = None;
@@ -786,6 +787,11 @@ impl ReviewDetailView {
             self.focused_mode_initialized = true;
             self.focused_mode = should_default_focused_mode(active_files.len());
         }
+        self.active_meta_index = active_files
+            .iter()
+            .enumerate()
+            .map(|(ix, m)| (m.path.clone(), ix))
+            .collect();
         self.detail = Some(detail);
         self.prune_inaccessible_ask_composers();
         self.error = None;
@@ -856,6 +862,7 @@ impl ReviewDetailView {
     }
 
     pub(super) fn sync_tree_and_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stream_sync_task = None;
         struct SyncSnapshot {
             head_revision: i32,
             total_active_non_omitted: usize,
@@ -902,27 +909,26 @@ impl ReviewDetailView {
             self.last_tree_paths = next_paths;
         }
         let selection_changed = self.last_revealed_file_path != self.selected_file_path;
-        let should_reveal = tree_changed || selection_changed;
-        if should_reveal {
+        if tree_changed || selection_changed {
             self.last_revealed_file_path = self.selected_file_path.clone();
         }
         let selected_tree_id = self
             .selected_file_path
             .as_ref()
             .map(|p| SharedString::from(format!("file:{p}")));
-        self.tree_state.update(cx, |tree, cx| {
-            if let Some(items) = tree_items {
-                tree.set_items(items, cx);
-            }
-            if let Some(ref id) = selected_tree_id {
-                if should_reveal {
+        if tree_changed || (selection_changed && selected_tree_id.is_some()) {
+            self.tree_state.update(cx, |tree, cx| {
+                if let Some(items) = tree_items {
+                    tree.set_items(items, cx);
+                }
+                if let Some(ref id) = selected_tree_id {
                     tree.reveal_item(id, ScrollStrategy::Center, cx);
+                    if let Some(ix) = tree.index_of(id) {
+                        tree.set_selected_index(Some(ix), cx);
+                    }
                 }
-                if let Some(ix) = tree.index_of(id) {
-                    tree.set_selected_index(Some(ix), cx);
-                }
-            }
-        });
+            });
+        }
 
         let active_metas: Vec<ReviewFileMeta> = if self.focused_mode {
             self.file_cache.restore_default_capacity();
@@ -969,20 +975,6 @@ impl ReviewDetailView {
             {
                 to_fetch.push(meta.clone());
             }
-        }
-
-        let priority_path: Option<String> = self
-            .pending_scroll_line
-            .as_ref()
-            .map(|p| p.path().to_string())
-            .or_else(|| self.pending_scroll_file.clone())
-            .or_else(|| self.selected_file_path.clone());
-        if let Some(target_path) = priority_path.as_deref()
-            && let Some(pos) = to_fetch.iter().position(|m| m.path == target_path)
-            && pos > 0
-        {
-            let target_meta = to_fetch.remove(pos);
-            to_fetch.insert(0, target_meta);
         }
 
         let files_changed = next_diff_keys != self.last_diff_keys;
@@ -1075,11 +1067,7 @@ impl ReviewDetailView {
             self.pending_scroll_file = None;
         }
 
-        let available_slots =
-            MAX_CONCURRENT_FILE_FETCHES.saturating_sub(self.file_load_tasks.len());
-        for meta in to_fetch.into_iter().take(available_slots) {
-            self.spawn_file_fetch(head_revision, meta, window, cx);
-        }
+        self.prioritize_and_spawn_fetches(head_revision, to_fetch, window, cx);
         cx.notify();
     }
 
@@ -1175,6 +1163,87 @@ impl ReviewDetailView {
         self.file_load_tasks.insert(key, call_task);
     }
 
+    fn prioritize_and_spawn_fetches(
+        &mut self,
+        head_revision: i32,
+        mut to_fetch: Vec<ReviewFileMeta>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let available_slots =
+            MAX_CONCURRENT_FILE_FETCHES.saturating_sub(self.file_load_tasks.len());
+        if available_slots == 0 || !self.connected || to_fetch.is_empty() {
+            return;
+        }
+        let priority_path: Option<String> = self
+            .pending_scroll_line
+            .as_ref()
+            .map(|p| p.path().to_string())
+            .or_else(|| self.pending_scroll_file.clone())
+            .or_else(|| self.selected_file_path.clone());
+        if let Some(target_path) = priority_path.as_deref()
+            && let Some(pos) = to_fetch.iter().position(|m| m.path == target_path)
+            && pos > 0
+        {
+            let target_meta = to_fetch.remove(pos);
+            to_fetch.insert(0, target_meta);
+        }
+        for meta in to_fetch.into_iter().take(available_slots) {
+            self.spawn_file_fetch(head_revision, meta, window, cx);
+        }
+    }
+
+    fn fill_fetch_slots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_load_tasks.len() >= MAX_CONCURRENT_FILE_FETCHES || !self.connected {
+            return;
+        }
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let head_revision = detail.revision.revision;
+        let filtered = self.filtered_files(detail, cx);
+        let active_metas: Vec<ReviewFileMeta> = if self.focused_mode {
+            self.selected_file_path
+                .as_deref()
+                .and_then(|sel| filtered.iter().find(|f| f.path == sel))
+                .map(|m| vec![(*m).clone()])
+                .unwrap_or_default()
+        } else {
+            filtered
+                .iter()
+                .take(MAX_STREAM_MODE_FILES)
+                .map(|m| (*m).clone())
+                .collect()
+        };
+        let mut to_fetch = Vec::new();
+        for meta in active_metas {
+            if !meta.omitted_reason.is_empty() {
+                continue;
+            }
+            let key = self.cache_key_for_parts(head_revision, meta.id, &meta.path);
+            if self.file_cache.peek(&key).is_none()
+                && !self.file_load_tasks.contains_key(&key)
+                && !self.file_errors.contains_key(&key)
+            {
+                to_fetch.push(meta);
+            }
+        }
+        self.prioritize_and_spawn_fetches(head_revision, to_fetch, window, cx);
+    }
+
+    fn schedule_stream_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stream_sync_task.is_some() {
+            return;
+        }
+        self.stream_sync_task = Some(cx.spawn_in(window, async move |view, cx| {
+            cx.background_executor().timer(STREAM_SYNC_DEBOUNCE).await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.stream_sync_task = None;
+                this.sync_tree_and_diff(window, cx);
+            });
+        }));
+    }
+
     fn finish_file_fetch(
         &mut self,
         key: ReviewFileCacheKey,
@@ -1201,38 +1270,55 @@ impl ReviewDetailView {
         let targeted_pending_file = finished_path
             .as_deref()
             .is_some_and(|p| self.pending_scroll_file.as_deref() == Some(p));
-        match outcome {
+        let is_selected_path = finished_path
+            .as_deref()
+            .is_some_and(|p| self.selected_file_path.as_deref() == Some(p));
+        let flush_immediately = self.focused_mode
+            || targeted_pending_line
+            || targeted_pending_file
+            || is_selected_path
+            || self.file_load_tasks.is_empty()
+            || self.diff_state.read(cx).files().is_empty();
+
+        let clear_targets_before_sync = match outcome {
             Ok(entry) if entry.diff.is_none() && entry.omitted_reason.is_empty() => {
-                if targeted_pending_line {
-                    self.pending_scroll_line = None;
-                }
-                if targeted_pending_file {
-                    self.pending_scroll_file = None;
-                }
                 self.file_errors
                     .insert(key, "Unable to parse diff for this file.".to_string());
-                self.sync_tree_and_diff(window, cx);
+                true
             }
             Ok(entry) => {
                 self.file_errors.remove(&key);
                 self.file_cache.insert(key, entry);
-                self.sync_tree_and_diff(window, cx);
-                if targeted_pending_line {
-                    self.pending_scroll_line = None;
-                }
-                if targeted_pending_file {
-                    self.pending_scroll_file = None;
-                }
+                false
             }
             Err(err) => {
-                if targeted_pending_line {
-                    self.pending_scroll_line = None;
-                }
-                if targeted_pending_file {
-                    self.pending_scroll_file = None;
-                }
                 self.file_errors.insert(key, err.to_string());
-                self.sync_tree_and_diff(window, cx);
+                true
+            }
+        };
+
+        if clear_targets_before_sync {
+            if targeted_pending_line {
+                self.pending_scroll_line = None;
+            }
+            if targeted_pending_file {
+                self.pending_scroll_file = None;
+            }
+        }
+
+        if flush_immediately {
+            self.sync_tree_and_diff(window, cx);
+        } else {
+            self.fill_fetch_slots(window, cx);
+            self.schedule_stream_sync(window, cx);
+        }
+
+        if !clear_targets_before_sync {
+            if targeted_pending_line {
+                self.pending_scroll_line = None;
+            }
+            if targeted_pending_file {
+                self.pending_scroll_file = None;
             }
         }
     }
@@ -1483,6 +1569,16 @@ impl ReviewDetailView {
             return;
         }
         self.focused_mode = focused;
+        self.stream_sync_task = None;
+        if focused {
+            let selected_key = self.detail.as_ref().and_then(|detail| {
+                let sel = self.selected_file_path.as_deref()?;
+                let meta = self.active_file_meta_by_path(detail, sel)?;
+                Some(self.cache_key_for_meta(detail, meta))
+            });
+            self.file_load_tasks
+                .retain(|k, _| selected_key.as_ref() == Some(k));
+        }
         self.sync_tree_and_diff(window, cx);
     }
 
@@ -2862,77 +2958,102 @@ impl ReviewDetailView {
 
 impl Render for ReviewDetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
+        let view = cx.entity();
 
         let body = if !self.connected && self.detail.is_none() {
             div()
-                .p(px(24.))
-                .text_sm()
-                .text_color(palette.fg_muted)
-                .child("Connect to a server in Settings to inspect this review.")
+                .w_full()
+                .min_w_0()
+                .p(px(Metrics::PAGE_EDGE))
+                .child(surface_card(palette).child(empty_state(
+                    IconName::WifiOff,
+                    "Not connected",
+                    "Connect to a server in Settings to inspect this review.",
+                    None,
+                    palette,
+                )))
                 .into_any_element()
         } else if let Some(err) = &self.error
             && self.detail.is_none()
         {
-            v_flex()
-                .p(px(24.))
-                .gap(px(10.))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.danger)
-                        .child(err.clone()),
-                )
-                .child(
-                    gpui_component::h_flex().child(
-                        gpui_component::button::Button::new("detail-retry")
-                            .outline()
-                            .small()
-                            .label("Retry")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.retry_load(window, cx);
-                            })),
-                    ),
-                )
+            div()
+                .w_full()
+                .min_w_0()
+                .p(px(Metrics::PAGE_EDGE))
+                .child(error_panel(
+                    "detail-error",
+                    err.clone(),
+                    palette,
+                    Some(Box::new(move |window, cx| {
+                        view.update(cx, |this, cx| this.retry_load(window, cx));
+                    })),
+                ))
                 .into_any_element()
         } else if let Some(detail) = &self.detail {
             let header = self.render_header_area(detail, palette, cx);
             let err_banner = self.error.clone().map(|err| {
+                let view_retry = view.clone();
+                let view_dismiss = view;
                 h_flex()
                     .w_full()
+                    .min_w_0()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap(px(8.))
                     .px(px(16.))
                     .py(px(8.))
                     .bg(palette.danger_bg)
                     .border_b_1()
                     .border_color(palette.danger_border)
-                    .child(div().text_xs().text_color(palette.danger).child(err))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.danger)
+                            .child(err),
+                    )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("detail-postload-retry")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Retry")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.retry_load(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("detail-postload-dismiss")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Dismiss")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                            .gap(px(6.))
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "detail-postload-retry".into(),
+                                    label: Some("Retry".into()),
+                                    icon: Some(IconName::RotateCcw),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: false,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view_retry.update(cx, |this, cx| this.retry_load(window, cx));
+                                },
+                            ))
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "detail-postload-dismiss".into(),
+                                    label: Some("Dismiss".into()),
+                                    icon: Some(IconName::X),
+                                    variant: ActionVariant::Ghost,
+                                    size: ActionSize::Row,
+                                    disabled: false,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |_, cx| {
+                                    view_dismiss.update(cx, |this, cx| {
                                         this.error = None;
                                         this.failed_load_target = None;
                                         cx.notify();
-                                    })),
-                            ),
+                                    });
+                                },
+                            )),
                     )
             });
             let tab_body = match self.active_tab {
@@ -2943,18 +3064,26 @@ impl Render for ReviewDetailView {
             };
             v_flex()
                 .flex_1()
+                .min_w_0()
                 .min_h_0()
                 .size_full()
+                .overflow_hidden()
                 .child(header)
                 .when_some(err_banner, |el, banner| el.child(banner))
                 .child(tab_body)
                 .into_any_element()
         } else {
             div()
-                .p(px(24.))
-                .text_sm()
-                .text_color(palette.fg_muted)
-                .child(format!("Loading review {}...", self.review_id))
+                .w_full()
+                .min_w_0()
+                .p(px(Metrics::PAGE_EDGE))
+                .child(surface_card(palette).child(empty_state(
+                    IconName::GitPullRequest,
+                    "Loading review",
+                    format!("Loading review {}...", self.review_id),
+                    None,
+                    palette,
+                )))
                 .into_any_element()
         };
 

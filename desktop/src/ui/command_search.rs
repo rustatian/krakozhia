@@ -6,18 +6,21 @@ use gpui::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{GrpcClient, SearchKind, SearchQuery, SearchResult, SearchResultItem};
 use crate::assets::{ICON_ROW, lucide_icon};
 use crate::state::{AppRoute, WorkspaceState, WorkspaceStoreGlobal};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 
 use super::actions::{
     CloseOverlay, ConfirmSelection, MoveSelectionDown, MoveSelectionUp, SEARCH_CONTEXT,
+};
+use super::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
+    error_panel, keycap, neutral_badge, segmented_control,
 };
 
 const DEFAULT_SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
@@ -608,7 +611,7 @@ impl CommandSearch {
 
 impl Render for CommandSearch {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let state = self.visible_query_state(cx);
         let query_text = state.query;
         let query_empty = query_text.is_empty();
@@ -616,14 +619,25 @@ impl Render for CommandSearch {
         let remote_len = state.remote_len;
         let total_visible = remote_len + local_items.len();
 
-        let tabs = SearchKind::ALL_TABS.into_iter().map(|tab| {
-            let active = tab == self.kind;
-            let btn = Button::new(("search-kind-tab", tab as usize))
-                .xsmall()
-                .label(tab.label())
-                .on_click(cx.listener(move |this, _, _, cx| this.set_kind(tab, cx)));
-            if active { btn.primary() } else { btn.ghost() }
-        });
+        let selected_tab_idx = SearchKind::ALL_TABS
+            .iter()
+            .position(|&tab| tab == self.kind)
+            .unwrap_or(0);
+        let view_tabs = cx.entity();
+        let kind_tabs = segmented_control(
+            "search-kind-tabs",
+            SearchKind::ALL_TABS
+                .into_iter()
+                .map(|tab| SegmentOption::new(tab.label()))
+                .collect(),
+            selected_tab_idx,
+            palette,
+            move |idx, _window, cx| {
+                if let Some(&tab) = SearchKind::ALL_TABS.get(idx) {
+                    view_tabs.update(cx, |this, cx| this.set_kind(tab, cx));
+                }
+            },
+        );
 
         let selected_index = if total_visible == 0 {
             0
@@ -663,52 +677,52 @@ impl Render for CommandSearch {
                     div()
                         .id(("command-search-hit", idx))
                         .w_full()
-                        .p(px(10.))
-                        .rounded(px(6.))
+                        .min_w_0()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(Metrics::RADIUS_SM))
                         .border_1()
                         .cursor_pointer()
                         .when(is_selected, |el| {
-                            el.bg(palette.surface_elevated).border_color(palette.accent)
+                            el.bg(palette.surface_2).border_color(palette.border_strong)
                         })
                         .when(!is_selected, |el| {
-                            el.bg(palette.surface).border_color(palette.border_subtle)
+                            el.bg(gpui::transparent_black())
+                                .border_color(gpui::transparent_black())
+                                .hover(move |s| s.bg(palette.hover))
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.confirm_index(idx, cx);
                         }))
                         .child(
                             v_flex()
+                                .w_full()
+                                .min_w_0()
                                 .gap(px(4.))
                                 .child(
                                     h_flex()
+                                        .w_full()
+                                        .min_w_0()
                                         .items_center()
                                         .justify_between()
-                                        .gap_2()
+                                        .gap(px(8.))
                                         .child(
                                             h_flex()
+                                                .flex_1()
                                                 .items_center()
-                                                .gap_2()
+                                                .gap(px(8.))
                                                 .min_w_0()
-                                                .child(lucide_icon(
+                                                .child(div().flex_shrink_0().child(lucide_icon(
                                                     icon_for_remote_kind(hit.kind.as_str()),
                                                     px(ICON_ROW),
                                                     palette.aqua,
-                                                ))
+                                                )))
+                                                .child(neutral_badge(hit.kind.clone(), palette))
                                                 .child(
                                                     div()
-                                                        .px(px(6.))
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .bg(palette.surface_3)
-                                                        .font_family(MONO_FONT)
-                                                        .text_size(px(10.5))
-                                                        .text_color(palette.aqua)
-                                                        .child(hit.kind.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .min_w_0()
+                                                        .text_size(px(Metrics::TYPE_UI))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
                                                         .text_color(palette.fg)
                                                         .truncate()
                                                         .child(title),
@@ -717,7 +731,9 @@ impl Render for CommandSearch {
                                         .when(!meta_line.trim().is_empty(), |el| {
                                             el.child(
                                                 div()
-                                                    .text_xs()
+                                                    .min_w_0()
+                                                    .max_w(px(220.))
+                                                    .text_size(px(Metrics::TYPE_META))
                                                     .text_color(palette.fg_muted)
                                                     .truncate()
                                                     .child(meta_line),
@@ -727,7 +743,8 @@ impl Render for CommandSearch {
                                 .when(!snippet.trim().is_empty(), |el| {
                                     el.child(
                                         div()
-                                            .text_xs()
+                                            .min_w_0()
+                                            .text_size(px(Metrics::TYPE_DESC))
                                             .text_color(palette.fg_muted)
                                             .truncate()
                                             .child(snippet),
@@ -748,45 +765,46 @@ impl Render for CommandSearch {
                 div()
                     .id(("command-search-local", global_idx))
                     .w_full()
+                    .min_w_0()
                     .px(px(10.))
                     .py(px(8.))
-                    .rounded(px(6.))
+                    .rounded(px(Metrics::RADIUS_SM))
                     .border_1()
                     .cursor_pointer()
                     .when(is_selected, |el| {
-                        el.bg(palette.surface_elevated).border_color(palette.accent)
+                        el.bg(palette.surface_2).border_color(palette.border_strong)
                     })
                     .when(!is_selected, |el| {
-                        el.bg(palette.surface).border_color(palette.border_subtle)
+                        el.bg(gpui::transparent_black())
+                            .border_color(gpui::transparent_black())
+                            .hover(move |s| s.bg(palette.hover))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.confirm_index(global_idx, cx);
                     }))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .justify_between()
-                            .gap_2()
+                            .gap(px(8.))
                             .child(
                                 h_flex()
+                                    .flex_1()
                                     .items_center()
-                                    .gap_2()
+                                    .gap(px(8.))
                                     .min_w_0()
-                                    .child(lucide_icon(item.icon, px(ICON_ROW), palette.accent))
+                                    .child(div().flex_shrink_0().child(lucide_icon(
+                                        item.icon,
+                                        px(ICON_ROW),
+                                        palette.accent,
+                                    )))
+                                    .child(neutral_badge(item.kind_label, palette))
                                     .child(
                                         div()
-                                            .px(px(6.))
-                                            .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(palette.surface_3)
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(10.5))
-                                            .text_color(palette.fg_muted)
-                                            .child(item.kind_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
+                                            .min_w_0()
+                                            .text_size(px(Metrics::TYPE_UI))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(palette.fg)
                                             .truncate()
@@ -796,8 +814,10 @@ impl Render for CommandSearch {
                             .when(!item.subtitle.trim().is_empty(), |el| {
                                 el.child(
                                     div()
+                                        .min_w_0()
+                                        .max_w(px(220.))
                                         .font_family(MONO_FONT)
-                                        .text_size(px(11.))
+                                        .text_size(px(Metrics::TYPE_META))
                                         .text_color(palette.fg_subtle)
                                         .truncate()
                                         .child(item.subtitle.clone()),
@@ -816,31 +836,36 @@ impl Render for CommandSearch {
             None
         };
 
+        let group_label = |label: &'static str, pad_top: f32| {
+            div()
+                .px(px(6.))
+                .pt(px(pad_top))
+                .pb(px(2.))
+                .text_size(px(Metrics::TYPE_META))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(palette.fg_subtle)
+                .child(label)
+        };
+
         let mut results_container = v_flex()
             .id("command-search-results")
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll_handle)
-            .p(px(10.))
-            .gap(px(6.));
+            .p(px(8.))
+            .gap(px(2.));
         if query_empty {
             if self.kind == SearchKind::Default {
                 results_container = results_container
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .text_size(px(10.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.fg_subtle)
-                            .child("QUICK JUMP"),
-                    )
+                    .child(group_label("Quick jump", 2.))
                     .children(local_rows);
             } else {
                 results_container = results_container.child(
                     div()
                         .p(px(12.))
-                        .text_sm()
+                        .text_size(px(Metrics::TYPE_UI))
                         .text_color(palette.fg_muted)
                         .child(format!("Type to search {}...", self.kind.label())),
                 );
@@ -848,52 +873,29 @@ impl Render for CommandSearch {
         } else if self.loading {
             if !local_rows.is_empty() {
                 results_container = results_container
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .text_size(px(10.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.fg_subtle)
-                            .child("LOCAL QUICK JUMPS"),
-                    )
+                    .child(group_label("Local quick jumps", 2.))
                     .children(local_rows);
             }
             results_container = results_container.child(
                 div()
                     .p(px(10.))
-                    .text_xs()
+                    .text_size(px(Metrics::TYPE_DESC))
                     .text_color(palette.fg_muted)
                     .child("Searching knowledge base..."),
             );
         } else if let Some(err) = self.error.clone() {
             if !local_rows.is_empty() {
                 results_container = results_container
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .text_size(px(10.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.fg_subtle)
-                            .child("LOCAL QUICK JUMPS"),
-                    )
+                    .child(group_label("Local quick jumps", 2.))
                     .children(local_rows);
             }
-            results_container = results_container.child(
-                div()
-                    .p(px(12.))
-                    .rounded(px(6.))
-                    .bg(palette.danger_bg)
-                    .border_1()
-                    .border_color(palette.danger_border)
-                    .text_sm()
-                    .text_color(palette.danger)
-                    .child(err),
-            );
+            results_container =
+                results_container.child(error_panel("command-search-error", err, palette, None));
         } else if remote_rows.is_empty() && local_rows.is_empty() {
             results_container = results_container.child(
                 div()
                     .p(px(12.))
-                    .text_sm()
+                    .text_size(px(Metrics::TYPE_UI))
                     .text_color(palette.fg_muted)
                     .child("No matching records found."),
             );
@@ -901,18 +903,12 @@ impl Render for CommandSearch {
             results_container = results_container.children(remote_rows);
             if !local_rows.is_empty() {
                 results_container = results_container
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .pt(px(4.))
-                            .text_size(px(10.5))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.fg_subtle)
-                            .child("LOCAL QUICK JUMPS"),
-                    )
+                    .child(group_label("Local quick jumps", 6.))
                     .children(local_rows);
             }
         }
+
+        let view_close = cx.entity();
 
         div()
             .id("command-search-overlay")
@@ -930,60 +926,73 @@ impl Render for CommandSearch {
             .on_action(cx.listener(|this, _: &ConfirmSelection, _, cx| {
                 this.confirm_or_run_search(cx);
             }))
-            .w(px(720.))
+            .w_full()
+            .max_w(px(720.))
             .max_h(px(560.))
             .bg(palette.surface)
             .border_1()
             .border_color(palette.border_strong)
-            .rounded(px(8.))
+            .rounded(px(Metrics::RADIUS_XL))
             .shadow_lg()
             .overflow_hidden()
             .flex()
             .flex_col()
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .px(px(12.))
                     .py(px(10.))
                     .gap(px(8.))
                     .border_b_1()
                     .border_color(palette.border)
                     .items_center()
-                    .child(lucide_icon(
+                    .child(div().flex_shrink_0().child(lucide_icon(
                         IconName::Search,
                         px(ICON_ROW),
                         palette.fg_muted,
-                    ))
+                    )))
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .child(Input::new(&self.query_input).appearance(false)),
                     )
-                    .child(
-                        Button::new("command-search-close")
-                            .ghost()
-                            .xsmall()
-                            .icon(lucide_icon(IconName::X, px(ICON_ROW), palette.fg_muted))
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(CommandSearchEvent::Close);
-                            })),
-                    ),
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: "command-search-close".into(),
+                            label: None,
+                            icon: Some(IconName::X),
+                            variant: ActionVariant::Ghost,
+                            size: ActionSize::Row,
+                            disabled: false,
+                            tooltip: Some("Close (Esc)".into()),
+                            palette,
+                        },
+                        move |_window, cx| {
+                            view_close.update(cx, |_, cx| cx.emit(CommandSearchEvent::Close));
+                        },
+                    )),
             )
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
                     .px(px(12.))
                     .py(px(8.))
-                    .gap_1()
+                    .gap(px(8.))
                     .border_b_1()
                     .border_color(palette.border)
                     .bg(palette.surface_2)
                     .items_center()
                     .justify_between()
-                    .child(h_flex().gap_1().children(tabs))
+                    .child(kind_tabs)
                     .when_some(timing_label, |el, text| {
                         el.child(
                             div()
-                                .font_family(MONO_FONT)
-                                .text_size(px(11.))
+                                .flex_shrink_0()
+                                .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_muted)
                                 .child(text),
                         )
@@ -992,21 +1001,20 @@ impl Render for CommandSearch {
             .child(results_container)
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .px(px(12.))
-                    .py(px(6.))
+                    .py(px(8.))
                     .border_t_1()
                     .border_color(palette.border)
                     .bg(palette.surface_2)
+                    .items_center()
                     .justify_between()
-                    .text_xs()
+                    .gap(px(8.))
+                    .text_size(px(Metrics::TYPE_META))
                     .text_color(palette.fg_subtle)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child("↑↓ navigate · ↵ open · Esc close"),
-                    )
-                    .child(div().font_family(MONO_FONT).text_size(px(10.5)).child("⌘K")),
+                    .child("↑↓ navigate · ↵ open · Esc close")
+                    .child(keycap("⌘K", palette)),
             )
     }
 }

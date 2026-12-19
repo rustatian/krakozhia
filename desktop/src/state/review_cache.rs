@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 
-use gpui_component::diff::DiffFile;
+use crate::ui::code_diff::DiffDocument;
 
 const DEFAULT_CACHE_CAPACITY: usize = 32;
 
@@ -118,7 +118,7 @@ impl ReviewFileCacheKey {
 /// Cached diff and raw text payload stored in `ReviewFileCache`.
 #[derive(Clone)]
 pub struct CachedFileEntry {
-    pub diff: Option<DiffFile>,
+    pub diff: Option<DiffDocument>,
     pub hunk_count: usize,
     pub omitted_reason: String,
     pub before_content: String,
@@ -203,13 +203,17 @@ mod tests {
     use super::*;
 
     fn sample_entry(path: &str, before: &str, after: &str) -> CachedFileEntry {
-        let patch = format!(
-            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{before}\n+{after}\n"
-        );
+        use crate::ui::code_diff::DiffFileStatus;
+
         CachedFileEntry {
-            diff: DiffFile::parse(&patch)
-                .ok()
-                .and_then(|mut files| files.pop()),
+            diff: Some(DiffDocument::from_snapshots(
+                path,
+                None,
+                DiffFileStatus::Modified,
+                "rust",
+                before,
+                after,
+            )),
             hunk_count: 1,
             omitted_reason: String::new(),
             before_content: before.to_string(),

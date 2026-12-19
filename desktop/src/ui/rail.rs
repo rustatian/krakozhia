@@ -9,14 +9,13 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
-use crate::api::ConnectionState;
 use crate::assets::{ICON_MICRO, ICON_NAV, KRAKOZHIA_MARK_PATH, lucide_icon};
 use crate::pb;
-use crate::state::{AppRoute, NavSection, WorkspaceState, WorkspaceStreamStatus};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::state::{AppRoute, NavSection, WorkspaceState};
+use crate::theme::{MONO_FONT, ThemePalette};
 
-const RAIL_WIDTH_EXPANDED: f32 = 232.0;
-const RAIL_WIDTH_COLLAPSED: f32 = 52.0;
+use super::kit::{Metrics, keycap};
+
 const MAX_ACTIVE_REVIEWS_QUICK_JUMP: usize = 5;
 
 #[derive(Clone, Copy)]
@@ -134,7 +133,7 @@ struct NavBadge {
 fn nav_badge(
     section: NavSection,
     workspace: &WorkspaceState,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
 ) -> Option<NavBadge> {
     match section {
         NavSection::Reviews => {
@@ -189,39 +188,20 @@ fn nav_badge(
     }
 }
 
-fn stream_dot_color(
-    connection_state: &ConnectionState,
-    stream_status: &WorkspaceStreamStatus,
-    palette: GruvboxPalette,
-) -> Hsla {
-    match (connection_state, stream_status) {
-        (ConnectionState::Failed(_), _) | (_, WorkspaceStreamStatus::Failed { .. }) => {
-            palette.danger
-        }
-        (ConnectionState::Reconnecting { .. }, _)
-        | (_, WorkspaceStreamStatus::Reconnecting { .. })
-        | (ConnectionState::Connecting, _)
-        | (_, WorkspaceStreamStatus::Connecting) => palette.warn,
-        (_, WorkspaceStreamStatus::Live { .. }) => palette.ok,
-        (ConnectionState::Connected(_), _) => palette.info,
-        _ => palette.fg_subtle,
-    }
-}
-
 /// Callback invoked when the user activates a sidebar navigation route.
 pub type NavigateHandler = Rc<dyn Fn(AppRoute, &mut Window, &mut App)>;
 /// Callback invoked when the user toggles a sidebar state flag.
 pub type ToggleHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Input state for rendering the Linear/OpenCode-style collapsible sidebar.
+/// Input state for rendering the Hex / OpenCode collapsible sidebar.
 pub struct RailProps<'a> {
     pub active_section: NavSection,
     pub active_route: &'a AppRoute,
     pub collapsed: bool,
     pub active_reviews_expanded: bool,
     pub workspace: &'a WorkspaceState,
-    pub connection_state: &'a ConnectionState,
-    pub palette: GruvboxPalette,
+    pub health_footer: AnyElement,
+    pub palette: ThemePalette,
 }
 
 /// Interactive callbacks owned by `render_rail`.
@@ -231,25 +211,20 @@ pub struct RailHandlers {
     pub on_toggle_active_reviews: ToggleHandler,
 }
 
-/// Renders the grouped collapsible sidebar with live stream counts and active reviews quick-jump.
+/// Renders the borderless deep-canvas collapsible sidebar with live counts, quick-jump reviews, and health footer.
 pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
     let palette = props.palette;
     let collapsed = props.collapsed;
     let rail_width = if collapsed {
-        px(RAIL_WIDTH_COLLAPSED)
+        px(Metrics::SIDEBAR_COLLAPSED_W)
     } else {
-        px(RAIL_WIDTH_EXPANDED)
+        px(Metrics::SIDEBAR_W)
     };
     let toggle_icon = if collapsed {
         IconName::PanelLeftOpen
     } else {
         IconName::PanelLeftClose
     };
-    let dot_color = stream_dot_color(
-        props.connection_state,
-        &props.workspace.stream_status,
-        palette,
-    );
 
     let attention_reviews = if collapsed {
         Vec::new()
@@ -272,7 +247,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
             if visible_quick_jumps.iter().any(|s| &s.review.id == id)
     );
 
-    let mut groups_el = v_flex().gap(px(12.));
+    let mut groups_el = v_flex().gap(px(14.));
     for group in NAV_GROUPS {
         let mut group_box = v_flex().gap(px(2.)).when(!collapsed, |el| {
             el.child(
@@ -299,27 +274,21 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
             let row = div()
                 .id(entry.id)
                 .debug_selector(|| entry.id.to_string())
-                .h(px(30.))
+                .h(px(Metrics::NAV_H))
                 .w_full()
                 .px(px(8.))
-                .rounded(px(6.))
+                .rounded(px(Metrics::RADIUS_MD))
                 .cursor_pointer()
-                .border_1()
-                .border_color(if is_active {
-                    palette.border
-                } else {
-                    gpui::transparent_black()
-                })
                 .bg(if is_active {
-                    palette.surface_elevated
+                    palette.surface_2
                 } else {
                     gpui::transparent_black()
                 })
                 .hover(|s| {
                     if is_active {
-                        s.bg(palette.surface_elevated)
-                    } else {
                         s.bg(palette.surface_2)
+                    } else {
+                        s.bg(palette.hover)
                     }
                 })
                 .tooltip(move |window, cx| Tooltip::new(entry.label).build(window, cx))
@@ -341,7 +310,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                                 .when(!collapsed, |el| {
                                     el.child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(Metrics::TYPE_UI))
                                             .font_weight(if is_active {
                                                 gpui::FontWeight::MEDIUM
                                             } else {
@@ -361,9 +330,10 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                             el.when_some(badge, |el, badge| {
                                 el.child(
                                     div()
-                                        .px(px(6.))
+                                        .flex_shrink_0()
+                                        .px(px(5.))
                                         .py(px(1.))
-                                        .rounded(px(999.))
+                                        .rounded(px(Metrics::RADIUS_SM))
                                         .bg(badge.bg)
                                         .font_family(MONO_FONT)
                                         .text_size(px(10.5))
@@ -394,9 +364,9 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                 .id("rail-active-reviews-toggle")
                 .h(px(24.))
                 .px(px(8.))
-                .rounded(px(4.))
+                .rounded(px(Metrics::RADIUS_SM))
                 .cursor_pointer()
-                .hover(|s| s.bg(palette.surface_2))
+                .hover(|s| s.bg(palette.hover))
                 .on_click(move |_, window, cx| on_toggle_reviews(window, cx))
                 .child(
                     h_flex()
@@ -450,18 +420,18 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                     .id(gpui::SharedString::from(format!("rail-quick-review:{id}")))
                     .h(px(26.))
                     .px(px(8.))
-                    .rounded(px(5.))
+                    .rounded(px(Metrics::RADIUS_MD))
                     .cursor_pointer()
                     .bg(if is_current {
-                        palette.surface_elevated
+                        palette.surface_2
                     } else {
                         gpui::transparent_black()
                     })
                     .hover(|s| {
                         if is_current {
-                            s.bg(palette.surface_elevated)
-                        } else {
                             s.bg(palette.surface_2)
+                        } else {
+                            s.bg(palette.hover)
                         }
                     })
                     .on_click(move |_, window, cx| {
@@ -494,7 +464,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(Metrics::TYPE_DESC))
                                             .text_color(if is_current {
                                                 palette.fg
                                             } else {
@@ -507,6 +477,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                             .when(summary.open_comment_count > 0, |el| {
                                 el.child(
                                     div()
+                                        .flex_shrink_0()
                                         .font_family(MONO_FONT)
                                         .text_size(px(10.))
                                         .text_color(palette.warn)
@@ -524,11 +495,11 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
         .w(rail_width)
         .h_full()
         .flex_shrink_0()
-        .bg(palette.surface)
-        .border_r_1()
-        .border_color(palette.border)
+        .bg(palette.bg_deep)
         .justify_between()
-        .p(px(8.))
+        .px(px(8.))
+        .pt(px(4.))
+        .pb(px(8.))
         .gap(px(8.))
         .child(
             v_flex()
@@ -537,8 +508,8 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                 .gap(px(12.))
                 .child(
                     h_flex()
-                        .h(px(34.))
-                        .px(px(6.))
+                        .h(px(30.))
+                        .px(px(8.))
                         .items_center()
                         .justify_between()
                         .child(
@@ -549,20 +520,17 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                                 .child(
                                     svg()
                                         .path(KRAKOZHIA_MARK_PATH)
-                                        .size(px(19.))
-                                        .text_color(palette.accent)
+                                        .size(px(18.))
+                                        .text_color(palette.fg)
                                         .flex_shrink_0(),
                                 )
                                 .when(!collapsed, |el| {
                                     el.child(
                                         div()
-                                            .text_sm()
+                                            .text_size(px(Metrics::TYPE_UI))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(palette.fg)
                                             .child("Krakozhia"),
-                                    )
-                                    .child(
-                                        div().w(px(6.)).h(px(6.)).rounded(px(999.)).bg(dot_color),
                                     )
                                 }),
                         ),
@@ -573,6 +541,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .overflow_x_hidden()
                         .gap(px(14.))
                         .child(groups_el)
                         .when(show_quick_jump, |el| {
@@ -587,52 +556,52 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                 ),
         )
         .child(
-            div()
-                .id("rail-toggle-collapse")
-                .h(px(28.))
-                .w_full()
-                .px(px(8.))
-                .pt(px(2.))
+            v_flex()
+                .flex_shrink_0()
+                .pt(px(6.))
                 .border_t_1()
                 .border_color(palette.border_subtle)
-                .rounded(px(6.))
-                .cursor_pointer()
-                .hover(|s| s.bg(palette.surface_2))
-                .tooltip(|window, cx| Tooltip::new("Toggle sidebar (Cmd+B or [)").build(window, cx))
-                .on_click(move |_, window, cx| on_toggle_collapse(window, cx))
+                .gap(px(2.))
+                .child(props.health_footer)
                 .child(
-                    h_flex()
-                        .size_full()
-                        .items_center()
-                        .when(collapsed, |el| el.justify_center())
-                        .when(!collapsed, |el| el.justify_between())
+                    div()
+                        .id("rail-toggle-collapse")
+                        .h(px(Metrics::BTN_H))
+                        .w_full()
+                        .px(px(8.))
+                        .rounded(px(Metrics::RADIUS_MD))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Toggle sidebar (Cmd+B or [)").build(window, cx)
+                        })
+                        .on_click(move |_, window, cx| on_toggle_collapse(window, cx))
                         .child(
                             h_flex()
+                                .size_full()
                                 .items_center()
-                                .gap(px(8.))
-                                .child(lucide_icon(toggle_icon, px(ICON_NAV), palette.fg_muted))
-                                .when(!collapsed, |el| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.fg_muted)
-                                            .child("Collapse"),
-                                    )
-                                }),
-                        )
-                        .when(!collapsed, |el| {
-                            el.child(
-                                div()
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(palette.surface_2)
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(10.))
-                                    .text_color(palette.fg_subtle)
-                                    .child("["),
-                            )
-                        }),
+                                .when(collapsed, |el| el.justify_center())
+                                .when(!collapsed, |el| el.justify_between())
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(lucide_icon(
+                                            toggle_icon,
+                                            px(ICON_NAV),
+                                            palette.fg_muted,
+                                        ))
+                                        .when(!collapsed, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(Metrics::TYPE_DESC))
+                                                    .text_color(palette.fg_muted)
+                                                    .child("Collapse"),
+                                            )
+                                        }),
+                                )
+                                .when(!collapsed, |el| el.child(keycap("[", palette))),
+                        ),
                 ),
         )
         .into_any_element()

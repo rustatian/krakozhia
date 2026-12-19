@@ -1,22 +1,27 @@
 use std::path::{Path, PathBuf};
 
-use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
     Styled as _, Subscription, Task, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::notification::NotificationType;
-use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit_assets::IconName;
 
 use crate::api::{ConnectionConfig, GrpcClient, ServerMeta, normalize_grpc_url};
+use crate::assets::{ICON_ROW, lucide_icon};
 use crate::state::{
     DesktopSettings, cli_config_candidates, delete_api_token, import_cli_config_from_paths,
     keychain_service_url, write_api_token,
 };
-use crate::theme::{GruvboxPalette, ThemePreference};
+use crate::theme::{MONO_FONT, ThemePalette, ThemePreference, ToneStyle};
 
+use super::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
+    error_panel, grouped_card, pane_header, section_header, segmented_control, setting_row,
+    tone_badge,
+};
 use super::push_toast;
 
 /// Intents and connection lifecycle notifications emitted from `SettingsView` to `AppShell`.
@@ -367,231 +372,279 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let settings_path_display = self.settings_path_display.clone();
         let active_theme = self.active_theme;
         let busy = self.is_busy();
         let testing = self.op == ConnectionOp::TestingAndSaving;
         let clearing = self.op == ConnectionOp::ClearingToken;
 
-        struct BannerStyle {
-            bg: gpui::Hsla,
-            border: gpui::Hsla,
-            fg: gpui::Hsla,
-            text: String,
-        }
+        let status_banner = self.last_status.as_ref().map(|status| match status {
+            Ok(msg) => h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(Metrics::RADIUS_MD))
+                .border_1()
+                .border_color(palette.ok_border)
+                .bg(palette.ok_bg)
+                .child(lucide_icon(IconName::CircleCheck, px(ICON_ROW), palette.ok))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(Metrics::TYPE_DESC))
+                        .text_color(palette.ok)
+                        .child(msg.clone()),
+                )
+                .into_any_element(),
+            Err(msg) => error_panel("settings-status-error", msg.clone(), palette, None),
+        });
 
-        let status_banner = self.last_status.as_ref().map(|status| {
-            let banner = match status {
-                Ok(msg) => BannerStyle {
+        let token_badge = tone_badge(
+            if self.has_saved_token {
+                "Keychain token saved"
+            } else {
+                "Token missing"
+            },
+            if self.has_saved_token {
+                ToneStyle {
                     bg: palette.ok_bg,
                     border: palette.ok_border,
                     fg: palette.ok,
-                    text: msg.clone(),
-                },
-                Err(msg) => BannerStyle {
-                    bg: palette.danger_bg,
-                    border: palette.danger_border,
-                    fg: palette.danger,
-                    text: msg.clone(),
-                },
-            };
-            div()
-                .p(px(10.))
-                .rounded(px(7.))
-                .border_1()
-                .border_color(banner.border)
-                .bg(banner.bg)
-                .text_sm()
-                .text_color(banner.fg)
-                .child(banner.text)
-        });
+                }
+            } else {
+                ToneStyle {
+                    bg: palette.warn_bg,
+                    border: palette.warn_border,
+                    fg: palette.warn,
+                }
+            },
+        );
 
-        let theme_buttons = [
+        let view_save = cx.entity();
+        let view_import = cx.entity();
+        let view_clear = cx.entity();
+
+        let mut connection_rows = vec![
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .px(px(16.))
+                .py(px(12.))
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(Metrics::TYPE_UI))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(palette.fg)
+                        .child("gRPC endpoint URL"),
+                )
+                .child(Input::new(&self.grpc_url_input).disabled(busy))
+                .into_any_element(),
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .px(px(16.))
+                .py(px(12.))
+                .gap(px(6.))
+                .child(
+                    v_flex()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(Metrics::TYPE_UI))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(palette.fg)
+                                .child("API bearer token"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.fg_muted)
+                                .child("Tokens stay in macOS Keychain; only non-secret settings save to disk."),
+                        ),
+                )
+                .child(Input::new(&self.token_input).disabled(busy))
+                .into_any_element(),
+        ];
+
+        if let Some(banner) = status_banner {
+            connection_rows.push(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .child(banner)
+                    .into_any_element(),
+            );
+        }
+
+        connection_rows.push(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .px(px(16.))
+                .py(px(12.))
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(action_button(
+                            ActionButtonSpec {
+                                id: "settings-test-save".into(),
+                                label: Some(
+                                    if testing { "Testing..." } else { "Test & save" }.into(),
+                                ),
+                                icon: Some(IconName::Check),
+                                variant: ActionVariant::Primary,
+                                size: ActionSize::Standard,
+                                disabled: busy,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |window, cx| {
+                                view_save.update(cx, |this, cx| this.test_and_save(window, cx));
+                            },
+                        ))
+                        .child(action_button(
+                            ActionButtonSpec {
+                                id: "settings-import-cli".into(),
+                                label: Some("Import from CLI config".into()),
+                                icon: Some(IconName::Download),
+                                variant: ActionVariant::Secondary,
+                                size: ActionSize::Standard,
+                                disabled: busy,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |window, cx| {
+                                view_import.update(cx, |this, cx| this.import_from_cli(window, cx));
+                            },
+                        )),
+                )
+                .child(action_button(
+                    ActionButtonSpec {
+                        id: "settings-clear-token".into(),
+                        label: Some(
+                            if clearing {
+                                "Clearing..."
+                            } else {
+                                "Clear token"
+                            }
+                            .into(),
+                        ),
+                        icon: Some(IconName::Trash),
+                        variant: ActionVariant::Danger,
+                        size: ActionSize::Standard,
+                        disabled: busy,
+                        tooltip: None,
+                        palette,
+                    },
+                    move |window, cx| {
+                        view_clear.update(cx, |this, cx| this.clear_token(window, cx));
+                    },
+                ))
+                .into_any_element(),
+        );
+
+        let theme_prefs = [
             ThemePreference::Dark,
             ThemePreference::Light,
             ThemePreference::System,
-        ]
-        .into_iter()
-        .map(|pref| {
-            let selected = pref == active_theme;
-            let button = Button::new(("theme-pref", pref as usize))
-                .small()
-                .label(pref.label())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.request_theme(pref, cx);
-                }));
-            if selected {
-                button.primary()
-            } else {
-                button.outline()
-            }
-        });
+        ];
+        let selected_theme_idx = theme_prefs
+            .iter()
+            .position(|&p| p == active_theme)
+            .unwrap_or(2);
+        let view_theme = cx.entity();
+        let theme_control = segmented_control(
+            "settings-theme-pref",
+            theme_prefs
+                .into_iter()
+                .map(|pref| SegmentOption::new(pref.label()))
+                .collect(),
+            selected_theme_idx,
+            palette,
+            move |idx, _window, cx| {
+                if let Some(&pref) = theme_prefs.get(idx) {
+                    view_theme.update(cx, |this, cx| this.request_theme(pref, cx));
+                }
+            },
+        );
+
+        let appearance_rows = vec![
+            setting_row(
+                "Theme",
+                Some("Follows macOS appearance or forces OpenCode Light or Dark".into()),
+                theme_control,
+                palette,
+            ),
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .px(px(16.))
+                .py(px(12.))
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(Metrics::TYPE_DESC))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(palette.fg_muted)
+                        .child("Settings file"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(MONO_FONT)
+                        .text_size(px(Metrics::TYPE_DESC))
+                        .text_color(palette.fg_subtle)
+                        .child(settings_path_display),
+                )
+                .into_any_element(),
+        ];
 
         v_flex()
             .w_full()
+            .min_w_0()
             .max_w(px(820.))
-            .gap(px(18.))
+            .gap(px(Metrics::SECTION_GAP))
+            .child(pane_header(
+                "Settings",
+                Some("Server connection, Keychain credentials, and appearance".into()),
+                None,
+                None,
+                palette,
+            ))
             .child(
                 v_flex()
-                    .p(px(18.))
-                    .rounded(px(10.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .gap(px(14.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                v_flex()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.fg)
-                                            .child("gRPC Server Connection"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.fg_muted)
-                                            .child("Tokens stay in macOS Keychain; only non-secret settings save to disk."),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px(px(8.))
-                                    .py(px(2.))
-                                    .rounded(px(999.))
-                                    .border_1()
-                                    .border_color(if self.has_saved_token {
-                                        palette.ok_border
-                                    } else {
-                                        palette.warn_border
-                                    })
-                                    .bg(if self.has_saved_token {
-                                        palette.ok_bg
-                                    } else {
-                                        palette.warn_bg
-                                    })
-                                    .text_xs()
-                                    .text_color(if self.has_saved_token {
-                                        palette.ok
-                                    } else {
-                                        palette.warn
-                                    })
-                                    .child(if self.has_saved_token {
-                                        "Keychain token saved"
-                                    } else {
-                                        "Token missing"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(palette.fg_muted)
-                                    .child("gRPC Endpoint URL"),
-                            )
-                            .child(Input::new(&self.grpc_url_input).disabled(busy)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(palette.fg_muted)
-                                    .child("API Bearer Token"),
-                            )
-                            .child(Input::new(&self.token_input).disabled(busy)),
-                    )
-                    .when_some(status_banner, |el, banner| el.child(banner))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("settings-test-save")
-                                            .primary()
-                                            .small()
-                                            .disabled(busy)
-                                            .loading(testing)
-                                            .label("Test & Save")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.test_and_save(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("settings-import-cli")
-                                            .outline()
-                                            .small()
-                                            .disabled(busy)
-                                            .label("Import from CLI config")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.import_from_cli(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                Button::new("settings-clear-token")
-                                    .danger()
-                                    .small()
-                                    .disabled(busy)
-                                    .loading(clearing)
-                                    .label("Clear Token")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.clear_token(window, cx);
-                                    })),
-                            ),
-                    ),
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(Metrics::LABEL_GAP))
+                    .child(section_header(
+                        "gRPC server connection",
+                        Some(token_badge.into_any_element()),
+                        palette,
+                    ))
+                    .child(grouped_card(connection_rows, palette)),
             )
             .child(
                 v_flex()
-                    .p(px(18.))
-                    .rounded(px(10.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.fg)
-                            .child("Appearance"),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(palette.fg_muted)
-                                    .child("Gruvbox Medium theme preset"),
-                            )
-                            .child(h_flex().gap_2().children(theme_buttons)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.fg_subtle)
-                            .child(format!("Settings file: {settings_path_display}")),
-                    ),
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(Metrics::LABEL_GAP))
+                    .child(section_header("Appearance", None, palette))
+                    .child(grouped_card(appearance_rows, palette)),
             )
     }
 }

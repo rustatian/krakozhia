@@ -6,13 +6,13 @@ use gpui::{
     AnyElement, App, Bounds, InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder,
     Point, SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{Sizable as _, h_flex, v_flex};
+use gpui_component::{h_flex, v_flex};
 
 use crate::api::{ReviewDiagram, ReviewDiagramEdge, ReviewDiagramNode};
-use crate::theme::{GruvboxPalette, MONO_FONT, ToneStyle};
-
-use super::badges::tone_pill;
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
+use crate::ui::kit::{
+    Metrics, SegmentOption, neutral_badge, segmented_control, surface_card, tone_badge,
+};
 
 const PAD_X: f32 = 28.0;
 const PAD_Y: f32 = 24.0;
@@ -28,7 +28,7 @@ pub type DiagramJumpHandler = Rc<dyn Fn(String, i32, &mut Window, &mut App)>;
 /// Callback invoked when the user switches a structured diagram between Preview and Code.
 pub type DiagramToggleCodeHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
-/// Gruvbox semantic diagram node tone.
+/// OpenCode semantic diagram node tone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagramTone {
     Cream,
@@ -41,7 +41,7 @@ pub enum DiagramTone {
 }
 
 impl DiagramTone {
-    fn style(self, palette: GruvboxPalette) -> ToneStyle {
+    fn style(self, palette: ThemePalette) -> ToneStyle {
         match self {
             Self::Cream => palette.diagram_cream,
             Self::Yellow => palette.diagram_yellow,
@@ -706,7 +706,7 @@ pub fn render_structured_diagram_mermaid_code(diagram: &ReviewDiagram) -> String
 fn paint_diagram_edges(
     bounds: Bounds<gpui::Pixels>,
     layout: &DiagramLayout,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     window: &mut Window,
 ) {
     let ox = bounds.origin.x;
@@ -778,7 +778,7 @@ pub struct ReviewDiagramProps<'a> {
     pub fallback_mermaid: &'a str,
     pub show_code: bool,
     pub inherited_from_revision: Option<i32>,
-    pub palette: GruvboxPalette,
+    pub palette: ThemePalette,
     pub on_toggle_code: DiagramToggleCodeHandler,
     pub on_jump: DiagramJumpHandler,
 }
@@ -802,75 +802,59 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
         diagram.title.clone()
     };
 
-    let preview_btn = Button::new(SharedString::from(format!("{id_prefix}-mode-preview")))
-        .xsmall()
-        .label("Preview")
-        .on_click({
-            let toggle = Rc::clone(&on_toggle_code);
-            move |_, window, cx| toggle(false, window, cx)
-        });
-    let code_btn = Button::new(SharedString::from(format!("{id_prefix}-mode-code")))
-        .xsmall()
-        .label("Code")
-        .on_click(move |_, window, cx| on_toggle_code(true, window, cx));
+    let mode_toggle = segmented_control(
+        format!("{id_prefix}-mode"),
+        vec![SegmentOption::new("Preview"), SegmentOption::new("Code")],
+        usize::from(show_code),
+        palette,
+        move |idx, window, cx| on_toggle_code(idx == 1, window, cx),
+    );
 
-    let preview_btn = if !show_code {
-        preview_btn.primary()
-    } else {
-        preview_btn.ghost()
-    };
-    let code_btn = if show_code {
-        code_btn.primary()
-    } else {
-        code_btn.ghost()
-    };
-
-    let mut card = v_flex()
-        .p(px(14.))
-        .rounded(px(10.))
-        .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
-        .gap(px(10.))
-        .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .child(
-                    v_flex()
-                        .gap(px(2.))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(palette.fg)
-                                        .child(title),
-                                )
-                                .when_some(inherited_from_revision, |el, from_rev| {
-                                    el.child(tone_pill(
-                                        format!("Inherited from r{from_rev}"),
-                                        palette.info_bg,
-                                        palette.info_border,
-                                        palette.info,
-                                    ))
-                                }),
-                        )
-                        .when(!diagram.subtitle.trim().is_empty(), |el| {
-                            el.child(
+    let mut body = v_flex().w_full().min_w_0().p(px(14.)).gap(px(10.)).child(
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(palette.fg_muted)
-                                    .child(diagram.subtitle.clone()),
+                                    .min_w_0()
+                                    .text_size(px(Metrics::TYPE_BODY))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.fg)
+                                    .child(title),
                             )
-                        }),
-                )
-                .child(h_flex().gap_1().child(preview_btn).child(code_btn)),
-        );
+                            .when_some(inherited_from_revision, |el, from_rev| {
+                                el.child(tone_badge(
+                                    format!("Inherited from r{from_rev}"),
+                                    palette.info_tone(),
+                                ))
+                            }),
+                    )
+                    .when(!diagram.subtitle.trim().is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.fg_muted)
+                                .child(diagram.subtitle.clone()),
+                        )
+                    }),
+            )
+            .child(mode_toggle),
+    );
 
     if show_code {
         let code_source = if !fallback_mermaid.trim().is_empty() {
@@ -878,19 +862,23 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
         } else {
             render_structured_diagram_mermaid_code(diagram)
         };
-        card = card.child(
+        body = body.child(
             div()
+                .id(SharedString::from(format!("{id_prefix}-code-scroll")))
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
                 .p(px(12.))
-                .rounded(px(6.))
+                .rounded(px(Metrics::RADIUS_MD))
                 .bg(palette.surface_2)
                 .border_1()
-                .border_color(palette.border)
+                .border_color(palette.border_subtle)
                 .font_family(MONO_FONT)
-                .text_xs()
+                .text_size(px(Metrics::TYPE_DESC))
                 .text_color(palette.fg)
                 .child(code_source),
         );
-        return card.into_any_element();
+        return surface_card(palette).child(body).into_any_element();
     }
 
     let layout = build_diagram_layout(diagram);
@@ -906,6 +894,7 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
     .w(px(layout.width))
     .h(px(layout.height));
 
+    let node_id_prefix: SharedString = format!("{id_prefix}-node").into();
     let node_elements = layout.nodes.iter().enumerate().map(|(idx, node)| {
         let tone = node.tone.style(palette);
         let jump_path = node.ref_path.clone();
@@ -913,9 +902,8 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
         let has_jump = !jump_path.is_empty();
         let on_jump = Rc::clone(&on_jump);
 
-        let node_id_prefix: SharedString = format!("{id_prefix}-node").into();
         div()
-            .id((node_id_prefix, idx))
+            .id((node_id_prefix.clone(), idx))
             .absolute()
             .left(px(node.x))
             .top(px(node.y))
@@ -923,7 +911,7 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
             .h(px(node.h))
             .px(px(12.))
             .py(px(8.))
-            .rounded(px(8.))
+            .rounded(px(Metrics::RADIUS_LG))
             .bg(tone.bg)
             .border_1()
             .border_color(tone.border)
@@ -932,13 +920,15 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
             .justify_center()
             .gap(px(2.))
             .when(has_jump, |el| {
-                el.cursor_pointer().on_click(move |_, window, cx| {
-                    on_jump(jump_path.clone(), jump_line, window, cx)
-                })
+                el.cursor_pointer()
+                    .hover(move |s| s.border_color(palette.border_strong))
+                    .on_click(move |_, window, cx| {
+                        on_jump(jump_path.clone(), jump_line, window, cx)
+                    })
             })
             .children(node.title_rows.iter().map(|row| {
                 div()
-                    .text_xs()
+                    .text_size(px(Metrics::TYPE_DESC))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(tone.fg)
                     .truncate()
@@ -946,7 +936,7 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
             }))
             .children(node.sub_rows.iter().map(|row| {
                 div()
-                    .text_xs()
+                    .text_size(px(Metrics::TYPE_META))
                     .text_color(palette.fg_muted)
                     .truncate()
                     .child(row.clone())
@@ -971,11 +961,11 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
                     div()
                         .px(px(5.))
                         .py(px(1.))
-                        .rounded(px(4.))
+                        .rounded(px(Metrics::RADIUS_SM))
                         .bg(palette.surface)
                         .border_1()
                         .border_color(palette.border)
-                        .text_xs()
+                        .text_size(px(Metrics::TYPE_META))
                         .text_color(palette.fg_muted)
                         .truncate()
                         .child(text),
@@ -983,12 +973,13 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
         )
     });
 
-    card = card.child(
+    body = body.child(
         div()
             .id(SharedString::from(format!("{id_prefix}-scroll")))
             .w_full()
+            .min_w_0()
             .overflow_x_scroll()
-            .rounded(px(8.))
+            .rounded(px(Metrics::RADIUS_LG))
             .bg(palette.bg)
             .border_1()
             .border_color(palette.border)
@@ -1010,21 +1001,19 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
             } else {
                 format!("{} -> {} ({})", edge.from, edge.to, edge.label.trim())
             };
-            div()
-                .px(px(8.))
-                .py(px(2.))
-                .rounded(px(999.))
-                .bg(palette.surface_2)
-                .border_1()
-                .border_color(palette.border)
-                .text_xs()
-                .text_color(palette.fg_muted)
-                .child(label)
+            neutral_badge(label, palette)
         });
-        card = card.child(h_flex().gap(px(6.)).flex_wrap().children(chips));
+        body = body.child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(6.))
+                .flex_wrap()
+                .children(chips),
+        );
     }
 
-    card.into_any_element()
+    surface_card(palette).child(body).into_any_element()
 }
 
 #[cfg(test)]
