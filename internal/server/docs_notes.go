@@ -117,6 +117,11 @@ func (s *Server) DeleteDocument(ctx context.Context, id string) error {
 		AffectsJobs:     true,
 		AffectsStats:    true,
 		AffectsProjects: true,
+		Activity: &eventbus.Activity{
+			Topic:  eventbus.TopicDocument,
+			Action: "deleted",
+			Title:  deletedID,
+		},
 	})
 	return nil
 }
@@ -225,6 +230,12 @@ func (s *Server) SaveNote(ctx context.Context, req api.SaveNoteRequest) error {
 		WakeJobs:        true,
 		AffectsStats:    true,
 		AffectsProjects: true,
+		Activity: &eventbus.Activity{
+			Topic:  eventbus.TopicNote,
+			Action: "saved",
+			Title:  cmp.Or(strings.TrimSpace(req.Name), req.ID),
+			Detail: req.NoteType,
+		},
 	})
 	return nil
 }
@@ -247,6 +258,11 @@ func (s *Server) SyncNotes(ctx context.Context, req api.SyncNotesRequest) api.Sy
 			WakeJobs:        true,
 			AffectsStats:    true,
 			AffectsProjects: true,
+			Activity: &eventbus.Activity{
+				Topic:  eventbus.TopicNote,
+				Action: "synced",
+				Title:  fmt.Sprintf("%d notes synced", res.Written),
+			},
 		})
 	}
 	if len(req.DeleteIDs) > 0 {
@@ -261,6 +277,11 @@ func (s *Server) SyncNotes(ctx context.Context, req api.SyncNotesRequest) api.Sy
 				AffectsJobs:     true,
 				AffectsStats:    true,
 				AffectsProjects: true,
+				Activity: &eventbus.Activity{
+					Topic:  eventbus.TopicNote,
+					Action: "deleted",
+					Title:  fmt.Sprintf("%d notes deleted", res.Deleted),
+				},
 			})
 		}
 	}
