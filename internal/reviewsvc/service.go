@@ -1,4 +1,4 @@
-// Package reviewsvc implements the krakozhia code review, Temporal multi-agent audit, and live SSE service.
+// Package reviewsvc implements the krakozhia code review, Temporal multi-agent audit, and live event service.
 package reviewsvc
 
 import (
@@ -37,7 +37,7 @@ type Config struct {
 	EventBus     *eventbus.Bus
 }
 
-// Service manages code reviews, Temporal review audits, MCP review tools, and live review SSE streams.
+// Service manages code reviews, Temporal review audits, MCP review tools, and live review event streams.
 type Service struct {
 	store        *store.Store
 	branchSyncer BranchFetcher
@@ -53,7 +53,7 @@ type Service struct {
 	bgWG     sync.WaitGroup
 }
 
-// New constructs a review Service with its SSE event hub and background task lifecycle.
+// New constructs a review Service with its event hub and background task lifecycle.
 func New(cfg Config) *Service {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	hub := newReviewEventHub()
@@ -62,7 +62,7 @@ func New(cfg Config) *Service {
 		store:        cfg.Store,
 		branchSyncer: cfg.BranchSyncer,
 		auditWF:      cfg.AuditWF,
-		publicURL:    strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		publicURL:    httpx.NormalizePublicURL(cfg.PublicURL),
 		hub:          hub,
 		bus:          cfg.EventBus,
 		bgCtx:        bgCtx,

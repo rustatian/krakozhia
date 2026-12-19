@@ -28,7 +28,7 @@ type TutorialEvent struct {
 	TutorialSummary   *store.TutorialSummary `json:"-"`
 }
 
-// TutorialSummaryResponse extends store.TutorialSummary with its clickable browser URL.
+// TutorialSummaryResponse extends store.TutorialSummary with its clickable URL.
 type TutorialSummaryResponse struct {
 	URL string `json:"url"`
 	store.TutorialSummary

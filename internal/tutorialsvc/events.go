@@ -37,15 +37,6 @@ type WatchGlobalOptions struct {
 	StaleAfterSeconds int
 }
 
-type tutorialWatchHooks struct {
-	onInitial func(WatchTutorialInitialState) error
-	onEvent   func(api.TutorialEvent) error
-}
-
-type tutorialGlobalWatchHooks struct {
-	onEvent func(api.TutorialEvent) error
-}
-
 func tutorialRequestedEvent(t *store.Tutorial) api.TutorialEvent {
 	return api.TutorialEvent{
 		Event:         "tutorial.requested",
@@ -74,17 +65,19 @@ func (s *Service) WatchTutorial(
 	if s.store == nil {
 		return httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
-	hooks := tutorialWatchHooks{
-		onInitial: emitInitial,
-		onEvent:   emitEvent,
-	}
 	if !opts.IsWatcher {
-		return s.watchTutorialViewerStream(ctx, tutorialID, hooks)
+		return s.watchTutorialViewerStream(ctx, tutorialID, emitInitial, emitEvent)
 	}
-	return s.watchTutorialWatcherStream(ctx, tutorialID, opts.AfterComment, hooks)
+	return s.watchTutorialWatcherStream(ctx, tutorialID, opts.AfterComment, emitInitial, emitEvent)
 }
 
-func (s *Service) watchTutorialWatcherStream(ctx context.Context, tutorialID string, afterComment int64, hooks tutorialWatchHooks) error {
+func (s *Service) watchTutorialWatcherStream(
+	ctx context.Context,
+	tutorialID string,
+	afterComment int64,
+	emitInitial func(WatchTutorialInitialState) error,
+	emitEvent func(api.TutorialEvent) error,
+) error {
 	// Subscribe before reading Postgres so concurrent comments cannot slip between query and stream attach.
 	sub, initialPresence := s.hub.subscribeTutorial(tutorialID, true)
 	if sub == nil {
@@ -101,8 +94,8 @@ func (s *Service) watchTutorialWatcherStream(ctx context.Context, tutorialID str
 		return err
 	}
 
-	if hooks.onInitial != nil {
-		if err := hooks.onInitial(WatchTutorialInitialState{
+	if emitInitial != nil {
+		if err := emitInitial(WatchTutorialInitialState{
 			TutorialID:        tutorialID,
 			Status:            tutStatus,
 			WorkerStatus:      initialPresence.WorkerStatus,
@@ -121,8 +114,8 @@ func (s *Service) watchTutorialWatcherStream(ctx context.Context, tutorialID str
 		if c.ParentID != nil {
 			evType = "comment.replied"
 		}
-		if hooks.onEvent != nil {
-			if err := hooks.onEvent(api.TutorialEvent{
+		if emitEvent != nil {
+			if err := emitEvent(api.TutorialEvent{
 				Event:        evType,
 				TutorialID:   tutorialID,
 				StepIndex:    new(c.StepIndex),
@@ -152,8 +145,8 @@ func (s *Service) watchTutorialWatcherStream(ctx context.Context, tutorialID str
 			if ev.AfterComment == 0 && lastCursor > 0 {
 				ev.AfterComment = lastCursor
 			}
-			if hooks.onEvent != nil {
-				if err := hooks.onEvent(ev); err != nil {
+			if emitEvent != nil {
+				if err := emitEvent(ev); err != nil {
 					return err
 				}
 			}
@@ -164,7 +157,12 @@ func (s *Service) watchTutorialWatcherStream(ctx context.Context, tutorialID str
 	}
 }
 
-func (s *Service) watchTutorialViewerStream(ctx context.Context, tutorialID string, hooks tutorialWatchHooks) error {
+func (s *Service) watchTutorialViewerStream(
+	ctx context.Context,
+	tutorialID string,
+	emitInitial func(WatchTutorialInitialState) error,
+	emitEvent func(api.TutorialEvent) error,
+) error {
 	// Subscribe before reading Postgres so concurrent worker presence updates are not missed.
 	sub, initialPresence := s.hub.subscribeTutorial(tutorialID, false)
 	if sub == nil {
@@ -177,8 +175,8 @@ func (s *Service) watchTutorialViewerStream(ctx context.Context, tutorialID stri
 		return err
 	}
 
-	if hooks.onInitial != nil {
-		if err := hooks.onInitial(WatchTutorialInitialState{
+	if emitInitial != nil {
+		if err := emitInitial(WatchTutorialInitialState{
 			TutorialID:        tutorialID,
 			Status:            tutStatus,
 			WorkerStatus:      initialPresence.WorkerStatus,
@@ -196,8 +194,8 @@ func (s *Service) watchTutorialViewerStream(ctx context.Context, tutorialID stri
 		case <-s.hub.done:
 			return nil
 		case ev := <-sub.ch:
-			if hooks.onEvent != nil {
-				if err := hooks.onEvent(ev); err != nil {
+			if emitEvent != nil {
+				if err := emitEvent(ev); err != nil {
 					return err
 				}
 			}
@@ -227,12 +225,15 @@ func (s *Service) WatchGlobal(
 	if s.store == nil {
 		return httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
-	return s.watchGlobalStream(ctx, opts.AfterComment, time.Duration(staleSec)*time.Second, tutorialGlobalWatchHooks{
-		onEvent: emitEvent,
-	})
+	return s.watchGlobalStream(ctx, opts.AfterComment, time.Duration(staleSec)*time.Second, emitEvent)
 }
 
-func (s *Service) watchGlobalStream(ctx context.Context, afterComment int64, staleAfter time.Duration, hooks tutorialGlobalWatchHooks) error {
+func (s *Service) watchGlobalStream(
+	ctx context.Context,
+	afterComment int64,
+	staleAfter time.Duration,
+	emitEvent func(api.TutorialEvent) error,
+) error {
 	sub := s.hub.subscribeGlobalWorker()
 	if sub == nil {
 		return nil
@@ -249,11 +250,11 @@ func (s *Service) watchGlobalStream(ctx context.Context, afterComment int64, sta
 	}
 
 	emitPending := func(rows []store.Tutorial) error {
-		if hooks.onEvent == nil {
+		if emitEvent == nil {
 			return nil
 		}
 		for i := range rows {
-			if err := hooks.onEvent(tutorialRequestedEvent(&rows[i])); err != nil {
+			if err := emitEvent(tutorialRequestedEvent(&rows[i])); err != nil {
 				return err
 			}
 		}
@@ -271,8 +272,8 @@ func (s *Service) watchGlobalStream(ctx context.Context, afterComment int64, sta
 		if c.ParentID != nil {
 			evType = "comment.replied"
 		}
-		if hooks.onEvent != nil {
-			if err := hooks.onEvent(api.TutorialEvent{
+		if emitEvent != nil {
+			if err := emitEvent(api.TutorialEvent{
 				Event:        evType,
 				TutorialID:   c.TutorialID,
 				StepIndex:    new(c.StepIndex),
@@ -305,8 +306,8 @@ func (s *Service) watchGlobalStream(ctx context.Context, afterComment int64, sta
 			if ev.AfterComment == 0 && lastCursor > 0 {
 				ev.AfterComment = lastCursor
 			}
-			if hooks.onEvent != nil {
-				if err := hooks.onEvent(ev); err != nil {
+			if emitEvent != nil {
+				if err := emitEvent(ev); err != nil {
 					return err
 				}
 			}

@@ -9,6 +9,31 @@ import (
 	"github.com/rustatian/krakozhia/internal/httpx"
 )
 
+func TestNormalizePublicURL(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "empty", raw: "", want: ""},
+		{name: "whitespace", raw: "   ", want: ""},
+		{name: "krakozhia_scheme_preserved", raw: "krakozhia://", want: "krakozhia://"},
+		{name: "krakozhia_scheme_case_trimmed", raw: "  KRAKOZHIA:// ", want: "krakozhia://"},
+		{name: "https_trailing_slash_trimmed", raw: "https://pub.example.com/", want: "https://pub.example.com"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := httpx.NormalizePublicURL(tc.raw); got != tc.want {
+				t.Fatalf("NormalizePublicURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestEntityURL(t *testing.T) {
 	t.Parallel()
 
@@ -59,22 +84,14 @@ func TestEntityURL(t *testing.T) {
 	}
 }
 
-func TestStatusErrorsAndWriteJSON(t *testing.T) {
+func TestDomainErrorsAndWriteJSON(t *testing.T) {
 	t.Parallel()
 
-	statusCases := []struct {
-		err        httpx.StatusError
-		wantStatus int
-		wantMsg    string
-	}{
-		{err: httpx.BadRequestError{Msg: "bad input"}, wantStatus: http.StatusBadRequest, wantMsg: "bad input"},
-		{err: httpx.PayloadTooLargeError{Msg: "too large"}, wantStatus: http.StatusRequestEntityTooLarge, wantMsg: "too large"},
-		{err: httpx.ServiceUnavailableError{Msg: "down"}, wantStatus: http.StatusServiceUnavailable, wantMsg: "down"},
+	if got := (httpx.BadRequestError{Msg: "bad input"}).Error(); got != "bad input" {
+		t.Fatalf("BadRequestError.Error() = %q", got)
 	}
-	for _, tc := range statusCases {
-		if tc.err.HTTPStatus() != tc.wantStatus || tc.err.Error() != tc.wantMsg {
-			t.Fatalf("StatusError = (%d, %q), want (%d, %q)", tc.err.HTTPStatus(), tc.err.Error(), tc.wantStatus, tc.wantMsg)
-		}
+	if got := (httpx.ServiceUnavailableError{Msg: "down"}).Error(); got != "down" {
+		t.Fatalf("ServiceUnavailableError.Error() = %q", got)
 	}
 
 	rec := httptest.NewRecorder()

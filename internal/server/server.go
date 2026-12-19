@@ -1,4 +1,4 @@
-// Package server exposes the krakozhia HTTP REST API and Streamable HTTP MCP server.
+// Package server exposes the krakozhia domain services, health/metrics endpoints, and Streamable HTTP MCP server.
 package server
 
 import (
@@ -46,7 +46,7 @@ type Config struct {
 	EventBus           *eventbus.Bus
 }
 
-// Server serves REST, MCP, and unified Web UI endpoints.
+// Server coordinates krakozhia domain services, health/metrics endpoints, and the Streamable HTTP MCP server.
 type Server struct {
 	store       *store.Store
 	inf         InferenceClient
@@ -75,7 +75,7 @@ func New(cfg Config) *Server {
 	if globalRules == nil {
 		globalRules = store.NewGlobalRuleCache()
 	}
-	publicURL := strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
+	publicURL := httpx.NormalizePublicURL(cfg.PublicURL)
 	bus := cfg.EventBus
 	if bus == nil {
 		bus = eventbus.New()
@@ -152,7 +152,7 @@ func (s *Server) publishBusEvent(ev eventbus.Event) {
 	}
 }
 
-// Close closes active long-lived SSE review and tutorial streams and drains background sync tasks on server shutdown.
+// Close closes active long-lived review and tutorial event streams and drains background sync tasks on server shutdown.
 func (s *Server) Close() {
 	if s == nil {
 		return

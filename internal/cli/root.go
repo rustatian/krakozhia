@@ -217,7 +217,9 @@ Required environment variables:
 Optional server and Vertex AI inference environment variables:
   KRAKOZHIA_LISTEN                      HTTP listen address (default ":8080")
   KRAKOZHIA_GRPC_LISTEN                 gRPC listen address (default ":9090")
-  KRAKOZHIA_PUBLIC_URL                  Optional canonical base URL for review and tutorial links (default "krakozhia://", or an http/https URL)
+  KRAKOZHIA_GRPC_TLS_CERT               Optional PEM TLS certificate file for :9090 gRPC (hot-reloaded on renewal)
+  KRAKOZHIA_GRPC_TLS_KEY                Optional PEM TLS private key file for :9090 gRPC (hot-reloaded on renewal)
+  KRAKOZHIA_PUBLIC_URL                  Canonical base URL for review and tutorial links (default "krakozhia://"; also accepts http or https URLs)
   KRAKOZHIA_VERTEX_PROJECT              GCP project ID for Vertex AI inference and Discovery Engine reranking (omit to run without inference)
   KRAKOZHIA_VERTEX_LOCATION             Vertex AI location (default "global")
   KRAKOZHIA_INFERENCE_TIMEOUT           Inference request timeout (default "60s")

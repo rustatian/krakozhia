@@ -552,11 +552,6 @@ func TestGRPCErrorMapping(t *testing.T) {
 			wantCode: codes.InvalidArgument,
 		},
 		{
-			name:     "httpx PayloadTooLargeError maps to ResourceExhausted",
-			err:      httpx.PayloadTooLargeError{Msg: "too large"},
-			wantCode: codes.ResourceExhausted,
-		},
-		{
 			name:     "httpx ServiceUnavailableError maps to Unavailable",
 			err:      httpx.ServiceUnavailableError{Msg: "offline"},
 			wantCode: codes.Unavailable,

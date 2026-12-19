@@ -321,6 +321,106 @@ func TestBearerAuth(t *testing.T) {
 	}
 }
 
+func TestRemovedHTTPRoutesReturnNotFound(t *testing.T) {
+	t.Parallel()
+
+	srv := server.New(server.Config{
+		Inference: &fakeInference{},
+		Token:     "test-token",
+		Version:   "test",
+	})
+	t.Cleanup(srv.Close)
+	h := srv.Handler()
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+	}{
+		{name: "root_webui", method: http.MethodGet, path: "/"},
+		{name: "reviews_page", method: http.MethodGet, path: "/reviews"},
+		{name: "tutorials_page", method: http.MethodGet, path: "/tutorials"},
+		{name: "legacy_rest_search", method: http.MethodPost, path: "/api/v1/search"},
+		{name: "legacy_rest_reviews", method: http.MethodGet, path: "/api/v1/reviews"},
+		{name: "legacy_htmx_jobs", method: http.MethodGet, path: "/ui/htmx/jobs"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(tc.method, tc.path, http.NoBody)
+			req.Header.Set("Authorization", "Bearer test-token")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("%s %s status = %d, want 404", tc.method, tc.path, rec.Code)
+			}
+		})
+	}
+}
+
+func TestPublicURLPreservedThroughConstructors(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		cfgPublicURL string
+		wantPublic   string
+		wantReview   string
+		wantTutorial string
+	}{
+		{
+			name:         "empty_defaults_to_krakozhia_scheme",
+			cfgPublicURL: "",
+			wantPublic:   "",
+			wantReview:   "krakozhia://reviews/rev_1",
+			wantTutorial: "krakozhia://tutorials/tut_1",
+		},
+		{
+			name:         "explicit_krakozhia_scheme_preserved",
+			cfgPublicURL: "krakozhia://",
+			wantPublic:   "krakozhia://",
+			wantReview:   "krakozhia://reviews/rev_1",
+			wantTutorial: "krakozhia://tutorials/tut_1",
+		},
+		{
+			name:         "uppercase_krakozhia_scheme_normalized",
+			cfgPublicURL: "  KRAKOZHIA:// ",
+			wantPublic:   "krakozhia://",
+			wantReview:   "krakozhia://reviews/rev_1",
+			wantTutorial: "krakozhia://tutorials/tut_1",
+		},
+		{
+			name:         "https_trailing_slash_trimmed",
+			cfgPublicURL: "https://kb.example.com/",
+			wantPublic:   "https://kb.example.com",
+			wantReview:   "https://kb.example.com/reviews/rev_1",
+			wantTutorial: "https://kb.example.com/tutorials/tut_1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := server.New(server.Config{
+				PublicURL: tc.cfgPublicURL,
+				Token:     "tok",
+				Version:   "test",
+			})
+			t.Cleanup(srv.Close)
+			if got := srv.PublicURL(); got != tc.wantPublic {
+				t.Fatalf("PublicURL() = %q, want %q", got, tc.wantPublic)
+			}
+			if got := srv.Reviews().ReviewURL("rev_1"); got != tc.wantReview {
+				t.Fatalf("ReviewURL() = %q, want %q", got, tc.wantReview)
+			}
+			if got := srv.Tutorials().TutorialURL("tut_1"); got != tc.wantTutorial {
+				t.Fatalf("TutorialURL() = %q, want %q", got, tc.wantTutorial)
+			}
+		})
+	}
+}
+
 func TestServerAndMCPIntegration(t *testing.T) {
 	ctx := t.Context()
 	st := openServerTestStore(t)

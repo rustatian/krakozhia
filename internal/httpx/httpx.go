@@ -1,4 +1,4 @@
-// Package httpx provides shared domain status errors, entity deep-link URL formatting, and HTTP JSON responses.
+// Package httpx provides shared domain errors, entity deep-link URL formatting, and HTTP JSON responses.
 package httpx
 
 import (
@@ -12,39 +12,35 @@ import (
 // DefaultPublicURL is the default desktop deep-link scheme for review and tutorial links.
 const DefaultPublicURL = "krakozhia://"
 
-// StatusError maps a domain error directly to an HTTP response status code.
-type StatusError interface {
-	error
-	HTTPStatus() int
-}
-
-// BadRequestError reports a client validation error (HTTP 400).
+// BadRequestError reports a client validation error.
 type BadRequestError struct {
 	Msg string
 }
 
-func (e BadRequestError) Error() string   { return e.Msg }
-func (e BadRequestError) HTTPStatus() int { return http.StatusBadRequest }
+func (e BadRequestError) Error() string { return e.Msg }
 
-// ServiceUnavailableError reports an unconfigured or unavailable backend dependency (HTTP 503).
+// ServiceUnavailableError reports an unconfigured or unavailable backend dependency.
 type ServiceUnavailableError struct {
 	Msg string
 }
 
-func (e ServiceUnavailableError) Error() string   { return e.Msg }
-func (e ServiceUnavailableError) HTTPStatus() int { return http.StatusServiceUnavailable }
+func (e ServiceUnavailableError) Error() string { return e.Msg }
 
-// PayloadTooLargeError reports a request body that exceeds configured size limits (HTTP 413).
-type PayloadTooLargeError struct {
-	Msg string
+// NormalizePublicURL trims whitespace and trailing slashes while preserving a scheme-only DefaultPublicURL base.
+func NormalizePublicURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.EqualFold(trimmed, DefaultPublicURL) {
+		return DefaultPublicURL
+	}
+	return strings.TrimRight(trimmed, "/")
 }
-
-func (e PayloadTooLargeError) Error() string   { return e.Msg }
-func (e PayloadTooLargeError) HTTPStatus() int { return http.StatusRequestEntityTooLarge }
 
 // EntityURL builds a clickable URL for an entity using publicURL or DefaultPublicURL without triple slashes.
 func EntityURL(publicURL, prefix, id string) string {
-	base := strings.TrimSpace(publicURL)
+	base := NormalizePublicURL(publicURL)
 	if base == "" {
 		base = DefaultPublicURL
 	}
@@ -52,7 +48,7 @@ func EntityURL(publicURL, prefix, id string) string {
 	if strings.HasSuffix(base, "://") {
 		return base + rel
 	}
-	return strings.TrimRight(base, "/") + "/" + rel
+	return base + "/" + rel
 }
 
 // WriteJSON writes a JSON response with status code and logs encoding errors.

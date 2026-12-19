@@ -48,9 +48,6 @@ func toGRPCErrorWithConflict(err error, conflictCode codes.Code) error {
 	if _, ok := errors.AsType[httpx.BadRequestError](err); ok {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
-	if _, ok := errors.AsType[httpx.PayloadTooLargeError](err); ok {
-		return status.Error(codes.ResourceExhausted, err.Error())
-	}
 	if _, ok := errors.AsType[httpx.ServiceUnavailableError](err); ok {
 		return status.Error(codes.Unavailable, err.Error())
 	}

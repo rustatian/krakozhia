@@ -171,7 +171,7 @@ cargo test --manifest-path desktop/Cargo.toml
 | `KRAKOZHIA_GRPC_LISTEN` | `:9090` | gRPC listen address |
 | `KRAKOZHIA_GRPC_TLS_CERT` | empty | Optional PEM TLS certificate file for `:9090` gRPC (hot-reloaded on renewal; requires `KRAKOZHIA_GRPC_TLS_KEY`) |
 | `KRAKOZHIA_GRPC_TLS_KEY` | empty | Optional PEM TLS private key file for `:9090` gRPC (hot-reloaded on renewal; requires `KRAKOZHIA_GRPC_TLS_CERT`) |
-| `KRAKOZHIA_PUBLIC_URL` | `krakozhia://` | Optional canonical base URL (default `krakozhia://`, or an `http`/`https` URL) used to build review and tutorial links returned by CLI and MCP |
+| `KRAKOZHIA_PUBLIC_URL` | `krakozhia://` | Canonical base URL for review and tutorial links (defaults to `krakozhia://`; also accepts `http` or `https` URLs) |
 | `KRAKOZHIA_VERTEX_PROJECT` | empty | GCP project ID for Vertex AI inference and Discovery Engine reranking (omit to run without inference) |
 | `KRAKOZHIA_VERTEX_LOCATION` | `global` | Vertex AI location for Gemini 4, `gemini-embedding-2`, and Discovery Engine Ranking |
 | `KRAKOZHIA_INFERENCE_TIMEOUT` | `60s` | Request timeout for Vertex AI and Discovery Engine calls |

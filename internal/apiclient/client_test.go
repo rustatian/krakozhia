@@ -254,8 +254,8 @@ func TestClientBaseURLDefaults(t *testing.T) {
 				t.Fatalf("New(%q): %v", tc.target, err)
 			}
 			defer func() { _ = c.Close() }()
-			if c.BaseURL() != tc.wantBase {
-				t.Fatalf("BaseURL() = %q, want %q", c.BaseURL(), tc.wantBase)
+			if c.baseURL != tc.wantBase {
+				t.Fatalf("baseURL = %q, want %q", c.baseURL, tc.wantBase)
 			}
 			if got := c.resolveURL(tc.resolveIn); got != tc.wantOut {
 				t.Fatalf("resolveURL(%q) = %q, want %q", tc.resolveIn, got, tc.wantOut)

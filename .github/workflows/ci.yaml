@@ -110,6 +110,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop -> target
+      - name: Ensure Metal toolchain
+        run: |
+          if ! xcrun --sdk macosx --find metal >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
       - run: cargo fmt --manifest-path desktop/Cargo.toml --check
       - run: cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path desktop/Cargo.toml

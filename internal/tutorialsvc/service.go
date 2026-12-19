@@ -1,4 +1,4 @@
-// Package tutorialsvc implements the krakozhia Learn the PR tutorial API, MCP tools, archive export, and live SSE service.
+// Package tutorialsvc implements the krakozhia Learn the PR tutorial service, MCP tools, archive export, and live event streams.
 package tutorialsvc
 
 import (
@@ -19,7 +19,7 @@ type Config struct {
 	EventBus  *eventbus.Bus
 }
 
-// Service manages tutorials, worker claims and heartbeats, MCP tutorial tools, and live tutorial SSE streams.
+// Service manages tutorials, worker claims and heartbeats, MCP tutorial tools, and live tutorial event streams.
 type Service struct {
 	store     *store.Store
 	publicURL string
@@ -27,19 +27,19 @@ type Service struct {
 	bus       *eventbus.Bus
 }
 
-// New constructs a tutorial Service with its SSE event hub.
+// New constructs a tutorial Service with its event hub.
 func New(cfg Config) *Service {
 	hub := newTutorialEventHub(cfg.Keepalive)
 	hub.bus = cfg.EventBus
 	return &Service{
 		store:     cfg.Store,
-		publicURL: strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		publicURL: httpx.NormalizePublicURL(cfg.PublicURL),
 		hub:       hub,
 		bus:       cfg.EventBus,
 	}
 }
 
-// Close closes all active tutorial SSE streams and stops hub timers.
+// Close closes all active tutorial event streams and stops hub timers.
 func (s *Service) Close() {
 	if s == nil {
 		return

@@ -363,6 +363,18 @@ func TestReviewURLDefaultDeepLink(t *testing.T) {
 	if out.URL != wantURL {
 		t.Fatalf("MCP URL = %q, want %q", out.URL, wantURL)
 	}
+
+	explicitSrv := server.New(server.Config{
+		Store:     s,
+		Inference: &fakeInference{},
+		Token:     "secret-token-123",
+		PublicURL: "krakozhia://",
+		Version:   "test",
+	})
+	t.Cleanup(explicitSrv.Close)
+	if got := explicitSrv.Reviews().ReviewURL(created.ReviewID); got != wantURL {
+		t.Fatalf("explicit krakozhia:// ReviewURL = %q, want %q", got, wantURL)
+	}
 }
 
 func TestServerReviewsLiveWatch(t *testing.T) {

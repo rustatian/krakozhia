@@ -139,10 +139,10 @@
   <!-- Consumer 3: Nearest-Neighbor Peer Linking in enrich_doc -->
   <rect x="568" y="404" width="484" height="152" rx="10" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.6"/>
   <path d="M 568 414 Q 568 404 578 404 L 1042 404 Q 1052 404 1052 414 L 1052 430 L 568 430 Z" fill="#fcf3e3"/>
-  <text x="582" y="421" class="sans card-title" fill="#8f5a0d">C. Automatic Edge Creation (enrich_doc + Gemma 4)</text>
+  <text x="582" y="421" class="sans card-title" fill="#8f5a0d">C. Automatic Edge Creation (enrich_doc + Gemini 4)</text>
   <text x="582" y="452" class="sans body">FindSimilarProjectDocuments picks top-12 nearest-neighbor peer docs</text>
   <text x="582" y="470" class="sans body">by pgvector chunk proximity (with recent-doc backfill when unembedded).</text>
-  <text x="582" y="492" class="mono" font-size="9.6" fill="#141918">Gemma 4 emits possible_supersedes + related_docs (&lt;=5) -&gt; record_links</text>
+  <text x="582" y="492" class="mono" font-size="9.6" fill="#141918">Gemini 4 emits possible_supersedes + related_docs (&lt;=5) -&gt; record_links</text>
   <text x="582" y="512" class="sans muted">Only peer IDs from the provided list pass validation (no hallucinated links).</text>
   <text x="582" y="534" class="sans muted">Same-project peer dates and summaries are included in the prompt.</text>
 
