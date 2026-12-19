@@ -3,11 +3,11 @@ use gpui_component::h_flex;
 
 use crate::api::{ReviewCommentThread, ReviewDetail, ReviewSummary, is_blocking_audit_status};
 use crate::pb;
-use crate::theme::GruvboxPalette;
+use crate::theme::ThemePalette;
 
 const FOCUSED_MODE_FILE_THRESHOLD: usize = 12;
 
-/// Styled pill label and Gruvbox color trio for review badges.
+/// Styled pill label and OpenCode color trio for review badges.
 #[derive(Debug, Clone, Copy)]
 pub struct BadgeColors {
     pub label: &'static str,
@@ -16,7 +16,7 @@ pub struct BadgeColors {
     pub fg: Hsla,
 }
 
-/// Renders a compact bordered status pill from explicit Gruvbox colors.
+/// Renders a compact bordered status pill from explicit OpenCode colors.
 pub fn tone_pill(label: impl Into<String>, bg: Hsla, border: Hsla, fg: Hsla) -> gpui::Div {
     h_flex()
         .items_center()
@@ -38,8 +38,8 @@ pub fn status_pill(label: impl Into<String>, colors: BadgeColors) -> gpui::Div {
     tone_pill(label, colors.bg, colors.border, colors.fg)
 }
 
-/// Returns badge label and Gruvbox colors for a `ReviewStatus`.
-pub fn review_status_style(status: pb::ReviewStatus, palette: GruvboxPalette) -> BadgeColors {
+/// Returns badge label and OpenCode colors for a `ReviewStatus`.
+pub fn review_status_style(status: pb::ReviewStatus, palette: ThemePalette) -> BadgeColors {
     match status {
         pb::ReviewStatus::Approved => BadgeColors {
             label: "approved",
@@ -75,7 +75,7 @@ pub fn review_status_style(status: pb::ReviewStatus, palette: GruvboxPalette) ->
 }
 
 /// Returns compact badge label and colors for a `FileChangeType`.
-pub fn file_change_style(change_type: pb::FileChangeType, palette: GruvboxPalette) -> BadgeColors {
+pub fn file_change_style(change_type: pb::FileChangeType, palette: ThemePalette) -> BadgeColors {
     match change_type {
         pb::FileChangeType::Added => BadgeColors {
             label: "A",
@@ -126,8 +126,8 @@ pub fn audit_status_label(status: pb::AuditStatus) -> &'static str {
     }
 }
 
-/// Returns badge label and Gruvbox colors for an `AuditStatus`.
-pub fn audit_status_style(status: pb::AuditStatus, palette: GruvboxPalette) -> BadgeColors {
+/// Returns badge label and OpenCode colors for an `AuditStatus`.
+pub fn audit_status_style(status: pb::AuditStatus, palette: ThemePalette) -> BadgeColors {
     let label = audit_status_label(status);
     match status {
         pb::AuditStatus::Queued => BadgeColors {
@@ -193,8 +193,8 @@ pub fn audit_status_style(status: pb::AuditStatus, palette: GruvboxPalette) -> B
     }
 }
 
-/// Returns badge label and Gruvbox colors for an `AuditRunStatus`.
-pub fn audit_run_status_style(status: pb::AuditRunStatus, palette: GruvboxPalette) -> BadgeColors {
+/// Returns badge label and OpenCode colors for an `AuditRunStatus`.
+pub fn audit_run_status_style(status: pb::AuditRunStatus, palette: ThemePalette) -> BadgeColors {
     match status {
         pb::AuditRunStatus::Queued => BadgeColors {
             label: "queued",
@@ -229,11 +229,8 @@ pub fn audit_run_status_style(status: pb::AuditRunStatus, palette: GruvboxPalett
     }
 }
 
-/// Returns badge label and Gruvbox colors for a `FindingSeverity`.
-pub fn finding_severity_style(
-    severity: pb::FindingSeverity,
-    palette: GruvboxPalette,
-) -> BadgeColors {
+/// Returns badge label and OpenCode colors for a `FindingSeverity`.
+pub fn finding_severity_style(severity: pb::FindingSeverity, palette: ThemePalette) -> BadgeColors {
     match severity {
         pb::FindingSeverity::Critical => BadgeColors {
             label: "critical",
@@ -279,11 +276,8 @@ pub fn finding_category_label(category: pb::FindingCategory) -> &'static str {
     }
 }
 
-/// Returns badge label and Gruvbox colors for a `FindingTriageStatus`.
-pub fn finding_triage_style(
-    status: pb::FindingTriageStatus,
-    palette: GruvboxPalette,
-) -> BadgeColors {
+/// Returns badge label and OpenCode colors for a `FindingTriageStatus`.
+pub fn finding_triage_style(status: pb::FindingTriageStatus, palette: ThemePalette) -> BadgeColors {
     match status {
         pb::FindingTriageStatus::Confirmed => BadgeColors {
             label: "confirmed",
@@ -312,8 +306,8 @@ pub fn finding_triage_style(
     }
 }
 
-/// Returns badge label and Gruvbox colors for a `FindingStance`.
-pub fn finding_stance_style(stance: pb::FindingStance, palette: GruvboxPalette) -> BadgeColors {
+/// Returns badge label and OpenCode colors for a `FindingStance`.
+pub fn finding_stance_style(stance: pb::FindingStance, palette: ThemePalette) -> BadgeColors {
     match stance {
         pb::FindingStance::Challenge => BadgeColors {
             label: "challenge",
@@ -360,8 +354,8 @@ pub fn finding_stance_style(stance: pb::FindingStance, palette: GruvboxPalette) 
     }
 }
 
-/// Returns badge label and Gruvbox colors for a `CommentStatus`.
-pub fn comment_status_style(status: pb::CommentStatus, palette: GruvboxPalette) -> BadgeColors {
+/// Returns badge label and OpenCode colors for a `CommentStatus`.
+pub fn comment_status_style(status: pb::CommentStatus, palette: ThemePalette) -> BadgeColors {
     match status {
         pb::CommentStatus::Resolved => BadgeColors {
             label: "resolved",

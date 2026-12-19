@@ -14,7 +14,7 @@ pub use inbox::{TutorialStatusFilter, TutorialsInboxEvent, TutorialsInboxView};
 use gpui_component::diff::DiffSide;
 
 use crate::pb;
-use crate::theme::{GruvboxPalette, ToneStyle};
+use crate::theme::{ThemePalette, ToneStyle};
 
 use super::review::badges::BadgeColors;
 
@@ -38,7 +38,7 @@ pub enum TutorialCodeMode {
 impl TutorialCodeMode {
     pub const ALL: [Self; 3] = [Self::Guided, Self::Diff, Self::Full];
 
-    /// Short human-readable label for toolbars and status bar metrics.
+    /// Short human-readable label for toolbars.
     pub fn label(self) -> &'static str {
         match self {
             Self::Guided => "Guided",
@@ -54,17 +54,6 @@ impl TutorialCodeMode {
     pub fn from_index(index: usize) -> Self {
         Self::ALL.get(index).copied().unwrap_or_default()
     }
-}
-
-/// Contextual tutorial progress and mode metrics for the bottom workspace `StatusBar`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TutorialBarMetrics {
-    pub project: String,
-    pub step_label: String,
-    pub completed_steps: usize,
-    pub total_steps: usize,
-    pub mode_label: &'static str,
-    pub build_mode: bool,
 }
 
 /// Events emitted from `TutorialDetailView` up to `AppShell`.
@@ -114,8 +103,8 @@ pub fn comment_author_label(author: pb::CommentAuthor) -> &'static str {
     }
 }
 
-/// Maps free-form semantic tone strings (`amber`, `blue`, `green`, etc.) to Gruvbox diagram tones.
-pub fn semantic_tone_style(tone: &str, palette: GruvboxPalette) -> ToneStyle {
+/// Maps free-form semantic tone strings (`amber`, `blue`, `green`, etc.) to OpenCode diagram tones.
+pub fn semantic_tone_style(tone: &str, palette: ThemePalette) -> ToneStyle {
     match tone.trim().to_ascii_lowercase().as_str() {
         "cream" => palette.diagram_cream,
         "yellow" | "amber" | "warn" => palette.diagram_yellow,
@@ -127,8 +116,8 @@ pub fn semantic_tone_style(tone: &str, palette: GruvboxPalette) -> ToneStyle {
     }
 }
 
-/// Returns compact badge label and Gruvbox colors for a `TutorialStatus`.
-pub fn tutorial_status_style(status: pb::TutorialStatus, palette: GruvboxPalette) -> BadgeColors {
+/// Returns compact badge label and OpenCode colors for a `TutorialStatus`.
+pub fn tutorial_status_style(status: pb::TutorialStatus, palette: ThemePalette) -> BadgeColors {
     match status {
         pb::TutorialStatus::Ready => BadgeColors {
             label: "ready",
@@ -163,10 +152,10 @@ pub fn tutorial_status_style(status: pb::TutorialStatus, palette: GruvboxPalette
     }
 }
 
-/// Returns compact badge label and Gruvbox colors for a `TutorialNoteCategory`.
+/// Returns compact badge label and OpenCode colors for a `TutorialNoteCategory`.
 pub fn note_category_style(
     category: pb::TutorialNoteCategory,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
 ) -> BadgeColors {
     match category {
         pb::TutorialNoteCategory::Why | pb::TutorialNoteCategory::Unspecified => BadgeColors {
@@ -196,8 +185,8 @@ pub fn note_category_style(
     }
 }
 
-/// Returns compact badge label and Gruvbox colors for a `TutorialCalloutKind`.
-pub fn callout_kind_style(kind: pb::TutorialCalloutKind, palette: GruvboxPalette) -> BadgeColors {
+/// Returns compact badge label and OpenCode colors for a `TutorialCalloutKind`.
+pub fn callout_kind_style(kind: pb::TutorialCalloutKind, palette: ThemePalette) -> BadgeColors {
     match kind {
         pb::TutorialCalloutKind::BreaksIfSkipped => BadgeColors {
             label: "BREAKS IF SKIPPED",
@@ -226,10 +215,10 @@ pub fn callout_kind_style(kind: pb::TutorialCalloutKind, palette: GruvboxPalette
     }
 }
 
-/// Returns compact label and Gruvbox colors for live tutorial worker presence.
+/// Returns compact label and OpenCode colors for live tutorial worker presence.
 pub fn worker_presence_style(
     status: pb::WorkerPresenceStatus,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
 ) -> BadgeColors {
     match status {
         pb::WorkerPresenceStatus::Online => BadgeColors {
@@ -296,7 +285,7 @@ mod tests {
         );
         assert_eq!(format_short_sha("abcdef123456"), "abcdef1");
 
-        let palette = GruvboxPalette::for_mode(ThemeMode::Dark);
+        let palette = ThemePalette::for_mode(ThemeMode::Dark);
         assert_eq!(
             tutorial_status_style(pb::TutorialStatus::Ready, palette).label,
             "ready"

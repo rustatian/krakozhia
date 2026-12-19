@@ -14,7 +14,7 @@ use gpui_kit_assets::IconName;
 
 use crate::api::{BuiltinSkillItem, GrpcClient, PromptTemplateItem, PromptsCatalog};
 use crate::assets::{ICON_MICRO, lucide_icon};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::review::badges::tone_pill;
 
 use super::{render_empty_section, render_error_banner, render_section_card};
@@ -222,7 +222,7 @@ impl PromptsView {
 
 impl gpui::Render for PromptsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let has_catalog = self.catalog.is_some();
 
         let header = h_flex()

@@ -13,7 +13,7 @@ use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 
 use crate::api::{ReviewDesignDoc, ReviewDetail, ReviewRevision};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 
 use super::badges::tone_pill;
 use super::detail::ReviewDetailView;
@@ -49,7 +49,7 @@ struct MarkdownSectionsOpts<'a> {
     id_prefix: &'a str,
     fallback_toc_title: &'static str,
     first_card_header: Option<InheritedHeader>,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
 }
 
 #[derive(Clone, Copy)]
@@ -251,7 +251,7 @@ impl ReviewDetailView {
             String::new()
         };
         window.open_dialog(cx, move |dialog, _, cx| {
-            let palette = GruvboxPalette::for_mode(cx.theme().mode);
+            let palette = ThemePalette::for_mode(cx.theme().mode);
             let mut body = v_flex().gap(px(10.));
             if !subtitle.is_empty() {
                 body = body.child(
@@ -295,7 +295,7 @@ impl ReviewDetailView {
     pub(super) fn render_overview_tab(
         &self,
         detail: &ReviewDetail,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.compare_revision > 0 {
@@ -817,11 +817,7 @@ impl ReviewDetailView {
         outer.into_any_element()
     }
 
-    fn render_compare_overview(
-        &self,
-        detail: &ReviewDetail,
-        palette: GruvboxPalette,
-    ) -> AnyElement {
+    fn render_compare_overview(&self, detail: &ReviewDetail, palette: ThemePalette) -> AnyElement {
         let mut container = v_flex().gap(px(12.)).child(
             div()
                 .p(px(12.))

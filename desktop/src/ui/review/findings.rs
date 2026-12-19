@@ -14,7 +14,7 @@ use crate::api::{
     is_terminal_audit_status, relative_time_label,
 };
 use crate::pb;
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 
 use super::badges::{
     finding_category_label, finding_severity_style, finding_stance_style, finding_triage_style,
@@ -30,7 +30,7 @@ struct FindingCardContext<'a> {
     review_archived: bool,
     fix_queue_active: bool,
     now: i64,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
 }
 
 fn finding_author_label(author: pb::FindingMessageAuthor, reviewer: &str) -> String {
@@ -52,7 +52,7 @@ impl ReviewDetailView {
     pub(super) fn render_findings_tab(
         &self,
         detail: &ReviewDetail,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(audit_detail) = self.revision_audit(detail) else {
@@ -755,7 +755,7 @@ impl ReviewDetailView {
         id_prefix: &str,
         source_revision: Option<i32>,
         refs: &[CodeReference],
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut row = h_flex().flex_wrap().gap(px(6.));

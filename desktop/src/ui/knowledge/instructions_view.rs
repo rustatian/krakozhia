@@ -21,7 +21,7 @@ use crate::api::{ApiError, GlobalInstructionsItem, GrpcClient, relative_time_lab
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::{WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 use crate::ui::review::badges::{now_unix_secs, tone_pill};
@@ -505,7 +505,7 @@ impl InstructionsView {
 
 impl gpui::Render for InstructionsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let can_edit = self.can_edit();
         let dirty = self.has_unsaved_edits(cx);

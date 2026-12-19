@@ -5,7 +5,7 @@ use gpui::{
 };
 use gpui_component::{Icon, Sizable as _, Size};
 
-use crate::theme::GruvboxPalette;
+use crate::theme::ThemePalette;
 
 /// Embedded asset path for the Krakozhia application mark SVG.
 pub const KRAKOZHIA_MARK_PATH: &str = "icons/krakozhia-mark.svg";
@@ -201,8 +201,8 @@ impl FileTypeIcon {
         }
     }
 
-    /// Returns the Gruvbox accent color paired with this file type.
-    pub fn color(self, palette: GruvboxPalette) -> Hsla {
+    /// Returns the OpenCode accent color paired with this file type.
+    pub fn color(self, palette: ThemePalette) -> Hsla {
         match self {
             Self::Rust | Self::Cargo => palette.orange,
             Self::Go | Self::Proto | Self::Shell => palette.aqua,
@@ -214,8 +214,8 @@ impl FileTypeIcon {
         }
     }
 
-    /// Renders this file-type SVG at the requested size and Gruvbox tint.
-    pub fn render(self, size: Pixels, palette: GruvboxPalette) -> AnyElement {
+    /// Renders this file-type SVG at the requested size and OpenCode tint.
+    pub fn render(self, size: Pixels, palette: ThemePalette) -> AnyElement {
         svg()
             .path(self.asset_path())
             .size(size)
@@ -310,7 +310,7 @@ mod tests {
             ("migrations/035_init.sql", FileTypeIcon::Sql),
             ("buf.yaml", FileTypeIcon::Yaml),
             ("config/settings.toml", FileTypeIcon::Toml),
-            ("desktop/assets/themes/gruvbox.json", FileTypeIcon::Json),
+            ("desktop/assets/themes/opencode.json", FileTypeIcon::Json),
             ("README.md", FileTypeIcon::Markdown),
             ("Dockerfile", FileTypeIcon::Docker),
             ("deploy/service.dockerfile", FileTypeIcon::Docker),

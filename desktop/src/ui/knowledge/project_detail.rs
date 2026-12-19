@@ -21,7 +21,7 @@ use crate::assets::{ICON_MICRO, ICON_ROW, lucide_icon};
 use crate::state::{
     AppRoute, WorkspaceProjectItem, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal,
 };
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::dashboard::{KpiCardSpec, kpi_card};
 use crate::ui::rail::NavigateHandler;
 use crate::ui::review::badges::{now_unix_secs, review_status_style, status_pill, tone_pill};
@@ -280,7 +280,7 @@ impl ProjectDetailView {
         &self,
         display_name: &str,
         subtitle: String,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         h_flex()
@@ -389,7 +389,7 @@ impl ProjectDetailView {
 
 impl gpui::Render for ProjectDetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let workspace = self
             .workspace_store
@@ -625,7 +625,7 @@ impl gpui::Render for ProjectDetailView {
 fn render_documents_card(
     docs: &[DocumentItem],
     now: i64,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: NavigateHandler,
 ) -> AnyElement {
     let body = if docs.is_empty() {
@@ -719,7 +719,7 @@ fn render_documents_card(
 fn render_notes_card(
     notes: &[NoteItem],
     now: i64,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: NavigateHandler,
 ) -> AnyElement {
     let body = if notes.is_empty() {
@@ -813,7 +813,7 @@ fn render_notes_card(
 fn render_benchmarks_card(
     benchmarks: &[BenchmarkItem],
     now: i64,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: NavigateHandler,
 ) -> AnyElement {
     let rows = v_flex()
@@ -912,7 +912,7 @@ fn render_benchmarks_card(
     )
 }
 
-fn render_repos_card(repos: &[GitHubRepoItem], palette: GruvboxPalette) -> AnyElement {
+fn render_repos_card(repos: &[GitHubRepoItem], palette: ThemePalette) -> AnyElement {
     let chips = h_flex()
         .flex_wrap()
         .gap(px(6.))
@@ -945,7 +945,7 @@ fn render_repos_card(repos: &[GitHubRepoItem], palette: GruvboxPalette) -> AnyEl
 fn render_github_items_card(
     items: &[GitHubItemRecord],
     now: i64,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
 ) -> AnyElement {
     let rows = v_flex()
         .gap(px(6.))
@@ -1037,7 +1037,7 @@ fn render_github_items_card(
 fn render_reviews_card(
     reviews: &[ReviewSummary],
     now: i64,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: NavigateHandler,
 ) -> AnyElement {
     let rows = v_flex()
@@ -1113,7 +1113,7 @@ fn render_reviews_card(
 fn render_tutorials_card(
     tutorials: &[TutorialSummaryItem],
     now: i64,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: NavigateHandler,
 ) -> AnyElement {
     let rows = v_flex()
@@ -1182,7 +1182,7 @@ fn render_tutorials_card(
     render_section_card("Tutorials", Some(tutorials.len()), None, palette, rows)
 }
 
-fn render_resources_card(resources: &[ResourceItem], palette: GruvboxPalette) -> AnyElement {
+fn render_resources_card(resources: &[ResourceItem], palette: ThemePalette) -> AnyElement {
     let rows = v_flex()
         .gap(px(6.))
         .children(resources.iter().enumerate().map(|(idx, res)| {
@@ -1235,7 +1235,7 @@ fn render_resources_card(resources: &[ResourceItem], palette: GruvboxPalette) ->
 fn render_jobs_card(
     jobs: &[EnrichmentJobItem],
     now: i64,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     on_navigate: NavigateHandler,
     on_open_queue: crate::ui::rail::ToggleHandler,
 ) -> AnyElement {

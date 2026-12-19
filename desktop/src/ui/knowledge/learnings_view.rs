@@ -30,7 +30,7 @@ use crate::pb;
 use crate::state::{
     AppRoute, WorkspaceLearningItem, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal,
 };
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 use crate::ui::review::badges::{now_unix_secs, status_pill, tone_pill};
@@ -1326,7 +1326,7 @@ fn ingest_ws_projects(state: &WorkspaceState, target: &mut BTreeSet<String>) -> 
 
 impl gpui::Render for LearningsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let candidate_count = self
             .workspace_store
@@ -1642,7 +1642,7 @@ impl LearningsView {
     fn render_save_warning_banner(
         &self,
         warn: &SaveWarningNotice,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         v_flex()
@@ -1703,7 +1703,7 @@ impl LearningsView {
             .into_any_element()
     }
 
-    fn render_active_panel(&self, palette: GruvboxPalette, cx: &Context<Self>) -> AnyElement {
+    fn render_active_panel(&self, palette: ThemePalette, cx: &Context<Self>) -> AnyElement {
         let is_merge = matches!(self.panel, ActiveLearningPanel::MergeDraft { .. });
         let props = match &self.panel {
             ActiveLearningPanel::Create {
@@ -2105,7 +2105,7 @@ impl LearningsView {
         idx: usize,
         item: &LearningItem,
         now: i64,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let st_style = learning_status_style(item.status, palette);

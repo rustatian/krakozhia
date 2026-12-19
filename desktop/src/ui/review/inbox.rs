@@ -21,7 +21,7 @@ use crate::api::{
 use crate::assets::{ICON_MICRO, ICON_ROW, lucide_icon};
 use crate::pb;
 use crate::state::{WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::push_toast;
 
 use super::badges::{
@@ -604,7 +604,7 @@ impl ReviewsInboxView {
 
 impl Render for ReviewsInboxView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let inbox_entity = cx.entity();
         let project_options = self.project_options();

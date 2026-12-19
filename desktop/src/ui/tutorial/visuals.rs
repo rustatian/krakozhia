@@ -13,7 +13,7 @@ use gpui_kit_assets::IconName;
 use crate::api::{TutorialComparisonCard, TutorialExplorer, TutorialVisual};
 use crate::assets::{ICON_MICRO, ICON_ROW, lucide_icon};
 use crate::pb;
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::review::badges::tone_pill;
 use crate::ui::review::{ReviewDiagramProps, render_review_diagram};
 
@@ -44,7 +44,7 @@ fn explorer_mode_meta(mode: pb::TutorialExplorerMode) -> ExplorerModeMeta {
     }
 }
 
-fn render_visual_header(title: &str, subtitle: &str, palette: GruvboxPalette) -> gpui::Div {
+fn render_visual_header(title: &str, subtitle: &str, palette: ThemePalette) -> gpui::Div {
     v_flex()
         .gap(px(2.))
         .when(!title.is_empty(), |el| {
@@ -66,7 +66,7 @@ fn render_visual_header(title: &str, subtitle: &str, palette: GruvboxPalette) ->
         })
 }
 
-fn render_comparison_card(card: &TutorialComparisonCard, palette: GruvboxPalette) -> gpui::Div {
+fn render_comparison_card(card: &TutorialComparisonCard, palette: ThemePalette) -> gpui::Div {
     let tone = semantic_tone_style(&card.tone, palette);
     let mut points = v_flex().gap(px(4.));
     for point in &card.points {
@@ -129,7 +129,7 @@ impl TutorialDetailView {
         visual_index: usize,
         visual: &TutorialVisual,
         explorer: &TutorialExplorer,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let key = ExplorerKey {
@@ -358,7 +358,7 @@ impl TutorialDetailView {
         &self,
         step_index: i32,
         visuals: &[TutorialVisual],
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Option<gpui::Div> {
         if visuals.is_empty() {

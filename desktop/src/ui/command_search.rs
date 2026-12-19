@@ -14,7 +14,7 @@ use gpui_kit_assets::IconName;
 use crate::api::{GrpcClient, SearchKind, SearchQuery, SearchResult, SearchResultItem};
 use crate::assets::{ICON_ROW, lucide_icon};
 use crate::state::{AppRoute, WorkspaceState, WorkspaceStoreGlobal};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 
 use super::actions::{
     CloseOverlay, ConfirmSelection, MoveSelectionDown, MoveSelectionUp, SEARCH_CONTEXT,
@@ -608,7 +608,7 @@ impl CommandSearch {
 
 impl Render for CommandSearch {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let state = self.visible_query_state(cx);
         let query_text = state.query;
         let query_empty = query_text.is_empty();

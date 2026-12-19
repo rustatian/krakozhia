@@ -351,11 +351,14 @@ fn shell_public_api_boot_theme_rail_and_deep_links(cx: &mut TestAppContext) {
         register_bundled_fonts(cx).expect("register OpenMono fonts");
         gpui_component::init(cx);
         bind_keys(cx);
-        apply_theme(ThemePreference::Dark, None, cx).expect("apply Gruvbox theme");
+        apply_theme(ThemePreference::Dark, None, cx).expect("apply OpenCode theme");
         cx.set_global(GrpcClient::new().expect("create GrpcClient global"));
     });
 
-    let settings = DesktopSettings::default();
+    let settings = DesktopSettings {
+        theme: ThemePreference::Dark,
+        ..DesktopSettings::default()
+    };
     let captured: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
     let captured_ref = Rc::clone(&captured);
     let sp = settings_path.clone();

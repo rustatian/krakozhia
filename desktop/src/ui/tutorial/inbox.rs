@@ -24,7 +24,7 @@ use crate::api::{
 use crate::assets::{ICON_MICRO, ICON_ROW, lucide_icon};
 use crate::pb;
 use crate::state::{WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal, WorkspaceTutorialItem};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::push_toast;
 use crate::ui::review::badges::{now_unix_secs, status_pill, tone_pill};
 
@@ -668,7 +668,7 @@ impl TutorialsInboxView {
     }
 }
 
-fn render_step_progress(completed: i32, total: i32, palette: GruvboxPalette) -> gpui::Div {
+fn render_step_progress(completed: i32, total: i32, palette: ThemePalette) -> gpui::Div {
     let pct = if total > 0 {
         (completed.clamp(0, total) as f32 / total as f32).clamp(0.0, 1.0)
     } else {
@@ -708,7 +708,7 @@ fn render_step_progress(completed: i32, total: i32, palette: GruvboxPalette) -> 
 
 impl Render for TutorialsInboxView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let inbox_entity = cx.entity();
         let project_options = self.project_options();

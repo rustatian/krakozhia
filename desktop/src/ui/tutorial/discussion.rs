@@ -14,7 +14,7 @@ use gpui_kit_assets::IconName;
 use crate::api::{CodeReference, TutorialCommentThread, TutorialNote, relative_time_label};
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::review::badges::{comment_status_style, now_unix_secs, status_pill, tone_pill};
 
 use super::detail::TutorialDetailView;
@@ -81,7 +81,7 @@ impl TutorialDetailView {
         id_prefix: &str,
         refs: &[CodeReference],
         step_hint: Option<i32>,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Option<gpui::Div> {
         if refs.is_empty() {
@@ -210,7 +210,7 @@ impl TutorialDetailView {
         &self,
         id_prefix: &str,
         note: &TutorialNote,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let style = note_category_style(note.category, palette);
@@ -282,7 +282,7 @@ impl TutorialDetailView {
         &self,
         thread: &TutorialCommentThread,
         opts: CommentCardOptions<'_>,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let root = &thread.root;
@@ -561,7 +561,7 @@ impl TutorialDetailView {
         &self,
         step_index: i32,
         is_overview: bool,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let now = now_unix_secs();

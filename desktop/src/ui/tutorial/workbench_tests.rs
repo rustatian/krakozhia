@@ -1424,7 +1424,7 @@ fn open_connected_shell(
         register_bundled_fonts(cx).expect("register bundled fonts");
         gpui_component::init(cx);
         bind_keys(cx);
-        apply_theme(ThemePreference::Dark, None, cx).expect("apply Gruvbox Dark theme");
+        apply_theme(ThemePreference::Dark, None, cx).expect("apply OpenCode Dark theme");
         cx.set_global(GrpcClient::new().expect("create GrpcClient"));
     });
 
@@ -1919,9 +1919,7 @@ fn tutorial_workbench_step_lazy_lru_modes_build_mode_visuals_and_completion(
                 .any(|n| n.step_index == 1 && n.category == pb::TutorialNoteCategory::SkipRisk),
             "SkipRisk notes remain attached to the step while code is hidden in Build Mode"
         );
-        let metrics = tut.bar_metrics().expect("bar metrics");
-        assert!(metrics.build_mode);
-        assert_eq!(metrics.step_label, "Step 1");
+        assert_eq!(tut.selection(), TutorialSelection::Step(1));
     });
 
     // Focusing an Input/Textarea suppresses tutorial single-key shortcuts (`b`, `n`, `p`, `1..3`).
@@ -1967,7 +1965,7 @@ fn tutorial_workbench_step_lazy_lru_modes_build_mode_visuals_and_completion(
                 1,
                 cx,
             );
-            tut.toggle_checks_drawer(cx);
+            tut.toggle_checks_drawer(window.viewport_size().width, cx);
             tut.toggle_step_completed(1, true, window, cx);
         });
     });
@@ -1995,7 +1993,16 @@ fn tutorial_workbench_step_lazy_lru_modes_build_mode_visuals_and_completion(
                 .copied(),
             Some(1)
         );
-        assert_eq!(tut.bar_metrics().expect("metrics").completed_steps, 1);
+        assert_eq!(
+            tut.detail
+                .as_ref()
+                .expect("detail")
+                .steps
+                .iter()
+                .filter(|s| s.completed)
+                .count(),
+            1
+        );
     });
     assert_eq!(
         h.server.state.lock().expect("lock").step_completed_calls,

@@ -7,7 +7,31 @@ edition = "2024"
 anyhow = "1"
 async-channel = "2"
 gpui = "0.3.0"
-gpui-component = { version = "1.0.0", default-features = false, features = ["gpui-pre", "syntect"] }
+gpui-component = { version = "1.0.0", default-features = false, features = [
+    "gpui-pre",
+    "tree-sitter",
+    "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-diff",
+    "tree-sitter-go",
+    "tree-sitter-html",
+    "tree-sitter-javascript",
+    "tree-sitter-make",
+    "tree-sitter-markdown",
+    "tree-sitter-php",
+    "tree-sitter-proto",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-sql",
+    "tree-sitter-swift",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+    "tree-sitter-zig",
+] }
 gpui-kit-assets = "1.0.0"
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 merman = { version = "0.12.5", default-features = false, features = ["all-diagrams", "layout-cytoscape", "layout-dagre", "svg"] }
@@ -39,6 +63,15 @@ all = { level = "warn", priority = -1 }
 large_enum_variant = "warn"
 needless_collect = "warn"
 redundant_clone = "warn"
+
+[profile.dev.package.tree-sitter]
+opt-level = 2
+
+[profile.dev.package.similar]
+opt-level = 2
+
+[profile.dev.package.merman]
+opt-level = 2
 
 [package.metadata.bundle]
 name = "Krakozhia"

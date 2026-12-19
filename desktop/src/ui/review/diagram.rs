@@ -10,7 +10,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Sizable as _, h_flex, v_flex};
 
 use crate::api::{ReviewDiagram, ReviewDiagramEdge, ReviewDiagramNode};
-use crate::theme::{GruvboxPalette, MONO_FONT, ToneStyle};
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 
 use super::badges::tone_pill;
 
@@ -28,7 +28,7 @@ pub type DiagramJumpHandler = Rc<dyn Fn(String, i32, &mut Window, &mut App)>;
 /// Callback invoked when the user switches a structured diagram between Preview and Code.
 pub type DiagramToggleCodeHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
-/// Gruvbox semantic diagram node tone.
+/// OpenCode semantic diagram node tone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagramTone {
     Cream,
@@ -41,7 +41,7 @@ pub enum DiagramTone {
 }
 
 impl DiagramTone {
-    fn style(self, palette: GruvboxPalette) -> ToneStyle {
+    fn style(self, palette: ThemePalette) -> ToneStyle {
         match self {
             Self::Cream => palette.diagram_cream,
             Self::Yellow => palette.diagram_yellow,
@@ -706,7 +706,7 @@ pub fn render_structured_diagram_mermaid_code(diagram: &ReviewDiagram) -> String
 fn paint_diagram_edges(
     bounds: Bounds<gpui::Pixels>,
     layout: &DiagramLayout,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     window: &mut Window,
 ) {
     let ox = bounds.origin.x;
@@ -778,7 +778,7 @@ pub struct ReviewDiagramProps<'a> {
     pub fallback_mermaid: &'a str,
     pub show_code: bool,
     pub inherited_from_revision: Option<i32>,
-    pub palette: GruvboxPalette,
+    pub palette: ThemePalette,
     pub on_toggle_code: DiagramToggleCodeHandler,
     pub on_jump: DiagramJumpHandler,
 }

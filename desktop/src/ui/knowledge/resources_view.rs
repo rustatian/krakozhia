@@ -26,7 +26,7 @@ use crate::api::{
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 use crate::ui::review::badges::{now_unix_secs, tone_pill};
@@ -842,7 +842,7 @@ impl ResourcesView {
 
 impl gpui::Render for ResourcesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
 
         let project_options = self.project_options(None);
@@ -1066,7 +1066,7 @@ impl gpui::Render for ResourcesView {
 }
 
 impl ResourcesView {
-    fn render_form_card(&self, palette: GruvboxPalette, cx: &Context<Self>) -> AnyElement {
+    fn render_form_card(&self, palette: ThemePalette, cx: &Context<Self>) -> AnyElement {
         let is_edit = self.editing_id.is_some();
         let project_options = self.project_options(Some(&self.form_project));
         let cur_proj = self.form_project.clone();
@@ -1281,7 +1281,7 @@ impl ResourcesView {
         idx: usize,
         item: &ResourceItem,
         now: i64,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let safe_url = valid_http_url(&item.url);

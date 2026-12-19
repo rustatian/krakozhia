@@ -21,7 +21,7 @@ use crate::pb;
 use crate::state::{
     AppRoute, WorkspaceJobsState, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal,
 };
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::review::badges::{now_unix_secs, status_pill, tone_pill};
 
 use super::{job_status_style, render_empty_section, render_error_banner, route_for_record_link};
@@ -487,7 +487,7 @@ fn ingest_projects_from_workspace(state: &WorkspaceState, target: &mut BTreeSet<
 
 impl gpui::Render for JobsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let active_snapshot = if self.has_stream_frame {
             self.snapshot.clone()
@@ -796,7 +796,7 @@ impl JobsView {
         idx: usize,
         job: &EnrichmentJobItem,
         now: i64,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
         let st_style = job_status_style(job.status, palette);
@@ -948,7 +948,7 @@ fn render_count_pill(
     count: i64,
     status: pb::JobStatus,
     filter: JobStatusFilter,
-    palette: GruvboxPalette,
+    palette: ThemePalette,
     cx: &Context<JobsView>,
 ) -> AnyElement {
     let style = job_status_style(status, palette);

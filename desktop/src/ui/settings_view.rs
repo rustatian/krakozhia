@@ -15,7 +15,7 @@ use crate::state::{
     DesktopSettings, cli_config_candidates, delete_api_token, import_cli_config_from_paths,
     keychain_service_url, write_api_token,
 };
-use crate::theme::{GruvboxPalette, ThemePreference};
+use crate::theme::{ThemePalette, ThemePreference};
 
 use super::push_toast;
 
@@ -367,7 +367,7 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let palette = ThemePalette::for_mode(cx.theme().mode);
         let settings_path_display = self.settings_path_display.clone();
         let active_theme = self.active_theme;
         let busy = self.is_busy();
@@ -582,7 +582,7 @@ impl Render for SettingsView {
                                 div()
                                     .text_sm()
                                     .text_color(palette.fg_muted)
-                                    .child("Gruvbox Medium theme preset"),
+                                    .child("Follows macOS appearance or forces OpenCode Light or Dark"),
                             )
                             .child(h_flex().gap_2().children(theme_buttons)),
                     )

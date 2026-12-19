@@ -24,7 +24,7 @@ use crate::api::{
 };
 use crate::pb;
 use crate::state::AppRoute;
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::push_toast;
 
 use super::badges::{
@@ -63,7 +63,7 @@ impl ReviewDetailView {
     pub(super) fn render_header_area(
         &self,
         detail: &ReviewDetail,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rev_style = review_status_style(detail.review.status, palette);
@@ -401,7 +401,7 @@ impl ReviewDetailView {
     fn render_audit_strip(
         &self,
         detail: &ReviewDetail,
-        palette: GruvboxPalette,
+        palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let agent_online = self.is_agent_online();
@@ -819,7 +819,7 @@ impl ReviewDetailView {
     ) {
         let mermaid_plugin = self.mermaid_plugin.clone();
         window.open_dialog(cx, move |dialog, _, cx| {
-            let palette = GruvboxPalette::for_mode(cx.theme().mode);
+            let palette = ThemePalette::for_mode(cx.theme().mode);
             let mut body = v_flex().gap(px(12.));
             if prompts.is_empty() {
                 body = body.child(
