@@ -14,10 +14,11 @@ use gpui::{
 };
 use gpui_component::input::Copy as CopyAction;
 use gpui_component::scroll::{ScrollableMask, Scrollbar};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Icon, ThemeMode, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
-use crate::assets::{ICON_MICRO, lucide_icon};
+use crate::assets::lucide_icon;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{Metrics, neutral_badge};
 
@@ -422,7 +423,7 @@ struct RowSnapshot {
     bottom_pad: bool,
 }
 
-fn pin_to_viewport(el: gpui::Div, cfg: &RenderConfig) -> gpui::Div {
+fn pin_to_viewport<E: Styled>(el: E, cfg: &RenderConfig) -> E {
     if cfg.soft_wrap {
         return el.w_full();
     }
@@ -510,6 +511,7 @@ fn render_list_row(
                 file_ix,
                 &doc,
                 collapsed,
+                top_pad,
                 state_entity,
                 cfg,
                 palette,
@@ -519,7 +521,7 @@ fn render_list_row(
             false,
         ),
         DisplayRow::HunkHeader { header, .. } => {
-            (render_hunk_header_row(header, cfg, palette), false)
+            (render_hunk_header_row(header, top_pad, cfg, palette), false)
         }
         DisplayRow::Fold {
             segment_ix,
@@ -535,11 +537,12 @@ fn render_list_row(
                     start_line_ix,
                 },
                 hidden_count,
+                top_pad,
                 state_entity,
                 cfg,
                 palette,
             ),
-            true,
+            false,
         ),
         DisplayRow::UnifiedLine {
             segment_ix,
@@ -667,12 +670,31 @@ fn unified_gutter_width(cfg: &RenderConfig, single_column: bool) -> f32 {
     bar_w + ADD_BTN_WIDTH_PX + marker_w + ln_w + sign_w + 8.0
 }
 
+struct FileDisplayPath<'a> {
+    dir: Option<&'a str>,
+    name: &'a str,
+}
+
+fn split_file_display_path(path: &str) -> FileDisplayPath<'_> {
+    match path.rsplit_once('/') {
+        Some((dir, name)) if !dir.is_empty() && !name.is_empty() => FileDisplayPath {
+            dir: Some(dir),
+            name,
+        },
+        _ => FileDisplayPath {
+            dir: None,
+            name: path,
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_file_header_row(
     row_ix: usize,
     file_ix: usize,
     doc: &DiffDocument,
     collapsed: bool,
+    prev_is_file_header: bool,
     state_entity: &Entity<DiffState>,
     cfg: &Rc<RenderConfig>,
     palette: ThemePalette,
@@ -685,53 +707,82 @@ fn render_file_header_row(
     } else {
         IconName::ChevronDown
     };
-    let display_path = match doc.old_path() {
-        Some(old) if old != doc.path() => format!("{old} -> {}", doc.path()),
-        _ => doc.path().to_string(),
+    let path_str = doc.path().as_ref();
+    let parts = split_file_display_path(path_str);
+    let (tooltip_text, secondary_text) = match doc.old_path() {
+        Some(old) if old.as_ref() != path_str => {
+            let tip = SharedString::from(format!("{old} -> {path_str}"));
+            let dir_part = match parts.dir {
+                Some(dir) => format!("{old} -> {dir}"),
+                None => old.to_string(),
+            };
+            (tip, Some(dir_part))
+        }
+        _ => (doc.path().clone(), parts.dir.map(str::to_string)),
     };
+    let primary_name = parts.name.to_string();
     let prefix_el = cfg.header_prefix.as_ref().map(|f| f(doc, window, cx));
     let suffix_el = cfg.header_suffix.as_ref().map(|f| f(doc, window, cx));
 
     let header = pin_to_viewport(
         h_flex()
+            .w_full()
             .min_w_0()
-            .min_h(px(36.))
-            .pl(px(12.))
-            .pr(px(20.))
-            .py(px(6.))
-            .mt(if row_ix == 0 { px(0.) } else { px(8.) })
+            .min_h(px(38.))
             .bg(palette.surface)
-            .when(row_ix > 0, |el| el.border_t_1())
+            .when(row_ix == 0 || !prev_is_file_header, |el| el.border_t_1())
             .border_b_1()
-            .border_color(palette.border)
+            .border_color(palette.border_subtle)
             .items_center()
             .justify_between()
             .gap(px(8.))
+            .hover(move |s| s.bg(palette.hover))
+            .relative()
+            .when_some(
+                #[cfg(test)]
+                Some(()),
+                #[cfg(not(test))]
+                None::<()>,
+                |el, ()| {
+                    #[cfg(test)]
+                    {
+                        el.child(
+                            gpui::canvas(
+                                move |bounds, _, _| {
+                                    tests::record_header_bounds(row_ix, bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    }
+                    #[cfg(not(test))]
+                    {
+                        el
+                    }
+                },
+            )
             .child(
-                h_flex()
+                div()
+                    .id(("code-diff-collapse", row_ix))
                     .flex_1()
                     .min_w_0()
+                    .self_stretch()
+                    .pl(px(12.))
+                    .pr(px(8.))
+                    .py(px(7.))
+                    .flex()
                     .items_center()
-                    .gap(px(7.))
-                    .child(
-                        div()
-                            .id(("code-diff-collapse", row_ix))
-                            .w(px(20.))
-                            .h(px(20.))
-                            .flex_shrink_0()
-                            .rounded(px(Metrics::RADIUS_SM))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(palette.hover))
-                            .on_click(move |_, _window, cx| {
-                                entity_toggle.update(cx, |s, cx| {
-                                    s.toggle_file_collapsed(file_ix, cx);
-                                });
-                            })
-                            .child(lucide_icon(chevron, px(ICON_MICRO), palette.fg_muted)),
-                    )
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                    .on_click(move |_, _window, cx| {
+                        entity_toggle.update(cx, |s, cx| {
+                            s.toggle_file_collapsed(file_ix, cx);
+                        });
+                    })
+                    .child(lucide_icon(chevron, px(14.), palette.fg_subtle))
                     .when_some(prefix_el, |el, p| el.child(div().flex_shrink_0().child(p)))
                     .child(
                         div()
@@ -739,14 +790,33 @@ fn render_file_header_row(
                             .truncate()
                             .font_family(MONO_FONT)
                             .text_size(px(Metrics::TYPE_DESC))
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.fg)
-                            .child(display_path),
-                    ),
+                            .child(primary_name),
+                    )
+                    .when_some(secondary_text, |el, dir| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(MONO_FONT)
+                                .text_size(px(Metrics::TYPE_META))
+                                .text_color(palette.fg_subtle)
+                                .child(dir),
+                        )
+                    }),
             )
-            .when_some(suffix_el, |el, s| el.child(div().flex_shrink_0().child(s))),
+            .when_some(suffix_el, |el, s| {
+                el.child(div().flex_shrink_0().pr(px(14.)).py(px(6.)).child(s))
+            }),
         cfg,
     );
+
+    let wrapped_header = div()
+        .w_full()
+        .min_w_0()
+        .when(row_ix > 0 && !prev_is_file_header, |el| el.pt(px(8.)))
+        .child(header);
 
     let file_anns = cfg.overlays.file_annotations.get(doc.path());
     if let (Some(anns), Some(render_ann)) = (file_anns, &cfg.render_annotation)
@@ -759,27 +829,30 @@ fn render_file_header_row(
         return v_flex()
             .w_full()
             .min_w_0()
-            .child(header)
+            .child(wrapped_header)
             .child(render_annotation_tray(16.0, ann_stack, cfg, palette))
             .into_any_element();
     }
 
-    header.into_any_element()
+    wrapped_header.into_any_element()
 }
 
 fn render_hunk_header_row(
     header: SharedString,
+    prev_is_file_header: bool,
     cfg: &RenderConfig,
     palette: ThemePalette,
 ) -> AnyElement {
     pin_to_viewport(
         h_flex()
+            .w_full()
             .min_w_0()
-            .h(px(24.))
+            .h(px(26.))
             .px(px(14.))
             .items_center()
-            .bg(palette.diff_hunk_bg)
-            .border_y_1()
+            .bg(palette.diff_hunk_bg.opacity(0.55))
+            .when(!prev_is_file_header, |el| el.border_t_1())
+            .border_b_1()
             .border_color(palette.border_subtle)
             .child(
                 div()
@@ -787,7 +860,7 @@ fn render_hunk_header_row(
                     .truncate()
                     .font_family(MONO_FONT)
                     .text_size(px(Metrics::TYPE_META))
-                    .text_color(palette.fg_muted)
+                    .text_color(palette.fg_subtle)
                     .child(header),
             ),
         cfg,
@@ -799,54 +872,49 @@ fn render_fold_row(
     row_ix: usize,
     fold_key: FoldKey,
     hidden_count: usize,
+    prev_is_file_header: bool,
     state_entity: &Entity<DiffState>,
     cfg: &RenderConfig,
     palette: ThemePalette,
 ) -> AnyElement {
     let entity_expand = state_entity.clone();
     let label = if hidden_count == 1 {
-        "Expand 1 hidden line".to_string()
+        "1 unmodified line".to_string()
     } else {
-        format!("Expand {hidden_count} hidden lines")
+        format!("{hidden_count} unmodified lines")
     };
     pin_to_viewport(
-        h_flex()
+        div()
+            .id(("code-diff-fold", row_ix))
+            .w_full()
             .min_w_0()
             .h(px(26.))
             .px(px(14.))
+            .flex()
             .items_center()
             .gap(px(8.))
-            .bg(palette.diff_hunk_bg)
-            .border_y_1()
+            .bg(palette.diff_hunk_bg.opacity(0.55))
+            .when(!prev_is_file_header, |el| el.border_t_1())
+            .border_b_1()
             .border_color(palette.border_subtle)
+            .cursor_pointer()
+            .hover(move |s| s.bg(palette.hover))
+            .on_click(move |_, _window, cx| {
+                entity_expand.update(cx, |s, cx| {
+                    s.expand_fold(fold_key, cx);
+                });
+            })
+            .child(lucide_icon(
+                IconName::UnfoldVertical,
+                px(12.),
+                palette.fg_subtle,
+            ))
             .child(
                 div()
-                    .id(("code-diff-fold", row_ix))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .rounded(px(Metrics::RADIUS_SM))
-                    .px(px(4.))
-                    .py(px(2.))
-                    .hover(move |s| s.bg(palette.surface_2))
-                    .on_click(move |_, _window, cx| {
-                        entity_expand.update(cx, |s, cx| {
-                            s.expand_fold(fold_key, cx);
-                        });
-                    })
-                    .child(lucide_icon(
-                        IconName::UnfoldVertical,
-                        px(ICON_MICRO),
-                        palette.fg_muted,
-                    ))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_size(px(Metrics::TYPE_META))
-                            .text_color(palette.fg_muted)
-                            .child(label),
-                    ),
+                    .font_family(MONO_FONT)
+                    .text_size(px(Metrics::TYPE_META))
+                    .text_color(palette.fg_subtle)
+                    .child(label),
             ),
         cfg,
     )
@@ -1845,5 +1913,211 @@ mod tests {
             render_count.get() > before_hover,
             "hovering over the code text area must trigger a hover redraw"
         );
+    }
+
+    thread_local! {
+        static HEADER_BOUNDS: RefCell<HashMap<usize, Bounds<Pixels>>> = RefCell::new(HashMap::new());
+    }
+
+    pub(super) fn record_header_bounds(row_ix: usize, bounds: Bounds<Pixels>) {
+        HEADER_BOUNDS.with(|map| {
+            map.borrow_mut().insert(row_ix, bounds);
+        });
+    }
+
+    struct HeaderOverlapProbeView {
+        diff_state: Entity<DiffState>,
+    }
+
+    impl Render for HeaderOverlapProbeView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                Diff::new(&self.diff_state)
+                    .size_full()
+                    .syntax_highlight(false)
+                    .render_header_suffix(|_, _, _| div().h(px(24.)).w(px(80.)).into_any_element()),
+            )
+        }
+    }
+
+    #[gpui::test]
+    async fn expanded_file_header_does_not_overlap_following_row(cx: &mut TestAppContext) {
+        HEADER_BOUNDS.with(|map| map.borrow_mut().clear());
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let doc_a = DiffDocument::from_snapshots(
+            "backend/a.go",
+            None,
+            DiffFileStatus::Modified,
+            "go",
+            "package a\nfunc a() {}\n",
+            "package a\nfunc a() { return }\n",
+        );
+        let doc_b = DiffDocument::from_snapshots(
+            "backend/internal/api/reviews.go",
+            None,
+            DiffFileStatus::Modified,
+            "go",
+            "package api\nfunc old() {}\n",
+            "package api\nfunc new() {}\n",
+        );
+        let mut diff_state_slot: Option<Entity<DiffState>> = None;
+        let (_root, visual_cx) = cx.add_window_view(|window, cx| {
+            let diff_state = cx.new(|cx| DiffState::new(vec![doc_a, doc_b], cx));
+            diff_state.update(cx, |s, cx| {
+                s.toggle_file_collapsed(0, cx);
+            });
+            diff_state_slot = Some(diff_state.clone());
+            let probe = cx.new(|_| HeaderOverlapProbeView { diff_state });
+            Root::new(probe, window, cx)
+        });
+        draw_frames(visual_cx, 3);
+
+        let diff_state = diff_state_slot.expect("diff state initialized");
+        let list_state = visual_cx.update(|_, cx| diff_state.read(cx).list_state());
+        let header_bounds = HEADER_BOUNDS
+            .with(|map| map.borrow().get(&1).copied())
+            .expect("header bounds for row 1 recorded");
+        let next_row_bounds = list_state
+            .bounds_for_item(2)
+            .expect("bounds for row 2 recorded");
+
+        assert!(
+            header_bounds.bottom() <= next_row_bounds.top(),
+            "expanded file header bottom ({:?}) overlaps next row top ({:?})",
+            header_bounds.bottom(),
+            next_row_bounds.top()
+        );
+    }
+
+    #[test]
+    fn split_file_display_path_separates_name_and_dir() {
+        struct PathCase {
+            name: &'static str,
+            input: &'static str,
+            expected_dir: Option<&'static str>,
+            expected_name: &'static str,
+        }
+
+        let cases = [
+            PathCase {
+                name: "root file",
+                input: "README.md",
+                expected_dir: None,
+                expected_name: "README.md",
+            },
+            PathCase {
+                name: "single directory",
+                input: "api/openapi.yaml",
+                expected_dir: Some("api"),
+                expected_name: "openapi.yaml",
+            },
+            PathCase {
+                name: "deep path",
+                input: "backend/internal/api/reviews.go",
+                expected_dir: Some("backend/internal/api"),
+                expected_name: "reviews.go",
+            },
+            PathCase {
+                name: "leading slash only",
+                input: "/main.rs",
+                expected_dir: None,
+                expected_name: "/main.rs",
+            },
+            PathCase {
+                name: "trailing slash",
+                input: "dir/",
+                expected_dir: None,
+                expected_name: "dir/",
+            },
+        ];
+
+        for case in cases {
+            let parts = split_file_display_path(case.input);
+            assert_eq!(parts.dir, case.expected_dir, "case '{}' dir", case.name);
+            assert_eq!(parts.name, case.expected_name, "case '{}' name", case.name);
+        }
+    }
+
+    struct HeaderClickProbeView {
+        diff_state: Entity<DiffState>,
+        suffix_clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for HeaderClickProbeView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let clicks = Rc::clone(&self.suffix_clicks);
+            div().size_full().child(
+                Diff::new(&self.diff_state)
+                    .size_full()
+                    .syntax_highlight(false)
+                    .render_header_suffix(move |_, _, _| {
+                        let clicks = Rc::clone(&clicks);
+                        div()
+                            .id("probe-header-suffix")
+                            .h(px(24.))
+                            .w(px(80.))
+                            .on_click(move |_, _, _| {
+                                clicks.set(clicks.get() + 1);
+                            })
+                            .into_any_element()
+                    }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    async fn clicking_header_left_toggles_collapse_and_suffix_does_not(cx: &mut TestAppContext) {
+        HEADER_BOUNDS.with(|map| map.borrow_mut().clear());
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let doc = DiffDocument::from_snapshots(
+            "backend/internal/api/reviews.go",
+            None,
+            DiffFileStatus::Modified,
+            "go",
+            "package api\nfunc old() {}\n",
+            "package api\nfunc new() {}\n",
+        );
+        let suffix_clicks = Rc::new(Cell::new(0usize));
+        let clicks_for_view = Rc::clone(&suffix_clicks);
+        let diff_state_slot: Rc<RefCell<Option<Entity<DiffState>>>> = Rc::new(RefCell::new(None));
+        let slot_for_view = Rc::clone(&diff_state_slot);
+        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
+            let diff_state = cx.new(|cx| DiffState::new(vec![doc], cx));
+            *slot_for_view.borrow_mut() = Some(diff_state.clone());
+            let probe = cx.new(|_| HeaderClickProbeView {
+                diff_state,
+                suffix_clicks: clicks_for_view,
+            });
+            Root::new(probe, window, cx)
+        });
+        draw_frames(visual_cx, 3);
+
+        let diff_state = diff_state_slot
+            .borrow()
+            .clone()
+            .expect("diff state initialized");
+        let bounds = HEADER_BOUNDS
+            .with(|map| map.borrow().get(&0).copied())
+            .expect("header bounds for row 0 recorded");
+        let mid_y = bounds.origin.y + bounds.size.height / 2.0;
+
+        // Click suffix button on right side: must increment suffix_clicks and stay expanded.
+        visual_cx.simulate_click(point(bounds.right() - px(40.), mid_y), Modifiers::default());
+        draw_frames(visual_cx, 2);
+        assert_eq!(suffix_clicks.get(), 1);
+        let collapsed_after_suffix =
+            visual_cx.update(|_, cx| diff_state.read(cx).is_file_collapsed(&"backend/internal/api/reviews.go".into()));
+        assert!(!collapsed_after_suffix, "clicking suffix must not collapse file");
+
+        // Click open middle space of left header region: must collapse the file.
+        visual_cx.simulate_click(point(bounds.origin.x + bounds.size.width / 2.0, mid_y), Modifiers::default());
+        draw_frames(visual_cx, 2);
+        let collapsed_after_header =
+            visual_cx.update(|_, cx| diff_state.read(cx).is_file_collapsed(&"backend/internal/api/reviews.go".into()));
+        assert!(collapsed_after_header, "clicking left header region must collapse file");
     }
 }

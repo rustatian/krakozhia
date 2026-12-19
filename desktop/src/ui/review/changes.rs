@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, Styled as _, Window, div, px,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
@@ -1355,51 +1356,86 @@ impl ReviewDetailView {
                 let meta = view.active_file_meta_by_path(detail, diff_file.path().as_ref());
                 let file_id = meta.map_or(0, |m| m.id);
                 let viewed = meta.is_some_and(|m| m.viewed);
-                let hunk_count = meta
-                    .and_then(|m| {
-                        view.file_cache
-                            .peek(&view.cache_key_for_meta(detail, m))
-                            .map(|entry| entry.hunk_count)
-                    })
-                    .unwrap_or(0);
+                let added = meta
+                    .map(|m| m.added_lines.max(0) as usize)
+                    .unwrap_or_else(|| diff_file.additions());
+                let deleted = meta
+                    .map(|m| m.deleted_lines.max(0) as usize)
+                    .unwrap_or_else(|| diff_file.deletions());
                 let busy = view.busy;
                 let entity_view = entity_header.clone();
 
                 h_flex()
                     .items_center()
-                    .gap(px(6.))
-                    .when(hunk_count > 0, |el| {
-                        let hunk_label = if hunk_count == 1 {
-                            "1 hunk".to_string()
-                        } else {
-                            format!("{hunk_count} hunks")
-                        };
+                    .gap(px(8.))
+                    .when(added > 0, |el| {
                         el.child(
                             div()
-                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_size(px(Metrics::TYPE_META))
                                 .font_family(MONO_FONT)
-                                .text_color(palette.fg_subtle)
-                                .child(hunk_label),
+                                .text_color(palette.ok)
+                                .child(format!("+{added}")),
+                        )
+                    })
+                    .when(deleted > 0, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(Metrics::TYPE_META))
+                                .font_family(MONO_FONT)
+                                .text_color(palette.danger)
+                                .child(format!("-{deleted}")),
                         )
                     })
                     .when(!compare_mode && !focused_mode && file_id > 0, |el| {
-                        el.child(action_button(
-                            ActionButtonSpec {
-                                id: SharedString::from(format!("hdr-viewed-{file_id}")),
-                                label: Some(if viewed { "Viewed" } else { "Mark viewed" }.into()),
-                                icon: viewed.then_some(IconName::Check),
-                                variant: ActionVariant::Secondary,
-                                size: ActionSize::Row,
-                                disabled: busy,
-                                tooltip: None,
-                                palette,
-                            },
-                            move |window, cx| {
-                                entity_view.update(cx, |this, cx| {
-                                    this.toggle_file_viewed(file_id, !viewed, window, cx);
-                                });
-                            },
-                        ))
+                        let (bg, border, fg) = if viewed {
+                            (palette.ok_bg, palette.ok_border, palette.ok)
+                        } else {
+                            (
+                                gpui::transparent_black(),
+                                palette.border_subtle,
+                                palette.fg_muted,
+                            )
+                        };
+                        let label = if viewed { "Viewed" } else { "Mark viewed" };
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("hdr-viewed-{file_id}")))
+                                .h(px(24.))
+                                .px(px(8.))
+                                .rounded(px(Metrics::RADIUS_SM))
+                                .border_1()
+                                .border_color(border)
+                                .bg(bg)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(Metrics::TYPE_META))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .whitespace_nowrap()
+                                .when(busy, |b| b.opacity(0.45))
+                                .when(!busy, |b| {
+                                    b.cursor_pointer()
+                                        .when(!viewed, |u| {
+                                            u.hover(move |s| {
+                                                s.bg(palette.surface_2)
+                                                    .border_color(palette.border_strong)
+                                                    .text_color(palette.fg)
+                                            })
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            entity_view.update(cx, |this, cx| {
+                                                this.toggle_file_viewed(
+                                                    file_id, !viewed, window, cx,
+                                                );
+                                            });
+                                        })
+                                })
+                                .when(viewed, |b| {
+                                    b.child(lucide_icon(IconName::Check, px(12.), palette.ok))
+                                })
+                                .child(label),
+                        )
                     })
                     .into_any_element()
             });

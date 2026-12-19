@@ -1945,15 +1945,9 @@ impl TutorialDetailView {
             let entity_ann = view.clone();
             let entity_add = view;
             let diff_state_gutter = self.diff_state.clone();
-            let hunk_count = if self.code_mode == TutorialCodeMode::Diff {
-                self.current_diff_hunk_count
-            } else {
-                0
-            };
             let ch_style = file_change_style(file.change_type, palette);
             let added_lines = file.added_lines;
             let deleted_lines = file.deleted_lines;
-            let is_diff = self.code_mode == TutorialCodeMode::Diff;
 
             Diff::new(&self.diff_state)
                 .flex_1()
@@ -1972,30 +1966,17 @@ impl TutorialDetailView {
                     let pal = ThemePalette::for_mode(cx.theme().mode);
                     h_flex()
                         .items_center()
-                        .gap(px(6.))
-                        .when(is_diff && hunk_count > 0, |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(Metrics::TYPE_DESC))
-                                    .font_family(MONO_FONT)
-                                    .text_color(pal.fg_subtle)
-                                    .child(if hunk_count == 1 {
-                                        "1 hunk".to_string()
-                                    } else {
-                                        format!("{hunk_count} hunks")
-                                    }),
-                            )
-                        })
+                        .gap(px(8.))
                         .child(
                             div()
-                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_size(px(Metrics::TYPE_META))
                                 .font_family(MONO_FONT)
                                 .text_color(pal.ok)
                                 .child(format!("+{added_lines}")),
                         )
                         .child(
                             div()
-                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_size(px(Metrics::TYPE_META))
                                 .font_family(MONO_FONT)
                                 .text_color(pal.danger)
                                 .child(format!("-{deleted_lines}")),
