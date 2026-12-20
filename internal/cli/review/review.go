@@ -327,6 +327,7 @@ func newReviewWorkerCmd(env *clibase.Env) *cobra.Command {
 		temporalAddr        string
 		temporalNamespace   string
 		workflowQueue       string
+		workflowWorker      bool
 		reviewerQueuePrefix string
 		reviewersRaw        string
 		agyCmd              string
@@ -346,6 +347,7 @@ func newReviewWorkerCmd(env *clibase.Env) *cobra.Command {
 Runs subscription-backed CLI reviewers (agy and codex) in read-only mode against materialized review snapshots and optional --repo-map checkouts, streaming heartbeats and stage updates back to Krakozhia.
 Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-token rotation.`,
 		Example: `  krakozhia review worker --temporal-address 10.5.0.30:7233 --repo-map krakozhia=/abs/path/to/krakozhia
+  krakozhia review worker --workflow-worker=false --reviewers agy
   KRAKOZHIA_TEMPORAL_ADDRESS=10.5.0.30:7233 krakozhia review worker`,
 		Args: clibase.NoArgsUsage,
 		RunE: func(c *cobra.Command, _ []string) error {
@@ -372,22 +374,26 @@ Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-
 					reviewers = append(reviewers, trimmed)
 				}
 			}
+			if c.Flags().Changed("reviewers") && len(reviewers) == 0 {
+				return errors.New("at least one reviewer is required in --reviewers")
+			}
 
 			cfg := &reviewworker.Config{
-				TemporalAddress:     addr,
-				TemporalNamespace:   ns,
-				WorkflowTaskQueue:   wfQueue,
-				ReviewerQueuePrefix: strings.TrimSpace(reviewerQueuePrefix),
-				Reviewers:           reviewers,
-				AgyCmd:              strings.TrimSpace(agyCmd),
-				AgyMode:             strings.TrimSpace(agyMode),
-				CodexCmd:            strings.TrimSpace(codexCmd),
-				AgyConcurrency:      agyConcurrency,
-				CodexConcurrency:    codexConcurrency,
-				WorkRoot:            strings.TrimSpace(workRoot),
-				RepoMap:             repoMaps,
-				SkillsDirs:          skillsDirs,
-				Stdout:              env.Stdout,
+				TemporalAddress:       addr,
+				TemporalNamespace:     ns,
+				WorkflowTaskQueue:     wfQueue,
+				ReviewerQueuePrefix:   strings.TrimSpace(reviewerQueuePrefix),
+				DisableWorkflowWorker: !workflowWorker,
+				Reviewers:             reviewers,
+				AgyCmd:                strings.TrimSpace(agyCmd),
+				AgyMode:               strings.TrimSpace(agyMode),
+				CodexCmd:              strings.TrimSpace(codexCmd),
+				AgyConcurrency:        agyConcurrency,
+				CodexConcurrency:      codexConcurrency,
+				WorkRoot:              strings.TrimSpace(workRoot),
+				RepoMap:               repoMaps,
+				SkillsDirs:            skillsDirs,
+				Stdout:                env.Stdout,
 			}
 
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -399,6 +405,7 @@ Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-
 	cmd.Flags().StringVar(&temporalAddr, "temporal-address", reviewworker.DefaultTemporalAddr, "Temporal frontend host:port (or KRAKOZHIA_TEMPORAL_ADDRESS)")
 	cmd.Flags().StringVar(&temporalNamespace, "temporal-namespace", "default", "Temporal namespace (or KRAKOZHIA_TEMPORAL_NAMESPACE)")
 	cmd.Flags().StringVar(&workflowQueue, "workflow-task-queue", reviewwf.DefaultWorkflowTaskQueue, "Temporal workflow task queue")
+	cmd.Flags().BoolVar(&workflowWorker, "workflow-worker", true, "Poll the Temporal workflow task queue alongside reviewer activity queues (set false when krakozhia serve runs the workflow worker)")
 	cmd.Flags().StringVar(&reviewerQueuePrefix, "reviewer-queue-prefix", reviewwf.ReviewerTaskQueuePrefix, "Prefix for per-reviewer activity task queues")
 	cmd.Flags().StringVar(&reviewersRaw, "reviewers", "agy,codex", "Comma-separated reviewers to poll on this workstation")
 	cmd.Flags().StringVar(&agyCmd, "agy-cmd", "agy", "Path or executable name for the Antigravity CLI")

@@ -247,6 +247,13 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "review_worker_help",
+			args: []string{"review", "worker", "--help"},
+			wantContains: []string{
+				"--workflow-worker",
+			},
+		},
+		{
 			name: "tutorial_group_help",
 			args: []string{"tutorial", "--help"},
 			wantContains: []string{
