@@ -211,6 +211,10 @@ impl DiffState {
         self.user_scroll_generation.get()
     }
 
+    pub fn viewport_bounds(&self) -> gpui::Bounds<Pixels> {
+        self.list_state.viewport_bounds()
+    }
+
     pub(super) fn user_scroll_generation_cell(&self) -> Rc<Cell<u64>> {
         Rc::clone(&self.user_scroll_generation)
     }

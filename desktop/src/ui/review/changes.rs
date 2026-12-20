@@ -1377,12 +1377,19 @@ impl ReviewDetailView {
                 let meta = view.active_file_meta_by_path(detail, diff_file.path().as_ref());
                 let file_id = meta.map_or(0, |m| m.id);
                 let viewed = meta.is_some_and(|m| m.viewed);
-                let added = meta
-                    .map(|m| m.added_lines.max(0) as usize)
-                    .unwrap_or_else(|| diff_file.additions());
-                let deleted = meta
-                    .map(|m| m.deleted_lines.max(0) as usize)
-                    .unwrap_or_else(|| diff_file.deletions());
+                let (added, deleted) = if compare_mode {
+                    // CompareFilesMeta zeroes line counts server-side; read exact snapshot counts.
+                    (diff_file.additions(), diff_file.deletions())
+                } else {
+                    (
+                        meta.map(|m| m.added_lines.max(0) as usize)
+                            .unwrap_or_else(|| diff_file.additions()),
+                        meta.map(|m| m.deleted_lines.max(0) as usize)
+                            .unwrap_or_else(|| diff_file.deletions()),
+                    )
+                };
+                let added_dbg_path = diff_file.path().clone();
+                let deleted_dbg_path = diff_file.path().clone();
                 let busy = view.busy;
                 let entity_view = entity_header.clone();
 
@@ -1392,6 +1399,7 @@ impl ReviewDetailView {
                     .when(added > 0, |el| {
                         el.child(
                             div()
+                                .debug_selector(move || format!("diff-added-{added_dbg_path}"))
                                 .text_size(px(Metrics::TYPE_META))
                                 .font_family(MONO_FONT)
                                 .text_color(palette.ok)
@@ -1401,6 +1409,7 @@ impl ReviewDetailView {
                     .when(deleted > 0, |el| {
                         el.child(
                             div()
+                                .debug_selector(move || format!("diff-deleted-{deleted_dbg_path}"))
                                 .text_size(px(Metrics::TYPE_META))
                                 .font_family(MONO_FONT)
                                 .text_color(palette.danger)

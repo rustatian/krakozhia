@@ -289,7 +289,7 @@ pub struct ReviewDetailView {
     pub(super) pending_scroll_file: Option<String>,
     pub(super) pending_diff_scroll_top: Option<ListOffset>,
     pub(super) pending_diff_restore_anchor: Option<DiffTopAnchor>,
-    pending_diff_restore_baseline: Option<ListOffset>,
+    pending_diff_restore_scroll_gen: Option<u64>,
     pending_jump: Option<PendingJump>,
     pub(super) pending_load_target: Option<LoadTarget>,
     pub(super) failed_load_target: Option<FailedLoadTarget>,
@@ -434,7 +434,7 @@ impl ReviewDetailView {
             pending_scroll_file: None,
             pending_diff_scroll_top: None,
             pending_diff_restore_anchor: None,
-            pending_diff_restore_baseline: None,
+            pending_diff_restore_scroll_gen: None,
             pending_jump: None,
             pending_load_target: None,
             failed_load_target: None,
@@ -891,7 +891,14 @@ impl ReviewDetailView {
         self.pending_scroll_file = None;
         self.pending_diff_scroll_top = None;
         self.pending_diff_restore_anchor = None;
-        self.pending_diff_restore_baseline = None;
+        self.pending_diff_restore_scroll_gen = None;
+    }
+
+    fn has_user_scrolled_since_pending_restore(&self, cx: &App) -> bool {
+        self.pending_diff_restore_scroll_gen
+            .is_some_and(|scroll_gen| {
+                self.diff_state.read(cx).user_scroll_generation() != scroll_gen
+            })
     }
 
     fn clear_active_pane_drags(&mut self, cx: &mut Context<Self>) {
@@ -934,9 +941,13 @@ impl ReviewDetailView {
                 DiffCheckpointTarget::PendingFile(path) => self.pending_scroll_file = Some(path),
                 DiffCheckpointTarget::TopAnchor(anchor) => {
                     self.pending_diff_restore_anchor = Some(anchor);
+                    self.pending_diff_restore_scroll_gen =
+                        Some(self.diff_state.read(cx).user_scroll_generation());
                 }
                 DiffCheckpointTarget::ScrollOffset(offset) => {
                     self.pending_diff_scroll_top = Some(offset);
+                    self.pending_diff_restore_scroll_gen =
+                        Some(self.diff_state.read(cx).user_scroll_generation());
                 }
             }
         }
@@ -1242,15 +1253,17 @@ impl ReviewDetailView {
         let pending_file = self.pending_scroll_file.clone();
         let mut pending_diff_scroll_top = self.pending_diff_scroll_top;
         let mut pending_diff_restore_anchor = self.pending_diff_restore_anchor.clone();
-        let restore_baseline = self.pending_diff_restore_baseline;
+        let restore_scroll_gen = self.pending_diff_restore_scroll_gen;
         let mut clear_pending_line = false;
         let mut clear_pending_file = false;
         let mut clear_pending_diff_scroll_top = false;
 
         self.diff_state.update(cx, |state, cx| {
-            // #909 / #919: Cancel pending restore if the user scrolled while waiting for Stream fetches.
+            // #909 / #919 / #945 / #958: Cancel pending restore only on real user scroll/toggle,
+            // never on GPUI upward viewport clamping while trailing Stream files are still loading.
             if (pending_diff_restore_anchor.is_some() || pending_diff_scroll_top.is_some())
-                && restore_baseline.is_some_and(|base| state.scroll_top() != base)
+                && restore_scroll_gen
+                    .is_some_and(|scroll_gen| state.user_scroll_generation() != scroll_gen)
             {
                 pending_diff_restore_anchor = None;
                 pending_diff_scroll_top = None;
@@ -1259,11 +1272,7 @@ impl ReviewDetailView {
             let mut prev_anchor = None;
             if files_changed {
                 let prev_selection = state.selected_lines();
-                if pending_line.is_none()
-                    && pending_file.is_none()
-                    && pending_diff_scroll_top.is_none()
-                    && pending_diff_restore_anchor.is_none()
-                {
+                if pending_line.is_none() && pending_file.is_none() {
                     prev_anchor = state.top_visible_anchor();
                 }
                 state.set_files(diff_files, cx);
@@ -1312,10 +1321,11 @@ impl ReviewDetailView {
             }
             if !did_explicit_scroll && pending_line.is_none() && pending_file.is_none() {
                 if let Some(anchor) = pending_diff_restore_anchor.as_ref() {
-                    if state.has_anchor(&anchor.anchor) {
-                        state.restore_top_anchor(anchor, true, cx);
+                    if state.restore_top_anchor(anchor, true, cx) {
                         did_explicit_scroll = true;
-                        clear_pending_diff_scroll_top = true;
+                        if !has_pending_visible_fetches {
+                            clear_pending_diff_scroll_top = true;
+                        }
                     } else if !has_pending_visible_fetches {
                         clear_pending_diff_scroll_top = true;
                     }
@@ -1349,13 +1359,17 @@ impl ReviewDetailView {
         if clear_pending_diff_scroll_top {
             self.pending_diff_scroll_top = None;
             self.pending_diff_restore_anchor = None;
-            self.pending_diff_restore_baseline = None;
-        } else if self.pending_diff_restore_anchor.is_some()
-            || self.pending_diff_scroll_top.is_some()
+            self.pending_diff_restore_scroll_gen = None;
+        } else if (self.pending_diff_restore_anchor.is_some()
+            || self.pending_diff_scroll_top.is_some())
+            && self.pending_diff_restore_scroll_gen.is_none()
         {
-            self.pending_diff_restore_baseline = Some(self.diff_state.read(cx).scroll_top());
-        } else {
-            self.pending_diff_restore_baseline = None;
+            self.pending_diff_restore_scroll_gen =
+                Some(self.diff_state.read(cx).user_scroll_generation());
+        } else if self.pending_diff_restore_anchor.is_none()
+            && self.pending_diff_scroll_top.is_none()
+        {
+            self.pending_diff_restore_scroll_gen = None;
         }
 
         self.prioritize_and_spawn_fetches(head_revision, to_fetch, window, cx);
@@ -1700,14 +1714,19 @@ impl ReviewDetailView {
             .detail
             .as_ref()
             .map_or(self.viewed_revision, |d| d.revision.revision);
+        let user_scrolled_since_restore = self.has_user_scrolled_since_pending_restore(cx);
         let diff_target = if self.active_tab == ReviewTab::Changes {
             if let Some(pos) = &self.pending_scroll_line {
                 Some(DiffCheckpointTarget::PendingLine(pos.clone()))
             } else if let Some(path) = &self.pending_scroll_file {
                 Some(DiffCheckpointTarget::PendingFile(path.clone()))
-            } else if let Some(anchor) = &self.pending_diff_restore_anchor {
+            } else if !user_scrolled_since_restore
+                && let Some(anchor) = &self.pending_diff_restore_anchor
+            {
                 Some(DiffCheckpointTarget::TopAnchor(anchor.clone()))
-            } else if let Some(offset) = self.pending_diff_scroll_top {
+            } else if !user_scrolled_since_restore
+                && let Some(offset) = self.pending_diff_scroll_top
+            {
                 Some(DiffCheckpointTarget::ScrollOffset(offset))
             } else {
                 let diff = self.diff_state.read(cx);
@@ -2006,7 +2025,7 @@ impl ReviewDetailView {
         self.apply_local_jump(file_path, side, line, true, window, cx);
     }
 
-    fn prepare_file_jump(
+    pub(super) fn prepare_file_jump(
         &mut self,
         file_path: &str,
         window: &mut Window,
@@ -2041,6 +2060,7 @@ impl ReviewDetailView {
             }
         };
 
+        self.clear_active_pane_drags(cx);
         self.active_tab = ReviewTab::Changes;
         if prep.needs_clear_filter {
             self.findings_only = false;
@@ -2122,6 +2142,7 @@ impl ReviewDetailView {
         self.clear_active_pane_drags(cx);
         self.cancel_in_flight_view_switch(cx);
         self.push_nav_checkpoint(cx);
+        self.clear_pending_diff_scroll_targets();
         self.active_tab = tab;
         cx.notify();
     }
@@ -2134,7 +2155,7 @@ impl ReviewDetailView {
         self.focused_mode = focused;
         self.pending_diff_scroll_top = None;
         self.pending_diff_restore_anchor = None;
-        self.pending_diff_restore_baseline = None;
+        self.pending_diff_restore_scroll_gen = None;
         self.stream_sync_task = None;
         if focused {
             let selected_key = self.detail.as_ref().and_then(|detail| {
@@ -2156,7 +2177,7 @@ impl ReviewDetailView {
         self.findings_only = only;
         self.pending_diff_scroll_top = None;
         self.pending_diff_restore_anchor = None;
-        self.pending_diff_restore_baseline = None;
+        self.pending_diff_restore_scroll_gen = None;
         self.sync_tree_and_diff(window, cx);
     }
 

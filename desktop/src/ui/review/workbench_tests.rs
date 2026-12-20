@@ -852,8 +852,8 @@ impl ReviewService for MockReviewSvc {
                     old_path: String::new(),
                     change_type: pb::FileChangeType::Modified as i32,
                     language: "rust".to_string(),
-                    added_lines: 1,
-                    deleted_lines: 1,
+                    added_lines: 0,
+                    deleted_lines: 0,
                     before_sha: "b101".to_string(),
                     after_sha: "a101".to_string(),
                     omitted_reason: String::new(),
@@ -868,7 +868,7 @@ impl ReviewService for MockReviewSvc {
                     change_type: pb::FileChangeType::Deleted as i32,
                     language: "rust".to_string(),
                     added_lines: 0,
-                    deleted_lines: 1,
+                    deleted_lines: 0,
                     before_sha: "b199".to_string(),
                     after_sha: String::new(),
                     omitted_reason: String::new(),
@@ -7819,7 +7819,8 @@ async fn rev7_review_badge_no_shrink_disconnect_scroll_reset_and_hunk_nav_clears
             };
             v.pending_diff_restore_anchor = Some(target.clone());
             v.sync_tree_and_diff(window, cx);
-            assert!(v.pending_diff_restore_anchor.is_none());
+            // #945 / #958: Restores immediately while remaining armed until trailing fetch completes.
+            assert_eq!(v.pending_diff_restore_anchor, Some(target.clone()));
             assert_eq!(v.diff_state.read(cx).top_visible_anchor(), Some(target));
 
             // Pending restore for an unloaded file is cancelled if the user scrolls manually.
@@ -7834,15 +7835,48 @@ async fn rev7_review_badge_no_shrink_disconnect_scroll_reset_and_hunk_nav_clears
             });
             v.sync_tree_and_diff(window, cx);
             assert!(v.pending_diff_restore_anchor.is_some());
-            v.diff_state.update(cx, |s, cx| {
-                s.restore_scroll_top(
-                    gpui::ListOffset {
-                        item_ix: 0,
-                        offset_in_item: px(14.),
-                    },
-                    cx,
-                );
-            });
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let vp = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).viewport_bounds()
+    });
+    assert!(
+        !vp.is_empty(),
+        "diff viewport must be laid out before scroll, got {vp:?}"
+    );
+    let gen_before = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).user_scroll_generation()
+    });
+    let scroll_pos = vp.origin + gpui::point(px(24.), px(24.));
+    visual_cx.update(|window, cx| {
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: scroll_pos,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-24.))),
+                modifiers: Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::default(),
+            }),
+            cx,
+        );
+    });
+    let gen_after = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).user_scroll_generation()
+    });
+    assert!(
+        gen_after > gen_before,
+        "ScrollEvent at {vp:?} must bump user_scroll_generation (before={gen_before}, after={gen_after})"
+    );
+    let scrolled_top =
+        visual_cx.read_entity(&detail_entity, |v, cx| v.diff_state.read(cx).scroll_top());
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.sync_tree_and_diff(window, cx);
+            assert!(
+                v.pending_diff_restore_anchor.is_none(),
+                "manual scroll must cancel pending restore before held fetch completes"
+            );
         });
     });
     let _ = held_tx.send(());
@@ -7851,7 +7885,300 @@ async fn rev7_review_badge_no_shrink_disconnect_scroll_reset_and_hunk_nav_clears
     });
     visual_cx.read_entity(&detail_entity, |v, cx| {
         assert!(v.pending_diff_restore_anchor.is_none());
-        assert_eq!(v.diff_state.read(cx).scroll_top().offset_in_item, px(14.));
+        assert_eq!(v.diff_state.read(cx).scroll_top(), scrolled_top);
+    });
+}
+
+#[gpui::test]
+fn rev9_compare_counts_stream_clamp_checkpoint_scroll_and_jump_drag_cleanup(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::code_diff::{
+        DiffLinePosition, DiffMode, DiffRowAnchor, DiffSide, DiffTopAnchor,
+    };
+    use gpui::{Modifiers, px};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "rev_1 loaded for rev9", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .review_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail")
+    });
+    visual_cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+    draw_frames(visual_cx, 2);
+
+    // #951: prepare_file_jump from Overview clears resizing_overview_rail.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.set_tab(ReviewTab::Overview, window, cx);
+            v.resizing_overview_rail = Some(crate::ui::kit::PaneResizeDrag {
+                start_x: px(300.),
+                start_width: 320.0,
+            });
+            assert!(v.prepare_file_jump("src/lib.rs", window, cx).is_some());
+            assert!(v.resizing_overview_rail.is_none());
+            assert_eq!(v.active_tab, ReviewTab::Changes);
+        });
+    });
+
+    // #956: Compare mode shows snapshot +1 and -1 even when compare_files_meta zeroes counts.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.select_compare_revision(1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "compare r1->r2 loaded for #956", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.compare_revision == 1
+                && v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/lib.rs")
+        })
+    });
+    draw_frames(visual_cx, 3);
+    assert!(
+        visual_cx.debug_bounds("diff-added-src/lib.rs").is_some(),
+        "compare header must display addition count even when metadata count is 0"
+    );
+    assert!(
+        visual_cx.debug_bounds("diff-deleted-src/lib.rs").is_some(),
+        "compare header must display deletion count even when metadata count is 0"
+    );
+
+    // Return to single-revision Stream mode for #945/#958 and #962.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.select_compare_revision(0, window, cx);
+        });
+    });
+    pump_until(visual_cx, "single rev r2 reloaded", || {
+        visual_cx.read_entity(&detail_entity, |v, _| v.compare_revision == 0 && !v.loading)
+    });
+
+    // #945 / #958: GPUI upward clamping while a trailing 40-line file is held must not lose target anchor.
+    let long_before = (1..=45)
+        .map(|n| format!("tail line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let long_after = (1..=45)
+        .map(|n| format!("tail line {n} updated"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        if let Some(f) = guard.files_by_id.get_mut(&113) {
+            f.before_content = long_before;
+            f.after_content = long_after;
+        }
+    }
+    let (tail_tx, tail_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 113,
+        gate: tail_rx,
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.focused_mode = false;
+            v.selected_file_path = Some("src/module_11.rs".to_string());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "module_11 loaded while trailing 113 held for #945/#958",
+        || {
+            visual_cx.read_entity(&detail_entity, |v, cx| {
+                v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/module_11.rs")
+                    && !v.file_load_tasks.is_empty()
+            })
+        },
+    );
+    let tail_target = DiffTopAnchor {
+        anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+            "src/module_11.rs",
+            DiffSide::Modified,
+            1,
+        )),
+        offset_in_item: px(0.),
+        mode: DiffMode::Unified,
+    };
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.pending_diff_restore_anchor = Some(tail_target.clone());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert_eq!(v.pending_diff_restore_anchor, Some(tail_target.clone()));
+        assert_ne!(
+            v.diff_state.read(cx).top_visible_anchor(),
+            Some(tail_target.clone()),
+            "expected GPUI layout_items to clamp partial Stream list upward before trailing file loads"
+        );
+    });
+    let _ = tail_tx.send(());
+    pump_until(visual_cx, "trailing 113 loaded for #945/#958", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.file_load_tasks.is_empty()
+                && v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/module_12.rs")
+        })
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert!(v.pending_diff_restore_anchor.is_none());
+        assert_eq!(
+            v.diff_state.read(cx).top_visible_anchor(),
+            Some(tail_target),
+            "trailing file arrival must restore original target anchor after GPUI clamping"
+        );
+    });
+
+    // #962: Manual scroll before leaving Changes saves scrolled position instead of obsolete pending target.
+    let (hold2_tx, hold2_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 103,
+        gate: hold2_rx,
+    });
+    let obsolete_target = DiffTopAnchor {
+        anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+            "src/module_2.rs",
+            DiffSide::Modified,
+            1,
+        )),
+        offset_in_item: px(0.),
+        mode: DiffMode::Unified,
+    };
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.selected_file_path = Some("src/lib.rs".to_string());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    pump_until(visual_cx, "lib.rs loaded while 103 held for #962", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.diff_state
+                .read(cx)
+                .files()
+                .iter()
+                .any(|f| f.path().as_ref() == "src/lib.rs")
+                && !v.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.pending_diff_restore_anchor = Some(obsolete_target.clone());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    draw_frames(visual_cx, 4);
+    let vp = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).viewport_bounds()
+    });
+    assert!(
+        !vp.is_empty(),
+        "diff viewport must be laid out before scroll, got {vp:?}"
+    );
+    let gen_before = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).user_scroll_generation()
+    });
+    let scroll_pos = vp.origin + gpui::point(px(24.), px(24.));
+    visual_cx.update(|window, cx| {
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: scroll_pos,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-44.))),
+                modifiers: Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::default(),
+            }),
+            cx,
+        );
+    });
+    let gen_after = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).user_scroll_generation()
+    });
+    assert!(
+        gen_after > gen_before,
+        "ScrollEvent at {vp:?} must bump user_scroll_generation (before={gen_before}, after={gen_after})"
+    );
+    let scrolled_anchor = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).top_visible_anchor()
+    });
+    assert!(scrolled_anchor.is_some());
+    assert_ne!(scrolled_anchor, Some(obsolete_target.clone()));
+    assert_ne!(
+        scrolled_anchor,
+        Some(DiffTopAnchor {
+            anchor: DiffRowAnchor::FileHeader {
+                path: "src/lib.rs".into(),
+            },
+            offset_in_item: px(0.),
+            mode: DiffMode::Unified,
+        }),
+        "manual scroll must advance past the top FileHeader anchor"
+    );
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.set_tab(ReviewTab::Overview, window, cx);
+        });
+    });
+    let _ = hold2_tx.send(());
+    pump_until(visual_cx, "held 103 finished for #962", || {
+        visual_cx.read_entity(&detail_entity, |v, _| v.file_load_tasks.is_empty())
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            assert!(v.go_back(window, cx));
+            assert_ne!(
+                v.pending_diff_restore_anchor,
+                Some(obsolete_target),
+                "checkpoint captured after manual scroll must not save obsolete pending target"
+            );
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert_eq!(
+            v.diff_state.read(cx).top_visible_anchor(),
+            scrolled_anchor,
+            "go_back after manual scroll must restore the manually scrolled anchor"
+        );
     });
 }
 
