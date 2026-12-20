@@ -71,8 +71,44 @@ impl OverlayIndex {
         self.max_markers_left.max(self.max_markers_right)
     }
 
-    fn max_markers_unified(&self) -> usize {
-        self.max_markers_left + self.max_markers_right
+    fn max_markers_unified(&self, files: &[DiffDocument]) -> usize {
+        if self.gutter_markers.is_empty() {
+            return 0;
+        }
+        let mut max_row = self.max_markers_per_side();
+        if self.max_markers_left == 0 || self.max_markers_right == 0 {
+            return max_row;
+        }
+        for doc in files {
+            for seg in doc.segments() {
+                for line in &seg.lines {
+                    if line.kind != DiffLineKind::Context {
+                        continue;
+                    }
+                    let (Some(old_n), Some(new_n)) = (line.old_line, line.new_line) else {
+                        continue;
+                    };
+                    let left_count = self
+                        .gutter_markers
+                        .get(&LineAnchorKey {
+                            path: doc.path().clone(),
+                            side: DiffSide::Original,
+                            line: old_n,
+                        })
+                        .map_or(0, Vec::len);
+                    let right_count = self
+                        .gutter_markers
+                        .get(&LineAnchorKey {
+                            path: doc.path().clone(),
+                            side: DiffSide::Modified,
+                            line: new_n,
+                        })
+                        .map_or(0, Vec::len);
+                    max_row = max_row.max(left_count + right_count);
+                }
+            }
+        }
+        max_row
     }
 
     fn build(
@@ -198,6 +234,7 @@ struct RenderConfig {
     split_min_ratio: f32,
     split_max_ratio: f32,
     resizing_split: bool,
+    max_markers_unified: usize,
     left_overflow: f32,
     right_overflow: f32,
     highlight_cache: RefCell<HashMap<u64, Option<Arc<HighlightedDocument>>>>,
@@ -429,25 +466,33 @@ fn split_side_gutter_width(
 impl RenderOnce for Diff {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let overlays = OverlayIndex::build(self.annotations, self.gutter_markers, self.decorations);
-        let snapshot = {
+        let (snapshot, max_markers_unified) = {
             let state = self.state.read(cx);
             if overlays.annotation_fingerprint != state.annotation_fingerprint() {
                 let annotated_rows = overlays.annotated_row_indices(state);
                 state.sync_annotations(overlays.annotation_fingerprint, annotated_rows);
             }
-            RenderStateSnapshot {
-                mode: state.mode(),
-                list_state: state.list_state(),
-                horizontal_scroll: state.horizontal_scroll(),
-                left_scroll: state.left_scroll(),
-                right_scroll: state.right_scroll(),
-                split_ratio: state.split_ratio(),
-                resizing_split: state.is_resizing_split(),
-                split_text_widths: state.estimated_split_text_widths(),
-                focus_handle: state.focus_handle(cx),
-                estimated_content_width: state.estimated_content_width(),
-                has_rows: !state.rows().is_empty(),
-            }
+            let max_markers_unified = if state.mode() == DiffMode::Split {
+                0
+            } else {
+                overlays.max_markers_unified(state.files())
+            };
+            (
+                RenderStateSnapshot {
+                    mode: state.mode(),
+                    list_state: state.list_state(),
+                    horizontal_scroll: state.horizontal_scroll(),
+                    left_scroll: state.left_scroll(),
+                    right_scroll: state.right_scroll(),
+                    split_ratio: state.split_ratio(),
+                    resizing_split: state.is_resizing_split(),
+                    split_text_widths: state.estimated_split_text_widths(),
+                    focus_handle: state.focus_handle(cx),
+                    estimated_content_width: state.estimated_content_width(),
+                    has_rows: !state.rows().is_empty(),
+                },
+                max_markers_unified,
+            )
         };
 
         let horizontal = snapshot.horizontal_scroll.clone();
@@ -511,6 +556,7 @@ impl RenderOnce for Diff {
             split_min_ratio: split_layout.min_ratio,
             split_max_ratio: split_layout.max_ratio,
             resizing_split: snapshot.resizing_split,
+            max_markers_unified,
             left_overflow,
             right_overflow,
             highlight_cache: RefCell::new(HashMap::new()),
@@ -970,7 +1016,7 @@ fn unified_gutter_width(cfg: &RenderConfig, single_column: bool) -> f32 {
     } else {
         0.0
     };
-    let marker_w = marker_slot_width(cfg.overlays.max_markers_unified());
+    let marker_w = marker_slot_width(cfg.max_markers_unified);
     let ln_w = if cfg.show_line_numbers {
         if single_column {
             LINE_NUM_WIDTH_PX
@@ -1656,8 +1702,7 @@ fn render_unified_line_row(
             markers.extend(found.iter());
         }
     }
-    let marker_slot =
-        render_marker_slot(markers, cfg.overlays.max_markers_unified(), cfg, window, cx);
+    let marker_slot = render_marker_slot(markers, cfg.max_markers_unified, cfg, window, cx);
 
     let hover_line = matches!(
         cfg.hover_highlight,
@@ -2787,9 +2832,16 @@ mod tests {
 
         visual_cx.update(|_, cx| {
             diff_state.update(cx, |s, cx| {
-                s.scroll_to_line_exact(
-                    DiffLinePosition::new("src/long.rs", DiffSide::Modified, 200),
-                    px(0.),
+                s.restore_top_anchor(
+                    &crate::ui::code_diff::DiffTopAnchor {
+                        anchor: crate::ui::code_diff::DiffRowAnchor::Line(DiffLinePosition::new(
+                            "src/long.rs",
+                            DiffSide::Modified,
+                            200,
+                        )),
+                        offset_in_item: px(0.),
+                    },
+                    true,
                     cx,
                 );
             });
@@ -3109,6 +3161,17 @@ mod tests {
             let diff_state = cx.new(|cx| {
                 let mut s = DiffState::new(vec![doc], cx);
                 s.set_mode(DiffMode::Split, cx);
+                // Force split ratio near the right edge so only the clamped minimum width protects code.
+                s.begin_split_resize(px(250.), 500.0, 0.2, 0.8, cx);
+                s.update_split_resize(
+                    &gpui::MouseMoveEvent {
+                        position: point(px(500.), px(100.)),
+                        pressed_button: Some(MouseButton::Left),
+                        modifiers: gpui::Modifiers::none(),
+                    },
+                    cx,
+                );
+                s.end_split_resize(cx);
                 s
             });
             let probe = cx.new(|_| MarkerProbeView { diff_state });
@@ -3121,12 +3184,58 @@ mod tests {
             .expect("split right cell bounds")
             .size
             .width;
+        let zero_marker_min =
+            split_side_gutter_width(true, DiffChangeIndicator::Bars, 0) + SPLIT_MIN_CODE_WIDTH_PX;
         let expected_min =
             split_side_gutter_width(true, DiffChangeIndicator::Bars, 2) + SPLIT_MIN_CODE_WIDTH_PX;
+        assert!(expected_min > zero_marker_min);
         assert!(
             f32::from(right_code_w) >= expected_min - 1.0,
             "multi-marker split cell must reserve code width >= {expected_min}, got {right_code_w:?}"
         );
+    }
+
+    #[test]
+    fn max_markers_unified_counts_only_shared_context_rows() {
+        let doc = DiffDocument::from_snapshots(
+            "src/ctx.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            "line 1\nline 2\nline 3\n",
+            "line 1\nline 2 changed\nline 3\n",
+        );
+        let unrelated = OverlayIndex::build(
+            Vec::new(),
+            vec![
+                DiffGutterMarker::new(
+                    "left-1",
+                    DiffLinePosition::new("src/ctx.rs", DiffSide::Original, 1),
+                ),
+                DiffGutterMarker::new(
+                    "right-3",
+                    DiffLinePosition::new("src/ctx.rs", DiffSide::Modified, 3),
+                ),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(unrelated.max_markers_unified(std::slice::from_ref(&doc)), 1);
+
+        let shared = OverlayIndex::build(
+            Vec::new(),
+            vec![
+                DiffGutterMarker::new(
+                    "left-1",
+                    DiffLinePosition::new("src/ctx.rs", DiffSide::Original, 1),
+                ),
+                DiffGutterMarker::new(
+                    "right-1",
+                    DiffLinePosition::new("src/ctx.rs", DiffSide::Modified, 1),
+                ),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(shared.max_markers_unified(&[doc]), 2);
     }
 
     #[gpui::test]

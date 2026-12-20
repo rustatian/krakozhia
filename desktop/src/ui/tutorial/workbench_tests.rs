@@ -2546,8 +2546,8 @@ fn tutorial_workbench_generating_to_ready_and_steps_replaced_live_refresh(cx: &m
                     .read(cx)
                     .files()
                     .first()
-                    .map(|f| f.hunk_count())
-                    == Some(1)
+                    .map(|f| f.additions())
+                    == Some(3)
         })
     });
     draw_frames(visual_cx, 2);
@@ -2659,8 +2659,8 @@ fn tutorial_workbench_generating_to_ready_and_steps_replaced_live_refresh(cx: &m
                         .read(cx)
                         .files()
                         .first()
-                        .map(|f| f.hunk_count())
-                        == Some(2)
+                        .map(|f| f.additions())
+                        == Some(5)
                 })
         },
     );
@@ -3331,13 +3331,18 @@ async fn rev5_tutorial_pane_toggles_anchor_restore_disconnect_and_dialog_focus(
             tut.show_full_context = true;
             tut.sync_step_views(window, cx);
             tut.diff_state.update(cx, |diff, cx| {
-                diff.scroll_to_line_exact(
-                    crate::ui::code_diff::DiffLinePosition::new(
-                        "src/tut.rs",
-                        DiffSide::Modified,
-                        20,
-                    ),
-                    px(0.),
+                diff.restore_top_anchor(
+                    &crate::ui::code_diff::DiffTopAnchor {
+                        anchor: crate::ui::code_diff::DiffRowAnchor::Line(
+                            crate::ui::code_diff::DiffLinePosition::new(
+                                "src/tut.rs",
+                                DiffSide::Modified,
+                                20,
+                            ),
+                        ),
+                        offset_in_item: px(0.),
+                    },
+                    true,
                     cx,
                 );
             });

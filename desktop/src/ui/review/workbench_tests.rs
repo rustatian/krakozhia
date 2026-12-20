@@ -7415,9 +7415,16 @@ async fn rev6_review_reselect_failed_switch_hidden_drag_scroll_reset_focus_filte
             v.selected_file_path = Some("src/lib.rs".to_string());
             v.sync_tree_and_diff(window, cx);
             v.diff_state.update(cx, |s, cx| {
-                s.scroll_to_line_exact(
-                    DiffLinePosition::new("src/lib.rs", DiffSide::Modified, 20),
-                    px(0.),
+                s.restore_top_anchor(
+                    &crate::ui::code_diff::DiffTopAnchor {
+                        anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                            "src/lib.rs",
+                            DiffSide::Modified,
+                            20,
+                        )),
+                        offset_in_item: px(0.),
+                    },
+                    true,
                     cx,
                 );
             });

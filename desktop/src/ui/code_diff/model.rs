@@ -10,7 +10,6 @@ use crate::pb;
 
 use super::unified_fallback::parse_unified_diff;
 
-const CONTEXT_HUNK_MERGE_GAP: u32 = 6;
 const MAX_WORD_DIFF_BLOCK_LINES: usize = 4;
 const MAX_WORD_DIFF_LINE_BYTES: usize = 2048;
 
@@ -99,7 +98,6 @@ pub enum DiffRowAnchor {
         segment_ix: usize,
     },
     Fold {
-        path: SharedString,
         first_line: DiffLinePosition,
     },
     Line(DiffLinePosition),
@@ -316,7 +314,6 @@ struct DiffDocumentData {
     segments: Vec<DiffSegment>,
     additions: usize,
     deletions: usize,
-    hunk_count: usize,
     before_source: Option<Arc<str>>,
     after_source: Option<Arc<str>>,
     foldable: bool,
@@ -359,10 +356,6 @@ impl DiffDocument {
 
     pub fn deletions(&self) -> usize {
         self.data.deletions
-    }
-
-    pub fn hunk_count(&self) -> usize {
-        self.data.hunk_count
     }
 
     pub fn before_source(&self) -> Option<&Arc<str>> {
@@ -451,7 +444,6 @@ impl DiffDocument {
             segments,
             0,
             0,
-            0,
             None,
             after_source,
             false,
@@ -494,7 +486,6 @@ impl DiffDocument {
             DiffFileStatus::Unchanged,
             language,
             segments,
-            0,
             0,
             0,
             None,
@@ -544,7 +535,6 @@ impl DiffDocument {
                 segments,
                 0,
                 0,
-                0,
                 None,
                 after_source,
                 false,
@@ -559,16 +549,13 @@ impl DiffDocument {
         let mut diff = ImaraDiff::compute(Algorithm::Histogram, &input);
         diff.postprocess_lines(&input);
 
-        let hunks: Vec<_> = diff.hunks().collect();
-        let hunk_count = count_grouped_hunks(&hunks, CONTEXT_HUNK_MERGE_GAP);
-
         let mut out_lines = Vec::with_capacity(before_lines.len().max(after_lines.len()) + 16);
         let mut before_pos: usize = 0;
         let mut after_pos: usize = 0;
         let mut additions: usize = 0;
         let mut deletions: usize = 0;
 
-        for hunk in &hunks {
+        for hunk in diff.hunks() {
             let b_start = hunk.before.start as usize;
             let b_end = hunk.before.end as usize;
             let a_start = hunk.after.start as usize;
@@ -644,7 +631,6 @@ impl DiffDocument {
             segments,
             additions,
             deletions,
-            hunk_count,
             before_source,
             after_source,
             additions > 0 || deletions > 0,
@@ -660,7 +646,6 @@ impl DiffDocument {
         segments: Vec<DiffSegment>,
         additions: usize,
         deletions: usize,
-        hunk_count: usize,
     ) -> Self {
         Self::finish(
             path.to_string(),
@@ -670,7 +655,6 @@ impl DiffDocument {
             segments,
             additions,
             deletions,
-            hunk_count,
             None,
             None,
             false,
@@ -686,7 +670,6 @@ impl DiffDocument {
         segments: Vec<DiffSegment>,
         additions: usize,
         deletions: usize,
-        hunk_count: usize,
         before_source: Option<Arc<str>>,
         after_source: Option<Arc<str>>,
         foldable: bool,
@@ -720,7 +703,6 @@ impl DiffDocument {
                 segments,
                 additions,
                 deletions,
-                hunk_count,
                 before_source,
                 after_source,
                 foldable,
@@ -732,25 +714,6 @@ impl DiffDocument {
 fn strip_line_ending(line: &str) -> &str {
     let without_lf = line.strip_suffix('\n').unwrap_or(line);
     without_lf.strip_suffix('\r').unwrap_or(without_lf)
-}
-
-fn count_grouped_hunks(hunks: &[imara_diff::Hunk], max_gap: u32) -> usize {
-    let Some(first) = hunks.first() else {
-        return 0;
-    };
-    let mut groups = 1usize;
-    let mut prev_before_end = first.before.end;
-    let mut prev_after_end = first.after.end;
-    for hunk in &hunks[1..] {
-        let before_gap = hunk.before.start.saturating_sub(prev_before_end);
-        let after_gap = hunk.after.start.saturating_sub(prev_after_end);
-        if before_gap > max_gap || after_gap > max_gap {
-            groups += 1;
-        }
-        prev_before_end = hunk.before.end;
-        prev_after_end = hunk.after.end;
-    }
-    groups
 }
 
 struct WordToken<'a> {
@@ -1259,7 +1222,6 @@ mod tests {
             name: &'static str,
             file: ReviewFile,
             expected_status: Option<DiffFileStatus>,
-            expected_hunk_count: usize,
             expected_additions: usize,
             expected_deletions: usize,
             min_source_lines: usize,
@@ -1277,7 +1239,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: None,
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -1296,7 +1257,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Modified),
-                expected_hunk_count: 2,
                 expected_additions: 2,
                 expected_deletions: 2,
                 min_source_lines: 14,
@@ -1312,7 +1272,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Modified),
-                expected_hunk_count: 1,
                 expected_additions: 1,
                 expected_deletions: 1,
                 min_source_lines: 2,
@@ -1327,7 +1286,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Added),
-                expected_hunk_count: 1,
                 expected_additions: 1,
                 expected_deletions: 0,
                 min_source_lines: 1,
@@ -1342,7 +1300,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Deleted),
-                expected_hunk_count: 1,
                 expected_additions: 0,
                 expected_deletions: 1,
                 min_source_lines: 1,
@@ -1356,7 +1313,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Added),
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -1370,7 +1326,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Deleted),
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -1388,7 +1343,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Renamed),
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 2,
@@ -1405,7 +1359,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Modified),
-                expected_hunk_count: 1,
                 expected_additions: 1,
                 expected_deletions: 1,
                 min_source_lines: 2,
@@ -1422,7 +1375,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Unchanged),
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 1,
@@ -1437,7 +1389,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: None,
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -1447,12 +1398,6 @@ mod tests {
 
         for case in cases {
             let built = build_diff_from_review(&case.file);
-            assert_eq!(
-                built.as_ref().map_or(0, DiffDocument::hunk_count),
-                case.expected_hunk_count,
-                "case '{}' hunk_count",
-                case.name
-            );
             match case.expected_status {
                 None => assert!(built.is_none(), "case '{}' expected None", case.name),
                 Some(status) => {
@@ -1497,7 +1442,8 @@ mod tests {
             ..Default::default()
         };
         let cmp_df = build_diff_from_compare(&cmp_unchanged).expect("compare unchanged");
-        assert_eq!(cmp_df.hunk_count(), 0);
+        assert_eq!(cmp_df.additions(), 0);
+        assert_eq!(cmp_df.deletions(), 0);
         assert_eq!(cmp_df.status(), DiffFileStatus::Unchanged);
         assert_eq!(cmp_df.source_lines().count(), 1);
     }
@@ -1799,7 +1745,7 @@ mod tests {
         };
 
         let diff_df = build_diff_from_tutorial(&modified).expect("tutorial diff");
-        assert_eq!(diff_df.hunk_count(), 1);
+        assert!(diff_df.additions() > 0 || diff_df.deletions() > 0);
         assert_eq!(diff_df.status(), DiffFileStatus::Modified);
         assert_eq!(diff_df.language().as_ref(), "rust");
 
