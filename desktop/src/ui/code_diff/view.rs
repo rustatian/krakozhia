@@ -466,11 +466,16 @@ impl RenderOnce for Diff {
             0.0
         };
         let horiz_for_prepaint = horizontal.clone();
+        let expected_w = if is_split {
+            split_viewport_w
+        } else {
+            unified_w
+        };
         let tracked_strip = div()
-            .when(is_split, |el| {
+            .when(!soft_wrap, |el| {
                 el.on_children_prepainted(move |_, window, _| {
                     let laid_out_w = f32::from(horiz_for_prepaint.bounds().size.width);
-                    if (laid_out_w - split_viewport_w).abs() > 0.5 {
+                    if (laid_out_w - expected_w).abs() > 0.5 {
                         window.request_animation_frame();
                     }
                 })
