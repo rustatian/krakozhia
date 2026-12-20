@@ -32,8 +32,9 @@ use crate::ui::kit::{
 use crate::ui::push_toast;
 use crate::ui::review::badges::now_unix_secs;
 use crate::ui::tag_filter::{
-    ProjectComboboxState, new_project_combobox, render_project_combobox,
-    render_selected_project_pills, selected_set_from_values, sync_project_combobox_if_dirty,
+    ProjectComboboxState, collect_sorted_project_options, new_project_combobox,
+    render_project_combobox, render_selected_project_pills, selected_set_from_values,
+    sync_project_combobox_if_dirty,
 };
 
 use super::tutorial_status_style;
@@ -151,6 +152,7 @@ fn summary_from_workspace_item(item: &WorkspaceTutorialItem) -> TutorialSummaryI
             worker_id: item.worker_id.clone(),
             created_at: item.created_at,
             updated_at: item.updated_at,
+            updated_at_nanos: item.updated_at_nanos,
             ..Default::default()
         },
         step_count: item.step_count,
@@ -195,6 +197,7 @@ fn merge_tutorial_pages(
     pages: Vec<Vec<TutorialSummaryItem>>,
     status_filter: TutorialStatusFilter,
 ) -> Vec<TutorialSummaryItem> {
+    let multi_page = pages.len() > 1;
     let mut seen = HashSet::new();
     let mut merged = Vec::new();
     for page in pages {
@@ -209,11 +212,18 @@ fn merge_tutorial_pages(
             }
         }
     }
-    merged.sort_by(|a, b| {
-        Reverse(a.tutorial.updated_at.unwrap_or(i64::MIN))
-            .cmp(&Reverse(b.tutorial.updated_at.unwrap_or(i64::MIN)))
-            .then_with(|| Reverse(&a.tutorial.id).cmp(&Reverse(&b.tutorial.id)))
-    });
+    if multi_page {
+        merged.sort_by(|a, b| {
+            let key = |r: &TutorialSummaryItem| {
+                r.tutorial
+                    .updated_at
+                    .map_or((i64::MIN, 0), |s| (s, r.tutorial.updated_at_nanos))
+            };
+            Reverse(key(a))
+                .cmp(&Reverse(key(b)))
+                .then_with(|| Reverse(&a.tutorial.id).cmp(&Reverse(&b.tutorial.id)))
+        });
+    }
     merged.truncate(INBOX_FETCH_LIMIT as usize);
     merged
 }
@@ -546,7 +556,7 @@ impl TutorialsInboxView {
         if self.project_combobox_sync.is_clean() {
             return;
         }
-        let options = self.project_options();
+        let options = collect_sorted_project_options(&self.known_projects, &self.selected_projects);
         sync_project_combobox_if_dirty(
             &self.project_combobox,
             &options,
@@ -727,33 +737,6 @@ impl TutorialsInboxView {
             });
         }));
     }
-
-    fn project_options(&self) -> Vec<String> {
-        let mut projects = BTreeSet::new();
-        for slug in self
-            .known_projects
-            .iter()
-            .chain(self.selected_projects.iter())
-        {
-            let trimmed = slug.trim();
-            if !trimmed.is_empty() {
-                projects.insert(trimmed.to_string());
-            }
-        }
-        for row in &self.last_workspace_tutorials {
-            let proj = row.project.trim();
-            if !proj.is_empty() {
-                projects.insert(proj.to_string());
-            }
-        }
-        for row in &self.tutorials {
-            let proj = row.tutorial.project.trim();
-            if !proj.is_empty() {
-                projects.insert(proj.to_string());
-            }
-        }
-        projects.into_iter().collect()
-    }
 }
 
 fn render_step_progress(completed: i32, total: i32, palette: ThemePalette) -> gpui::Div {
@@ -804,7 +787,7 @@ impl Render for TutorialsInboxView {
         let query_non_empty = !self.project_combobox.read(cx).query(cx).trim().is_empty();
         let needs_sync = !self.project_combobox_sync.is_clean();
         let project_options = if needs_sync || query_non_empty {
-            self.project_options()
+            collect_sorted_project_options(&self.known_projects, &self.selected_projects)
         } else {
             Vec::new()
         };
@@ -979,42 +962,66 @@ impl Render for TutorialsInboxView {
                     None
                 };
 
-                let mut left = v_flex().flex_1().min_w(px(220.)).gap(px(4.)).child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("tutorial-inbox-open-{id}")))
-                                .min_w_0()
-                                .truncate()
-                                .cursor_pointer()
-                                .text_size(px(Metrics::TYPE_BODY))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(palette.fg)
-                                .hover(move |s| s.text_color(palette.accent))
-                                .on_click({
-                                    let open_id = id.clone();
-                                    cx.listener(move |_, _, _, cx| {
-                                        cx.emit(TutorialsInboxEvent::OpenTutorial {
-                                            id: open_id.clone(),
-                                        });
+                let id_dbg = id.clone();
+                let id_proj = id.clone();
+                let mut left = v_flex()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .overflow_hidden()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("tutorial-inbox-open-{id}")))
+                                    .debug_selector(move || format!("tutorial-inbox-open-{id_dbg}"))
+                                    .flex_initial()
+                                    .min_w(px(80.))
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .text_size(px(Metrics::TYPE_BODY))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.fg)
+                                    .hover(move |s| s.text_color(palette.accent))
+                                    .on_click({
+                                        let open_id = id.clone();
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.emit(TutorialsInboxEvent::OpenTutorial {
+                                                id: open_id.clone(),
+                                            });
+                                        })
                                     })
-                                })
-                                .child(title.clone()),
-                        )
-                        .when(!row.tutorial.project.is_empty(), |el| {
-                            el.child(neutral_badge(row.tutorial.project.clone(), palette))
-                        })
-                        .when(!row.tutorial.language.is_empty(), |el| {
-                            el.child(
-                                neutral_badge(row.tutorial.language.clone(), palette)
-                                    .font_family(MONO_FONT),
+                                    .child(title.clone()),
                             )
-                        }),
-                );
+                            .when(!row.tutorial.project.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("tutorial-inbox-project-{id_proj}")
+                                        })
+                                        .min_w_0()
+                                        .max_w(px(140.))
+                                        .overflow_hidden()
+                                        .child(neutral_badge(
+                                            row.tutorial.project.clone(),
+                                            palette,
+                                        )),
+                                )
+                            })
+                            .when(!row.tutorial.language.is_empty(), |el| {
+                                el.child(
+                                    div().min_w_0().max_w(px(96.)).overflow_hidden().child(
+                                        neutral_badge(row.tutorial.language.clone(), palette)
+                                            .font_family(MONO_FONT),
+                                    ),
+                                )
+                            }),
+                    );
 
                 if let Some(sub) = secondary_text {
                     left = left.child(
@@ -1041,7 +1048,7 @@ impl Render for TutorialsInboxView {
                     );
                 }
 
-                let required_single_line_w = 232.0
+                let required_single_line_w = 332.0
                     + 374.0
                     + if layout.show_open_comments {
                         100.0
@@ -1309,26 +1316,44 @@ mod tests {
 
     #[test]
     fn merge_tutorial_pages_dedups_filters_active_and_sorts_desc() {
-        let row = |id: &str, updated_at: i64, status: pb::TutorialStatus| TutorialSummaryItem {
-            tutorial: TutorialRecord {
-                id: id.to_string(),
-                updated_at: Some(updated_at),
-                status,
+        let row = |id: &str, updated_at: i64, nanos: i32, status: pb::TutorialStatus| {
+            TutorialSummaryItem {
+                tutorial: TutorialRecord {
+                    id: id.to_string(),
+                    updated_at: Some(updated_at),
+                    updated_at_nanos: nanos,
+                    status,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
+            }
         };
+        // Single-page response preserves backend order while removing duplicates.
+        let single_ids: Vec<String> = merge_tutorial_pages(
+            vec![vec![
+                row("tut_first", 10, 0, pb::TutorialStatus::Ready),
+                row("tut_second", 30, 0, pb::TutorialStatus::Ready),
+                row("tut_first", 10, 0, pb::TutorialStatus::Ready),
+            ]],
+            TutorialStatusFilter::Active,
+        )
+        .into_iter()
+        .map(|r| r.tutorial.id)
+        .collect();
+        assert_eq!(single_ids, vec!["tut_first", "tut_second"]);
+
         let pages = vec![
             vec![
-                row("tut_old", 10, pb::TutorialStatus::Ready),
-                row("tut_dup", 20, pb::TutorialStatus::Ready),
-                row("tut_tie_a", 25, pb::TutorialStatus::Ready),
-                row("tut_failed", 50, pb::TutorialStatus::Failed),
+                row("tut_old", 10, 0, pb::TutorialStatus::Ready),
+                row("tut_dup", 20, 0, pb::TutorialStatus::Ready),
+                row("tut_subsec_lo", 25, 100, pb::TutorialStatus::Ready),
+                row("tut_tie_a", 25, 500, pb::TutorialStatus::Ready),
+                row("tut_failed", 50, 0, pb::TutorialStatus::Failed),
             ],
             vec![
-                row("tut_dup", 20, pb::TutorialStatus::Ready),
-                row("tut_tie_b", 25, pb::TutorialStatus::Ready),
-                row("tut_new", 30, pb::TutorialStatus::Generating),
+                row("tut_dup", 20, 0, pb::TutorialStatus::Ready),
+                row("tut_tie_b", 25, 500, pb::TutorialStatus::Ready),
+                row("tut_new", 30, 0, pb::TutorialStatus::Generating),
             ],
         ];
         let active_ids: Vec<String> =
@@ -1338,7 +1363,14 @@ mod tests {
                 .collect();
         assert_eq!(
             active_ids,
-            vec!["tut_new", "tut_tie_b", "tut_tie_a", "tut_dup", "tut_old"]
+            vec![
+                "tut_new",
+                "tut_tie_b",
+                "tut_tie_a",
+                "tut_subsec_lo",
+                "tut_dup",
+                "tut_old"
+            ]
         );
 
         let all_ids: Vec<String> = merge_tutorial_pages(pages, TutorialStatusFilter::All)
@@ -1352,6 +1384,7 @@ mod tests {
                 "tut_new",
                 "tut_tie_b",
                 "tut_tie_a",
+                "tut_subsec_lo",
                 "tut_dup",
                 "tut_old"
             ]

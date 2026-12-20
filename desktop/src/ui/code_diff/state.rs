@@ -473,35 +473,6 @@ impl DiffState {
         applied
     }
 
-    /// Returns the topmost visible code line across either side, preferring `Modified` over `Original` per row.
-    pub fn top_visible_any_line(&self) -> Option<DiffLinePosition> {
-        if self.rows.is_empty() {
-            return None;
-        }
-        let start_ix = self
-            .list_state
-            .logical_scroll_top()
-            .item_ix
-            .min(self.rows.len() - 1);
-        for row in &self.rows[start_ix..] {
-            if let Some(pos) = self
-                .row_position(row, DiffSide::Modified)
-                .or_else(|| self.row_position(row, DiffSide::Original))
-            {
-                return Some(pos);
-            }
-        }
-        for row in self.rows[..start_ix].iter().rev() {
-            if let Some(pos) = self
-                .row_position(row, DiffSide::Modified)
-                .or_else(|| self.row_position(row, DiffSide::Original))
-            {
-                return Some(pos);
-            }
-        }
-        None
-    }
-
     fn ensure_line_visible(&mut self, pos: &DiffLinePosition) -> Option<usize> {
         let file_ix = self.files.iter().position(|f| f.path() == pos.path())?;
         if self.collapsed_files.remove(pos.path()) {
@@ -1513,7 +1484,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn top_visible_any_line_anchors_deleted_file_and_set_mode_clears_drag(
+    async fn top_visible_anchor_handles_deleted_file_and_set_mode_clears_drag(
         cx: &mut TestAppContext,
     ) {
         cx.update(|cx| {
@@ -1542,10 +1513,15 @@ mod tests {
                 px(0.),
                 cx,
             );
-            let anchor = s.top_visible_any_line().expect("anchor on deleted file");
-            assert_eq!(anchor.path().as_ref(), "src/deleted.rs");
-            assert_eq!(anchor.side(), DiffSide::Original);
-            assert_eq!(anchor.line(), 2);
+            let anchor = s.top_visible_anchor().expect("anchor on deleted file");
+            assert_eq!(
+                anchor.anchor,
+                DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/deleted.rs",
+                    DiffSide::Original,
+                    2,
+                ))
+            );
 
             s.begin_split_resize(px(400.), 800.0, 0.2, 0.8, cx);
             assert!(s.is_resizing_split());

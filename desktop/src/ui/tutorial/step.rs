@@ -2166,6 +2166,13 @@ impl TutorialDetailView {
                     move |_, cx| {
                         view_files_reset.update(cx, |this, cx| {
                             this.files_pane_width = TUTORIAL_FILES_PANE_DEFAULT_W;
+                            this.last_resized_pane = Some(TutorialResizeTarget::FilesPane);
+                            if this
+                                .resizing_pane
+                                .is_some_and(|r| r.target == TutorialResizeTarget::FilesPane)
+                            {
+                                this.resizing_pane = None;
+                            }
                             cx.notify();
                         });
                     },

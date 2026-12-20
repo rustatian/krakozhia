@@ -548,7 +548,6 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
             *list_state = list_state
                 .clone()
                 .with_uniform_item_height(self.row_height_hint);
-            self.hinted_width = None;
         }
         if scroll_to_top {
             list_state.scroll_to(ListOffset {
@@ -1258,6 +1257,71 @@ mod tests {
         );
         assert_eq!(list_state.logical_scroll_top().item_ix, 0);
         assert_eq!(list_state.logical_scroll_top().offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    async fn virtualized_list_sync_rehints_only_on_width_change(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, Context, IntoElement, ListAlignment, Render, div, list};
+
+        struct ListHarness {
+            list_state: ListState,
+            sync: VirtualizedListSync<&'static str>,
+        }
+        impl Render for ListHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                list(self.list_state.clone(), |_, _, _| {
+                    div().h(px(24.)).into_any_element()
+                })
+                .size_full()
+            }
+        }
+
+        let initial_ids: Vec<&str> = (0..10).map(|_| "row").collect();
+        let (harness, visual_cx) = cx.add_window_view(|_, _| {
+            let mut list_state = ListState::new(0, ListAlignment::Top, px(200.));
+            let mut sync = VirtualizedListSync::new(px(72.));
+            sync.sync(
+                &mut list_state,
+                VirtualizedListSyncRequest {
+                    next_prefix: vec![],
+                    next_tail: &initial_ids,
+                    id_of: |id: &&str| *id,
+                    connected: true,
+                    force_scroll_top: false,
+                    should_scroll_top: |_, _| false,
+                },
+            );
+            ListHarness { list_state, sync }
+        });
+        visual_cx.simulate_resize(gpui::size(px(800.), px(400.)));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update_entity(&harness, |h, _| {
+            assert!(h.sync.keep_row_height_hint(&mut h.list_state));
+            assert!(!h.sync.keep_row_height_hint(&mut h.list_state));
+            let ids: Vec<&str> = (0..12).map(|_| "row").collect();
+            h.sync.sync(
+                &mut h.list_state,
+                VirtualizedListSyncRequest {
+                    next_prefix: vec![],
+                    next_tail: &ids,
+                    id_of: |id: &&str| *id,
+                    connected: true,
+                    force_scroll_top: false,
+                    should_scroll_top: |_, _| false,
+                },
+            );
+            assert!(!h.sync.keep_row_height_hint(&mut h.list_state));
+        });
+        visual_cx.simulate_resize(gpui::size(px(640.), px(400.)));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update_entity(&harness, |h, _| {
+            assert!(h.sync.keep_row_height_hint(&mut h.list_state));
+            assert!(!h.sync.keep_row_height_hint(&mut h.list_state));
+        });
     }
 }
 

@@ -250,6 +250,7 @@ pub struct WorkspaceTutorialItem {
     pub open_comment_count: i32,
     pub created_at: Option<i64>,
     pub updated_at: Option<i64>,
+    pub updated_at_nanos: i32,
 }
 
 impl WorkspaceTutorialItem {
@@ -267,6 +268,7 @@ impl WorkspaceTutorialItem {
 impl From<pb::TutorialSummary> for WorkspaceTutorialItem {
     fn from(summary: pb::TutorialSummary) -> Self {
         let t = summary.tutorial.unwrap_or_default();
+        let updated_at_nanos = t.updated_at.as_ref().map_or(0, |ts| ts.nanos);
         Self {
             url: summary.url,
             id: t.id,
@@ -284,6 +286,7 @@ impl From<pb::TutorialSummary> for WorkspaceTutorialItem {
             open_comment_count: summary.open_comment_count,
             created_at: ts_seconds(t.created_at),
             updated_at: ts_seconds(t.updated_at),
+            updated_at_nanos,
         }
     }
 }
@@ -355,10 +358,13 @@ fn sort_learnings(learnings: &mut [WorkspaceLearningItem]) {
 
 fn sort_tutorials(tutorials: &mut [WorkspaceTutorialItem]) {
     tutorials.sort_by(|a, b| {
-        b.updated_at
-            .unwrap_or(0)
-            .cmp(&a.updated_at.unwrap_or(0))
-            .then_with(|| a.id.cmp(&b.id))
+        let key = |t: &WorkspaceTutorialItem| {
+            t.updated_at
+                .map_or((i64::MIN, 0), |s| (s, t.updated_at_nanos))
+        };
+        std::cmp::Reverse(key(a))
+            .cmp(&std::cmp::Reverse(key(b)))
+            .then_with(|| std::cmp::Reverse(&a.id).cmp(&std::cmp::Reverse(&b.id)))
     });
 }
 

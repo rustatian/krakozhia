@@ -466,10 +466,12 @@ pub struct TutorialRecord {
     pub heartbeat_at: Option<i64>,
     pub created_at: Option<i64>,
     pub updated_at: Option<i64>,
+    pub updated_at_nanos: i32,
 }
 
 impl From<pb::Tutorial> for TutorialRecord {
     fn from(t: pb::Tutorial) -> Self {
+        let updated_at_nanos = t.updated_at.as_ref().map_or(0, |ts| ts.nanos);
         Self {
             id: t.id,
             review_id: t.review_id.filter(|s| !s.is_empty()),
@@ -491,6 +493,7 @@ impl From<pb::Tutorial> for TutorialRecord {
             heartbeat_at: ts_seconds(t.heartbeat_at),
             created_at: ts_seconds(t.created_at),
             updated_at: ts_seconds(t.updated_at),
+            updated_at_nanos,
         }
     }
 }

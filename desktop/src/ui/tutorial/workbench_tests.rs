@@ -3035,11 +3035,25 @@ async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
     let start_x = px(Metrics::SIDEBAR_W + initial_rail);
     let drag_y = px(300.);
     visual_cx.simulate_mouse_down(point(start_x, drag_y), MouseButton::Left, Modifiers::none());
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(
+            tut.resizing_pane.map(|r| r.target),
+            Some(super::detail::TutorialResizeTarget::CurriculumRail)
+        );
+    });
     visual_cx.simulate_mouse_move(
         point(px(Metrics::SIDEBAR_W + CURRICULUM_RAIL_MIN_W), drag_y),
         Some(MouseButton::Left),
         Modifiers::none(),
     );
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.curriculum_rail_width < initial_rail);
+        assert_eq!(
+            tut.last_resized_pane,
+            Some(super::detail::TutorialResizeTarget::CurriculumRail)
+        );
+        assert_eq!(tut.files_pane_width, TUTORIAL_FILES_PANE_MAX_W);
+    });
     visual_cx.simulate_mouse_move(
         point(start_x, drag_y),
         Some(MouseButton::Left),
@@ -3060,6 +3074,7 @@ async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
     );
     // #816: Dragging CurriculumRail must not mutate stored files_pane_width.
     visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.resizing_pane.is_none());
         assert_eq!(tut.files_pane_width, TUTORIAL_FILES_PANE_MAX_W);
     });
 
@@ -3079,18 +3094,33 @@ async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
         MouseButton::Left,
         Modifiers::none(),
     );
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(
+            tut.resizing_pane.map(|r| r.target),
+            Some(super::detail::TutorialResizeTarget::FilesPane)
+        );
+    });
     visual_cx.simulate_mouse_move(
-        point(files_handle_x + px(40.), drag_y),
+        point(files_handle_x - px(40.), drag_y),
         Some(MouseButton::Left),
         Modifiers::none(),
     );
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.files_pane_width < files_w);
+        assert_eq!(
+            tut.last_resized_pane,
+            Some(super::detail::TutorialResizeTarget::FilesPane)
+        );
+        assert_eq!(tut.curriculum_rail_width, rail_before_files_drag);
+    });
     visual_cx.simulate_mouse_up(
-        point(files_handle_x + px(40.), drag_y),
+        point(files_handle_x - px(40.), drag_y),
         MouseButton::Left,
         Modifiers::none(),
     );
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.resizing_pane.is_none());
         assert_eq!(
             tut.curriculum_rail_width, rail_before_files_drag,
             "dragging FilesPane must not mutate stored curriculum_rail_width"
@@ -3224,8 +3254,6 @@ async fn rev5_tutorial_pane_toggles_anchor_restore_disconnect_and_dialog_focus(
 ) {
     use gpui::{Focusable as _, px, size};
 
-    use super::detail::min_required_pane_budget;
-
     let (h, visual_cx) = open_connected_shell(cx);
     visual_cx.update(|window, cx| {
         h.shell.update(cx, |shell, cx| {
@@ -3269,9 +3297,8 @@ async fn rev5_tutorial_pane_toggles_anchor_restore_disconnect_and_dialog_focus(
             assert!(layout_after.curriculum_rail.is_none());
         });
     });
-    assert!(min_required_pane_budget(true, true, false) > 690.0);
 
-    // #810: History checkpoint restores exact DiffLinePosition across fold expansion.
+    // #810: History checkpoint restores exact DiffRowAnchor across fold collapse.
     visual_cx.simulate_resize(size(px(1200.), px(720.)));
     let before_lines: Vec<String> = (1..=40).map(|i| format!("let line_{i} = {i};")).collect();
     let mut after_lines = before_lines.clone();
@@ -3301,28 +3328,38 @@ async fn rev5_tutorial_pane_toggles_anchor_restore_disconnect_and_dialog_focus(
             );
             tut.selected_file_path = Some("src/tut.rs".to_string());
             tut.last_diff_signature = None;
-            tut.show_full_context = false;
+            tut.show_full_context = true;
             tut.sync_step_views(window, cx);
             tut.diff_state.update(cx, |diff, cx| {
                 diff.scroll_to_line_exact(
                     crate::ui::code_diff::DiffLinePosition::new(
                         "src/tut.rs",
                         DiffSide::Modified,
-                        40,
+                        20,
                     ),
                     px(0.),
                     cx,
                 );
             });
             tut.select_step(2, window, cx);
-            tut.show_full_context = true;
+            tut.show_full_context = false;
             assert!(tut.go_back(window, cx));
+            assert!(!tut.show_full_context);
             let restored = tut
                 .diff_state
                 .read(cx)
-                .top_visible_any_line()
+                .top_visible_anchor()
                 .expect("restored anchor");
-            assert_eq!(restored.line(), 40);
+            assert_eq!(
+                restored.anchor,
+                crate::ui::code_diff::DiffRowAnchor::Line(
+                    crate::ui::code_diff::DiffLinePosition::new(
+                        "src/tut.rs",
+                        DiffSide::Modified,
+                        20,
+                    )
+                )
+            );
         });
     });
 
@@ -3331,17 +3368,21 @@ async fn rev5_tutorial_pane_toggles_anchor_restore_disconnect_and_dialog_focus(
         tut_entity.update(cx, |tut, cx| {
             let pos =
                 crate::ui::code_diff::DiffLinePosition::new("src/tut.rs", DiffSide::Modified, 5);
+            let anchor = crate::ui::code_diff::DiffTopAnchor {
+                anchor: crate::ui::code_diff::DiffRowAnchor::Line(pos.clone()),
+                offset_in_item: px(0.),
+            };
             tut.pending_scroll_line = Some(pos.clone());
-            tut.pending_diff_restore_line = Some(pos.clone());
+            tut.pending_diff_restore_anchor = Some(anchor.clone());
             tut.disconnect_for_connection(cx);
             assert!(tut.pending_scroll_line.is_none());
-            assert!(tut.pending_diff_restore_line.is_none());
+            assert!(tut.pending_diff_restore_anchor.is_none());
 
-            tut.pending_scroll_line = Some(pos.clone());
-            tut.pending_diff_restore_line = Some(pos);
+            tut.pending_scroll_line = Some(pos);
+            tut.pending_diff_restore_anchor = Some(anchor);
             tut.reset_for_connection(false, false, window, cx);
             assert!(tut.pending_scroll_line.is_none());
-            assert!(tut.pending_diff_restore_line.is_none());
+            assert!(tut.pending_diff_restore_anchor.is_none());
         });
     });
 
@@ -3390,4 +3431,272 @@ async fn rev5_tutorial_pane_toggles_anchor_restore_disconnect_and_dialog_focus(
             "confirming tutorial history dialog must restore focus to TutorialDetailView"
         );
     });
+}
+
+#[gpui::test]
+async fn rev6_tutorial_inbox_badges_pending_clears_reset_priority_and_hidden_drag_abort(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, point, px, size};
+
+    use super::detail::{
+        CURRICULUM_RAIL_DEFAULT_W, TUTORIAL_FILES_PANE_DEFAULT_W, TutorialPaneResize,
+        TutorialResizeTarget,
+    };
+    use crate::ui::code_diff::{DiffLinePosition, DiffRowAnchor, DiffTopAnchor};
+    use crate::ui::kit::{Metrics, PaneResizeDrag};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    // #836 / #855: Long badges keep title >= 80px and project <= 140.5px at 900px; short title keeps badge adjacent at 1280px.
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.tutorials_inbox.clone());
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Tutorials, window, cx);
+        });
+    });
+    pump_until(visual_cx, "tutorial inbox loaded initial rows", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            !inbox.tutorials.is_empty() && !inbox.loading
+        })
+    });
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        let mut long_row = inbox.tutorials[0].clone();
+        long_row.tutorial.id = "tut_long_badges".to_string();
+        long_row.tutorial.title =
+            "Tutorial title must stay readable beside long badges".to_string();
+        long_row.tutorial.project =
+            "very-long-project-slug-name-for-tutorial-badge-truncation".to_string();
+        long_row.tutorial.language = "typescript-react-extended".to_string();
+
+        let mut short_row = inbox.tutorials[0].clone();
+        short_row.tutorial.id = "tut_short_badges".to_string();
+        short_row.tutorial.title = "Short".to_string();
+        short_row.tutorial.project = "krakozhia".to_string();
+        short_row.tutorial.language = "rust".to_string();
+
+        inbox.tutorials = vec![long_row, short_row];
+        cx.notify();
+    });
+    visual_cx.simulate_resize(size(px(900.), px(640.)));
+    draw_frames(visual_cx, 3);
+    let long_title_b = visual_cx
+        .debug_bounds("tutorial-inbox-open-tut_long_badges")
+        .expect("long tutorial title bounds");
+    let long_proj_b = visual_cx
+        .debug_bounds("tutorial-inbox-project-tut_long_badges")
+        .expect("long tutorial project badge bounds");
+    assert!(
+        f32::from(long_title_b.size.width) >= 80.0,
+        "long badges must not collapse tutorial title below 80px, got {:?}",
+        long_title_b.size.width
+    );
+    assert!(
+        f32::from(long_proj_b.size.width) <= 140.5,
+        "tutorial project badge must cap at 140px, got {:?}",
+        long_proj_b.size.width
+    );
+    assert!(
+        long_title_b.origin.x + long_title_b.size.width <= long_proj_b.origin.x + px(0.5),
+        "tutorial title and project badge must not overlap"
+    );
+
+    visual_cx.simulate_resize(size(px(1280.), px(720.)));
+    draw_frames(visual_cx, 3);
+    let short_title_b = visual_cx
+        .debug_bounds("tutorial-inbox-open-tut_short_badges")
+        .expect("short tutorial title bounds");
+    let short_proj_b = visual_cx
+        .debug_bounds("tutorial-inbox-project-tut_short_badges")
+        .expect("short tutorial project badge bounds");
+    let gap =
+        f32::from(short_proj_b.origin.x - (short_title_b.origin.x + short_title_b.size.width));
+    assert!(
+        (0.0..=16.0).contains(&gap),
+        "short tutorial title must keep project badge adjacent within 16px, got {gap}"
+    );
+
+    // Navigate to TutorialDetail for #835, #844, #845.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded for rev6", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    // #835: Navigation helpers clear stale pending_diff_restore_anchor (and line when line <= 0).
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            let pos = DiffLinePosition::new("src/tut.rs", DiffSide::Modified, 5);
+            let anchor = DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(pos.clone()),
+                offset_in_item: px(0.),
+            };
+
+            tut.pending_scroll_line = Some(pos.clone());
+            tut.pending_diff_restore_anchor = Some(anchor.clone());
+            tut.select_file_by_path("src/other.rs", window, cx);
+            assert!(tut.pending_scroll_line.is_none());
+            assert!(tut.pending_diff_restore_anchor.is_none());
+
+            tut.pending_scroll_line = Some(pos);
+            tut.pending_diff_restore_anchor = Some(anchor.clone());
+            tut.open_section_in_mode(TutorialCodeMode::Diff, "src/tut.rs", 0, window, cx);
+            assert!(tut.pending_scroll_line.is_none());
+            assert!(tut.pending_diff_restore_anchor.is_none());
+
+            tut.pending_diff_restore_anchor = Some(anchor);
+            tut.jump_to_file_and_line("src/step2.rs", 1, Some(2), None, window, cx);
+            assert!(tut.pending_diff_restore_anchor.is_none());
+        });
+    });
+
+    // #844: Double-click reset updates last_resized_pane and resets width.
+    visual_cx.simulate_resize(size(px(1200.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_open = true;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = false;
+            tut.curriculum_rail_width = 320.0;
+            tut.files_pane_width = 290.0;
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let (rail_w, files_w) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail"),
+            layout.files_pane.expect("files"),
+        )
+    });
+    visual_cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(px(Metrics::SIDEBAR_W + rail_w), px(300.)),
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(tut.curriculum_rail_width, CURRICULUM_RAIL_DEFAULT_W);
+        assert_eq!(
+            tut.last_resized_pane,
+            Some(TutorialResizeTarget::CurriculumRail)
+        );
+    });
+    let rail_after_reset = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("rail")
+    });
+    visual_cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(
+            px(Metrics::SIDEBAR_W + rail_after_reset + files_w),
+            px(300.),
+        ),
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(tut.files_pane_width, TUTORIAL_FILES_PANE_DEFAULT_W);
+        assert_eq!(tut.last_resized_pane, Some(TutorialResizeTarget::FilesPane));
+    });
+    // Constrained viewport preserves the last-resized FilesPane and shrinks CurriculumRail first.
+    visual_cx.simulate_resize(size(px(1060.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, _| {
+            tut.curriculum_rail_width = 360.0;
+            let layout = tut.effective_pane_layout(window);
+            assert_eq!(layout.files_pane, Some(TUTORIAL_FILES_PANE_DEFAULT_W));
+            assert!(layout.curriculum_rail.is_some_and(|w| w < 360.0));
+        });
+    });
+
+    // #845: Aborting a drag on a hidden pane clears resizing_pane without stopping move propagation.
+    let saw_move = std::rc::Rc::new(std::cell::Cell::new(false));
+    let saw_move_clone = std::rc::Rc::clone(&saw_move);
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |shell, cx| shell.navigate(AppRoute::Home, window, cx));
+        tut_entity.update(cx, |tut, cx| {
+            tut.files_pane_open = false;
+            tut.resizing_pane = Some(TutorialPaneResize {
+                target: TutorialResizeTarget::FilesPane,
+                drag: PaneResizeDrag {
+                    start_x: px(300.),
+                    start_width: 240.0,
+                },
+            });
+            cx.notify();
+        });
+    });
+    struct MoveProbe {
+        detail: gpui::Entity<super::detail::TutorialDetailView>,
+        saw_move: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+    impl gpui::Render for MoveProbe {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
+            let saw_move = std::rc::Rc::clone(&self.saw_move);
+            gpui::div()
+                .size_full()
+                .on_mouse_move(move |_, _, _| saw_move.set(true))
+                .child(self.detail.clone())
+        }
+    }
+    let detail_for_probe = tut_entity.clone();
+    let (_probe_root, probe_cx) = cx.add_window_view(move |window, cx| {
+        let probe = cx.new(|_| MoveProbe {
+            detail: detail_for_probe,
+            saw_move: saw_move_clone,
+        });
+        gpui_component::Root::new(probe, window, cx)
+    });
+    probe_cx.simulate_resize(size(px(1200.), px(720.)));
+    draw_frames(probe_cx, 2);
+    probe_cx.simulate_mouse_move(
+        point(px(340.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(probe_cx, 1);
+    probe_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.resizing_pane.is_none());
+    });
+    assert!(
+        saw_move.get(),
+        "hidden pane drag abort must not swallow mouse move propagation"
+    );
 }
