@@ -1097,12 +1097,108 @@ mod tests {
         );
     }
 
-    #[test]
-    fn block_instance_hash_separates_identical_sources_by_offset() {
-        let src_hash = hash_source("flowchart LR\n  A --> B");
-        let first = block_instance_hash(src_hash, 0);
-        let second = block_instance_hash(src_hash, 42);
-        assert_ne!(first, second);
-        assert_eq!(first, block_instance_hash(src_hash, 0));
+    #[gpui::test]
+    async fn duplicate_mermaid_blocks_scroll_independently(cx: &mut gpui::TestAppContext) {
+        use gpui::{
+            Modifiers, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point,
+        };
+        use gpui_component::Root;
+
+        use crate::ui::kit::markdown_view;
+
+        cx.update(gpui_component::init);
+        let wide_src = "flowchart LR\n  A[Alpha Service] --> B[Beta Service] --> C[Gamma Service] --> D[Delta Service]";
+        let prefix = "### Duplicate Blocks\n\n";
+        let fence = format!("```mermaid\n{wide_src}\n```");
+        let sep = "\n\nSpacer\n\n";
+        let md = format!("{prefix}{fence}{sep}{fence}");
+        let offset_1 = prefix.len();
+        let offset_2 = prefix.len() + fence.len() + sep.len();
+        let plugin = MermaidMarkdownPlugin::new();
+
+        struct DualHost {
+            plugin: MermaidMarkdownPlugin,
+            markdown: String,
+        }
+        impl Render for DualHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                div().size_full().bg(palette.bg).child(markdown_view(
+                    "dual-mermaid-md",
+                    self.markdown.clone(),
+                    self.plugin.clone(),
+                    palette,
+                ))
+            }
+        }
+
+        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
+            let host = cx.new(|_| DualHost {
+                plugin,
+                markdown: md,
+            });
+            Root::new(host, window, cx)
+        });
+        visual_cx.simulate_resize(size(px(380.), px(900.)));
+        visual_cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        visual_cx.run_until_parked();
+        for _ in 0..4 {
+            visual_cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        }
+
+        let src_hash = hash_source(wide_src);
+        let h1 = block_instance_hash(src_hash, offset_1);
+        let h2 = block_instance_hash(src_hash, offset_2);
+        assert_ne!(h1, h2);
+        let vp1_sel: &'static str = Box::leak(format!("mermaid-vp-{h1:x}").into_boxed_str());
+        let c1_sel: &'static str = Box::leak(format!("mermaid-content-{h1:x}").into_boxed_str());
+        let vp2_sel: &'static str = Box::leak(format!("mermaid-vp-{h2:x}").into_boxed_str());
+        let c2_sel: &'static str = Box::leak(format!("mermaid-content-{h2:x}").into_boxed_str());
+
+        let vp1 = visual_cx.debug_bounds(vp1_sel).expect("first viewport");
+        let c1_before = visual_cx.debug_bounds(c1_sel).expect("first content");
+        let _vp2 = visual_cx.debug_bounds(vp2_sel).expect("second viewport");
+        let c2_before = visual_cx.debug_bounds(c2_sel).expect("second content");
+        assert!(
+            c1_before.size.width > vp1.size.width,
+            "first Mermaid block must overflow viewport horizontally (content={c1_before:?}, vp={vp1:?})"
+        );
+
+        visual_cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: vp1.center(),
+                    delta: ScrollDelta::Pixels(point(px(-120.), px(0.))),
+                    modifiers: Modifiers::none(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::default(),
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        });
+
+        let c1_after = visual_cx.debug_bounds(c1_sel).expect("first content after");
+        let c2_after = visual_cx
+            .debug_bounds(c2_sel)
+            .expect("second content after");
+        assert!(
+            c1_after.origin.x < c1_before.origin.x,
+            "scrolling first duplicate Mermaid block must shift first content left (before={:?}, after={:?})",
+            c1_before.origin.x,
+            c1_after.origin.x
+        );
+        assert_eq!(
+            c2_after.origin.x, c2_before.origin.x,
+            "scrolling first duplicate Mermaid block must leave second content unchanged"
+        );
     }
 }

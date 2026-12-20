@@ -865,7 +865,6 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
         };
         let code_el = div()
             .flex_shrink_0()
-            .p(px(12.))
             .font_family(MONO_FONT)
             .text_size(px(Metrics::TYPE_DESC))
             .text_color(palette.fg)
@@ -875,6 +874,7 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
             id: SharedString::from(format!("{id_prefix}-code-scroll")),
             content: code_el,
             palette,
+            inner_pad: 12.0,
         });
         return surface_card(palette).child(body).into_any_element();
     }
@@ -886,6 +886,7 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
         id: SharedString::from(format!("{id_prefix}-scroll")),
         content: inner_canvas,
         palette,
+        inner_pad: 0.0,
     });
 
     if !diagram.edges.is_empty() {
@@ -1024,6 +1025,7 @@ fn diagram_scroll_viewport(
     content: AnyElement,
     handle: ScrollHandle,
     palette: ThemePalette,
+    inner_pad: f32,
 ) -> AnyElement {
     let frame_id = SharedString::from(format!("{id}-frame"));
     let hbar_id = SharedString::from(format!("{id}-hbar"));
@@ -1035,7 +1037,7 @@ fn diagram_scroll_viewport(
             scroll_handle: handle,
             palette,
             outer_margin_y: 0.0,
-            inner_pad: 0.0,
+            inner_pad,
             wrap_flex_shrink_0: false,
             viewport_debug_selector: None,
             content_debug_selector: None,
@@ -1049,6 +1051,7 @@ struct DiagramScrollViewport {
     id: SharedString,
     content: AnyElement,
     palette: ThemePalette,
+    inner_pad: f32,
 }
 
 impl RenderOnce for DiagramScrollViewport {
@@ -1059,7 +1062,7 @@ impl RenderOnce for DiagramScrollViewport {
             |_, _| ScrollHandle::new(),
         );
         let handle = handle_state.read(cx).clone();
-        diagram_scroll_viewport(self.id, self.content, handle, self.palette)
+        diagram_scroll_viewport(self.id, self.content, handle, self.palette, self.inner_pad)
     }
 }
 
@@ -1637,6 +1640,7 @@ mod tests {
                     canvas,
                     self.diagram_handle.clone(),
                     palette,
+                    0.0,
                 );
                 div()
                     .id("parent-vscroll")

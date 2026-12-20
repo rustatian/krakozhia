@@ -694,6 +694,9 @@ pub(super) fn paint_draw_list(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if bounds.intersect(&window.content_mask().bounds).is_empty() {
+        return;
+    }
     let vp = draw_list.viewport();
     let ctx = DrawContext {
         origin: bounds.origin,
