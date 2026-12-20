@@ -2174,7 +2174,12 @@ impl TutorialDetailView {
                                     start_x,
                                     start_width: effective_w,
                                 },
-                                locked_rail_width: layout.curriculum_rail,
+                                locked_rail: layout.curriculum_rail.map(|rail_width| {
+                                    super::detail::ConstrainedRailCap {
+                                        rail_width,
+                                        side_budget: layout.side_budget,
+                                    }
+                                }),
                             });
                             cx.notify();
                         });

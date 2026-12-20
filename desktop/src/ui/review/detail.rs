@@ -886,12 +886,16 @@ impl ReviewDetailView {
             .filter(|title| !title.trim().is_empty())
     }
 
-    pub(super) fn clear_pending_diff_scroll_targets(&mut self) {
-        self.pending_scroll_line = None;
-        self.pending_scroll_file = None;
+    pub(super) fn clear_pending_diff_restore_targets(&mut self) {
         self.pending_diff_scroll_top = None;
         self.pending_diff_restore_anchor = None;
         self.pending_diff_restore_scroll_gen = None;
+    }
+
+    pub(super) fn clear_pending_diff_scroll_targets(&mut self) {
+        self.pending_scroll_line = None;
+        self.pending_scroll_file = None;
+        self.clear_pending_diff_restore_targets();
     }
 
     fn has_user_scrolled_since_pending_restore(&self, cx: &App) -> bool {
@@ -2142,7 +2146,7 @@ impl ReviewDetailView {
         self.clear_active_pane_drags(cx);
         self.cancel_in_flight_view_switch(cx);
         self.push_nav_checkpoint(cx);
-        self.clear_pending_diff_scroll_targets();
+        self.clear_pending_diff_restore_targets();
         self.active_tab = tab;
         cx.notify();
     }
@@ -2193,6 +2197,7 @@ impl ReviewDetailView {
     }
 
     pub fn toggle_full_context(&mut self, cx: &mut Context<Self>) {
+        self.clear_pending_diff_restore_targets();
         self.show_full_context = !self.show_full_context;
         let context_lines = if self.show_full_context {
             None

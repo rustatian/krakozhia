@@ -59,6 +59,7 @@ pub(super) struct TutorialPaneLayout {
     pub(super) curriculum_rail: Option<f32>,
     pub(super) files_pane: Option<f32>,
     pub(super) show_checks_drawer: bool,
+    pub(super) side_budget: f32,
 }
 
 pub(super) const CURRICULUM_RAIL_DEFAULT_W: f32 = 260.0;
@@ -76,15 +77,15 @@ pub(super) enum TutorialResizeTarget {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ConstrainedRailCap {
-    rail_width: f32,
-    side_budget: f32,
+    pub(super) rail_width: f32,
+    pub(super) side_budget: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct TutorialPaneResize {
     pub(super) target: TutorialResizeTarget,
     pub(super) drag: PaneResizeDrag,
-    pub(super) locked_rail_width: Option<f32>,
+    pub(super) locked_rail: Option<ConstrainedRailCap>,
 }
 
 pub(super) fn min_required_pane_budget(rail: bool, files: bool, drawer: bool) -> f32 {
@@ -792,6 +793,26 @@ impl TutorialDetailView {
             curriculum_rail: rail,
             files_pane: files,
             show_checks_drawer: show_drawer,
+            side_budget,
+        }
+    }
+
+    fn prune_expired_rail_cap(&mut self, window: &Window) {
+        let Some(cap) = self.constrained_rail_cap else {
+            return;
+        };
+        let layout = self.effective_pane_layout(window);
+        if layout.curriculum_rail.is_none() || layout.files_pane.is_none() {
+            self.constrained_rail_cap = None;
+            return;
+        }
+        let preferred_rail = self
+            .curriculum_rail_width
+            .clamp(CURRICULUM_RAIL_MIN_W, CURRICULUM_RAIL_MAX_W);
+        let max_rail = (cap.rail_width + (layout.side_budget - cap.side_budget).max(0.0))
+            .clamp(CURRICULUM_RAIL_MIN_W, CURRICULUM_RAIL_MAX_W);
+        if max_rail + 0.5 >= preferred_rail {
+            self.constrained_rail_cap = None;
         }
     }
 
@@ -2815,6 +2836,7 @@ impl Render for TutorialDetailView {
         let palette = ThemePalette::for_mode(cx.theme().mode);
 
         if let Some(detail) = self.detail.clone() {
+            self.prune_expired_rail_cap(window);
             let main_content = match self.selection {
                 TutorialSelection::Overview => {
                     self.render_overview_page(&detail, palette, window, cx)
@@ -2854,13 +2876,27 @@ impl Render for TutorialDetailView {
                                 return false;
                             };
                             let layout = this.effective_pane_layout(window);
-                            let effective_locked_rail = (resize.target
+                            let effective_locked_cap = (resize.target
                                 == TutorialResizeTarget::FilesPane)
                                 .then(|| {
                                     layout.curriculum_rail.map(|curr| {
-                                        resize
-                                            .locked_rail_width
-                                            .map_or(curr, |locked| locked.min(curr))
+                                        let rail_width = match resize.locked_rail {
+                                            Some(locked) => {
+                                                let adjusted = (locked.rail_width
+                                                    + (layout.side_budget - locked.side_budget)
+                                                        .max(0.0))
+                                                .clamp(
+                                                    CURRICULUM_RAIL_MIN_W,
+                                                    CURRICULUM_RAIL_MAX_W,
+                                                );
+                                                curr.min(adjusted)
+                                            }
+                                            None => curr,
+                                        };
+                                        ConstrainedRailCap {
+                                            rail_width,
+                                            side_budget: layout.side_budget,
+                                        }
                                     })
                                 })
                                 .flatten();
@@ -2889,8 +2925,9 @@ impl Render for TutorialDetailView {
                                         cx.notify();
                                         return false;
                                     };
-                                    // #922 / #950: Clamp locked rail width to the current effective rail width.
-                                    let peer_min = effective_locked_rail.unwrap_or(0.0);
+                                    // #922 / #950 / #990: Clamp locked rail cap against current budget.
+                                    let peer_min =
+                                        effective_locked_cap.map_or(0.0, |cap| cap.rail_width);
                                     (
                                         current_w,
                                         TUTORIAL_FILES_PANE_MIN_W,
@@ -2899,15 +2936,7 @@ impl Render for TutorialDetailView {
                                     )
                                 }
                             };
-                            let drawer_w = if layout.show_checks_drawer {
-                                TUTORIAL_CHECKS_DRAWER_W
-                            } else {
-                                0.0
-                            };
-                            let side_budget = (this.content_pane_budget(window)
-                                - TUTORIAL_MIN_CENTER_CODE_W
-                                - drawer_w)
-                                .max(0.0);
+                            let side_budget = layout.side_budget;
                             let max_w = (side_budget - peer_min_w).clamp(min_w, hard_max_w);
                             let mut drag_opt = Some(resize.drag);
                             match update_pane_resize_drag(
@@ -2925,12 +2954,11 @@ impl Render for TutorialDetailView {
                                             this.constrained_rail_cap = None;
                                         }
                                         TutorialResizeTarget::FilesPane => {
-                                            // #961: Keep preferred curriculum_rail_width intact via transient cap.
-                                            this.constrained_rail_cap = effective_locked_rail
-                                                .filter(|&w| w + 0.5 < this.curriculum_rail_width)
-                                                .map(|rail_width| ConstrainedRailCap {
-                                                    rail_width,
-                                                    side_budget,
+                                            // #961 / #990: Keep preferred curriculum_rail_width intact via transient cap.
+                                            this.constrained_rail_cap = effective_locked_cap
+                                                .filter(|cap| {
+                                                    cap.rail_width + 0.5
+                                                        < this.curriculum_rail_width
                                                 });
                                             this.files_pane_width = width;
                                         }
@@ -2939,7 +2967,7 @@ impl Render for TutorialDetailView {
                                     this.resizing_pane = drag_opt.map(|drag| TutorialPaneResize {
                                         target: resize.target,
                                         drag,
-                                        locked_rail_width: effective_locked_rail,
+                                        locked_rail: effective_locked_cap,
                                     });
                                     cx.notify();
                                 }
@@ -3018,7 +3046,7 @@ impl Render for TutorialDetailView {
                                                 start_x,
                                                 start_width: effective_w,
                                             },
-                                            locked_rail_width: None,
+                                            locked_rail: None,
                                         });
                                         cx.notify();
                                     });

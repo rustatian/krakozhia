@@ -3165,7 +3165,7 @@ async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
                     start_x: px(400.),
                     start_width: 220.0,
                 },
-                locked_rail_width: None,
+                locked_rail: None,
             });
             cx.notify();
         });
@@ -3705,7 +3705,7 @@ async fn rev6_tutorial_inbox_badges_pending_clears_reset_priority_and_hidden_dra
                     start_x: px(300.),
                     start_width: 240.0,
                 },
-                locked_rail_width: None,
+                locked_rail: None,
             });
             cx.notify();
         });
@@ -3777,6 +3777,7 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
             !inbox.tutorials.is_empty() && !inbox.loading
         })
     });
+    let saved_tutorials = visual_cx.read_entity(&inbox_entity, |inbox, _| inbox.tutorials.clone());
     visual_cx.update_entity(&inbox_entity, |inbox, cx| {
         let mut r = inbox.tutorials[0].clone();
         r.tutorial.id = "tut_lang_cap".to_string();
@@ -3825,7 +3826,21 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
         "language badge must not shrink (wide={wide_lang:?}, narrow={narrow_lang:?})"
     );
 
-    // #917: Interactive TutorialsInboxView project filter trigger wiring.
+    // #917 / #985 / #997: Restore mixed project rows before interactive TutorialsInboxView filter check.
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        inbox.tutorials = saved_tutorials;
+        cx.notify();
+    });
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            inbox
+                .tutorials
+                .iter()
+                .any(|t| t.tutorial.project == "infra")
+        }),
+        "infra row must be present before filtering to krakozhia"
+    );
     let proj_trigger = visual_cx
         .debug_bounds("tutorials-project-filter-trigger")
         .expect("tutorials project filter trigger");
@@ -3836,7 +3851,12 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
         .debug_bounds("tutorials-project-filter-opt-krakozhia")
         .expect("krakozhia option in tutorial filter");
     visual_cx.simulate_click(krak_opt.center(), Modifiers::none());
-    visual_cx.run_until_parked();
+    pump_until(visual_cx, "filtered tutorials loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            let inbox = shell.tutorials_inbox.read(cx);
+            !inbox.loading && inbox.selected_projects.contains("krakozhia")
+        })
+    });
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&h.shell, |shell, cx| {
         let inbox = shell.tutorials_inbox.read(cx);
@@ -3845,14 +3865,30 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
             "clicking krakozhia option must update selected_projects"
         );
         assert!(
-            !inbox.tutorials.is_empty()
-                && inbox
-                    .tutorials
-                    .iter()
-                    .all(|t| t.tutorial.project == "krakozhia"),
+            inbox
+                .tutorials
+                .iter()
+                .all(|t| t.tutorial.project == "krakozhia"),
             "filtered tutorial inbox rows must match only krakozhia"
         );
+        assert!(
+            inbox.tutorials.iter().any(|t| t.tutorial.id == "tut_1"),
+            "real krakozhia tutorial tut_1 must appear after filter refresh"
+        );
+        assert!(
+            !inbox
+                .tutorials
+                .iter()
+                .any(|t| t.tutorial.id == "tut_lang_cap"),
+            "synthetic tut_lang_cap row must be replaced by filtered server rows"
+        );
     });
+    assert!(
+        visual_cx
+            .debug_bounds("tutorials-project-filter-opt-krakozhia")
+            .is_some(),
+        "popover must remain open before pressing escape"
+    );
     visual_cx.simulate_keystrokes("escape");
     visual_cx.run_until_parked();
     draw_frames(visual_cx, 2);
@@ -3980,7 +4016,10 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
                     start_x: px(300.),
                     start_width: 240.0,
                 },
-                locked_rail_width: Some(260.0),
+                locked_rail: Some(super::detail::ConstrainedRailCap {
+                    rail_width: 260.0,
+                    side_budget: 530.0,
+                }),
             });
         });
     });
@@ -4342,17 +4381,35 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
         .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
         .expect("tutorial detail entity");
 
-    // #948 / #963: Hunk buttons stay disabled and do not cancel pending_diff_target while step 2 loads.
+    // #948 / #963 / #1001: Hunk buttons stay disabled while step 2 loads, and delivering a
+    // modified file lands on the requested deleted-only Before line.
     let (step2_tx, step2_rx) = tokio::sync::oneshot::channel::<()>();
     {
         let mut guard = h.server.state.lock().expect("lock");
-        let long_after: String = (1..=80)
+        let before_lines: String = (1..=80)
+            .map(|i| {
+                if (38..=40).contains(&i) {
+                    format!("let removed_line_{i} = {i};\n")
+                } else {
+                    format!("pub fn step2_line_{i}() -> usize {{ {i} }}\n")
+                }
+            })
+            .collect();
+        let after_lines: String = (1..=80)
+            .filter(|i| !(38..=40).contains(i))
             .map(|i| format!("pub fn step2_line_{i}() -> usize {{ {i} }}\n"))
             .collect();
-        let long_unified: String =
-            std::iter::once("--- /dev/null\n+++ b/src/step2.rs\n@@ -0,0 +1,80 @@\n".to_string())
-                .chain((1..=80).map(|i| format!("+pub fn step2_line_{i}() -> usize {{ {i} }}\n")))
-                .collect();
+        let mod_unified: String = std::iter::once(
+            "--- a/src/step2.rs\n+++ b/src/step2.rs\n@@ -1,80 +1,77 @@\n".to_string(),
+        )
+        .chain((1..=80).map(|i| {
+            if (38..=40).contains(&i) {
+                format!("-let removed_line_{i} = {i};\n")
+            } else {
+                format!(" pub fn step2_line_{i}() -> usize {{ {i} }}\n")
+            }
+        }))
+        .collect();
         guard.step_files.insert(
             StepFileCacheKey {
                 tutorial_id: "tut_1".to_string(),
@@ -4363,13 +4420,13 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
                 tutorial_id: "tut_1".to_string(),
                 step_index: 2,
                 path: "src/step2.rs".to_string(),
-                change_type: pb::FileChangeType::Added as i32,
+                change_type: pb::FileChangeType::Modified as i32,
                 language: "rust".to_string(),
-                added_lines: 80,
-                deleted_lines: 0,
-                before_content: String::new(),
-                after_content: long_after,
-                unified_diff: long_unified,
+                added_lines: 0,
+                deleted_lines: 3,
+                before_content: before_lines,
+                after_content: after_lines,
+                unified_diff: mod_unified,
             }],
         );
         guard.hold_step_files = Some(HeldStepFilesFetch {
@@ -4381,6 +4438,8 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
         tut_entity.update(cx, |tut, cx| {
             tut.select_step(1, window, cx);
             tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.show_full_context = true;
+            tut.sync_step_views(window, cx);
         });
     });
     pump_until(visual_cx, "step 1 loaded for #948/#963", || {
@@ -4391,7 +4450,7 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
     let want_pending = TutorialDiffCheckpointTarget::PendingLine(DiffLinePosition::new(
         "src/step2.rs",
         DiffSide::Original,
-        4,
+        40,
     ));
     let scroll_before =
         visual_cx.read_entity(&tut_entity, |tut, cx| tut.diff_state.read(cx).scroll_top());
@@ -4399,7 +4458,7 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
         tut_entity.update(cx, |tut, cx| {
             tut.jump_to_file_and_line(
                 "src/step2.rs",
-                4,
+                40,
                 Some(2),
                 Some(pb::CommentSide::Before),
                 window,
@@ -4462,6 +4521,27 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
                     .iter()
                     .any(|f| f.path().as_ref() == "src/step2.rs")
         })
+    });
+    visual_cx.read_entity(&tut_entity, |tut, cx| {
+        let state = tut.diff_state.read(cx);
+        assert!(
+            state.scroll_top().item_ix >= 35,
+            "delayed Before line 40 jump must scroll to deleted hunk, got {:?}",
+            state.scroll_top()
+        );
+        assert_eq!(
+            state.top_visible_anchor(),
+            Some(DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/step2.rs",
+                    DiffSide::Original,
+                    38,
+                )),
+                offset_in_item: px(0.),
+                mode: crate::ui::code_diff::DiffMode::Unified,
+            }),
+            "delayed Before line 40 jump must land at Original line 38"
+        );
     });
 
     // #949: TopAnchor and ScrollOffset clear when loaded step files produce an empty diff.
@@ -4611,6 +4691,127 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
     assert!(
         (rail_restored - 360.0).abs() <= 0.1,
         "widening after mid-drag shrink must restore preferred 360px rail (got {rail_restored})"
+    );
+
+    // #982: Widening clears the expired ConstrainedRailCap so shrinking back recomputes cleanly.
+    visual_cx.simulate_resize(size(px(1060.), px(720.)));
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_open = true;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = false;
+            tut.curriculum_rail_width = 360.0;
+            tut.files_pane_width = 260.0;
+            tut.constrained_rail_cap = None;
+            tut.last_resized_pane = Some(TutorialResizeTarget::FilesPane);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let (rail_982, files_982) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail 982"),
+            layout.files_pane.expect("files 982"),
+        )
+    });
+    let h982_x = px(Metrics::SIDEBAR_W + rail_982 + files_982);
+    visual_cx.simulate_mouse_down(
+        point(h982_x, px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_move(
+        point(h982_x - px(80.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        point(h982_x - px(80.), px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 2);
+    visual_cx.simulate_resize(size(px(1400.), px(720.)));
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.read_entity(&tut_entity, |tut, _| tut.constrained_rail_cap.is_none()),
+        "widening to restore preferred rail must clear expired ConstrainedRailCap"
+    );
+    visual_cx.simulate_resize(size(px(1060.), px(720.)));
+    draw_frames(visual_cx, 2);
+    let rail_recomputed = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("rail recomputed")
+    });
+    assert!(
+        (rail_recomputed - 350.0).abs() <= 1.5,
+        "shrinking back after cap cleared must recompute rail to ~350px instead of 270px (got {rail_recomputed})"
+    );
+
+    // #990: Widening mid-drag (collapsing sidebar) updates locked_rail instead of restoring 270px.
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_width = 360.0;
+            tut.files_pane_width = 260.0;
+            tut.constrained_rail_cap = None;
+            tut.last_resized_pane = Some(TutorialResizeTarget::FilesPane);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let (rail_990, files_990) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail 990"),
+            layout.files_pane.expect("files 990"),
+        )
+    });
+    let h990_x = px(Metrics::SIDEBAR_W + rail_990 + files_990);
+    visual_cx.simulate_mouse_down(
+        point(h990_x, px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_move(
+        point(h990_x - px(20.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 1);
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(true, cx);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.simulate_mouse_move(
+        point(h990_x - px(40.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        point(h990_x - px(40.), px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 2);
+    let rail_after_990 = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("rail after 990")
+    });
+    assert!(
+        (rail_after_990 - 360.0).abs() <= 1.0,
+        "widening layout mid-drag via sidebar collapse must keep preferred 360px rail (got {rail_after_990})"
     );
 
     // #967: Mode shortcuts on Overview do not mutate code_mode or clear Forward history.

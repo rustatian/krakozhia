@@ -8261,3 +8261,246 @@ fn rev9_review_inbox_title_supports_tab_and_enter(cx: &mut TestAppContext) {
         "Tab + Enter in Reviews inbox must activate a review title link"
     );
 }
+
+#[gpui::test]
+fn rev10_tab_switch_preserves_pending_file_jump_and_hunks_clears_restore(cx: &mut TestAppContext) {
+    use crate::ui::code_diff::{
+        DiffLinePosition, DiffMode, DiffRowAnchor, DiffSide, DiffTopAnchor,
+    };
+    use gpui::px;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "rev_1 loaded for rev10", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .review_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let detail_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
+        .expect("review detail entity");
+
+    let long_before = (1..=45)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let long_after_all_changed = (1..=45)
+        .map(|n| format!("line {n} changed"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let long_after_one_changed = (1..=45)
+        .map(|n| {
+            if n == 1 {
+                "line 1 modified".to_string()
+            } else {
+                format!("line {n}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        if let Some(f) = guard.files_by_id.get_mut(&113) {
+            f.before_content = long_before;
+            f.after_content = long_after_all_changed;
+        }
+    }
+
+    // #987: Ordinary tab switches preserve pending_scroll_file until the held file loads.
+    let (file_tx, file_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 113,
+        gate: file_rx,
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.focused_mode = false;
+            v.selected_file_path = Some("src/lib.rs".to_string());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    pump_until(visual_cx, "lib.rs loaded while 113 held for #987", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.diff_state
+                .read(cx)
+                .files()
+                .iter()
+                .any(|f| f.path().as_ref() == "src/lib.rs")
+                && !v.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            assert!(v.jump_to_file_header("src/module_12.rs", window, cx));
+            v.set_tab(ReviewTab::Overview, window, cx);
+            assert_eq!(v.pending_scroll_file.as_deref(), Some("src/module_12.rs"));
+        });
+    });
+    let _ = file_tx.send(());
+    pump_until(visual_cx, "held 113 loaded for #987", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.file_load_tasks.is_empty()
+                && v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/module_12.rs")
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.set_tab(ReviewTab::Changes, window, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert!(v.pending_scroll_file.is_none());
+        let top_anchor = v
+            .diff_state
+            .read(cx)
+            .top_visible_anchor()
+            .expect("top visible anchor for #987");
+        let top_path = match &top_anchor.anchor {
+            DiffRowAnchor::FileHeader { path } | DiffRowAnchor::HunkHeader { path, .. } => {
+                path.as_ref()
+            }
+            DiffRowAnchor::Fold { first_line } | DiffRowAnchor::Line(first_line) => {
+                first_line.path().as_ref()
+            }
+        };
+        assert_eq!(
+            top_path, "src/module_12.rs",
+            "returning to Changes after held file loads must jump to src/module_12.rs, got {top_anchor:?}"
+        );
+    });
+
+    // #988: Switching from Full to Hunks clears retained pending_diff_restore_anchor so a late
+    // Stream response cannot re-expand the folded block.
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        if let Some(f) = guard.files_by_id.get_mut(&113) {
+            f.after_content = long_after_one_changed;
+        }
+    }
+    let (tail_tx, tail_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 103,
+        gate: tail_rx,
+    });
+    let anchor_in_unchanged = DiffTopAnchor {
+        anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+            "src/module_12.rs",
+            DiffSide::Modified,
+            25,
+        )),
+        offset_in_item: px(0.),
+        mode: DiffMode::Unified,
+    };
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.focused_mode = false;
+            v.show_full_context = true;
+            v.selected_file_path = Some("src/module_12.rs".to_string());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "module_12 loaded while 103 held for #988",
+        || {
+            visual_cx.read_entity(&detail_entity, |v, cx| {
+                v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/module_12.rs")
+                    && !v.file_load_tasks.is_empty()
+            })
+        },
+    );
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.pending_diff_restore_anchor = Some(anchor_in_unchanged.clone());
+            v.sync_tree_and_diff(window, cx);
+            assert_eq!(
+                v.pending_diff_restore_anchor,
+                Some(anchor_in_unchanged.clone())
+            );
+            assert!(
+                matches!(
+                    v.diff_state.read(cx).top_visible_anchor(),
+                    Some(DiffTopAnchor {
+                        anchor: DiffRowAnchor::Line(ref pos),
+                        ..
+                    }) if pos.path().as_ref() == "src/module_12.rs" && pos.line() == 25
+                ),
+                "Full context must show src/module_12.rs line 25 unfolded"
+            );
+            v.toggle_full_context(cx);
+            assert!(v.pending_diff_restore_anchor.is_none());
+            assert!(
+                matches!(
+                    v.diff_state.read(cx).top_visible_anchor(),
+                    Some(DiffTopAnchor {
+                        anchor: DiffRowAnchor::Fold { ref first_line },
+                        ..
+                    }) if first_line.path().as_ref() == "src/module_12.rs"
+                ),
+                "switching to Hunks must fold unchanged block in src/module_12.rs"
+            );
+        });
+    });
+    let _ = tail_tx.send(());
+    pump_until(visual_cx, "held 103 loaded for #988", || {
+        visual_cx.read_entity(&detail_entity, |v, _| v.file_load_tasks.is_empty())
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        detail_entity.update(cx, |v, cx| {
+            assert!(v.pending_diff_restore_anchor.is_none());
+            let top = v.diff_state.read(cx).top_visible_anchor();
+            assert_ne!(
+                top,
+                Some(anchor_in_unchanged.clone()),
+                "late Stream response must not restore unfolded line 25 after selecting Hunks"
+            );
+            let mut still_folded = false;
+            v.diff_state.update(cx, |s, cx| {
+                assert!(s.restore_top_anchor(&anchor_in_unchanged, false, cx));
+                still_folded = matches!(
+                    s.top_visible_anchor(),
+                    Some(DiffTopAnchor {
+                        anchor: DiffRowAnchor::Fold { ref first_line },
+                        ..
+                    }) if first_line.path().as_ref() == "src/module_12.rs"
+                );
+            });
+            assert!(
+                still_folded,
+                "late Stream response must keep unchanged block in src/module_12.rs folded"
+            );
+        });
+    });
+}
