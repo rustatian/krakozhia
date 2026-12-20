@@ -20,9 +20,8 @@ use crate::state::{WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
-    SelectMenuOption, SelectMenuSpec, action_button, copy_button, empty_state, error_panel,
-    markdown_view, neutral_badge, pane_header, segmented_control, select_menu, surface_card,
-    tone_badge,
+    SelectMenuSpec, action_button, copy_button, empty_state, error_panel, markdown_view,
+    neutral_badge, pane_header, segmented_control, select_menu, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -520,21 +519,8 @@ impl gpui::Render for InstructionsView {
             } else {
                 format!("r{viewing_rev} / r{latest_rev}")
             };
-            let target_revs: Vec<i32> = (1..=latest_rev)
-                .rev()
-                .map(|rev| if rev == latest_rev { 0 } else { rev })
-                .collect();
-            let options: Vec<SelectMenuOption> = (1..=latest_rev)
-                .rev()
-                .map(|rev| {
-                    let opt = SelectMenuOption::new(format!("r{rev}"), rev == viewing_rev);
-                    if rev == latest_rev {
-                        opt.with_detail("latest")
-                    } else {
-                        opt
-                    }
-                })
-                .collect();
+            let picker = super::build_revision_picker_model(latest_rev, viewing_rev);
+            let target_revs = picker.target_revs;
             select_menu(
                 SelectMenuSpec::new(
                     DropdownButtonSpec {
@@ -546,7 +532,7 @@ impl gpui::Render for InstructionsView {
                         tooltip: Some("Switch instructions revision".into()),
                         palette,
                     },
-                    options,
+                    picker.options,
                 )
                 .anchor(Anchor::TopRight)
                 .min_width(170.0),

@@ -592,17 +592,36 @@ pub(super) fn draw_list_requires_svg_fallback(draw_list: &DrawList) -> bool {
     false
 }
 
-fn paint_with_masks(
-    masks: &[ContentMask<Pixels>],
+fn paint_draw_path_with_clips(
     draw_path: &DrawPath,
     opacity: f64,
     transform: Option<DrawGroupTransform>,
     ctx: &DrawContext,
     window: &mut Window,
 ) {
-    if let Some((first, rest)) = masks.split_first() {
-        window.with_content_mask(Some(*first), |window| {
-            paint_with_masks(rest, draw_path, opacity, transform, ctx, window);
+    let mut mask_bounds: Option<Bounds<Pixels>> = None;
+    for clip in &draw_path.clips {
+        if let DrawLocalClip::Rect { bounds, .. } = *clip {
+            let mapped = ctx.map_box(bounds, transform);
+            mask_bounds = Some(match mask_bounds {
+                Some(acc) => acc.intersect(&mapped),
+                None => mapped,
+            });
+        }
+    }
+    if let Some(bounds) = mask_bounds {
+        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+            return;
+        }
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            paint_path_commands(
+                &draw_path.commands,
+                draw_path.paint,
+                opacity,
+                transform,
+                ctx,
+                window,
+            );
         });
     } else {
         paint_path_commands(
@@ -614,26 +633,6 @@ fn paint_with_masks(
             window,
         );
     }
-}
-
-fn paint_draw_path_with_clips(
-    draw_path: &DrawPath,
-    opacity: f64,
-    transform: Option<DrawGroupTransform>,
-    ctx: &DrawContext,
-    window: &mut Window,
-) {
-    let masks: Vec<ContentMask<Pixels>> = draw_path
-        .clips
-        .iter()
-        .filter_map(|clip| match *clip {
-            DrawLocalClip::Rect { bounds, .. } => Some(ContentMask {
-                bounds: ctx.map_box(bounds, transform),
-            }),
-            DrawLocalClip::TransformedRect { .. } => None,
-        })
-        .collect();
-    paint_with_masks(&masks, draw_path, opacity, transform, ctx, window);
 }
 
 fn paint_item(

@@ -10,7 +10,6 @@ use gpui::{
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
-use gpui_component::combobox::ComboboxEvent;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::notification::NotificationType;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
@@ -32,9 +31,8 @@ use crate::ui::kit::{
 use crate::ui::push_toast;
 use crate::ui::review::badges::now_unix_secs;
 use crate::ui::tag_filter::{
-    ProjectComboboxState, collect_sorted_project_options, new_project_combobox,
-    render_project_combobox, render_selected_project_pills, selected_set_from_values,
-    sync_project_combobox_if_dirty,
+    ProjectFilterHandlers, ProjectFilterSpec, collect_sorted_project_options,
+    render_project_filter, render_selected_project_pills,
 };
 
 use super::tutorial_status_style;
@@ -231,8 +229,6 @@ fn merge_tutorial_pages(
 /// Interactive Learn the PR tutorials inbox bound to live `WorkspaceStore` state with gRPC fallback.
 pub struct TutorialsInboxView {
     pub(crate) selected_projects: BTreeSet<String>,
-    project_combobox: Entity<ProjectComboboxState>,
-    project_combobox_sync: crate::ui::tag_filter::ProjectComboboxSync,
     pub(super) status_filter: TutorialStatusFilter,
     pub(super) tutorials: Vec<TutorialSummaryItem>,
     known_projects: BTreeSet<String>,
@@ -254,18 +250,9 @@ impl EventEmitter<TutorialsInboxEvent> for TutorialsInboxView {}
 
 impl TutorialsInboxView {
     /// Initializes the tutorials inbox, subscribes to live workspace deltas, and loads rows when connected.
-    pub fn new(connected: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let project_combobox = new_project_combobox(window, cx);
-        let combobox_sub = cx.subscribe(
-            &project_combobox,
-            |this, _, event: &ComboboxEvent<_>, cx| {
-                if let ComboboxEvent::Change(values) = event {
-                    this.apply_combobox_selection(selected_set_from_values(values), cx);
-                }
-            },
-        );
+    pub fn new(connected: bool, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace_store = cx.try_global::<WorkspaceStoreGlobal>().map(|g| g.0.clone());
-        let mut subscriptions = vec![combobox_sub];
+        let mut subscriptions = Vec::new();
         if let Some(ws) = &workspace_store {
             subscriptions.push(cx.observe(ws, |this, ws, cx| {
                 this.on_workspace_changed(&ws, cx);
@@ -273,8 +260,6 @@ impl TutorialsInboxView {
         }
         let mut view = Self {
             selected_projects: BTreeSet::new(),
-            project_combobox,
-            project_combobox_sync: crate::ui::tag_filter::ProjectComboboxSync::new_items(),
             status_filter: TutorialStatusFilter::Active,
             tutorials: Vec::new(),
             known_projects: BTreeSet::new(),
@@ -327,9 +312,6 @@ impl TutorialsInboxView {
             if !slug.is_empty() && self.known_projects.insert(slug.to_string()) {
                 changed = true;
             }
-        }
-        if changed {
-            self.project_combobox_sync.mark_items();
         }
         changed
     }
@@ -446,9 +428,6 @@ impl TutorialsInboxView {
         self.known_projects.clear();
         if clear_filters {
             self.selected_projects.clear();
-            self.project_combobox_sync.mark_full();
-        } else {
-            self.project_combobox_sync.mark_items();
         }
         self.error = None;
         self.loading = false;
@@ -482,12 +461,10 @@ impl TutorialsInboxView {
         }
     }
 
-    /// Clears all selected project filters and synchronizes the combobox.
-    pub fn clear_project_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Clears all selected project filters.
+    pub fn clear_project_filter(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let had_any = !self.selected_projects.is_empty();
         self.selected_projects.clear();
-        self.project_combobox_sync.mark_full();
-        self.sync_combobox_if_dirty(window, cx);
         if had_any {
             self.refresh_active_view(cx);
         } else {
@@ -506,7 +483,19 @@ impl TutorialsInboxView {
         if !added_known && !added_selected {
             return;
         }
-        self.project_combobox_sync.mark_full();
+        self.refresh_active_view(cx);
+    }
+
+    /// Toggles one project slug inside the active filter set.
+    pub fn toggle_project_filter(&mut self, project: &str, cx: &mut Context<Self>) {
+        let trimmed = project.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.selected_projects.remove(trimmed) {
+            self.known_projects.insert(trimmed.to_string());
+            self.selected_projects.insert(trimmed.to_string());
+        }
         self.refresh_active_view(cx);
     }
 
@@ -515,15 +504,14 @@ impl TutorialsInboxView {
         if !self.selected_projects.remove(project.trim()) {
             return;
         }
-        self.project_combobox_sync.mark_full();
         self.refresh_active_view(cx);
     }
 
-    /// Programmatically sets a single project filter (or clears when empty) and synchronizes the combobox.
+    /// Programmatically sets a single project filter (or clears when empty).
     pub fn set_project_filter_with_input(
         &mut self,
         project: String,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let trimmed = project.trim().to_string();
@@ -537,34 +525,11 @@ impl TutorialsInboxView {
             self.known_projects.insert(slug.clone());
         }
         self.selected_projects = next;
-        self.project_combobox_sync.mark_full();
-        self.sync_combobox_if_dirty(window, cx);
         if changed {
             self.refresh_active_view(cx);
+        } else {
+            cx.notify();
         }
-    }
-
-    fn apply_combobox_selection(&mut self, next: BTreeSet<String>, cx: &mut Context<Self>) {
-        if self.selected_projects == next {
-            return;
-        }
-        self.selected_projects = next;
-        self.refresh_active_view(cx);
-    }
-
-    fn sync_combobox_if_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project_combobox_sync.is_clean() {
-            return;
-        }
-        let options = collect_sorted_project_options(&self.known_projects, &self.selected_projects);
-        sync_project_combobox_if_dirty(
-            &self.project_combobox,
-            &options,
-            &self.selected_projects,
-            &mut self.project_combobox_sync,
-            window,
-            cx,
-        );
     }
 
     /// Updates the active status tab filter and refreshes visible rows immediately.
@@ -634,8 +599,8 @@ impl TutorialsInboxView {
                         let merged = merge_tutorial_pages(pages, status_filter);
                         for row in &merged {
                             let proj = row.tutorial.project.trim();
-                            if !proj.is_empty() && this.known_projects.insert(proj.to_string()) {
-                                this.project_combobox_sync.mark_items();
+                            if !proj.is_empty() {
+                                this.known_projects.insert(proj.to_string());
                             }
                         }
                         this.tutorials = merged;
@@ -784,23 +749,8 @@ fn render_step_progress(completed: i32, total: i32, palette: ThemePalette) -> gp
 
 impl Render for TutorialsInboxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query_non_empty = !self.project_combobox.read(cx).query(cx).trim().is_empty();
-        let needs_sync = !self.project_combobox_sync.is_clean();
-        let project_options = if needs_sync || query_non_empty {
-            collect_sorted_project_options(&self.known_projects, &self.selected_projects)
-        } else {
-            Vec::new()
-        };
-        if needs_sync {
-            sync_project_combobox_if_dirty(
-                &self.project_combobox,
-                &project_options,
-                &self.selected_projects,
-                &mut self.project_combobox_sync,
-                window,
-                cx,
-            );
-        }
+        let project_options =
+            collect_sorted_project_options(&self.known_projects, &self.selected_projects);
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let view = cx.entity();
@@ -824,17 +774,32 @@ impl Render for TutorialsInboxView {
             },
         );
 
-        let right_controls = render_project_combobox(
-            "tutorials-project-filter",
-            &self.project_combobox,
-            &project_options,
-            palette,
-            cx,
-            {
-                let view = view.clone();
-                Rc::new(move |slug, _, cx| {
-                    view.update(cx, |this, cx| this.add_project_filter(slug, cx));
-                })
+        let right_controls = render_project_filter(
+            ProjectFilterSpec {
+                id_prefix: "tutorials-project-filter",
+                options: &project_options,
+                selected: &self.selected_projects,
+                palette,
+            },
+            ProjectFilterHandlers {
+                on_toggle: Rc::new({
+                    let view = view.clone();
+                    move |slug, _, cx| {
+                        view.update(cx, |this, cx| this.toggle_project_filter(&slug, cx));
+                    }
+                }),
+                on_add_custom: Rc::new({
+                    let view = view.clone();
+                    move |slug, _, cx| {
+                        view.update(cx, |this, cx| this.add_project_filter(slug, cx));
+                    }
+                }),
+                on_clear: Rc::new({
+                    let view = view.clone();
+                    move |window, cx| {
+                        view.update(cx, |this, cx| this.clear_project_filter(window, cx));
+                    }
+                }),
             },
         );
 

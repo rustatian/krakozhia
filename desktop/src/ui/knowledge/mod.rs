@@ -945,6 +945,33 @@ pub(crate) fn render_related_records_card(
     )
 }
 
+pub(super) struct RevisionPickerModel {
+    pub options: Vec<SelectMenuOption>,
+    pub target_revs: Vec<i32>,
+}
+
+pub(super) fn build_revision_picker_model(latest_rev: i32, active_rev: i32) -> RevisionPickerModel {
+    let target_revs = (1..=latest_rev)
+        .rev()
+        .map(|rev| if rev == latest_rev { 0 } else { rev })
+        .collect();
+    let options = (1..=latest_rev)
+        .rev()
+        .map(|rev| {
+            let opt = SelectMenuOption::new(format!("r{rev}"), rev == active_rev);
+            if rev == latest_rev {
+                opt.with_detail("latest")
+            } else {
+                opt
+            }
+        })
+        .collect();
+    RevisionPickerModel {
+        options,
+        target_revs,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui_component::ThemeMode;

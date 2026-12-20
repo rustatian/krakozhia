@@ -217,7 +217,7 @@ pub fn pane_resize_capture_layer(
     .into_any_element()
 }
 
-fn compact_search_box(
+pub(super) fn compact_search_box(
     input: &Entity<InputState>,
     icon_size: f32,
     clear_slot: Option<AnyElement>,
@@ -481,7 +481,7 @@ pub struct DropdownButtonSpec {
 }
 
 #[derive(IntoElement)]
-struct DropdownTrigger {
+pub(super) struct DropdownTrigger {
     base: Stateful<Div>,
     spec: DropdownButtonSpec,
     selected: bool,
@@ -570,7 +570,7 @@ impl RenderOnce for DropdownTrigger {
     }
 }
 
-fn dropdown_button(spec: DropdownButtonSpec) -> DropdownTrigger {
+pub(super) fn dropdown_button(spec: DropdownButtonSpec) -> DropdownTrigger {
     let base = div().id(spec.id.clone());
     DropdownTrigger {
         base,
@@ -664,11 +664,6 @@ struct SelectOptionKey {
     detail: Option<SharedString>,
 }
 
-struct FilteredSelectEntry {
-    orig_idx: usize,
-    key: SelectOptionKey,
-}
-
 struct SelectMenuRuntimeState {
     needs_focus: bool,
     active_ix: Option<usize>,
@@ -680,7 +675,7 @@ struct SelectMenuRuntimeState {
     _open_sub: Subscription,
 }
 
-fn scroll_select_menu_row_into_view(scroll_handle: &ScrollHandle, row_ix: usize) {
+pub(super) fn scroll_select_menu_row_into_view(scroll_handle: &ScrollHandle, row_ix: usize) {
     const ROW_HEIGHT: f32 = 32.0;
     const ROW_STRIDE: f32 = 34.0;
     const VIEWPORT_MAX_H: f32 = 300.0;
@@ -710,7 +705,7 @@ fn scroll_select_menu_row_into_view(scroll_handle: &ScrollHandle, row_ix: usize)
     }
 }
 
-fn dismiss_select_menu(
+pub(super) fn dismiss_select_menu(
     popover: &Entity<PopoverState>,
     search: Option<&Entity<InputState>>,
     window: &mut Window,
@@ -726,11 +721,6 @@ fn dismiss_select_menu(
     popover.update(cx, |state, cx| {
         state.dismiss(window, cx);
     });
-}
-
-struct IndexedSelectOption<'a> {
-    orig_idx: usize,
-    option: &'a SelectMenuOption,
 }
 
 /// Renders an elevated, scrollable, optionally searchable select menu popover matching Hex.
@@ -840,35 +830,35 @@ pub fn select_menu(
                 .map(|s| s.read(cx).value().trim().to_ascii_lowercase())
                 .unwrap_or_default();
 
-            let filtered: Vec<IndexedSelectOption<'_>> = options
-                .iter()
-                .enumerate()
-                .filter(|(_, opt)| {
-                    if query.is_empty() {
-                        return true;
-                    }
-                    opt.label.to_ascii_lowercase().contains(&query)
-                        || opt
-                            .detail
-                            .as_ref()
-                            .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
-                })
-                .map(|(orig_idx, option)| IndexedSelectOption { orig_idx, option })
-                .collect();
-
-            let filtered_entries: Rc<Vec<FilteredSelectEntry>> = Rc::new(
-                filtered
+            let filtered_indices: Rc<Vec<usize>> = Rc::new(
+                options
                     .iter()
-                    .map(|entry| FilteredSelectEntry {
-                        orig_idx: entry.orig_idx,
-                        key: SelectOptionKey {
-                            label: entry.option.label.clone(),
-                            detail: entry.option.detail.clone(),
-                        },
+                    .enumerate()
+                    .filter(|(_, opt)| {
+                        if query.is_empty() {
+                            return true;
+                        }
+                        opt.label.to_ascii_lowercase().contains(&query)
+                            || opt
+                                .detail
+                                .as_ref()
+                                .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
                     })
+                    .map(|(orig_idx, _)| orig_idx)
                     .collect(),
             );
-            let first_selected_ix = filtered.iter().position(|entry| entry.option.selected);
+            let option_key_at = |row_pos: usize| {
+                filtered_indices
+                    .get(row_pos)
+                    .and_then(|&orig_idx| options.get(orig_idx))
+                    .map(|opt| SelectOptionKey {
+                        label: opt.label.clone(),
+                        detail: opt.detail.clone(),
+                    })
+            };
+            let first_selected_ix = filtered_indices
+                .iter()
+                .position(|&orig_idx| options[orig_idx].selected);
             let focus_handle = runtime_state.read(cx).focus_handle.clone();
             let mut active_ix = runtime_state.read(cx).active_ix;
             let active_key = runtime_state.read(cx).active_key.clone();
@@ -876,9 +866,9 @@ pub fn select_menu(
             let query_changed = runtime_state.read(cx).last_query != query;
 
             if needs_focus {
-                let initial_ix = first_selected_ix.or_else(|| (!filtered.is_empty()).then_some(0));
-                let initial_key =
-                    initial_ix.and_then(|ix| filtered_entries.get(ix).map(|e| e.key.clone()));
+                let initial_ix =
+                    first_selected_ix.or_else(|| (!filtered_indices.is_empty()).then_some(0));
+                let initial_key = initial_ix.and_then(option_key_at);
                 runtime_state.update(cx, |state, _| {
                     state.needs_focus = false;
                     state.active_ix = initial_ix;
@@ -895,9 +885,8 @@ pub fn select_menu(
                     focus_target.focus(window, cx);
                 });
             } else if query_changed {
-                let next_ix = (!filtered.is_empty()).then_some(0);
-                let next_key =
-                    next_ix.and_then(|ix| filtered_entries.get(ix).map(|e| e.key.clone()));
+                let next_ix = (!filtered_indices.is_empty()).then_some(0);
+                let next_key = next_ix.and_then(option_key_at);
                 runtime_state.update(cx, |state, _| {
                     state.active_ix = next_ix;
                     state.active_key = next_key;
@@ -907,34 +896,43 @@ pub fn select_menu(
                 active_ix = next_ix;
                 scroll_handle.set_offset(point(px(0.), px(0.)));
             } else {
-                let resolved_ix = active_key
-                    .as_ref()
-                    .and_then(|key| filtered_entries.iter().position(|e| &e.key == key))
+                let matched_by_key = active_key.as_ref().and_then(|key| {
+                    filtered_indices.iter().position(|&orig_idx| {
+                        let opt = &options[orig_idx];
+                        opt.label == key.label && opt.detail == key.detail
+                    })
+                });
+                let resolved_ix = matched_by_key
                     .or_else(|| {
-                        active_ix
-                            .and_then(|ix| filtered.len().checked_sub(1).map(|last| ix.min(last)))
-                    });
-                let resolved_key =
-                    resolved_ix.and_then(|ix| filtered_entries.get(ix).map(|e| e.key.clone()));
+                        active_ix.and_then(|ix| {
+                            filtered_indices
+                                .len()
+                                .checked_sub(1)
+                                .map(|last| ix.min(last))
+                        })
+                    })
+                    .or_else(|| (!filtered_indices.is_empty()).then_some(0));
+                let resolved_key = resolved_ix.and_then(option_key_at);
                 if resolved_ix != active_ix || resolved_key != active_key {
+                    let reveal_ix = (resolved_ix != active_ix).then_some(resolved_ix).flatten();
                     runtime_state.update(cx, |state, _| {
                         state.active_ix = resolved_ix;
                         state.active_key = resolved_key;
-                        state.pending_scroll_ix = None;
+                        state.pending_scroll_ix = reveal_ix;
                     });
                     active_ix = resolved_ix;
                 }
             }
             let pending_scroll_ix = runtime_state.read(cx).pending_scroll_ix;
 
-            let needs_scroll = filtered.len() > DEFAULT_SELECT_SEARCH_THRESHOLD;
+            let needs_scroll = filtered_indices.len() > DEFAULT_SELECT_SEARCH_THRESHOLD;
 
             let mut list_rows = v_flex()
                 .w_full()
                 .min_w_0()
                 .gap(px(2.))
                 .when(needs_scroll, |el| el.pr(px(10.)));
-            if filtered.is_empty() {
+            if filtered_indices.is_empty() {
                 list_rows = list_rows.child(
                     div()
                         .h(px(32.))
@@ -946,9 +944,8 @@ pub fn select_menu(
                         .child("No matching options"),
                 );
             } else {
-                for (row_pos, entry) in filtered.into_iter().enumerate() {
-                    let orig_idx = entry.orig_idx;
-                    let opt = entry.option;
+                for (row_pos, &orig_idx) in filtered_indices.iter().enumerate() {
+                    let opt = &options[orig_idx];
                     let selected = opt.selected;
                     let is_active = active_ix == Some(row_pos);
                     let row_id = SharedString::from(format!("{menu_trigger_id}-opt-{orig_idx}"));
@@ -1031,6 +1028,8 @@ pub fn select_menu(
 
             let list_debug_id = format!("{menu_trigger_id}-list");
             let search_debug_id = format!("{menu_trigger_id}-search");
+            let key_options = Rc::clone(&options);
+            let key_filtered = Rc::clone(&filtered_indices);
             let key_runtime = runtime_state.clone();
             let key_scroll = scroll_handle.clone();
             let key_search = search_state.clone();
@@ -1047,13 +1046,17 @@ pub fn select_menu(
                     }
                     match ev.keystroke.key.as_str() {
                         "down" => {
-                            if !filtered_entries.is_empty() {
-                                let len = filtered_entries.len();
+                            if !key_filtered.is_empty() {
+                                let len = key_filtered.len();
                                 let next_ix = key_runtime
                                     .read(cx)
                                     .active_ix
                                     .map_or(0, |ix| (ix + 1) % len);
-                                let next_key = filtered_entries[next_ix].key.clone();
+                                let opt = &key_options[key_filtered[next_ix]];
+                                let next_key = SelectOptionKey {
+                                    label: opt.label.clone(),
+                                    detail: opt.detail.clone(),
+                                };
                                 key_runtime.update(cx, |state, _| {
                                     state.active_ix = Some(next_ix);
                                     state.active_key = Some(next_key);
@@ -1065,13 +1068,17 @@ pub fn select_menu(
                             cx.stop_propagation();
                         }
                         "up" => {
-                            if !filtered_entries.is_empty() {
-                                let len = filtered_entries.len();
+                            if !key_filtered.is_empty() {
+                                let len = key_filtered.len();
                                 let next_ix = key_runtime
                                     .read(cx)
                                     .active_ix
                                     .map_or(len - 1, |ix| if ix == 0 { len - 1 } else { ix - 1 });
-                                let next_key = filtered_entries[next_ix].key.clone();
+                                let opt = &key_options[key_filtered[next_ix]];
+                                let next_key = SelectOptionKey {
+                                    label: opt.label.clone(),
+                                    detail: opt.detail.clone(),
+                                };
                                 key_runtime.update(cx, |state, _| {
                                     state.active_ix = Some(next_ix);
                                     state.active_key = Some(next_key);
@@ -1086,7 +1093,7 @@ pub fn select_menu(
                             let target = key_runtime
                                 .read(cx)
                                 .active_ix
-                                .and_then(|ix| filtered_entries.get(ix).map(|e| e.orig_idx));
+                                .and_then(|ix| key_filtered.get(ix).copied());
                             if let Some(orig_idx) = target {
                                 dismiss_select_menu(&key_popover, key_search.as_ref(), window, cx);
                                 key_on_select(orig_idx, window, cx);
@@ -1228,14 +1235,16 @@ impl RenderOnce for CopyButton {
         );
         let is_copied = state.read(cx).copied_value.as_ref() == Some(&self.value);
         let value = self.value;
-        let state_selector = if is_copied {
-            format!("{}-state-copied", self.id)
-        } else {
-            format!("{}-state-copy", self.id)
-        };
+        let id_dbg = self.id.clone();
         div()
             .flex_shrink_0()
-            .debug_selector(move || state_selector)
+            .debug_selector(move || {
+                if is_copied {
+                    format!("{id_dbg}-state-copied")
+                } else {
+                    format!("{id_dbg}-state-copy")
+                }
+            })
             .child(action_button(
                 ActionButtonSpec {
                     id: self.id,
@@ -2951,6 +2960,10 @@ mod tests {
         visual_cx.update(|window, cx| window.draw(cx).clear(cx));
         visual_cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(
+            visual_cx.debug_bounds("dyn-menu-opt-0").is_some(),
+            "clearing search on dismiss across searchable true->false->true must show Option 0"
+        );
+        assert!(
             visual_cx.debug_bounds("dyn-menu-opt-14").is_some(),
             "clearing search on dismiss across searchable true->false->true must show Option 14"
         );
@@ -3140,6 +3153,92 @@ mod tests {
             picked.get(),
             Some(2),
             "inserting 'alpha' before highlighted 'beta' must keep selection on 'beta' (index 2)"
+        );
+
+        // #890: Live insertions that shift the highlighted option past the viewport scroll it into view.
+        let shift_picked = std::rc::Rc::new(std::cell::Cell::new(None));
+        let shift_picked_view = std::rc::Rc::clone(&shift_picked);
+        let shift_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<InsertHarness>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let shift_slot_copy = std::rc::Rc::clone(&shift_slot);
+        let shift_win = cx.add_window(|window, cx| {
+            let v = cx.new(|_| InsertHarness {
+                items: vec!["target", "z"],
+                picked: shift_picked_view,
+            });
+            *shift_slot_copy.borrow_mut() = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let shift_view = shift_slot.borrow().clone().expect("shift harness");
+        let mut shift_cx = VisualTestContext::from_window(shift_win.into(), cx);
+        shift_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let trigger = shift_cx
+            .debug_bounds("insert-menu")
+            .expect("shift menu trigger");
+        shift_cx.simulate_click(trigger.center(), Modifiers::none());
+        shift_cx.run_until_parked();
+        shift_cx.update(|window, cx| window.draw(cx).clear(cx));
+        shift_cx.update(|_, cx| {
+            shift_view.update(cx, |h, cx| {
+                h.items = vec![
+                    "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11",
+                    "target", "z",
+                ];
+                cx.notify();
+            });
+        });
+        shift_cx.run_until_parked();
+        shift_cx.update(|window, cx| window.draw(cx).clear(cx));
+        shift_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let shift_list = shift_cx
+            .debug_bounds("insert-menu-list")
+            .expect("shift list bounds");
+        let target_bounds = shift_cx
+            .debug_bounds("insert-menu-opt-12")
+            .expect("target opt bounds");
+        assert!(
+            target_bounds.top() >= shift_list.top()
+                && target_bounds.bottom() <= shift_list.bottom(),
+            "live insert shifting active option must scroll it into view (target={target_bounds:?}, list={shift_list:?})"
+        );
+
+        // #891: Transitioning from 0 matching options to >= 1 match recovers highlight on row 0.
+        let empty_picked = std::rc::Rc::new(std::cell::Cell::new(None));
+        let empty_picked_view = std::rc::Rc::clone(&empty_picked);
+        let empty_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<InsertHarness>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let empty_slot_copy = std::rc::Rc::clone(&empty_slot);
+        let empty_win = cx.add_window(|window, cx| {
+            let v = cx.new(|_| InsertHarness {
+                items: Vec::new(),
+                picked: empty_picked_view,
+            });
+            *empty_slot_copy.borrow_mut() = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let empty_view = empty_slot.borrow().clone().expect("empty harness");
+        let mut empty_cx = VisualTestContext::from_window(empty_win.into(), cx);
+        empty_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let trigger = empty_cx
+            .debug_bounds("insert-menu")
+            .expect("empty menu trigger");
+        empty_cx.simulate_click(trigger.center(), Modifiers::none());
+        empty_cx.run_until_parked();
+        empty_cx.update(|window, cx| window.draw(cx).clear(cx));
+        empty_cx.update(|_, cx| {
+            empty_view.update(cx, |h, cx| {
+                h.items = vec!["recovered"];
+                cx.notify();
+            });
+        });
+        empty_cx.run_until_parked();
+        empty_cx.update(|window, cx| window.draw(cx).clear(cx));
+        empty_cx.simulate_keystrokes("enter");
+        empty_cx.run_until_parked();
+        assert_eq!(
+            empty_picked.get(),
+            Some(0),
+            "0-to-1 live option transition must recover active row 0 so Enter selects it"
         );
     }
 

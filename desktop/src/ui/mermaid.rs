@@ -722,14 +722,18 @@ mod tests {
             "expected packet-beta overflowing label with text_length to trigger SVG fallback"
         );
 
-        let flowchart = "flowchart TD\n  A[Start] --> B[End]";
-        match render_mermaid_output(flowchart, ThemeMode::Dark) {
-            Ok(MermaidRenderOutput::DrawList(list)) => {
-                assert!(!mermaid_draw::draw_list_requires_svg_fallback(&list));
-            }
-            Ok(MermaidRenderOutput::Svg(_)) => panic!("expected native DrawList for flowchart"),
-            Err(err) => panic!("flowchart render failed: {err}"),
-        }
+        let fitting = "packet-beta\n  0-15: \"Port\"";
+        let fitting_list = packet_renderer
+            .render_draw_list_with(
+                fitting,
+                packet_renderer.default_draw_list_request(),
+                OperationControl::new(),
+            )
+            .expect("fitting packet draw list renders");
+        assert!(
+            !mermaid_draw::draw_list_requires_svg_fallback(&fitting_list),
+            "expected short fitting packet-beta label to render natively"
+        );
     }
 
     #[gpui::test]

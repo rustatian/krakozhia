@@ -17,9 +17,9 @@ use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGloba
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::UrlHandler;
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SelectMenuOption,
-    SelectMenuSpec, action_button, copy_button, empty_state, error_panel, markdown_view,
-    neutral_badge, pane_header, select_menu, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SelectMenuSpec,
+    action_button, copy_button, empty_state, error_panel, markdown_view, neutral_badge,
+    pane_header, select_menu, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::rail::NavigateHandler;
@@ -455,21 +455,8 @@ impl DocumentView {
                     current_rev
                 };
                 let entity = cx.entity();
-                let target_revs: Vec<i32> = (1..=current_rev)
-                    .rev()
-                    .map(|rev| if rev == current_rev { 0 } else { rev })
-                    .collect();
-                let options: Vec<SelectMenuOption> = (1..=current_rev)
-                    .rev()
-                    .map(|rev| {
-                        let opt = SelectMenuOption::new(format!("r{rev}"), rev == active_rev);
-                        if rev == current_rev {
-                            opt.with_detail("latest")
-                        } else {
-                            opt
-                        }
-                    })
-                    .collect();
+                let picker = super::build_revision_picker_model(current_rev, active_rev);
+                let target_revs = picker.target_revs;
                 select_menu(
                     SelectMenuSpec::new(
                         DropdownButtonSpec {
@@ -481,7 +468,7 @@ impl DocumentView {
                             tooltip: Some("Switch document revision".into()),
                             palette,
                         },
-                        options,
+                        picker.options,
                     )
                     .anchor(Anchor::TopRight)
                     .min_width(170.0),
