@@ -336,6 +336,7 @@ pub struct LearningsView {
     connected: bool,
     is_active: bool,
     stale: bool,
+    pending_scroll_to_top: bool,
     load_generation: u64,
     connection_generation: u64,
     last_ws_sig: LearningsWorkspaceSignature,
@@ -439,6 +440,7 @@ impl LearningsView {
             connected,
             is_active: false,
             stale: false,
+            pending_scroll_to_top: false,
             load_generation: 0,
             connection_generation: 0,
             last_ws_sig: initial_sig,
@@ -571,6 +573,10 @@ impl LearningsView {
     }
 
     fn sync_list_rows(&mut self) -> bool {
+        self.sync_list_rows_with_scroll(false)
+    }
+
+    fn sync_list_rows_with_scroll(&mut self, force_scroll_top: bool) -> bool {
         let mut next_prefix = Vec::with_capacity(3);
         if self.error.is_some() {
             next_prefix.push(LearningsListRow::Error);
@@ -581,12 +587,13 @@ impl LearningsView {
         if !matches!(self.panel, ActiveLearningPanel::None) {
             next_prefix.push(LearningsListRow::ActivePanel);
         }
-        let next_tail_ids: Vec<String> = self.learnings.iter().map(|l| l.id.clone()).collect();
         self.list_sync.sync(
             &mut self.list_state,
             next_prefix,
-            next_tail_ids,
+            &self.learnings,
+            |l| l.id.as_str(),
             self.connected,
+            force_scroll_top,
             |prev, next| {
                 (next.contains(&LearningsListRow::Error)
                     && !prev.contains(&LearningsListRow::Error))
@@ -660,10 +667,12 @@ impl LearningsView {
             ingest_ws_projects(state, &mut self.known_projects);
             self.last_ws_sig = workspace_learnings_signature(state);
         }
-        self.scroll_list_to_top();
         if connected && self.is_active {
+            self.pending_scroll_to_top = true;
             self.reload(true, cx);
         } else {
+            self.pending_scroll_to_top = false;
+            self.scroll_list_to_top();
             cx.notify();
         }
     }
@@ -681,6 +690,7 @@ impl LearningsView {
         self.loading = false;
         self.busy = false;
         self.connected = false;
+        self.pending_scroll_to_top = false;
         cx.notify();
     }
 
@@ -755,7 +765,8 @@ impl LearningsView {
                         this.overlaps = res.overlaps;
                         this.stale = false;
                         this.error = None;
-                        let changed = this.sync_list_rows();
+                        let force_scroll_top = std::mem::take(&mut this.pending_scroll_to_top);
+                        let changed = this.sync_list_rows_with_scroll(force_scroll_top);
                         if !changed {
                             this.list_state.remeasure();
                         }
@@ -824,7 +835,7 @@ impl LearningsView {
                     return;
                 }
                 this.query_debounce_task = None;
-                this.scroll_list_to_top();
+                this.pending_scroll_to_top = true;
                 this.reload(false, cx);
             });
         }));
@@ -834,7 +845,7 @@ impl LearningsView {
     fn apply_query_immediately(&mut self, cx: &mut Context<Self>) {
         self.query_debounce_task = None;
         self.query = self.query_input.read(cx).value().trim().to_string();
-        self.scroll_list_to_top();
+        self.pending_scroll_to_top = true;
         self.reload(true, cx);
     }
 
@@ -847,7 +858,7 @@ impl LearningsView {
         self.query.clear();
         self.query_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.scroll_list_to_top();
+        self.pending_scroll_to_top = true;
         self.reload(true, cx);
     }
 
@@ -1430,7 +1441,7 @@ impl gpui::Render for LearningsView {
             move |idx, _window, cx| {
                 view_tabs.update(cx, |this, cx| {
                     this.status_filter = LearningStatusFilter::from_index(idx);
-                    this.scroll_list_to_top();
+                    this.pending_scroll_to_top = true;
                     this.reload(true, cx);
                 });
             },
@@ -1446,7 +1457,7 @@ impl gpui::Render for LearningsView {
             Rc::new(move |next, _, cx| {
                 proj_entity.update(cx, |this, cx| {
                     this.project_filter = next;
-                    this.scroll_list_to_top();
+                    this.pending_scroll_to_top = true;
                     this.reload(true, cx);
                 });
             }),
@@ -1462,7 +1473,7 @@ impl gpui::Render for LearningsView {
             Rc::new(move |next, _, cx| {
                 lang_entity.update(cx, |this, cx| {
                     this.language_filter = next;
-                    this.scroll_list_to_top();
+                    this.pending_scroll_to_top = true;
                     this.reload(true, cx);
                 });
             }),
@@ -1493,7 +1504,7 @@ impl gpui::Render for LearningsView {
                 if let Some(&opt) = LearningCategoryFilter::ALL.get(idx) {
                     cat_entity.update(cx, |this, cx| {
                         this.category_filter = opt;
-                        this.scroll_list_to_top();
+                        this.pending_scroll_to_top = true;
                         this.reload(true, cx);
                     });
                 }

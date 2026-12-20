@@ -283,7 +283,8 @@ fn render_review_attention_row(
                         .items_start()
                         .gap(px(10.))
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(180.))
+                        .max_w_full()
                         .child(div().pt(px(2.)).flex_shrink_0().child(lucide_icon(
                             status_style.icon,
                             px(ICON_ROW),
@@ -1317,9 +1318,17 @@ enum ActiveWorkerTaskKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveWorkerTask {
     title: String,
-    project: String,
     detail: String,
     kind: ActiveWorkerTaskKind,
+}
+
+struct WorkerTaskPresentation {
+    icon: IconName,
+    icon_color: Hsla,
+    badge_label: &'static str,
+    badge_tone: ToneStyle,
+    progress: Option<String>,
+    route: AppRoute,
 }
 
 fn join_non_empty(parts: Vec<String>) -> String {
@@ -1358,7 +1367,6 @@ fn collect_active_worker_tasks(workspace: &WorkspaceState) -> Vec<ActiveWorkerTa
         ]);
         tasks.push(ActiveWorkerTask {
             title,
-            project: summary.review.project.clone(),
             detail,
             kind: ActiveWorkerTaskKind::ReviewAudit {
                 review_id: summary.review.id.clone(),
@@ -1388,7 +1396,6 @@ fn collect_active_worker_tasks(workspace: &WorkspaceState) -> Vec<ActiveWorkerTa
         ]);
         tasks.push(ActiveWorkerTask {
             title,
-            project: tutorial.project.clone(),
             detail,
             kind: ActiveWorkerTaskKind::TutorialBuild {
                 tutorial_id: tutorial.id.clone(),
@@ -1418,7 +1425,6 @@ fn collect_active_worker_tasks(workspace: &WorkspaceState) -> Vec<ActiveWorkerTa
         ]);
         tasks.push(ActiveWorkerTask {
             title,
-            project: job.project.clone(),
             detail,
             kind: ActiveWorkerTaskKind::EnrichmentJob { route },
         });
@@ -1433,7 +1439,7 @@ fn render_worker_task_row(
     palette: ThemePalette,
     on_navigate: NavigateHandler,
 ) -> AnyElement {
-    let (icon, icon_color, badge_label, badge_tone, progress, route) = match task.kind {
+    let presentation = match task.kind {
         ActiveWorkerTaskKind::ReviewAudit {
             review_id,
             status,
@@ -1441,40 +1447,41 @@ fn render_worker_task_row(
             total_reviewers,
         } => {
             let st = audit_status_style(status, palette);
-            let prog = (total_reviewers > 0).then(|| format!("{done_reviewers}/{total_reviewers}"));
-            (
-                IconName::ShieldCheck,
-                palette.ai,
-                st.label,
-                st.into(),
-                prog,
-                AppRoute::ReviewDetail { id: review_id },
-            )
+            let progress =
+                (total_reviewers > 0).then(|| format!("{done_reviewers}/{total_reviewers}"));
+            WorkerTaskPresentation {
+                icon: IconName::ShieldCheck,
+                icon_color: palette.ai,
+                badge_label: st.label,
+                badge_tone: st.into(),
+                progress,
+                route: AppRoute::ReviewDetail { id: review_id },
+            }
         }
         ActiveWorkerTaskKind::TutorialBuild {
             tutorial_id,
             status,
         } => {
             let st = tutorial_status_style(status, palette);
-            (
-                IconName::BookOpen,
-                palette.aqua,
-                st.label,
-                st.into(),
-                None,
-                AppRoute::TutorialDetail { id: tutorial_id },
-            )
+            WorkerTaskPresentation {
+                icon: IconName::BookOpen,
+                icon_color: palette.aqua,
+                badge_label: st.label,
+                badge_tone: st.into(),
+                progress: None,
+                route: AppRoute::TutorialDetail { id: tutorial_id },
+            }
         }
         ActiveWorkerTaskKind::EnrichmentJob { route } => {
             let st = job_status_style(pb::JobStatus::Running, palette);
-            (
-                IconName::Activity,
-                palette.info,
-                st.label,
-                st.into(),
-                None,
+            WorkerTaskPresentation {
+                icon: IconName::Activity,
+                icon_color: palette.info,
+                badge_label: st.label,
+                badge_tone: st.into(),
+                progress: None,
                 route,
-            )
+            }
         }
     };
 
@@ -1489,7 +1496,7 @@ fn render_worker_task_row(
         .py(px(9.))
         .cursor_pointer()
         .hover(move |s| s.bg(palette.hover))
-        .on_click(move |_, window, cx| on_navigate(route.clone(), window, cx))
+        .on_click(move |_, window, cx| on_navigate(presentation.route.clone(), window, cx))
         .child(
             h_flex()
                 .w_full()
@@ -1504,9 +1511,9 @@ fn render_worker_task_row(
                         .items_start()
                         .gap(px(8.))
                         .child(div().pt(px(2.)).flex_shrink_0().child(lucide_icon(
-                            icon,
+                            presentation.icon,
                             px(ICON_ROW),
-                            icon_color,
+                            presentation.icon_color,
                         )))
                         .child(
                             v_flex()
@@ -1539,7 +1546,7 @@ fn render_worker_task_row(
                         .flex_shrink_0()
                         .items_center()
                         .gap(px(6.))
-                        .when_some(progress, |el, prog| {
+                        .when_some(presentation.progress, |el, prog| {
                             el.child(
                                 div()
                                     .flex_shrink_0()
@@ -1550,7 +1557,10 @@ fn render_worker_task_row(
                                     .child(prog),
                             )
                         })
-                        .child(tone_badge(badge_label, badge_tone)),
+                        .child(tone_badge(
+                            presentation.badge_label,
+                            presentation.badge_tone,
+                        )),
                 ),
         )
         .into_any_element()
@@ -1655,7 +1665,11 @@ fn render_workers_pulse_card(
 
     if active_tasks.is_empty() {
         let idle_msg = if summary.agents > 0 || summary.workers > 0 {
-            "Workers online. No review audits, tutorial builds, or enrichment jobs running."
+            if workspace.reviews_snapshot_capped || workspace.tutorials_snapshot_capped {
+                "Workers online. Active work may exist outside the loaded snapshot."
+            } else {
+                "Workers online. No review audits, tutorial builds, or enrichment jobs running."
+            }
         } else {
             "No active review audits, tutorial builds, or enrichment jobs."
         };

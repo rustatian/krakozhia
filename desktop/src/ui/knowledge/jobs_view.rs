@@ -6,6 +6,7 @@ use gpui::{
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, px,
 };
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -708,37 +709,57 @@ impl JobsView {
             .overflow_hidden()
             .items_center()
             .gap(px(6.))
-            .child(target_el)
-            .when(!job.lease_owner.trim().is_empty(), |el| {
-                el.child(
-                    tone_badge(
-                        job.lease_owner.clone(),
-                        ToneStyle {
-                            bg: palette.info_bg,
-                            border: palette.info_border,
-                            fg: palette.info,
-                        },
-                    )
-                    .max_w(px(140.))
-                    .font_family(MONO_FONT),
-                )
-            });
+            .child(target_el);
 
+        let lease_owner = job.lease_owner.trim().to_string();
+        let has_lease_owner = !lease_owner.is_empty();
         let target_col = v_flex()
             .flex_1()
             .min_w(px(100.))
             .overflow_hidden()
             .gap(px(2.))
             .child(target_line)
-            .when(compact_table, |el| {
-                el.child(
+            .when(compact_table || has_lease_owner, |el| {
+                let owner_tip = SharedString::from(lease_owner.clone());
+                let owner_badge = has_lease_owner.then(|| {
                     div()
+                        .id(SharedString::from(format!("job-lease-{}", job.id)))
+                        .flex_shrink_0()
+                        .max_w(px(140.))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(owner_tip.clone()).build(window, cx)
+                        })
+                        .child(
+                            tone_badge(
+                                lease_owner.clone(),
+                                ToneStyle {
+                                    bg: palette.info_bg,
+                                    border: palette.info_border,
+                                    fg: palette.info,
+                                },
+                            )
+                            .max_w(px(140.))
+                            .font_family(MONO_FONT),
+                        )
+                });
+                el.child(
+                    h_flex()
+                        .w_full()
                         .min_w_0()
-                        .truncate()
-                        .font_family(MONO_FONT)
-                        .text_size(px(Metrics::TYPE_META))
-                        .text_color(palette.fg_subtle)
-                        .child(format!("#{} · {} try", job.id, job.attempts)),
+                        .items_center()
+                        .gap(px(6.))
+                        .when(compact_table, |row| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(Metrics::TYPE_META))
+                                    .text_color(palette.fg_subtle)
+                                    .child(format!("#{} · {} try", job.id, job.attempts)),
+                            )
+                        })
+                        .when_some(owner_badge, |row, badge| row.child(badge)),
                 )
             });
 

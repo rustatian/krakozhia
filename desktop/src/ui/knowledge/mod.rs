@@ -393,22 +393,35 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
         self.prefix_rows.len() + tail_len
     }
 
-    pub(crate) fn sync(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync<T>(
         &mut self,
         list_state: &mut ListState,
         next_prefix: Vec<P>,
-        next_tail_ids: Vec<String>,
+        next_tail: &[T],
+        id_of: impl Fn(&T) -> &str,
         connected: bool,
+        force_scroll_top: bool,
         should_scroll_top: impl Fn(&[P], &[P]) -> bool,
     ) -> bool {
-        let next_tail = if !connected || next_tail_ids.is_empty() {
-            VirtualizedTailState::Empty
+        let is_empty_tail = !connected || next_tail.is_empty();
+        let scroll_to_top = force_scroll_top || should_scroll_top(&self.prefix_rows, &next_prefix);
+        let old_prefix_len = self.prefix_rows.len();
+        let before_top = if !scroll_to_top && !is_empty_tail {
+            Some(list_state.logical_scroll_top())
         } else {
-            VirtualizedTailState::Items(next_tail_ids)
+            None
         };
-        let scroll_to_top = should_scroll_top(&self.prefix_rows, &next_prefix);
-        let mut changed = false;
+        let anchored_tail = before_top.and_then(|top| {
+            let VirtualizedTailState::Items(old_ids) = &self.tail else {
+                return None;
+            };
+            let old_tail_ix = top.item_ix.checked_sub(old_prefix_len)?;
+            let anchor_id = old_ids.get(old_tail_ix)?.clone();
+            Some((old_tail_ix, anchor_id, top.offset_in_item))
+        });
 
+        let mut changed = false;
         if next_prefix != self.prefix_rows {
             list_state.splice(0..self.prefix_rows.len(), next_prefix.len());
             self.prefix_rows = next_prefix;
@@ -416,15 +429,20 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
         }
 
         let prefix_len = self.prefix_rows.len();
-        match (&self.tail, &next_tail) {
-            (VirtualizedTailState::Items(old_ids), VirtualizedTailState::Items(new_ids)) => {
-                if old_ids != new_ids {
+        match (&self.tail, is_empty_tail) {
+            (VirtualizedTailState::Items(old_ids), false) => {
+                let ids_match = old_ids.len() == next_tail.len()
+                    && old_ids
+                        .iter()
+                        .zip(next_tail.iter())
+                        .all(|(old_id, item)| old_id == id_of(item));
+                if !ids_match {
                     let old_len = old_ids.len();
-                    let new_len = new_ids.len();
+                    let new_len = next_tail.len();
                     let mut common_prefix = 0usize;
                     while common_prefix < old_len
                         && common_prefix < new_len
-                        && old_ids[common_prefix] == new_ids[common_prefix]
+                        && old_ids[common_prefix] == id_of(&next_tail[common_prefix])
                     {
                         common_prefix += 1;
                     }
@@ -432,7 +450,7 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
                     while common_suffix < old_len - common_prefix
                         && common_suffix < new_len - common_prefix
                         && old_ids[old_len - 1 - common_suffix]
-                            == new_ids[new_len - 1 - common_suffix]
+                            == id_of(&next_tail[new_len - 1 - common_suffix])
                     {
                         common_suffix += 1;
                     }
@@ -440,26 +458,50 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
                     let splice_end = prefix_len + old_len - common_suffix;
                     let new_count = new_len - common_prefix - common_suffix;
                     list_state.splice(splice_start..splice_end, new_count);
-                    self.tail = next_tail;
+                    if let Some((old_tail_ix, anchor_id, saved_offset)) = anchored_tail
+                        && old_tail_ix >= common_prefix
+                        && old_tail_ix < old_len - common_suffix
+                        && let Some(new_tail_ix) =
+                            next_tail.iter().position(|item| id_of(item) == anchor_id)
+                    {
+                        list_state.scroll_to(ListOffset {
+                            item_ix: prefix_len + new_tail_ix,
+                            offset_in_item: saved_offset,
+                        });
+                    }
+                    let next_tail_ids = next_tail
+                        .iter()
+                        .map(|item| id_of(item).to_string())
+                        .collect();
+                    self.tail = VirtualizedTailState::Items(next_tail_ids);
                     changed = true;
                 }
             }
-            (old, new) if old != new => {
+            (VirtualizedTailState::Empty, true) => {}
+            (old, true) => {
                 let old_len = match old {
                     VirtualizedTailState::Unseeded => 0,
                     VirtualizedTailState::Empty => 1,
                     VirtualizedTailState::Items(ids) => ids.len(),
                 };
-                let new_len = match new {
+                list_state.splice(prefix_len..prefix_len + old_len, 1);
+                self.tail = VirtualizedTailState::Empty;
+                changed = true;
+            }
+            (old, false) => {
+                let old_len = match old {
                     VirtualizedTailState::Unseeded => 0,
                     VirtualizedTailState::Empty => 1,
                     VirtualizedTailState::Items(ids) => ids.len(),
                 };
-                list_state.splice(prefix_len..prefix_len + old_len, new_len);
-                self.tail = next_tail;
+                let next_tail_ids = next_tail
+                    .iter()
+                    .map(|item| id_of(item).to_string())
+                    .collect();
+                list_state.splice(prefix_len..prefix_len + old_len, next_tail.len());
+                self.tail = VirtualizedTailState::Items(next_tail_ids);
                 changed = true;
             }
-            _ => {}
         }
 
         if scroll_to_top {
@@ -1077,10 +1119,16 @@ mod tests {
         let mut sync: VirtualizedListSync<&'static str> = VirtualizedListSync::new();
 
         // Initial seed of 5 cards.
-        let ids_5: Vec<String> = (0..5).map(|i| format!("id-{i}")).collect();
-        sync.sync(&mut list_state, vec![], ids_5, true, |prev, next| {
-            next.contains(&"error") && !prev.contains(&"error")
-        });
+        let ids_5: Vec<&str> = vec!["id-0", "id-1", "id-2", "id-3", "id-4"];
+        sync.sync(
+            &mut list_state,
+            vec![],
+            &ids_5,
+            |id| id,
+            true,
+            false,
+            |prev, next| next.contains(&"error") && !prev.contains(&"error"),
+        );
         assert_eq!(sync.total_len(), 5);
         list_state.scroll_to(ListOffset {
             item_ix: 3,
@@ -1088,25 +1136,58 @@ mod tests {
         });
 
         // Removing item 1 splices only 1..2, shifting anchor 3 -> 2 instead of resetting to 0.
-        let ids_4 = vec!["id-0", "id-2", "id-3", "id-4"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        sync.sync(&mut list_state, vec![], ids_4, true, |prev, next| {
-            next.contains(&"error") && !prev.contains(&"error")
-        });
+        let ids_4 = vec!["id-0", "id-2", "id-3", "id-4"];
+        sync.sync(
+            &mut list_state,
+            vec![],
+            &ids_4,
+            |id| id,
+            true,
+            false,
+            |prev, next| next.contains(&"error") && !prev.contains(&"error"),
+        );
         assert_eq!(list_state.logical_scroll_top().item_ix, 2);
 
+        // Moving the anchored item inside the spliced span preserves its identity and offset (#733).
+        let ids_moved = vec!["id-0", "id-4", "id-2", "id-3"];
+        list_state.scroll_to(ListOffset {
+            item_ix: 1,
+            offset_in_item: px(14.),
+        });
+        sync.sync(
+            &mut list_state,
+            vec![],
+            &ids_moved,
+            |id| id,
+            true,
+            false,
+            |_, _| false,
+        );
+        assert_eq!(list_state.logical_scroll_top().item_ix, 2);
+        assert_eq!(list_state.logical_scroll_top().offset_in_item, px(14.));
+
+        // force_scroll_top scrolls to index 0 even when prefix is unchanged (#732).
+        let ids_force = vec!["id-9", "id-4", "id-2", "id-3"];
+        sync.sync(
+            &mut list_state,
+            vec![],
+            &ids_force,
+            |id| id,
+            true,
+            true,
+            |_, _| false,
+        );
+        assert_eq!(list_state.logical_scroll_top().item_ix, 0);
+        assert_eq!(list_state.logical_scroll_top().offset_in_item, px(0.));
+
         // Inserting an error prefix row scrolls back to index 0 so the error is visible.
-        let ids_4_again = vec!["id-0", "id-2", "id-3", "id-4"]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
         sync.sync(
             &mut list_state,
             vec!["error"],
-            ids_4_again,
+            &ids_force,
+            |id| id,
             true,
+            false,
             |prev, next| next.contains(&"error") && !prev.contains(&"error"),
         );
         assert_eq!(list_state.logical_scroll_top().item_ix, 0);
