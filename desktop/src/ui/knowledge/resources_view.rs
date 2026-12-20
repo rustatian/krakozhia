@@ -1570,7 +1570,7 @@ impl ResourcesView {
                                     )
                                     .child(
                                         copy_button(
-                                            format!("res-copy-{idx}"),
+                                            format!("res-copy-{}", item.id),
                                             item.url.clone(),
                                             ActionSize::Row,
                                             palette,

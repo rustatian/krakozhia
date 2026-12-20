@@ -108,6 +108,7 @@ pub struct AppShell {
     pub(crate) resources_view: Entity<ResourcesView>,
     window_handle: gpui::AnyWindowHandle,
     active_window_resize: Option<WindowResizeDrag>,
+    pending_window_resize: Option<Task<()>>,
     search_open: bool,
     pub(crate) focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -357,6 +358,7 @@ impl AppShell {
             resources_view,
             window_handle: window.window_handle(),
             active_window_resize: None,
+            pending_window_resize: None,
             search_open: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![
@@ -962,6 +964,9 @@ impl AppShell {
                 if let Some(detail) = self.review_detail.clone()
                     && detail.update(cx, |this, cx| this.go_back(window, cx))
                 {
+                    if !window.has_active_dialog(cx) {
+                        self.focus_active_view(window, cx);
+                    }
                     cx.notify();
                     return;
                 }
@@ -970,6 +975,9 @@ impl AppShell {
                 if let Some(detail) = self.tutorial_detail.clone()
                     && detail.update(cx, |this, cx| this.go_back(window, cx))
                 {
+                    if !window.has_active_dialog(cx) {
+                        self.focus_active_view(window, cx);
+                    }
                     cx.notify();
                     return;
                 }
@@ -994,6 +1002,9 @@ impl AppShell {
                 if let Some(detail) = self.review_detail.clone()
                     && detail.update(cx, |this, cx| this.go_forward(window, cx))
                 {
+                    if !window.has_active_dialog(cx) {
+                        self.focus_active_view(window, cx);
+                    }
                     cx.notify();
                     return;
                 }
@@ -1002,6 +1013,9 @@ impl AppShell {
                 if let Some(detail) = self.tutorial_detail.clone()
                     && detail.update(cx, |this, cx| this.go_forward(window, cx))
                 {
+                    if !window.has_active_dialog(cx) {
+                        self.focus_active_view(window, cx);
+                    }
                     cx.notify();
                     return;
                 }
@@ -1883,6 +1897,10 @@ impl Render for AppShell {
             );
 
         let show_resize_handles = cfg!(target_os = "macos") && !window.is_fullscreen();
+        if !show_resize_handles {
+            self.active_window_resize = None;
+            self.pending_window_resize = None;
+        }
         let active_resize = self.active_window_resize;
         let shell = cx.entity();
         let resize_overlay = show_resize_handles.then(|| {
@@ -1901,11 +1919,15 @@ impl Render for AppShell {
                             return;
                         };
                         if event.dragging() {
-                            update_window_resize(window, drag, cx);
+                            let next_task = update_window_resize(window, drag, cx);
+                            shell_move.update(cx, |this, _| {
+                                this.pending_window_resize = next_task;
+                            });
                             cx.stop_propagation();
                         } else {
                             shell_move.update(cx, |this, cx| {
                                 this.active_window_resize = None;
+                                this.pending_window_resize = None;
                                 cx.notify();
                             });
                         }
@@ -1914,9 +1936,12 @@ impl Render for AppShell {
                         if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
                             return;
                         }
-                        if shell.read(cx).active_window_resize.is_some() {
+                        if shell.read(cx).active_window_resize.is_some()
+                            || shell.read(cx).pending_window_resize.is_some()
+                        {
                             shell.update(cx, |this, cx| {
                                 this.active_window_resize = None;
+                                this.pending_window_resize = None;
                                 cx.notify();
                             });
                             cx.stop_propagation();
@@ -1935,7 +1960,7 @@ impl Render for AppShell {
                     ),
                     WindowResizeEdge::Right => (
                         "window-resize-right",
-                        div().right_0().top(px(10.)).bottom(px(10.)).w(px(6.)),
+                        div().right_0().top(px(8.)).bottom(px(12.)).w(px(6.)),
                     ),
                     WindowResizeEdge::Top => (
                         "window-resize-top",
@@ -1943,7 +1968,7 @@ impl Render for AppShell {
                     ),
                     WindowResizeEdge::Bottom => (
                         "window-resize-bottom",
-                        div().bottom_0().left(px(10.)).right(px(10.)).h(px(6.)),
+                        div().bottom_0().left(px(10.)).right(px(12.)).h(px(6.)),
                     ),
                     WindowResizeEdge::TopLeft => (
                         "window-resize-top-left",

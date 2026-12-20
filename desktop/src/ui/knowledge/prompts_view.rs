@@ -413,7 +413,7 @@ impl gpui::Render for PromptsView {
                                     .child(
                                         div().flex_shrink_0().child(
                                             copy_button(
-                                                format!("copy-tpl-{idx}"),
+                                                format!("copy-tpl-{}", tpl.id),
                                                 tpl.body_md.clone(),
                                                 ActionSize::Row,
                                                 palette,
@@ -552,7 +552,7 @@ impl gpui::Render for PromptsView {
                                     .child(
                                         div().flex_shrink_0().child(
                                             copy_button(
-                                                format!("copy-skill-{idx}"),
+                                                format!("copy-skill-{}", skill.name),
                                                 skill.content_md.clone(),
                                                 ActionSize::Row,
                                                 palette,

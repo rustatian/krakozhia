@@ -85,7 +85,9 @@ pub fn compute_resized_frame(
         WindowResizeEdge::Top | WindowResizeEdge::TopLeft | WindowResizeEdge::TopRight => {
             rect.h = (drag.start_frame.h + dy).max(drag.min_h);
             if let Some(vf) = drag.visible_frame {
-                let max_h = (vf.y + vf.h - rect.y).max(drag.min_h);
+                let max_h = (vf.y + vf.h - rect.y)
+                    .max(drag.min_h)
+                    .max(drag.start_frame.h);
                 rect.h = rect.h.min(max_h);
             }
         }
@@ -175,9 +177,15 @@ pub fn begin_window_resize(window: &Window, edge: WindowResizeEdge) -> Option<Wi
 
 /// Updates the native AppKit window frame asynchronously after GPUI finishes input dispatch.
 #[cfg(target_os = "macos")]
-pub fn update_window_resize(window: &Window, drag: WindowResizeDrag, cx: &gpui::App) {
+pub fn update_window_resize(
+    window: &Window,
+    drag: WindowResizeDrag,
+    cx: &gpui::App,
+) -> Option<gpui::Task<()>> {
+    use objc2_app_kit::NSWindowStyleMask;
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
+    let mut task = None;
     with_appkit_view(window, |ns_view| {
         let Some(ns_window) = ns_view.window() else {
             return;
@@ -192,13 +200,18 @@ pub fn update_window_resize(window: &Window, drag: WindowResizeDrag, cx: &gpui::
         if changed {
             let next_rect = NSRect::new(NSPoint::new(next.x, next.y), NSSize::new(next.w, next.h));
             // Defer outside dispatch_event so AppKit resize callbacks can re-enter GPUI safely.
-            cx.foreground_executor()
-                .spawn(async move {
+            task = Some(cx.foreground_executor().spawn(async move {
+                if ns_window.isVisible()
+                    && !ns_window
+                        .styleMask()
+                        .contains(NSWindowStyleMask::FullScreen)
+                {
                     ns_window.setFrame_display(next_rect, true);
-                })
-                .detach();
+                }
+            }));
         }
     });
+    task
 }
 
 #[cfg(target_os = "macos")]
@@ -249,7 +262,13 @@ pub fn begin_window_resize(_window: &Window, _edge: WindowResizeEdge) -> Option<
 
 /// No-op on non-macOS targets.
 #[cfg(not(target_os = "macos"))]
-pub fn update_window_resize(_window: &Window, _drag: WindowResizeDrag, _cx: &gpui::App) {}
+pub fn update_window_resize(
+    _window: &Window,
+    _drag: WindowResizeDrag,
+    _cx: &gpui::App,
+) -> Option<gpui::Task<()>> {
+    None
+}
 
 #[cfg(test)]
 mod tests {
@@ -463,5 +482,25 @@ mod tests {
                 "edge {edge:?} must clamp top to visibleFrame"
             );
         }
+
+        let taller = WindowFrameRect {
+            x: 200.0,
+            y: 200.0,
+            w: 1200.0,
+            h: 900.0,
+        };
+        let taller_drag = WindowResizeDrag {
+            edge: WindowResizeEdge::Top,
+            start_mouse_x: 1100.0,
+            start_mouse_y: 500.0,
+            start_frame: taller,
+            min_w: 900.0,
+            min_h: 620.0,
+            visible_frame: Some(visible),
+        };
+        let unchanged = compute_resized_frame(taller_drag, 1100.0, 500.0);
+        assert_eq!(unchanged.h, 900.0);
+        let shrunk = compute_resized_frame(taller_drag, 1100.0, 450.0);
+        assert_eq!(shrunk.h, 850.0);
     }
 }

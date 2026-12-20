@@ -618,7 +618,9 @@ impl SelectMenuSpec {
 struct SelectMenuRuntimeState {
     needs_focus: bool,
     active_ix: Option<usize>,
+    pending_scroll_ix: Option<usize>,
     last_query: String,
+    search: Option<Entity<InputState>>,
     focus_handle: FocusHandle,
     _open_sub: Subscription,
 }
@@ -689,19 +691,21 @@ pub fn select_menu(
                 window.use_keyed_state(
                     SharedString::from(format!("select-menu-search:{menu_trigger_id}")),
                     cx,
-                    |window, cx| {
-                        InputState::new(window, cx)
-                            .placeholder(placeholder)
-                            .clean_on_escape()
-                    },
+                    |window, cx| InputState::new(window, cx).placeholder(placeholder),
                 )
             });
+            let scroll_state = window.use_keyed_state(
+                SharedString::from(format!("select-menu-scroll:{menu_trigger_id}")),
+                cx,
+                |_, _| ScrollHandle::new(),
+            );
             let runtime_state = window.use_keyed_state(
                 SharedString::from(format!("select-menu-runtime:{menu_trigger_id}")),
                 cx,
                 {
                     let popover_obs = popover_entity.clone();
-                    let search_obs = search_state.clone();
+                    let scroll_obs = scroll_state.clone();
+                    let initial_search = search_state.clone();
                     move |window, cx| {
                         let focus_handle = cx.focus_handle();
                         let sub = cx.observe_in(
@@ -711,8 +715,10 @@ pub fn select_menu(
                                 if !pop.read(cx).is_open() {
                                     this.needs_focus = true;
                                     this.active_ix = None;
+                                    this.pending_scroll_ix = None;
                                     this.last_query.clear();
-                                    if let Some(search) = &search_obs {
+                                    scroll_obs.read(cx).set_offset(point(px(0.), px(0.)));
+                                    if let Some(search) = &this.search {
                                         search.update(cx, |state, cx| {
                                             if !state.value().is_empty() {
                                                 state.set_value("", window, cx);
@@ -725,13 +731,28 @@ pub fn select_menu(
                         SelectMenuRuntimeState {
                             needs_focus: true,
                             active_ix: None,
+                            pending_scroll_ix: None,
                             last_query: String::new(),
+                            search: initial_search,
                             focus_handle,
                             _open_sub: sub,
                         }
                     }
                 },
             );
+            if runtime_state
+                .read(cx)
+                .search
+                .as_ref()
+                .map(Entity::entity_id)
+                != search_state.as_ref().map(Entity::entity_id)
+            {
+                let latest_search = search_state.clone();
+                runtime_state.update(cx, |state, _| {
+                    state.search = latest_search;
+                });
+            }
+            let scroll_handle = scroll_state.read(cx).clone();
             let query = search_state
                 .as_ref()
                 .map(|s| s.read(cx).value().trim().to_ascii_lowercase())
@@ -766,6 +787,7 @@ pub fn select_menu(
                 runtime_state.update(cx, |state, _| {
                     state.needs_focus = false;
                     state.active_ix = initial_ix;
+                    state.pending_scroll_ix = initial_ix;
                     state.last_query = query.clone();
                 });
                 active_ix = initial_ix;
@@ -780,25 +802,22 @@ pub fn select_menu(
                 let next_ix = (!filtered.is_empty()).then_some(0);
                 runtime_state.update(cx, |state, _| {
                     state.active_ix = next_ix;
+                    state.pending_scroll_ix = None;
                     state.last_query = query.clone();
                 });
                 active_ix = next_ix;
+                scroll_handle.set_offset(point(px(0.), px(0.)));
             } else if let Some(ix) = active_ix
                 && ix >= filtered.len()
             {
-                let clamped = (!filtered.is_empty()).then_some(filtered.len() - 1);
+                let clamped = filtered.len().checked_sub(1);
                 runtime_state.update(cx, |state, _| {
                     state.active_ix = clamped;
                 });
                 active_ix = clamped;
             }
+            let pending_scroll_ix = runtime_state.read(cx).pending_scroll_ix;
 
-            let scroll_state = window.use_keyed_state(
-                SharedString::from(format!("select-menu-scroll:{menu_trigger_id}")),
-                cx,
-                |_, _| ScrollHandle::new(),
-            );
-            let scroll_handle = scroll_state.read(cx).clone();
             let needs_scroll = filtered.len() > DEFAULT_SELECT_SEARCH_THRESHOLD;
 
             let mut list_rows = v_flex()
@@ -921,7 +940,7 @@ pub fn select_menu(
                 .track_focus(&focus_handle)
                 .capture_key_down(move |ev: &KeyDownEvent, window, cx| {
                     let mods = ev.keystroke.modifiers;
-                    if mods.control || mods.alt || mods.platform || mods.function {
+                    if mods.control || mods.alt || mods.platform || mods.function || mods.shift {
                         return;
                     }
                     match ev.keystroke.key.as_str() {
@@ -932,9 +951,8 @@ pub fn select_menu(
                                     .read(cx)
                                     .active_ix
                                     .map_or(0, |ix| (ix + 1) % len);
-                                key_runtime.update(cx, |state, cx| {
+                                key_runtime.update(cx, |state, _| {
                                     state.active_ix = Some(next_ix);
-                                    cx.notify();
                                 });
                                 scroll_select_menu_row_into_view(&key_scroll, next_ix);
                                 window.refresh();
@@ -948,9 +966,8 @@ pub fn select_menu(
                                     .read(cx)
                                     .active_ix
                                     .map_or(len - 1, |ix| if ix == 0 { len - 1 } else { ix - 1 });
-                                key_runtime.update(cx, |state, cx| {
+                                key_runtime.update(cx, |state, _| {
                                     state.active_ix = Some(next_ix);
-                                    cx.notify();
                                 });
                                 scroll_select_menu_row_into_view(&key_scroll, next_ix);
                                 window.refresh();
@@ -1014,6 +1031,23 @@ pub fn select_menu(
                         .min_w_0()
                         .child(
                             div()
+                                .when_some(pending_scroll_ix, |el, ix| {
+                                    let scroll_for_prepaint = scroll_handle.clone();
+                                    let runtime_for_prepaint = runtime_state.clone();
+                                    el.on_children_prepainted(move |_, window, cx| {
+                                        if scroll_for_prepaint.bounds().size.height <= px(0.) {
+                                            return;
+                                        }
+                                        let before = scroll_for_prepaint.offset().y;
+                                        scroll_select_menu_row_into_view(&scroll_for_prepaint, ix);
+                                        runtime_for_prepaint.update(cx, |state, _| {
+                                            state.pending_scroll_ix = None;
+                                        });
+                                        if scroll_for_prepaint.offset().y != before {
+                                            window.request_animation_frame();
+                                        }
+                                    })
+                                })
                                 .id(SharedString::from(list_debug_id.clone()))
                                 .debug_selector(move || list_debug_id)
                                 .w_full()
@@ -1083,14 +1117,22 @@ impl CopyButton {
     }
 }
 
+struct CopyButtonState {
+    copied: bool,
+    generation: u64,
+}
+
 impl RenderOnce for CopyButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let copied = window.use_keyed_state(
+        let state = window.use_keyed_state(
             SharedString::from(format!("copy-btn-state:{}", self.id)),
             cx,
-            |_, _| false,
+            |_, _| CopyButtonState {
+                copied: false,
+                generation: 0,
+            },
         );
-        let is_copied = *copied.read(cx);
+        let is_copied = state.read(cx).copied;
         let value = self.value;
         action_button(
             ActionButtonSpec {
@@ -1113,16 +1155,20 @@ impl RenderOnce for CopyButton {
             },
             move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
-                copied.update(cx, |flag, cx| {
-                    *flag = true;
+                let click_gen = state.update(cx, |s, cx| {
+                    s.generation = s.generation.wrapping_add(1);
+                    s.copied = true;
                     cx.notify();
+                    s.generation
                 });
-                let copied_reset = copied.downgrade();
+                let state_reset = state.downgrade();
                 cx.spawn(async move |cx| {
                     cx.background_executor().timer(Duration::from_secs(2)).await;
-                    let _ = copied_reset.update(cx, |flag, cx| {
-                        *flag = false;
-                        cx.notify();
+                    let _ = state_reset.update(cx, |s, cx| {
+                        if s.generation == click_gen {
+                            s.copied = false;
+                            cx.notify();
+                        }
                     });
                 })
                 .detach();
@@ -2598,5 +2644,178 @@ mod tests {
             "ArrowDown then Enter must select Option 1"
         );
         assert_eq!(disabled_clicks.get(), 0);
+    }
+
+    #[gpui::test]
+    async fn select_menu_handles_empty_filter_dynamic_growth_and_scroll_reset(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Context, Modifiers, Render, VisualTestContext};
+        use gpui_component::Root;
+
+        struct DynamicMenuHarness {
+            count: usize,
+            selected: Option<usize>,
+        }
+
+        impl Render for DynamicMenuHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(gpui_component::ThemeMode::Dark);
+                let options = (0..self.count)
+                    .map(|ix| {
+                        SelectMenuOption::new(format!("Option {ix}"), self.selected == Some(ix))
+                    })
+                    .collect();
+                let menu = select_menu(
+                    SelectMenuSpec::new(
+                        DropdownButtonSpec {
+                            id: "dyn-menu".into(),
+                            label: "Choose".into(),
+                            icon: None,
+                            size: ActionSize::Standard,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        options,
+                    ),
+                    |_, _, _| {},
+                );
+                h_flex()
+                    .size_full()
+                    .justify_between()
+                    .p(px(20.))
+                    .child(menu)
+                    .child(
+                        div()
+                            .id("outside-spot")
+                            .debug_selector(|| "outside-spot".to_string())
+                            .w(px(40.))
+                            .h(px(20.)),
+                    )
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let harness_ref: std::rc::Rc<std::cell::RefCell<Option<Entity<DynamicMenuHarness>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = std::rc::Rc::clone(&harness_ref);
+        let window_handle = cx.add_window(|window, cx| {
+            let view = cx.new(|_| DynamicMenuHarness {
+                count: 2,
+                selected: None,
+            });
+            *slot.borrow_mut() = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = harness_ref.borrow().clone().expect("harness entity");
+        let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Open once while count <= 8, then grow past threshold while open so runtime_state.search syncs (#756).
+        let trigger = visual_cx.debug_bounds("dyn-menu").expect("trigger bounds");
+        visual_cx.simulate_click(trigger.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.count = 16;
+                h.selected = Some(14);
+                cx.notify();
+            });
+        });
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let outside = visual_cx
+            .debug_bounds("outside-spot")
+            .expect("outside spot bounds");
+        visual_cx.simulate_click(outside.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Reopen with preselected Option 14 and confirm it scrolls into view (#757).
+        let trigger = visual_cx.debug_bounds("dyn-menu").expect("trigger bounds");
+        visual_cx.simulate_click(trigger.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let list_bounds = visual_cx
+            .debug_bounds("dyn-menu-list")
+            .expect("list bounds");
+        let opt0_open = visual_cx
+            .debug_bounds("dyn-menu-opt-0")
+            .expect("opt0 bounds on reopen");
+        let opt14_open = visual_cx
+            .debug_bounds("dyn-menu-opt-14")
+            .expect("opt14 bounds on reopen");
+        assert!(
+            opt0_open.top() < list_bounds.top(),
+            "opening with preselected Option 14 must scroll Option 0 above viewport (opt0={opt0_open:?}, list={list_bounds:?})"
+        );
+        assert!(
+            opt14_open.top() >= list_bounds.top() && opt14_open.bottom() <= list_bounds.bottom(),
+            "preselected Option 14 must be visible inside list viewport (opt14={opt14_open:?}, list={list_bounds:?})"
+        );
+
+        // Typing a matching query must reset scroll to top (#757).
+        visual_cx.simulate_keystrokes("o p t i o n");
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let list_bounds = visual_cx
+            .debug_bounds("dyn-menu-list")
+            .expect("list bounds after filter");
+        let opt0_filtered = visual_cx
+            .debug_bounds("dyn-menu-opt-0")
+            .expect("opt0 bounds after matching filter");
+        assert!(
+            opt0_filtered.top() >= list_bounds.top(),
+            "changing filter query must reset scroll to top (opt0={opt0_filtered:?}, list={list_bounds:?})"
+        );
+
+        // Extending to a non-matching query must hide options with no underflow panic (#736).
+        visual_cx.simulate_keystrokes("z z z");
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            visual_cx.debug_bounds("dyn-menu-opt-0").is_none(),
+            "non-matching query must filter out Option 0"
+        );
+
+        // Shrinking options to zero while query stays active must not underflow (#736).
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.count = 0;
+                cx.notify();
+            });
+        });
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // Restore options, dismiss via outside click, and reopen; search input must be cleared (#756).
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.count = 16;
+                cx.notify();
+            });
+        });
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.simulate_click(outside.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let trigger = visual_cx.debug_bounds("dyn-menu").expect("trigger bounds");
+        visual_cx.simulate_click(trigger.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            visual_cx.debug_bounds("dyn-menu-opt-14").is_some(),
+            "outside-click dismiss after dynamic growth must clear search query so Option 14 renders on reopen"
+        );
     }
 }
