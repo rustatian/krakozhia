@@ -269,11 +269,6 @@ impl Drop for MermaidInFlightGuard {
     }
 }
 
-struct ParsedMermaidBlock {
-    source: String,
-    start_offset: usize,
-}
-
 fn block_instance_hash(source_hash: u64, start_offset: usize) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source_hash.hash(&mut hasher);
@@ -496,15 +491,9 @@ fn parse_mermaid_code_node(node: &markdown_ast::Node) -> Option<MarkdownNode> {
         return None;
     }
     Some(
-        MarkdownNode::new(
-            "mermaid",
-            ParsedMermaidBlock {
-                source: code.value.clone(),
-                start_offset: code.position.as_ref().map_or(0, |p| p.start.offset),
-            },
-        )
-        .text(code.value.clone())
-        .accessibility_label("Mermaid diagram"),
+        MarkdownNode::new("mermaid", ())
+            .text(code.value.clone())
+            .accessibility_label("Mermaid diagram"),
     )
 }
 
@@ -526,11 +515,8 @@ impl MarkdownPlugin for MermaidMarkdownPlugin {
     }
 
     fn render(&self, node: &MarkdownNode, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        if let Some(parsed) = node.data::<ParsedMermaidBlock>() {
-            self.render_block(&parsed.source, parsed.start_offset, window, cx)
-        } else {
-            self.render_block(node.as_text(), 0, window, cx)
-        }
+        let start_offset = node.source_range().map_or(0, |range| range.start);
+        self.render_block(node.as_text(), start_offset, window, cx)
     }
 }
 

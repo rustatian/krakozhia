@@ -319,7 +319,7 @@ impl ReviewsInboxView {
         let mut view = Self {
             selected_projects: BTreeSet::new(),
             project_combobox,
-            project_combobox_sync: crate::ui::tag_filter::ProjectComboboxSync::Items,
+            project_combobox_sync: crate::ui::tag_filter::ProjectComboboxSync::new_items(),
             status_filter: InboxStatusFilter::Active,
             reviews: Vec::new(),
             known_projects: BTreeSet::new(),
@@ -599,7 +599,7 @@ impl ReviewsInboxView {
     }
 
     fn sync_combobox_if_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project_combobox_sync == crate::ui::tag_filter::ProjectComboboxSync::Clean {
+        if self.project_combobox_sync.is_clean() {
             return;
         }
         let options = self.project_options();
@@ -753,8 +753,7 @@ impl ReviewsInboxView {
 impl Render for ReviewsInboxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query_non_empty = !self.project_combobox.read(cx).query(cx).trim().is_empty();
-        let needs_sync =
-            self.project_combobox_sync != crate::ui::tag_filter::ProjectComboboxSync::Clean;
+        let needs_sync = !self.project_combobox_sync.is_clean();
         let project_options = if needs_sync || query_non_empty {
             self.project_options()
         } else {

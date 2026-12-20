@@ -658,9 +658,21 @@ impl SelectMenuSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SelectOptionKey {
+    label: SharedString,
+    detail: Option<SharedString>,
+}
+
+struct FilteredSelectEntry {
+    orig_idx: usize,
+    key: SelectOptionKey,
+}
+
 struct SelectMenuRuntimeState {
     needs_focus: bool,
     active_ix: Option<usize>,
+    active_key: Option<SelectOptionKey>,
     pending_scroll_ix: Option<usize>,
     last_query: String,
     search: Option<Entity<InputState>>,
@@ -782,6 +794,7 @@ pub fn select_menu(
                                 if !pop.read(cx).is_open() {
                                     this.needs_focus = true;
                                     this.active_ix = None;
+                                    this.active_key = None;
                                     this.pending_scroll_ix = None;
                                     this.last_query.clear();
                                     scroll_obs.read(cx).set_offset(point(px(0.), px(0.)));
@@ -798,6 +811,7 @@ pub fn select_menu(
                         SelectMenuRuntimeState {
                             needs_focus: true,
                             active_ix: None,
+                            active_key: None,
                             pending_scroll_ix: None,
                             last_query: String::new(),
                             search: initial_search,
@@ -842,19 +856,33 @@ pub fn select_menu(
                 .map(|(orig_idx, option)| IndexedSelectOption { orig_idx, option })
                 .collect();
 
-            let filtered_indices: Rc<Vec<usize>> =
-                Rc::new(filtered.iter().map(|entry| entry.orig_idx).collect());
+            let filtered_entries: Rc<Vec<FilteredSelectEntry>> = Rc::new(
+                filtered
+                    .iter()
+                    .map(|entry| FilteredSelectEntry {
+                        orig_idx: entry.orig_idx,
+                        key: SelectOptionKey {
+                            label: entry.option.label.clone(),
+                            detail: entry.option.detail.clone(),
+                        },
+                    })
+                    .collect(),
+            );
             let first_selected_ix = filtered.iter().position(|entry| entry.option.selected);
             let focus_handle = runtime_state.read(cx).focus_handle.clone();
             let mut active_ix = runtime_state.read(cx).active_ix;
+            let active_key = runtime_state.read(cx).active_key.clone();
             let needs_focus = runtime_state.read(cx).needs_focus;
             let query_changed = runtime_state.read(cx).last_query != query;
 
             if needs_focus {
                 let initial_ix = first_selected_ix.or_else(|| (!filtered.is_empty()).then_some(0));
+                let initial_key =
+                    initial_ix.and_then(|ix| filtered_entries.get(ix).map(|e| e.key.clone()));
                 runtime_state.update(cx, |state, _| {
                     state.needs_focus = false;
                     state.active_ix = initial_ix;
+                    state.active_key = initial_key;
                     state.pending_scroll_ix = initial_ix;
                     state.last_query = query.clone();
                 });
@@ -868,22 +896,34 @@ pub fn select_menu(
                 });
             } else if query_changed {
                 let next_ix = (!filtered.is_empty()).then_some(0);
+                let next_key =
+                    next_ix.and_then(|ix| filtered_entries.get(ix).map(|e| e.key.clone()));
                 runtime_state.update(cx, |state, _| {
                     state.active_ix = next_ix;
+                    state.active_key = next_key;
                     state.pending_scroll_ix = None;
                     state.last_query = query.clone();
                 });
                 active_ix = next_ix;
                 scroll_handle.set_offset(point(px(0.), px(0.)));
-            } else if let Some(ix) = active_ix
-                && ix >= filtered.len()
-            {
-                let clamped = filtered.len().checked_sub(1);
-                runtime_state.update(cx, |state, _| {
-                    state.active_ix = clamped;
-                    state.pending_scroll_ix = None;
-                });
-                active_ix = clamped;
+            } else {
+                let resolved_ix = active_key
+                    .as_ref()
+                    .and_then(|key| filtered_entries.iter().position(|e| &e.key == key))
+                    .or_else(|| {
+                        active_ix
+                            .and_then(|ix| filtered.len().checked_sub(1).map(|last| ix.min(last)))
+                    });
+                let resolved_key =
+                    resolved_ix.and_then(|ix| filtered_entries.get(ix).map(|e| e.key.clone()));
+                if resolved_ix != active_ix || resolved_key != active_key {
+                    runtime_state.update(cx, |state, _| {
+                        state.active_ix = resolved_ix;
+                        state.active_key = resolved_key;
+                        state.pending_scroll_ix = None;
+                    });
+                    active_ix = resolved_ix;
+                }
             }
             let pending_scroll_ix = runtime_state.read(cx).pending_scroll_ix;
 
@@ -1007,14 +1047,16 @@ pub fn select_menu(
                     }
                     match ev.keystroke.key.as_str() {
                         "down" => {
-                            if !filtered_indices.is_empty() {
-                                let len = filtered_indices.len();
+                            if !filtered_entries.is_empty() {
+                                let len = filtered_entries.len();
                                 let next_ix = key_runtime
                                     .read(cx)
                                     .active_ix
                                     .map_or(0, |ix| (ix + 1) % len);
+                                let next_key = filtered_entries[next_ix].key.clone();
                                 key_runtime.update(cx, |state, _| {
                                     state.active_ix = Some(next_ix);
+                                    state.active_key = Some(next_key);
                                     state.pending_scroll_ix = None;
                                 });
                                 scroll_select_menu_row_into_view(&key_scroll, next_ix);
@@ -1023,14 +1065,16 @@ pub fn select_menu(
                             cx.stop_propagation();
                         }
                         "up" => {
-                            if !filtered_indices.is_empty() {
-                                let len = filtered_indices.len();
+                            if !filtered_entries.is_empty() {
+                                let len = filtered_entries.len();
                                 let next_ix = key_runtime
                                     .read(cx)
                                     .active_ix
                                     .map_or(len - 1, |ix| if ix == 0 { len - 1 } else { ix - 1 });
+                                let next_key = filtered_entries[next_ix].key.clone();
                                 key_runtime.update(cx, |state, _| {
                                     state.active_ix = Some(next_ix);
+                                    state.active_key = Some(next_key);
                                     state.pending_scroll_ix = None;
                                 });
                                 scroll_select_menu_row_into_view(&key_scroll, next_ix);
@@ -1042,7 +1086,7 @@ pub fn select_menu(
                             let target = key_runtime
                                 .read(cx)
                                 .active_ix
-                                .and_then(|ix| filtered_indices.get(ix).copied());
+                                .and_then(|ix| filtered_entries.get(ix).map(|e| e.orig_idx));
                             if let Some(orig_idx) = target {
                                 dismiss_select_menu(&key_popover, key_search.as_ref(), window, cx);
                                 key_on_select(orig_idx, window, cx);
@@ -1184,42 +1228,50 @@ impl RenderOnce for CopyButton {
         );
         let is_copied = state.read(cx).copied_value.as_ref() == Some(&self.value);
         let value = self.value;
-        action_button(
-            ActionButtonSpec {
-                id: self.id,
-                label: None,
-                icon: Some(if is_copied {
-                    IconName::Check
-                } else {
-                    IconName::Copy
-                }),
-                variant: ActionVariant::Ghost,
-                size: self.size,
-                disabled: false,
-                tooltip: Some(if is_copied {
-                    "Copied".into()
-                } else {
-                    self.tooltip.unwrap_or_else(|| "Copy".into())
-                }),
-                palette: self.palette,
-            },
-            move |_, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
-                let next_value = value.clone();
-                state.update(cx, |s, cx| {
-                    s.copied_value = Some(next_value);
-                    s.reset_task = Some(cx.spawn(async move |weak, cx| {
-                        cx.background_executor().timer(Duration::from_secs(2)).await;
-                        let _ = weak.update(cx, |s, cx| {
-                            s.copied_value = None;
-                            s.reset_task = None;
-                            cx.notify();
-                        });
-                    }));
-                    cx.notify();
-                });
-            },
-        )
+        let state_selector = if is_copied {
+            format!("{}-state-copied", self.id)
+        } else {
+            format!("{}-state-copy", self.id)
+        };
+        div()
+            .flex_shrink_0()
+            .debug_selector(move || state_selector)
+            .child(action_button(
+                ActionButtonSpec {
+                    id: self.id,
+                    label: None,
+                    icon: Some(if is_copied {
+                        IconName::Check
+                    } else {
+                        IconName::Copy
+                    }),
+                    variant: ActionVariant::Ghost,
+                    size: self.size,
+                    disabled: false,
+                    tooltip: Some(if is_copied {
+                        "Copied".into()
+                    } else {
+                        self.tooltip.unwrap_or_else(|| "Copy".into())
+                    }),
+                    palette: self.palette,
+                },
+                move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+                    let next_value = value.clone();
+                    state.update(cx, |s, cx| {
+                        s.copied_value = Some(next_value);
+                        s.reset_task = Some(cx.spawn(async move |weak, cx| {
+                            cx.background_executor().timer(Duration::from_secs(2)).await;
+                            let _ = weak.update(cx, |s, cx| {
+                                s.copied_value = None;
+                                s.reset_task = None;
+                                cx.notify();
+                            });
+                        }));
+                        cx.notify();
+                    });
+                },
+            ))
     }
 }
 
@@ -2872,37 +2924,44 @@ mod tests {
             visual_cx.debug_bounds("dyn-menu-opt-14").is_none(),
             "shrinking options to 10 must remove Option 14 and clamp active_ix without underflow"
         );
+
+        // Shrink count to 0 (searchable true -> false) while query '14' is active, dismiss, grow back to 16 (#846).
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.count = 0;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.simulate_click(outside.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.count = 16;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let trigger = visual_cx.debug_bounds("dyn-menu").expect("trigger bounds");
+        visual_cx.simulate_click(trigger.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            visual_cx.debug_bounds("dyn-menu-opt-14").is_some(),
+            "clearing search on dismiss across searchable true->false->true must show Option 14"
+        );
     }
 
     #[gpui::test]
-    async fn select_menu_arrow_key_clears_pending_scroll_and_copy_button_tracks_value(
+    async fn select_menu_arrow_keys_clear_pending_scroll_and_preserve_key_on_insert(
         cx: &mut gpui::TestAppContext,
     ) {
         use gpui::{AppContext as _, Context, Modifiers, Render, VisualTestContext};
         use gpui_component::{Root, ThemeMode};
-
-        struct CopyHarness {
-            value: SharedString,
-            state_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<CopyButtonState>>>>,
-        }
-        impl Render for CopyHarness {
-            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let palette = ThemePalette::for_mode(ThemeMode::Dark);
-                let state = window.use_keyed_state(
-                    SharedString::from("copy-btn-state:reused-copy"),
-                    cx,
-                    |_, _| CopyButtonState {
-                        copied_value: None,
-                        reset_task: None,
-                    },
-                );
-                *self.state_slot.borrow_mut() = Some(state);
-                let btn_el =
-                    copy_button("reused-copy", self.value.clone(), ActionSize::Row, palette)
-                        .render(window, cx);
-                div().size_full().child(btn_el)
-            }
-        }
 
         struct ScrollHarness {
             selected: usize,
@@ -2942,7 +3001,8 @@ mod tests {
 
         cx.update(gpui_component::init);
 
-        // Down arrow from the last option wraps to Option 0 and keeps it in view (#791).
+        // Down from Option 15 right after the first open frame (while pending_scroll_ix is armed)
+        // must clear pending_scroll_ix so frame 2 keeps Option 0 in view (#791, #846).
         let scroll_handle = cx.add_window(|window, cx| {
             let v = cx.new(|_| ScrollHarness { selected: 15 });
             Root::new(v, window, cx)
@@ -2967,20 +3027,149 @@ mod tests {
             .expect("opt0 bounds after Down");
         assert!(
             opt0_bounds.top() >= list_bounds.top() && opt0_bounds.bottom() <= list_bounds.bottom(),
-            "Down key must keep Option 0 in view instead of snapping back to Option 15 (opt0={opt0_bounds:?}, list={list_bounds:?})"
+            "Down key must keep Option 0 in view instead of snapping to Option 15 (opt0={opt0_bounds:?}, list={list_bounds:?})"
         );
 
-        // Reused CopyButton ID drops copied indicator when value changes (#798).
-        let copy_state_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<CopyButtonState>>>> =
+        // Up from Option 0 right after the first open frame must clear pending_scroll_ix and show Option 15.
+        let up_handle = cx.add_window(|window, cx| {
+            let v = cx.new(|_| ScrollHarness { selected: 0 });
+            Root::new(v, window, cx)
+        });
+        let mut up_cx = VisualTestContext::from_window(up_handle.into(), cx);
+        up_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let trigger = up_cx
+            .debug_bounds("key-scroll-menu")
+            .expect("up menu trigger bounds");
+        up_cx.simulate_click(trigger.center(), Modifiers::none());
+        up_cx.run_until_parked();
+        up_cx.update(|window, cx| window.draw(cx).clear(cx));
+        up_cx.simulate_keystrokes("up");
+        up_cx.run_until_parked();
+        up_cx.update(|window, cx| window.draw(cx).clear(cx));
+        up_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let up_list_bounds = up_cx
+            .debug_bounds("key-scroll-menu-list")
+            .expect("up list bounds");
+        let opt15_bounds = up_cx
+            .debug_bounds("key-scroll-menu-opt-15")
+            .expect("opt15 bounds after Up");
+        assert!(
+            opt15_bounds.top() >= up_list_bounds.top()
+                && opt15_bounds.bottom() <= up_list_bounds.bottom(),
+            "Up key must wrap to Option 15 in view instead of snapping to Option 0 (opt15={opt15_bounds:?}, list={up_list_bounds:?})"
+        );
+
+        // Live option insertion before active option preserves keyboard selection by key (#856).
+        struct InsertHarness {
+            items: Vec<&'static str>,
+            picked: std::rc::Rc<std::cell::Cell<Option<usize>>>,
+        }
+        impl Render for InsertHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                let picked = std::rc::Rc::clone(&self.picked);
+                let options = self
+                    .items
+                    .iter()
+                    .map(|&label| SelectMenuOption::new(label, false))
+                    .collect();
+                div().size_full().child(select_menu(
+                    SelectMenuSpec {
+                        trigger: DropdownButtonSpec {
+                            id: "insert-menu".into(),
+                            label: "Project".into(),
+                            icon: None,
+                            size: ActionSize::Standard,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        options,
+                        anchor: Anchor::TopLeft,
+                        min_width: 220.0,
+                        max_width: 300.0,
+                        searchable_threshold: DEFAULT_SELECT_SEARCH_THRESHOLD,
+                        search_placeholder: None,
+                    },
+                    move |idx, _, _| {
+                        picked.set(Some(idx));
+                    },
+                ))
+            }
+        }
+
+        let picked = std::rc::Rc::new(std::cell::Cell::new(None));
+        let picked_for_view = std::rc::Rc::clone(&picked);
+        let insert_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<InsertHarness>>>> =
             std::rc::Rc::new(std::cell::RefCell::new(None));
+        let insert_slot_copy = std::rc::Rc::clone(&insert_slot);
+        let insert_win = cx.add_window(|window, cx| {
+            let v = cx.new(|_| InsertHarness {
+                items: vec!["General", "beta", "gamma"],
+                picked: picked_for_view,
+            });
+            *insert_slot_copy.borrow_mut() = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let insert_view = insert_slot.borrow().clone().expect("insert harness");
+        let mut insert_cx = VisualTestContext::from_window(insert_win.into(), cx);
+        insert_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let trigger = insert_cx
+            .debug_bounds("insert-menu")
+            .expect("insert menu trigger");
+        insert_cx.simulate_click(trigger.center(), Modifiers::none());
+        insert_cx.run_until_parked();
+        insert_cx.update(|window, cx| window.draw(cx).clear(cx));
+        insert_cx.simulate_keystrokes("down");
+        insert_cx.run_until_parked();
+        insert_cx.update(|_, cx| {
+            insert_view.update(cx, |h, cx| {
+                h.items = vec!["General", "alpha", "beta", "gamma"];
+                cx.notify();
+            });
+        });
+        insert_cx.run_until_parked();
+        insert_cx.update(|window, cx| window.draw(cx).clear(cx));
+        insert_cx.simulate_keystrokes("enter");
+        insert_cx.run_until_parked();
+        assert_eq!(
+            picked.get(),
+            Some(2),
+            "inserting 'alpha' before highlighted 'beta' must keep selection on 'beta' (index 2)"
+        );
+    }
+
+    #[gpui::test]
+    async fn copy_button_displays_copied_per_value_and_resets_timer_on_repeat_click(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Context, Modifiers, Render, VisualTestContext};
+        use gpui_component::{Root, ThemeMode};
+
+        struct CopyHarness {
+            value: SharedString,
+        }
+        impl Render for CopyHarness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                div().size_full().child(
+                    copy_button("reused-copy", self.value.clone(), ActionSize::Row, palette)
+                        .render(window, cx),
+                )
+            }
+        }
+
+        cx.update(gpui_component::init);
         let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<CopyHarness>>>> =
             std::rc::Rc::new(std::cell::RefCell::new(None));
         let slot_copy = std::rc::Rc::clone(&slot);
-        let state_slot_for_view = std::rc::Rc::clone(&copy_state_slot);
         let handle = cx.add_window(|window, cx| {
             let v = cx.new(|_| CopyHarness {
                 value: "first".into(),
-                state_slot: state_slot_for_view,
             });
             *slot_copy.borrow_mut() = Some(v.clone());
             Root::new(v, window, cx)
@@ -2988,19 +3177,16 @@ mod tests {
         let view = slot.borrow().clone().expect("copy harness");
         let mut visual_cx = VisualTestContext::from_window(handle.into(), cx);
         visual_cx.update(|window, cx| window.draw(cx).clear(cx));
-        let copy_state = copy_state_slot
-            .borrow()
-            .clone()
-            .expect("copy button state captured");
+        assert!(visual_cx.debug_bounds("reused-copy-state-copy").is_some());
 
         let btn = visual_cx
             .debug_bounds("reused-copy")
             .expect("copy button bounds");
         visual_cx.simulate_click(btn.center(), Modifiers::none());
         visual_cx.update(|window, cx| window.draw(cx).clear(cx));
-        let copied_first = visual_cx.read_entity(&copy_state, |s, _| s.copied_value.clone());
-        assert_eq!(copied_first, Some(SharedString::from("first")));
+        assert!(visual_cx.debug_bounds("reused-copy-state-copied").is_some());
 
+        // Changing the bound value drops the rendered copied indicator (#798, #867).
         visual_cx.update(|_, cx| {
             view.update(cx, |h, cx| {
                 h.value = "second".into();
@@ -3008,12 +3194,34 @@ mod tests {
             });
         });
         visual_cx.update(|window, cx| window.draw(cx).clear(cx));
-        let still_matches_second = visual_cx.read_entity(&copy_state, |s, _| {
-            s.copied_value.as_ref() == Some(&SharedString::from("second"))
-        });
+        assert!(visual_cx.debug_bounds("reused-copy-state-copy").is_some());
+        assert!(visual_cx.debug_bounds("reused-copy-state-copied").is_none());
+
+        // Repeat click cancels the previous 2s reset timer (#846).
+        visual_cx.simulate_click(btn.center(), Modifiers::none());
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual_cx.debug_bounds("reused-copy-state-copied").is_some());
+        visual_cx
+            .executor()
+            .advance_clock(Duration::from_millis(1500));
+        visual_cx.simulate_click(btn.center(), Modifiers::none());
+        visual_cx
+            .executor()
+            .advance_clock(Duration::from_millis(1000));
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(
-            !still_matches_second,
-            "reused copy button ID must not display copied state for a different value"
+            visual_cx.debug_bounds("reused-copy-state-copied").is_some(),
+            "repeat click must cancel earlier 2s reset task"
+        );
+        visual_cx
+            .executor()
+            .advance_clock(Duration::from_millis(1100));
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            visual_cx.debug_bounds("reused-copy-state-copy").is_some(),
+            "second reset timer must clear copied indicator after 2s"
         );
     }
 }

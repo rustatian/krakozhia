@@ -64,27 +64,53 @@ pub fn sync_project_combobox(
     });
 }
 
-/// Tracks which portions of a project combobox need synchronization before render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProjectComboboxSync {
+enum ProjectComboboxSyncKind {
     Clean,
     Items,
     Full,
 }
 
+/// Tracks which portions of a project combobox need synchronization before render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectComboboxSync {
+    pending: ProjectComboboxSyncKind,
+    last_synced_options: Vec<String>,
+}
+
 impl ProjectComboboxSync {
+    pub(crate) fn new_items() -> Self {
+        Self {
+            pending: ProjectComboboxSyncKind::Items,
+            last_synced_options: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_clean(&self) -> bool {
+        self.pending == ProjectComboboxSyncKind::Clean
+    }
+
     pub(crate) fn mark_items(&mut self) {
-        if *self == Self::Clean {
-            *self = Self::Items;
+        if self.pending == ProjectComboboxSyncKind::Clean {
+            self.pending = ProjectComboboxSyncKind::Items;
         }
     }
 
     pub(crate) fn mark_full(&mut self) {
-        *self = Self::Full;
+        self.pending = ProjectComboboxSyncKind::Full;
     }
 }
 
+fn options_matching_query<'a>(options: &'a [String], query_lower: &str) -> Vec<&'a str> {
+    options
+        .iter()
+        .map(String::as_str)
+        .filter(|item| item.to_lowercase().contains(query_lower))
+        .collect()
+}
+
 /// Synchronizes combobox items and selected values according to `sync`.
+/// Defers unrelated `Items` updates while a search query is active so keyboard highlight stays put.
 pub(crate) fn sync_project_combobox_if_dirty(
     combobox: &Entity<ProjectComboboxState>,
     options: &[String],
@@ -93,22 +119,34 @@ pub(crate) fn sync_project_combobox_if_dirty(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let mode = std::mem::replace(sync, ProjectComboboxSync::Clean);
+    let mode = sync.pending;
     match mode {
-        ProjectComboboxSync::Clean => {}
-        ProjectComboboxSync::Full => {
+        ProjectComboboxSyncKind::Clean => {}
+        ProjectComboboxSyncKind::Full => {
             sync_project_combobox(combobox, options, selected, window, cx);
+            sync.last_synced_options = options.to_vec();
+            sync.pending = ProjectComboboxSyncKind::Clean;
         }
-        ProjectComboboxSync::Items => {
+        ProjectComboboxSyncKind::Items => {
+            let active_query = combobox.read(cx).query(cx);
+            if !active_query.trim().is_empty() {
+                let query_lower = active_query.to_lowercase();
+                if options_matching_query(&sync.last_synced_options, &query_lower)
+                    == options_matching_query(options, &query_lower)
+                {
+                    return;
+                }
+            }
             let items: Vec<SharedString> =
                 options.iter().cloned().map(SharedString::from).collect();
             combobox.update(cx, |state, cx| {
-                let active_query = state.query(cx);
                 state.set_items(SearchableVec::new(items), window, cx);
                 if !active_query.trim().is_empty() {
                     state.set_query(active_query, window, cx);
                 }
             });
+            sync.last_synced_options = options.to_vec();
+            sync.pending = ProjectComboboxSyncKind::Clean;
         }
     }
 }
@@ -299,12 +337,14 @@ mod tests {
             combobox.update(cx, |state, cx| {
                 state.set_items(
                     SearchableVec::new(vec![
+                        SharedString::from("other"),
                         SharedString::from("alpha"),
                         SharedString::from("beta"),
                     ]),
                     window,
                     cx,
                 );
+                state.set_selected_values(&[SharedString::from("other")], window, cx);
             });
             *slot_copy.borrow_mut() = Some(combobox.clone());
             let view = cx.new(|_| ComboboxHarness { combobox });
@@ -318,20 +358,23 @@ mod tests {
         visual_cx.run_until_parked();
         draw_frames(&mut visual_cx, 2);
 
+        // #868: Query 'gam' has zero matches before sync, so Enter selects 'gamma' only if set_query ran.
         visual_cx.update(|window, cx| {
             combobox.update(cx, |state, cx| {
-                state.set_query("bet", window, cx);
+                state.set_query("gam", window, cx);
             });
         });
         visual_cx.run_until_parked();
         draw_frames(&mut visual_cx, 2);
 
-        let selected = BTreeSet::new();
-        let mut sync = ProjectComboboxSync::Items;
+        let mut selected = BTreeSet::new();
+        selected.insert("other".to_string());
+        let mut sync = ProjectComboboxSync::new_items();
         let updated_options = vec![
+            "other".to_string(),
             "alpha".to_string(),
-            "alpine".to_string(),
             "beta".to_string(),
+            "gamma".to_string(),
         ];
         visual_cx.update(|window, cx| {
             sync_project_combobox_if_dirty(
@@ -352,12 +395,101 @@ mod tests {
 
         visual_cx.update(|_, cx| {
             let state = combobox.read(cx);
-            assert_eq!(state.query(cx).as_ref(), "bet");
+            assert_eq!(state.query(cx).as_ref(), "gam");
             assert_eq!(
                 state.selected_values(),
-                vec![SharedString::from("beta")],
-                "items sync must preserve active search filter so Enter picks beta instead of alpha"
+                vec![SharedString::from("other"), SharedString::from("gamma")],
+                "items sync must preserve non-matching selection and re-apply query so Enter picks gamma"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn items_sync_defers_unrelated_insertion_while_query_is_active(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let combobox_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<ProjectComboboxState>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_copy = std::rc::Rc::clone(&combobox_slot);
+        let handle = cx.add_window(|window, cx| {
+            let combobox = new_project_combobox(window, cx);
+            *slot_copy.borrow_mut() = Some(combobox.clone());
+            let view = cx.new(|_| ComboboxHarness { combobox });
+            Root::new(view, window, cx)
+        });
+        let combobox = combobox_slot.borrow().clone().expect("combobox created");
+        let mut visual_cx = gpui::VisualTestContext::from_window(handle.into(), cx);
+        let initial_options = vec!["api-a".to_string(), "api-b".to_string()];
+        let selected = BTreeSet::new();
+        let mut sync = ProjectComboboxSync::new_items();
+        visual_cx.update(|window, cx| {
+            sync_project_combobox_if_dirty(
+                &combobox,
+                &initial_options,
+                &selected,
+                &mut sync,
+                window,
+                cx,
+            );
+        });
+        draw_frames(&mut visual_cx, 2);
+
+        visual_cx.simulate_click(point(px(80.), px(16.)), Modifiers::none());
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+        visual_cx.update(|window, cx| {
+            combobox.update(cx, |state, cx| {
+                state.set_query("api", window, cx);
+            });
+        });
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+        visual_cx.simulate_keystrokes("down");
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+
+        // #857: Unrelated project insertion defers sync so highlighted 'api-b' stays active.
+        let with_unrelated = vec![
+            "api-a".to_string(),
+            "api-b".to_string(),
+            "unrelated".to_string(),
+        ];
+        sync.mark_items();
+        visual_cx.update(|window, cx| {
+            sync_project_combobox_if_dirty(
+                &combobox,
+                &with_unrelated,
+                &selected,
+                &mut sync,
+                window,
+                cx,
+            );
+        });
+        assert!(
+            !sync.is_clean(),
+            "unrelated items update must stay deferred while query matches are unchanged"
+        );
+        visual_cx.simulate_keystrokes("enter");
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+        visual_cx.update(|_, cx| {
+            assert_eq!(
+                combobox.read(cx).selected_values(),
+                vec![SharedString::from("api-b")]
+            );
+        });
+
+        // Clearing the query flushes the deferred update.
+        visual_cx.update(|window, cx| {
+            combobox.update(cx, |state, cx| state.set_query("", window, cx));
+            sync_project_combobox_if_dirty(
+                &combobox,
+                &with_unrelated,
+                &selected,
+                &mut sync,
+                window,
+                cx,
+            );
+        });
+        assert!(sync.is_clean());
     }
 }
