@@ -36,8 +36,8 @@ use crate::ui::review::valid_http_url;
 
 use super::{
     LanguageScopeFilter, ProjectScopeFilter, ProjectSelectMenuSpec, VirtualizedListSync,
-    collect_project_options, render_language_scope_menu, render_project_scope_menu,
-    render_project_select_menu, resolve_scope_filter,
+    VirtualizedListSyncRequest, collect_project_options, render_language_scope_menu,
+    render_project_scope_menu, render_project_select_menu, resolve_scope_filter,
 };
 
 const RESOURCES_LIST_LIMIT: i32 = 200;
@@ -136,7 +136,7 @@ pub struct ResourcesView {
     pub(crate) query: String,
     pub(crate) query_input: Entity<InputState>,
     resources: Vec<ResourceItem>,
-    list_state: ListState,
+    pub(super) list_state: ListState,
     list_sync: VirtualizedListSync<ResourcesListRow>,
     known_projects: BTreeSet<String>,
     known_languages: BTreeSet<String>,
@@ -229,7 +229,7 @@ impl ResourcesView {
             query_input,
             resources: Vec::new(),
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
-            list_sync: VirtualizedListSync::new(),
+            list_sync: VirtualizedListSync::new(px(120.)),
             known_projects,
             known_languages: BTreeSet::new(),
             known_topics: BTreeSet::new(),
@@ -355,19 +355,23 @@ impl ResourcesView {
         }
         self.project_filter = next;
         if self.is_active {
-            self.stale = false;
-            if self.connected {
-                self.pending_scroll_to_top = true;
-                self.reload(true, cx);
-            } else {
-                self.pending_scroll_to_top = false;
-                self.scroll_list_to_top();
-                cx.notify();
-            }
+            self.reload_from_top(true, cx);
         } else {
+            self.pending_scroll_to_top = true;
+            self.stale = true;
+            cx.notify();
+        }
+    }
+
+    fn reload_from_top(&mut self, show_spinner: bool, cx: &mut Context<Self>) {
+        if self.connected {
+            self.stale = false;
+            self.pending_scroll_to_top = true;
+            self.reload(show_spinner, cx);
+        } else {
+            self.stale = true;
             self.pending_scroll_to_top = false;
             self.scroll_list_to_top();
-            self.stale = true;
             cx.notify();
         }
     }
@@ -386,13 +390,16 @@ impl ResourcesView {
         }
         self.list_sync.sync(
             &mut self.list_state,
-            next_prefix,
-            &self.resources,
-            |r| r.id.as_str(),
-            self.connected,
-            force_scroll_top,
-            |prev, next| {
-                next.contains(&ResourcesListRow::Error) && !prev.contains(&ResourcesListRow::Error)
+            VirtualizedListSyncRequest {
+                next_prefix,
+                next_tail: &self.resources,
+                id_of: |r: &ResourceItem| r.id.as_str(),
+                connected: self.connected,
+                force_scroll_top,
+                should_scroll_top: |prev: &[ResourcesListRow], next: &[ResourcesListRow]| {
+                    next.contains(&ResourcesListRow::Error)
+                        && !prev.contains(&ResourcesListRow::Error)
+                },
             },
         )
     }
@@ -574,6 +581,7 @@ impl ResourcesView {
                     }
                     Err(err) => {
                         this.error = Some(err.to_string());
+                        this.sync_list_rows_with_scroll(force_scroll_top);
                     }
                 }
                 cx.notify();
@@ -642,8 +650,7 @@ impl ResourcesView {
                     return;
                 }
                 this.query_debounce_task = None;
-                this.pending_scroll_to_top = true;
-                this.reload(false, cx);
+                this.reload_from_top(false, cx);
             });
         }));
         cx.notify();
@@ -652,8 +659,7 @@ impl ResourcesView {
     fn apply_query_immediately(&mut self, cx: &mut Context<Self>) {
         self.query_debounce_task = None;
         self.query = self.query_input.read(cx).value().trim().to_string();
-        self.pending_scroll_to_top = true;
-        self.reload(true, cx);
+        self.reload_from_top(true, cx);
     }
 
     pub(crate) fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -664,8 +670,7 @@ impl ResourcesView {
         self.query.clear();
         self.query_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.pending_scroll_to_top = true;
-        self.reload(true, cx);
+        self.reload_from_top(true, cx);
     }
 
     pub(crate) fn open_create_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -939,8 +944,7 @@ impl gpui::Render for ResourcesView {
             Rc::new(move |next, _, cx| {
                 proj_entity.update(cx, |this, cx| {
                     this.project_filter = next;
-                    this.pending_scroll_to_top = true;
-                    this.reload(true, cx);
+                    this.reload_from_top(true, cx);
                 });
             }),
         );
@@ -955,8 +959,7 @@ impl gpui::Render for ResourcesView {
             Rc::new(move |next, _, cx| {
                 lang_entity.update(cx, |this, cx| {
                     this.language_filter = next;
-                    this.pending_scroll_to_top = true;
-                    this.reload(true, cx);
+                    this.reload_from_top(true, cx);
                 });
             }),
         );
@@ -996,8 +999,7 @@ impl gpui::Render for ResourcesView {
                 if let Some(target) = topic_values.get(idx) {
                     topic_entity.update(cx, |this, cx| {
                         this.topic_filter = target.clone();
-                        this.pending_scroll_to_top = true;
-                        this.reload(true, cx);
+                        this.reload_from_top(true, cx);
                     });
                 }
             },
@@ -1120,6 +1122,19 @@ impl gpui::Render for ResourcesView {
         })
         .size_full();
 
+        let list_hint_view = cx.entity();
+        let tracked_list = div()
+            .on_children_prepainted(move |_, window, cx| {
+                let rehinted = list_hint_view.update(cx, |this, _| {
+                    this.list_sync.keep_row_height_hint(&mut this.list_state)
+                });
+                if rehinted {
+                    window.request_animation_frame();
+                }
+            })
+            .size_full()
+            .child(list_el);
+
         v_flex()
             .id("resources-view")
             .size_full()
@@ -1136,7 +1151,7 @@ impl gpui::Render for ResourcesView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(list_el)
+                    .child(tracked_list)
                     .child(
                         div()
                             .absolute()

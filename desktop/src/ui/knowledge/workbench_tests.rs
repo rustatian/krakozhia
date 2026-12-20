@@ -121,6 +121,7 @@ struct MockKbState {
     next_resource_id: u32,
     next_learning_id: u32,
     fail_next_save_instructions: bool,
+    fail_next_list_learnings: bool,
     held_status: Option<HeldStatusGate>,
     project_detail_calls: Vec<String>,
     document_calls: Vec<RecordedDocumentCall>,
@@ -597,6 +598,7 @@ impl MockKbState {
             next_resource_id: 2,
             next_learning_id: 3,
             fail_next_save_instructions: false,
+            fail_next_list_learnings: false,
             ..Default::default()
         }
     }
@@ -918,6 +920,10 @@ impl KnowledgeService for MockKnowledge {
         let req = request.into_inner();
         let mut guard = self.state.lock().expect("lock state");
         guard.list_learnings_calls.push(req.clone());
+        if guard.fail_next_list_learnings {
+            guard.fail_next_list_learnings = false;
+            return Err(Status::unavailable("simulated list learnings error"));
+        }
         let q = req.q.trim().to_ascii_lowercase();
         let learnings: Vec<pb::Learning> = guard
             .learnings
@@ -3192,4 +3198,140 @@ fn learnings_and_resources_transition_cleanly_between_zero_and_one_item(cx: &mut
         visual_cx.debug_bounds("resources-empty-state").is_some(),
         "1 -> 0 resources transition must render resources-empty-state"
     );
+}
+
+#[gpui::test]
+fn rev5_knowledge_scroll_hints_inactive_filter_and_error_scroll(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+    let now_ts = ts(1_797_640_000);
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.learnings = (0..40)
+            .map(|idx| pb::Learning {
+                id: format!("learn-{idx:02}"),
+                project: "alpha".to_string(),
+                languages: vec!["rust".to_string()],
+                category: pb::LearningCategory::Engineering as i32,
+                title: format!("Rule {idx}"),
+                content: "Keep code concise and measured.".to_string(),
+                evidence: String::new(),
+                status: pb::LearningStatus::Active as i32,
+                source_agent: "agent".to_string(),
+                created_at: Some(now_ts),
+                updated_at: Some(now_ts),
+            })
+            .collect();
+        guard.resources = (0..40)
+            .map(|idx| pb::Resource {
+                id: format!("res-{idx:02}"),
+                project: "alpha".to_string(),
+                languages: vec!["rust".to_string()],
+                topics: vec!["docs".to_string()],
+                title: format!("Guide {idx}"),
+                url: format!("https://example.com/{idx}"),
+                when_to_read: "Read when verifying scroll height hints.".to_string(),
+                notes: String::new(),
+                source_agent: "agent".to_string(),
+                created_at: Some(now_ts),
+                updated_at: Some(now_ts),
+            })
+            .collect();
+    }
+
+    navigate_shell(&h.shell, visual_cx, AppRoute::Learnings);
+    let learnings = visual_cx.read_entity(&h.shell, |this, _| this.learnings_view.clone());
+    pump_until(visual_cx, "40 learnings loaded", || {
+        visual_cx.read_entity(&learnings, |v, _| v.learnings().len() == 40)
+    });
+    visual_cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+    draw_frames(visual_cx, 4);
+    let learn_max_y =
+        visual_cx.read_entity(&learnings, |v, _| v.list_state.max_offset_for_scrollbar().y);
+    assert!(
+        learn_max_y > px(2500.),
+        "learnings scrollbar must reflect full 40-item estimated height, got {learn_max_y:?}"
+    );
+    visual_cx.simulate_resize(gpui::size(px(960.), px(720.)));
+    draw_frames(visual_cx, 4);
+    let learn_max_y_resized =
+        visual_cx.read_entity(&learnings, |v, _| v.list_state.max_offset_for_scrollbar().y);
+    assert!(
+        learn_max_y_resized > px(2500.),
+        "learnings scrollbar must keep height hint after resize, got {learn_max_y_resized:?}"
+    );
+
+    // #822: Filter reload that returns an RPC error still scrolls list to top.
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 12,
+                offset_in_item: px(10.),
+            });
+            h.server
+                .state
+                .lock()
+                .expect("lock")
+                .fail_next_list_learnings = true;
+            v.clear_filters(window, cx);
+        });
+    });
+    pump_until(visual_cx, "failed filter reload recorded error", || {
+        visual_cx.read_entity(&learnings, |v, _| v.error.is_some())
+    });
+    visual_cx.read_entity(&learnings, |v, _| {
+        assert_eq!(v.list_state.logical_scroll_top().item_ix, 0);
+        assert_eq!(v.list_state.logical_scroll_top().offset_in_item, px(0.));
+    });
+
+    // #793: Inactive set_project_filter preserves pending_scroll_to_top and scrolls on activation reload.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Resources);
+    let resources = visual_cx.read_entity(&h.shell, |this, _| this.resources_view.clone());
+    pump_until(visual_cx, "40 resources loaded", || {
+        visual_cx.read_entity(&resources, |v, _| v.resources().len() == 40)
+    });
+    draw_frames(visual_cx, 4);
+    let res_max_y =
+        visual_cx.read_entity(&resources, |v, _| v.list_state.max_offset_for_scrollbar().y);
+    assert!(
+        res_max_y > px(2500.),
+        "resources scrollbar must reflect full 40-item estimated height, got {res_max_y:?}"
+    );
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            v.error = None;
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 10,
+                offset_in_item: px(8.),
+            });
+            v.set_project_filter("beta".to_string(), window, cx);
+            assert!(v.stale);
+            assert!(v.pending_scroll_to_top);
+            assert_eq!(v.list_state.logical_scroll_top().item_ix, 10);
+        });
+    });
+    navigate_shell(&h.shell, visual_cx, AppRoute::Learnings);
+    pump_until(visual_cx, "learnings reloaded after activation", || {
+        visual_cx.read_entity(&learnings, |v, _| !v.stale && !v.loading)
+    });
+    visual_cx.read_entity(&learnings, |v, _| {
+        assert!(!v.pending_scroll_to_top);
+        assert_eq!(v.list_state.logical_scroll_top().item_ix, 0);
+        assert_eq!(v.list_state.logical_scroll_top().offset_in_item, px(0.));
+    });
+
+    // Disconnected filter change scrolls list to top immediately.
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            v.connected = false;
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 5,
+                offset_in_item: px(6.),
+            });
+            v.clear_filters(window, cx);
+            assert!(v.stale);
+            assert!(!v.pending_scroll_to_top);
+            assert_eq!(v.list_state.logical_scroll_top().item_ix, 0);
+            assert_eq!(v.list_state.logical_scroll_top().offset_in_item, px(0.));
+        });
+    });
 }

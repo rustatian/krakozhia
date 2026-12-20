@@ -24,7 +24,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, IntoElement as _, ListOffset, ListState, ParentElement as _,
+    Anchor, AnyElement, App, IntoElement as _, ListOffset, ListState, ParentElement as _, Pixels,
     SharedString, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -366,17 +366,47 @@ enum VirtualizedTailState {
     Items(Vec<String>),
 }
 
+impl VirtualizedTailState {
+    fn len(&self) -> usize {
+        match self {
+            Self::Unseeded => 0,
+            Self::Empty => 1,
+            Self::Items(ids) => ids.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AnchoredTailOffset {
+    old_tail_ix: usize,
+    offset_in_item: Pixels,
+}
+
+/// Inputs for one `VirtualizedListSync::sync` reconciliation pass.
+pub(crate) struct VirtualizedListSyncRequest<'a, P, T> {
+    pub(crate) next_prefix: Vec<P>,
+    pub(crate) next_tail: &'a [T],
+    pub(crate) id_of: fn(&T) -> &str,
+    pub(crate) connected: bool,
+    pub(crate) force_scroll_top: bool,
+    pub(crate) should_scroll_top: fn(&[P], &[P]) -> bool,
+}
+
 /// Tracks virtualized `ListState` prefix and tail rows with minimal ID-based splicing.
 pub(crate) struct VirtualizedListSync<P> {
     pub(crate) prefix_rows: Vec<P>,
     tail: VirtualizedTailState,
+    row_height_hint: Pixels,
+    hinted_width: Option<Pixels>,
 }
 
 impl<P: PartialEq + Clone> VirtualizedListSync<P> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(row_height_hint: Pixels) -> Self {
         Self {
             prefix_rows: Vec::new(),
             tail: VirtualizedTailState::Unseeded,
+            row_height_hint,
+            hinted_width: None,
         }
     }
 
@@ -385,25 +415,35 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
     }
 
     pub(crate) fn total_len(&self) -> usize {
-        let tail_len = match &self.tail {
-            VirtualizedTailState::Unseeded => 0,
-            VirtualizedTailState::Empty => 1,
-            VirtualizedTailState::Items(ids) => ids.len(),
-        };
-        self.prefix_rows.len() + tail_len
+        self.prefix_rows.len() + self.tail.len()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Re-applies uniform row-height hints after GPUI clears item hints on first layout or width changes.
+    pub(crate) fn keep_row_height_hint(&mut self, list_state: &mut ListState) -> bool {
+        let width = list_state.viewport_bounds().size.width;
+        if width <= px(0.) || self.hinted_width == Some(width) {
+            return false;
+        }
+        self.hinted_width = Some(width);
+        *list_state = list_state
+            .clone()
+            .with_uniform_item_height(self.row_height_hint);
+        true
+    }
+
     pub(crate) fn sync<T>(
         &mut self,
         list_state: &mut ListState,
-        next_prefix: Vec<P>,
-        next_tail: &[T],
-        id_of: impl Fn(&T) -> &str,
-        connected: bool,
-        force_scroll_top: bool,
-        should_scroll_top: impl Fn(&[P], &[P]) -> bool,
+        req: VirtualizedListSyncRequest<'_, P, T>,
     ) -> bool {
+        let VirtualizedListSyncRequest {
+            next_prefix,
+            next_tail,
+            id_of,
+            connected,
+            force_scroll_top,
+            should_scroll_top,
+        } = req;
         let is_empty_tail = !connected || next_tail.is_empty();
         let scroll_to_top = force_scroll_top || should_scroll_top(&self.prefix_rows, &next_prefix);
         let old_prefix_len = self.prefix_rows.len();
@@ -417,8 +457,13 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
                 return None;
             };
             let old_tail_ix = top.item_ix.checked_sub(old_prefix_len)?;
-            let anchor_id = old_ids.get(old_tail_ix)?.clone();
-            Some((old_tail_ix, anchor_id, top.offset_in_item))
+            if old_tail_ix >= old_ids.len() {
+                return None;
+            }
+            Some(AnchoredTailOffset {
+                old_tail_ix,
+                offset_in_item: top.offset_in_item,
+            })
         });
 
         let mut changed = false;
@@ -458,16 +503,19 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
                     let splice_end = prefix_len + old_len - common_suffix;
                     let new_count = new_len - common_prefix - common_suffix;
                     list_state.splice(splice_start..splice_end, new_count);
-                    if let Some((old_tail_ix, anchor_id, saved_offset)) = anchored_tail
-                        && old_tail_ix >= common_prefix
-                        && old_tail_ix < old_len - common_suffix
-                        && let Some(new_tail_ix) =
-                            next_tail.iter().position(|item| id_of(item) == anchor_id)
+                    if let Some(anchor) = anchored_tail
+                        && anchor.old_tail_ix >= common_prefix
+                        && anchor.old_tail_ix < old_len - common_suffix
                     {
-                        list_state.scroll_to(ListOffset {
-                            item_ix: prefix_len + new_tail_ix,
-                            offset_in_item: saved_offset,
-                        });
+                        let anchor_id = old_ids[anchor.old_tail_ix].as_str();
+                        if let Some(new_tail_ix) =
+                            next_tail.iter().position(|item| id_of(item) == anchor_id)
+                        {
+                            list_state.scroll_to(ListOffset {
+                                item_ix: prefix_len + new_tail_ix,
+                                offset_in_item: anchor.offset_in_item,
+                            });
+                        }
                     }
                     let next_tail_ids = next_tail
                         .iter()
@@ -479,21 +527,13 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
             }
             (VirtualizedTailState::Empty, true) => {}
             (old, true) => {
-                let old_len = match old {
-                    VirtualizedTailState::Unseeded => 0,
-                    VirtualizedTailState::Empty => 1,
-                    VirtualizedTailState::Items(ids) => ids.len(),
-                };
+                let old_len = old.len();
                 list_state.splice(prefix_len..prefix_len + old_len, 1);
                 self.tail = VirtualizedTailState::Empty;
                 changed = true;
             }
             (old, false) => {
-                let old_len = match old {
-                    VirtualizedTailState::Unseeded => 0,
-                    VirtualizedTailState::Empty => 1,
-                    VirtualizedTailState::Items(ids) => ids.len(),
-                };
+                let old_len = old.len();
                 let next_tail_ids = next_tail
                     .iter()
                     .map(|item| id_of(item).to_string())
@@ -504,6 +544,12 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
             }
         }
 
+        if changed {
+            *list_state = list_state
+                .clone()
+                .with_uniform_item_height(self.row_height_hint);
+            self.hinted_width = None;
+        }
         if scroll_to_top {
             list_state.scroll_to(ListOffset {
                 item_ix: 0,
@@ -1116,18 +1162,22 @@ mod tests {
         use gpui::ListAlignment;
 
         let mut list_state = ListState::new(0, ListAlignment::Top, px(200.));
-        let mut sync: VirtualizedListSync<&'static str> = VirtualizedListSync::new();
+        let mut sync: VirtualizedListSync<&'static str> = VirtualizedListSync::new(px(120.));
 
         // Initial seed of 5 cards.
         let ids_5: Vec<&str> = vec!["id-0", "id-1", "id-2", "id-3", "id-4"];
         sync.sync(
             &mut list_state,
-            vec![],
-            &ids_5,
-            |id| id,
-            true,
-            false,
-            |prev, next| next.contains(&"error") && !prev.contains(&"error"),
+            VirtualizedListSyncRequest {
+                next_prefix: vec![],
+                next_tail: &ids_5,
+                id_of: |id: &&str| *id,
+                connected: true,
+                force_scroll_top: false,
+                should_scroll_top: |prev: &[&str], next: &[&str]| {
+                    next.contains(&"error") && !prev.contains(&"error")
+                },
+            },
         );
         assert_eq!(sync.total_len(), 5);
         list_state.scroll_to(ListOffset {
@@ -1135,18 +1185,23 @@ mod tests {
             offset_in_item: px(12.),
         });
 
-        // Removing item 1 splices only 1..2, shifting anchor 3 -> 2 instead of resetting to 0.
+        // Removing item 1 splices only 1..2, shifting anchor 3 -> 2 while keeping offset 12px.
         let ids_4 = vec!["id-0", "id-2", "id-3", "id-4"];
         sync.sync(
             &mut list_state,
-            vec![],
-            &ids_4,
-            |id| id,
-            true,
-            false,
-            |prev, next| next.contains(&"error") && !prev.contains(&"error"),
+            VirtualizedListSyncRequest {
+                next_prefix: vec![],
+                next_tail: &ids_4,
+                id_of: |id: &&str| *id,
+                connected: true,
+                force_scroll_top: false,
+                should_scroll_top: |prev: &[&str], next: &[&str]| {
+                    next.contains(&"error") && !prev.contains(&"error")
+                },
+            },
         );
         assert_eq!(list_state.logical_scroll_top().item_ix, 2);
+        assert_eq!(list_state.logical_scroll_top().offset_in_item, px(12.));
 
         // Moving the anchored item inside the spliced span preserves its identity and offset (#733).
         let ids_moved = vec!["id-0", "id-4", "id-2", "id-3"];
@@ -1156,39 +1211,50 @@ mod tests {
         });
         sync.sync(
             &mut list_state,
-            vec![],
-            &ids_moved,
-            |id| id,
-            true,
-            false,
-            |_, _| false,
+            VirtualizedListSyncRequest {
+                next_prefix: vec![],
+                next_tail: &ids_moved,
+                id_of: |id: &&str| *id,
+                connected: true,
+                force_scroll_top: false,
+                should_scroll_top: |_, _| false,
+            },
         );
         assert_eq!(list_state.logical_scroll_top().item_ix, 2);
         assert_eq!(list_state.logical_scroll_top().offset_in_item, px(14.));
 
-        // force_scroll_top scrolls to index 0 even when prefix is unchanged (#732).
-        let ids_force = vec!["id-9", "id-4", "id-2", "id-3"];
+        // force_scroll_top scrolls to index 0 even when tail IDs and prefix are unchanged (#732).
         sync.sync(
             &mut list_state,
-            vec![],
-            &ids_force,
-            |id| id,
-            true,
-            true,
-            |_, _| false,
+            VirtualizedListSyncRequest {
+                next_prefix: vec![],
+                next_tail: &ids_moved,
+                id_of: |id: &&str| *id,
+                connected: true,
+                force_scroll_top: true,
+                should_scroll_top: |_, _| false,
+            },
         );
         assert_eq!(list_state.logical_scroll_top().item_ix, 0);
         assert_eq!(list_state.logical_scroll_top().offset_in_item, px(0.));
 
-        // Inserting an error prefix row scrolls back to index 0 so the error is visible.
+        // Inserting an error prefix row scrolls back to index 0 from a non-zero scroll position.
+        list_state.scroll_to(ListOffset {
+            item_ix: 2,
+            offset_in_item: px(8.),
+        });
         sync.sync(
             &mut list_state,
-            vec!["error"],
-            &ids_force,
-            |id| id,
-            true,
-            false,
-            |prev, next| next.contains(&"error") && !prev.contains(&"error"),
+            VirtualizedListSyncRequest {
+                next_prefix: vec!["error"],
+                next_tail: &ids_moved,
+                id_of: |id: &&str| *id,
+                connected: true,
+                force_scroll_top: false,
+                should_scroll_top: |prev: &[&str], next: &[&str]| {
+                    next.contains(&"error") && !prev.contains(&"error")
+                },
+            },
         );
         assert_eq!(list_state.logical_scroll_top().item_ix, 0);
         assert_eq!(list_state.logical_scroll_top().offset_in_item, px(0.));

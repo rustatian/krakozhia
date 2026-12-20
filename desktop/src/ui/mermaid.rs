@@ -720,6 +720,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn draw_list_requires_svg_fallback_for_fitted_text_length() {
+        let packet = "packet-beta\n  0-0: \"ExtremelyLongOverflowingPacketFieldName\"";
+        let packet_renderer = Renderer::builder().build().expect("packet renderer builds");
+        let packet_list = packet_renderer
+            .render_draw_list_with(
+                packet,
+                packet_renderer.default_draw_list_request(),
+                OperationControl::new(),
+            )
+            .expect("packet draw list renders");
+        assert!(
+            mermaid_draw::draw_list_requires_svg_fallback(&packet_list),
+            "expected packet-beta overflowing label with text_length to trigger SVG fallback"
+        );
+
+        let flowchart = "flowchart TD\n  A[Start] --> B[End]";
+        match render_mermaid_output(flowchart, ThemeMode::Dark) {
+            Ok(MermaidRenderOutput::DrawList(list)) => {
+                assert!(!mermaid_draw::draw_list_requires_svg_fallback(&list));
+            }
+            Ok(MermaidRenderOutput::Svg(_)) => panic!("expected native DrawList for flowchart"),
+            Err(err) => panic!("flowchart render failed: {err}"),
+        }
+    }
+
     #[gpui::test]
     async fn render_block_caches_draw_list_and_errors(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {

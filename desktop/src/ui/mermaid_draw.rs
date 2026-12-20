@@ -566,6 +566,7 @@ pub(super) fn draw_list_requires_svg_fallback(draw_list: &DrawList) -> bool {
                     }
                 }
                 DrawItem::Text(_) | DrawItem::TextRuns(_) if non_identity => return true,
+                DrawItem::TextRuns(dtr) if dtr.text_length.is_some() => return true,
                 DrawItem::Rect { paint, .. }
                 | DrawItem::Circle { paint, .. }
                 | DrawItem::Ellipse { paint, .. }

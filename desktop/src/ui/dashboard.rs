@@ -1664,15 +1664,12 @@ fn render_workers_pulse_card(
     ];
 
     if active_tasks.is_empty() {
-        let idle_msg = if summary.agents > 0 || summary.workers > 0 {
-            if workspace.reviews_snapshot_capped || workspace.tutorials_snapshot_capped {
-                "Workers online. Active work may exist outside the loaded snapshot."
-            } else {
-                "Workers online. No review audits, tutorial builds, or enrichment jobs running."
-            }
-        } else {
-            "No active review audits, tutorial builds, or enrichment jobs."
-        };
+        let idle_msg = idle_worker_status_message(
+            summary.agents,
+            summary.workers,
+            workspace.jobs.running,
+            workspace.reviews_snapshot_capped || workspace.tutorials_snapshot_capped,
+        );
         card_rows.push(
             div()
                 .w_full()
@@ -2099,6 +2096,32 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
         .into_any_element()
 }
 
+fn idle_worker_status_message(
+    agents: i32,
+    workers: i32,
+    running_jobs: i64,
+    snapshot_capped: bool,
+) -> &'static str {
+    let online = agents > 0 || workers > 0;
+    if running_jobs > 0 {
+        if online {
+            "Workers online. Background jobs are running; see Jobs for live details."
+        } else {
+            "Background jobs are running; see Jobs for live details."
+        }
+    } else if snapshot_capped {
+        if online {
+            "Workers online. Active work may exist outside the loaded snapshot."
+        } else {
+            "No active work in the loaded snapshot; active work may exist outside it."
+        }
+    } else if online {
+        "Workers online. No review audits, tutorial builds, or enrichment jobs running."
+    } else {
+        "No active review audits, tutorial builds, or enrichment jobs."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2350,6 +2373,83 @@ mod tests {
             let tasks = collect_active_worker_tasks(&case.workspace);
             let actual_titles: Vec<&str> = tasks.iter().map(|t| t.title.as_str()).collect();
             assert_eq!(actual_titles, case.expected_titles, "case: {}", case.name);
+        }
+    }
+
+    #[test]
+    fn idle_worker_status_message_covers_jobs_cap_and_presence_table() {
+        struct StatusCase {
+            name: &'static str,
+            agents: i32,
+            workers: i32,
+            running_jobs: i64,
+            snapshot_capped: bool,
+            expected: &'static str,
+        }
+
+        let cases = [
+            StatusCase {
+                name: "online with running jobs",
+                agents: 1,
+                workers: 0,
+                running_jobs: 2,
+                snapshot_capped: true,
+                expected: "Workers online. Background jobs are running; see Jobs for live details.",
+            },
+            StatusCase {
+                name: "offline with running jobs",
+                agents: 0,
+                workers: 0,
+                running_jobs: 1,
+                snapshot_capped: true,
+                expected: "Background jobs are running; see Jobs for live details.",
+            },
+            StatusCase {
+                name: "online with capped snapshot",
+                agents: 0,
+                workers: 1,
+                running_jobs: 0,
+                snapshot_capped: true,
+                expected: "Workers online. Active work may exist outside the loaded snapshot.",
+            },
+            StatusCase {
+                name: "offline with capped snapshot",
+                agents: 0,
+                workers: 0,
+                running_jobs: 0,
+                snapshot_capped: true,
+                expected: "No active work in the loaded snapshot; active work may exist outside it.",
+            },
+            StatusCase {
+                name: "online idle",
+                agents: 1,
+                workers: 1,
+                running_jobs: 0,
+                snapshot_capped: false,
+                expected: "Workers online. No review audits, tutorial builds, or enrichment jobs running.",
+            },
+            StatusCase {
+                name: "offline idle",
+                agents: 0,
+                workers: 0,
+                running_jobs: 0,
+                snapshot_capped: false,
+                expected: "No active review audits, tutorial builds, or enrichment jobs.",
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                idle_worker_status_message(
+                    case.agents,
+                    case.workers,
+                    case.running_jobs,
+                    case.snapshot_capped,
+                ),
+                case.expected,
+                "case: {}",
+                case.name
+            );
         }
     }
 }
