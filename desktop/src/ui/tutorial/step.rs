@@ -1727,6 +1727,12 @@ impl TutorialDetailView {
             .and_then(|sel| step_files.and_then(|files| files.iter().find(|f| f.path == sel)));
 
         let diff_empty = self.diff_state.read(cx).files().is_empty();
+        let diff_synced = self.active_diff_is_synced(selected_path.as_deref());
+        let diff_ready = files_error.is_none()
+            && !build_hidden
+            && selected_file.is_some()
+            && diff_synced
+            && !diff_empty;
         let diff_toolbar = h_flex()
             .w_full()
             .min_w_0()
@@ -1824,12 +1830,15 @@ impl TutorialDetailView {
                                 icon: Some(IconName::ChevronUp),
                                 variant: ActionVariant::Secondary,
                                 size: ActionSize::Standard,
-                                disabled: diff_empty,
+                                disabled: !diff_ready,
                                 tooltip: Some("Previous change".into()),
                                 palette,
                             },
                             move |_, cx| {
                                 view_prev.update(cx, |this, cx| {
+                                    if !this.is_step_diff_ready(step_index, None, cx) {
+                                        return;
+                                    }
                                     this.pending_diff_target = None;
                                     this.diff_state.update(cx, |s, cx| s.previous_change(cx));
                                 });
@@ -1842,12 +1851,15 @@ impl TutorialDetailView {
                                 icon: Some(IconName::ChevronDown),
                                 variant: ActionVariant::Secondary,
                                 size: ActionSize::Standard,
-                                disabled: diff_empty,
+                                disabled: !diff_ready,
                                 tooltip: Some("Next change".into()),
                                 palette,
                             },
                             move |_, cx| {
                                 view_next.update(cx, |this, cx| {
+                                    if !this.is_step_diff_ready(step_index, None, cx) {
+                                        return;
+                                    }
                                     this.pending_diff_target = None;
                                     this.diff_state.update(cx, |s, cx| s.next_change(cx));
                                 });
@@ -1976,6 +1988,7 @@ impl TutorialDetailView {
                 )))
                 .into_any_element()
         } else if let (Some(sel_path), Some(file)) = (selected_path.as_deref(), selected_file)
+            && diff_synced
             && !diff_empty
         {
             let overlays = build_overlays_for_file(
@@ -2169,6 +2182,7 @@ impl TutorialDetailView {
                     move |_, cx| {
                         view_files_reset.update(cx, |this, cx| {
                             this.files_pane_width = TUTORIAL_FILES_PANE_DEFAULT_W;
+                            this.constrained_rail_cap = None;
                             this.last_resized_pane = Some(TutorialResizeTarget::FilesPane);
                             if this
                                 .resizing_pane

@@ -75,6 +75,12 @@ pub(super) enum TutorialResizeTarget {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(super) struct ConstrainedRailCap {
+    rail_width: f32,
+    side_budget: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(super) struct TutorialPaneResize {
     pub(super) target: TutorialResizeTarget,
     pub(super) drag: PaneResizeDrag,
@@ -272,6 +278,7 @@ pub struct TutorialDetailView {
     pub(super) show_full_context: bool,
     pub(super) curriculum_rail_open: bool,
     pub(super) curriculum_rail_width: f32,
+    pub(super) constrained_rail_cap: Option<ConstrainedRailCap>,
     pub(super) files_pane_open: bool,
     pub(super) files_pane_width: f32,
     pub(super) resizing_pane: Option<TutorialPaneResize>,
@@ -429,6 +436,7 @@ impl TutorialDetailView {
             show_full_context: false,
             curriculum_rail_open: true,
             curriculum_rail_width: CURRICULUM_RAIL_DEFAULT_W,
+            constrained_rail_cap: None,
             files_pane_open: true,
             files_pane_width: TUTORIAL_FILES_PANE_DEFAULT_W,
             resizing_pane: None,
@@ -747,6 +755,11 @@ impl TutorialDetailView {
                 .clamp(TUTORIAL_FILES_PANE_MIN_W, TUTORIAL_FILES_PANE_MAX_W)
         });
         if let (Some(rail_w), Some(files_w)) = (rail.as_mut(), files.as_mut()) {
+            if let Some(cap) = self.constrained_rail_cap {
+                let max_rail = (cap.rail_width + (side_budget - cap.side_budget).max(0.0))
+                    .clamp(CURRICULUM_RAIL_MIN_W, CURRICULUM_RAIL_MAX_W);
+                *rail_w = (*rail_w).min(max_rail);
+            }
             let overflow = (*rail_w + *files_w - side_budget).max(0.0);
             if overflow > 0.0 {
                 if self.last_resized_pane == Some(TutorialResizeTarget::FilesPane) {
@@ -932,11 +945,52 @@ impl TutorialDetailView {
         cx.notify();
     }
 
+    pub(super) fn expected_diff_signature(&self, selected_path: Option<&str>) -> Option<String> {
+        let TutorialSelection::Step(step_index) = self.selection else {
+            return None;
+        };
+        let path = selected_path.or(self.selected_file_path.as_deref())?;
+        match self.code_mode {
+            TutorialCodeMode::Diff => Some(format!("diff:{step_index}:{path}")),
+            TutorialCodeMode::Full => Some(format!("full:{step_index}:{path}")),
+            TutorialCodeMode::Guided => None,
+        }
+    }
+
+    pub(super) fn active_diff_is_synced(&self, selected_path: Option<&str>) -> bool {
+        self.expected_diff_signature(selected_path)
+            .is_some_and(|sig| self.last_diff_signature.as_deref() == Some(sig.as_str()))
+    }
+
+    pub(super) fn is_step_diff_ready(
+        &self,
+        step_index: i32,
+        selected_path: Option<&str>,
+        cx: &App,
+    ) -> bool {
+        let key = StepFileCacheKey {
+            tutorial_id: self.tutorial_id.clone(),
+            step_index,
+        };
+        let build_hidden = self.build_mode && !self.revealed_steps.contains(&step_index);
+        let sel = selected_path.or(self.selected_file_path.as_deref());
+        self.selection == TutorialSelection::Step(step_index)
+            && !build_hidden
+            && !self.step_files_errors.contains_key(&key)
+            && sel.is_some_and(|p| {
+                self.step_files_cache
+                    .peek(&key)
+                    .is_some_and(|files| files.iter().any(|f| f.path == p))
+            })
+            && self.active_diff_is_synced(sel)
+            && !self.diff_state.read(cx).files().is_empty()
+    }
+
     fn capture_nav_checkpoint(&self, cx: &App) -> TutorialJumpCheckpoint {
         // #925: Capture live diff scroll only when diff_state holds the active step signature.
         let diff_target = if let Some(pending) = self.pending_diff_target.clone() {
             pending
-        } else if self.last_diff_signature.is_some() {
+        } else if self.active_diff_is_synced(None) {
             if let Some(anchor) = self.diff_state.read(cx).top_visible_anchor() {
                 TutorialDiffCheckpointTarget::TopAnchor(anchor)
             } else {
@@ -1095,6 +1149,7 @@ impl TutorialDetailView {
         self.push_nav_checkpoint(cx);
         self.set_selection(TutorialSelection::Overview, window, cx);
         self.inline_composer = None;
+        self.last_diff_signature = None;
         self.pending_diff_target = None;
         self.sync_step_views(window, cx);
         cx.notify();
@@ -1172,7 +1227,7 @@ impl TutorialDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.code_mode == mode {
+        if !matches!(self.selection, TutorialSelection::Step(_)) || self.code_mode == mode {
             return;
         }
         self.push_nav_checkpoint(cx);
@@ -1352,6 +1407,7 @@ impl TutorialDetailView {
             return;
         }
         self.selected_file_path = Some(path.to_string());
+        self.last_diff_signature = None;
         self.pending_diff_target = None;
         self.inline_composer = None;
         self.sync_step_views(window, cx);
@@ -1553,9 +1609,11 @@ impl TutorialDetailView {
 
     pub(super) fn sync_step_views(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(detail) = self.detail.clone() else {
+            self.last_diff_signature = None;
             return;
         };
         let TutorialSelection::Step(step_index) = self.selection else {
+            self.last_diff_signature = None;
             return;
         };
 
@@ -1619,6 +1677,7 @@ impl TutorialDetailView {
         });
 
         if self.code_mode == TutorialCodeMode::Guided {
+            self.last_diff_signature = None;
             if let (Some(step), Some(files)) = (
                 detail.steps.iter().find(|s| s.step_index == step_index),
                 step_files,
@@ -1686,6 +1745,7 @@ impl TutorialDetailView {
         }
 
         let Some(selected_path) = self.selected_file_path.as_deref() else {
+            self.last_diff_signature = None;
             if step_files.is_some() {
                 self.pending_diff_target = None;
             }
@@ -1694,16 +1754,15 @@ impl TutorialDetailView {
         let Some(file) =
             step_files.and_then(|files| files.iter().find(|f| f.path == selected_path))
         else {
+            self.last_diff_signature = None;
             if step_files.is_some() {
                 self.pending_diff_target = None;
             }
             return;
         };
 
-        let mode_sig = match self.code_mode {
-            TutorialCodeMode::Diff => format!("diff:{step_index}:{selected_path}"),
-            TutorialCodeMode::Full => format!("full:{step_index}:{selected_path}"),
-            TutorialCodeMode::Guided => unreachable!(),
+        let Some(mode_sig) = self.expected_diff_signature(Some(selected_path)) else {
+            return;
         };
         let context_lines = if self.code_mode == TutorialCodeMode::Diff && !self.show_full_context {
             Some(3)
@@ -1749,23 +1808,19 @@ impl TutorialDetailView {
                     // Step files are loaded, so consume PendingLine even when the target is absent (#912).
                     clear_pending_target = true;
                 }
-                Some(TutorialDiffCheckpointTarget::TopAnchor(anchor))
-                    if !state.files().is_empty() =>
-                {
-                    let _ = state.restore_top_anchor(anchor, true, cx);
+                Some(TutorialDiffCheckpointTarget::TopAnchor(anchor)) => {
+                    if !state.files().is_empty() {
+                        let _ = state.restore_top_anchor(anchor, true, cx);
+                    }
                     clear_pending_target = true;
                 }
-                Some(TutorialDiffCheckpointTarget::ScrollOffset(scroll_top))
-                    if !state.files().is_empty() =>
-                {
-                    state.restore_scroll_top(*scroll_top, cx);
+                Some(TutorialDiffCheckpointTarget::ScrollOffset(scroll_top)) => {
+                    if !state.files().is_empty() {
+                        state.restore_scroll_top(*scroll_top, cx);
+                    }
                     clear_pending_target = true;
                 }
-                Some(
-                    TutorialDiffCheckpointTarget::TopAnchor(_)
-                    | TutorialDiffCheckpointTarget::ScrollOffset(_),
-                )
-                | None => {}
+                None => {}
             }
         });
         if files_changed {
@@ -2799,6 +2854,16 @@ impl Render for TutorialDetailView {
                                 return false;
                             };
                             let layout = this.effective_pane_layout(window);
+                            let effective_locked_rail = (resize.target
+                                == TutorialResizeTarget::FilesPane)
+                                .then(|| {
+                                    layout.curriculum_rail.map(|curr| {
+                                        resize
+                                            .locked_rail_width
+                                            .map_or(curr, |locked| locked.min(curr))
+                                    })
+                                })
+                                .flatten();
                             let (mut width, min_w, hard_max_w, peer_min_w) = match resize.target {
                                 TutorialResizeTarget::CurriculumRail => {
                                     let Some(current_w) = layout.curriculum_rail else {
@@ -2824,11 +2889,8 @@ impl Render for TutorialDetailView {
                                         cx.notify();
                                         return false;
                                     };
-                                    // #922: Keep the effective rail width locked during a FilesPane drag.
-                                    let peer_min = resize
-                                        .locked_rail_width
-                                        .or(layout.curriculum_rail)
-                                        .unwrap_or(0.0);
+                                    // #922 / #950: Clamp locked rail width to the current effective rail width.
+                                    let peer_min = effective_locked_rail.unwrap_or(0.0);
                                     (
                                         current_w,
                                         TUTORIAL_FILES_PANE_MIN_W,
@@ -2860,14 +2922,16 @@ impl Render for TutorialDetailView {
                                     match resize.target {
                                         TutorialResizeTarget::CurriculumRail => {
                                             this.curriculum_rail_width = width;
+                                            this.constrained_rail_cap = None;
                                         }
                                         TutorialResizeTarget::FilesPane => {
-                                            if let Some(locked_rail) =
-                                                resize.locked_rail_width.or(layout.curriculum_rail)
-                                            {
-                                                this.curriculum_rail_width =
-                                                    this.curriculum_rail_width.min(locked_rail);
-                                            }
+                                            // #961: Keep preferred curriculum_rail_width intact via transient cap.
+                                            this.constrained_rail_cap = effective_locked_rail
+                                                .filter(|&w| w + 0.5 < this.curriculum_rail_width)
+                                                .map(|rail_width| ConstrainedRailCap {
+                                                    rail_width,
+                                                    side_budget,
+                                                });
                                             this.files_pane_width = width;
                                         }
                                     }
@@ -2875,7 +2939,7 @@ impl Render for TutorialDetailView {
                                     this.resizing_pane = drag_opt.map(|drag| TutorialPaneResize {
                                         target: resize.target,
                                         drag,
-                                        locked_rail_width: resize.locked_rail_width,
+                                        locked_rail_width: effective_locked_rail,
                                     });
                                     cx.notify();
                                 }
@@ -2962,6 +3026,7 @@ impl Render for TutorialDetailView {
                                 move |_, cx| {
                                     view_rail_reset.update(cx, |this, cx| {
                                         this.curriculum_rail_width = CURRICULUM_RAIL_DEFAULT_W;
+                                        this.constrained_rail_cap = None;
                                         this.last_resized_pane =
                                             Some(TutorialResizeTarget::CurriculumRail);
                                         if this.resizing_pane.is_some_and(|r| {
