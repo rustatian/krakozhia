@@ -746,7 +746,8 @@ impl ReviewDetailView {
         let view_drag_up = cx.entity();
         let view_drag_start = cx.entity();
         let view_drag_reset = cx.entity();
-        let rail_dragging = self.resizing_overview_rail.is_some();
+        let show_rail = !toc_entries.is_empty() || !rev.reading_order.is_empty();
+        let rail_dragging = show_rail && self.resizing_overview_rail.is_some();
 
         let mut outer = h_flex()
             .id("review-overview-outer")
@@ -765,6 +766,11 @@ impl ReviewDetailView {
                         return false;
                     }
                     view_drag_move.update(cx, |this, cx| {
+                        if !show_rail {
+                            this.resizing_overview_rail = None;
+                            cx.notify();
+                            return false;
+                        }
                         let max_w = this.effective_overview_rail_max_w(window);
                         let mut width = this.effective_overview_rail_width(window);
                         match update_pane_resize_drag(
@@ -788,6 +794,9 @@ impl ReviewDetailView {
                     })
                 },
                 move |_, cx| {
+                    if view_drag_up.read(cx).resizing_overview_rail.is_none() {
+                        return false;
+                    }
                     view_drag_up.update(cx, |this, cx| {
                         if this.resizing_overview_rail.take().is_some() {
                             cx.notify();
@@ -800,7 +809,7 @@ impl ReviewDetailView {
             ))
             .child(scroll_pane);
 
-        if !toc_entries.is_empty() || !rev.reading_order.is_empty() {
+        if show_rail {
             let mut rail = div()
                 .id("review-overview-rail")
                 .track_scroll(&self.overview_rail_scroll_handle)

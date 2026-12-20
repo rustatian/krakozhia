@@ -120,8 +120,38 @@ fn build_diff_gutter_markers(
     revision_audit: Option<&ReviewAuditDetail>,
     visible_paths: &HashSet<&str>,
 ) -> Vec<DiffGutterMarker> {
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct MarkerKey {
+        path: SharedString,
+        side: DiffSide,
+        line: usize,
+    }
+
     let viewed_rev = detail.revision.revision;
-    let mut out = Vec::new();
+    let mut out: Vec<DiffGutterMarker> = Vec::new();
+    let mut by_line: HashMap<MarkerKey, usize> = HashMap::new();
+    let mut push_marker = |id: (&'static str, u64), pos: DiffLinePosition, label: String| {
+        let key = MarkerKey {
+            path: pos.path().clone(),
+            side: pos.side(),
+            line: pos.line(),
+        };
+        if let Some(&idx) = by_line.get(&key) {
+            let existing = out[idx].label().to_string();
+            let merged_label = if existing.is_empty() {
+                label
+            } else if label.is_empty() {
+                existing
+            } else {
+                format!("{existing}\n{label}")
+            };
+            let existing_marker = out[idx].clone();
+            out[idx] = existing_marker.with_label(merged_label);
+        } else {
+            by_line.insert(key, out.len());
+            out.push(DiffGutterMarker::new(id, pos).with_label(label));
+        }
+    };
 
     if let Some(audit_detail) = revision_audit {
         for finding in &audit_detail.findings {
@@ -136,9 +166,10 @@ fn build_diff_gutter_markers(
                 comment_side_to_diff(finding.side),
                 finding.start_line.max(1) as usize,
             );
-            out.push(
-                DiffGutterMarker::new(("gutter-finding", finding.id as u64), pos)
-                    .with_label(format!("Finding: {}", finding.title)),
+            push_marker(
+                ("gutter-finding", finding.id as u64),
+                pos,
+                format!("Finding: {}", finding.title),
             );
         }
     }
@@ -157,9 +188,10 @@ fn build_diff_gutter_markers(
             comment_side_to_diff(root.side),
             root.start_line.max(1) as usize,
         );
-        out.push(
-            DiffGutterMarker::new(("gutter-comment", root.id as u64), pos)
-                .with_label(format!("Comment by {}", comment_author_label(root.author))),
+        push_marker(
+            ("gutter-comment", root.id as u64),
+            pos,
+            format!("Comment by {}", comment_author_label(root.author)),
         );
     }
 
@@ -814,7 +846,7 @@ impl ReviewDetailView {
             .overflow_hidden()
             .child(main_pane);
 
-        let is_dragging = self.resizing_files_pane.is_some();
+        let is_dragging = self.files_pane_open && self.resizing_files_pane.is_some();
         let view_drag_down = view.clone();
         let view_drag_reset = view.clone();
         let view_drag_move = view.clone();
@@ -868,7 +900,7 @@ impl ReviewDetailView {
                                 if !this.files_pane_open {
                                     this.resizing_files_pane = None;
                                     cx.notify();
-                                    return true;
+                                    return false;
                                 }
                                 let max_w = this.effective_files_pane_max_w(window);
                                 let mut width = this.effective_files_pane_width(window);
@@ -893,6 +925,9 @@ impl ReviewDetailView {
                             })
                         },
                         move |_, cx| {
+                            if view_drag_up.read(cx).resizing_files_pane.is_none() {
+                                return false;
+                            }
                             view_drag_up.update(cx, |this, cx| {
                                 if this.resizing_files_pane.take().is_some() {
                                     cx.notify();
@@ -2081,14 +2116,16 @@ mod tests {
 
         let visible_paths = HashSet::from([visible_meta.path.as_str()]);
         let markers = build_diff_gutter_markers(&detail, Some(&audit), &visible_paths);
-        assert_eq!(markers.len(), 3);
-        assert_eq!(markers[0].label().as_ref(), "Finding: Missing bounds check");
+        assert_eq!(markers.len(), 2);
+        assert_eq!(markers[0].id(), &ElementId::from(("gutter-finding", 10u64)));
+        assert_eq!(
+            markers[0].label().as_ref(),
+            "Finding: Missing bounds check\nComment by human"
+        );
         assert_eq!(markers[0].position().line(), 4);
         assert_eq!(markers[0].position().side(), DiffSide::Modified);
         assert_eq!(markers[1].label().as_ref(), "Finding: Medium warning");
         assert_eq!(markers[1].position().side(), DiffSide::Original);
-        assert_eq!(markers[2].label().as_ref(), "Comment by human");
-        assert_eq!(markers[2].position().line(), 4);
 
         let palette = ThemePalette::for_mode(gpui_component::ThemeMode::Dark);
         let decs = build_diff_decorations(Some(&audit), &visible_paths, palette);

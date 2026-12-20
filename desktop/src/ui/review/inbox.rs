@@ -277,6 +277,7 @@ fn project_workspace_reviews(
 }
 
 fn merge_review_pages(pages: Vec<Vec<ReviewSummary>>) -> Vec<ReviewSummary> {
+    let multi_page = pages.len() > 1;
     let mut seen = HashSet::new();
     let mut merged = Vec::new();
     for page in pages {
@@ -286,11 +287,13 @@ fn merge_review_pages(pages: Vec<Vec<ReviewSummary>>) -> Vec<ReviewSummary> {
             }
         }
     }
-    merged.sort_by(|a, b| {
-        Reverse(a.review.updated_at.unwrap_or(i64::MIN))
-            .cmp(&Reverse(b.review.updated_at.unwrap_or(i64::MIN)))
-            .then_with(|| a.review.id.cmp(&b.review.id))
-    });
+    if multi_page {
+        merged.sort_by(|a, b| {
+            Reverse(a.review.updated_at.unwrap_or(i64::MIN))
+                .cmp(&Reverse(b.review.updated_at.unwrap_or(i64::MIN)))
+                .then_with(|| a.review.id.cmp(&b.review.id))
+        });
+    }
     merged.truncate(INBOX_FETCH_LIMIT as usize);
     merged
 }
@@ -947,6 +950,7 @@ impl Render for ReviewsInboxView {
                         h_flex()
                             .w_full()
                             .min_w_0()
+                            .overflow_hidden()
                             .items_center()
                             .gap(px(8.))
                             .child(
@@ -956,7 +960,7 @@ impl Render for ReviewsInboxView {
                                         let id = review_id.clone();
                                         move || format!("review-inbox-open-{id}")
                                     })
-                                    .flex_1()
+                                    .flex_initial()
                                     .min_w(px(80.))
                                     .truncate()
                                     .cursor_pointer()
@@ -976,9 +980,18 @@ impl Render for ReviewsInboxView {
                             )
                             .when(!summary.review.project.is_empty(), |el| {
                                 el.child(
-                                    div().max_w(px(140.)).min_w_0().overflow_hidden().child(
-                                        neutral_badge(summary.review.project.clone(), palette),
-                                    ),
+                                    div()
+                                        .debug_selector({
+                                            let id = review_id.clone();
+                                            move || format!("review-inbox-project-{id}")
+                                        })
+                                        .max_w(px(140.))
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(neutral_badge(
+                                            summary.review.project.clone(),
+                                            palette,
+                                        )),
                                 )
                             }),
                     )
@@ -1311,6 +1324,15 @@ mod tests {
         ]);
         let merged_ids: Vec<String> = merged.iter().map(|r| r.review.id.clone()).collect();
         assert_eq!(merged_ids, vec!["rev_b", "rev_dup", "rev_a"]);
+
+        // Single-page response preserves backend order while still removing duplicates.
+        let single = merge_review_pages(vec![vec![
+            row("rev_first", "alpha", 10),
+            row("rev_second", "alpha", 30),
+            row("rev_first", "alpha", 10),
+        ]]);
+        let single_ids: Vec<String> = single.iter().map(|r| r.review.id.clone()).collect();
+        assert_eq!(single_ids, vec!["rev_first", "rev_second"]);
 
         let ws = WorkspaceState {
             has_snapshot: true,
