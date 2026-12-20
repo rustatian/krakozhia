@@ -2860,6 +2860,20 @@ async fn tutorial_step_drafts_preserve_per_step_text_and_guard_unsent_drafts(
             assert_eq!(tut.step_composer.read(cx).value(), "question for step 1");
             tut.select_step(2, window, cx);
             assert_eq!(tut.step_composer.read(cx).value(), "question for step 2");
+
+            let mut detail_without_step_2 = tut.detail.clone().expect("detail loaded");
+            detail_without_step_2.steps.retain(|s| s.step_index != 2);
+            tut.apply_loaded_detail(detail_without_step_2, window, cx);
+            assert_eq!(tut.selection(), TutorialSelection::Overview);
+            assert_eq!(tut.step_composer.read(cx).value(), "");
+        });
+    });
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.step_composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            assert!(!tut.has_unsent_drafts(cx));
         });
     });
 }
@@ -2934,7 +2948,7 @@ async fn tutorial_narrow_viewport_clamps_side_panes_to_preserve_center_width(
         let tut = tut_entity.read(cx);
         let rail_w = tut.effective_curriculum_rail_width(window);
         let files_w = tut.effective_files_pane_width(window);
-        assert!(rail_w < CURRICULUM_RAIL_MAX_W);
+        assert!(rail_w + files_w <= 680.0);
         assert!(files_w < TUTORIAL_FILES_PANE_MAX_W);
         assert!(1200.0 - 200.0 - rail_w - files_w >= TUTORIAL_MIN_CENTER_CODE_W);
     });

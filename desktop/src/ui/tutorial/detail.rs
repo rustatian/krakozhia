@@ -51,9 +51,13 @@ use super::{
 
 const STEP_CACHE_CAPACITY: usize = 16;
 const WATCH_REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
-const APP_SIDEBAR_EXPANDED_W: f32 = 200.0;
 pub(super) const TUTORIAL_MIN_CENTER_CODE_W: f32 = 320.0;
 pub(super) const TUTORIAL_CHECKS_DRAWER_W: f32 = 300.0;
+
+struct TutorialPaneWidths {
+    curriculum_rail: f32,
+    files_pane: f32,
+}
 
 pub(super) const CURRICULUM_RAIL_DEFAULT_W: f32 = 260.0;
 pub(super) const CURRICULUM_RAIL_MIN_W: f32 = 200.0;
@@ -549,6 +553,7 @@ impl TutorialDetailView {
         self.watch_pump_task = None;
         self.clear_step_file_state();
         self.last_tree_paths.clear();
+        let history_changed = !self.nav_back.is_empty() || !self.nav_forward.is_empty();
         self.nav_back.clear();
         self.nav_forward.clear();
         self.pending_diff_scroll_top = None;
@@ -561,6 +566,9 @@ impl TutorialDetailView {
         self.busy = false;
         self.downloading_archive = false;
         self.connected = connected;
+        if history_changed {
+            cx.emit(TutorialDetailEvent::NavHistoryChanged);
+        }
         if connected {
             self.reload(window, cx);
             self.start_watch_events(window, cx);
@@ -580,6 +588,7 @@ impl TutorialDetailView {
         self.step_files_tasks.clear();
         self.watch_subscription = None;
         self.watch_pump_task = None;
+        let history_changed = !self.nav_back.is_empty() || !self.nav_forward.is_empty();
         self.nav_back.clear();
         self.nav_forward.clear();
         self.pending_diff_scroll_top = None;
@@ -589,6 +598,9 @@ impl TutorialDetailView {
         self.downloading_archive = false;
         self.stream_interrupted = true;
         self.watch_stream_state = WatchStreamState::Reconnecting("disconnected".to_string());
+        if history_changed {
+            cx.emit(TutorialDetailEvent::NavHistoryChanged);
+        }
         cx.notify();
     }
 
@@ -644,52 +656,77 @@ impl TutorialDetailView {
             && self.code_mode != TutorialCodeMode::Guided
     }
 
-    pub(super) fn effective_curriculum_rail_max_w(&self, window: &Window) -> f32 {
-        let viewport_w = f32::from(window.viewport_size().width);
-        let files_w = if self.showing_step_code_panes() && self.files_pane_open {
-            self.files_pane_width
-                .clamp(TUTORIAL_FILES_PANE_MIN_W, TUTORIAL_FILES_PANE_MAX_W)
-        } else {
-            0.0
-        };
+    fn pane_budget(&self, window: &Window) -> f32 {
         let drawer_w = if self.showing_step_code_panes() && self.checks_drawer_open {
             TUTORIAL_CHECKS_DRAWER_W
         } else {
             0.0
         };
-        (viewport_w - APP_SIDEBAR_EXPANDED_W - files_w - drawer_w - TUTORIAL_MIN_CENTER_CODE_W)
-            .clamp(CURRICULUM_RAIL_MIN_W, CURRICULUM_RAIL_MAX_W)
+        (f32::from(window.viewport_size().width)
+            - Metrics::SIDEBAR_W
+            - drawer_w
+            - TUTORIAL_MIN_CENTER_CODE_W)
+            .max(0.0)
     }
 
-    pub(super) fn effective_curriculum_rail_width(&self, window: &Window) -> f32 {
-        self.curriculum_rail_width.clamp(
-            CURRICULUM_RAIL_MIN_W,
-            self.effective_curriculum_rail_max_w(window),
-        )
-    }
-
-    pub(super) fn effective_files_pane_max_w(&self, window: &Window) -> f32 {
-        let viewport_w = f32::from(window.viewport_size().width);
-        let rail_w = if self.curriculum_rail_open {
+    fn effective_pane_widths(&self, window: &Window) -> TutorialPaneWidths {
+        let total_budget = self.pane_budget(window);
+        let show_rail = self.curriculum_rail_open;
+        let show_files = self.showing_step_code_panes() && self.files_pane_open;
+        let mut rail = if show_rail {
             self.curriculum_rail_width
                 .clamp(CURRICULUM_RAIL_MIN_W, CURRICULUM_RAIL_MAX_W)
         } else {
             0.0
         };
-        let drawer_w = if self.showing_step_code_panes() && self.checks_drawer_open {
-            TUTORIAL_CHECKS_DRAWER_W
+        let mut files = if show_files {
+            self.files_pane_width
+                .clamp(TUTORIAL_FILES_PANE_MIN_W, TUTORIAL_FILES_PANE_MAX_W)
         } else {
             0.0
         };
-        (viewport_w - APP_SIDEBAR_EXPANDED_W - rail_w - drawer_w - TUTORIAL_MIN_CENTER_CODE_W)
+        if show_rail && show_files {
+            let overflow = (rail + files - total_budget).max(0.0);
+            if overflow > 0.0 {
+                let files_shrink = (files - TUTORIAL_FILES_PANE_MIN_W).min(overflow);
+                files -= files_shrink;
+                let rail_shrink = (rail - CURRICULUM_RAIL_MIN_W).min(overflow - files_shrink);
+                rail -= rail_shrink;
+            }
+        } else if show_rail {
+            rail = rail.clamp(
+                CURRICULUM_RAIL_MIN_W,
+                total_budget.clamp(CURRICULUM_RAIL_MIN_W, CURRICULUM_RAIL_MAX_W),
+            );
+        } else if show_files {
+            files = files.clamp(
+                TUTORIAL_FILES_PANE_MIN_W,
+                total_budget.clamp(TUTORIAL_FILES_PANE_MIN_W, TUTORIAL_FILES_PANE_MAX_W),
+            );
+        }
+        TutorialPaneWidths {
+            curriculum_rail: rail,
+            files_pane: files,
+        }
+    }
+
+    pub(super) fn effective_curriculum_rail_max_w(&self, window: &Window) -> f32 {
+        let other = self.effective_pane_widths(window).files_pane;
+        (self.pane_budget(window) - other).clamp(CURRICULUM_RAIL_MIN_W, CURRICULUM_RAIL_MAX_W)
+    }
+
+    pub(super) fn effective_curriculum_rail_width(&self, window: &Window) -> f32 {
+        self.effective_pane_widths(window).curriculum_rail
+    }
+
+    pub(super) fn effective_files_pane_max_w(&self, window: &Window) -> f32 {
+        let other = self.effective_pane_widths(window).curriculum_rail;
+        (self.pane_budget(window) - other)
             .clamp(TUTORIAL_FILES_PANE_MIN_W, TUTORIAL_FILES_PANE_MAX_W)
     }
 
     pub(super) fn effective_files_pane_width(&self, window: &Window) -> f32 {
-        self.files_pane_width.clamp(
-            TUTORIAL_FILES_PANE_MIN_W,
-            self.effective_files_pane_max_w(window),
-        )
+        self.effective_pane_widths(window).files_pane
     }
 
     fn set_selection(
@@ -722,7 +759,7 @@ impl TutorialDetailView {
         }
     }
 
-    fn apply_loaded_detail(
+    pub(super) fn apply_loaded_detail(
         &mut self,
         data: TutorialDetailData,
         window: &mut Window,
@@ -732,13 +769,13 @@ impl TutorialDetailView {
         if data.worker_online && self.worker_status == pb::WorkerPresenceStatus::Offline {
             self.worker_status = pb::WorkerPresenceStatus::Online;
         }
-        self.step_drafts
-            .retain(|step_idx, _| data.steps.iter().any(|s| s.step_index == *step_idx));
         if let TutorialSelection::Step(step_idx) = self.selection
             && !data.steps.iter().any(|s| s.step_index == step_idx)
         {
             self.set_selection(TutorialSelection::Overview, window, cx);
         }
+        self.step_drafts
+            .retain(|step_idx, _| data.steps.iter().any(|s| s.step_index == *step_idx));
         let step_exists = |sel: TutorialSelection| match sel {
             TutorialSelection::Overview => true,
             TutorialSelection::Step(idx) => data.steps.iter().any(|s| s.step_index == idx),
