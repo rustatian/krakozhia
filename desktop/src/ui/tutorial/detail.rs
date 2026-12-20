@@ -35,9 +35,9 @@ use crate::ui::code_diff::{
     build_excerpt_file_for_tutorial, build_full_file_for_tutorial, extract_tutorial_code_snippet,
 };
 use crate::ui::kit::{
-    HistoryStepDirection, Metrics, PaneResizeDrag, ResizeHandleAnchor, commit_history_step,
-    empty_state, error_panel, push_bounded_checkpoint, surface_card, update_pane_resize_drag,
-    vertical_resize_handle,
+    HistoryStepDirection, Metrics, PaneResizeDrag, PaneResizeUpdate, ResizeHandleAnchor,
+    commit_history_step, empty_state, error_panel, push_bounded_checkpoint, surface_card,
+    update_pane_resize_drag, vertical_resize_handle,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -2667,7 +2667,7 @@ impl Render for TutorialDetailView {
                                     max_w,
                                     false,
                                 );
-                                if updated {
+                                if updated == PaneResizeUpdate::Resized {
                                     this.curriculum_rail_width = width;
                                     if peer_visible {
                                         let peer_cap =
@@ -2676,7 +2676,7 @@ impl Render for TutorialDetailView {
                                             resize.peer_width_snapshot.min(peer_cap);
                                     }
                                 }
-                                updated
+                                updated != PaneResizeUpdate::Unchanged
                             }
                             TutorialResizeTarget::FilesPane => {
                                 let peer_visible = layout.curriculum_rail.is_some();
@@ -2696,7 +2696,7 @@ impl Render for TutorialDetailView {
                                     max_w,
                                     false,
                                 );
-                                if updated {
+                                if updated == PaneResizeUpdate::Resized {
                                     this.files_pane_width = width;
                                     if peer_visible {
                                         let peer_cap =
@@ -2705,7 +2705,7 @@ impl Render for TutorialDetailView {
                                             resize.peer_width_snapshot.min(peer_cap);
                                     }
                                 }
-                                updated
+                                updated != PaneResizeUpdate::Unchanged
                             }
                         };
                         if drag.is_none() {

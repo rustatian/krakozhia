@@ -26,9 +26,9 @@ use crate::ui::code_diff::{
 };
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
-    PaneResizeDrag, ResizeHandleAnchor, SegmentOption, action_button, composer_card, empty_state,
-    error_panel, markdown_view, neutral_badge, segmented_control, surface_card, tone_badge,
-    tree_filter_field, update_pane_resize_drag, vertical_resize_handle,
+    PaneResizeDrag, PaneResizeUpdate, ResizeHandleAnchor, SegmentOption, action_button,
+    composer_card, empty_state, error_panel, markdown_view, neutral_badge, segmented_control,
+    surface_card, tone_badge, tree_filter_field, update_pane_resize_drag, vertical_resize_handle,
 };
 
 use super::badges::{file_change_style, finding_severity_style, now_unix_secs};
@@ -866,7 +866,7 @@ impl ReviewDetailView {
                         view_drag_move.update(cx, |this, cx| {
                             let max_w = this.effective_files_pane_max_w(window);
                             let mut width = this.effective_files_pane_width(window);
-                            if update_pane_resize_drag(
+                            match update_pane_resize_drag(
                                 &mut this.resizing_files_pane,
                                 &mut width,
                                 ev,
@@ -874,8 +874,14 @@ impl ReviewDetailView {
                                 max_w,
                                 false,
                             ) {
-                                this.files_pane_width = width;
-                                cx.notify();
+                                PaneResizeUpdate::Resized => {
+                                    this.files_pane_width = width;
+                                    cx.notify();
+                                }
+                                PaneResizeUpdate::Ended => {
+                                    cx.notify();
+                                }
+                                PaneResizeUpdate::Unchanged => {}
                             }
                         });
                     })

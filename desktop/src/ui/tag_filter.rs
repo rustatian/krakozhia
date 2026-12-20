@@ -103,7 +103,11 @@ pub(crate) fn sync_project_combobox_if_dirty(
             let items: Vec<SharedString> =
                 options.iter().cloned().map(SharedString::from).collect();
             combobox.update(cx, |state, cx| {
+                let active_query = state.query(cx);
                 state.set_items(SearchableVec::new(items), window, cx);
+                if !active_query.trim().is_empty() {
+                    state.set_query(active_query, window, cx);
+                }
             });
         }
     }
@@ -261,4 +265,99 @@ pub fn render_selected_project_pills(
     }
 
     Some(row.into_any_element())
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Context, Modifiers, Render, TestAppContext, point};
+    use gpui_component::Root;
+    use gpui_component::searchable_list::SearchableVec;
+
+    use super::*;
+    use crate::test_support::draw_frames;
+
+    struct ComboboxHarness {
+        combobox: Entity<ProjectComboboxState>,
+    }
+
+    impl Render for ComboboxHarness {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(div().w(px(220.)).child(Combobox::new(&self.combobox)))
+        }
+    }
+
+    #[gpui::test]
+    async fn items_sync_preserves_active_project_search_query(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let combobox_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<ProjectComboboxState>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_copy = std::rc::Rc::clone(&combobox_slot);
+        let handle = cx.add_window(|window, cx| {
+            let combobox = new_project_combobox(window, cx);
+            combobox.update(cx, |state, cx| {
+                state.set_items(
+                    SearchableVec::new(vec![
+                        SharedString::from("alpha"),
+                        SharedString::from("beta"),
+                    ]),
+                    window,
+                    cx,
+                );
+            });
+            *slot_copy.borrow_mut() = Some(combobox.clone());
+            let view = cx.new(|_| ComboboxHarness { combobox });
+            Root::new(view, window, cx)
+        });
+        let combobox = combobox_slot.borrow().clone().expect("combobox created");
+        let mut visual_cx = gpui::VisualTestContext::from_window(handle.into(), cx);
+        draw_frames(&mut visual_cx, 2);
+
+        visual_cx.simulate_click(point(px(80.), px(16.)), Modifiers::none());
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+
+        visual_cx.update(|window, cx| {
+            combobox.update(cx, |state, cx| {
+                state.set_query("bet", window, cx);
+            });
+        });
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+
+        let selected = BTreeSet::new();
+        let mut sync = ProjectComboboxSync::Items;
+        let updated_options = vec![
+            "alpha".to_string(),
+            "alpine".to_string(),
+            "beta".to_string(),
+        ];
+        visual_cx.update(|window, cx| {
+            sync_project_combobox_if_dirty(
+                &combobox,
+                &updated_options,
+                &selected,
+                &mut sync,
+                window,
+                cx,
+            );
+        });
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+
+        visual_cx.simulate_keystrokes("enter");
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+
+        visual_cx.update(|_, cx| {
+            let state = combobox.read(cx);
+            assert_eq!(state.query(cx).as_ref(), "bet");
+            assert_eq!(
+                state.selected_values(),
+                vec![SharedString::from("beta")],
+                "items sync must preserve active search filter so Enter picks beta instead of alpha"
+            );
+        });
+    }
 }

@@ -8,12 +8,12 @@ use gpui::{
     ElementId, Entity, FocusHandle, Focusable as _, FontWeight, Hsla, InteractiveElement,
     Interactivity, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, ParentElement as _,
     Pixels, RenderOnce, ScrollEvent, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, Subscription, Window, div,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, Subscription, Task, Window, div,
     ease_out_quint, point, px,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::notification::NotificationType;
-use gpui_component::popover::Popover;
+use gpui_component::popover::{Popover, PopoverState};
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
@@ -49,7 +49,15 @@ pub fn clamp_pane_width(
     raw.clamp(min_w, max_w)
 }
 
-/// Applies one pointer move to a split-pane resize drag and returns true when callers should notify.
+/// Outcome of applying one pointer move to a split-pane resize drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneResizeUpdate {
+    Unchanged,
+    Resized,
+    Ended,
+}
+
+/// Applies one pointer move to a split-pane resize drag without overwriting widths on release.
 pub fn update_pane_resize_drag(
     drag_slot: &mut Option<PaneResizeDrag>,
     current_width: &mut f32,
@@ -57,21 +65,21 @@ pub fn update_pane_resize_drag(
     min_w: f32,
     max_w: f32,
     invert: bool,
-) -> bool {
+) -> PaneResizeUpdate {
     let Some(drag) = *drag_slot else {
-        return false;
+        return PaneResizeUpdate::Unchanged;
     };
     if !ev.dragging() {
         *drag_slot = None;
-        return true;
+        return PaneResizeUpdate::Ended;
     }
     let delta = f32::from(ev.position.x - drag.start_x);
     let next = clamp_pane_width(drag.start_width, delta, min_w, max_w, invert);
     if (next - *current_width).abs() > 0.5 {
         *current_width = next;
-        true
+        PaneResizeUpdate::Resized
     } else {
-        false
+        PaneResizeUpdate::Unchanged
     }
 }
 
@@ -633,20 +641,44 @@ fn scroll_select_menu_row_into_view(scroll_handle: &ScrollHandle, row_ix: usize)
     if max_y <= 0.0 {
         return;
     }
+    let bounds_h = f32::from(scroll_handle.bounds().size.height);
+    let viewport_h = if bounds_h > 0.0 {
+        bounds_h
+    } else {
+        VIEWPORT_MAX_H
+    };
     let offset = scroll_handle.offset();
     let cur_top = (-f32::from(offset.y)).max(0.0);
     let row_top = row_ix as f32 * ROW_STRIDE;
     let row_bottom = row_top + ROW_HEIGHT;
     let next_top = if row_top < cur_top {
         Some(row_top)
-    } else if row_bottom > cur_top + VIEWPORT_MAX_H {
-        Some(row_bottom - VIEWPORT_MAX_H)
+    } else if row_bottom > cur_top + viewport_h {
+        Some(row_bottom - viewport_h)
     } else {
         None
     };
     if let Some(top) = next_top {
         scroll_handle.set_offset(point(offset.x, px(-top.clamp(0.0, max_y))));
     }
+}
+
+fn dismiss_select_menu(
+    popover: &Entity<PopoverState>,
+    search: Option<&Entity<InputState>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(search) = search {
+        search.update(cx, |state, cx| {
+            if !state.value().is_empty() {
+                state.set_value("", window, cx);
+            }
+        });
+    }
+    popover.update(cx, |state, cx| {
+        state.dismiss(window, cx);
+    });
 }
 
 struct IndexedSelectOption<'a> {
@@ -740,16 +772,17 @@ pub fn select_menu(
                     }
                 },
             );
-            if runtime_state
-                .read(cx)
-                .search
-                .as_ref()
-                .map(Entity::entity_id)
-                != search_state.as_ref().map(Entity::entity_id)
+            if let Some(latest_search) = &search_state
+                && runtime_state
+                    .read(cx)
+                    .search
+                    .as_ref()
+                    .map(Entity::entity_id)
+                    != Some(latest_search.entity_id())
             {
-                let latest_search = search_state.clone();
+                let latest_search = latest_search.clone();
                 runtime_state.update(cx, |state, _| {
-                    state.search = latest_search;
+                    state.search = Some(latest_search);
                 });
             }
             let scroll_handle = scroll_state.read(cx).clone();
@@ -813,6 +846,7 @@ pub fn select_menu(
                 let clamped = filtered.len().checked_sub(1);
                 runtime_state.update(cx, |state, _| {
                     state.active_ix = clamped;
+                    state.pending_scroll_ix = None;
                 });
                 active_ix = clamped;
             }
@@ -865,14 +899,7 @@ pub fn select_menu(
                             .when(!is_active && selected, |el| el.bg(palette.hover))
                             .hover(move |s| s.bg(palette.surface_3))
                             .on_click(move |_, window, cx| {
-                                if let Some(search) = &row_search {
-                                    search.update(cx, |state, cx| {
-                                        state.set_value("", window, cx);
-                                    });
-                                }
-                                row_popover.update(cx, |state, cx| {
-                                    state.dismiss(window, cx);
-                                });
+                                dismiss_select_menu(&row_popover, row_search.as_ref(), window, cx);
                                 row_on_select(orig_idx, window, cx);
                             })
                             .child(
@@ -953,6 +980,7 @@ pub fn select_menu(
                                     .map_or(0, |ix| (ix + 1) % len);
                                 key_runtime.update(cx, |state, _| {
                                     state.active_ix = Some(next_ix);
+                                    state.pending_scroll_ix = None;
                                 });
                                 scroll_select_menu_row_into_view(&key_scroll, next_ix);
                                 window.refresh();
@@ -968,6 +996,7 @@ pub fn select_menu(
                                     .map_or(len - 1, |ix| if ix == 0 { len - 1 } else { ix - 1 });
                                 key_runtime.update(cx, |state, _| {
                                     state.active_ix = Some(next_ix);
+                                    state.pending_scroll_ix = None;
                                 });
                                 scroll_select_menu_row_into_view(&key_scroll, next_ix);
                                 window.refresh();
@@ -980,27 +1009,13 @@ pub fn select_menu(
                                 .active_ix
                                 .and_then(|ix| filtered_indices.get(ix).copied());
                             if let Some(orig_idx) = target {
-                                if let Some(search) = &key_search {
-                                    search.update(cx, |state, cx| {
-                                        state.set_value("", window, cx);
-                                    });
-                                }
-                                key_popover.update(cx, |state, cx| {
-                                    state.dismiss(window, cx);
-                                });
+                                dismiss_select_menu(&key_popover, key_search.as_ref(), window, cx);
                                 key_on_select(orig_idx, window, cx);
                             }
                             cx.stop_propagation();
                         }
                         "escape" => {
-                            if let Some(search) = &key_search {
-                                search.update(cx, |state, cx| {
-                                    state.set_value("", window, cx);
-                                });
-                            }
-                            key_popover.update(cx, |state, cx| {
-                                state.dismiss(window, cx);
-                            });
+                            dismiss_select_menu(&key_popover, key_search.as_ref(), window, cx);
                             cx.stop_propagation();
                         }
                         _ => {}
@@ -1118,8 +1133,8 @@ impl CopyButton {
 }
 
 struct CopyButtonState {
-    copied: bool,
-    generation: u64,
+    copied_value: Option<SharedString>,
+    reset_task: Option<Task<()>>,
 }
 
 impl RenderOnce for CopyButton {
@@ -1128,11 +1143,11 @@ impl RenderOnce for CopyButton {
             SharedString::from(format!("copy-btn-state:{}", self.id)),
             cx,
             |_, _| CopyButtonState {
-                copied: false,
-                generation: 0,
+                copied_value: None,
+                reset_task: None,
             },
         );
-        let is_copied = state.read(cx).copied;
+        let is_copied = state.read(cx).copied_value.as_ref() == Some(&self.value);
         let value = self.value;
         action_button(
             ActionButtonSpec {
@@ -1155,23 +1170,19 @@ impl RenderOnce for CopyButton {
             },
             move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
-                let click_gen = state.update(cx, |s, cx| {
-                    s.generation = s.generation.wrapping_add(1);
-                    s.copied = true;
-                    cx.notify();
-                    s.generation
-                });
-                let state_reset = state.downgrade();
-                cx.spawn(async move |cx| {
-                    cx.background_executor().timer(Duration::from_secs(2)).await;
-                    let _ = state_reset.update(cx, |s, cx| {
-                        if s.generation == click_gen {
-                            s.copied = false;
+                let next_value = value.clone();
+                state.update(cx, |s, cx| {
+                    s.copied_value = Some(next_value);
+                    s.reset_task = Some(cx.spawn(async move |weak, cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        let _ = weak.update(cx, |s, cx| {
+                            s.copied_value = None;
+                            s.reset_task = None;
                             cx.notify();
-                        }
-                    });
-                })
-                .detach();
+                        });
+                    }));
+                    cx.notify();
+                });
             },
         )
     }
@@ -2785,24 +2796,12 @@ mod tests {
             visual_cx.debug_bounds("dyn-menu-opt-0").is_none(),
             "non-matching query must filter out Option 0"
         );
+        assert!(
+            visual_cx.debug_bounds("dyn-menu-opt-14").is_none(),
+            "non-matching query must hide Option 14 before outside-click dismiss"
+        );
 
-        // Shrinking options to zero while query stays active must not underflow (#736).
-        visual_cx.update(|_, cx| {
-            view.update(cx, |h, cx| {
-                h.count = 0;
-                cx.notify();
-            });
-        });
-        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
-
-        // Restore options, dismiss via outside click, and reopen; search input must be cleared (#756).
-        visual_cx.update(|_, cx| {
-            view.update(cx, |h, cx| {
-                h.count = 16;
-                cx.notify();
-            });
-        });
-        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        // Dismiss via outside click while search InputState is active; reopen must clear query (#756, #792).
         visual_cx.simulate_click(outside.center(), Modifiers::none());
         visual_cx.run_until_parked();
         visual_cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -2816,6 +2815,178 @@ mod tests {
         assert!(
             visual_cx.debug_bounds("dyn-menu-opt-14").is_some(),
             "outside-click dismiss after dynamic growth must clear search query so Option 14 renders on reopen"
+        );
+
+        // Search Option 14, then shrink count from 16 to 10 (search stays enabled) to exercise active_ix clamp (#832).
+        visual_cx.simulate_keystrokes("1 4");
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            visual_cx.debug_bounds("dyn-menu-opt-14").is_some(),
+            "query '14' must keep Option 14 visible before shrink"
+        );
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.count = 10;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            visual_cx.debug_bounds("dyn-menu-opt-14").is_none(),
+            "shrinking options to 10 must remove Option 14 and clamp active_ix without underflow"
+        );
+    }
+
+    #[gpui::test]
+    async fn select_menu_arrow_key_clears_pending_scroll_and_copy_button_tracks_value(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Context, Modifiers, Render, VisualTestContext};
+        use gpui_component::{Root, ThemeMode};
+
+        struct CopyHarness {
+            value: SharedString,
+            state_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<CopyButtonState>>>>,
+        }
+        impl Render for CopyHarness {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                let state = window.use_keyed_state(
+                    SharedString::from("copy-btn-state:reused-copy"),
+                    cx,
+                    |_, _| CopyButtonState {
+                        copied_value: None,
+                        reset_task: None,
+                    },
+                );
+                *self.state_slot.borrow_mut() = Some(state);
+                let btn_el = copy_button(
+                    "reused-copy",
+                    self.value.clone(),
+                    ActionSize::Row,
+                    palette,
+                )
+                .render(window, cx);
+                div().size_full().child(btn_el)
+            }
+        }
+
+        struct ScrollHarness {
+            selected: usize,
+        }
+        impl Render for ScrollHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                let options: Vec<SelectMenuOption> = (0..16)
+                    .map(|i| SelectMenuOption::new(format!("Option {i}"), i == self.selected))
+                    .collect();
+                div().size_full().child(select_menu(
+                    SelectMenuSpec {
+                        trigger: DropdownButtonSpec {
+                            id: "key-scroll-menu".into(),
+                            label: "Pick".into(),
+                            icon: None,
+                            size: ActionSize::Standard,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        options,
+                        anchor: Anchor::TopLeft,
+                        min_width: 220.0,
+                        max_width: 300.0,
+                        searchable_threshold: DEFAULT_SELECT_SEARCH_THRESHOLD,
+                        search_placeholder: None,
+                    },
+                    |_, _, _| {},
+                ))
+            }
+        }
+
+        cx.update(gpui_component::init);
+
+        // Down arrow from the last option wraps to Option 0 and keeps it in view (#791).
+        let scroll_handle = cx.add_window(|window, cx| {
+            let v = cx.new(|_| ScrollHarness { selected: 15 });
+            Root::new(v, window, cx)
+        });
+        let mut scroll_cx = VisualTestContext::from_window(scroll_handle.into(), cx);
+        scroll_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let trigger = scroll_cx
+            .debug_bounds("key-scroll-menu")
+            .expect("menu trigger bounds");
+        scroll_cx.simulate_click(trigger.center(), Modifiers::none());
+        scroll_cx.run_until_parked();
+        scroll_cx.update(|window, cx| window.draw(cx).clear(cx));
+        scroll_cx.simulate_keystrokes("down");
+        scroll_cx.run_until_parked();
+        scroll_cx.update(|window, cx| window.draw(cx).clear(cx));
+        scroll_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let list_bounds = scroll_cx
+            .debug_bounds("key-scroll-menu-list")
+            .expect("list bounds");
+        let opt0_bounds = scroll_cx
+            .debug_bounds("key-scroll-menu-opt-0")
+            .expect("opt0 bounds after Down");
+        assert!(
+            opt0_bounds.top() >= list_bounds.top() && opt0_bounds.bottom() <= list_bounds.bottom(),
+            "Down key must keep Option 0 in view instead of snapping back to Option 15 (opt0={opt0_bounds:?}, list={list_bounds:?})"
+        );
+
+        // Reused CopyButton ID drops copied indicator when value changes (#798).
+        let copy_state_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<CopyButtonState>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<CopyHarness>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_copy = std::rc::Rc::clone(&slot);
+        let state_slot_for_view = std::rc::Rc::clone(&copy_state_slot);
+        let handle = cx.add_window(|window, cx| {
+            let v = cx.new(|_| CopyHarness {
+                value: "first".into(),
+                state_slot: state_slot_for_view,
+            });
+            *slot_copy.borrow_mut() = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = slot.borrow().clone().expect("copy harness");
+        let mut visual_cx = VisualTestContext::from_window(handle.into(), cx);
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let copy_state = copy_state_slot
+            .borrow()
+            .clone()
+            .expect("copy button state captured");
+
+        let btn = visual_cx
+            .debug_bounds("reused-copy")
+            .expect("copy button bounds");
+        visual_cx.simulate_click(btn.center(), Modifiers::none());
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let copied_first = visual_cx.read_entity(&copy_state, |s, _| s.copied_value.clone());
+        assert_eq!(copied_first, Some(SharedString::from("first")));
+
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.value = "second".into();
+                cx.notify();
+            });
+        });
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let still_matches_second = visual_cx.read_entity(&copy_state, |s, _| {
+            s.copied_value.as_ref() == Some(&SharedString::from("second"))
+        });
+        assert!(
+            !still_matches_second,
+            "reused copy button ID must not display copied state for a different value"
         );
     }
 }

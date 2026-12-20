@@ -16,9 +16,9 @@ use crate::api::{ReviewDesignDoc, ReviewDetail, ReviewRevision};
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::code_diff::DiffSide;
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, PaneResizeDrag, ResizeHandleAnchor,
-    action_button, empty_state, markdown_view, section_header, surface_card, tone_badge,
-    update_pane_resize_drag, vertical_resize_handle,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, PaneResizeDrag, PaneResizeUpdate,
+    ResizeHandleAnchor, action_button, empty_state, markdown_view, section_header, surface_card,
+    tone_badge, update_pane_resize_drag, vertical_resize_handle,
 };
 
 use super::detail::{OVERVIEW_RAIL_DEFAULT_W, OVERVIEW_RAIL_MIN_W, ReviewDetailView};
@@ -767,7 +767,7 @@ impl ReviewDetailView {
                 view_drag_move.update(cx, |this, cx| {
                     let max_w = this.effective_overview_rail_max_w(window);
                     let mut width = this.effective_overview_rail_width(window);
-                    if update_pane_resize_drag(
+                    match update_pane_resize_drag(
                         &mut this.resizing_overview_rail,
                         &mut width,
                         ev,
@@ -775,8 +775,14 @@ impl ReviewDetailView {
                         max_w,
                         true,
                     ) {
-                        this.overview_rail_width = width;
-                        cx.notify();
+                        PaneResizeUpdate::Resized => {
+                            this.overview_rail_width = width;
+                            cx.notify();
+                        }
+                        PaneResizeUpdate::Ended => {
+                            cx.notify();
+                        }
+                        PaneResizeUpdate::Unchanged => {}
                     }
                 });
             })

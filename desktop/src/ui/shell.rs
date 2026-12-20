@@ -36,7 +36,7 @@ use super::actions::{
 };
 use super::command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
 use super::dashboard::{DashboardHandlers, DashboardProps, render_dashboard};
-use super::kit::Metrics;
+use super::kit::{HistoryStepDirection, Metrics};
 use super::knowledge::{
     DocumentView, DocumentViewEvent, InstructionsView, JobsView, JobsViewEvent, LearningsView,
     LearningsViewEvent, NoteView, NoteViewEvent, ProjectDetailEvent, ProjectDetailView,
@@ -418,6 +418,17 @@ impl AppShell {
             return false;
         }
         self.settings = next;
+        let collapsed = self.settings.rail_collapsed;
+        if let Some(detail) = &self.review_detail {
+            detail.update(cx, |view, cx| {
+                view.set_sidebar_collapsed(collapsed, cx);
+            });
+        }
+        if let Some(detail) = &self.tutorial_detail {
+            detail.update(cx, |view, cx| {
+                view.set_sidebar_collapsed(collapsed, cx);
+            });
+        }
         self.settings_view
             .update(cx, |sv, cx| sv.sync_settings(&self.settings, cx));
         cx.notify();
@@ -960,32 +971,62 @@ impl AppShell {
         }
     }
 
-    /// Steps backward in intra-view jump history or route history, prompting before discarding unsent drafts when leaving a route.
-    pub fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match &self.route {
+    fn step_active_detail_history(
+        &mut self,
+        dir: HistoryStepDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let handled = match &self.route {
             AppRoute::ReviewDetail { .. } => {
-                if let Some(detail) = self.review_detail.clone()
-                    && detail.update(cx, |this, cx| this.go_back(window, cx))
-                {
-                    if !window.has_active_dialog(cx) {
-                        self.focus_active_view(window, cx);
-                    }
-                    cx.notify();
-                    return;
+                let Some(detail) = self.review_detail.clone() else {
+                    return false;
+                };
+                let can_step = match dir {
+                    HistoryStepDirection::Back => detail.read(cx).can_go_back(),
+                    HistoryStepDirection::Forward => detail.read(cx).can_go_forward(),
+                };
+                if !can_step {
+                    return false;
                 }
+                self.close_command_search(window, cx);
+                detail.update(cx, |this, cx| match dir {
+                    HistoryStepDirection::Back => this.go_back(window, cx),
+                    HistoryStepDirection::Forward => this.go_forward(window, cx),
+                })
             }
             AppRoute::TutorialDetail { .. } => {
-                if let Some(detail) = self.tutorial_detail.clone()
-                    && detail.update(cx, |this, cx| this.go_back(window, cx))
-                {
-                    if !window.has_active_dialog(cx) {
-                        self.focus_active_view(window, cx);
-                    }
-                    cx.notify();
-                    return;
+                let Some(detail) = self.tutorial_detail.clone() else {
+                    return false;
+                };
+                let can_step = match dir {
+                    HistoryStepDirection::Back => detail.read(cx).can_go_back(),
+                    HistoryStepDirection::Forward => detail.read(cx).can_go_forward(),
+                };
+                if !can_step {
+                    return false;
                 }
+                self.close_command_search(window, cx);
+                detail.update(cx, |this, cx| match dir {
+                    HistoryStepDirection::Back => this.go_back(window, cx),
+                    HistoryStepDirection::Forward => this.go_forward(window, cx),
+                })
             }
-            _ => {}
+            _ => false,
+        };
+        if handled {
+            if !window.has_active_dialog(cx) {
+                self.focus_active_view(window, cx);
+            }
+            cx.notify();
+        }
+        handled
+    }
+
+    /// Steps backward in intra-view jump history or route history, prompting before discarding unsent drafts when leaving a route.
+    pub fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step_active_detail_history(HistoryStepDirection::Back, window, cx) {
+            return;
         }
         if !self.nav_history.can_back() {
             return;
@@ -1000,30 +1041,8 @@ impl AppShell {
 
     /// Steps forward in intra-view jump history or route history, prompting before discarding unsent drafts when leaving a route.
     pub fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match &self.route {
-            AppRoute::ReviewDetail { .. } => {
-                if let Some(detail) = self.review_detail.clone()
-                    && detail.update(cx, |this, cx| this.go_forward(window, cx))
-                {
-                    if !window.has_active_dialog(cx) {
-                        self.focus_active_view(window, cx);
-                    }
-                    cx.notify();
-                    return;
-                }
-            }
-            AppRoute::TutorialDetail { .. } => {
-                if let Some(detail) = self.tutorial_detail.clone()
-                    && detail.update(cx, |this, cx| this.go_forward(window, cx))
-                {
-                    if !window.has_active_dialog(cx) {
-                        self.focus_active_view(window, cx);
-                    }
-                    cx.notify();
-                    return;
-                }
-            }
-            _ => {}
+        if self.step_active_detail_history(HistoryStepDirection::Forward, window, cx) {
+            return;
         }
         if !self.nav_history.can_forward() {
             return;
@@ -1181,19 +1200,7 @@ impl AppShell {
     pub fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut next = self.settings.clone();
         next.rail_collapsed = !next.rail_collapsed;
-        if self.commit_settings(next, "Failed to save layout", window, cx) {
-            let collapsed = self.settings.rail_collapsed;
-            if let Some(detail) = &self.review_detail {
-                detail.update(cx, |view, cx| {
-                    view.set_sidebar_collapsed(collapsed, cx);
-                });
-            }
-            if let Some(detail) = &self.tutorial_detail {
-                detail.update(cx, |view, cx| {
-                    view.set_sidebar_collapsed(collapsed, cx);
-                });
-            }
-        }
+        self.commit_settings(next, "Failed to save layout", window, cx);
     }
 
     /// Opens the `Cmd+K` hybrid search overlay and focuses its query input.
@@ -1214,7 +1221,9 @@ impl AppShell {
         self.search_open = false;
         self.command_search
             .update(cx, |search, cx| search.cancel_pending(cx));
-        self.focus_active_view(window, cx);
+        if !window.has_active_dialog(cx) {
+            self.focus_active_view(window, cx);
+        }
         cx.notify();
     }
 
@@ -1418,7 +1427,9 @@ impl AppShell {
                                 cx.defer(move |cx| {
                                     let _ = window_handle.update(cx, |_, window, cx| {
                                         let _ = shell_weak.update(cx, |this, cx| {
-                                            this.focus_active_view(window, cx);
+                                            if !window.has_active_dialog(cx) {
+                                                this.focus_active_view(window, cx);
+                                            }
                                         });
                                     });
                                 });
@@ -1942,7 +1953,6 @@ impl Render for AppShell {
                         } else {
                             shell_move.update(cx, |this, cx| {
                                 this.active_window_resize = None;
-                                this.pending_window_resize = None;
                                 cx.notify();
                             });
                         }
@@ -1951,12 +1961,9 @@ impl Render for AppShell {
                         if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
                             return;
                         }
-                        if shell.read(cx).active_window_resize.is_some()
-                            || shell.read(cx).pending_window_resize.is_some()
-                        {
+                        if shell.read(cx).active_window_resize.is_some() {
                             shell.update(cx, |this, cx| {
                                 this.active_window_resize = None;
-                                this.pending_window_resize = None;
                                 cx.notify();
                             });
                             cx.stop_propagation();
@@ -3033,6 +3040,49 @@ mod tests {
         visual_cx.read_entity(&shell, |this, _| {
             assert!(!this.is_search_open());
             assert_eq!(this.settings().theme, ThemePreference::Dark);
+        });
+    }
+
+    #[gpui::test]
+    fn detail_history_navigation_closes_command_search_overlay(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (shell, visual_cx) = open_shell(
+            cx,
+            DesktopSettings::default(),
+            dir.path().join("settings.json"),
+        );
+
+        visual_cx.update(|window, cx| {
+            shell.update(cx, |this, cx| {
+                this.navigate_confirmed(
+                    AppRoute::ReviewDetail {
+                        id: "rev_search_close".to_string(),
+                    },
+                    window,
+                    cx,
+                );
+                let detail = this.review_detail.clone().expect("review detail mounted");
+                detail.update(cx, |d, cx| {
+                    d.set_tab(crate::ui::review::ReviewTab::Findings, window, cx);
+                });
+                this.open_command_search(window, cx);
+                assert!(this.is_search_open());
+                this.navigate_back(window, cx);
+            });
+        });
+        draw_frames(visual_cx, 2);
+
+        visual_cx.read_entity(&shell, |this, cx| {
+            assert!(
+                !this.is_search_open(),
+                "intra-view NavigateBack must close open CommandSearch overlay"
+            );
+            let detail = this.review_detail.as_ref().expect("review detail");
+            assert_eq!(
+                detail.read(cx).active_tab,
+                crate::ui::review::ReviewTab::Changes
+            );
         });
     }
 }
