@@ -3465,8 +3465,12 @@ dependencies = [
  "gpui_platform",
  "imara-diff",
  "merman",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "prost",
  "prost-types",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tempfile",
@@ -3479,6 +3483,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tree-sitter",
+ "unicode-width",
  "url",
 ]
 

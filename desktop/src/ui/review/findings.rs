@@ -1,11 +1,9 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::Textarea;
-use gpui_component::text::TextView;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -18,7 +16,8 @@ use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::code_diff::DiffSide;
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, disclosure_button,
-    empty_state, neutral_badge, section_header, surface_card, tone_badge,
+    empty_state, markdown_view, neutral_badge, recessed_textarea, section_header, surface_card,
+    tone_badge,
 };
 
 use super::badges::{
@@ -58,6 +57,7 @@ impl ReviewDetailView {
         &self,
         detail: &ReviewDetail,
         palette: ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(audit_detail) = self.revision_audit(detail) else {
@@ -66,7 +66,9 @@ impl ReviewDetailView {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
+                .overflow_x_hidden()
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .p(px(Metrics::PAGE_EDGE))
                 .child(surface_card(palette).child(empty_state(
                     IconName::ShieldAlert,
@@ -131,14 +133,12 @@ impl ReviewDetailView {
                         .p(px(14.))
                         .gap(px(8.))
                         .child(section_header("Triage Summary", None, palette))
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("triage-summary-{}", audit.id)),
-                                audit.triage_summary_md.clone(),
-                            )
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true),
-                        ),
+                        .child(markdown_view(
+                            SharedString::from(format!("triage-summary-{}", audit.id)),
+                            audit.triage_summary_md.clone(),
+                            self.mermaid_plugin.clone(),
+                            palette,
+                        )),
                 ),
             );
         }
@@ -153,7 +153,7 @@ impl ReviewDetailView {
             )));
         } else {
             for finding in &active {
-                list = list.child(self.render_finding_card(finding, card_ctx, cx));
+                list = list.child(self.render_finding_card(finding, card_ctx, window, cx));
             }
         }
 
@@ -180,8 +180,8 @@ impl ReviewDetailView {
                     ));
             if expanded {
                 for finding in &hidden {
-                    hidden_section =
-                        hidden_section.child(self.render_finding_card(finding, card_ctx, cx));
+                    hidden_section = hidden_section
+                        .child(self.render_finding_card(finding, card_ctx, window, cx));
                 }
             }
             list = list.child(hidden_section);
@@ -189,10 +189,13 @@ impl ReviewDetailView {
 
         let scroll_area = div()
             .id("review-findings-scroll")
+            .track_scroll(&self.findings_scroll_handle)
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .overflow_x_hidden()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .p(px(Metrics::PAGE_EDGE))
             .child(list);
 
@@ -200,6 +203,7 @@ impl ReviewDetailView {
         let sticky_bar = if audit.status == pb::AuditStatus::FixesApproved {
             Some(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .flex_wrap()
@@ -238,6 +242,7 @@ impl ReviewDetailView {
             let view_approve = view;
             Some(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .items_center()
@@ -346,6 +351,7 @@ impl ReviewDetailView {
         &self,
         finding: &ReviewFinding,
         ctx: FindingCardContext<'_>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let FindingCardContext {
@@ -425,7 +431,7 @@ impl ReviewDetailView {
                         el.child(
                             Button::new(SharedString::from(format!("finding-jump-{fid}")))
                                 .link()
-                                .xsmall()
+                                .small()
                                 .label(loc_label)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.jump_to_file_line(
@@ -449,14 +455,12 @@ impl ReviewDetailView {
             );
 
         if !finding.body_md.trim().is_empty() {
-            card = card.child(
-                TextView::markdown(
-                    SharedString::from(format!("finding-body-{fid}")),
-                    finding.body_md.clone(),
-                )
-                .plugin(self.mermaid_plugin.clone())
-                .selectable(true),
-            );
+            card = card.child(markdown_view(
+                SharedString::from(format!("finding-body-{fid}")),
+                finding.body_md.clone(),
+                self.mermaid_plugin.clone(),
+                palette,
+            ));
         }
 
         if !finding.trigger_md.trim().is_empty() {
@@ -475,14 +479,12 @@ impl ReviewDetailView {
                             .text_color(palette.fg_muted)
                             .child("Trigger"),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("finding-trigger-{fid}")),
-                            finding.trigger_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    ),
+                    .child(markdown_view(
+                        SharedString::from(format!("finding-trigger-{fid}")),
+                        finding.trigger_md.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    )),
             );
         }
 
@@ -502,14 +504,12 @@ impl ReviewDetailView {
                             .text_color(palette.fg_muted)
                             .child("Suggested fix"),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("finding-fix-{fid}")),
-                            finding.suggested_fix_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    ),
+                    .child(markdown_view(
+                        SharedString::from(format!("finding-fix-{fid}")),
+                        finding.suggested_fix_md.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    )),
             );
         }
 
@@ -531,14 +531,12 @@ impl ReviewDetailView {
                             .text_color(palette.info)
                             .child("Main agent triage note"),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("finding-triage-note-{fid}")),
-                            finding.main_agent_note.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    ),
+                    .child(markdown_view(
+                        SharedString::from(format!("finding-triage-note-{fid}")),
+                        finding.main_agent_note.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    )),
             );
         }
 
@@ -597,14 +595,12 @@ impl ReviewDetailView {
                                     .child(relative_time_label(msg.created_at, now)),
                             ),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("finding-msg-{fid}-{mid}")),
-                            msg.body_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    );
+                    .child(markdown_view(
+                        SharedString::from(format!("finding-msg-{fid}-{mid}")),
+                        msg.body_md.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    ));
                 if !msg.references.is_empty() {
                     row = row.child(self.render_code_ref_chips(
                         &format!("finding-{fid}-msg-{mid}"),
@@ -753,11 +749,9 @@ impl ReviewDetailView {
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .p(px(10.))
-                    .rounded(px(Metrics::RADIUS_MD))
-                    .bg(palette.bg)
-                    .border_1()
-                    .border_color(palette.border_strong)
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
                     .gap(px(8.))
                     .when(!can_mutate, |el| {
                         el.child(
@@ -767,7 +761,13 @@ impl ReviewDetailView {
                                 .child("Audit is no longer active."),
                         )
                     })
-                    .child(Textarea::new(&entry.input).disabled(self.busy || !can_mutate))
+                    .child(recessed_textarea(
+                        &entry.input,
+                        self.busy || !can_mutate,
+                        palette,
+                        window,
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .items_center()

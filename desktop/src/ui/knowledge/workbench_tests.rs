@@ -99,13 +99,6 @@ struct HeldStatusGate {
     release: watch::Receiver<bool>,
 }
 
-#[derive(Clone)]
-struct HeldListJobsGate {
-    entered: Arc<AtomicBool>,
-    release: watch::Receiver<bool>,
-    fail_after_release: bool,
-}
-
 #[derive(Default)]
 struct MockKbState {
     project_details: HashMap<String, pb::GetProjectDetailResponse>,
@@ -128,8 +121,9 @@ struct MockKbState {
     next_resource_id: u32,
     next_learning_id: u32,
     fail_next_save_instructions: bool,
+    fail_next_list_learnings: bool,
+    fail_next_list_resources: bool,
     held_status: Option<HeldStatusGate>,
-    held_list_jobs: Option<HeldListJobsGate>,
     project_detail_calls: Vec<String>,
     document_calls: Vec<RecordedDocumentCall>,
     link_calls: Vec<RecordedLinkCall>,
@@ -605,6 +599,8 @@ impl MockKbState {
             next_resource_id: 2,
             next_learning_id: 3,
             fail_next_save_instructions: false,
+            fail_next_list_learnings: false,
+            fail_next_list_resources: false,
             ..Default::default()
         }
     }
@@ -695,19 +691,11 @@ impl OpsService for MockOps {
     ) -> Result<Response<pb::ListJobsResponse>, Status> {
         require_bearer(&request)?;
         let req = request.into_inner();
-        let held_gate = {
+        let guard = {
             let mut guard = self.state.lock().expect("lock state");
             guard.list_jobs_calls.push(req.clone());
-            guard.held_list_jobs.take()
+            guard
         };
-        if let Some(mut gate) = held_gate {
-            gate.entered.store(true, Ordering::SeqCst);
-            let _ = gate.release.wait_for(|&released| released).await;
-            if gate.fail_after_release {
-                return Err(Status::unavailable("simulated stale paused list error"));
-            }
-        }
-        let guard = self.state.lock().expect("lock state");
         let page = filter_jobs_for_request(&guard.jobs, &req.project, req.status);
         Ok(Response::new(pb::ListJobsResponse {
             jobs: page.jobs,
@@ -934,6 +922,10 @@ impl KnowledgeService for MockKnowledge {
         let req = request.into_inner();
         let mut guard = self.state.lock().expect("lock state");
         guard.list_learnings_calls.push(req.clone());
+        if guard.fail_next_list_learnings {
+            guard.fail_next_list_learnings = false;
+            return Err(Status::unavailable("simulated list learnings error"));
+        }
         let q = req.q.trim().to_ascii_lowercase();
         let learnings: Vec<pb::Learning> = guard
             .learnings
@@ -1177,6 +1169,10 @@ impl KnowledgeService for MockKnowledge {
         let req = request.into_inner();
         let mut guard = self.state.lock().expect("lock state");
         guard.list_resources_calls.push(req.clone());
+        if guard.fail_next_list_resources {
+            guard.fail_next_list_resources = false;
+            return Err(Status::unavailable("simulated resources error"));
+        }
         let q = req.q.trim().to_ascii_lowercase();
         let resources: Vec<pb::Resource> = guard
             .resources
@@ -1666,7 +1662,8 @@ fn kb_boot_lazy_load_project_detail_not_found_and_filtered_jumps(cx: &mut TestAp
         || {
             let tutorial_filtered = visual_cx.read_entity(&h.shell, |this, cx| {
                 let inbox = this.tutorials_inbox.read(cx);
-                inbox.project_filter == "alpha"
+                inbox.selected_projects.len() == 1
+                    && inbox.selected_projects.contains("alpha")
                     && inbox
                         .tutorials()
                         .iter()
@@ -2022,7 +2019,7 @@ fn prompts_load_filter_and_open_instructions_jump(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn jobs_active_only_stream_pause_resume_and_stop_on_leave(cx: &mut TestAppContext) {
+fn jobs_active_only_stream_filters_and_stop_on_leave(cx: &mut TestAppContext) {
     let (h, visual_cx) = open_kb_shell(cx);
     assert_eq!(h.server.active_jobs_streams(), 0);
 
@@ -2089,40 +2086,32 @@ fn jobs_active_only_stream_pause_resume_and_stop_on_leave(cx: &mut TestAppContex
         })
     });
 
-    // Toggle pause: closes stream, preserves frozen jobs list, and uses ListJobs on filter change.
-    visual_cx.update_entity(&view, |v, cx| v.toggle_pause(cx));
-    pump_until(visual_cx, "jobs stream closed on pause", || {
-        h.server.active_jobs_streams() == 0
-            && visual_cx.read_entity(&view, |v, _| v.is_paused() && v.jobs().len() == 3)
-    });
-
+    // Switch status filter: restarts WatchJobs stream with the selected status filter.
     visual_cx.update_entity(&view, |v, cx| {
         v.set_status_filter(JobStatusFilter::Failed, cx)
     });
-    pump_until(
-        visual_cx,
-        "paused ListJobs filter refresh completed",
-        || {
-            let calls = &h.server.state.lock().expect("lock state").list_jobs_calls;
-            calls.len() == 1
-                && calls[0].status == pb::JobStatus::Failed as i32
-                && visual_cx.read_entity(&view, |v, _| {
-                    v.jobs().len() == 1
-                        && v.jobs()[0].id == 102
-                        && v.snapshot.counts.failed == 1
-                        && v.snapshot.counts.running == 1
-                        && v.snapshot.counts.done == 1
-                        && v.snapshot.counts.pending == 0
-                })
-        },
-    );
-    assert_eq!(h.server.active_jobs_streams(), 0);
-
-    // Resume restarts live filtered stream; leaving /jobs closes stream.
-    visual_cx.update_entity(&view, |v, cx| v.toggle_pause(cx));
-    pump_until(visual_cx, "resumed WatchJobs stream active", || {
-        h.server.active_jobs_streams() == 1 && visual_cx.read_entity(&view, |v, _| !v.is_paused())
+    pump_until(visual_cx, "filtered WatchJobs stream applied", || {
+        h.server.active_jobs_streams() == 1
+            && visual_cx.read_entity(&view, |v, _| {
+                matches!(v.stream_health, JobsStreamHealth::Live)
+                    && v.jobs().len() == 1
+                    && v.jobs()[0].id == 102
+                    && v.snapshot.counts.failed == 1
+                    && v.snapshot.counts.running == 1
+                    && v.snapshot.counts.done == 1
+                    && v.snapshot.counts.pending == 0
+            })
     });
+    assert!(
+        h.server
+            .state
+            .lock()
+            .expect("lock state")
+            .list_jobs_calls
+            .is_empty()
+    );
+
+    // Leaving /jobs closes the active stream.
     navigate_shell(&h.shell, visual_cx, AppRoute::Home);
     pump_until(
         visual_cx,
@@ -2732,70 +2721,6 @@ fn resources_edit_dirty_detection_and_discard_cleanup(cx: &mut TestAppContext) {
     });
 }
 
-#[gpui::test]
-fn jobs_resume_ignores_inflight_paused_list_response(cx: &mut TestAppContext) {
-    let (h, visual_cx) = open_kb_shell(cx);
-
-    navigate_shell(&h.shell, visual_cx, AppRoute::Jobs);
-    let view = visual_cx.read_entity(&h.shell, |this, _| this.jobs_view.clone());
-    pump_until(visual_cx, "jobs WatchJobs stream live", || {
-        h.server.active_jobs_streams() == 1
-            && visual_cx.read_entity(&view, |v, _| {
-                v.jobs().len() == 2 && matches!(v.stream_health, JobsStreamHealth::Live)
-            })
-    });
-
-    visual_cx.update_entity(&view, |v, cx| v.toggle_pause(cx));
-    pump_until(visual_cx, "jobs paused", || {
-        h.server.active_jobs_streams() == 0
-            && visual_cx.read_entity(&view, |v, _| {
-                matches!(v.stream_health, JobsStreamHealth::Paused)
-            })
-    });
-
-    // Trigger paused ListJobs and hold it on the mock server while resuming.
-    let entered = Arc::new(AtomicBool::new(false));
-    let (release_tx, release_rx) = watch::channel(false);
-    h.server.state.lock().expect("lock state").held_list_jobs = Some(HeldListJobsGate {
-        entered: Arc::clone(&entered),
-        release: release_rx,
-        fail_after_release: true,
-    });
-    visual_cx.update_entity(&view, |v, cx| {
-        v.set_status_filter(JobStatusFilter::Failed, cx)
-    });
-    pump_until(visual_cx, "paused ListJobs reached server", || {
-        entered.load(Ordering::SeqCst)
-    });
-
-    // Resume live streaming before the stale ListJobs call resolves, then release the stale call.
-    visual_cx.update_entity(&view, |v, cx| {
-        v.toggle_pause(cx);
-        v.set_status_filter(JobStatusFilter::All, cx);
-    });
-    pump_until(
-        visual_cx,
-        "resumed live stream running with All jobs",
-        || {
-            h.server.active_jobs_streams() == 1
-                && visual_cx.read_entity(&view, |v, _| {
-                    matches!(v.stream_health, JobsStreamHealth::Live) && v.jobs().len() == 2
-                })
-        },
-    );
-
-    let _ = release_tx.send(true);
-    draw_frames(visual_cx, 3);
-    visual_cx.read_entity(&view, |v, _| {
-        assert!(
-            v.list_error.is_none(),
-            "stale paused list failure must be ignored after resume"
-        );
-        assert!(matches!(v.stream_health, JobsStreamHealth::Live));
-        assert_eq!(v.jobs().len(), 2);
-    });
-}
-
 #[test]
 fn valid_http_url_scheme_and_host_table() {
     struct UrlCase {
@@ -2850,4 +2775,831 @@ fn valid_http_url_scheme_and_host_table() {
             case.input
         );
     }
+}
+
+#[gpui::test]
+fn learnings_resize_virtualizes_and_keeps_scrolled_card_anchored(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+    let now_ts = ts(1_797_640_000);
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.learnings = (0..200)
+            .map(|idx| match idx {
+                0 => pb::Learning {
+                    id: "reject-hacky-solutions-verify-before-recommending".to_string(),
+                    project: String::new(),
+                    languages: vec![],
+                    category: pb::LearningCategory::Engineering as i32,
+                    title: "Reject hacky solutions and verify runtime semantics before recommending".to_string(),
+                    content: "Never propose or accept hacky workarounds in code or infrastructure. Before recommending an architecture, verify actual runtime behavior (such as proxy idle timeouts, keepalive framing, and library semantics) against the real codebase and upstream docs. Push back when a cleaner direct design exists, and ask directly when trade-offs are unclear instead of defaulting to global overrides or dummy heartbeats.".to_string(),
+                    evidence: "Verified across multiple upstream audits and runtime checks.".to_string(),
+                    status: pb::LearningStatus::Active as i32,
+                    source_agent: "human".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+                1 => pb::Learning {
+                    id: "mark-completed-issue-checkboxes".to_string(),
+                    project: String::new(),
+                    languages: vec![],
+                    category: pb::LearningCategory::Workflow as i32,
+                    title: "Mark completed issue checkboxes after merging PRs".to_string(),
+                    content: "Update and check off completed checkboxes on parent GitHub issues immediately after merging a related PR.".to_string(),
+                    evidence: String::new(),
+                    status: pb::LearningStatus::Active as i32,
+                    source_agent: "human".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+                _ => pb::Learning {
+                    id: format!("rule-{idx:03}"),
+                    project: "alpha".to_string(),
+                    languages: vec!["rust".to_string()],
+                    category: pb::LearningCategory::Engineering as i32,
+                    title: format!("Use clear named types for state {idx}"),
+                    content: "Keep helper functions focused and avoid opaque multi-field tuples across modules.".to_string(),
+                    evidence: String::new(),
+                    status: pb::LearningStatus::Active as i32,
+                    source_agent: "agent".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+            })
+            .collect();
+    }
+
+    navigate_shell(&h.shell, visual_cx, AppRoute::Learnings);
+    let view = visual_cx.read_entity(&h.shell, |this, _| this.learnings_view.clone());
+    pump_until(visual_cx, "200 learnings loaded", || {
+        visual_cx.read_entity(&view, |v, _| {
+            !v.loading && v.error.is_none() && v.learnings().len() == 200
+        })
+    });
+
+    visual_cx.simulate_resize(gpui::size(px(1360.), px(900.)));
+    draw_frames(visual_cx, 3);
+
+    let header = visual_cx
+        .debug_bounds("learnings-header")
+        .expect("learnings-header bounds");
+    let scroll = visual_cx
+        .debug_bounds("learnings-view-scroll")
+        .expect("learnings-view-scroll bounds");
+    let card0 = visual_cx
+        .debug_bounds("learning-card-0")
+        .expect("learning-card-0 bounds");
+    assert!(
+        header.bottom() <= scroll.top() + px(1.0),
+        "header bottom ({:?}) must not overlap scroll top ({:?})",
+        header.bottom(),
+        scroll.top()
+    );
+    assert!(
+        card0.top() >= scroll.top() + px(20.0),
+        "card0 top ({:?}) must stay below scroll top + 20px ({:?})",
+        card0.top(),
+        scroll.top() + px(20.0)
+    );
+    assert!(
+        visual_cx.debug_bounds("learning-card-199").is_none(),
+        "off-screen learning-card-199 must not be mounted when scrolled to top"
+    );
+
+    let card1_initial = visual_cx
+        .debug_bounds("learning-card-1")
+        .expect("learning-card-1 bounds");
+    let mut remaining = (card1_initial.top() - scroll.top() + px(4.0)).max(px(1.0));
+    while remaining > px(0.0) {
+        let step = remaining.min(px(100.0));
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: scroll.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), -step)),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        draw_frames(visual_cx, 1);
+        remaining -= step;
+    }
+    draw_frames(visual_cx, 2);
+
+    let scroll_before = visual_cx
+        .debug_bounds("learnings-view-scroll")
+        .expect("learnings-view-scroll bounds after scroll");
+    let card1_before = visual_cx
+        .debug_bounds("learning-card-1")
+        .expect("learning-card-1 bounds after scroll");
+    let card1_rel_before = card1_before.top() - scroll_before.top();
+    assert!(
+        card1_rel_before <= px(0.0) && card1_rel_before >= px(-20.0),
+        "expected card1 to be anchored at top of scroll viewport (got rel top {:?})",
+        card1_rel_before
+    );
+
+    for (label, sz) in [
+        ("narrow-960x720", gpui::size(px(960.), px(720.))),
+        ("wide-1360x900", gpui::size(px(1360.), px(900.))),
+    ] {
+        visual_cx.simulate_resize(sz);
+        draw_frames(visual_cx, 3);
+        let header_after = visual_cx
+            .debug_bounds("learnings-header")
+            .expect("learnings-header bounds after resize");
+        let scroll_after = visual_cx
+            .debug_bounds("learnings-view-scroll")
+            .expect("learnings-view-scroll bounds after resize");
+        assert!(
+            header_after.bottom() <= scroll_after.top() + px(1.0),
+            "[{label}] header bottom ({:?}) must not overlap scroll top ({:?})",
+            header_after.bottom(),
+            scroll_after.top()
+        );
+        let card1_after = visual_cx
+            .debug_bounds("learning-card-1")
+            .expect("learning-card-1 bounds after resize");
+        let card1_rel_after = card1_after.top() - scroll_after.top();
+        assert!(
+            (card1_rel_after - card1_rel_before).abs() <= px(1.0),
+            "[{label}] card1 viewport-relative top shifted from {:?} to {:?} when card0 wrapped above viewport",
+            card1_rel_before,
+            card1_rel_after
+        );
+    }
+}
+
+#[gpui::test]
+fn resources_resize_virtualizes_and_keeps_scrolled_card_anchored(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+    let now_ts = ts(1_797_640_000);
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.resources = (0..200)
+            .map(|idx| match idx {
+                0 => pb::Resource {
+                    id: "rust-perf-book-long".to_string(),
+                    project: String::new(),
+                    languages: vec!["rust".to_string()],
+                    topics: vec!["performance".to_string()],
+                    title: "The Rust Performance Book".to_string(),
+                    url: "https://nnethercote.github.io/perf-book/".to_string(),
+                    when_to_read: "Read before profiling allocations, benchmarking hot loops, optimizing layout, or changing data structures across desktop and backend Rust crates so every change is backed by measurements rather than guesswork.".to_string(),
+                    notes: "Always verify memory allocations, layout thrashing, and off-screen work before adding caches. Measure baseline timing with reproducible datasets, isolate one hypothesis per change, and verify that resize paths only lay out visible cards instead of remounting hundreds of markdown widgets.".to_string(),
+                    source_agent: "human".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+                1 => pb::Resource {
+                    id: "gpui-api-reference".to_string(),
+                    project: String::new(),
+                    languages: vec!["rust".to_string()],
+                    topics: vec!["ui".to_string()],
+                    title: "GPUI API Reference".to_string(),
+                    url: "https://docs.rs/gpui/latest".to_string(),
+                    when_to_read: "Read when implementing virtualized lists and scrollbars.".to_string(),
+                    notes: String::new(),
+                    source_agent: "human".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+                _ => pb::Resource {
+                    id: format!("res-{idx:03}"),
+                    project: "alpha".to_string(),
+                    languages: vec!["go".to_string()],
+                    topics: vec!["docs".to_string()],
+                    title: format!("Reference Guide {idx}"),
+                    url: format!("https://example.com/guide/{idx}"),
+                    when_to_read: "Read when working on service internals.".to_string(),
+                    notes: String::new(),
+                    source_agent: "agent".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+            })
+            .collect();
+    }
+
+    navigate_shell(&h.shell, visual_cx, AppRoute::Resources);
+    let view = visual_cx.read_entity(&h.shell, |this, _| this.resources_view.clone());
+    pump_until(visual_cx, "200 resources loaded", || {
+        visual_cx.read_entity(&view, |v, _| {
+            !v.loading && v.error.is_none() && v.resources().len() == 200
+        })
+    });
+
+    visual_cx.simulate_resize(gpui::size(px(1360.), px(900.)));
+    draw_frames(visual_cx, 3);
+
+    let header = visual_cx
+        .debug_bounds("resources-header")
+        .expect("resources-header bounds");
+    let scroll = visual_cx
+        .debug_bounds("resources-view-scroll")
+        .expect("resources-view-scroll bounds");
+    let card0 = visual_cx
+        .debug_bounds("resource-card-0")
+        .expect("resource-card-0 bounds");
+    assert!(
+        header.bottom() <= scroll.top() + px(1.0),
+        "header bottom ({:?}) must not overlap scroll top ({:?})",
+        header.bottom(),
+        scroll.top()
+    );
+    assert!(
+        card0.top() >= scroll.top() + px(20.0),
+        "card0 top ({:?}) must stay below scroll top + 20px ({:?})",
+        card0.top(),
+        scroll.top() + px(20.0)
+    );
+    assert!(
+        visual_cx.debug_bounds("resource-card-199").is_none(),
+        "off-screen resource-card-199 must not be mounted when scrolled to top"
+    );
+
+    let card1_initial = visual_cx
+        .debug_bounds("resource-card-1")
+        .expect("resource-card-1 bounds");
+    let mut remaining = (card1_initial.top() - scroll.top() + px(4.0)).max(px(1.0));
+    while remaining > px(0.0) {
+        let step = remaining.min(px(100.0));
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: scroll.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), -step)),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        draw_frames(visual_cx, 1);
+        remaining -= step;
+    }
+    draw_frames(visual_cx, 2);
+
+    let scroll_before = visual_cx
+        .debug_bounds("resources-view-scroll")
+        .expect("resources-view-scroll bounds after scroll");
+    let card1_before = visual_cx
+        .debug_bounds("resource-card-1")
+        .expect("resource-card-1 bounds after scroll");
+    let card1_rel_before = card1_before.top() - scroll_before.top();
+    assert!(
+        card1_rel_before <= px(0.0) && card1_rel_before >= px(-20.0),
+        "expected card1 to be anchored at top of scroll viewport (got rel top {:?})",
+        card1_rel_before
+    );
+
+    for (label, sz) in [
+        ("narrow-960x720", gpui::size(px(960.), px(720.))),
+        ("wide-1360x900", gpui::size(px(1360.), px(900.))),
+    ] {
+        visual_cx.simulate_resize(sz);
+        draw_frames(visual_cx, 3);
+        let header_after = visual_cx
+            .debug_bounds("resources-header")
+            .expect("resources-header bounds after resize");
+        let scroll_after = visual_cx
+            .debug_bounds("resources-view-scroll")
+            .expect("resources-view-scroll bounds after resize");
+        assert!(
+            header_after.bottom() <= scroll_after.top() + px(1.0),
+            "[{label}] header bottom ({:?}) must not overlap scroll top ({:?})",
+            header_after.bottom(),
+            scroll_after.top()
+        );
+        let card1_after = visual_cx
+            .debug_bounds("resource-card-1")
+            .expect("resource-card-1 bounds after resize");
+        let card1_rel_after = card1_after.top() - scroll_after.top();
+        assert!(
+            (card1_rel_after - card1_rel_before).abs() <= px(1.0),
+            "[{label}] card1 viewport-relative top shifted from {:?} to {:?} when card0 wrapped above viewport",
+            card1_rel_before,
+            card1_rel_after
+        );
+    }
+}
+
+#[gpui::test]
+fn learnings_and_resources_transition_cleanly_between_zero_and_one_item(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+    let now_ts = ts(1_797_640_000);
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.learnings.clear();
+        guard.resources.clear();
+    }
+
+    // Learnings: 0 -> 1 -> 0.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Learnings);
+    let learnings_view = visual_cx.read_entity(&h.shell, |this, _| this.learnings_view.clone());
+    pump_until(visual_cx, "empty learnings loaded", || {
+        visual_cx.read_entity(&learnings_view, |v, _| {
+            !v.loading && v.learnings().is_empty()
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(visual_cx.debug_bounds("learning-card-0").is_none());
+    assert!(
+        visual_cx.debug_bounds("learnings-empty-state").is_some(),
+        "initial empty learnings view must render learnings-empty-state"
+    );
+
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.learnings.push(pb::Learning {
+            id: "single-rule".to_string(),
+            project: "alpha".to_string(),
+            languages: vec!["rust".to_string()],
+            category: pb::LearningCategory::Engineering as i32,
+            title: "Single rule".to_string(),
+            content: "Rule body.".to_string(),
+            evidence: String::new(),
+            status: pb::LearningStatus::Active as i32,
+            source_agent: "human".to_string(),
+            created_at: Some(now_ts),
+            updated_at: Some(now_ts),
+        });
+    }
+    visual_cx.update_entity(&learnings_view, |v, cx| v.reload(false, cx));
+    pump_until(visual_cx, "single learning loaded", || {
+        visual_cx.read_entity(&learnings_view, |v, _| {
+            !v.loading && v.learnings().len() == 1
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.debug_bounds("learning-card-0").is_some(),
+        "0 -> 1 learnings transition must mount learning-card-0 instead of keeping EmptyState"
+    );
+
+    h.server.state.lock().expect("lock state").learnings.clear();
+    visual_cx.update_entity(&learnings_view, |v, cx| v.reload(false, cx));
+    pump_until(visual_cx, "learnings cleared", || {
+        visual_cx.read_entity(&learnings_view, |v, _| {
+            !v.loading && v.learnings().is_empty()
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.debug_bounds("learning-card-0").is_none(),
+        "1 -> 0 learnings transition must replace learning-card-0 with EmptyState"
+    );
+    assert!(
+        visual_cx.debug_bounds("learnings-empty-state").is_some(),
+        "1 -> 0 learnings transition must render learnings-empty-state"
+    );
+
+    // Resources: 0 -> 1 -> 0.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Resources);
+    let resources_view = visual_cx.read_entity(&h.shell, |this, _| this.resources_view.clone());
+    pump_until(visual_cx, "empty resources loaded", || {
+        visual_cx.read_entity(&resources_view, |v, _| {
+            !v.loading && v.resources().is_empty()
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(visual_cx.debug_bounds("resource-card-0").is_none());
+    assert!(
+        visual_cx.debug_bounds("resources-empty-state").is_some(),
+        "initial empty resources view must render resources-empty-state"
+    );
+
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.resources.push(pb::Resource {
+            id: "single-res".to_string(),
+            project: "alpha".to_string(),
+            languages: vec!["rust".to_string()],
+            topics: vec!["docs".to_string()],
+            title: "Single resource".to_string(),
+            url: "https://example.com/single".to_string(),
+            when_to_read: "Read when testing 0 to 1 transitions.".to_string(),
+            notes: String::new(),
+            source_agent: "human".to_string(),
+            created_at: Some(now_ts),
+            updated_at: Some(now_ts),
+        });
+    }
+    visual_cx.update_entity(&resources_view, |v, cx| v.reload(false, cx));
+    pump_until(visual_cx, "single resource loaded", || {
+        visual_cx.read_entity(&resources_view, |v, _| {
+            !v.loading && v.resources().len() == 1
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.debug_bounds("resource-card-0").is_some(),
+        "0 -> 1 resources transition must mount resource-card-0 instead of keeping EmptyState"
+    );
+
+    h.server.state.lock().expect("lock state").resources.clear();
+    visual_cx.update_entity(&resources_view, |v, cx| v.reload(false, cx));
+    pump_until(visual_cx, "resources cleared", || {
+        visual_cx.read_entity(&resources_view, |v, _| {
+            !v.loading && v.resources().is_empty()
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.debug_bounds("resource-card-0").is_none(),
+        "1 -> 0 resources transition must replace resource-card-0 with EmptyState"
+    );
+    assert!(
+        visual_cx.debug_bounds("resources-empty-state").is_some(),
+        "1 -> 0 resources transition must render resources-empty-state"
+    );
+}
+
+#[gpui::test]
+fn rev5_knowledge_scroll_hints_inactive_filter_and_error_scroll(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+    let now_ts = ts(1_797_640_000);
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.learnings = (0..50)
+            .map(|idx| pb::Learning {
+                id: format!("learn-{idx:02}"),
+                project: if idx < 40 { "alpha" } else { "beta" }.to_string(),
+                languages: vec!["rust".to_string()],
+                category: pb::LearningCategory::Engineering as i32,
+                title: format!("Rule {idx}"),
+                content: "Keep code concise and measured.".to_string(),
+                evidence: String::new(),
+                status: pb::LearningStatus::Active as i32,
+                source_agent: "agent".to_string(),
+                created_at: Some(now_ts),
+                updated_at: Some(now_ts),
+            })
+            .collect();
+        guard.resources = (0..40)
+            .map(|idx| pb::Resource {
+                id: format!("res-{idx:02}"),
+                project: "alpha".to_string(),
+                languages: vec!["rust".to_string()],
+                topics: vec!["docs".to_string()],
+                title: format!("Guide {idx}"),
+                url: format!("https://example.com/{idx}"),
+                when_to_read: "Read when verifying scroll height hints.".to_string(),
+                notes: String::new(),
+                source_agent: "agent".to_string(),
+                created_at: Some(now_ts),
+                updated_at: Some(now_ts),
+            })
+            .collect();
+    }
+
+    navigate_shell(&h.shell, visual_cx, AppRoute::Learnings);
+    let learnings = visual_cx.read_entity(&h.shell, |this, _| this.learnings_view.clone());
+    pump_until(visual_cx, "50 learnings loaded", || {
+        visual_cx.read_entity(&learnings, |v, _| v.learnings().len() == 50)
+    });
+    visual_cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+    draw_frames(visual_cx, 4);
+    let learn_max_y =
+        visual_cx.read_entity(&learnings, |v, _| v.list_state.max_offset_for_scrollbar().y);
+    assert!(
+        learn_max_y > px(2500.),
+        "learnings scrollbar must reflect full 50-item estimated height, got {learn_max_y:?}"
+    );
+    visual_cx.simulate_resize(gpui::size(px(960.), px(720.)));
+    draw_frames(visual_cx, 4);
+    let learn_max_y_resized =
+        visual_cx.read_entity(&learnings, |v, _| v.list_state.max_offset_for_scrollbar().y);
+    assert!(
+        learn_max_y_resized > px(2500.),
+        "learnings scrollbar must keep height hint after resize, got {learn_max_y_resized:?}"
+    );
+
+    // #822: Pre-seed an error row via failing reload, then clear_filters with NO draw_frames between.
+    h.server
+        .state
+        .lock()
+        .expect("lock")
+        .fail_next_list_learnings = true;
+    visual_cx.update(|_window, cx| {
+        learnings.update(cx, |v, cx| v.reload(false, cx));
+    });
+    pump_until(visual_cx, "pre-seeded learnings error", || {
+        visual_cx.read_entity(&learnings, |v, _| v.error.is_some() && !v.loading)
+    });
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 12,
+                offset_in_item: px(10.),
+            });
+            h.server
+                .state
+                .lock()
+                .expect("lock")
+                .fail_next_list_learnings = true;
+            v.clear_filters(window, cx);
+        });
+    });
+    pump_until(visual_cx, "failed filter reload recorded error", || {
+        visual_cx.read_entity(&learnings, |v, _| v.error.is_some() && !v.loading)
+    });
+    visual_cx.read_entity(&learnings, |v, _| {
+        assert_eq!(v.list_state.logical_scroll_top().item_ix, 0);
+        assert_eq!(v.list_state.logical_scroll_top().offset_in_item, px(0.));
+    });
+
+    // Narrow learnings to the 40 "alpha" items before switching away for #793 / #869.
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            v.set_project_filter("alpha".to_string(), window, cx);
+        });
+    });
+    pump_until(visual_cx, "40 alpha learnings loaded", || {
+        visual_cx.read_entity(&learnings, |v, _| v.learnings().len() == 40 && !v.loading)
+    });
+
+    // #793 / #869: Inactive filter change appends 10 trailing items (splice 40..40, 10) without touching item 10.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Resources);
+    let resources = visual_cx.read_entity(&h.shell, |this, _| this.resources_view.clone());
+    pump_until(visual_cx, "40 resources loaded", || {
+        visual_cx.read_entity(&resources, |v, _| v.resources().len() == 40)
+    });
+    visual_cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+    draw_frames(visual_cx, 4);
+    let res_max_y =
+        visual_cx.read_entity(&resources, |v, _| v.list_state.max_offset_for_scrollbar().y);
+    assert!(
+        res_max_y > px(2500.),
+        "resources scrollbar must reflect full 40-item estimated height, got {res_max_y:?}"
+    );
+    visual_cx.simulate_resize(gpui::size(px(960.), px(720.)));
+    draw_frames(visual_cx, 4);
+    let res_max_y_resized =
+        visual_cx.read_entity(&resources, |v, _| v.list_state.max_offset_for_scrollbar().y);
+    assert!(
+        res_max_y_resized > px(2500.),
+        "resources scrollbar must keep height hint after resize, got {res_max_y_resized:?}"
+    );
+    // Matching #822 check for ResourcesView.
+    h.server
+        .state
+        .lock()
+        .expect("lock")
+        .fail_next_list_resources = true;
+    visual_cx.update(|_window, cx| {
+        resources.update(cx, |v, cx| v.reload(false, cx));
+    });
+    pump_until(visual_cx, "pre-seeded resources error", || {
+        visual_cx.read_entity(&resources, |v, _| v.error.is_some() && !v.loading)
+    });
+    visual_cx.update(|window, cx| {
+        resources.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 12,
+                offset_in_item: px(10.),
+            });
+            h.server
+                .state
+                .lock()
+                .expect("lock")
+                .fail_next_list_resources = true;
+            v.clear_filters(window, cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "failed resources filter reload recorded error",
+        || visual_cx.read_entity(&resources, |v, _| v.error.is_some() && !v.loading),
+    );
+    visual_cx.read_entity(&resources, |v, _| {
+        assert_eq!(v.list_state.logical_scroll_top().item_ix, 0);
+        assert_eq!(v.list_state.logical_scroll_top().offset_in_item, px(0.));
+    });
+
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            assert!(v.error.is_none());
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 10,
+                offset_in_item: px(8.),
+            });
+            v.set_project_filter(String::new(), window, cx);
+            assert!(v.stale);
+            assert!(v.pending_scroll_to_top);
+            assert_eq!(v.list_state.logical_scroll_top().item_ix, 10);
+        });
+    });
+    navigate_shell(&h.shell, visual_cx, AppRoute::Learnings);
+    pump_until(visual_cx, "learnings reloaded after activation", || {
+        visual_cx.read_entity(&learnings, |v, _| {
+            v.learnings().len() == 50 && !v.stale && !v.loading
+        })
+    });
+    visual_cx.read_entity(&learnings, |v, _| {
+        assert!(!v.pending_scroll_to_top);
+        assert_eq!(v.list_state.logical_scroll_top().item_ix, 0);
+        assert_eq!(v.list_state.logical_scroll_top().offset_in_item, px(0.));
+    });
+
+    // Disconnected filter change scrolls list to top immediately.
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            v.connected = false;
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 5,
+                offset_in_item: px(6.),
+            });
+            v.clear_filters(window, cx);
+            assert!(v.stale);
+            assert!(!v.pending_scroll_to_top);
+            assert_eq!(v.list_state.logical_scroll_top().item_ix, 0);
+            assert_eq!(v.list_state.logical_scroll_top().offset_in_item, px(0.));
+        });
+    });
+}
+
+#[gpui::test]
+fn rev9_job_target_keyboard_activation_and_offscreen_form_focus(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+    let now_ts = ts(1_797_640_000);
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.resources = (0..40)
+            .map(|idx| pb::Resource {
+                id: format!("res-{idx:02}"),
+                project: "alpha".to_string(),
+                languages: vec!["rust".to_string()],
+                topics: vec!["docs".to_string()],
+                title: format!("Guide {idx}"),
+                url: format!("https://example.com/{idx}"),
+                when_to_read: "Read when testing offscreen form focus.".to_string(),
+                notes: String::new(),
+                source_agent: "agent".to_string(),
+                created_at: Some(now_ts),
+                updated_at: Some(now_ts),
+            })
+            .collect();
+        guard.learnings = (0..40)
+            .map(|idx| pb::Learning {
+                id: format!("learn-{idx:02}"),
+                project: "alpha".to_string(),
+                languages: vec!["rust".to_string()],
+                category: pb::LearningCategory::Engineering as i32,
+                title: format!("Rule {idx}"),
+                content: "Keep focus when scrolled offscreen.".to_string(),
+                evidence: String::new(),
+                status: pb::LearningStatus::Active as i32,
+                source_agent: "agent".to_string(),
+                created_at: Some(now_ts),
+                updated_at: Some(now_ts),
+            })
+            .collect();
+    }
+
+    // #957: Tab reaches job-target-101 and Enter navigates to its document.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Jobs);
+    let jobs = visual_cx.read_entity(&h.shell, |this, _| this.jobs_view.clone());
+    pump_until(visual_cx, "jobs loaded for #957", || {
+        visual_cx.read_entity(&jobs, |v, _| !v.jobs().is_empty())
+    });
+    visual_cx.simulate_accessibility_activation();
+    visual_cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+    draw_frames(visual_cx, 3);
+    assert!(visual_cx.debug_bounds("job-target-101").is_some());
+    let tree_json =
+        visual_cx.update(|window, _| window.debug_a11y_tree_json().expect("a11y tree json"));
+    let tree: serde_json::Value = serde_json::from_str(&tree_json).expect("parse a11y tree json");
+    let link_node = tree["nodes"]
+        .as_object()
+        .expect("nodes object")
+        .values()
+        .find(|n| n["element_id"].as_str() == Some("Name(\"job-target-101\")"))
+        .unwrap_or_else(|| panic!("missing a11y node for job-target-101 in {tree_json}"));
+    assert_eq!(link_node["aria"]["role"].as_str(), Some("Link"));
+    assert_eq!(link_node["aria"]["label"].as_str(), Some("doc:doc-1"));
+    let mut navigated = false;
+    let enter = gpui::Keystroke::parse("enter").expect("enter keystroke");
+    for _ in 0..40 {
+        visual_cx.simulate_keystrokes("tab");
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual_cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: enter.clone(),
+        });
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        let route = visual_cx.read_entity(&h.shell, |s, _| s.route().clone());
+        if matches!(route, AppRoute::Document { .. }) {
+            navigated = true;
+            break;
+        }
+        if !matches!(route, AppRoute::Jobs) {
+            navigate_shell(&h.shell, visual_cx, AppRoute::Jobs);
+            draw_frames(visual_cx, 2);
+        }
+    }
+    assert!(
+        navigated,
+        "Tab + Enter in Jobs must activate a job target link"
+    );
+
+    // #960: Focused Resources form input stays reachable by keyboard after scrolling offscreen.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Resources);
+    let resources = visual_cx.read_entity(&h.shell, |this, _| this.resources_view.clone());
+    pump_until(visual_cx, "40 resources loaded for #960", || {
+        visual_cx.read_entity(&resources, |v, _| v.resources().len() == 40)
+    });
+    visual_cx.update(|window, cx| {
+        resources.update(cx, |v, cx| {
+            v.open_create_form(window, cx);
+            gpui::Focusable::focus_handle(v.form_inputs.title.read(cx), cx).focus(window, cx);
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.update(|_, cx| {
+        resources.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 30,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.simulate_keystrokes("x y z");
+    visual_cx.run_until_parked();
+    visual_cx.read_entity(&resources, |v, cx| {
+        assert_eq!(v.form_inputs.title.read(cx).value().as_ref(), "xyz");
+    });
+    visual_cx.update(|_, cx| {
+        resources.update(cx, |v, cx| {
+            v.form_open = false;
+            cx.notify();
+        });
+    });
+
+    // #960: Focused Learnings ActivePanel input stays reachable after scrolling offscreen.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Learnings);
+    let learnings = visual_cx.read_entity(&h.shell, |this, _| this.learnings_view.clone());
+    pump_until(visual_cx, "40 learnings loaded for #960", || {
+        visual_cx.read_entity(&learnings, |v, _| v.learnings().len() == 40)
+    });
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            v.open_create_form(window, cx);
+            gpui::Focusable::focus_handle(v.form_inputs.title.read(cx), cx).focus(window, cx);
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.update(|_, cx| {
+        learnings.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 30,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.simulate_keystrokes("a b c");
+    visual_cx.run_until_parked();
+    visual_cx.read_entity(&learnings, |v, cx| {
+        assert_eq!(v.form_inputs.title.read(cx).value().as_ref(), "abc");
+    });
+
+    // #960: Focused Learnings inline tail scope editor input stays reachable offscreen.
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            v.panel = ActiveLearningPanel::None;
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            let first = v.learnings()[0].clone();
+            v.open_scope_editor(&first, window, cx);
+            v.scope_langs_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            gpui::Focusable::focus_handle(v.scope_langs_input.read(cx), cx).focus(window, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        learnings.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 30,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.simulate_keystrokes("g o");
+    visual_cx.run_until_parked();
+    visual_cx.read_entity(&learnings, |v, cx| {
+        assert_eq!(v.scope_langs_input.read(cx).value().as_ref(), "go");
+    });
 }

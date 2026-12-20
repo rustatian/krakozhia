@@ -3,19 +3,17 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::clipboard::Clipboard;
-use gpui_component::text::TextView;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::TutorialDetailData;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, neutral_badge,
-    section_header, surface_card,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, copy_button,
+    markdown_view, neutral_badge, section_header, surface_card,
 };
 use crate::ui::review::{ReviewDiagramProps, render_review_diagram, valid_http_url};
 
@@ -27,6 +25,7 @@ impl TutorialDetailView {
         &self,
         detail: &TutorialDetailData,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let tut = &detail.tutorial;
@@ -36,7 +35,7 @@ impl TutorialDetailView {
         let has_diagram = !tut.diagram.nodes.is_empty() || !tut.diagram.edges.is_empty();
         let has_scope = !tut.scope.included.is_empty() || !tut.scope.omitted.is_empty();
 
-        let mut content = v_flex().w_full().min_w_0().max_w(px(1120.)).gap(px(16.));
+        let mut content = v_flex().w_full().min_w_0().gap(px(16.));
 
         if has_intro {
             content = content.child(
@@ -108,15 +107,14 @@ impl TutorialDetailView {
         }
 
         if !tut.overview_md.trim().is_empty() {
-            content = content.child(
-                surface_card(palette).child(
-                    v_flex().w_full().min_w_0().p(px(16.)).child(
-                        TextView::markdown("tut-overview-md", tut.overview_md.clone())
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true),
-                    ),
-                ),
-            );
+            content = content.child(surface_card(palette).child(
+                v_flex().w_full().min_w_0().p(px(16.)).child(markdown_view(
+                    "tut-overview-md",
+                    tut.overview_md.clone(),
+                    self.mermaid_plugin.clone(),
+                    palette,
+                )),
+            ));
         }
 
         if has_diagram {
@@ -316,10 +314,12 @@ impl TutorialDetailView {
                                     )
                                     .child(
                                         div().flex_shrink_0().child(
-                                            Clipboard::new(SharedString::from(format!(
-                                                "copy-omitted-snippet-{idx}"
-                                            )))
-                                            .value(item.snippet.clone())
+                                            copy_button(
+                                                format!("copy-omitted-snippet-{idx}"),
+                                                item.snippet.clone(),
+                                                ActionSize::Row,
+                                                palette,
+                                            )
                                             .tooltip("Copy snippet"),
                                         ),
                                     ),
@@ -422,7 +422,7 @@ impl TutorialDetailView {
             );
         }
 
-        content = content.child(self.render_qa_panel(0, true, palette, cx));
+        content = content.child(self.render_qa_panel(0, true, palette, window, cx));
 
         div()
             .id("tut-overview-scroll")
@@ -432,6 +432,7 @@ impl TutorialDetailView {
             .h_full()
             .overflow_y_scroll()
             .overflow_x_hidden()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.overview_scroll_handle)
             .p(px(Metrics::PAGE_EDGE))
             .child(content)

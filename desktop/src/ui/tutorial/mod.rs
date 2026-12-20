@@ -63,6 +63,7 @@ pub enum TutorialDetailEvent {
         file_path: Option<String>,
         line: Option<i32>,
     },
+    NavHistoryChanged,
     Deleted,
 }
 

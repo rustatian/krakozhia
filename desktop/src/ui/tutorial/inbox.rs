@@ -1,19 +1,17 @@
-use std::collections::BTreeSet;
-use std::time::Duration;
+use std::collections::{BTreeSet, HashSet};
+use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::AlertDialog;
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
@@ -31,11 +29,23 @@ use crate::ui::kit::{
 };
 use crate::ui::push_toast;
 use crate::ui::review::badges::now_unix_secs;
+use crate::ui::tag_filter::{
+    ProjectFilterHandlers, ProjectFilterSpec, collect_sorted_project_options,
+    render_project_filter, render_selected_project_pills,
+};
 
 use super::tutorial_status_style;
 
 const INBOX_FETCH_LIMIT: i32 = 200;
-const PROJECT_FILTER_DEBOUNCE_MS: u64 = 180;
+pub(crate) const COL_STATUS_W: f32 = 94.0;
+pub(crate) const COL_STEPS_LABEL_W: f32 = 88.0;
+pub(crate) const COL_OPEN_COMMENTS_W: f32 = 92.0;
+pub(crate) const COL_TIME_W: f32 = 82.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TutorialInboxColumnLayout {
+    show_open_comments: bool,
+}
 
 /// Events emitted from `TutorialsInboxView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +149,7 @@ fn summary_from_workspace_item(item: &WorkspaceTutorialItem) -> TutorialSummaryI
             worker_id: item.worker_id.clone(),
             created_at: item.created_at,
             updated_at: item.updated_at,
+            updated_at_nanos: item.updated_at_nanos,
             ..Default::default()
         },
         step_count: item.step_count,
@@ -161,13 +172,12 @@ fn can_project_from_workspace(state: &WorkspaceState, status: TutorialStatusFilt
 fn project_workspace_tutorials(
     state: &WorkspaceState,
     status: TutorialStatusFilter,
-    project_filter: &str,
+    selected_projects: &BTreeSet<String>,
 ) -> Vec<TutorialSummaryItem> {
-    let slug = project_filter.trim();
     state
         .tutorials
         .iter()
-        .filter(|item| slug.is_empty() || item.project == slug)
+        .filter(|item| selected_projects.is_empty() || selected_projects.contains(&item.project))
         .filter(|item| match status {
             TutorialStatusFilter::Active => item.is_active(),
             TutorialStatusFilter::Ready => item.status == pb::TutorialStatus::Ready,
@@ -180,10 +190,48 @@ fn project_workspace_tutorials(
         .collect()
 }
 
+fn merge_tutorial_pages(
+    pages: Vec<Vec<TutorialSummaryItem>>,
+    status_filter: TutorialStatusFilter,
+) -> Vec<TutorialSummaryItem> {
+    let multi_page = pages.iter().filter(|page| !page.is_empty()).count() > 1;
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for page in pages {
+        for row in page {
+            if status_filter == TutorialStatusFilter::Active
+                && !is_active_tutorial_status(row.tutorial.status)
+            {
+                continue;
+            }
+            if seen.insert(row.tutorial.id.clone()) {
+                merged.push(row);
+            }
+        }
+    }
+    if multi_page {
+        merged.sort_by(|a, b| {
+            crate::state::cmp_tutorial_sort_key_desc(
+                crate::state::RecordSortKey {
+                    updated_at: a.tutorial.updated_at,
+                    updated_at_nanos: a.tutorial.updated_at_nanos,
+                    id: &a.tutorial.id,
+                },
+                crate::state::RecordSortKey {
+                    updated_at: b.tutorial.updated_at,
+                    updated_at_nanos: b.tutorial.updated_at_nanos,
+                    id: &b.tutorial.id,
+                },
+            )
+        });
+    }
+    merged.truncate(INBOX_FETCH_LIMIT as usize);
+    merged
+}
+
 /// Interactive Learn the PR tutorials inbox bound to live `WorkspaceStore` state with gRPC fallback.
 pub struct TutorialsInboxView {
-    pub(crate) project_filter: String,
-    project_filter_input: Entity<InputState>,
+    pub(crate) selected_projects: BTreeSet<String>,
     pub(super) status_filter: TutorialStatusFilter,
     pub(super) tutorials: Vec<TutorialSummaryItem>,
     known_projects: BTreeSet<String>,
@@ -194,7 +242,6 @@ pub struct TutorialsInboxView {
     workspace_store: Option<Entity<WorkspaceStore>>,
     last_workspace_tutorials: Vec<WorkspaceTutorialItem>,
     pending_workspace_reload: bool,
-    project_debounce_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
     load_generation: u64,
@@ -206,31 +253,16 @@ impl EventEmitter<TutorialsInboxEvent> for TutorialsInboxView {}
 
 impl TutorialsInboxView {
     /// Initializes the tutorials inbox, subscribes to live workspace deltas, and loads rows when connected.
-    pub fn new(connected: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let project_filter_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Filter project...")
-                .clean_on_escape()
-        });
-        let filter_sub =
-            cx.subscribe(
-                &project_filter_input,
-                |this, _, event: &InputEvent, cx| match event {
-                    InputEvent::PressEnter { .. } => this.apply_project_input(cx),
-                    InputEvent::Change => this.on_project_input_changed(cx),
-                    _ => {}
-                },
-            );
+    pub fn new(connected: bool, cx: &mut Context<Self>) -> Self {
         let workspace_store = cx.try_global::<WorkspaceStoreGlobal>().map(|g| g.0.clone());
-        let mut subscriptions = vec![filter_sub];
+        let mut subscriptions = Vec::new();
         if let Some(ws) = &workspace_store {
             subscriptions.push(cx.observe(ws, |this, ws, cx| {
                 this.on_workspace_changed(&ws, cx);
             }));
         }
         let mut view = Self {
-            project_filter: String::new(),
-            project_filter_input,
+            selected_projects: BTreeSet::new(),
             status_filter: TutorialStatusFilter::Active,
             tutorials: Vec::new(),
             known_projects: BTreeSet::new(),
@@ -241,7 +273,6 @@ impl TutorialsInboxView {
             workspace_store,
             last_workspace_tutorials: Vec::new(),
             pending_workspace_reload: false,
-            project_debounce_task: None,
             load_task: None,
             action_task: None,
             load_generation: 0,
@@ -301,7 +332,7 @@ impl TutorialsInboxView {
             return false;
         }
         let projected =
-            project_workspace_tutorials(state, self.status_filter, &self.project_filter);
+            project_workspace_tutorials(state, self.status_filter, &self.selected_projects);
         self.cancel_in_flight_load();
         self.tutorials = projected;
         self.error = None;
@@ -336,7 +367,7 @@ impl TutorialsInboxView {
                     let projected = project_workspace_tutorials(
                         state,
                         self.status_filter,
-                        &self.project_filter,
+                        &self.selected_projects,
                     );
                     let updated =
                         self.tutorials != projected || self.error.is_some() || self.loading;
@@ -376,17 +407,20 @@ impl TutorialsInboxView {
                 }
             }
             WorkspaceSyncAction::ReloadServer => {
-                self.project_debounce_task = None;
                 self.reload(cx);
             }
         }
     }
 
     /// Updates connection availability and clears cached tutorial rows when switching endpoints.
-    pub fn reset_for_connection(&mut self, connected: bool, cx: &mut Context<Self>) {
+    pub fn reset_for_connection(
+        &mut self,
+        connected: bool,
+        clear_filters: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.connection_generation = self.connection_generation.wrapping_add(1);
-        self.project_debounce_task = None;
         self.load_task = None;
         self.action_task = None;
         self.last_workspace_tutorials.clear();
@@ -395,6 +429,9 @@ impl TutorialsInboxView {
         self.connected = connected;
         self.tutorials.clear();
         self.known_projects.clear();
+        if clear_filters {
+            self.selected_projects.clear();
+        }
         self.error = None;
         self.loading = false;
         if connected {
@@ -412,7 +449,6 @@ impl TutorialsInboxView {
         self.connected = connected;
         if !connected {
             self.cancel_in_flight_load();
-            self.project_debounce_task = None;
             self.action_task = None;
             self.busy = false;
             cx.notify();
@@ -428,72 +464,67 @@ impl TutorialsInboxView {
         }
     }
 
-    /// Clears any active project filter and updates the search input control.
-    pub fn clear_project_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_project_filter_with_input(String::new(), window, cx);
+    /// Clears all selected project filters.
+    pub fn clear_project_filter(&mut self, cx: &mut Context<Self>) {
+        let had_any = !self.selected_projects.is_empty();
+        self.selected_projects.clear();
+        if had_any {
+            self.refresh_active_view(cx);
+        } else {
+            cx.notify();
+        }
     }
 
-    /// Programmatically sets the project filter and synchronizes the visible input control.
-    pub fn set_project_filter_with_input(
-        &mut self,
-        project: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.project_debounce_task = None;
+    /// Adds one project slug (including unlisted custom slugs) to the active filter set.
+    pub fn add_project_filter(&mut self, project: String, cx: &mut Context<Self>) {
         let trimmed = project.trim().to_string();
-        if self.project_filter == trimmed {
+        if trimmed.is_empty() {
             return;
         }
-        self.project_filter = trimmed.clone();
-        self.project_filter_input.update(cx, |input, cx| {
-            input.set_value(trimmed, window, cx);
-        });
+        let added_known = self.known_projects.insert(trimmed.clone());
+        let added_selected = self.selected_projects.insert(trimmed);
+        if !added_known && !added_selected {
+            return;
+        }
         self.refresh_active_view(cx);
     }
 
-    fn on_project_input_changed(&mut self, cx: &mut Context<Self>) {
-        let next = self
-            .project_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if self.project_filter == next {
+    /// Toggles one project slug inside the active filter set.
+    pub fn toggle_project_filter(&mut self, project: &str, cx: &mut Context<Self>) {
+        let trimmed = project.trim();
+        if trimmed.is_empty() {
             return;
         }
-        self.project_filter = next;
-        if self.try_project_from_workspace(cx) || !self.connected {
-            self.project_debounce_task = None;
-            cx.notify();
-            return;
+        if !self.selected_projects.remove(trimmed) {
+            self.known_projects.insert(trimmed.to_string());
+            self.selected_projects.insert(trimmed.to_string());
         }
-        self.project_debounce_task = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(PROJECT_FILTER_DEBOUNCE_MS))
-                .await;
-            let _ = view.update(cx, |this, cx| {
-                this.project_debounce_task = None;
-                this.refresh_active_view(cx);
-            });
-        }));
-        cx.notify();
+        self.refresh_active_view(cx);
     }
 
-    fn apply_project_input(&mut self, cx: &mut Context<Self>) {
-        let had_pending_debounce = self.project_debounce_task.take().is_some();
-        let next = self
-            .project_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let changed = self.project_filter != next;
-        self.project_filter = next;
-        if !self.try_project_from_workspace(cx) {
-            if changed || had_pending_debounce {
-                self.reload(cx);
-            }
+    /// Removes one project slug from the active filter set.
+    pub fn remove_project_filter(&mut self, project: &str, cx: &mut Context<Self>) {
+        if !self.selected_projects.remove(project.trim()) {
+            return;
+        }
+        self.refresh_active_view(cx);
+    }
+
+    /// Programmatically sets a single project filter (or clears when empty).
+    pub fn set_project_filter(&mut self, project: String, cx: &mut Context<Self>) {
+        let trimmed = project.trim().to_string();
+        let next = if trimmed.is_empty() {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([trimmed])
+        };
+        let changed = self.selected_projects != next;
+        for slug in &next {
+            self.known_projects.insert(slug.clone());
+        }
+        self.selected_projects = next;
+        if changed {
+            self.refresh_active_view(cx);
         } else {
             cx.notify();
         }
@@ -504,7 +535,6 @@ impl TutorialsInboxView {
         if self.status_filter == status {
             return;
         }
-        self.project_debounce_task = None;
         self.status_filter = status;
         self.refresh_active_view(cx);
     }
@@ -512,7 +542,6 @@ impl TutorialsInboxView {
     /// Loads matching tutorials from `TutorialService.ListTutorials` when local projection does not apply.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
-        self.project_debounce_task = None;
         self.pending_workspace_reload = false;
         let generation = self.load_generation;
         if !self.connected {
@@ -524,41 +553,59 @@ impl TutorialsInboxView {
 
         let status_filter = self.status_filter;
         let query = status_filter.to_query();
-        let filter = ListTutorialsFilter {
-            project: self.project_filter.clone(),
-            status: query.status,
-            all_statuses: query.all_statuses,
-            limit: INBOX_FETCH_LIMIT,
+        let projects: Vec<String> = if self.selected_projects.is_empty() {
+            vec![String::new()]
+        } else {
+            self.selected_projects.iter().cloned().collect()
         };
-        let call = cx.global::<GrpcClient>().list_tutorials(filter);
+        let client = cx.global::<GrpcClient>();
+        let calls: Vec<_> = projects
+            .into_iter()
+            .map(|project| {
+                client.list_tutorials(ListTutorialsFilter {
+                    project,
+                    status: query.status,
+                    all_statuses: query.all_statuses,
+                    limit: INBOX_FETCH_LIMIT,
+                })
+            })
+            .collect();
         self.loading = true;
         self.error = None;
         cx.notify();
 
         self.load_task = Some(cx.spawn(async move |view, cx| {
-            let outcome = call.recv().await;
+            let mut pages = Vec::with_capacity(calls.len());
+            let mut first_error = None;
+            for call in calls {
+                match call.recv().await {
+                    Ok(rows) => pages.push(rows),
+                    Err(err) => {
+                        first_error = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
             let _ = view.update(cx, |this, cx| {
                 if this.load_generation != generation {
                     return;
                 }
                 this.loading = false;
                 this.load_task = None;
-                match outcome {
-                    Ok(mut rows) => {
-                        for row in &rows {
+                match first_error {
+                    None => {
+                        let merged = merge_tutorial_pages(pages, status_filter);
+                        for row in &merged {
                             let proj = row.tutorial.project.trim();
                             if !proj.is_empty() {
                                 this.known_projects.insert(proj.to_string());
                             }
                         }
-                        if status_filter == TutorialStatusFilter::Active {
-                            rows.retain(|row| is_active_tutorial_status(row.tutorial.status));
-                        }
-                        this.tutorials = rows;
+                        this.tutorials = merged;
                         this.error = None;
                     }
-                    Err(err) => {
-                        this.error = Some(err.to_string());
+                    Some(err) => {
+                        this.error = Some(err);
                     }
                 }
                 if std::mem::take(&mut this.pending_workspace_reload) {
@@ -653,23 +700,6 @@ impl TutorialsInboxView {
             });
         }));
     }
-
-    fn project_options(&self) -> Vec<String> {
-        let mut projects = self.known_projects.clone();
-        for row in &self.last_workspace_tutorials {
-            let proj = row.project.trim();
-            if !proj.is_empty() {
-                projects.insert(proj.to_string());
-            }
-        }
-        for row in &self.tutorials {
-            let proj = row.tutorial.project.trim();
-            if !proj.is_empty() {
-                projects.insert(proj.to_string());
-            }
-        }
-        projects.into_iter().collect()
-    }
 }
 
 fn render_step_progress(completed: i32, total: i32, palette: ThemePalette) -> gpui::Div {
@@ -704,6 +734,9 @@ fn render_step_progress(completed: i32, total: i32, palette: ThemePalette) -> gp
         )
         .child(
             div()
+                .min_w(px(COL_STEPS_LABEL_W))
+                .flex_shrink_0()
+                .text_right()
                 .whitespace_nowrap()
                 .text_size(px(Metrics::TYPE_DESC))
                 .font_family(MONO_FONT)
@@ -713,19 +746,13 @@ fn render_step_progress(completed: i32, total: i32, palette: ThemePalette) -> gp
 }
 
 impl Render for TutorialsInboxView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let project_options =
+            collect_sorted_project_options(&self.known_projects, &self.selected_projects);
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let view = cx.entity();
-        let project_options = self.project_options();
-        let active_project = self.project_filter.clone();
-        let menu_project = active_project.clone();
         let active_status = self.status_filter;
-        let project_label = if active_project.is_empty() {
-            "All projects".to_string()
-        } else {
-            format!("Project: {active_project}")
-        };
 
         let status_tabs = segmented_control(
             "tutorials-status-tabs",
@@ -745,162 +772,52 @@ impl Render for TutorialsInboxView {
             },
         );
 
-        let mut filter_bar = h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(10.))
-            .child(status_tabs);
+        let right_controls = render_project_filter(
+            ProjectFilterSpec {
+                id_prefix: "tutorials-project-filter",
+                options: project_options,
+                selected: &self.selected_projects,
+                palette,
+            },
+            ProjectFilterHandlers {
+                on_toggle: Rc::new({
+                    let view = view.clone();
+                    move |slug, _, cx| {
+                        view.update(cx, |this, cx| this.toggle_project_filter(&slug, cx));
+                    }
+                }),
+                on_add_custom: Rc::new({
+                    let view = view.clone();
+                    move |slug, _, cx| {
+                        view.update(cx, |this, cx| this.add_project_filter(slug, cx));
+                    }
+                }),
+                on_clear: Rc::new({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| this.clear_project_filter(cx));
+                    }
+                }),
+            },
+        );
 
-        if !project_options.is_empty() {
-            let mut chips = h_flex()
-                .min_w_0()
-                .items_center()
-                .gap(px(4.))
-                .flex_wrap()
-                .child(action_button(
-                    ActionButtonSpec {
-                        id: "tutorials-chip-all".into(),
-                        label: Some("All projects".into()),
-                        icon: active_project.is_empty().then_some(IconName::Check),
-                        variant: if active_project.is_empty() {
-                            ActionVariant::Secondary
-                        } else {
-                            ActionVariant::Ghost
-                        },
-                        size: ActionSize::Row,
-                        disabled: false,
-                        tooltip: None,
-                        palette,
-                    },
-                    {
-                        let view = view.clone();
-                        move |window, cx| {
-                            view.update(cx, |this, cx| {
-                                this.set_project_filter_with_input(String::new(), window, cx);
-                            });
-                        }
-                    },
-                ));
-            for proj in &project_options {
-                let is_selected = active_project == *proj;
-                let proj_val = proj.clone();
+        let selected_pills = render_selected_project_pills(
+            "tutorials-project-filter",
+            &self.selected_projects,
+            palette,
+            {
                 let view = view.clone();
-                chips = chips.child(action_button(
-                    ActionButtonSpec {
-                        id: SharedString::from(format!("tutorials-chip-{proj}")),
-                        label: Some(proj.clone().into()),
-                        icon: is_selected.then_some(IconName::Check),
-                        variant: if is_selected {
-                            ActionVariant::Secondary
-                        } else {
-                            ActionVariant::Ghost
-                        },
-                        size: ActionSize::Row,
-                        disabled: false,
-                        tooltip: None,
-                        palette,
-                    },
-                    move |window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.set_project_filter_with_input(proj_val.clone(), window, cx);
-                        });
-                    },
-                ));
-            }
-            filter_bar = filter_bar.child(chips);
-        }
-
-        let right_controls = h_flex()
-            .min_w_0()
-            .max_w_full()
-            .items_center()
-            .gap(px(8.))
-            .flex_wrap()
-            .child(
-                Button::new("tutorials-project-filter")
-                    .outline()
-                    .small()
-                    .icon(IconName::Folder)
-                    .label(project_label)
-                    .dropdown_menu({
-                        let view = view.clone();
-                        move |mut menu, _, _| {
-                            let entity = view.clone();
-                            let current_proj = menu_project.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new("All projects")
-                                    .checked(current_proj.is_empty())
-                                    .on_click(move |_, window, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.set_project_filter_with_input(
-                                                String::new(),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            );
-                            for proj in &project_options {
-                                let proj_val = proj.clone();
-                                let is_selected = current_proj == proj_val;
-                                let entity = view.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(proj.clone())
-                                        .checked(is_selected)
-                                        .on_click(move |_, window, cx| {
-                                            entity.update(cx, |this, cx| {
-                                                this.set_project_filter_with_input(
-                                                    proj_val.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }
-                    }),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(lucide_icon(
-                        IconName::Search,
-                        px(ICON_MICRO),
-                        palette.fg_subtle,
-                    ))
-                    .child(
-                        div()
-                            .w(px(180.))
-                            .child(Input::new(&self.project_filter_input).small()),
-                    ),
-            )
-            .when(!active_project.is_empty(), |el| {
+                Rc::new(move |slug, _, cx| {
+                    view.update(cx, |this, cx| this.remove_project_filter(&slug, cx));
+                })
+            },
+            {
                 let view = view.clone();
-                el.child(action_button(
-                    ActionButtonSpec {
-                        id: "tutorials-project-clear".into(),
-                        label: Some("Clear".into()),
-                        icon: Some(IconName::X),
-                        variant: ActionVariant::Ghost,
-                        size: ActionSize::Standard,
-                        disabled: false,
-                        tooltip: None,
-                        palette,
-                    },
-                    move |window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.set_project_filter_with_input(String::new(), window, cx);
-                        });
-                    },
-                ))
-            })
-            .into_any_element();
+                Rc::new(move |_, cx| {
+                    view.update(cx, |this, cx| this.clear_project_filter(cx));
+                })
+            },
+        );
 
         let header = v_flex()
             .w_full()
@@ -915,7 +832,17 @@ impl Render for TutorialsInboxView {
                 Some(right_controls),
                 palette,
             ))
-            .child(filter_bar);
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(status_tabs),
+            )
+            .when_some(selected_pills, |el, pills| el.child(pills));
 
         let body = if !self.connected && self.tutorials.is_empty() {
             surface_card(palette)
@@ -959,6 +886,9 @@ impl Render for TutorialsInboxView {
         } else {
             let busy = self.busy;
             let warn_tone = palette.warn_tone();
+            let layout = TutorialInboxColumnLayout {
+                show_open_comments: self.tutorials.iter().any(|t| t.open_comment_count > 0),
+            };
             let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(self.tutorials.len());
             for row in &self.tutorials {
                 let id = row.tutorial.id.clone();
@@ -995,36 +925,84 @@ impl Render for TutorialsInboxView {
                     None
                 };
 
-                let mut left = v_flex().flex_1().min_w(px(220.)).gap(px(4.)).child(
-                    h_flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(8.))
-                        .flex_wrap()
-                        .child(
-                            Button::new(SharedString::from(format!("tutorial-inbox-open-{id}")))
-                                .link()
-                                .small()
-                                .label(title.clone())
-                                .on_click({
-                                    let open_id = id.clone();
-                                    cx.listener(move |_, _, _, cx| {
-                                        cx.emit(TutorialsInboxEvent::OpenTutorial {
-                                            id: open_id.clone(),
-                                        });
+                let id_dbg = id.clone();
+                let id_proj = id.clone();
+                let id_lang = id.clone();
+                let mut left = v_flex()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .overflow_hidden()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("tutorial-inbox-open-{id}")))
+                                    .debug_selector(move || format!("tutorial-inbox-open-{id_dbg}"))
+                                    .tab_index(0)
+                                    .role(gpui::Role::Link)
+                                    .aria_label(title.clone())
+                                    .rounded(px(Metrics::RADIUS_XS))
+                                    .flex_initial()
+                                    .min_w(px(80.))
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .text_size(px(Metrics::TYPE_BODY))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.fg)
+                                    .hover(move |s| s.text_color(palette.accent))
+                                    .focus_visible(move |s| {
+                                        s.text_color(palette.accent).underline().bg(palette.hover)
                                     })
-                                }),
-                        )
-                        .when(!row.tutorial.project.is_empty(), |el| {
-                            el.child(neutral_badge(row.tutorial.project.clone(), palette))
-                        })
-                        .when(!row.tutorial.language.is_empty(), |el| {
-                            el.child(
-                                neutral_badge(row.tutorial.language.clone(), palette)
-                                    .font_family(MONO_FONT),
+                                    .on_any_mouse_down(|_, window, _| window.prevent_default())
+                                    .on_click({
+                                        let open_id = id.clone();
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.emit(TutorialsInboxEvent::OpenTutorial {
+                                                id: open_id.clone(),
+                                            });
+                                        })
+                                    })
+                                    .child(title.clone()),
                             )
-                        }),
-                );
+                            .when(!row.tutorial.project.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("tutorial-inbox-project-{id_proj}")
+                                        })
+                                        .flex_shrink_0()
+                                        .min_w_0()
+                                        .max_w(px(140.))
+                                        .overflow_hidden()
+                                        .child(neutral_badge(
+                                            row.tutorial.project.clone(),
+                                            palette,
+                                        )),
+                                )
+                            })
+                            .when(!row.tutorial.language.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("tutorial-inbox-language-{id_lang}")
+                                        })
+                                        .flex_shrink_0()
+                                        .min_w_0()
+                                        .max_w(px(96.))
+                                        .overflow_hidden()
+                                        .child(
+                                            neutral_badge(row.tutorial.language.clone(), palette)
+                                                .font_family(MONO_FONT),
+                                        ),
+                                )
+                            }),
+                    );
 
                 if let Some(sub) = secondary_text {
                     left = left.child(
@@ -1051,69 +1029,122 @@ impl Render for TutorialsInboxView {
                     );
                 }
 
+                let required_single_line_w = 344.0
+                    + 374.0
+                    + if layout.show_open_comments {
+                        100.0
+                    } else {
+                        0.0
+                    };
+                let available_row_w = f32::from(window.viewport_size().width) - 292.0;
+                let use_two_line = available_row_w < required_single_line_w;
+
                 let view_del = view.clone();
-                let right = h_flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(8.))
-                    .flex_wrap()
-                    .child(tone_badge(st_style.label, st_style.into()))
-                    .child(render_step_progress(
-                        row.completed_step_count,
-                        row.step_count,
-                        palette,
-                    ))
-                    .when(row.open_comment_count > 0, |el| {
-                        el.child(
+                let status_badge = tone_badge(st_style.label, st_style.into())
+                    .when(!use_two_line, |b| b.w(px(COL_STATUS_W)).justify_center());
+                let step_progress =
+                    render_step_progress(row.completed_step_count, row.step_count, palette);
+                let open_comments_el = (layout.show_open_comments
+                    && (!use_two_line || row.open_comment_count > 0))
+                    .then(|| {
+                        if row.open_comment_count > 0 {
                             tone_badge(format!("{} open", row.open_comment_count), warn_tone)
+                                .when(!use_two_line, |b| {
+                                    b.w(px(COL_OPEN_COMMENTS_W)).justify_center()
+                                })
                                 .child(lucide_icon(
                                     IconName::MessageSquare,
                                     px(ICON_MICRO),
                                     palette.warn,
-                                )),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .text_size(px(Metrics::TYPE_DESC))
-                            .font_family(MONO_FONT)
-                            .text_color(palette.fg_subtle)
-                            .child(relative_time_label(row.tutorial.updated_at, now)),
-                    )
-                    .child(action_button(
-                        ActionButtonSpec {
-                            id: SharedString::from(format!("tutorial-inbox-delete-{id}")),
-                            label: None,
-                            icon: Some(IconName::Trash),
-                            variant: ActionVariant::Ghost,
-                            size: ActionSize::Row,
-                            disabled: busy,
-                            tooltip: Some("Delete tutorial".into()),
-                            palette,
-                        },
-                        move |window, cx| {
-                            view_del.update(cx, |this, cx| {
-                                this.open_delete_dialog(id.clone(), title.clone(), window, cx);
-                            });
-                        },
-                    ));
+                                ))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w(px(COL_OPEN_COMMENTS_W))
+                                .flex_shrink_0()
+                                .into_any_element()
+                        }
+                    });
+                let time_el = div()
+                    .when(!use_two_line, |d| d.min_w(px(COL_TIME_W)).text_right())
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(Metrics::TYPE_DESC))
+                    .font_family(MONO_FONT)
+                    .text_color(palette.fg_subtle)
+                    .child(relative_time_label(row.tutorial.updated_at, now));
+                let delete_btn = action_button(
+                    ActionButtonSpec {
+                        id: SharedString::from(format!("tutorial-inbox-delete-{id}")),
+                        label: None,
+                        icon: Some(IconName::Trash),
+                        variant: ActionVariant::Ghost,
+                        size: ActionSize::Row,
+                        disabled: busy,
+                        tooltip: Some("Delete tutorial".into()),
+                        palette,
+                    },
+                    move |window, cx| {
+                        view_del.update(cx, |this, cx| {
+                            this.open_delete_dialog(id.clone(), title.clone(), window, cx);
+                        });
+                    },
+                );
 
-                rows.push(
+                let row_el = if use_two_line {
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .px(px(16.))
+                        .py(px(12.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(left)
+                                .child(delete_btn),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(status_badge)
+                                .child(step_progress)
+                                .when_some(open_comments_el, |el, c| el.child(c))
+                                .child(time_el),
+                        )
+                        .into_any_element()
+                } else {
                     h_flex()
                         .w_full()
                         .min_w_0()
-                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(12.))
                         .px(px(16.))
                         .py(px(12.))
                         .child(left)
-                        .child(right)
-                        .into_any_element(),
-                );
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(status_badge)
+                                .child(step_progress)
+                                .when_some(open_comments_el, |el, c| el.child(c))
+                                .child(time_el)
+                                .child(delete_btn),
+                        )
+                        .into_any_element()
+                };
+                rows.push(row_el);
             }
             grouped_card(rows, palette)
         };
@@ -1125,12 +1156,12 @@ impl Render for TutorialsInboxView {
             .min_h_0()
             .overflow_x_hidden()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .p(px(Metrics::PAGE_EDGE))
             .child(
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .max_w(px(1200.))
                     .gap(px(16.))
                     .child(header)
                     .child(body),
@@ -1173,7 +1204,7 @@ mod tests {
             name: &'a str,
             capped: bool,
             status: TutorialStatusFilter,
-            project: &'a str,
+            projects: &'a [&'a str],
             can_project: bool,
             want_ids: &'a [&'a str],
         }
@@ -1182,7 +1213,7 @@ mod tests {
                 name: "active projects all active across projects",
                 capped: false,
                 status: TutorialStatusFilter::Active,
-                project: "",
+                projects: &[],
                 can_project: true,
                 want_ids: &["tut_ready", "tut_gen"],
             },
@@ -1190,15 +1221,31 @@ mod tests {
                 name: "ready filters to project and ready status",
                 capped: false,
                 status: TutorialStatusFilter::Ready,
-                project: "krakozhia",
+                projects: &["krakozhia"],
                 can_project: true,
                 want_ids: &["tut_ready"],
+            },
+            ProjCase {
+                name: "active filters to multiple selected projects",
+                capped: false,
+                status: TutorialStatusFilter::Active,
+                projects: &["krakozhia", "rapira"],
+                can_project: true,
+                want_ids: &["tut_ready", "tut_gen"],
+            },
+            ProjCase {
+                name: "active excludes unmatched projects",
+                capped: false,
+                status: TutorialStatusFilter::Active,
+                projects: &["infra"],
+                can_project: true,
+                want_ids: &[],
             },
             ProjCase {
                 name: "generating tab projects generating only",
                 capped: false,
                 status: TutorialStatusFilter::Generating,
-                project: "",
+                projects: &[],
                 can_project: true,
                 want_ids: &["tut_gen"],
             },
@@ -1206,7 +1253,7 @@ mod tests {
                 name: "all tab disables local projection",
                 capped: false,
                 status: TutorialStatusFilter::All,
-                project: "",
+                projects: &[],
                 can_project: false,
                 want_ids: &["tut_ready", "tut_gen"],
             },
@@ -1214,7 +1261,7 @@ mod tests {
                 name: "failed tab disables local projection",
                 capped: false,
                 status: TutorialStatusFilter::Failed,
-                project: "",
+                projects: &[],
                 can_project: false,
                 want_ids: &[],
             },
@@ -1222,7 +1269,7 @@ mod tests {
                 name: "capped snapshot disables local projection",
                 capped: true,
                 status: TutorialStatusFilter::Active,
-                project: "",
+                projects: &[],
                 can_project: false,
                 want_ids: &["tut_ready", "tut_gen"],
             },
@@ -1231,18 +1278,101 @@ mod tests {
         for case in cases {
             let mut s = state.clone();
             s.tutorials_snapshot_capped = case.capped;
+            let selected: BTreeSet<String> =
+                case.projects.iter().map(|p| (*p).to_string()).collect();
             assert_eq!(
                 can_project_from_workspace(&s, case.status),
                 case.can_project,
                 "case '{}'",
                 case.name
             );
-            let got: Vec<String> = project_workspace_tutorials(&s, case.status, case.project)
+            let got: Vec<String> = project_workspace_tutorials(&s, case.status, &selected)
                 .into_iter()
                 .map(|t| t.tutorial.id)
                 .collect();
             let want: Vec<String> = case.want_ids.iter().map(|s| (*s).to_string()).collect();
             assert_eq!(got, want, "case '{}'", case.name);
         }
+    }
+
+    #[test]
+    fn merge_tutorial_pages_dedups_filters_active_and_sorts_desc() {
+        let row = |id: &str, updated_at: i64, nanos: i32, status: pb::TutorialStatus| {
+            TutorialSummaryItem {
+                tutorial: TutorialRecord {
+                    id: id.to_string(),
+                    updated_at: Some(updated_at),
+                    updated_at_nanos: nanos,
+                    status,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        };
+        // Single non-empty page plus an empty page preserves backend order while removing duplicates.
+        let single_ids: Vec<String> = merge_tutorial_pages(
+            vec![
+                vec![
+                    row("tut_first", 10, 0, pb::TutorialStatus::Ready),
+                    row("tut_second", 30, 0, pb::TutorialStatus::Ready),
+                    row("tut_first", 10, 0, pb::TutorialStatus::Ready),
+                ],
+                Vec::new(),
+            ],
+            TutorialStatusFilter::Active,
+        )
+        .into_iter()
+        .map(|r| r.tutorial.id)
+        .collect();
+        assert_eq!(single_ids, vec!["tut_first", "tut_second"]);
+
+        // Higher nanos must win even when its ID is lexicographically smaller (#904).
+        let pages = vec![
+            vec![
+                row("tut_old", 10, 0, pb::TutorialStatus::Ready),
+                row("tut_dup", 20, 0, pb::TutorialStatus::Ready),
+                row("tut_z_older", 25, 100, pb::TutorialStatus::Ready),
+                row("tut_a_newer", 25, 500, pb::TutorialStatus::Ready),
+                row("tut_failed", 50, 0, pb::TutorialStatus::Failed),
+            ],
+            vec![
+                row("tut_dup", 20, 0, pb::TutorialStatus::Ready),
+                row("tut_m_tie", 25, 500, pb::TutorialStatus::Ready),
+                row("tut_new", 30, 0, pb::TutorialStatus::Generating),
+            ],
+        ];
+        let active_ids: Vec<String> =
+            merge_tutorial_pages(pages.clone(), TutorialStatusFilter::Active)
+                .into_iter()
+                .map(|r| r.tutorial.id)
+                .collect();
+        assert_eq!(
+            active_ids,
+            vec![
+                "tut_new",
+                "tut_m_tie",
+                "tut_a_newer",
+                "tut_z_older",
+                "tut_dup",
+                "tut_old"
+            ]
+        );
+
+        let all_ids: Vec<String> = merge_tutorial_pages(pages, TutorialStatusFilter::All)
+            .into_iter()
+            .map(|r| r.tutorial.id)
+            .collect();
+        assert_eq!(
+            all_ids,
+            vec![
+                "tut_failed",
+                "tut_new",
+                "tut_m_tie",
+                "tut_a_newer",
+                "tut_z_older",
+                "tut_dup",
+                "tut_old"
+            ]
+        );
     }
 }

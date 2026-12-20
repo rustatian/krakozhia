@@ -186,10 +186,12 @@ pub struct ReviewInfo {
     pub current_revision: i32,
     pub created_at: Option<i64>,
     pub updated_at: Option<i64>,
+    pub updated_at_nanos: i32,
 }
 
 impl From<pb::Review> for ReviewInfo {
     fn from(r: pb::Review) -> Self {
+        let updated_at_nanos = r.updated_at.as_ref().map_or(0, |ts| ts.nanos);
         Self {
             id: r.id,
             project: r.project,
@@ -203,6 +205,7 @@ impl From<pb::Review> for ReviewInfo {
             current_revision: r.current_revision,
             created_at: ts_seconds(r.created_at),
             updated_at: ts_seconds(r.updated_at),
+            updated_at_nanos,
         }
     }
 }
@@ -2338,5 +2341,19 @@ mod tests {
             ms >= 599_000,
             "expected sync_review_branch timeout near 600s, got {ms}ms ({timeout_hdr})"
         );
+    }
+
+    #[test]
+    fn review_info_from_proto_preserves_updated_at_nanos() {
+        let info = ReviewInfo::from(pb::Review {
+            id: "rev_nanos".to_string(),
+            updated_at: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 123_456_789,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(info.updated_at, Some(1_700_000_000));
+        assert_eq!(info.updated_at_nanos, 123_456_789);
     }
 }

@@ -1,18 +1,15 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    Anchor, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
     Task, Window, div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant};
-use gpui_component::clipboard::Clipboard;
+use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
-use gpui_component::text::TextView;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use tonic::Code;
 
@@ -22,15 +19,13 @@ use crate::pb;
 use crate::state::{WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
-    empty_state, error_panel, neutral_badge, pane_header, segmented_control, surface_card,
-    tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
+    SelectMenuSpec, action_button, copy_button, empty_state, error_panel, markdown_view,
+    neutral_badge, pane_header, segmented_control, select_menu, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 use crate::ui::review::badges::now_unix_secs;
-
-use super::open_safe_markdown_link;
 
 /// Display and editing modes for Global Instructions (`AGENTS.md`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -524,31 +519,31 @@ impl gpui::Render for InstructionsView {
             } else {
                 format!("r{viewing_rev} / r{latest_rev}")
             };
-            Button::new("instructions-rev-picker")
-                .outline()
-                .small()
-                .label(rev_label)
-                .dropdown_menu(move |mut menu, _, _| {
-                    for rev in (1..=latest_rev).rev() {
-                        let item_label = if rev == latest_rev {
-                            format!("r{rev} (latest)")
-                        } else {
-                            format!("r{rev}")
-                        };
-                        let entity = entity.clone();
-                        let target_rev = if rev == latest_rev { 0 } else { rev };
-                        menu = menu.item(
-                            PopupMenuItem::new(item_label)
-                                .checked(rev == viewing_rev)
-                                .on_click(move |_, window, cx| {
-                                    entity.update(cx, |this, cx| {
-                                        this.select_revision(target_rev, window, cx);
-                                    });
-                                }),
-                        );
+            let picker = super::build_revision_picker_model(latest_rev, viewing_rev);
+            let target_revs = picker.target_revs;
+            select_menu(
+                SelectMenuSpec::new(
+                    DropdownButtonSpec {
+                        id: "instructions-rev-picker".into(),
+                        label: rev_label.into(),
+                        icon: None,
+                        size: ActionSize::Standard,
+                        disabled: false,
+                        tooltip: Some("Switch instructions revision".into()),
+                        palette,
+                    },
+                    picker.options,
+                )
+                .anchor(Anchor::TopRight)
+                .min_width(170.0),
+                move |idx, window, cx| {
+                    if let Some(&target_rev) = target_revs.get(idx) {
+                        entity.update(cx, |this, cx| {
+                            this.select_revision(target_rev, window, cx);
+                        });
                     }
-                    menu
-                })
+                },
+            )
         });
 
         let view_mode = cx.entity();
@@ -606,14 +601,19 @@ impl gpui::Render for InstructionsView {
             .when_some(revision_picker, |el, picker| el.child(picker))
             .when(self.loaded.is_some(), |el| {
                 el.child(
-                    Clipboard::new("instructions-copy-md")
-                        .value(editor_value.clone())
-                        .tooltip("Copy AGENTS.md"),
+                    copy_button(
+                        "instructions-copy-md",
+                        editor_value.clone(),
+                        ActionSize::Standard,
+                        palette,
+                    )
+                    .tooltip("Copy AGENTS.md"),
                 )
             })
             .into_any_element();
 
         let header = div()
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .px(px(Metrics::PAGE_EDGE))
@@ -629,11 +629,7 @@ impl gpui::Render for InstructionsView {
                 palette,
             ));
 
-        let mut body = v_flex()
-            .w_full()
-            .min_w_0()
-            .max_w(px(1080.))
-            .gap(px(Metrics::SECTION_GAP));
+        let mut body = v_flex().w_full().min_w_0().gap(px(Metrics::SECTION_GAP));
 
         if let Some(err) = &self.error {
             body = body.child(error_panel(
@@ -792,17 +788,12 @@ impl gpui::Render for InstructionsView {
                     } else {
                         editor_value
                     };
-                    body = body.child(
-                        surface_card(palette).p(px(20.)).child(
-                            TextView::markdown(
-                                SharedString::from(format!("instructions-md-r{}", item.revision)),
-                                md,
-                            )
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true)
-                            .on_link_click(open_safe_markdown_link),
-                        ),
-                    );
+                    body = body.child(surface_card(palette).p(px(20.)).child(markdown_view(
+                        SharedString::from(format!("instructions-md-r{}", item.revision)),
+                        md,
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    )));
                 }
                 InstructionsMode::Raw => {
                     body = body.child(
@@ -919,7 +910,9 @@ impl gpui::Render for InstructionsView {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )

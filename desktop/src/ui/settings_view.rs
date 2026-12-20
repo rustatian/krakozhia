@@ -617,7 +617,6 @@ impl Render for SettingsView {
         v_flex()
             .w_full()
             .min_w_0()
-            .max_w(px(820.))
             .gap(px(Metrics::SECTION_GAP))
             .child(pane_header(
                 "Settings",

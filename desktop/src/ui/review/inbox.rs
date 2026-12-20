@@ -1,17 +1,14 @@
-use std::collections::BTreeSet;
-use std::time::Duration;
+use std::collections::{BTreeSet, HashSet};
+use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
@@ -27,11 +24,107 @@ use crate::ui::kit::{
     surface_card, tone_badge,
 };
 use crate::ui::push_toast;
+use crate::ui::tag_filter::{
+    ProjectFilterHandlers, ProjectFilterSpec, collect_sorted_project_options,
+    render_project_filter, render_selected_project_pills,
+};
 
 use super::badges::{audit_status_style, can_approve_summary, now_unix_secs, review_status_style};
 
 const INBOX_FETCH_LIMIT: i32 = 200;
-const PROJECT_FILTER_DEBOUNCE_MS: u64 = 180;
+pub(crate) const COL_STATUS_COMPACT_W: f32 = 82.0;
+pub(crate) const COL_STATUS_WIDE_W: f32 = 144.0;
+pub(crate) const COL_OPEN_COMMENTS_W: f32 = 82.0;
+pub(crate) const COL_AUDIT_COMPACT_W: f32 = 90.0;
+pub(crate) const COL_AUDIT_WIDE_W: f32 = 138.0;
+pub(crate) const COL_REVIEWER_PROGRESS_W: f32 = 46.0;
+pub(crate) const COL_CONFIRMED_W: f32 = 108.0;
+pub(crate) const COL_DIFF_ADD_W: f32 = 62.0;
+pub(crate) const COL_DIFF_DEL_W: f32 = 56.0;
+pub(crate) const COL_DIFF_FILES_W: f32 = 56.0;
+pub(crate) const COL_TIME_W: f32 = 82.0;
+pub(crate) const COL_APPROVE_BTN_W: f32 = 90.0;
+pub(crate) const COL_ACTION_BTN_W: f32 = 90.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ReviewInboxColumnLayout {
+    status_w: f32,
+    show_open_comments: bool,
+    audit_w: f32,
+    show_reviewer_progress: bool,
+    show_confirmed: bool,
+    show_approve: bool,
+}
+
+impl ReviewInboxColumnLayout {
+    fn from_summaries(summaries: &[ReviewSummary]) -> Self {
+        let status_w = if summaries
+            .iter()
+            .any(|s| s.review.status == pb::ReviewStatus::ChangesRequested)
+        {
+            COL_STATUS_WIDE_W
+        } else {
+            COL_STATUS_COMPACT_W
+        };
+        let show_open_comments = summaries.iter().any(|s| s.open_comment_count > 0);
+        let audit_w = if summaries.iter().any(|s| {
+            s.audit_summary.as_ref().is_some_and(|a| {
+                matches!(
+                    a.status,
+                    pb::AuditStatus::AwaitingTriage
+                        | pb::AuditStatus::RebuttalRunning
+                        | pb::AuditStatus::AwaitingHuman
+                        | pb::AuditStatus::FixesApproved
+                )
+            })
+        }) {
+            COL_AUDIT_WIDE_W
+        } else {
+            COL_AUDIT_COMPACT_W
+        };
+        let show_reviewer_progress = summaries.iter().any(|s| {
+            s.audit_summary
+                .as_ref()
+                .is_some_and(|a| is_blocking_audit_status(a.status))
+        });
+        let show_confirmed = summaries.iter().any(|s| {
+            s.audit_summary
+                .as_ref()
+                .is_some_and(|a| a.confirmed_count > 0)
+        });
+        let show_approve = summaries.iter().any(can_approve_summary);
+        Self {
+            status_w,
+            show_open_comments,
+            audit_w,
+            show_reviewer_progress,
+            show_confirmed,
+            show_approve,
+        }
+    }
+
+    fn required_single_line_width(&self) -> f32 {
+        let mut right_w = self.status_w
+            + self.audit_w
+            + (COL_DIFF_ADD_W + 6.0 + COL_DIFF_DEL_W + 6.0 + COL_DIFF_FILES_W)
+            + COL_TIME_W
+            + COL_ACTION_BTN_W
+            + 32.0;
+        if self.show_open_comments {
+            right_w += COL_OPEN_COMMENTS_W + 8.0;
+        }
+        if self.show_reviewer_progress {
+            right_w += COL_REVIEWER_PROGRESS_W + 8.0;
+        }
+        if self.show_confirmed {
+            right_w += COL_CONFIRMED_W + 8.0;
+        }
+        if self.show_approve {
+            right_w += COL_APPROVE_BTN_W + 8.0;
+        }
+        240.0 + right_w
+    }
+}
 
 /// Events emitted from `ReviewsInboxView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,8 +221,7 @@ impl InboxStatusFilter {
 
 /// Interactive code reviews inbox view backed by `WorkspaceStore` and `ReviewService.ListReviews`.
 pub struct ReviewsInboxView {
-    pub(super) project_filter: String,
-    pub(super) project_filter_input: Entity<InputState>,
+    pub(super) selected_projects: BTreeSet<String>,
     status_filter: InboxStatusFilter,
     pub(super) reviews: Vec<ReviewSummary>,
     known_projects: BTreeSet<String>,
@@ -140,7 +232,6 @@ pub struct ReviewsInboxView {
     workspace_store: Option<Entity<WorkspaceStore>>,
     last_workspace_reviews: Vec<ReviewSummary>,
     pending_workspace_reload: bool,
-    project_debounce_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
     load_generation: u64,
@@ -157,13 +248,14 @@ fn can_project_from_workspace(state: &WorkspaceState, status: InboxStatusFilter)
 fn project_workspace_reviews(
     state: &WorkspaceState,
     status: InboxStatusFilter,
-    project_filter: &str,
+    selected_projects: &BTreeSet<String>,
 ) -> Vec<ReviewSummary> {
-    let slug = project_filter.trim();
     state
         .reviews
         .iter()
-        .filter(|summary| slug.is_empty() || summary.review.project == slug)
+        .filter(|summary| {
+            selected_projects.is_empty() || selected_projects.contains(&summary.review.project)
+        })
         .filter(|summary| match status {
             InboxStatusFilter::Active => summary.review.status != pb::ReviewStatus::Archived,
             InboxStatusFilter::All => true,
@@ -179,35 +271,38 @@ fn project_workspace_reviews(
         .collect()
 }
 
+fn merge_review_pages(pages: Vec<Vec<ReviewSummary>>) -> Vec<ReviewSummary> {
+    let multi_page = pages.iter().filter(|page| !page.is_empty()).count() > 1;
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for page in pages {
+        for row in page {
+            if seen.insert(row.review.id.clone()) {
+                merged.push(row);
+            }
+        }
+    }
+    if multi_page {
+        merged.sort_by(crate::state::cmp_review_summary_desc);
+    }
+    merged.truncate(INBOX_FETCH_LIMIT as usize);
+    merged
+}
+
 impl EventEmitter<ReviewsInboxEvent> for ReviewsInboxView {}
 
 impl ReviewsInboxView {
     /// Initializes the reviews inbox view, observes `WorkspaceStore`, and loads reviews when connected.
-    pub fn new(connected: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let project_filter_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Filter project...")
-                .clean_on_escape()
-        });
-        let filter_sub =
-            cx.subscribe(
-                &project_filter_input,
-                |this, _, event: &InputEvent, cx| match event {
-                    InputEvent::PressEnter { .. } => this.apply_project_input(cx),
-                    InputEvent::Change => this.on_project_input_changed(cx),
-                    _ => {}
-                },
-            );
+    pub fn new(connected: bool, cx: &mut Context<Self>) -> Self {
         let workspace_store = cx.try_global::<WorkspaceStoreGlobal>().map(|g| g.0.clone());
-        let mut subscriptions = vec![filter_sub];
+        let mut subscriptions = Vec::new();
         if let Some(ws) = &workspace_store {
             subscriptions.push(cx.observe(ws, |this, ws, cx| {
                 this.on_workspace_changed(&ws, cx);
             }));
         }
         let mut view = Self {
-            project_filter: String::new(),
-            project_filter_input,
+            selected_projects: BTreeSet::new(),
             status_filter: InboxStatusFilter::Active,
             reviews: Vec::new(),
             known_projects: BTreeSet::new(),
@@ -218,7 +313,6 @@ impl ReviewsInboxView {
             workspace_store,
             last_workspace_reviews: Vec::new(),
             pending_workspace_reload: false,
-            project_debounce_task: None,
             load_task: None,
             action_task: None,
             load_generation: 0,
@@ -267,7 +361,8 @@ impl ReviewsInboxView {
         if !can_project_from_workspace(state, self.status_filter) {
             return false;
         }
-        let projected = project_workspace_reviews(state, self.status_filter, &self.project_filter);
+        let projected =
+            project_workspace_reviews(state, self.status_filter, &self.selected_projects);
         self.cancel_in_flight_load();
         self.reviews = projected;
         self.error = None;
@@ -298,8 +393,11 @@ impl ReviewsInboxView {
 
             if self.connected && state.has_snapshot {
                 if can_project_from_workspace(state, self.status_filter) {
-                    let projected =
-                        project_workspace_reviews(state, self.status_filter, &self.project_filter);
+                    let projected = project_workspace_reviews(
+                        state,
+                        self.status_filter,
+                        &self.selected_projects,
+                    );
                     let reviews_updated =
                         self.reviews != projected || self.error.is_some() || self.loading;
                     if reviews_updated {
@@ -338,17 +436,20 @@ impl ReviewsInboxView {
                 }
             }
             WorkspaceSyncAction::ReloadServer => {
-                self.project_debounce_task = None;
                 self.reload(cx);
             }
         }
     }
 
     /// Updates connection availability and resets cached review rows when switching endpoints.
-    pub fn reset_for_connection(&mut self, connected: bool, cx: &mut Context<Self>) {
+    pub fn reset_for_connection(
+        &mut self,
+        connected: bool,
+        clear_filters: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.connection_generation = self.connection_generation.wrapping_add(1);
-        self.project_debounce_task = None;
         self.load_task = None;
         self.action_task = None;
         self.last_workspace_reviews.clear();
@@ -357,6 +458,9 @@ impl ReviewsInboxView {
         self.connected = connected;
         self.reviews.clear();
         self.known_projects.clear();
+        if clear_filters {
+            self.selected_projects.clear();
+        }
         self.error = None;
         self.loading = false;
         if connected {
@@ -366,12 +470,15 @@ impl ReviewsInboxView {
         }
     }
 
-    /// Clears the project slug filter and input text before switching to another server endpoint.
-    pub(crate) fn clear_project_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.project_debounce_task = None;
-        self.project_filter.clear();
-        self.project_filter_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+    /// Clears all selected project filters before switching to another server endpoint.
+    pub(crate) fn clear_project_filter(&mut self, cx: &mut Context<Self>) {
+        let had_any = !self.selected_projects.is_empty();
+        self.selected_projects.clear();
+        if had_any {
+            self.refresh_active_view(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// Refreshes the inbox after connection recovery when rows are empty or an error is shown.
@@ -395,7 +502,6 @@ impl ReviewsInboxView {
         } else if !connected && was_connected {
             self.load_generation = self.load_generation.wrapping_add(1);
             self.connection_generation = self.connection_generation.wrapping_add(1);
-            self.project_debounce_task = None;
             self.last_workspace_reviews.clear();
             self.pending_workspace_reload = false;
             self.load_task = None;
@@ -406,76 +512,60 @@ impl ReviewsInboxView {
         }
     }
 
-    /// Updates the project slug filter and refreshes the review list.
+    /// Adds one project slug (including unlisted custom slugs) to the active filter set.
+    pub fn add_project_filter(&mut self, project: String, cx: &mut Context<Self>) {
+        let trimmed = project.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let added_known = self.known_projects.insert(trimmed.clone());
+        let added_selected = self.selected_projects.insert(trimmed);
+        if !added_known && !added_selected {
+            return;
+        }
+        self.refresh_active_view(cx);
+    }
+
+    /// Toggles one project slug inside the active filter set.
+    pub fn toggle_project_filter(&mut self, project: &str, cx: &mut Context<Self>) {
+        let trimmed = project.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self.selected_projects.remove(trimmed) {
+            self.known_projects.insert(trimmed.to_string());
+            self.selected_projects.insert(trimmed.to_string());
+        }
+        self.refresh_active_view(cx);
+    }
+
+    /// Removes one project slug from the active filter set.
+    pub fn remove_project_filter(&mut self, project: &str, cx: &mut Context<Self>) {
+        if !self.selected_projects.remove(project.trim()) {
+            return;
+        }
+        self.refresh_active_view(cx);
+    }
+
+    /// Programmatically sets a single project filter (or clears when empty).
     pub fn set_project_filter(&mut self, project: String, cx: &mut Context<Self>) {
-        self.project_debounce_task = None;
-        let next = project.trim().to_string();
-        if self.project_filter == next {
+        let trimmed = project.trim().to_string();
+        let next = if trimmed.is_empty() {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([trimmed])
+        };
+        let mut known_changed = false;
+        for slug in &next {
+            known_changed |= self.known_projects.insert(slug.clone());
+        }
+        let selected_changed = self.selected_projects != next;
+        if !selected_changed && !known_changed {
             return;
         }
-        self.project_filter = next;
-        self.refresh_active_view(cx);
-    }
-
-    pub fn set_project_filter_with_input(
-        &mut self,
-        project: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let next = project.trim().to_string();
-        self.project_filter_input
-            .update(cx, |input, cx| input.set_value(next.clone(), window, cx));
-        let had_pending = self.project_debounce_task.take().is_some();
-        if self.project_filter == next && !had_pending {
-            return;
-        }
-        self.project_filter = next;
-        self.refresh_active_view(cx);
-    }
-
-    fn on_project_input_changed(&mut self, cx: &mut Context<Self>) {
-        let next = self
-            .project_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if self.project_filter == next {
-            return;
-        }
-        self.project_filter = next;
-        if self.try_project_from_workspace(cx) || !self.connected {
-            self.project_debounce_task = None;
-            cx.notify();
-            return;
-        }
-        self.project_debounce_task = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(PROJECT_FILTER_DEBOUNCE_MS))
-                .await;
-            let _ = view.update(cx, |this, cx| {
-                this.project_debounce_task = None;
-                this.refresh_active_view(cx);
-            });
-        }));
-        cx.notify();
-    }
-
-    pub(super) fn apply_project_input(&mut self, cx: &mut Context<Self>) {
-        let had_pending_debounce = self.project_debounce_task.take().is_some();
-        let next = self
-            .project_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let changed = self.project_filter != next;
-        self.project_filter = next;
-        if !self.try_project_from_workspace(cx) {
-            if changed || had_pending_debounce {
-                self.reload(cx);
-            }
+        self.selected_projects = next;
+        if selected_changed {
+            self.refresh_active_view(cx);
         } else {
             cx.notify();
         }
@@ -486,7 +576,6 @@ impl ReviewsInboxView {
         if self.status_filter == status {
             return;
         }
-        self.project_debounce_task = None;
         self.status_filter = status;
         self.refresh_active_view(cx);
     }
@@ -494,7 +583,6 @@ impl ReviewsInboxView {
     /// Reloads reviews from `ReviewService.ListReviews` using active filters.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
-        self.project_debounce_task = None;
         self.pending_workspace_reload = false;
         let generation = self.load_generation;
         if !self.connected {
@@ -505,38 +593,59 @@ impl ReviewsInboxView {
         }
 
         let query = self.status_filter.to_query();
-        let filter = ListReviewsFilter {
-            project: self.project_filter.clone(),
-            status: query.status,
-            all_statuses: query.all_statuses,
-            limit: INBOX_FETCH_LIMIT,
+        let projects: Vec<String> = if self.selected_projects.is_empty() {
+            vec![String::new()]
+        } else {
+            self.selected_projects.iter().cloned().collect()
         };
-        let call = cx.global::<GrpcClient>().list_reviews(filter);
+        let client = cx.global::<GrpcClient>();
+        let calls: Vec<_> = projects
+            .into_iter()
+            .map(|project| {
+                client.list_reviews(ListReviewsFilter {
+                    project,
+                    status: query.status,
+                    all_statuses: query.all_statuses,
+                    limit: INBOX_FETCH_LIMIT,
+                })
+            })
+            .collect();
         self.loading = true;
         self.error = None;
         cx.notify();
 
         self.load_task = Some(cx.spawn(async move |view, cx| {
-            let outcome = call.recv().await;
+            let mut pages = Vec::with_capacity(calls.len());
+            let mut first_error = None;
+            for call in calls {
+                match call.recv().await {
+                    Ok(rows) => pages.push(rows),
+                    Err(err) => {
+                        first_error = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
             let _ = view.update(cx, |this, cx| {
                 if this.load_generation != generation {
                     return;
                 }
                 this.loading = false;
                 this.load_task = None;
-                match outcome {
-                    Ok(rows) => {
-                        for row in &rows {
+                match first_error {
+                    None => {
+                        let merged = merge_review_pages(pages);
+                        for row in &merged {
                             let proj = row.review.project.trim();
                             if !proj.is_empty() {
                                 this.known_projects.insert(proj.to_string());
                             }
                         }
-                        this.reviews = rows;
+                        this.reviews = merged;
                         this.error = None;
                     }
-                    Err(err) => {
-                        this.error = Some(err.to_string());
+                    Some(err) => {
+                        this.error = Some(err);
                     }
                 }
                 if std::mem::take(&mut this.pending_workspace_reload) {
@@ -593,30 +702,16 @@ impl ReviewsInboxView {
             });
         }));
     }
-
-    fn project_options(&self) -> Vec<String> {
-        let mut projects = self.known_projects.clone();
-        if !self.project_filter.trim().is_empty() {
-            projects.insert(self.project_filter.trim().to_string());
-        }
-        projects.into_iter().collect()
-    }
 }
 
 impl Render for ReviewsInboxView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let project_options =
+            collect_sorted_project_options(&self.known_projects, &self.selected_projects);
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let view = cx.entity();
-        let project_options = self.project_options();
-        let active_project = self.project_filter.clone();
-        let menu_project = active_project.clone();
         let active_status = self.status_filter;
-        let project_label = if active_project.is_empty() {
-            "All projects".to_string()
-        } else {
-            format!("Project: {active_project}")
-        };
 
         let status_tabs = segmented_control(
             "reviews-status-tabs",
@@ -636,94 +731,52 @@ impl Render for ReviewsInboxView {
             },
         );
 
-        let right_controls = h_flex()
-            .min_w_0()
-            .max_w_full()
-            .items_center()
-            .gap(px(8.))
-            .flex_wrap()
-            .child(
-                Button::new("reviews-project-filter")
-                    .outline()
-                    .small()
-                    .icon(IconName::Folder)
-                    .label(project_label)
-                    .dropdown_menu({
-                        let view = view.clone();
-                        move |mut menu, _, _| {
-                            let entity = view.clone();
-                            let current_proj = menu_project.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new("All projects")
-                                    .checked(current_proj.is_empty())
-                                    .on_click(move |_, window, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.set_project_filter_with_input(
-                                                String::new(),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            );
-                            for proj in &project_options {
-                                let proj_val = proj.clone();
-                                let is_selected = current_proj == proj_val;
-                                let entity = view.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(proj.clone())
-                                        .checked(is_selected)
-                                        .on_click(move |_, window, cx| {
-                                            entity.update(cx, |this, cx| {
-                                                this.set_project_filter_with_input(
-                                                    proj_val.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }
-                    }),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(lucide_icon(
-                        IconName::Search,
-                        px(ICON_MICRO),
-                        palette.fg_subtle,
-                    ))
-                    .child(
-                        div()
-                            .w(px(180.))
-                            .child(Input::new(&self.project_filter_input).small()),
-                    ),
-            )
-            .when(!active_project.is_empty(), |el| {
+        let right_controls = render_project_filter(
+            ProjectFilterSpec {
+                id_prefix: "reviews-project-filter",
+                options: project_options,
+                selected: &self.selected_projects,
+                palette,
+            },
+            ProjectFilterHandlers {
+                on_toggle: Rc::new({
+                    let view = view.clone();
+                    move |slug, _, cx| {
+                        view.update(cx, |this, cx| this.toggle_project_filter(&slug, cx));
+                    }
+                }),
+                on_add_custom: Rc::new({
+                    let view = view.clone();
+                    move |slug, _, cx| {
+                        view.update(cx, |this, cx| this.add_project_filter(slug, cx));
+                    }
+                }),
+                on_clear: Rc::new({
+                    let view = view.clone();
+                    move |_, cx| {
+                        view.update(cx, |this, cx| this.clear_project_filter(cx));
+                    }
+                }),
+            },
+        );
+
+        let selected_pills = render_selected_project_pills(
+            "reviews-project-filter",
+            &self.selected_projects,
+            palette,
+            {
                 let view = view.clone();
-                el.child(action_button(
-                    ActionButtonSpec {
-                        id: "reviews-project-clear".into(),
-                        label: Some("Clear".into()),
-                        icon: Some(IconName::X),
-                        variant: ActionVariant::Ghost,
-                        size: ActionSize::Standard,
-                        disabled: false,
-                        tooltip: None,
-                        palette,
-                    },
-                    move |window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.set_project_filter_with_input(String::new(), window, cx);
-                        });
-                    },
-                ))
-            })
-            .into_any_element();
+                Rc::new(move |slug, _, cx| {
+                    view.update(cx, |this, cx| this.remove_project_filter(&slug, cx));
+                })
+            },
+            {
+                let view = view.clone();
+                Rc::new(move |_, cx| {
+                    view.update(cx, |this, cx| this.clear_project_filter(cx));
+                })
+            },
+        );
 
         let header = v_flex()
             .w_full()
@@ -744,7 +797,8 @@ impl Render for ReviewsInboxView {
                     .items_center()
                     .justify_between()
                     .child(status_tabs),
-            );
+            )
+            .when_some(selected_pills, |el, pills| el.child(pills));
 
         let body = if !self.connected && self.reviews.is_empty() {
             surface_card(palette)
@@ -799,6 +853,9 @@ impl Render for ReviewsInboxView {
                 .into_any_element()
         } else {
             let warn_tone = palette.warn_tone();
+            let layout = ReviewInboxColumnLayout::from_summaries(&self.reviews);
+            let available_row_w = f32::from(window.viewport_size().width) - 292.0;
+            let use_two_line = available_row_w < layout.required_single_line_width();
             let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(self.reviews.len());
             for summary in &self.reviews {
                 let review_id = summary.review.id.clone();
@@ -808,244 +865,383 @@ impl Render for ReviewsInboxView {
                 let is_archived = summary.review.status == pb::ReviewStatus::Archived;
                 let rev_style = review_status_style(summary.review.status, palette);
 
-                let audit_cell = if let Some(audit) = &summary.audit_summary {
-                    let st = audit_status_style(audit.status, palette);
-                    h_flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(tone_badge(st.label, st.into()))
-                        .when(audit.confirmed_count > 0, |el| {
-                            el.child(tone_badge(
-                                format!("{} confirmed", audit.confirmed_count),
-                                warn_tone,
-                            ))
+                let audit_status_cell = match &summary.audit_summary {
+                    Some(audit) => {
+                        let st = audit_status_style(audit.status, palette);
+                        tone_badge(st.label, st.into())
+                            .when(!use_two_line, |b| b.w(px(layout.audit_w)).justify_center())
+                            .into_any_element()
+                    }
+                    None => div()
+                        .when(!use_two_line, |d| {
+                            d.w(px(layout.audit_w)).flex().justify_center()
                         })
-                        .when(is_blocking_audit_status(audit.status), |el| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(Metrics::TYPE_DESC))
-                                    .text_color(palette.ai)
-                                    .child(format!(
-                                        "{}/{}",
-                                        audit.done_reviewers, audit.total_reviewers
-                                    )),
-                            )
-                        })
-                        .into_any_element()
-                } else {
-                    div()
                         .flex_shrink_0()
                         .text_size(px(Metrics::TYPE_DESC))
                         .text_color(palette.fg_subtle)
                         .child("No audit")
-                        .into_any_element()
+                        .into_any_element(),
                 };
+                let reviewer_progress_cell = summary
+                    .audit_summary
+                    .as_ref()
+                    .filter(|a| is_blocking_audit_status(a.status))
+                    .map(|a| format!("{}/{}", a.done_reviewers, a.total_reviewers));
+                let confirmed_count = summary
+                    .audit_summary
+                    .as_ref()
+                    .map_or(0, |a| a.confirmed_count);
 
-                rows.push(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .px(px(16.))
-                        .py(px(12.))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(220.))
-                                .gap(px(4.))
-                                .child(
-                                    h_flex()
+                let left_info = v_flex()
+                    .flex_1()
+                    .min_w(px(if use_two_line { 120.0 } else { 228.0 }))
+                    .overflow_hidden()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .items_center()
+                            .gap(px(8.))
+                            .child({
+                                let title = if summary.review.title.trim().is_empty() {
+                                    review_id.clone()
+                                } else {
+                                    summary.review.title.clone()
+                                };
+                                div()
+                                    .id(SharedString::from(format!("inbox-open-{review_id}")))
+                                    .debug_selector({
+                                        let id = review_id.clone();
+                                        move || format!("review-inbox-open-{id}")
+                                    })
+                                    .tab_index(0)
+                                    .role(gpui::Role::Link)
+                                    .aria_label(title.clone())
+                                    .rounded(px(Metrics::RADIUS_XS))
+                                    .flex_initial()
+                                    .min_w(px(80.))
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .text_size(px(Metrics::TYPE_BODY))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.fg)
+                                    .hover(move |s| s.text_color(palette.accent))
+                                    .focus_visible(move |s| {
+                                        s.text_color(palette.accent).underline().bg(palette.hover)
+                                    })
+                                    .on_any_mouse_down(|_, window, _| window.prevent_default())
+                                    .on_click({
+                                        let id = review_id.clone();
+                                        cx.listener(move |_, _, _, cx| {
+                                            cx.emit(ReviewsInboxEvent::OpenReview {
+                                                id: id.clone(),
+                                            });
+                                        })
+                                    })
+                                    .child(title)
+                            })
+                            .when(!summary.review.project.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .debug_selector({
+                                            let id = review_id.clone();
+                                            move || format!("review-inbox-project-{id}")
+                                        })
+                                        .flex_shrink_0()
+                                        .max_w(px(140.))
                                         .min_w_0()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "inbox-open-{review_id}"
-                                            )))
-                                            .link()
-                                            .small()
-                                            .label(summary.review.title.clone())
-                                            .on_click({
-                                                let id = review_id.clone();
-                                                cx.listener(move |_, _, _, cx| {
-                                                    cx.emit(ReviewsInboxEvent::OpenReview {
-                                                        id: id.clone(),
-                                                    });
-                                                })
-                                            }),
-                                        )
+                                        .overflow_hidden()
                                         .child(neutral_badge(
                                             summary.review.project.clone(),
                                             palette,
                                         )),
                                 )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(lucide_icon(
+                                IconName::GitBranch,
+                                px(ICON_MICRO),
+                                palette.fg_subtle,
+                            ))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(px(Metrics::TYPE_DESC))
+                                    .font_family(MONO_FONT)
+                                    .text_color(palette.fg_muted)
+                                    .truncate()
+                                    .child(format!(
+                                        "{} <- {}  r{}",
+                                        summary.review.branch,
+                                        summary.review.base_ref,
+                                        summary.review.current_revision
+                                    )),
+                            ),
+                    );
+
+                let files_id = review_id.clone();
+                let diff_stats = h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(Metrics::TYPE_DESC))
+                    .font_family(MONO_FONT)
+                    .child(
+                        div()
+                            .when(!use_two_line, |d| d.min_w(px(COL_DIFF_ADD_W)).text_right())
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(palette.ok)
+                            .child(format!("+{}", summary.added_lines)),
+                    )
+                    .child(
+                        div()
+                            .when(!use_two_line, |d| d.min_w(px(COL_DIFF_DEL_W)).text_right())
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(palette.danger)
+                            .child(format!("-{}", summary.deleted_lines)),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || format!("review-inbox-files-{files_id}"))
+                            .when(!use_two_line, |d| {
+                                d.min_w(px(COL_DIFF_FILES_W)).text_right()
+                            })
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(palette.fg_subtle)
+                            .child(format!("({}f)", summary.file_count)),
+                    );
+
+                let time_id = review_id.clone();
+                let time_el = div()
+                    .debug_selector(move || format!("review-inbox-time-{time_id}"))
+                    .when(!use_two_line, |d| d.min_w(px(COL_TIME_W)).text_right())
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_family(MONO_FONT)
+                    .text_size(px(Metrics::TYPE_DESC))
+                    .text_color(palette.fg_subtle)
+                    .child(relative_time_label(summary.review.updated_at, now));
+
+                let approve_slot = layout.show_approve.then(|| {
+                    div()
+                        .when(!use_two_line, |d| d.w(px(COL_APPROVE_BTN_W)))
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_end()
+                        .when(show_approve, |slot| {
+                            let id = review_id.clone();
+                            let view = view.clone();
+                            slot.child(action_button(
+                                ActionButtonSpec {
+                                    id: SharedString::from(format!("inbox-approve-{review_id}")),
+                                    label: Some("Approve".into()),
+                                    icon: Some(IconName::Check),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: busy,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.update_row_status(
+                                            id.clone(),
+                                            pb::ReviewStatus::Approved,
+                                            current_rev,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            ))
+                        })
+                });
+
+                let action_btn = if !is_archived {
+                    let id = review_id.clone();
+                    let view = view.clone();
+                    action_button(
+                        ActionButtonSpec {
+                            id: SharedString::from(format!("inbox-archive-{review_id}")),
+                            label: Some("Archive".into()),
+                            icon: Some(IconName::Archive),
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: busy,
+                            tooltip: None,
+                            palette,
+                        },
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.update_row_status(
+                                    id.clone(),
+                                    pb::ReviewStatus::Archived,
+                                    current_rev,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                } else {
+                    let id = review_id.clone();
+                    let view = view.clone();
+                    action_button(
+                        ActionButtonSpec {
+                            id: SharedString::from(format!("inbox-reopen-{review_id}")),
+                            label: Some("Reopen".into()),
+                            icon: Some(IconName::RotateCcw),
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: busy,
+                            tooltip: None,
+                            palette,
+                        },
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.update_row_status(
+                                    id.clone(),
+                                    pb::ReviewStatus::Open,
+                                    current_rev,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                };
+                let action_slot = div()
+                    .when(!use_two_line, |d| d.w(px(COL_ACTION_BTN_W)))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .child(action_btn);
+
+                let status_badge = tone_badge(rev_style.label, rev_style.into())
+                    .when(!use_two_line, |b| b.w(px(layout.status_w)).justify_center());
+                let open_comments_el = (layout.show_open_comments
+                    && (!use_two_line || summary.open_comment_count > 0))
+                    .then(|| {
+                        if summary.open_comment_count > 0 {
+                            tone_badge(format!("{} open", summary.open_comment_count), warn_tone)
+                                .when(!use_two_line, |b| {
+                                    b.w(px(COL_OPEN_COMMENTS_W)).justify_center()
+                                })
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w(px(COL_OPEN_COMMENTS_W))
+                                .flex_shrink_0()
+                                .into_any_element()
+                        }
+                    });
+                let progress_el = (layout.show_reviewer_progress
+                    && (!use_two_line || reviewer_progress_cell.is_some()))
+                .then(|| {
+                    div()
+                        .when(!use_two_line, |d| {
+                            d.min_w(px(COL_REVIEWER_PROGRESS_W)).text_right()
+                        })
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_family(MONO_FONT)
+                        .text_size(px(Metrics::TYPE_DESC))
+                        .text_color(palette.ai)
+                        .child(reviewer_progress_cell.unwrap_or_default())
+                });
+                let confirmed_el =
+                    (layout.show_confirmed && (!use_two_line || confirmed_count > 0)).then(|| {
+                        if confirmed_count > 0 {
+                            tone_badge(format!("{confirmed_count} confirmed"), warn_tone)
+                                .when(!use_two_line, |b| b.w(px(COL_CONFIRMED_W)).justify_center())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w(px(COL_CONFIRMED_W))
+                                .flex_shrink_0()
+                                .into_any_element()
+                        }
+                    });
+
+                let row_el = if use_two_line {
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .px(px(16.))
+                        .py(px(12.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(left_info)
                                 .child(
                                     h_flex()
-                                        .min_w_0()
+                                        .flex_shrink_0()
                                         .items_center()
-                                        .gap(px(6.))
-                                        .child(lucide_icon(
-                                            IconName::GitBranch,
-                                            px(ICON_MICRO),
-                                            palette.fg_subtle,
-                                        ))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .text_size(px(Metrics::TYPE_DESC))
-                                                .font_family(MONO_FONT)
-                                                .text_color(palette.fg_muted)
-                                                .truncate()
-                                                .child(format!(
-                                                    "{} <- {}  r{}",
-                                                    summary.review.branch,
-                                                    summary.review.base_ref,
-                                                    summary.review.current_revision
-                                                )),
-                                        ),
+                                        .gap(px(8.))
+                                        .when_some(approve_slot, |el, slot| el.child(slot))
+                                        .child(action_slot),
                                 ),
                         )
                         .child(
                             h_flex()
+                                .w_full()
                                 .min_w_0()
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(8.))
-                                .child(tone_badge(rev_style.label, rev_style.into()))
-                                .when(summary.open_comment_count > 0, |el| {
-                                    el.child(tone_badge(
-                                        format!("{} open", summary.open_comment_count),
-                                        warn_tone,
-                                    ))
-                                })
-                                .child(audit_cell)
-                                .child(
-                                    h_flex()
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .text_size(px(Metrics::TYPE_DESC))
-                                        .font_family(MONO_FONT)
-                                        .child(
-                                            div()
-                                                .text_color(palette.ok)
-                                                .child(format!("+{}", summary.added_lines)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(palette.danger)
-                                                .child(format!("-{}", summary.deleted_lines)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(palette.fg_subtle)
-                                                .child(format!("({}f)", summary.file_count)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .text_size(px(Metrics::TYPE_DESC))
-                                        .text_color(palette.fg_subtle)
-                                        .child(relative_time_label(summary.review.updated_at, now)),
-                                )
-                                .when(show_approve, |el| {
-                                    let id = review_id.clone();
-                                    let view = view.clone();
-                                    el.child(action_button(
-                                        ActionButtonSpec {
-                                            id: SharedString::from(format!(
-                                                "inbox-approve-{review_id}"
-                                            )),
-                                            label: Some("Approve".into()),
-                                            icon: Some(IconName::Check),
-                                            variant: ActionVariant::Secondary,
-                                            size: ActionSize::Row,
-                                            disabled: busy,
-                                            tooltip: None,
-                                            palette,
-                                        },
-                                        move |window, cx| {
-                                            view.update(cx, |this, cx| {
-                                                this.update_row_status(
-                                                    id.clone(),
-                                                    pb::ReviewStatus::Approved,
-                                                    current_rev,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ))
-                                })
-                                .when(!is_archived, |el| {
-                                    let id = review_id.clone();
-                                    let view = view.clone();
-                                    el.child(action_button(
-                                        ActionButtonSpec {
-                                            id: SharedString::from(format!(
-                                                "inbox-archive-{review_id}"
-                                            )),
-                                            label: Some("Archive".into()),
-                                            icon: Some(IconName::Archive),
-                                            variant: ActionVariant::Secondary,
-                                            size: ActionSize::Row,
-                                            disabled: busy,
-                                            tooltip: None,
-                                            palette,
-                                        },
-                                        move |window, cx| {
-                                            view.update(cx, |this, cx| {
-                                                this.update_row_status(
-                                                    id.clone(),
-                                                    pb::ReviewStatus::Archived,
-                                                    current_rev,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ))
-                                })
-                                .when(is_archived, |el| {
-                                    let id = review_id.clone();
-                                    let view = view.clone();
-                                    el.child(action_button(
-                                        ActionButtonSpec {
-                                            id: SharedString::from(format!(
-                                                "inbox-reopen-{review_id}"
-                                            )),
-                                            label: Some("Reopen".into()),
-                                            icon: Some(IconName::RotateCcw),
-                                            variant: ActionVariant::Secondary,
-                                            size: ActionSize::Row,
-                                            disabled: busy,
-                                            tooltip: None,
-                                            palette,
-                                        },
-                                        move |window, cx| {
-                                            view.update(cx, |this, cx| {
-                                                this.update_row_status(
-                                                    id.clone(),
-                                                    pb::ReviewStatus::Open,
-                                                    current_rev,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ))
-                                }),
+                                .child(status_badge)
+                                .when_some(open_comments_el, |el, c| el.child(c))
+                                .child(audit_status_cell)
+                                .when_some(progress_el, |el, p| el.child(p))
+                                .when_some(confirmed_el, |el, c| el.child(c))
+                                .child(diff_stats)
+                                .child(time_el),
                         )
-                        .into_any_element(),
-                );
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .px(px(16.))
+                        .py(px(12.))
+                        .child(left_info)
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(status_badge)
+                                .when_some(open_comments_el, |el, c| el.child(c))
+                                .child(audit_status_cell)
+                                .when_some(progress_el, |el, p| el.child(p))
+                                .when_some(confirmed_el, |el, c| el.child(c))
+                                .child(diff_stats)
+                                .child(time_el)
+                                .when_some(approve_slot, |el, slot| el.child(slot))
+                                .child(action_slot),
+                        )
+                        .into_any_element()
+                };
+                rows.push(row_el);
             }
             grouped_card(rows, palette)
         };
@@ -1055,16 +1251,200 @@ impl Render for ReviewsInboxView {
             .size_full()
             .min_w_0()
             .min_h_0()
+            .overflow_x_hidden()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .p(px(Metrics::PAGE_EDGE))
             .child(
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .max_w(px(1200.))
                     .gap(px(16.))
                     .child(header)
                     .child(body),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_and_project_reviews_support_multiple_selected_projects() {
+        let row = |id: &str, project: &str, updated_at: i64, nanos: i32| ReviewSummary {
+            review: crate::api::ReviewInfo {
+                id: id.to_string(),
+                project: project.to_string(),
+                updated_at: Some(updated_at),
+                updated_at_nanos: nanos,
+                status: pb::ReviewStatus::Open,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let merged = merge_review_pages(vec![
+            vec![
+                row("rev_a_old", "alpha", 20, 100),
+                row("rev_dup", "alpha", 20, 500),
+            ],
+            vec![
+                row("rev_dup", "alpha", 20, 500),
+                row("rev_z_new", "beta", 20, 900),
+                row("rev_a_tie", "beta", 20, 900),
+            ],
+        ]);
+        let merged_ids: Vec<String> = merged.iter().map(|r| r.review.id.clone()).collect();
+        assert_eq!(
+            merged_ids,
+            vec!["rev_a_tie", "rev_z_new", "rev_dup", "rev_a_old"]
+        );
+
+        // One non-empty page plus an empty page preserves backend order while removing duplicates.
+        let single = merge_review_pages(vec![
+            vec![
+                row("rev_first", "alpha", 10, 0),
+                row("rev_second", "alpha", 30, 0),
+                row("rev_first", "alpha", 10, 0),
+            ],
+            Vec::new(),
+        ]);
+        let single_ids: Vec<String> = single.iter().map(|r| r.review.id.clone()).collect();
+        assert_eq!(single_ids, vec!["rev_first", "rev_second"]);
+
+        let ws = WorkspaceState {
+            has_snapshot: true,
+            reviews: vec![
+                row("rev_1", "krakozhia", 1, 0),
+                row("rev_2", "rapira", 2, 0),
+                row("rev_3", "infra", 3, 0),
+            ],
+            ..Default::default()
+        };
+        let multi: BTreeSet<String> = ["krakozhia", "rapira"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let projected_ids: Vec<String> =
+            project_workspace_reviews(&ws, InboxStatusFilter::Active, &multi)
+                .into_iter()
+                .map(|r| r.review.id)
+                .collect();
+        assert_eq!(projected_ids, vec!["rev_1", "rev_2"]);
+    }
+
+    #[test]
+    fn review_inbox_column_layout_table() {
+        use crate::api::{ReviewAuditSummary, ReviewInfo};
+
+        let make_row =
+            |status: pb::ReviewStatus,
+             open_comments: i32,
+             audit: Option<(pb::AuditStatus, i32)>| ReviewSummary {
+                review: ReviewInfo {
+                    status,
+                    ..Default::default()
+                },
+                open_comment_count: open_comments,
+                audit_summary: audit.map(|(audit_status, confirmed_count)| ReviewAuditSummary {
+                    status: audit_status,
+                    confirmed_count,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+        struct LayoutCase {
+            name: &'static str,
+            rows: Vec<ReviewSummary>,
+            expected: ReviewInboxColumnLayout,
+        }
+
+        let cases = [
+            LayoutCase {
+                name: "archived compact rows keep compact widths",
+                rows: vec![
+                    make_row(
+                        pb::ReviewStatus::Archived,
+                        0,
+                        Some((pb::AuditStatus::Cancelled, 0)),
+                    ),
+                    make_row(
+                        pb::ReviewStatus::Archived,
+                        0,
+                        Some((pb::AuditStatus::Completed, 0)),
+                    ),
+                ],
+                expected: ReviewInboxColumnLayout {
+                    status_w: COL_STATUS_COMPACT_W,
+                    show_open_comments: false,
+                    audit_w: COL_AUDIT_COMPACT_W,
+                    show_reviewer_progress: false,
+                    show_confirmed: false,
+                    show_approve: false,
+                },
+            },
+            LayoutCase {
+                name: "changes requested widens status column and permits approve when clear",
+                rows: vec![make_row(pb::ReviewStatus::ChangesRequested, 0, None)],
+                expected: ReviewInboxColumnLayout {
+                    status_w: COL_STATUS_WIDE_W,
+                    show_open_comments: false,
+                    audit_w: COL_AUDIT_COMPACT_W,
+                    show_reviewer_progress: false,
+                    show_confirmed: false,
+                    show_approve: true,
+                },
+            },
+            LayoutCase {
+                name: "blocking audit enables wide audit and progress columns",
+                rows: vec![make_row(
+                    pb::ReviewStatus::Open,
+                    0,
+                    Some((pb::AuditStatus::AwaitingTriage, 0)),
+                )],
+                expected: ReviewInboxColumnLayout {
+                    status_w: COL_STATUS_COMPACT_W,
+                    show_open_comments: false,
+                    audit_w: COL_AUDIT_WIDE_W,
+                    show_reviewer_progress: true,
+                    show_confirmed: false,
+                    show_approve: false,
+                },
+            },
+            LayoutCase {
+                name: "open comments confirmed findings and approvable row enable optional columns",
+                rows: vec![
+                    make_row(
+                        pb::ReviewStatus::Open,
+                        2,
+                        Some((pb::AuditStatus::Completed, 5)),
+                    ),
+                    make_row(
+                        pb::ReviewStatus::Open,
+                        0,
+                        Some((pb::AuditStatus::Completed, 0)),
+                    ),
+                ],
+                expected: ReviewInboxColumnLayout {
+                    status_w: COL_STATUS_COMPACT_W,
+                    show_open_comments: true,
+                    audit_w: COL_AUDIT_COMPACT_W,
+                    show_reviewer_progress: false,
+                    show_confirmed: true,
+                    show_approve: true,
+                },
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                ReviewInboxColumnLayout::from_summaries(&case.rows),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
     }
 }

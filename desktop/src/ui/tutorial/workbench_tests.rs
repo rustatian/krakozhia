@@ -25,7 +25,10 @@ use crate::theme::{ThemePreference, apply_theme, register_bundled_fonts};
 use crate::ui::code_diff::{DiffLineRange, DiffSide};
 use crate::ui::{AppShell, NextTutorialStep, PrevTutorialStep, bind_keys};
 
-use super::detail::{ExplorerKey, StepFileCacheKey, WatchStreamState};
+use super::detail::{
+    ExplorerKey, StepFileCacheKey, TutorialDiffCheckpointTarget, TutorialResizeTarget,
+    WatchStreamState,
+};
 use super::{
     TutorialCodeMode, TutorialSelection, TutorialStatusFilter, TutorialsInboxEvent,
     tutorial_notification_tag,
@@ -64,6 +67,11 @@ struct ArchiveCall {
     step_index: Option<i32>,
 }
 
+struct HeldStepFilesFetch {
+    step_index: i32,
+    gate: tokio::sync::oneshot::Receiver<()>,
+}
+
 struct MockState {
     workspace_snapshot: pb::WorkspaceSnapshot,
     workspace_subscribers: Vec<mpsc::UnboundedSender<Result<pb::WatchWorkspaceResponse, Status>>>,
@@ -82,6 +90,8 @@ struct MockState {
     cancel_calls: Vec<String>,
     archive_calls: Vec<ArchiveCall>,
     archive_chunks: Vec<Vec<u8>>,
+    hold_step_files: Option<HeldStepFilesFetch>,
+    in_flight_held_step_files: usize,
 }
 
 fn make_tut1_detail(now_ts: prost_types::Timestamp) -> pb::GetTutorialResponse {
@@ -810,6 +820,8 @@ impl MockState {
                 b"\x1f\x8b\x08\x00archive-part-1-".to_vec(),
                 b"archive-part-2-payload".to_vec(),
             ],
+            hold_step_files: None,
+            in_flight_held_step_files: 0,
         }
     }
 }
@@ -1033,16 +1045,34 @@ impl TutorialService for MockTutorial {
     ) -> Result<Response<pb::GetTutorialStepFilesResponse>, Status> {
         require_bearer(&request)?;
         let req = request.into_inner();
-        let mut guard = self.state.lock().expect("lock state");
-        guard.step_files_calls.push(StepFilesCall {
-            tutorial_id: req.tutorial_id.clone(),
-            step_index: req.step_index,
-        });
-        let key = StepFileCacheKey {
-            tutorial_id: req.tutorial_id.clone(),
-            step_index: req.step_index,
+        let (hold, files) = {
+            let mut guard = self.state.lock().expect("lock state");
+            guard.step_files_calls.push(StepFilesCall {
+                tutorial_id: req.tutorial_id.clone(),
+                step_index: req.step_index,
+            });
+            let key = StepFileCacheKey {
+                tutorial_id: req.tutorial_id.clone(),
+                step_index: req.step_index,
+            };
+            let files = guard.step_files.get(&key).cloned().unwrap_or_default();
+            let hold = if guard
+                .hold_step_files
+                .as_ref()
+                .is_some_and(|h| h.step_index == req.step_index)
+            {
+                guard.in_flight_held_step_files += 1;
+                guard.hold_step_files.take().map(|h| h.gate)
+            } else {
+                None
+            };
+            (hold, files)
         };
-        let files = guard.step_files.get(&key).cloned().unwrap_or_default();
+        if let Some(rx) = hold {
+            let _ = rx.await;
+            let mut guard = self.state.lock().expect("lock state");
+            guard.in_flight_held_step_files = guard.in_flight_held_step_files.saturating_sub(1);
+        }
         Ok(Response::new(pb::GetTutorialStepFilesResponse {
             tutorial_id: req.tutorial_id,
             step_index: req.step_index,
@@ -1571,9 +1601,9 @@ fn tutorial_workbench_inbox_live_projection_filters_fallback_and_open(cx: &mut T
     );
 
     // Project filter on Active projects locally from WorkspaceStore with zero extra RPCs.
-    visual_cx.update(|window, cx| {
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox.set_project_filter_with_input("krakozhia".to_string(), window, cx);
+            inbox.set_project_filter("krakozhia".to_string(), cx);
         });
     });
     assert_eq!(
@@ -1584,9 +1614,9 @@ fn tutorial_workbench_inbox_live_projection_filters_fallback_and_open(cx: &mut T
         h.server.state.lock().expect("lock").list_requests.len(),
         initial_list_calls
     );
-    visual_cx.update(|window, cx| {
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox.clear_project_filter(window, cx);
+            inbox.clear_project_filter(cx);
         });
     });
 
@@ -1641,9 +1671,9 @@ fn tutorial_workbench_inbox_live_projection_filters_fallback_and_open(cx: &mut T
         .expect("all request recorded");
     assert!(all_req.all_statuses);
 
-    visual_cx.update(|window, cx| {
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox.set_project_filter_with_input("infra".to_string(), window, cx);
+            inbox.set_project_filter("infra".to_string(), cx);
         });
     });
     pump_until(visual_cx, "project filter narrowed All view", || {
@@ -1651,6 +1681,16 @@ fn tutorial_workbench_inbox_live_projection_filters_fallback_and_open(cx: &mut T
             !inbox.loading
                 && inbox.tutorials.len() == 1
                 && inbox.tutorials[0].tutorial.id == "tut_2"
+        })
+    });
+
+    // Adding a second project tag queries both projects and merges results cleanly.
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        inbox.add_project_filter("krakozhia".to_string(), cx);
+    });
+    pump_until(visual_cx, "multi-project filter merged All results", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            !inbox.loading && inbox.selected_projects.len() == 2 && inbox.tutorials.len() == 3
         })
     });
 
@@ -1965,7 +2005,8 @@ fn tutorial_workbench_step_lazy_lru_modes_build_mode_visuals_and_completion(
                 1,
                 cx,
             );
-            tut.toggle_checks_drawer(window.viewport_size().width, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.toggle_checks_drawer(window, cx);
             tut.toggle_step_completed(1, true, window, cx);
         });
     });
@@ -2530,8 +2571,13 @@ fn tutorial_workbench_generating_to_ready_and_steps_replaced_live_refresh(cx: &m
     pump_until(visual_cx, "tut_2 step 1 Diff loaded with 1 hunk", || {
         visual_cx.read_entity(&tut_entity, |tut, cx| {
             tut.cached_step_files(1).is_some()
-                && tut.current_diff_hunk_count == 1
-                && !tut.diff_state.read(cx).files().is_empty()
+                && tut
+                    .diff_state
+                    .read(cx)
+                    .files()
+                    .first()
+                    .map(|f| f.additions())
+                    == Some(3)
         })
     });
     draw_frames(visual_cx, 2);
@@ -2633,14 +2679,2224 @@ fn tutorial_workbench_generating_to_ready_and_steps_replaced_live_refresh(cx: &m
                 .filter(|c| c.tutorial_id == "tut_2" && c.step_index == 1)
                 .count();
             calls_now > calls_before_steps
-                && visual_cx.read_entity(&tut_entity, |tut, _| {
+                && visual_cx.read_entity(&tut_entity, |tut, cx| {
                     tut.cached_step_files(1).is_some_and(|files| {
                         files
                             .iter()
                             .any(|f| f.after_content.contains("updated step content"))
-                    }) && tut.current_diff_hunk_count == 2
+                    }) && tut
+                        .diff_state
+                        .read(cx)
+                        .files()
+                        .first()
+                        .map(|f| f.additions())
+                        == Some(5)
                 })
         },
     );
     draw_frames(visual_cx, 2);
+}
+
+#[gpui::test]
+async fn tutorial_overview_code_jump_back_restores_selection_and_scroll(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 detail loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    let mut big_md = String::new();
+    for i in 1..=20 {
+        big_md.push_str(&format!(
+            "## Tutorial Section {i}\n\nExplanation paragraph {i} covering live updates and step navigation.\n\n"
+        ));
+    }
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            if let Some(d) = tut.detail.as_mut() {
+                d.tutorial.overview_md = big_md;
+            }
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 3);
+
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.overview_scroll_handle
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(-120.)));
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let saved_y =
+        visual_cx.read_entity(&tut_entity, |tut, _| tut.overview_scroll_handle.offset().y);
+    assert!(
+        saved_y < gpui::px(0.),
+        "tutorial overview should start scrolled: {saved_y:?}"
+    );
+
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.jump_to_file_and_line("src/tut.rs", 4, None, None, window, cx);
+        });
+    });
+    pump_until(visual_cx, "jumped to step 1 file", || {
+        visual_cx.read_entity(&tut_entity, |tut, _| {
+            tut.selection() == TutorialSelection::Step(1) && tut.can_go_back()
+        })
+    });
+    draw_frames(visual_cx, 2);
+
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_back(window, cx));
+    });
+    draw_frames(visual_cx, 3);
+
+    visual_cx.read_entity(&h.shell, |shell, cx| {
+        assert_eq!(
+            shell.route(),
+            &AppRoute::TutorialDetail {
+                id: "tut_1".to_string(),
+            }
+        );
+        let tut = tut_entity.read(cx);
+        assert_eq!(tut.selection(), TutorialSelection::Overview);
+        assert_eq!(
+            tut.overview_scroll_handle.offset().y,
+            saved_y,
+            "returning to tutorial Overview must restore scroll offset"
+        );
+        assert!(tut.can_go_forward());
+    });
+
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_forward(window, cx));
+    });
+    draw_frames(visual_cx, 2);
+
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(tut.selection(), TutorialSelection::Step(1));
+        assert_eq!(tut.selected_file_path.as_deref(), Some("src/tut.rs"));
+    });
+}
+
+#[gpui::test]
+async fn tutorial_jump_checkpoint_restores_file_filter(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.file_filter_input
+                .update(cx, |input, cx| input.set_value("tut", window, cx));
+            tut.open_section_in_mode(TutorialCodeMode::Full, "src/tut.rs", 1, window, cx);
+            tut.file_filter_input
+                .update(cx, |input, cx| input.set_value("other", window, cx));
+            assert!(tut.go_back(window, cx));
+        });
+    });
+    draw_frames(visual_cx, 1);
+
+    visual_cx.read_entity(&tut_entity, |tut, cx| {
+        assert_eq!(tut.code_mode(), TutorialCodeMode::Diff);
+        assert_eq!(tut.file_filter_input.read(cx).value(), "tut");
+    });
+}
+
+#[gpui::test]
+async fn tutorial_step_drafts_preserve_per_step_text_and_guard_unsent_drafts(
+    cx: &mut TestAppContext,
+) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.step_composer.update(cx, |input, cx| {
+                input.set_value("question for step 1", window, cx);
+            });
+            tut.select_step(2, window, cx);
+            assert_eq!(tut.step_composer.read(cx).value(), "");
+            assert!(tut.has_unsent_drafts(cx));
+            tut.step_composer.update(cx, |input, cx| {
+                input.set_value("question for step 2", window, cx);
+            });
+            tut.select_step(1, window, cx);
+            assert_eq!(tut.step_composer.read(cx).value(), "question for step 1");
+            tut.select_step(2, window, cx);
+            assert_eq!(tut.step_composer.read(cx).value(), "question for step 2");
+
+            let mut detail_without_step_2 = tut.detail.clone().expect("detail loaded");
+            detail_without_step_2.steps.retain(|s| s.step_index != 2);
+            tut.apply_loaded_detail(detail_without_step_2, window, cx);
+            assert_eq!(tut.selection(), TutorialSelection::Overview);
+            assert_eq!(tut.step_composer.read(cx).value(), "");
+        });
+    });
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.step_composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            assert!(!tut.has_unsent_drafts(cx));
+        });
+    });
+}
+
+#[gpui::test]
+async fn tutorial_narrow_viewport_clamps_side_panes_to_preserve_center_width(
+    cx: &mut TestAppContext,
+) {
+    use super::detail::{
+        CURRICULUM_RAIL_MAX_W, TUTORIAL_CHECKS_DRAWER_W, TUTORIAL_FILES_PANE_MAX_W,
+        TUTORIAL_MIN_CENTER_CODE_W,
+    };
+    use crate::ui::kit::Metrics;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.curriculum_rail_width = CURRICULUM_RAIL_MAX_W;
+            tut.files_pane_width = TUTORIAL_FILES_PANE_MAX_W;
+            tut.checks_drawer_open = true;
+            tut.set_sidebar_collapsed(false, cx);
+            cx.notify();
+        });
+    });
+
+    // At 1000px expanded sidebar (budget 790px), files and rail hide temporarily while Checks stays visible.
+    visual_cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(720.)));
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let tut = tut_entity.read(cx);
+        let layout = tut.effective_pane_layout(window);
+        assert!(tut.files_pane_open && tut.curriculum_rail_open);
+        assert_eq!(layout.files_pane, None);
+        assert_eq!(layout.curriculum_rail, None);
+        assert!(layout.show_checks_drawer);
+        let center_w = tut.content_pane_budget(window) - TUTORIAL_CHECKS_DRAWER_W;
+        assert!(
+            center_w >= TUTORIAL_MIN_CENTER_CODE_W,
+            "center code width must stay >= 320px at 1000px, got {center_w}"
+        );
+    });
+
+    // Collapsing the sidebar at 1000px expands budget to 938px so the curriculum rail reappears at 318px.
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(true, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let tut = tut_entity.read(cx);
+        let layout = tut.effective_pane_layout(window);
+        assert_eq!(layout.files_pane, None);
+        assert_eq!(layout.curriculum_rail, Some(318.0));
+        assert!(layout.show_checks_drawer);
+    });
+
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(false, cx);
+            tut.checks_drawer_open = false;
+            cx.notify();
+        });
+    });
+    visual_cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(720.)));
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let tut = tut_entity.read(cx);
+        let layout = tut.effective_pane_layout(window);
+        let rail_w = layout.curriculum_rail.expect("rail visible at 1200px");
+        let files_w = layout.files_pane.expect("files visible at 1200px");
+        let expected_budget = 1200.0 - Metrics::SIDEBAR_W - Metrics::PANEL_INSET - 2.0;
+        assert!(rail_w + files_w <= expected_budget - TUTORIAL_MIN_CENTER_CODE_W + 0.1);
+        assert!(files_w < TUTORIAL_FILES_PANE_MAX_W);
+        assert!(expected_budget - rail_w - files_w >= TUTORIAL_MIN_CENTER_CODE_W);
+    });
+}
+
+#[gpui::test]
+async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, point, px, size};
+
+    use super::detail::{CURRICULUM_RAIL_MIN_W, TUTORIAL_FILES_PANE_MAX_W};
+    use crate::ui::kit::Metrics;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    // #769: Narrowing and widening the curriculum rail while files pane was clamped has no ratchet.
+    visual_cx.simulate_resize(size(px(1200.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.set_sidebar_collapsed(false, cx);
+            tut.checks_drawer_open = false;
+            tut.curriculum_rail_width = 300.0;
+            tut.files_pane_width = TUTORIAL_FILES_PANE_MAX_W;
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let initial_rail = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("rail visible")
+    });
+    let start_x = px(Metrics::SIDEBAR_W + initial_rail);
+    let drag_y = px(300.);
+    visual_cx.simulate_mouse_down(point(start_x, drag_y), MouseButton::Left, Modifiers::none());
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(
+            tut.resizing_pane.map(|r| r.target),
+            Some(super::detail::TutorialResizeTarget::CurriculumRail)
+        );
+    });
+    visual_cx.simulate_mouse_move(
+        point(px(Metrics::SIDEBAR_W + CURRICULUM_RAIL_MIN_W), drag_y),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.curriculum_rail_width < initial_rail);
+        assert_eq!(
+            tut.last_resized_pane,
+            Some(super::detail::TutorialResizeTarget::CurriculumRail)
+        );
+        assert_eq!(tut.files_pane_width, TUTORIAL_FILES_PANE_MAX_W);
+    });
+    visual_cx.simulate_mouse_move(
+        point(start_x, drag_y),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(point(start_x, drag_y), MouseButton::Left, Modifiers::none());
+    draw_frames(visual_cx, 2);
+    let final_rail = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("rail visible")
+    });
+    assert!(
+        (final_rail - initial_rail).abs() <= 1.5,
+        "rail must drag back to {initial_rail} without ratcheting, got {final_rail}"
+    );
+    // #816: Dragging CurriculumRail must not mutate stored files_pane_width.
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.resizing_pane.is_none());
+        assert_eq!(tut.files_pane_width, TUTORIAL_FILES_PANE_MAX_W);
+    });
+
+    // #787: Dragging FilesPane preserves curriculum_rail_width, and non-dragging move clears drag without overwriting.
+    let (rail_after_first, files_w) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail"),
+            layout.files_pane.expect("files"),
+        )
+    });
+    let rail_before_files_drag =
+        visual_cx.read_entity(&tut_entity, |tut, _| tut.curriculum_rail_width);
+    let files_handle_x = px(Metrics::SIDEBAR_W + rail_after_first + files_w);
+    visual_cx.simulate_mouse_down(
+        point(files_handle_x, drag_y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(
+            tut.resizing_pane.map(|r| r.target),
+            Some(super::detail::TutorialResizeTarget::FilesPane)
+        );
+    });
+    visual_cx.simulate_mouse_move(
+        point(files_handle_x - px(40.), drag_y),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.files_pane_width < files_w);
+        assert_eq!(
+            tut.last_resized_pane,
+            Some(super::detail::TutorialResizeTarget::FilesPane)
+        );
+        assert_eq!(tut.curriculum_rail_width, rail_before_files_drag);
+    });
+    visual_cx.simulate_mouse_up(
+        point(files_handle_x - px(40.), drag_y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.resizing_pane.is_none());
+        assert_eq!(
+            tut.curriculum_rail_width, rail_before_files_drag,
+            "dragging FilesPane must not mutate stored curriculum_rail_width"
+        );
+    });
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.files_pane_width = TUTORIAL_FILES_PANE_MAX_W;
+            tut.resizing_pane = Some(super::detail::TutorialPaneResize {
+                target: super::detail::TutorialResizeTarget::FilesPane,
+                drag: crate::ui::kit::PaneResizeDrag {
+                    start_x: px(400.),
+                    start_width: 220.0,
+                },
+                locked_rail: None,
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+    draw_frames(visual_cx, 1);
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.resizing_pane.is_none());
+        assert_eq!(tut.files_pane_width, TUTORIAL_FILES_PANE_MAX_W);
+    });
+
+    // #731: After switching steps, empty filtered_paths must still update tree_state and last_tree_paths.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.file_filter_input.update(cx, |input, cx| {
+                input.set_value("nonexistent-file", window, cx)
+            });
+            tut.select_step(2, window, cx);
+            assert_eq!(tut.last_tree_paths.as_deref(), Some(&[][..]));
+            let tree = tut.tree_state.read(cx);
+            assert!(tree.entry(0).is_none());
+            assert!(tree.selected_item().is_none());
+        });
+    });
+
+    // #767: reset_for_connection preserves all 5 composers when clear_drafts=false, clears all 5 when true.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.file_filter_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            tut.select_step(1, window, cx);
+            tut.overview_composer
+                .update(cx, |i, cx| i.set_value("ov draft", window, cx));
+            tut.step_composer
+                .update(cx, |i, cx| i.set_value("step draft", window, cx));
+            tut.step_drafts.insert(2, "step 2 draft".to_string());
+            let range = DiffLineRange::new(
+                gpui::SharedString::from("src/tut.rs"),
+                DiffSide::Modified,
+                4,
+                4,
+            );
+            tut.open_inline_composer(1, &range, "step-1-sec-stream".to_string(), 2, 6, window, cx);
+            if let Some(inline) = &tut.inline_composer {
+                inline
+                    .input
+                    .update(cx, |i, cx| i.set_value("inline draft", window, cx));
+            }
+            tut.open_reply_composer(301, "tut-qa-step".to_string(), window, cx);
+            if let Some(entry) = tut.reply_composers.get(&301) {
+                entry
+                    .input
+                    .update(cx, |i, cx| i.set_value("reply draft", window, cx));
+            }
+            tut.reset_for_connection(false, false, window, cx);
+            assert_eq!(tut.overview_composer.read(cx).value(), "ov draft");
+            assert_eq!(tut.step_composer.read(cx).value(), "step draft");
+            assert_eq!(
+                tut.step_drafts.get(&2).map(String::as_str),
+                Some("step 2 draft")
+            );
+            assert!(tut.inline_composer.is_some());
+            assert!(tut.reply_composers.contains_key(&301));
+
+            tut.reset_for_connection(false, true, window, cx);
+            assert!(tut.overview_composer.read(cx).value().is_empty());
+            assert!(tut.step_composer.read(cx).value().is_empty());
+            assert!(tut.step_drafts.is_empty());
+            assert!(tut.inline_composer.is_none());
+            assert!(tut.reply_composers.is_empty());
+        });
+    });
+
+    // #770: Deleted-step fallback clears inline_composer and step diff/tree state.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.reset_for_connection(true, false, window, cx);
+        });
+    });
+    pump_until(visual_cx, "tut_1 reloaded", || {
+        visual_cx.read_entity(&tut_entity, |tut, _| tut.detail.is_some())
+    });
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            let range = DiffLineRange::new(
+                gpui::SharedString::from("src/tut.rs"),
+                DiffSide::Modified,
+                4,
+                4,
+            );
+            tut.open_inline_composer(1, &range, "step-1-sec-stream".to_string(), 2, 6, window, cx);
+            tut.selected_file_path = Some("src/tut.rs".to_string());
+            tut.last_diff_signature = Some("sig".to_string());
+            tut.last_tree_paths = Some(vec!["src/tut.rs".to_string()]);
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::ScrollOffset(
+                gpui::ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(0.),
+                },
+            ));
+            let mut reduced = tut.detail.clone().expect("detail");
+            reduced.steps.retain(|s| s.step_index != 1);
+            tut.apply_loaded_detail(reduced, window, cx);
+            assert_eq!(tut.selection, TutorialSelection::Overview);
+            assert!(tut.inline_composer.is_none());
+            assert!(tut.selected_file_path.is_none());
+            assert!(tut.last_diff_signature.is_none());
+            assert!(tut.last_tree_paths.is_none());
+            assert!(tut.pending_diff_target.is_none());
+        });
+    });
+}
+
+#[gpui::test]
+async fn rev5_tutorial_pane_toggles_anchor_restore_disconnect_and_dialog_focus(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Focusable as _, px, size};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    // #788 / #815: At 900px with sidebar open, toggling files_pane closes curriculum_rail to fit budget.
+    visual_cx.simulate_resize(size(px(900.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_open = true;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = false;
+            let layout = tut.effective_pane_layout(window);
+            assert!(layout.files_pane.is_none());
+            assert!(layout.curriculum_rail.is_some());
+            tut.toggle_files_pane(window, cx);
+            let layout_after = tut.effective_pane_layout(window);
+            assert!(layout_after.files_pane.is_some());
+            assert!(layout_after.curriculum_rail.is_none());
+        });
+    });
+
+    // #810: History checkpoint restores exact DiffRowAnchor across fold collapse.
+    visual_cx.simulate_resize(size(px(1200.), px(720.)));
+    let before_lines: Vec<String> = (1..=40).map(|i| format!("let line_{i} = {i};")).collect();
+    let mut after_lines = before_lines.clone();
+    after_lines[0] = "let line_1 = 999;".to_string();
+    after_lines[39] = "let line_40 = 888;".to_string();
+    let long_file = crate::api::TutorialFile {
+        id: 1001,
+        tutorial_id: "tut_1".to_string(),
+        step_index: 1,
+        path: "src/tut.rs".to_string(),
+        change_type: crate::pb::FileChangeType::Modified,
+        language: "rust".to_string(),
+        added_lines: 2,
+        deleted_lines: 2,
+        before_content: before_lines.join("\n") + "\n",
+        after_content: after_lines.join("\n") + "\n",
+        unified_diff: String::new(),
+    };
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.step_files_cache.insert(
+                StepFileCacheKey {
+                    tutorial_id: "tut_1".to_string(),
+                    step_index: 1,
+                },
+                vec![long_file],
+            );
+            tut.selected_file_path = Some("src/tut.rs".to_string());
+            tut.last_diff_signature = None;
+            tut.show_full_context = true;
+            tut.sync_step_views(window, cx);
+            tut.diff_state.update(cx, |diff, cx| {
+                diff.restore_top_anchor(
+                    &crate::ui::code_diff::DiffTopAnchor {
+                        anchor: crate::ui::code_diff::DiffRowAnchor::Line(
+                            crate::ui::code_diff::DiffLinePosition::new(
+                                "src/tut.rs",
+                                DiffSide::Modified,
+                                20,
+                            ),
+                        ),
+                        offset_in_item: px(0.),
+                        mode: crate::ui::code_diff::DiffMode::Unified,
+                    },
+                    true,
+                    cx,
+                );
+            });
+            tut.select_step(2, window, cx);
+            tut.show_full_context = false;
+            assert!(tut.go_back(window, cx));
+            assert!(!tut.show_full_context);
+            let restored = tut
+                .diff_state
+                .read(cx)
+                .top_visible_anchor()
+                .expect("restored anchor");
+            assert_eq!(
+                restored.anchor,
+                crate::ui::code_diff::DiffRowAnchor::Line(
+                    crate::ui::code_diff::DiffLinePosition::new(
+                        "src/tut.rs",
+                        DiffSide::Modified,
+                        20,
+                    )
+                )
+            );
+        });
+    });
+
+    // #802: disconnect_for_connection and reset_for_connection clear pending scroll anchors.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            let pos =
+                crate::ui::code_diff::DiffLinePosition::new("src/tut.rs", DiffSide::Modified, 5);
+            let anchor = crate::ui::code_diff::DiffTopAnchor {
+                anchor: crate::ui::code_diff::DiffRowAnchor::Line(pos.clone()),
+                offset_in_item: px(0.),
+                mode: crate::ui::code_diff::DiffMode::Unified,
+            };
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos));
+            tut.disconnect_for_connection(cx);
+            assert!(tut.pending_diff_target.is_none());
+
+            // #913: reset_for_connection resets overview and guided scroll handles.
+            tut.overview_scroll_handle
+                .set_offset(gpui::point(px(0.), px(-45.)));
+            tut.guided_scroll_handle
+                .set_offset(gpui::point(px(0.), px(-30.)));
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::TopAnchor(anchor));
+            tut.reset_for_connection(false, false, window, cx);
+            assert!(tut.pending_diff_target.is_none());
+            assert_eq!(
+                tut.overview_scroll_handle.offset(),
+                gpui::point(px(0.), px(0.))
+            );
+            assert_eq!(
+                tut.guided_scroll_handle.offset(),
+                gpui::point(px(0.), px(0.))
+            );
+        });
+    });
+
+    // #814: Confirming cross-step history dialog restores focus to TutorialDetailView.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.reset_for_connection(true, false, window, cx);
+        });
+    });
+    pump_until(visual_cx, "tut_1 reloaded for #814", || {
+        visual_cx.read_entity(&tut_entity, |tut, _| tut.detail.is_some())
+    });
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.select_step(2, window, cx);
+            let range = DiffLineRange::new(
+                gpui::SharedString::from("src/step2.rs"),
+                DiffSide::Modified,
+                1,
+                1,
+            );
+            tut.open_inline_composer(2, &range, "sec".to_string(), 1, 2, window, cx);
+            tut.inline_composer
+                .as_ref()
+                .expect("inline composer")
+                .input
+                .update(cx, |ta, cx| ta.set_value("unsent tut draft", window, cx));
+            assert!(tut.go_back(window, cx));
+            assert!(window.has_active_dialog(cx));
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        window.dispatch_action(
+            Box::new(gpui_component::dialog::Confirm { secondary: false }),
+            cx,
+        );
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let focused = tut_entity.read(cx).focus_handle(cx).is_focused(window);
+        assert!(
+            focused,
+            "confirming tutorial history dialog must restore focus to TutorialDetailView"
+        );
+    });
+}
+
+#[gpui::test]
+async fn rev6_tutorial_inbox_badges_pending_clears_reset_priority_and_hidden_drag_abort(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, point, px, size};
+
+    use super::detail::{
+        CURRICULUM_RAIL_DEFAULT_W, TUTORIAL_FILES_PANE_DEFAULT_W, TutorialPaneResize,
+        TutorialResizeTarget,
+    };
+    use crate::ui::code_diff::{DiffLinePosition, DiffRowAnchor, DiffTopAnchor};
+    use crate::ui::kit::{Metrics, PaneResizeDrag};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    // #836 / #855: Long badges keep title >= 80px and project <= 140.5px at 900px; short title keeps badge adjacent at 1280px.
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.tutorials_inbox.clone());
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Tutorials, window, cx);
+        });
+    });
+    pump_until(visual_cx, "tutorial inbox loaded initial rows", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            !inbox.tutorials.is_empty() && !inbox.loading
+        })
+    });
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        let mut long_row = inbox.tutorials[0].clone();
+        long_row.tutorial.id = "tut_long_badges".to_string();
+        long_row.tutorial.title =
+            "Tutorial title must stay readable beside long badges".to_string();
+        long_row.tutorial.project =
+            "very-long-project-slug-name-for-tutorial-badge-truncation".to_string();
+        long_row.tutorial.language = "typescript-react-extended".to_string();
+
+        let mut short_row = inbox.tutorials[0].clone();
+        short_row.tutorial.id = "tut_short_badges".to_string();
+        short_row.tutorial.title = "Short".to_string();
+        short_row.tutorial.project = "krakozhia".to_string();
+        short_row.tutorial.language = "rust".to_string();
+
+        inbox.tutorials = vec![long_row, short_row];
+        cx.notify();
+    });
+    visual_cx.simulate_resize(size(px(900.), px(640.)));
+    draw_frames(visual_cx, 3);
+    let long_title_b = visual_cx
+        .debug_bounds("tutorial-inbox-open-tut_long_badges")
+        .expect("long tutorial title bounds");
+    let long_proj_b = visual_cx
+        .debug_bounds("tutorial-inbox-project-tut_long_badges")
+        .expect("long tutorial project badge bounds");
+    assert!(
+        f32::from(long_title_b.size.width) >= 80.0,
+        "long badges must not collapse tutorial title below 80px, got {:?}",
+        long_title_b.size.width
+    );
+    assert!(
+        f32::from(long_proj_b.size.width) <= 140.5,
+        "tutorial project badge must cap at 140px, got {:?}",
+        long_proj_b.size.width
+    );
+    assert!(
+        long_title_b.origin.x + long_title_b.size.width <= long_proj_b.origin.x + px(0.5),
+        "tutorial title and project badge must not overlap"
+    );
+
+    visual_cx.simulate_resize(size(px(1280.), px(720.)));
+    draw_frames(visual_cx, 3);
+    let short_title_b = visual_cx
+        .debug_bounds("tutorial-inbox-open-tut_short_badges")
+        .expect("short tutorial title bounds");
+    let short_proj_b = visual_cx
+        .debug_bounds("tutorial-inbox-project-tut_short_badges")
+        .expect("short tutorial project badge bounds");
+    let gap =
+        f32::from(short_proj_b.origin.x - (short_title_b.origin.x + short_title_b.size.width));
+    assert!(
+        (0.0..=16.0).contains(&gap),
+        "short tutorial title must keep project badge adjacent within 16px, got {gap}"
+    );
+
+    // Navigate to TutorialDetail for #835, #844, #845.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded for rev6", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    // #835: Navigation helpers clear stale pending_diff_restore_anchor (and line when line <= 0).
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            let pos = DiffLinePosition::new("src/tut.rs", DiffSide::Modified, 5);
+            let anchor = DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(pos.clone()),
+                offset_in_item: px(0.),
+                mode: crate::ui::code_diff::DiffMode::Unified,
+            };
+
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos.clone()));
+            tut.select_file_by_path("src/other.rs", window, cx);
+            assert!(tut.pending_diff_target.is_none());
+
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos));
+            tut.open_section_in_mode(TutorialCodeMode::Diff, "src/tut.rs", 0, window, cx);
+            assert!(tut.pending_diff_target.is_none());
+
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::TopAnchor(anchor));
+            tut.jump_to_file_and_line("src/step2.rs", 1, Some(2), None, window, cx);
+            assert_eq!(
+                tut.pending_diff_target,
+                Some(TutorialDiffCheckpointTarget::PendingLine(
+                    DiffLinePosition::new("src/step2.rs", DiffSide::Modified, 1),
+                ))
+            );
+        });
+    });
+
+    // #844: Double-click reset updates last_resized_pane and resets width.
+    visual_cx.simulate_resize(size(px(1200.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_open = true;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = false;
+            tut.curriculum_rail_width = 320.0;
+            tut.files_pane_width = 290.0;
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let (rail_w, files_w) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail"),
+            layout.files_pane.expect("files"),
+        )
+    });
+    visual_cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(px(Metrics::SIDEBAR_W + rail_w), px(300.)),
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(tut.curriculum_rail_width, CURRICULUM_RAIL_DEFAULT_W);
+        assert_eq!(
+            tut.last_resized_pane,
+            Some(TutorialResizeTarget::CurriculumRail)
+        );
+    });
+    let rail_after_reset = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("rail")
+    });
+    visual_cx.simulate_event(MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(
+            px(Metrics::SIDEBAR_W + rail_after_reset + files_w),
+            px(300.),
+        ),
+        modifiers: Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(tut.files_pane_width, TUTORIAL_FILES_PANE_DEFAULT_W);
+        assert_eq!(tut.last_resized_pane, Some(TutorialResizeTarget::FilesPane));
+    });
+    // Constrained viewport preserves the last-resized FilesPane and shrinks CurriculumRail first.
+    visual_cx.simulate_resize(size(px(1060.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, _| {
+            tut.curriculum_rail_width = 360.0;
+            let layout = tut.effective_pane_layout(window);
+            assert_eq!(layout.files_pane, Some(TUTORIAL_FILES_PANE_DEFAULT_W));
+            assert!(layout.curriculum_rail.is_some_and(|w| w < 360.0));
+        });
+    });
+
+    // #845: Aborting a drag on a hidden pane clears resizing_pane without stopping move propagation.
+    let saw_move = std::rc::Rc::new(std::cell::Cell::new(false));
+    let saw_move_clone = std::rc::Rc::clone(&saw_move);
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |shell, cx| shell.navigate(AppRoute::Home, window, cx));
+        tut_entity.update(cx, |tut, cx| {
+            tut.files_pane_open = false;
+            tut.resizing_pane = Some(TutorialPaneResize {
+                target: TutorialResizeTarget::FilesPane,
+                drag: PaneResizeDrag {
+                    start_x: px(300.),
+                    start_width: 240.0,
+                },
+                locked_rail: None,
+            });
+            cx.notify();
+        });
+    });
+    struct MoveProbe {
+        detail: gpui::Entity<super::detail::TutorialDetailView>,
+        saw_move: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+    impl gpui::Render for MoveProbe {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
+            let saw_move = std::rc::Rc::clone(&self.saw_move);
+            gpui::div()
+                .size_full()
+                .on_mouse_move(move |_, _, _| saw_move.set(true))
+                .child(self.detail.clone())
+        }
+    }
+    let detail_for_probe = tut_entity.clone();
+    let (_probe_root, probe_cx) = cx.add_window_view(move |window, cx| {
+        let probe = cx.new(|_| MoveProbe {
+            detail: detail_for_probe,
+            saw_move: saw_move_clone,
+        });
+        gpui_component::Root::new(probe, window, cx)
+    });
+    probe_cx.simulate_resize(size(px(1200.), px(720.)));
+    draw_frames(probe_cx, 2);
+    probe_cx.simulate_mouse_move(
+        point(px(340.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(probe_cx, 1);
+    probe_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.resizing_pane.is_none());
+    });
+    assert!(
+        saw_move.get(),
+        "hidden pane drag abort must not swallow mouse move propagation"
+    );
+}
+
+#[gpui::test]
+async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_and_toggle(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, point, px, size};
+
+    use crate::ui::code_diff::{DiffLinePosition, DiffRowAnchor, DiffTopAnchor};
+    use crate::ui::kit::Metrics;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    // #872 / #883: Long tutorial title must not shrink language or project badge wrappers,
+    // and language badge stays capped at 96px.
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.tutorials_inbox.clone());
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Tutorials, window, cx);
+        });
+    });
+    pump_until(visual_cx, "tutorial inbox loaded for rev7", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            !inbox.tutorials.is_empty() && !inbox.loading
+        })
+    });
+    let saved_tutorials = visual_cx.read_entity(&inbox_entity, |inbox, _| inbox.tutorials.clone());
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        let mut r = inbox.tutorials[0].clone();
+        r.tutorial.id = "tut_lang_cap".to_string();
+        r.tutorial.title =
+            "Very long tutorial title that must truncate before shrinking adjacent badges"
+                .to_string();
+        r.tutorial.project = "krakozhia".to_string();
+        r.tutorial.language = "typescript-react-extended-edition".to_string();
+        inbox.tutorials = vec![r];
+        cx.notify();
+    });
+    visual_cx.simulate_resize(size(px(1280.), px(720.)));
+    draw_frames(visual_cx, 3);
+    let wide_proj = visual_cx
+        .debug_bounds("tutorial-inbox-project-tut_lang_cap")
+        .expect("wide tutorial project badge")
+        .size
+        .width;
+    let wide_lang = visual_cx
+        .debug_bounds("tutorial-inbox-language-tut_lang_cap")
+        .expect("wide tutorial language badge")
+        .size
+        .width;
+    assert!(
+        f32::from(wide_lang) <= 96.5,
+        "tutorial language badge must cap at 96px, got {wide_lang:?}"
+    );
+    visual_cx.simulate_resize(size(px(860.), px(720.)));
+    draw_frames(visual_cx, 3);
+    let narrow_proj = visual_cx
+        .debug_bounds("tutorial-inbox-project-tut_lang_cap")
+        .expect("narrow tutorial project badge")
+        .size
+        .width;
+    let narrow_lang = visual_cx
+        .debug_bounds("tutorial-inbox-language-tut_lang_cap")
+        .expect("narrow tutorial language badge")
+        .size
+        .width;
+    assert!(
+        f32::from(narrow_proj) >= f32::from(wide_proj) - 0.5,
+        "project badge must not shrink (wide={wide_proj:?}, narrow={narrow_proj:?})"
+    );
+    assert!(
+        f32::from(narrow_lang) >= f32::from(wide_lang) - 0.5,
+        "language badge must not shrink (wide={wide_lang:?}, narrow={narrow_lang:?})"
+    );
+
+    // #917 / #985 / #997 / #1006: Keep synthetic tut_lang_cap alongside infra row before filtering
+    // so the test proves the server refresh replaced tut_lang_cap with tut_1.
+    let infra_row = saved_tutorials
+        .into_iter()
+        .find(|t| t.tutorial.project == "infra")
+        .expect("infra tutorial row");
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        inbox.tutorials.push(infra_row);
+        cx.notify();
+    });
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            inbox
+                .tutorials
+                .iter()
+                .any(|t| t.tutorial.project == "infra")
+                && inbox
+                    .tutorials
+                    .iter()
+                    .any(|t| t.tutorial.id == "tut_lang_cap")
+        }),
+        "both infra row and synthetic tut_lang_cap must be present before filtering to krakozhia"
+    );
+    let proj_trigger = visual_cx
+        .debug_bounds("tutorials-project-filter-trigger")
+        .expect("tutorials project filter trigger");
+    visual_cx.simulate_click(proj_trigger.center(), Modifiers::none());
+    visual_cx.run_until_parked();
+    draw_frames(visual_cx, 2);
+    let krak_opt = visual_cx
+        .debug_bounds("tutorials-project-filter-opt-krakozhia")
+        .expect("krakozhia option in tutorial filter");
+    visual_cx.simulate_click(krak_opt.center(), Modifiers::none());
+    pump_until(visual_cx, "filtered tutorials loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            let inbox = shell.tutorials_inbox.read(cx);
+            !inbox.loading && inbox.selected_projects.contains("krakozhia")
+        })
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&h.shell, |shell, cx| {
+        let inbox = shell.tutorials_inbox.read(cx);
+        assert!(
+            inbox.selected_projects.contains("krakozhia"),
+            "clicking krakozhia option must update selected_projects"
+        );
+        assert!(
+            inbox
+                .tutorials
+                .iter()
+                .all(|t| t.tutorial.project == "krakozhia"),
+            "filtered tutorial inbox rows must match only krakozhia"
+        );
+        assert!(
+            inbox.tutorials.iter().any(|t| t.tutorial.id == "tut_1"),
+            "real krakozhia tutorial tut_1 must appear after filter refresh"
+        );
+        assert!(
+            !inbox
+                .tutorials
+                .iter()
+                .any(|t| t.tutorial.id == "tut_lang_cap"),
+            "synthetic tut_lang_cap row must be replaced by filtered server rows"
+        );
+    });
+    assert!(
+        visual_cx
+            .debug_bounds("tutorials-project-filter-opt-krakozhia")
+            .is_some(),
+        "popover must remain open before pressing escape"
+    );
+    visual_cx.simulate_keystrokes("escape");
+    visual_cx.run_until_parked();
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx
+            .debug_bounds("tutorials-project-filter-opt-krakozhia")
+            .is_none(),
+        "escape must close the tutorial project filter popover"
+    );
+
+    // Navigate to TutorialDetail for #878, #885, #887, #892, #912, #922, #925, #942.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded for rev7", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    // #878 / #912 / #925 / #942: Delayed step-2 fetch preserves pending jump across Back -> Forward
+    // and avoids capturing step 1's anchor against uncached step 2.
+    let (step2_tx, step2_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        let long_after: String = (1..=80)
+            .map(|i| format!("pub fn step2_line_{i}() -> usize {{ {i} }}\n"))
+            .collect();
+        let long_unified: String =
+            std::iter::once("--- /dev/null\n+++ b/src/step2.rs\n@@ -0,0 +1,80 @@\n".to_string())
+                .chain((1..=80).map(|i| format!("+pub fn step2_line_{i}() -> usize {{ {i} }}\n")))
+                .collect();
+        guard.step_files.insert(
+            StepFileCacheKey {
+                tutorial_id: "tut_1".to_string(),
+                step_index: 2,
+            },
+            vec![pb::TutorialFile {
+                id: 1002,
+                tutorial_id: "tut_1".to_string(),
+                step_index: 2,
+                path: "src/step2.rs".to_string(),
+                change_type: pb::FileChangeType::Added as i32,
+                language: "rust".to_string(),
+                added_lines: 80,
+                deleted_lines: 0,
+                before_content: String::new(),
+                after_content: long_after,
+                unified_diff: long_unified,
+            }],
+        );
+        guard.hold_step_files = Some(HeldStepFilesFetch {
+            step_index: 2,
+            gate: step2_rx,
+        });
+    }
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+        });
+    });
+    pump_until(visual_cx, "step 1 files loaded", || {
+        visual_cx.read_entity(&tut_entity, |tut, cx| {
+            !tut.diff_state.read(cx).files().is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            let pos = DiffLinePosition::new("src/missing.rs", DiffSide::Modified, 9);
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos.clone()));
+            tut.set_code_mode(TutorialCodeMode::Full, window, cx);
+            assert!(tut.pending_diff_target.is_none());
+
+            // #925: Selecting uncached step 2 clears last_diff_signature so Back->Forward does not
+            // capture step 1's scrolled anchor against step 2.
+            tut.diff_state.update(cx, |s, cx| {
+                s.restore_scroll_top(
+                    gpui::ListOffset {
+                        item_ix: 1,
+                        offset_in_item: px(11.),
+                    },
+                    cx,
+                );
+            });
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos));
+            tut.select_step(2, window, cx);
+            assert!(tut.pending_diff_target.is_none());
+            assert!(tut.last_diff_signature.is_none());
+            tut.select_overview(window, cx);
+            assert!(tut.go_back(window, cx));
+            assert_eq!(
+                tut.pending_diff_target,
+                Some(TutorialDiffCheckpointTarget::ScrollOffset(
+                    gpui::ListOffset::default()
+                ))
+            );
+            assert!(tut.go_back(window, cx));
+
+            // #942: Real delayed jump to step 2 survives Back -> Forward until files arrive.
+            tut.jump_to_file_and_line("src/step2.rs", 20, Some(2), None, window, cx);
+            let want_pending = TutorialDiffCheckpointTarget::PendingLine(DiffLinePosition::new(
+                "src/step2.rs",
+                DiffSide::Modified,
+                20,
+            ));
+            assert_eq!(tut.pending_diff_target, Some(want_pending));
+            tut.resizing_pane = Some(super::detail::TutorialPaneResize {
+                target: TutorialResizeTarget::FilesPane,
+                drag: crate::ui::kit::PaneResizeDrag {
+                    start_x: px(300.),
+                    start_width: 240.0,
+                },
+                locked_rail: Some(super::detail::ConstrainedRailCap {
+                    rail_width: 260.0,
+                    side_budget: 530.0,
+                }),
+            });
+        });
+    });
+    pump_until(visual_cx, "step 2 fetch in flight for #942", || {
+        h.server
+            .state
+            .lock()
+            .expect("lock")
+            .in_flight_held_step_files
+            == 1
+    });
+    let want_pending = TutorialDiffCheckpointTarget::PendingLine(DiffLinePosition::new(
+        "src/step2.rs",
+        DiffSide::Modified,
+        20,
+    ));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            assert!(tut.go_back(window, cx));
+            assert!(tut.resizing_pane.is_none());
+            assert!(tut.pending_diff_target.is_none());
+            assert!(tut.go_forward(window, cx));
+            assert_eq!(tut.pending_diff_target, Some(want_pending));
+        });
+    });
+    step2_tx.send(()).expect("deliver held step 2 files");
+    pump_until(visual_cx, "step 2 files delivered for #942", || {
+        visual_cx.read_entity(&tut_entity, |tut, cx| {
+            tut.pending_diff_target.is_none()
+                && tut
+                    .diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/step2.rs")
+        })
+    });
+    visual_cx.read_entity(&tut_entity, |tut, cx| {
+        let state = tut.diff_state.read(cx);
+        assert_eq!(
+            state.scroll_top().item_ix,
+            18,
+            "pending jump to src/step2.rs line 20 must scroll to item 18"
+        );
+        assert_eq!(
+            state.top_visible_anchor(),
+            Some(DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/step2.rs",
+                    DiffSide::Modified,
+                    18,
+                )),
+                offset_in_item: px(0.),
+                mode: crate::ui::code_diff::DiffMode::Unified,
+            }),
+            "top_visible_anchor must point at src/step2.rs line 18"
+        );
+    });
+
+    // #878 / #912: Missing anchor skips ListOffset fallback, unresolved PendingLine clears,
+    // and hunk buttons clear pending_diff_target.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            let pos = DiffLinePosition::new("src/missing.rs", DiffSide::Modified, 9);
+            tut.diff_state.update(cx, |s, cx| {
+                s.restore_scroll_top(
+                    gpui::ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    },
+                    cx,
+                );
+            });
+            tut.pending_diff_target =
+                Some(TutorialDiffCheckpointTarget::TopAnchor(DiffTopAnchor {
+                    anchor: DiffRowAnchor::Line(pos.clone()),
+                    offset_in_item: px(0.),
+                    mode: crate::ui::code_diff::DiffMode::Unified,
+                }));
+            tut.sync_step_views(window, cx);
+            assert!(tut.pending_diff_target.is_none());
+            assert_eq!(tut.diff_state.read(cx).scroll_top().item_ix, 0);
+
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos));
+            tut.sync_step_views(window, cx);
+            assert!(tut.pending_diff_target.is_none());
+        });
+    });
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, _| {
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(
+                DiffLinePosition::new("src/step2.rs", DiffSide::Modified, 2),
+            ));
+        });
+    });
+    let next_hunk = visual_cx
+        .debug_bounds("tut-diff-next-hunk")
+        .expect("tutorial next hunk button");
+    visual_cx.simulate_click(next_hunk.center(), Modifiers::none());
+    visual_cx.run_until_parked();
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.pending_diff_target.is_none());
+    });
+
+    // #892 / #917: Opening curriculum rail closes Checks before Files at 1000px, and closes both at 860px.
+    visual_cx.simulate_resize(size(px(1000.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_open = false;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = true;
+            tut.toggle_curriculum_rail(window, cx);
+            assert!(tut.curriculum_rail_open);
+            assert!(tut.files_pane_open);
+            assert!(!tut.checks_drawer_open);
+        });
+    });
+    visual_cx.simulate_resize(size(px(860.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.curriculum_rail_open = false;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = true;
+            tut.toggle_curriculum_rail(window, cx);
+            assert!(tut.curriculum_rail_open);
+            assert!(!tut.checks_drawer_open);
+            assert!(!tut.files_pane_open);
+        });
+    });
+
+    // #887 / #922: Dragging Files divider right -> back to start -> left while CurriculumRail is clamped.
+    visual_cx.simulate_resize(size(px(1060.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_open = true;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = false;
+            tut.curriculum_rail_width = 360.0;
+            tut.files_pane_width = 260.0;
+            tut.last_resized_pane = Some(TutorialResizeTarget::FilesPane);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let (rail_before, files_before) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail before"),
+            layout.files_pane.expect("files before"),
+        )
+    });
+    let files_handle_x = px(Metrics::SIDEBAR_W + rail_before + files_before);
+    visual_cx.simulate_mouse_down(
+        point(files_handle_x, px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_move(
+        point(files_handle_x + px(40.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 1);
+    let (rail_after_right, files_after_right) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail after right"),
+            layout.files_pane.expect("files after right"),
+        )
+    });
+    assert!(
+        (rail_after_right - rail_before).abs() <= 1.0,
+        "dragging Files right must not shrink clamped rail (before={rail_before}, after={rail_after_right})"
+    );
+    assert!(
+        (files_after_right - files_before).abs() <= 1.0,
+        "dragging Files right at max budget must keep Files width (before={files_before}, after={files_after_right})"
+    );
+    visual_cx.simulate_mouse_move(
+        point(files_handle_x, px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 1);
+    let files_at_start = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .files_pane
+            .expect("files at start")
+    });
+    assert!(
+        (files_at_start - files_before).abs() <= 1.0,
+        "returning pointer to start must restore Files width (before={files_before}, after={files_at_start})"
+    );
+    visual_cx.simulate_mouse_move(
+        point(files_handle_x - px(40.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        point(files_handle_x - px(40.), px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 2);
+    let (rail_after, files_after) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail after"),
+            layout.files_pane.expect("files after"),
+        )
+    });
+    assert!(
+        (rail_after - rail_before).abs() <= 1.0,
+        "clamped rail must not expand while dragging Files left (before={rail_before}, after={rail_after})"
+    );
+    assert!(
+        (files_after - (files_before - 40.0)).abs() <= 1.5,
+        "Files divider must track cursor left by 40px (before={files_before}, after={files_after})"
+    );
+    // #961: Preferred curriculum_rail_width survives Files drag and restores when widened.
+    let saved_rail = visual_cx.read_entity(&tut_entity, |tut, _| tut.curriculum_rail_width);
+    assert!(
+        (saved_rail - 360.0).abs() <= 0.1,
+        "Files drag must not mutate preferred curriculum_rail_width (got {saved_rail})"
+    );
+    visual_cx.simulate_resize(size(px(1400.), px(720.)));
+    draw_frames(visual_cx, 2);
+    let widened_rail = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("widened rail")
+    });
+    assert!(
+        (widened_rail - 360.0).abs() <= 0.1,
+        "widening window must restore preferred curriculum_rail_width (got {widened_rail})"
+    );
+}
+
+#[gpui::test]
+fn rev9_tutorial_inbox_title_supports_tab_and_enter(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Tutorials, window, cx);
+        });
+    });
+    pump_until(visual_cx, "tutorials loaded for #957", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            !shell.tutorials_inbox.read(cx).tutorials.is_empty()
+        })
+    });
+    visual_cx.simulate_accessibility_activation();
+    visual_cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(720.)));
+    draw_frames(visual_cx, 3);
+    assert!(
+        visual_cx
+            .debug_bounds("tutorial-inbox-open-tut_1")
+            .is_some()
+    );
+    let tree_json =
+        visual_cx.update(|window, _| window.debug_a11y_tree_json().expect("a11y tree json"));
+    let tree: serde_json::Value = serde_json::from_str(&tree_json).expect("parse a11y tree json");
+    let link_node = tree["nodes"]
+        .as_object()
+        .expect("nodes object")
+        .values()
+        .find(|n| n["element_id"].as_str() == Some("Name(\"tutorial-inbox-open-tut_1\")"))
+        .unwrap_or_else(|| {
+            panic!("missing a11y node for tutorial-inbox-open-tut_1 in {tree_json}")
+        });
+    assert_eq!(link_node["aria"]["role"].as_str(), Some("Link"));
+    assert_eq!(
+        link_node["aria"]["label"].as_str(),
+        Some("Learn GPUI Desktop Architecture")
+    );
+
+    let enter = gpui::Keystroke::parse("enter").expect("enter keystroke");
+    let mut opened = false;
+    for _ in 0..40 {
+        visual_cx.simulate_keystrokes("tab");
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual_cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: enter.clone(),
+        });
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        let route = visual_cx.read_entity(&h.shell, |s, _| s.route().clone());
+        if matches!(route, AppRoute::TutorialDetail { .. }) {
+            opened = true;
+            break;
+        }
+        if !matches!(route, AppRoute::Tutorials) {
+            visual_cx.update(|window, cx| {
+                h.shell.update(cx, |shell, cx| {
+                    shell.navigate(AppRoute::Tutorials, window, cx);
+                });
+            });
+            draw_frames(visual_cx, 2);
+        }
+    }
+    assert!(
+        opened,
+        "Tab + Enter in Tutorials inbox must activate a tutorial title link"
+    );
+}
+
+#[gpui::test]
+fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_shortcuts(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, point, px, size};
+
+    use crate::ui::code_diff::{DiffLinePosition, DiffRowAnchor, DiffSide, DiffTopAnchor};
+    use crate::ui::kit::Metrics;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded for rev9", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    // #948 / #963 / #1001: Hunk buttons stay disabled while step 2 loads, and delivering a
+    // modified file lands on the requested deleted-only Before line.
+    let (step2_tx, step2_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        let before_lines: String = (1..=80)
+            .map(|i| {
+                if (38..=40).contains(&i) {
+                    format!("let removed_line_{i} = {i};\n")
+                } else {
+                    format!("pub fn step2_line_{i}() -> usize {{ {i} }}\n")
+                }
+            })
+            .collect();
+        let after_lines: String = (1..=80)
+            .filter(|i| !(38..=40).contains(i))
+            .map(|i| format!("pub fn step2_line_{i}() -> usize {{ {i} }}\n"))
+            .collect();
+        let mod_unified: String = std::iter::once(
+            "--- a/src/step2.rs\n+++ b/src/step2.rs\n@@ -1,80 +1,77 @@\n".to_string(),
+        )
+        .chain((1..=80).map(|i| {
+            if (38..=40).contains(&i) {
+                format!("-let removed_line_{i} = {i};\n")
+            } else {
+                format!(" pub fn step2_line_{i}() -> usize {{ {i} }}\n")
+            }
+        }))
+        .collect();
+        guard.step_files.insert(
+            StepFileCacheKey {
+                tutorial_id: "tut_1".to_string(),
+                step_index: 2,
+            },
+            vec![pb::TutorialFile {
+                id: 1002,
+                tutorial_id: "tut_1".to_string(),
+                step_index: 2,
+                path: "src/step2.rs".to_string(),
+                change_type: pb::FileChangeType::Modified as i32,
+                language: "rust".to_string(),
+                added_lines: 0,
+                deleted_lines: 3,
+                before_content: before_lines,
+                after_content: after_lines,
+                unified_diff: mod_unified,
+            }],
+        );
+        guard.hold_step_files = Some(HeldStepFilesFetch {
+            step_index: 2,
+            gate: step2_rx,
+        });
+    }
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.show_full_context = true;
+            tut.sync_step_views(window, cx);
+        });
+    });
+    pump_until(visual_cx, "step 1 loaded for #948/#963", || {
+        visual_cx.read_entity(&tut_entity, |tut, cx| {
+            !tut.diff_state.read(cx).files().is_empty()
+        })
+    });
+    let want_pending = TutorialDiffCheckpointTarget::PendingLine(DiffLinePosition::new(
+        "src/step2.rs",
+        DiffSide::Original,
+        40,
+    ));
+    let scroll_before =
+        visual_cx.read_entity(&tut_entity, |tut, cx| tut.diff_state.read(cx).scroll_top());
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.jump_to_file_and_line(
+                "src/step2.rs",
+                40,
+                Some(2),
+                Some(pb::CommentSide::Before),
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(
+        visual_cx,
+        "step 2 held fetch in flight for #948/#963",
+        || {
+            h.server
+                .state
+                .lock()
+                .expect("lock")
+                .in_flight_held_step_files
+                == 1
+        },
+    );
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&tut_entity, |tut, cx| {
+        assert!(!tut.active_diff_is_synced(None));
+        assert!(!tut.is_step_diff_ready(2, None, cx));
+        assert!(
+            tut.diff_state
+                .read(cx)
+                .files()
+                .iter()
+                .any(|f| f.path().as_ref() == "src/tut.rs"),
+            "step 1 diff must still be loaded in diff_state while step 2 fetches"
+        );
+        assert_eq!(tut.pending_diff_target, Some(want_pending.clone()));
+    });
+    let prev_hunk = visual_cx
+        .debug_bounds("tut-diff-prev-hunk")
+        .expect("prev hunk button");
+    let next_hunk = visual_cx
+        .debug_bounds("tut-diff-next-hunk")
+        .expect("next hunk button");
+    visual_cx.simulate_click(prev_hunk.center(), Modifiers::none());
+    visual_cx.simulate_click(next_hunk.center(), Modifiers::none());
+    visual_cx.run_until_parked();
+    draw_frames(visual_cx, 1);
+    visual_cx.read_entity(&tut_entity, |tut, cx| {
+        assert_eq!(
+            tut.pending_diff_target,
+            Some(want_pending),
+            "hunk clicks while step 2 is loading must not clear pending_diff_target"
+        );
+        assert_eq!(tut.diff_state.read(cx).scroll_top(), scroll_before);
+    });
+    step2_tx.send(()).expect("deliver step 2 for #948/#963");
+    pump_until(visual_cx, "step 2 delivered for #948/#963", || {
+        visual_cx.read_entity(&tut_entity, |tut, cx| {
+            tut.pending_diff_target.is_none()
+                && tut
+                    .diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/step2.rs")
+        })
+    });
+    visual_cx.read_entity(&tut_entity, |tut, cx| {
+        let state = tut.diff_state.read(cx);
+        assert!(
+            state.scroll_top().item_ix >= 35,
+            "delayed Before line 40 jump must scroll to deleted hunk, got {:?}",
+            state.scroll_top()
+        );
+        assert_eq!(
+            state.top_visible_anchor(),
+            Some(DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/step2.rs",
+                    DiffSide::Original,
+                    38,
+                )),
+                offset_in_item: px(0.),
+                mode: crate::ui::code_diff::DiffMode::Unified,
+            }),
+            "delayed Before line 40 jump must land at Original line 38"
+        );
+    });
+
+    // #949: TopAnchor and ScrollOffset clear when loaded step files produce an empty diff.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.step_files_cache.insert(
+                StepFileCacheKey {
+                    tutorial_id: "tut_1".to_string(),
+                    step_index: 1,
+                },
+                vec![crate::api::TutorialFile {
+                    id: 1001,
+                    tutorial_id: "tut_1".to_string(),
+                    step_index: 1,
+                    path: "src/tut.rs".to_string(),
+                    change_type: pb::FileChangeType::Modified,
+                    language: "rust".to_string(),
+                    added_lines: 0,
+                    deleted_lines: 0,
+                    before_content: String::new(),
+                    after_content: String::new(),
+                    unified_diff: "   \n".to_string(),
+                }],
+            );
+            tut.selected_file_path = Some("src/tut.rs".to_string());
+            tut.last_diff_signature = None;
+            tut.pending_diff_target =
+                Some(TutorialDiffCheckpointTarget::TopAnchor(DiffTopAnchor {
+                    anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                        "src/tut.rs",
+                        DiffSide::Modified,
+                        1,
+                    )),
+                    offset_in_item: px(0.),
+                    mode: crate::ui::code_diff::DiffMode::Unified,
+                }));
+            tut.sync_step_views(window, cx);
+            assert!(tut.diff_state.read(cx).files().is_empty());
+            assert!(
+                tut.pending_diff_target.is_none(),
+                "TopAnchor must clear when loaded file yields an empty diff"
+            );
+
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::ScrollOffset(
+                gpui::ListOffset {
+                    item_ix: 3,
+                    offset_in_item: px(5.),
+                },
+            ));
+            tut.sync_step_views(window, cx);
+            assert!(
+                tut.pending_diff_target.is_none(),
+                "ScrollOffset must clear when loaded file yields an empty diff"
+            );
+        });
+    });
+
+    // #950 / #961: Mid-drag viewport shrink recomputes locked rail width from current effective rail.
+    visual_cx.simulate_resize(size(px(1060.), px(720.)));
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_open = true;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = false;
+            tut.curriculum_rail_width = 360.0;
+            tut.files_pane_width = 260.0;
+            tut.constrained_rail_cap = None;
+            tut.last_resized_pane = Some(TutorialResizeTarget::FilesPane);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let start_layout =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_start = start_layout.curriculum_rail.expect("rail start");
+    let files_start = start_layout.files_pane.expect("files start");
+    let handle_x = px(Metrics::SIDEBAR_W + rail_start + files_start);
+    visual_cx.simulate_mouse_down(
+        point(handle_x, px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_resize(size(px(980.), px(720.)));
+    draw_frames(visual_cx, 1);
+    visual_cx.simulate_mouse_move(
+        point(handle_x + px(50.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 1);
+    let files_after_right = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .files_pane
+            .expect("files after right move")
+    });
+    assert!(
+        files_after_right >= 245.0,
+        "Files drag right after mid-drag shrink must not snap down to 180px (got {files_after_right})"
+    );
+    visual_cx.simulate_mouse_move(
+        point(handle_x - px(30.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        point(handle_x - px(30.), px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 2);
+    let shrunk_layout =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_shrunk = shrunk_layout.curriculum_rail.expect("rail shrunk");
+    let files_shrunk = shrunk_layout.files_pane.expect("files shrunk");
+    assert!(
+        (rail_shrunk - 200.0).abs() <= 1.0,
+        "rail must shrink to 200px at 980px viewport (got {rail_shrunk})"
+    );
+    assert!(
+        (225.0..=235.0).contains(&files_shrunk),
+        "Files drag after mid-drag shrink must track ~230px using narrowed 200px rail (got {files_shrunk})"
+    );
+    let saved_rail = visual_cx.read_entity(&tut_entity, |tut, _| tut.curriculum_rail_width);
+    assert!(
+        (saved_rail - 360.0).abs() <= 0.1,
+        "Files drag after mid-drag shrink must preserve preferred 360px rail (got {saved_rail})"
+    );
+    visual_cx.simulate_resize(size(px(1400.), px(720.)));
+    draw_frames(visual_cx, 2);
+    let rail_restored = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("rail restored")
+    });
+    assert!(
+        (rail_restored - 360.0).abs() <= 0.1,
+        "widening after mid-drag shrink must restore preferred 360px rail (got {rail_restored})"
+    );
+
+    // #982: Widening clears the expired ConstrainedRailCap so shrinking back recomputes cleanly.
+    visual_cx.simulate_resize(size(px(1060.), px(720.)));
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_open = true;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = false;
+            tut.curriculum_rail_width = 360.0;
+            tut.files_pane_width = 260.0;
+            tut.constrained_rail_cap = None;
+            tut.last_resized_pane = Some(TutorialResizeTarget::FilesPane);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let layout_982 =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_982 = layout_982.curriculum_rail.expect("rail 982");
+    let files_982 = layout_982.files_pane.expect("files 982");
+    let h982_x = px(Metrics::SIDEBAR_W + rail_982 + files_982);
+    visual_cx.simulate_mouse_down(
+        point(h982_x, px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_move(
+        point(h982_x - px(80.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        point(h982_x - px(80.), px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 2);
+    visual_cx.simulate_resize(size(px(1400.), px(720.)));
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.read_entity(&tut_entity, |tut, _| tut.constrained_rail_cap.is_none()),
+        "widening to restore preferred rail must clear expired ConstrainedRailCap"
+    );
+    visual_cx.simulate_resize(size(px(1060.), px(720.)));
+    draw_frames(visual_cx, 2);
+    let rail_recomputed = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("rail recomputed")
+    });
+    assert!(
+        (rail_recomputed - 350.0).abs() <= 1.5,
+        "shrinking back after cap cleared must recompute rail to ~350px instead of 270px (got {rail_recomputed})"
+    );
+
+    // #990: Widening mid-drag (collapsing sidebar) updates locked_rail instead of restoring 270px.
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_width = 360.0;
+            tut.files_pane_width = 260.0;
+            tut.constrained_rail_cap = None;
+            tut.last_resized_pane = Some(TutorialResizeTarget::FilesPane);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let layout_990 =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_990 = layout_990.curriculum_rail.expect("rail 990");
+    let files_990 = layout_990.files_pane.expect("files 990");
+    let h990_x = px(Metrics::SIDEBAR_W + rail_990 + files_990);
+    visual_cx.simulate_mouse_down(
+        point(h990_x, px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_move(
+        point(h990_x - px(20.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 1);
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(true, cx);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.simulate_mouse_move(
+        point(h990_x - px(40.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        point(h990_x - px(40.), px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 2);
+    let rail_after_990 = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("rail after 990")
+    });
+    assert!(
+        (rail_after_990 - 360.0).abs() <= 1.0,
+        "widening layout mid-drag via sidebar collapse must keep preferred 360px rail (got {rail_after_990})"
+    );
+
+    // #1005: Widening then narrowing during one active Files drag must prune expired locked_rail.
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_width = 360.0;
+            tut.files_pane_width = 260.0;
+            tut.constrained_rail_cap = None;
+            tut.last_resized_pane = Some(TutorialResizeTarget::FilesPane);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let layout_1005 =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_1005 = layout_1005.curriculum_rail.expect("rail 1005");
+    let files_1005 = layout_1005.files_pane.expect("files 1005");
+    let h1005_x = px(Metrics::SIDEBAR_W + rail_1005 + files_1005);
+    visual_cx.simulate_mouse_down(
+        point(h1005_x, px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_move(
+        point(h1005_x - px(20.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 1);
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(true, cx);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(false, cx);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.simulate_mouse_move(
+        point(h1005_x - px(15.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        point(h1005_x - px(15.), px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 2);
+    let after_1005 =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_after_1005 = after_1005.curriculum_rail.expect("rail after 1005");
+    let files_after_1005 = after_1005.files_pane.expect("files after 1005");
+    assert!(
+        (rail_after_1005 - 290.0).abs() <= 1.5,
+        "expired locked_rail must not snap rail back to 270px (got {rail_after_1005})"
+    );
+    assert!(
+        (files_after_1005 - 240.0).abs() <= 1.5,
+        "Files divider must stay near 240px instead of jumping left (got {files_after_1005})"
+    );
+
+    // #967: Mode shortcuts on Overview do not mutate code_mode or clear Forward history.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Guided, window, cx);
+            tut.select_overview(window, cx);
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            assert!(tut.go_back(window, cx));
+            assert!(tut.go_back(window, cx));
+            assert_eq!(tut.selection, super::TutorialSelection::Overview);
+            assert_eq!(tut.code_mode, TutorialCodeMode::Guided);
+            assert!(tut.can_go_forward());
+            let back_before = tut.can_go_back();
+            tut.set_code_mode(TutorialCodeMode::Full, window, cx);
+            assert_eq!(tut.code_mode, TutorialCodeMode::Guided);
+            assert_eq!(tut.can_go_back(), back_before);
+            assert!(tut.can_go_forward());
+            assert!(tut.go_forward(window, cx));
+            assert_eq!(tut.selection, super::TutorialSelection::Step(1));
+        });
+    });
 }

@@ -1,7 +1,7 @@
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 
-use gpui::{ElementId, Hsla, SharedString};
+use gpui::{ElementId, Hsla, Pixels, SharedString};
 use imara_diff::sources::lines;
 use imara_diff::{Algorithm, Diff as ImaraDiff, InternedInput};
 
@@ -10,8 +10,7 @@ use crate::pb;
 
 use super::unified_fallback::parse_unified_diff;
 
-const CONTEXT_HUNK_MERGE_GAP: u32 = 6;
-const MAX_WORD_DIFF_BLOCK_LINES: usize = 16;
+const MAX_WORD_DIFF_BLOCK_LINES: usize = 4;
 const MAX_WORD_DIFF_LINE_BYTES: usize = 2048;
 
 /// Side of a diff line (`Original` = before snapshot, `Modified` = after snapshot).
@@ -86,6 +85,30 @@ impl DiffLinePosition {
     pub fn line(&self) -> usize {
         self.line
     }
+}
+
+/// Identifies the exact row kind positioned at the top of the diff viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffRowAnchor {
+    FileHeader {
+        path: SharedString,
+    },
+    HunkHeader {
+        path: SharedString,
+        segment_ix: usize,
+    },
+    Fold {
+        first_line: DiffLinePosition,
+    },
+    Line(DiffLinePosition),
+}
+
+/// Pairs a topmost diff row identity with its own vertical pixel offset and capture mode.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffTopAnchor {
+    pub anchor: DiffRowAnchor,
+    pub offset_in_item: Pixels,
+    pub mode: DiffMode,
 }
 
 /// Inclusive 1-based line range within a file (may span sides when created programmatically).
@@ -292,7 +315,6 @@ struct DiffDocumentData {
     segments: Vec<DiffSegment>,
     additions: usize,
     deletions: usize,
-    hunk_count: usize,
     before_source: Option<Arc<str>>,
     after_source: Option<Arc<str>>,
     foldable: bool,
@@ -335,10 +357,6 @@ impl DiffDocument {
 
     pub fn deletions(&self) -> usize {
         self.data.deletions
-    }
-
-    pub fn hunk_count(&self) -> usize {
-        self.data.hunk_count
     }
 
     pub fn before_source(&self) -> Option<&Arc<str>> {
@@ -427,7 +445,6 @@ impl DiffDocument {
             segments,
             0,
             0,
-            0,
             None,
             after_source,
             false,
@@ -470,7 +487,6 @@ impl DiffDocument {
             DiffFileStatus::Unchanged,
             language,
             segments,
-            0,
             0,
             0,
             None,
@@ -520,7 +536,6 @@ impl DiffDocument {
                 segments,
                 0,
                 0,
-                0,
                 None,
                 after_source,
                 false,
@@ -535,16 +550,13 @@ impl DiffDocument {
         let mut diff = ImaraDiff::compute(Algorithm::Histogram, &input);
         diff.postprocess_lines(&input);
 
-        let hunks: Vec<_> = diff.hunks().collect();
-        let hunk_count = count_grouped_hunks(&hunks, CONTEXT_HUNK_MERGE_GAP);
-
         let mut out_lines = Vec::with_capacity(before_lines.len().max(after_lines.len()) + 16);
         let mut before_pos: usize = 0;
         let mut after_pos: usize = 0;
         let mut additions: usize = 0;
         let mut deletions: usize = 0;
 
-        for hunk in &hunks {
+        for hunk in diff.hunks() {
             let b_start = hunk.before.start as usize;
             let b_end = hunk.before.end as usize;
             let a_start = hunk.after.start as usize;
@@ -620,7 +632,6 @@ impl DiffDocument {
             segments,
             additions,
             deletions,
-            hunk_count,
             before_source,
             after_source,
             additions > 0 || deletions > 0,
@@ -636,7 +647,6 @@ impl DiffDocument {
         segments: Vec<DiffSegment>,
         additions: usize,
         deletions: usize,
-        hunk_count: usize,
     ) -> Self {
         Self::finish(
             path.to_string(),
@@ -646,7 +656,6 @@ impl DiffDocument {
             segments,
             additions,
             deletions,
-            hunk_count,
             None,
             None,
             false,
@@ -662,7 +671,6 @@ impl DiffDocument {
         segments: Vec<DiffSegment>,
         additions: usize,
         deletions: usize,
-        hunk_count: usize,
         before_source: Option<Arc<str>>,
         after_source: Option<Arc<str>>,
         foldable: bool,
@@ -696,7 +704,6 @@ impl DiffDocument {
                 segments,
                 additions,
                 deletions,
-                hunk_count,
                 before_source,
                 after_source,
                 foldable,
@@ -705,34 +712,9 @@ impl DiffDocument {
     }
 }
 
-/// Built diff document and hunk count produced in one pass over structured snapshots.
-pub struct BuiltDiff {
-    pub file: Option<DiffDocument>,
-    pub hunk_count: usize,
-}
-
 fn strip_line_ending(line: &str) -> &str {
     let without_lf = line.strip_suffix('\n').unwrap_or(line);
     without_lf.strip_suffix('\r').unwrap_or(without_lf)
-}
-
-fn count_grouped_hunks(hunks: &[imara_diff::Hunk], max_gap: u32) -> usize {
-    let Some(first) = hunks.first() else {
-        return 0;
-    };
-    let mut groups = 1usize;
-    let mut prev_before_end = first.before.end;
-    let mut prev_after_end = first.after.end;
-    for hunk in &hunks[1..] {
-        let before_gap = hunk.before.start.saturating_sub(prev_before_end);
-        let after_gap = hunk.after.start.saturating_sub(prev_after_end);
-        if before_gap > max_gap || after_gap > max_gap {
-            groups += 1;
-        }
-        prev_before_end = hunk.before.end;
-        prev_after_end = hunk.after.end;
-    }
-    groups
 }
 
 struct WordToken<'a> {
@@ -795,58 +777,87 @@ fn push_merged_span(spans: &mut Vec<InlineSpan>, start: usize, end: usize) {
     spans.push(InlineSpan { start, end });
 }
 
-struct PairEmphasis {
+struct PairEmphasisMatch {
     old: Vec<InlineSpan>,
     new: Vec<InlineSpan>,
 }
 
-fn compute_pair_emphasis(old_text: &str, new_text: &str) -> PairEmphasis {
+fn leading_indent_len(line: &str) -> usize {
+    let trimmed = line.trim_start();
+    line.len() - trimmed.len()
+}
+
+fn is_whitespace_token(slice: &str) -> bool {
+    slice.chars().next().is_some_and(char::is_whitespace)
+}
+
+fn is_word_token(slice: &str) -> bool {
+    slice
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+}
+
+fn compute_pair_emphasis(old_text: &str, new_text: &str) -> Option<PairEmphasisMatch> {
     if old_text.is_empty()
         || new_text.is_empty()
         || old_text.len() > MAX_WORD_DIFF_LINE_BYTES
         || new_text.len() > MAX_WORD_DIFF_LINE_BYTES
     {
-        return PairEmphasis {
-            old: Vec::new(),
-            new: Vec::new(),
-        };
+        return None;
     }
-    let old_tokens = tokenize_line(old_text);
-    let new_tokens = tokenize_line(new_text);
-    if old_tokens.is_empty() || new_tokens.is_empty() {
-        return PairEmphasis {
-            old: Vec::new(),
-            new: Vec::new(),
-        };
+    let old_indent = leading_indent_len(old_text);
+    let new_indent = leading_indent_len(new_text);
+    let old_body = &old_text[old_indent..];
+    let new_body = &new_text[new_indent..];
+    // Indentation-only changes carry no body token diff and should not highlight blank tabs or spaces.
+    if old_body.is_empty() || new_body.is_empty() || old_body == new_body {
+        return None;
     }
+
+    let old_tokens = tokenize_line(old_body);
+    let new_tokens = tokenize_line(new_body);
 
     let mut input = InternedInput::default();
     input.update_before(old_tokens.iter().map(|t| t.slice));
     input.update_after(new_tokens.iter().map(|t| t.slice));
     let diff = ImaraDiff::compute(Algorithm::Myers, &input);
 
-    let removed_count = diff.count_removals() as usize;
-    let added_count = diff.count_additions() as usize;
-    // Skip noisy full-line highlight when almost every token differs.
-    if (removed_count * 5 > old_tokens.len() * 4 && added_count * 5 > new_tokens.len() * 4)
-        || (removed_count == 0 && added_count == 0)
-    {
-        return PairEmphasis {
-            old: Vec::new(),
-            new: Vec::new(),
-        };
-    }
+    let old_non_ws_bytes: usize = old_tokens
+        .iter()
+        .filter(|t| !is_whitespace_token(t.slice))
+        .map(|t| t.slice.len())
+        .sum();
+    let new_non_ws_bytes: usize = new_tokens
+        .iter()
+        .filter(|t| !is_whitespace_token(t.slice))
+        .map(|t| t.slice.len())
+        .sum();
 
+    let mut unchanged_non_ws_bytes = 0usize;
+    let mut unchanged_word_tokens = 0usize;
+    let mut old_cursor = 0usize;
     let mut old_spans = Vec::new();
     let mut new_spans = Vec::new();
+
     for hunk in diff.hunks() {
         let b_start = hunk.before.start as usize;
         let b_end = hunk.before.end as usize;
+        for tok in &old_tokens[old_cursor..b_start] {
+            if !is_whitespace_token(tok.slice) {
+                unchanged_non_ws_bytes += tok.slice.len();
+                if is_word_token(tok.slice) {
+                    unchanged_word_tokens += 1;
+                }
+            }
+        }
+        old_cursor = b_end;
+
         if b_start < b_end {
             push_merged_span(
                 &mut old_spans,
-                old_tokens[b_start].start,
-                old_tokens[b_end - 1].end,
+                old_indent + old_tokens[b_start].start,
+                old_indent + old_tokens[b_end - 1].end,
             );
         }
         let a_start = hunk.after.start as usize;
@@ -854,18 +865,38 @@ fn compute_pair_emphasis(old_text: &str, new_text: &str) -> PairEmphasis {
         if a_start < a_end {
             push_merged_span(
                 &mut new_spans,
-                new_tokens[a_start].start,
-                new_tokens[a_end - 1].end,
+                new_indent + new_tokens[a_start].start,
+                new_indent + new_tokens[a_end - 1].end,
             );
         }
     }
-    PairEmphasis {
+    for tok in &old_tokens[old_cursor..] {
+        if !is_whitespace_token(tok.slice) {
+            unchanged_non_ws_bytes += tok.slice.len();
+            if is_word_token(tok.slice) {
+                unchanged_word_tokens += 1;
+            }
+        }
+    }
+
+    // Require Dice similarity >= 0.65 (`2 * unchanged / (old + new) >= 13 / 20`) on non-whitespace bytes
+    // and reject fragmented lines with more than two disjoint changed spans on either side.
+    if unchanged_non_ws_bytes < 4
+        || unchanged_word_tokens == 0
+        || unchanged_non_ws_bytes * 40 < (old_non_ws_bytes + new_non_ws_bytes) * 13
+        || old_spans.len() > 2
+        || new_spans.len() > 2
+    {
+        return None;
+    }
+
+    Some(PairEmphasisMatch {
         old: old_spans,
         new: new_spans,
-    }
+    })
 }
 
-/// Computes token-level inline word-diff emphasis spans for paired deleted/added runs inside `lines`.
+/// Computes token-level inline word-diff emphasis spans for equal-size 1-to-1 replacement blocks inside `lines`.
 pub(super) fn apply_inline_word_diffs(lines: &mut [DiffLine]) {
     let mut ix = 0;
     while ix < lines.len() {
@@ -886,22 +917,18 @@ pub(super) fn apply_inline_word_diffs(lines: &mut [DiffLine]) {
 
         let del_len = del_end - del_start;
         let add_len = add_end - add_start;
-        if del_len == 0
-            || add_len == 0
-            || del_len > MAX_WORD_DIFF_BLOCK_LINES
-            || add_len > MAX_WORD_DIFF_BLOCK_LINES
-        {
+        if del_len != add_len || del_len > MAX_WORD_DIFF_BLOCK_LINES {
             continue;
         }
 
-        let pair_count = del_len.min(add_len);
-        for offset in 0..pair_count {
-            let emphasis = compute_pair_emphasis(
+        for offset in 0..del_len {
+            if let Some(m) = compute_pair_emphasis(
                 lines[del_start + offset].text.as_ref(),
                 lines[add_start + offset].text.as_ref(),
-            );
-            lines[del_start + offset].emphasis_ranges = emphasis.old;
-            lines[add_start + offset].emphasis_ranges = emphasis.new;
+            ) {
+                lines[del_start + offset].emphasis_ranges = m.old;
+                lines[add_start + offset].emphasis_ranges = m.new;
+            }
         }
     }
 }
@@ -1012,12 +1039,9 @@ fn status_from_source(src: &SnapshotSource<'_>) -> DiffFileStatus {
     }
 }
 
-fn build_diff_from_source(src: SnapshotSource<'_>) -> BuiltDiff {
+fn build_diff_from_source(src: SnapshotSource<'_>) -> Option<DiffDocument> {
     if !src.omitted_reason.is_empty() {
-        return BuiltDiff {
-            file: None,
-            hunk_count: 0,
-        };
+        return None;
     }
 
     if src.change_type == pb::FileChangeType::Context {
@@ -1026,21 +1050,15 @@ fn build_diff_from_source(src: SnapshotSource<'_>) -> BuiltDiff {
         } else {
             src.before_content
         };
-        return BuiltDiff {
-            file: Some(DiffDocument::unchanged(src.path, src.language, content)),
-            hunk_count: 0,
-        };
+        return Some(DiffDocument::unchanged(src.path, src.language, content));
     }
 
     if src.force_unchanged {
-        return BuiltDiff {
-            file: Some(DiffDocument::unchanged(
-                src.path,
-                src.language,
-                src.after_content,
-            )),
-            hunk_count: 0,
-        };
+        return Some(DiffDocument::unchanged(
+            src.path,
+            src.language,
+            src.after_content,
+        ));
     }
 
     let status = status_from_source(&src);
@@ -1049,37 +1067,27 @@ fn build_diff_from_source(src: SnapshotSource<'_>) -> BuiltDiff {
 
     if src.before_content.is_empty() && src.after_content.is_empty() && !src.unified_diff.is_empty()
     {
-        let parsed = parse_unified_diff(
+        return parse_unified_diff(
             src.path,
             src.old_path,
             status,
             src.language,
             src.unified_diff,
         );
-        let hunk_count = parsed.as_ref().map_or(0, DiffDocument::hunk_count);
-        return BuiltDiff {
-            file: parsed,
-            hunk_count,
-        };
     }
 
-    let doc = DiffDocument::from_snapshots(
+    Some(DiffDocument::from_snapshots(
         src.path,
         old_path,
         status,
         src.language,
         src.before_content,
         src.after_content,
-    );
-    let hunk_count = doc.hunk_count();
-    BuiltDiff {
-        file: Some(doc),
-        hunk_count,
-    }
+    ))
 }
 
-/// Builds a structured full-context `DiffDocument` and hunk count directly from a `ReviewFile`.
-pub fn build_diff_from_review(file: &ReviewFile) -> BuiltDiff {
+/// Builds a structured full-context `DiffDocument` directly from a `ReviewFile`.
+pub fn build_diff_from_review(file: &ReviewFile) -> Option<DiffDocument> {
     build_diff_from_source(SnapshotSource {
         path: &file.path,
         old_path: &file.old_path,
@@ -1093,8 +1101,8 @@ pub fn build_diff_from_review(file: &ReviewFile) -> BuiltDiff {
     })
 }
 
-/// Builds a structured full-context `DiffDocument` and hunk count directly from a `CompareFileResult`.
-pub fn build_diff_from_compare(cmp: &CompareFileResult) -> BuiltDiff {
+/// Builds a structured full-context `DiffDocument` directly from a `CompareFileResult`.
+pub fn build_diff_from_compare(cmp: &CompareFileResult) -> Option<DiffDocument> {
     build_diff_from_source(SnapshotSource {
         path: &cmp.path,
         old_path: &cmp.old_path,
@@ -1140,8 +1148,8 @@ fn slice_one_based_lines(content: &str, start_line: i32, end_line: i32) -> Optio
     Some(LineSlice { start_line, text })
 }
 
-/// Builds a structured full-context `DiffDocument` and hunk count for a tutorial step file.
-pub fn build_diff_from_tutorial(file: &TutorialFile) -> BuiltDiff {
+/// Builds a structured full-context `DiffDocument` for a tutorial step file.
+pub fn build_diff_from_tutorial(file: &TutorialFile) -> Option<DiffDocument> {
     build_diff_from_source(SnapshotSource {
         path: &file.path,
         old_path: "",
@@ -1215,7 +1223,6 @@ mod tests {
             name: &'static str,
             file: ReviewFile,
             expected_status: Option<DiffFileStatus>,
-            expected_hunk_count: usize,
             expected_additions: usize,
             expected_deletions: usize,
             min_source_lines: usize,
@@ -1233,7 +1240,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: None,
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -1252,7 +1258,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Modified),
-                expected_hunk_count: 2,
                 expected_additions: 2,
                 expected_deletions: 2,
                 min_source_lines: 14,
@@ -1268,7 +1273,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Modified),
-                expected_hunk_count: 1,
                 expected_additions: 1,
                 expected_deletions: 1,
                 min_source_lines: 2,
@@ -1283,7 +1287,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Added),
-                expected_hunk_count: 1,
                 expected_additions: 1,
                 expected_deletions: 0,
                 min_source_lines: 1,
@@ -1298,7 +1301,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Deleted),
-                expected_hunk_count: 1,
                 expected_additions: 0,
                 expected_deletions: 1,
                 min_source_lines: 1,
@@ -1312,7 +1314,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Added),
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -1326,7 +1327,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Deleted),
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -1344,7 +1344,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Renamed),
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 2,
@@ -1361,7 +1360,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Modified),
-                expected_hunk_count: 1,
                 expected_additions: 1,
                 expected_deletions: 1,
                 min_source_lines: 2,
@@ -1378,7 +1376,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Unchanged),
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 1,
@@ -1393,7 +1390,6 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: None,
-                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -1403,16 +1399,10 @@ mod tests {
 
         for case in cases {
             let built = build_diff_from_review(&case.file);
-            assert_eq!(
-                built.hunk_count, case.expected_hunk_count,
-                "case '{}' hunk_count",
-                case.name
-            );
             match case.expected_status {
-                None => assert!(built.file.is_none(), "case '{}' expected None", case.name),
+                None => assert!(built.is_none(), "case '{}' expected None", case.name),
                 Some(status) => {
                     let df = built
-                        .file
                         .unwrap_or_else(|| panic!("case '{}' expected DiffDocument", case.name));
                     assert_eq!(df.status(), status, "case '{}' status", case.name);
                     assert_eq!(
@@ -1452,9 +1442,9 @@ mod tests {
             unchanged: true,
             ..Default::default()
         };
-        let cmp_built = build_diff_from_compare(&cmp_unchanged);
-        assert_eq!(cmp_built.hunk_count, 0);
-        let cmp_df = cmp_built.file.expect("compare unchanged");
+        let cmp_df = build_diff_from_compare(&cmp_unchanged).expect("compare unchanged");
+        assert_eq!(cmp_df.additions(), 0);
+        assert_eq!(cmp_df.deletions(), 0);
         assert_eq!(cmp_df.status(), DiffFileStatus::Unchanged);
         assert_eq!(cmp_df.source_lines().count(), 1);
     }
@@ -1481,6 +1471,182 @@ mod tests {
         let add_span = add.emphasis_ranges[0];
         assert_eq!(&del.text.as_ref()[del_span.start..del_span.end], "мир");
         assert_eq!(&add.text.as_ref()[add_span.start..add_span.end], "Rust");
+    }
+
+    #[test]
+    fn inline_word_diff_avoids_noise_on_go_begin_func_hunk() {
+        let before = "\
+\ttag, err := s.DB.Exec(ctx, \"UPDATE cards SET archived = true WHERE group_id = $1 AND id = $2 AND NOT archived\",
+\t\tgroupID, cardID)
+\tif err != nil {
+\t\tserverError(w, r, me.Id, err)
+\t\treturn
+\t}
+\tif tag.RowsAffected() != 1 {
+";
+        let after = "\
+\terr := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+\t\tvar exists int
+\t\tif err := tx.QueryRow(ctx, \"SELECT 1 FROM cards WHERE group_id = $1 AND id = $2 AND NOT archived FOR UPDATE\",
+\t\t\tgroupID, cardID).Scan(&exists); err != nil {
+\t\t\treturn err
+\t\t}
+\t\tif _, err := tx.Exec(ctx, \"UPDATE cards SET archived = true WHERE group_id = $1 AND id = $2 AND NOT archived\",
+\t\t\tgroupID, cardID); err != nil {
+\t\t\treturn err
+\t\t}
+\t\treturn nil
+\t})
+";
+        let doc = DiffDocument::from_snapshots(
+            "backend/internal/api/cards.go",
+            None,
+            DiffFileStatus::Modified,
+            "go",
+            before,
+            after,
+        );
+        let lines = &doc.segments()[0].lines;
+        let del_lines: Vec<&DiffLine> = lines
+            .iter()
+            .filter(|l| l.kind == DiffLineKind::Deleted)
+            .collect();
+        let add_lines: Vec<&DiffLine> = lines
+            .iter()
+            .filter(|l| l.kind == DiffLineKind::Added)
+            .collect();
+        assert_eq!(del_lines.len(), 7);
+        assert_eq!(add_lines.len(), 12);
+
+        for (idx, line) in del_lines.iter().enumerate() {
+            assert!(
+                line.emphasis_ranges.is_empty(),
+                "deleted line {idx} ({:?}) should not have word-diff emphasis: {:?}",
+                line.text,
+                line.emphasis_ranges
+            );
+        }
+        for (idx, line) in add_lines.iter().enumerate() {
+            assert!(
+                line.emphasis_ranges.is_empty(),
+                "added line {idx} ({:?}) should not have word-diff emphasis: {:?}",
+                line.text,
+                line.emphasis_ranges
+            );
+        }
+    }
+
+    #[test]
+    fn inline_word_diff_pairing_rules_table() {
+        struct Case {
+            name: &'static str,
+            before: &'static str,
+            after: &'static str,
+            expected_del_spans: &'static [&'static [&'static str]],
+            expected_add_spans: &'static [&'static [&'static str]],
+        }
+
+        let cases = [
+            Case {
+                name: "surgical parameter addition highlights only new parameter",
+                before: "init(api: any APIProtocol) {\n",
+                after: "init(api: any APIProtocol, defaults: UserDefaults) {\n",
+                expected_del_spans: &[&[]],
+                expected_add_spans: &[&[", defaults: UserDefaults"]],
+            },
+            Case {
+                name: "equal-size two-line edit pairs positionally",
+                before: "let count = computeTotalItems(alpha, beta)\nlet limit = resolvePageLimit(first, second)\n",
+                after: "let count = computeTotalItems(alpha, gamma)\nlet limit = resolvePageLimit(first, third)\n",
+                expected_del_spans: &[&["beta"], &["second"]],
+                expected_add_spans: &[&["gamma"], &["third"]],
+            },
+            Case {
+                name: "unequal structural rewrite yields zero emphasis spans",
+                before: "let a = fetchValue(item)\nreturn a\n",
+                after: "let raw = fetchValue(item)\nif raw == 0 {\n    return 0\n}\n",
+                expected_del_spans: &[&[], &[]],
+                expected_add_spans: &[&[], &[], &[], &[]],
+            },
+            Case {
+                name: "equal-size block above four lines yields zero emphasis spans",
+                before: "let line1 = keep(a1)\nlet line2 = keep(a2)\nlet line3 = keep(a3)\nlet line4 = keep(a4)\nlet line5 = keep(a5)\n",
+                after: "let line1 = keep(b1)\nlet line2 = keep(b2)\nlet line3 = keep(b3)\nlet line4 = keep(b4)\nlet line5 = keep(b5)\n",
+                expected_del_spans: &[&[], &[], &[], &[], &[]],
+                expected_add_spans: &[&[], &[], &[], &[], &[]],
+            },
+            Case {
+                name: "choppy single-line edit with three disjoint spans yields zero emphasis spans",
+                before: "fn configure(alpha: Alpha, beta: Beta, gamma: Gamma, delta: Delta, epsilon: Epsilon) {}\n",
+                after: "fn configure(alpha: AltA, beta: Beta, gamma: AltG, delta: Delta, epsilon: AltE) {}\n",
+                expected_del_spans: &[&[]],
+                expected_add_spans: &[&[]],
+            },
+        ];
+
+        for case in cases {
+            let doc = DiffDocument::from_snapshots(
+                "src/sample.rs",
+                None,
+                DiffFileStatus::Modified,
+                "rust",
+                case.before,
+                case.after,
+            );
+            let lines = &doc.segments()[0].lines;
+            let got_del: Vec<Vec<&str>> = lines
+                .iter()
+                .filter(|l| l.kind == DiffLineKind::Deleted)
+                .map(|l| {
+                    l.emphasis_ranges
+                        .iter()
+                        .map(|s| &l.text.as_ref()[s.start..s.end])
+                        .collect()
+                })
+                .collect();
+            let got_add: Vec<Vec<&str>> = lines
+                .iter()
+                .filter(|l| l.kind == DiffLineKind::Added)
+                .map(|l| {
+                    l.emphasis_ranges
+                        .iter()
+                        .map(|s| &l.text.as_ref()[s.start..s.end])
+                        .collect()
+                })
+                .collect();
+            assert_eq!(
+                got_del, case.expected_del_spans,
+                "case '{}' deleted",
+                case.name
+            );
+            assert_eq!(
+                got_add, case.expected_add_spans,
+                "case '{}' added",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn inline_word_diff_skips_indentation_only_changes() {
+        let before = "let value = 1;";
+        let after = "    let value = 1;";
+        assert!(
+            compute_pair_emphasis(before, after).is_none(),
+            "indentation-only change on word-bearing line must return None"
+        );
+        let doc = DiffDocument::from_snapshots(
+            "src/indent.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            "let value = 1;\n",
+            "    let value = 1;\n",
+        );
+        let lines = &doc.segments()[0].lines;
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].emphasis_ranges.is_empty());
+        assert!(lines[1].emphasis_ranges.is_empty());
     }
 
     #[test]
@@ -1579,9 +1745,9 @@ mod tests {
             ..Default::default()
         };
 
-        let diff_built = build_diff_from_tutorial(&modified);
-        assert_eq!(diff_built.hunk_count, 1);
-        let diff_df = diff_built.file.expect("tutorial diff");
+        let diff_df = build_diff_from_tutorial(&modified).expect("tutorial diff");
+        assert_eq!(diff_df.additions(), 1);
+        assert_eq!(diff_df.deletions(), 1);
         assert_eq!(diff_df.status(), DiffFileStatus::Modified);
         assert_eq!(diff_df.language().as_ref(), "rust");
 

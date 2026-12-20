@@ -5,9 +5,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, WeakEntity, Window, div, px,
+    AnyElement, App, AppContext as _, Context, DispatchPhase, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, canvas, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
@@ -16,6 +17,9 @@ use gpui_component::notification::NotificationType;
 use gpui_component::{ActiveTheme as _, h_flex};
 
 use crate::api::{ConnectionConfig, ConnectionState, GrpcClient, ServerMeta, normalize_grpc_url};
+use crate::macos_window::{
+    WindowResizeDrag, WindowResizeEdge, begin_window_resize, update_window_resize,
+};
 use crate::pb;
 use crate::state::{
     AppRoute, DesktopSettings, NavHistory, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal,
@@ -32,7 +36,7 @@ use super::actions::{
 };
 use super::command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
 use super::dashboard::{DashboardHandlers, DashboardProps, render_dashboard};
-use super::kit::Metrics;
+use super::kit::{HistoryStepDirection, Metrics};
 use super::knowledge::{
     DocumentView, DocumentViewEvent, InstructionsView, JobsView, JobsViewEvent, LearningsView,
     LearningsViewEvent, NoteView, NoteViewEvent, ProjectDetailEvent, ProjectDetailView,
@@ -103,6 +107,8 @@ pub struct AppShell {
     pub(crate) learnings_view: Entity<LearningsView>,
     pub(crate) resources_view: Entity<ResourcesView>,
     window_handle: gpui::AnyWindowHandle,
+    active_window_resize: Option<WindowResizeDrag>,
+    pending_window_resize: Option<Task<()>>,
     search_open: bool,
     pub(crate) focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -136,7 +142,7 @@ fn reset_window_bound_views(
     }
     if let Some(detail) = views.tutorial_detail {
         detail.update(cx, |view, cx| {
-            view.reset_for_connection(connected, window, cx)
+            view.reset_for_connection(connected, clear_filters, window, cx)
         });
     }
     views.instructions.update(cx, |view, cx| {
@@ -168,8 +174,8 @@ impl AppShell {
         let settings_view =
             cx.new(|cx| SettingsView::new(&settings, &settings_path, false, window, cx));
         let command_search = cx.new(|cx| CommandSearch::new(window, cx));
-        let reviews_inbox = cx.new(|cx| ReviewsInboxView::new(false, window, cx));
-        let tutorials_inbox = cx.new(|cx| TutorialsInboxView::new(false, window, cx));
+        let reviews_inbox = cx.new(|cx| ReviewsInboxView::new(false, cx));
+        let tutorials_inbox = cx.new(|cx| TutorialsInboxView::new(false, cx));
         let instructions_view = cx.new(|cx| InstructionsView::new(false, window, cx));
         let prompts_view = cx.new(|cx| PromptsView::new(false, window, cx));
         let jobs_view = cx.new(|cx| JobsView::new(false, cx));
@@ -351,6 +357,8 @@ impl AppShell {
             learnings_view,
             resources_view,
             window_handle: window.window_handle(),
+            active_window_resize: None,
+            pending_window_resize: None,
             search_open: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![
@@ -410,6 +418,17 @@ impl AppShell {
             return false;
         }
         self.settings = next;
+        let collapsed = self.settings.rail_collapsed;
+        if let Some(detail) = &self.review_detail {
+            detail.update(cx, |view, cx| {
+                view.set_sidebar_collapsed(collapsed, cx);
+            });
+        }
+        if let Some(detail) = &self.tutorial_detail {
+            detail.update(cx, |view, cx| {
+                view.set_sidebar_collapsed(collapsed, cx);
+            });
+        }
         self.settings_view
             .update(cx, |sv, cx| sv.sync_settings(&self.settings, cx));
         cx.notify();
@@ -476,12 +495,6 @@ impl AppShell {
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
         let endpoint_changed = prev_grpc_url.trim() != cfg.grpc_url.trim();
-        if endpoint_changed {
-            self.reviews_inbox
-                .update(cx, |inbox, cx| inbox.clear_project_filter(window, cx));
-            self.tutorials_inbox
-                .update(cx, |inbox, cx| inbox.clear_project_filter(window, cx));
-        }
         self.reset_persistent_non_window_views(true, endpoint_changed, cx);
         reset_window_bound_views(
             self.window_bound_views(),
@@ -529,10 +542,12 @@ impl AppShell {
         clear_filters: bool,
         cx: &mut Context<Self>,
     ) {
-        self.reviews_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(connected, cx));
-        self.tutorials_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(connected, cx));
+        self.reviews_inbox.update(cx, |inbox, cx| {
+            inbox.reset_for_connection(connected, clear_filters, cx);
+        });
+        self.tutorials_inbox.update(cx, |inbox, cx| {
+            inbox.reset_for_connection(connected, clear_filters, cx);
+        });
         self.prompts_view
             .update(cx, |view, cx| view.reset_for_connection(connected, cx));
         self.jobs_view.update(cx, |view, cx| {
@@ -583,14 +598,18 @@ impl AppShell {
             return;
         }
         let connected = self.has_configured_client();
+        let rail_collapsed = self.settings.rail_collapsed;
         let id = review_id.to_string();
-        let detail = cx.new(|cx| ReviewDetailView::new(id, connected, window, cx));
+        let detail = cx.new(|cx| ReviewDetailView::new(id, connected, rail_collapsed, window, cx));
         let sub = cx.subscribe_in(
             &detail,
             window,
             |this, _, event: &ReviewDetailEvent, window, cx| match event {
                 ReviewDetailEvent::Navigate(next) => {
                     this.navigate(next.clone(), window, cx);
+                }
+                ReviewDetailEvent::NavHistoryChanged => {
+                    cx.notify();
                 }
                 ReviewDetailEvent::ReviewDeleted { .. } => {
                     push_toast(window, NotificationType::Success, "Review deleted", cx);
@@ -616,8 +635,10 @@ impl AppShell {
             return;
         }
         let connected = self.has_configured_client();
+        let rail_collapsed = self.settings.rail_collapsed;
         let id = tutorial_id.to_string();
-        let detail = cx.new(|cx| TutorialDetailView::new(id, connected, window, cx));
+        let detail =
+            cx.new(|cx| TutorialDetailView::new(id, connected, rail_collapsed, window, cx));
         let sub = cx.subscribe_in(
             &detail,
             window,
@@ -634,6 +655,9 @@ impl AppShell {
                         window,
                         cx,
                     );
+                }
+                TutorialDetailEvent::NavHistoryChanged => {
+                    cx.notify();
                 }
                 TutorialDetailEvent::Deleted => {
                     this.tutorial_detail_sub = None;
@@ -749,13 +773,13 @@ impl AppShell {
             let route = match target {
                 ProjectFilterTarget::Reviews => {
                     this.reviews_inbox.update(cx, |inbox, cx| {
-                        inbox.set_project_filter_with_input(project_name, window, cx);
+                        inbox.set_project_filter(project_name, cx);
                     });
                     AppRoute::Reviews
                 }
                 ProjectFilterTarget::Tutorials => {
                     this.tutorials_inbox.update(cx, |inbox, cx| {
-                        inbox.set_project_filter_with_input(project_name, window, cx);
+                        inbox.set_project_filter(project_name, cx);
                     });
                     AppRoute::Tutorials
                 }
@@ -919,8 +943,91 @@ impl AppShell {
         });
     }
 
-    /// Steps backward in navigation history, prompting before discarding unsent review or tutorial drafts.
+    fn active_detail_can_go_back(&self, cx: &App) -> bool {
+        match &self.route {
+            AppRoute::ReviewDetail { .. } => self
+                .review_detail
+                .as_ref()
+                .is_some_and(|view| view.read(cx).can_go_back()),
+            AppRoute::TutorialDetail { .. } => self
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|view| view.read(cx).can_go_back()),
+            _ => false,
+        }
+    }
+
+    fn active_detail_can_go_forward(&self, cx: &App) -> bool {
+        match &self.route {
+            AppRoute::ReviewDetail { .. } => self
+                .review_detail
+                .as_ref()
+                .is_some_and(|view| view.read(cx).can_go_forward()),
+            AppRoute::TutorialDetail { .. } => self
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|view| view.read(cx).can_go_forward()),
+            _ => false,
+        }
+    }
+
+    fn step_active_detail_history(
+        &mut self,
+        dir: HistoryStepDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let handled = match &self.route {
+            AppRoute::ReviewDetail { .. } => {
+                let Some(detail) = self.review_detail.clone() else {
+                    return false;
+                };
+                let can_step = match dir {
+                    HistoryStepDirection::Back => detail.read(cx).can_go_back(),
+                    HistoryStepDirection::Forward => detail.read(cx).can_go_forward(),
+                };
+                if !can_step {
+                    return false;
+                }
+                self.close_command_search(window, cx);
+                detail.update(cx, |this, cx| match dir {
+                    HistoryStepDirection::Back => this.go_back(window, cx),
+                    HistoryStepDirection::Forward => this.go_forward(window, cx),
+                })
+            }
+            AppRoute::TutorialDetail { .. } => {
+                let Some(detail) = self.tutorial_detail.clone() else {
+                    return false;
+                };
+                let can_step = match dir {
+                    HistoryStepDirection::Back => detail.read(cx).can_go_back(),
+                    HistoryStepDirection::Forward => detail.read(cx).can_go_forward(),
+                };
+                if !can_step {
+                    return false;
+                }
+                self.close_command_search(window, cx);
+                detail.update(cx, |this, cx| match dir {
+                    HistoryStepDirection::Back => this.go_back(window, cx),
+                    HistoryStepDirection::Forward => this.go_forward(window, cx),
+                })
+            }
+            _ => false,
+        };
+        if handled {
+            if !window.has_active_dialog(cx) {
+                self.focus_active_view(window, cx);
+            }
+            cx.notify();
+        }
+        handled
+    }
+
+    /// Steps backward in intra-view jump history or route history, prompting before discarding unsent drafts when leaving a route.
     pub fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step_active_detail_history(HistoryStepDirection::Back, window, cx) {
+            return;
+        }
         if !self.nav_history.can_back() {
             return;
         }
@@ -932,8 +1039,11 @@ impl AppShell {
         });
     }
 
-    /// Steps forward in navigation history, prompting before discarding unsent review or tutorial drafts.
+    /// Steps forward in intra-view jump history or route history, prompting before discarding unsent drafts when leaving a route.
     pub fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step_active_detail_history(HistoryStepDirection::Forward, window, cx) {
+            return;
+        }
         if !self.nav_history.can_forward() {
             return;
         }
@@ -1111,7 +1221,9 @@ impl AppShell {
         self.search_open = false;
         self.command_search
             .update(cx, |search, cx| search.cancel_pending(cx));
-        self.focus_active_view(window, cx);
+        if !window.has_active_dialog(cx) {
+            self.focus_active_view(window, cx);
+        }
         cx.notify();
     }
 
@@ -1129,9 +1241,9 @@ impl AppShell {
         self.workspace_store
             .update(cx, |store, cx| store.disconnect(cx));
         self.reviews_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
+            .update(cx, |inbox, cx| inbox.reset_for_connection(false, false, cx));
         self.tutorials_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
+            .update(cx, |inbox, cx| inbox.reset_for_connection(false, false, cx));
         if let Some(detail) = &self.review_detail {
             detail.update(cx, |view, cx| view.disconnect_for_connection(cx));
         }
@@ -1315,7 +1427,9 @@ impl AppShell {
                                 cx.defer(move |cx| {
                                     let _ = window_handle.update(cx, |_, window, cx| {
                                         let _ = shell_weak.update(cx, |this, cx| {
-                                            this.focus_active_view(window, cx);
+                                            if !window.has_active_dialog(cx) {
+                                                this.focus_active_view(window, cx);
+                                            }
                                         });
                                     });
                                 });
@@ -1640,7 +1754,7 @@ impl AppShell {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         struct ShellChrome {
             titlebar: AnyElement,
             rail: AnyElement,
@@ -1679,8 +1793,9 @@ impl Render for AppShell {
                     detail_title,
                     connection_state: &self.connection_state,
                     stream_status: &workspace.stream_status,
-                    can_back: self.nav_history.can_back(),
-                    can_forward: self.nav_history.can_forward(),
+                    can_back: self.active_detail_can_go_back(cx) || self.nav_history.can_back(),
+                    can_forward: self.active_detail_can_go_forward(cx)
+                        || self.nav_history.can_forward(),
                     rail_collapsed: self.settings.rail_collapsed,
                     theme_pref: self.settings.theme,
                     palette,
@@ -1769,6 +1884,7 @@ impl Render for AppShell {
                 .min_h_0()
                 .overflow_y_scroll()
                 .overflow_x_hidden()
+                .restrict_scroll_to_axis()
                 .p(px(Metrics::PAGE_EDGE))
                 .child(content)
                 .into_any_element(),
@@ -1805,6 +1921,112 @@ impl Render for AppShell {
                     .flex_col()
                     .child(workspace_body),
             );
+
+        let show_resize_handles = cfg!(target_os = "macos") && !window.is_fullscreen();
+        if !show_resize_handles {
+            self.active_window_resize = None;
+            self.pending_window_resize = None;
+        }
+        let active_resize = self.active_window_resize;
+        let shell = cx.entity();
+        let resize_overlay = show_resize_handles.then(|| {
+            let capture_layer = canvas(
+                |_, _, _| (),
+                move |_, (), window, _cx| {
+                    if let Some(drag) = active_resize {
+                        window.set_window_cursor_style(drag.edge.cursor());
+                    }
+                    let shell_move = shell.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let Some(drag) = shell_move.read(cx).active_window_resize else {
+                            return;
+                        };
+                        if event.dragging() {
+                            let next_task = update_window_resize(window, drag, cx);
+                            shell_move.update(cx, |this, _| {
+                                this.pending_window_resize = next_task;
+                            });
+                            cx.stop_propagation();
+                        } else {
+                            shell_move.update(cx, |this, cx| {
+                                this.active_window_resize = None;
+                                cx.notify();
+                            });
+                        }
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                            return;
+                        }
+                        if shell.read(cx).active_window_resize.is_some() {
+                            shell.update(cx, |this, cx| {
+                                this.active_window_resize = None;
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0();
+
+            let handles = WindowResizeEdge::ALL.into_iter().map(|edge| {
+                let (id, geom) = match edge {
+                    WindowResizeEdge::Left => (
+                        "window-resize-left",
+                        div().left_0().top(px(8.)).bottom(px(10.)).w(px(6.)),
+                    ),
+                    WindowResizeEdge::Right => (
+                        "window-resize-right",
+                        div().right_0().top(px(8.)).bottom(px(12.)).w(px(6.)),
+                    ),
+                    WindowResizeEdge::Top => (
+                        "window-resize-top",
+                        div().top_0().left(px(8.)).right(px(10.)).h(px(5.)),
+                    ),
+                    WindowResizeEdge::Bottom => (
+                        "window-resize-bottom",
+                        div().bottom_0().left(px(10.)).right(px(12.)).h(px(6.)),
+                    ),
+                    WindowResizeEdge::TopLeft => (
+                        "window-resize-top-left",
+                        div().top_0().left_0().w(px(8.)).h(px(8.)),
+                    ),
+                    WindowResizeEdge::TopRight => (
+                        "window-resize-top-right",
+                        div().top_0().right_0().w(px(10.)).h(px(8.)),
+                    ),
+                    WindowResizeEdge::BottomLeft => (
+                        "window-resize-bottom-left",
+                        div().bottom_0().left_0().w(px(10.)).h(px(10.)),
+                    ),
+                    WindowResizeEdge::BottomRight => (
+                        "window-resize-bottom-right",
+                        div().bottom_0().right_0().w(px(12.)).h(px(12.)),
+                    ),
+                };
+                geom.id(id).absolute().cursor(edge.cursor()).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(drag) = begin_window_resize(window, edge) {
+                            this.active_window_resize = Some(drag);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+            });
+
+            div()
+                .absolute()
+                .inset_0()
+                .child(capture_layer)
+                .children(handles)
+        });
 
         div()
             .id("krakozhia-shell")
@@ -1872,6 +2094,7 @@ impl Render for AppShell {
                     .child(chrome.rail)
                     .child(content_panel),
             )
+            .when_some(resize_overlay, |el, overlay| el.child(overlay))
             .when(self.search_open, |el| {
                 el.child(
                     div()
@@ -2817,6 +3040,49 @@ mod tests {
         visual_cx.read_entity(&shell, |this, _| {
             assert!(!this.is_search_open());
             assert_eq!(this.settings().theme, ThemePreference::Dark);
+        });
+    }
+
+    #[gpui::test]
+    fn detail_history_navigation_closes_command_search_overlay(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (shell, visual_cx) = open_shell(
+            cx,
+            DesktopSettings::default(),
+            dir.path().join("settings.json"),
+        );
+
+        visual_cx.update(|window, cx| {
+            shell.update(cx, |this, cx| {
+                this.navigate_confirmed(
+                    AppRoute::ReviewDetail {
+                        id: "rev_search_close".to_string(),
+                    },
+                    window,
+                    cx,
+                );
+                let detail = this.review_detail.clone().expect("review detail mounted");
+                detail.update(cx, |d, cx| {
+                    d.set_tab(crate::ui::review::ReviewTab::Findings, window, cx);
+                });
+                this.open_command_search(window, cx);
+                assert!(this.is_search_open());
+                this.navigate_back(window, cx);
+            });
+        });
+        draw_frames(visual_cx, 2);
+
+        visual_cx.read_entity(&shell, |this, cx| {
+            assert!(
+                !this.is_search_open(),
+                "intra-view NavigateBack must close open CommandSearch overlay"
+            );
+            let detail = this.review_detail.as_ref().expect("review detail");
+            assert_eq!(
+                detail.read(cx).active_tab,
+                crate::ui::review::ReviewTab::Changes
+            );
         });
     }
 }

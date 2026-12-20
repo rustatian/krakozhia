@@ -35,7 +35,7 @@ gpui-component = { version = "1.0.0", default-features = false, features = [
 gpui-kit-assets = "1.0.0"
 gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 imara-diff = { version = "0.2", default-features = false }
-merman = { version = "0.12.5", default-features = false, features = ["all-diagrams", "layout-cytoscape", "layout-dagre", "svg"] }
+merman = { version = "0.12.5", default-features = false, features = ["all-diagrams", "draw-list", "layout-cytoscape", "layout-dagre", "svg"] }
 prost = "0.14.6"
 prost-types = "0.14.6"
 serde = { version = "1", features = ["derive"] }
@@ -47,6 +47,7 @@ tonic-prost = "0.14.11"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tree-sitter = "0.27.3"
+unicode-width = "0.2"
 url = "2"
 
 [dev-dependencies]
@@ -54,6 +55,12 @@ gpui = { version = "0.3.0", features = ["test-support"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "sync"] }
 tokio-stream = { version = "0.1", features = ["net"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSColor", "NSEvent", "NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-core-foundation", "objc2-core-graphics", "objc2-quartz-core"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "objc2-core-foundation"] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer", "objc2-core-foundation", "objc2-core-graphics"] }
+raw-window-handle = "0.6.2"
 
 [build-dependencies]
 prost = "0.14.6"

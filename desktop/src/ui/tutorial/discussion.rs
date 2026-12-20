@@ -3,11 +3,8 @@ use std::collections::HashSet;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use gpui_component::clipboard::Clipboard;
-use gpui_component::input::Textarea;
-use gpui_component::text::TextView;
 use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -15,8 +12,8 @@ use crate::api::{CodeReference, TutorialCommentThread, TutorialNote, relative_ti
 use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, neutral_badge,
-    section_header, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, copy_button,
+    markdown_view, neutral_badge, recessed_textarea, section_header, surface_card, tone_badge,
 };
 use crate::ui::review::badges::{comment_status_style, now_unix_secs};
 
@@ -171,10 +168,12 @@ impl TutorialDetailView {
                                         .gap(px(4.))
                                         .when(!snippet.trim().is_empty(), |el| {
                                             el.child(
-                                                Clipboard::new(SharedString::from(format!(
-                                                    "copy-{ref_key}"
-                                                )))
-                                                .value(snippet.clone())
+                                                copy_button(
+                                                    format!("copy-{ref_key}"),
+                                                    snippet.clone(),
+                                                    ActionSize::Row,
+                                                    palette,
+                                                )
                                                 .tooltip("Copy snippet"),
                                             )
                                         })
@@ -306,14 +305,12 @@ impl TutorialDetailView {
                                 )
                             }),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("{id_prefix}-note-md-{}", note.id)),
-                            note.body_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    )
+                    .child(markdown_view(
+                        SharedString::from(format!("{id_prefix}-note-md-{}", note.id)),
+                        note.body_md.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    ))
                     .when_some(refs_el, |el, r| el.child(r)),
             )
     }
@@ -323,6 +320,7 @@ impl TutorialDetailView {
         thread: &TutorialCommentThread,
         opts: CommentCardOptions<'_>,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let root = &thread.root;
@@ -359,7 +357,7 @@ impl TutorialDetailView {
         let mut card = v_flex()
             .w_full()
             .min_w_0()
-            .p(px(if opts.compact { 10. } else { 12. }))
+            .p(px(12.))
             .gap(px(8.))
             .child(
                 h_flex()
@@ -489,24 +487,24 @@ impl TutorialDetailView {
                             )
                             .child(
                                 div().flex_shrink_0().child(
-                                    Clipboard::new(SharedString::from(format!(
-                                        "{id_prefix}-copy-snippet-{cid}"
-                                    )))
-                                    .value(root.code_snippet.clone())
+                                    copy_button(
+                                        format!("{id_prefix}-copy-snippet-{cid}"),
+                                        root.code_snippet.clone(),
+                                        ActionSize::Row,
+                                        palette,
+                                    )
                                     .tooltip("Copy snippet"),
                                 ),
                             ),
                     )
                 },
             )
-            .child(
-                TextView::markdown(
-                    SharedString::from(format!("{id_prefix}-comment-body-{cid}")),
-                    root.body.clone(),
-                )
-                .plugin(self.mermaid_plugin.clone())
-                .selectable(true),
-            )
+            .child(markdown_view(
+                SharedString::from(format!("{id_prefix}-comment-body-{cid}")),
+                root.body.clone(),
+                self.mermaid_plugin.clone(),
+                palette,
+            ))
             .when_some(root_refs, |el, r| el.child(r));
 
         if !thread.replies.is_empty() {
@@ -557,14 +555,12 @@ impl TutorialDetailView {
                                         .child(relative_time_label(reply.created_at, now)),
                                 ),
                         )
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("{id_prefix}-reply-body-{}", reply.id)),
-                                reply.body.clone(),
-                            )
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true),
-                        )
+                        .child(markdown_view(
+                            SharedString::from(format!("{id_prefix}-reply-body-{}", reply.id)),
+                            reply.body.clone(),
+                            self.mermaid_plugin.clone(),
+                            palette,
+                        ))
                         .when_some(rep_refs, |el, r| el.child(r)),
                 );
             }
@@ -578,8 +574,17 @@ impl TutorialDetailView {
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .gap(px(6.))
-                    .child(Textarea::new(&entry.input).disabled(self.busy))
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
+                    .gap(px(8.))
+                    .child(recessed_textarea(
+                        &entry.input,
+                        self.busy,
+                        palette,
+                        window,
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .items_center()
@@ -632,7 +637,7 @@ impl TutorialDetailView {
                     id: SharedString::from(format!("{id_prefix}-reply-open-{cid}")),
                     label: Some("Reply".into()),
                     icon: Some(IconName::MessageSquare),
-                    variant: ActionVariant::Ghost,
+                    variant: ActionVariant::Secondary,
                     size: ActionSize::Row,
                     disabled: false,
                     tooltip: None,
@@ -648,6 +653,8 @@ impl TutorialDetailView {
 
         let card_shell = if opts.compact {
             surface_card(palette)
+                .rounded(px(Metrics::RADIUS_MD))
+                .shadow_sm()
         } else {
             surface_card(palette).bg(palette.bg)
         };
@@ -659,6 +666,7 @@ impl TutorialDetailView {
         step_index: i32,
         is_overview: bool,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Div {
         let now = now_unix_secs();
@@ -686,12 +694,15 @@ impl TutorialDetailView {
             .collect();
 
         let filter_scope = if is_overview { "overview" } else { "step" };
-        let mut filters = h_flex()
-            .w_full()
-            .min_w_0()
+        let mut filters_tray = h_flex()
             .items_center()
-            .gap(px(4.))
-            .flex_wrap();
+            .flex_wrap()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(Metrics::RADIUS_MD))
+            .bg(palette.surface_2)
+            .border_1()
+            .border_color(palette.border);
         for opt in CommentStatusFilter::ALL {
             let count = all_for_scope
                 .iter()
@@ -699,7 +710,7 @@ impl TutorialDetailView {
                 .count();
             let active = self.qa_status_filter == opt;
             let view_opt = view.clone();
-            filters = filters.child(action_button(
+            filters_tray = filters_tray.child(action_button(
                 ActionButtonSpec {
                     id: SharedString::from(format!("tut-qa-filter-{filter_scope}-{}", opt.label())),
                     label: Some(format!("{} ({count})", opt.label()).into()),
@@ -722,6 +733,11 @@ impl TutorialDetailView {
                 },
             ));
         }
+        let filters = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .child(filters_tray);
 
         let composer_entity = if is_overview {
             &self.overview_composer
@@ -767,24 +783,20 @@ impl TutorialDetailView {
                         now,
                     },
                     palette,
+                    window,
                     cx,
                 ));
             }
             panel = panel.child(threads);
         }
 
-        let submit_variant = if self.inline_composer.is_none() {
-            ActionVariant::Primary
-        } else {
-            ActionVariant::Secondary
-        };
         let composer_box = v_flex()
             .w_full()
             .min_w_0()
             .pt(px(8.))
             .border_t_1()
             .border_color(palette.border_subtle)
-            .gap(px(6.))
+            .gap(px(8.))
             .child(
                 h_flex()
                     .w_full()
@@ -807,7 +819,13 @@ impl TutorialDetailView {
                             .child("Cmd/Ctrl+Enter to send"),
                     ),
             )
-            .child(Textarea::new(composer_entity).disabled(self.busy))
+            .child(recessed_textarea(
+                composer_entity,
+                self.busy,
+                palette,
+                window,
+                cx,
+            ))
             .child(h_flex().justify_end().child(action_button(
                 ActionButtonSpec {
                     id: SharedString::from(if is_overview {
@@ -817,7 +835,7 @@ impl TutorialDetailView {
                     }),
                     label: Some("Ask".into()),
                     icon: Some(IconName::Send),
-                    variant: submit_variant,
+                    variant: ActionVariant::Secondary,
                     size: ActionSize::Standard,
                     disabled: self.busy,
                     tooltip: None,

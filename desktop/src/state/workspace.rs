@@ -250,6 +250,7 @@ pub struct WorkspaceTutorialItem {
     pub open_comment_count: i32,
     pub created_at: Option<i64>,
     pub updated_at: Option<i64>,
+    pub updated_at_nanos: i32,
 }
 
 impl WorkspaceTutorialItem {
@@ -267,6 +268,7 @@ impl WorkspaceTutorialItem {
 impl From<pb::TutorialSummary> for WorkspaceTutorialItem {
     fn from(summary: pb::TutorialSummary) -> Self {
         let t = summary.tutorial.unwrap_or_default();
+        let updated_at_nanos = t.updated_at.as_ref().map_or(0, |ts| ts.nanos);
         Self {
             url: summary.url,
             id: t.id,
@@ -284,6 +286,7 @@ impl From<pb::TutorialSummary> for WorkspaceTutorialItem {
             open_comment_count: summary.open_comment_count,
             created_at: ts_seconds(t.created_at),
             updated_at: ts_seconds(t.updated_at),
+            updated_at_nanos,
         }
     }
 }
@@ -334,14 +337,49 @@ pub struct WorkspaceState {
     pub recent_activity: Vec<WorkspaceActivityEntry>,
 }
 
+/// Sort key matching backend `(updated_at, id)` ordering across reviews and tutorials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordSortKey<'a> {
+    pub updated_at: Option<i64>,
+    pub updated_at_nanos: i32,
+    pub id: &'a str,
+}
+
+fn cmp_updated_at_desc(a: RecordSortKey<'_>, b: RecordSortKey<'_>) -> std::cmp::Ordering {
+    let ts_a = a
+        .updated_at
+        .map_or((i64::MIN, 0), |s| (s, a.updated_at_nanos));
+    let ts_b = b
+        .updated_at
+        .map_or((i64::MIN, 0), |s| (s, b.updated_at_nanos));
+    std::cmp::Reverse(ts_a).cmp(&std::cmp::Reverse(ts_b))
+}
+
+/// Orders reviews by `updated_at DESC, id ASC` (matching `internal/store/reviews.go`).
+pub fn cmp_review_summary_desc(a: &ReviewSummary, b: &ReviewSummary) -> std::cmp::Ordering {
+    let key_a = RecordSortKey {
+        updated_at: a.review.updated_at,
+        updated_at_nanos: a.review.updated_at_nanos,
+        id: &a.review.id,
+    };
+    let key_b = RecordSortKey {
+        updated_at: b.review.updated_at,
+        updated_at_nanos: b.review.updated_at_nanos,
+        id: &b.review.id,
+    };
+    cmp_updated_at_desc(key_a, key_b).then_with(|| key_a.id.cmp(key_b.id))
+}
+
+/// Orders tutorials by `updated_at DESC, id DESC` (matching `internal/store/tutorials.go`).
+pub(crate) fn cmp_tutorial_sort_key_desc(
+    a: RecordSortKey<'_>,
+    b: RecordSortKey<'_>,
+) -> std::cmp::Ordering {
+    cmp_updated_at_desc(a, b).then_with(|| std::cmp::Reverse(a.id).cmp(&std::cmp::Reverse(b.id)))
+}
+
 fn sort_reviews(reviews: &mut [ReviewSummary]) {
-    reviews.sort_by(|a, b| {
-        b.review
-            .updated_at
-            .unwrap_or(0)
-            .cmp(&a.review.updated_at.unwrap_or(0))
-            .then_with(|| a.review.id.cmp(&b.review.id))
-    });
+    reviews.sort_by(cmp_review_summary_desc);
 }
 
 fn sort_learnings(learnings: &mut [WorkspaceLearningItem]) {
@@ -355,10 +393,18 @@ fn sort_learnings(learnings: &mut [WorkspaceLearningItem]) {
 
 fn sort_tutorials(tutorials: &mut [WorkspaceTutorialItem]) {
     tutorials.sort_by(|a, b| {
-        b.updated_at
-            .unwrap_or(0)
-            .cmp(&a.updated_at.unwrap_or(0))
-            .then_with(|| a.id.cmp(&b.id))
+        cmp_tutorial_sort_key_desc(
+            RecordSortKey {
+                updated_at: a.updated_at,
+                updated_at_nanos: a.updated_at_nanos,
+                id: &a.id,
+            },
+            RecordSortKey {
+                updated_at: b.updated_at,
+                updated_at_nanos: b.updated_at_nanos,
+                id: &b.id,
+            },
+        )
     });
 }
 
@@ -536,13 +582,7 @@ impl WorkspaceState {
         items.sort_by(|a, b| {
             review_attention_tier(b)
                 .cmp(&review_attention_tier(a))
-                .then_with(|| {
-                    b.review
-                        .updated_at
-                        .unwrap_or(0)
-                        .cmp(&a.review.updated_at.unwrap_or(0))
-                })
-                .then_with(|| a.review.id.cmp(&b.review.id))
+                .then_with(|| cmp_review_summary_desc(a, b))
         });
         items
     }
@@ -1188,5 +1228,102 @@ mod tests {
             assert!(!s.state.tutorials_snapshot_capped);
             assert!(s.state.tutorials.is_empty());
         });
+    }
+
+    #[test]
+    fn sort_reviews_and_tutorials_handle_subsecond_nanos_and_id_tiebreak() {
+        let mut reviews = vec![
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_a_old".to_string(),
+                    updated_at: Some(100),
+                    updated_at_nanos: 100,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_z_new".to_string(),
+                    updated_at: Some(100),
+                    updated_at_nanos: 500,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_a_tie".to_string(),
+                    updated_at: Some(100),
+                    updated_at_nanos: 500,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_zero".to_string(),
+                    updated_at: Some(0),
+                    updated_at_nanos: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_neg".to_string(),
+                    updated_at: Some(-5),
+                    updated_at_nanos: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_none".to_string(),
+                    updated_at: None,
+                    updated_at_nanos: 999,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        sort_reviews(&mut reviews);
+        let review_ids: Vec<&str> = reviews.iter().map(|r| r.review.id.as_str()).collect();
+        assert_eq!(
+            review_ids,
+            vec![
+                "rev_a_tie",
+                "rev_z_new",
+                "rev_a_old",
+                "rev_zero",
+                "rev_neg",
+                "rev_none"
+            ]
+        );
+
+        let mut tutorials = vec![
+            WorkspaceTutorialItem {
+                id: "tut_z_old".to_string(),
+                updated_at: Some(100),
+                updated_at_nanos: 100,
+                ..Default::default()
+            },
+            WorkspaceTutorialItem {
+                id: "tut_a_new".to_string(),
+                updated_at: Some(100),
+                updated_at_nanos: 500,
+                ..Default::default()
+            },
+            WorkspaceTutorialItem {
+                id: "tut_m_tie".to_string(),
+                updated_at: Some(100),
+                updated_at_nanos: 500,
+                ..Default::default()
+            },
+        ];
+        sort_tutorials(&mut tutorials);
+        let tutorial_ids: Vec<&str> = tutorials.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(tutorial_ids, vec!["tut_m_tie", "tut_a_new", "tut_z_old"]);
     }
 }

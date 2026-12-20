@@ -2,15 +2,11 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
+    Anchor, AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, px,
 };
-use gpui_component::button::Button;
-use gpui_component::clipboard::Clipboard;
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::text::TextView;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
@@ -21,14 +17,15 @@ use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGloba
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::UrlHandler;
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
-    neutral_badge, pane_header, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SelectMenuSpec,
+    action_button, copy_button, empty_state, error_panel, markdown_view, neutral_badge,
+    pane_header, select_menu, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::rail::NavigateHandler;
 use crate::ui::review::badges::now_unix_secs;
 
-use super::{open_safe_markdown_link, render_related_records_card};
+use super::render_related_records_card;
 
 /// Events emitted from `DocumentView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,11 +292,7 @@ impl gpui::Render for DocumentView {
         };
 
         let header = self.render_header(now, palette, cx);
-        let mut body = v_flex()
-            .w_full()
-            .min_w_0()
-            .max_w(px(1080.))
-            .gap(px(Metrics::SECTION_GAP));
+        let mut body = v_flex().w_full().min_w_0().gap(px(Metrics::SECTION_GAP));
 
         if let Some(err) = &self.error {
             body = body.child(error_panel("doc-view-error", err.clone(), palette, None));
@@ -390,17 +383,12 @@ impl gpui::Render for DocumentView {
             } else {
                 doc.content_md.clone()
             };
-            body = body.child(
-                surface_card(palette).p(px(20.)).child(
-                    TextView::markdown(
-                        SharedString::from(format!("doc-markdown-{}-r{}", doc.id, doc.revision)),
-                        markdown_content,
-                    )
-                    .plugin(self.mermaid_plugin.clone())
-                    .selectable(true)
-                    .on_link_click(open_safe_markdown_link),
-                ),
-            );
+            body = body.child(surface_card(palette).p(px(20.)).child(markdown_view(
+                SharedString::from(format!("doc-markdown-{}-r{}", doc.id, doc.revision)),
+                markdown_content,
+                self.mermaid_plugin.clone(),
+                palette,
+            )));
 
             if let Some(related_card) = render_related_records_card(
                 "doc-related",
@@ -428,7 +416,9 @@ impl gpui::Render for DocumentView {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
@@ -465,32 +455,31 @@ impl DocumentView {
                     current_rev
                 };
                 let entity = cx.entity();
-                Button::new("doc-revision-select")
-                    .outline()
-                    .xsmall()
-                    .label(format!("r{active_rev} / r{current_rev}"))
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for rev in (1..=current_rev).rev() {
-                            let label = if rev == current_rev {
-                                format!("r{rev} (latest)")
-                            } else {
-                                format!("r{rev}")
-                            };
-                            let entity = entity.clone();
-                            let target_rev = if rev == current_rev { 0 } else { rev };
-                            menu = menu.item(
-                                PopupMenuItem::new(label)
-                                    .checked(rev == active_rev)
-                                    .on_click(move |_, _, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.select_revision(target_rev, cx);
-                                        });
-                                    }),
-                            );
+                let picker = super::build_revision_picker_model(current_rev, active_rev);
+                let target_revs = picker.target_revs;
+                select_menu(
+                    SelectMenuSpec::new(
+                        DropdownButtonSpec {
+                            id: "doc-revision-select".into(),
+                            label: format!("r{active_rev} / r{current_rev}").into(),
+                            icon: None,
+                            size: ActionSize::Standard,
+                            disabled: false,
+                            tooltip: Some("Switch document revision".into()),
+                            palette,
+                        },
+                        picker.options,
+                    )
+                    .anchor(Anchor::TopRight)
+                    .min_width(170.0),
+                    move |idx, _, cx| {
+                        if let Some(&target_rev) = target_revs.get(idx) {
+                            entity.update(cx, |this, cx| {
+                                this.select_revision(target_rev, cx);
+                            });
                         }
-                        menu
-                    })
-                    .into_any_element()
+                    },
+                )
             });
 
         let right_actions = h_flex()
@@ -500,9 +489,13 @@ impl DocumentView {
             .when_some(revision_picker, |el, picker| el.child(picker))
             .when_some(self.detail.as_ref(), |el, doc| {
                 el.child(
-                    Clipboard::new("doc-copy-md")
-                        .value(doc.content_md.clone())
-                        .tooltip("Copy Markdown"),
+                    copy_button(
+                        "doc-copy-md",
+                        doc.content_md.clone(),
+                        ActionSize::Standard,
+                        palette,
+                    )
+                    .tooltip("Copy Markdown"),
                 )
             })
             .into_any_element();
@@ -510,6 +503,7 @@ impl DocumentView {
         let view_proj = cx.entity();
 
         v_flex()
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .px(px(Metrics::PAGE_EDGE))

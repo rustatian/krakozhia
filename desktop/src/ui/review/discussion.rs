@@ -1,11 +1,9 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::Textarea;
-use gpui_component::text::TextView;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -13,8 +11,9 @@ use crate::api::{ReviewComment, ReviewCommentThread, ReviewDetail, relative_time
 use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state,
-    neutral_badge, section_header, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, ComposerCardSpec, Metrics, action_button,
+    composer_card, empty_state, markdown_view, neutral_badge, recessed_textarea, surface_card,
+    tone_badge,
 };
 
 use super::badges::{comment_status_style, now_unix_secs};
@@ -43,53 +42,39 @@ impl ReviewDetailView {
         &self,
         detail: &ReviewDetail,
         palette: ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let now = now_unix_secs();
         let view = cx.entity();
-        let mut content = v_flex().w_full().min_w_0().gap(px(14.)).child(
-            surface_card(palette).child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .p(px(14.))
-                    .gap(px(8.))
-                    .child(section_header("Add a general comment", None, palette))
-                    .child(Textarea::new(&self.general_composer).disabled(self.busy))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(Metrics::TYPE_META))
-                                    .text_color(palette.fg_subtle)
-                                    .child("Cmd/Ctrl+Enter to post"),
-                            )
-                            .child(action_button(
-                                ActionButtonSpec {
-                                    id: "discussion-post-general".into(),
-                                    label: Some("Post comment".into()),
-                                    icon: Some(IconName::Send),
-                                    variant: ActionVariant::Primary,
-                                    size: ActionSize::Standard,
-                                    disabled: self.busy,
-                                    tooltip: None,
-                                    palette,
-                                },
-                                move |window, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.submit_general_comment(window, cx);
-                                    });
-                                },
-                            )),
-                    ),
-            ),
-        );
+        let mut content = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(14.))
+            .child(composer_card(
+                ComposerCardSpec {
+                    title: Some("Add a general comment".into()),
+                    location: None,
+                    header_hint: None,
+                    footer_hint: Some("Cmd/Ctrl+Enter to post".into()),
+                    submit_id: "discussion-post-general".into(),
+                    submit_label: "Post comment".into(),
+                    submit_icon: Some(IconName::Send),
+                    submit_variant: ActionVariant::Secondary,
+                    button_size: ActionSize::Standard,
+                    disabled: self.busy,
+                    palette,
+                },
+                &self.general_composer,
+                None,
+                move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.submit_general_comment(window, cx);
+                    });
+                },
+                window,
+                cx,
+            ));
 
         if detail.comments.is_empty() {
             content = content.child(surface_card(palette).child(empty_state(
@@ -101,17 +86,21 @@ impl ReviewDetailView {
             )));
         } else {
             for thread in &detail.comments {
-                content =
-                    content.child(self.render_comment_thread_card(thread, false, now, palette, cx));
+                content = content.child(
+                    self.render_comment_thread_card(thread, false, now, palette, window, cx),
+                );
             }
         }
 
         div()
             .id("review-discussion-scroll")
+            .track_scroll(&self.discussion_scroll_handle)
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .overflow_x_hidden()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .p(px(Metrics::PAGE_EDGE))
             .child(content)
             .into_any_element()
@@ -123,6 +112,7 @@ impl ReviewDetailView {
         compact_inline: bool,
         now: i64,
         palette: ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let root = &thread.root;
@@ -145,7 +135,7 @@ impl ReviewDetailView {
         let mut card = v_flex()
             .w_full()
             .min_w_0()
-            .p(px(if compact_inline { 10. } else { 14. }))
+            .p(px(if compact_inline { 12. } else { 14. }))
             .gap(px(8.))
             .child(
                 h_flex()
@@ -181,7 +171,7 @@ impl ReviewDetailView {
                                         "{id_scope}-comment-jump-{root_id}"
                                     )))
                                     .link()
-                                    .xsmall()
+                                    .small()
                                     .label(loc)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.jump_to_file_line(
@@ -352,13 +342,17 @@ impl ReviewDetailView {
                     v_flex()
                         .w_full()
                         .min_w_0()
-                        .p(px(8.))
-                        .rounded(px(Metrics::RADIUS_MD))
-                        .bg(palette.bg)
-                        .border_1()
-                        .border_color(palette.border_strong)
-                        .gap(px(6.))
-                        .child(Textarea::new(&entry.input).disabled(self.busy))
+                        .pt(px(8.))
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
+                        .gap(px(8.))
+                        .child(recessed_textarea(
+                            &entry.input,
+                            self.busy,
+                            palette,
+                            window,
+                            cx,
+                        ))
                         .child(h_flex().items_center().justify_end().gap(px(6.)).child(
                             action_button(
                                 ActionButtonSpec {
@@ -383,7 +377,14 @@ impl ReviewDetailView {
                 );
         }
 
-        surface_card(palette).child(card).into_any_element()
+        let shell = if compact_inline {
+            surface_card(palette)
+                .rounded(px(Metrics::RADIUS_MD))
+                .shadow_sm()
+        } else {
+            surface_card(palette)
+        };
+        shell.child(card).into_any_element()
     }
 
     fn render_comment_body(
@@ -394,14 +395,12 @@ impl ReviewDetailView {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut box_el = v_flex().gap(px(6.)).child(
-            TextView::markdown(
-                SharedString::from(id_prefix.to_string()),
-                comment.body.clone(),
-            )
-            .plugin(self.mermaid_plugin.clone())
-            .selectable(true),
-        );
+        let mut box_el = v_flex().gap(px(6.)).child(markdown_view(
+            SharedString::from(id_prefix.to_string()),
+            comment.body.clone(),
+            self.mermaid_plugin.clone(),
+            palette,
+        ));
         if !comment.references.is_empty() {
             box_el = box_el.child(self.render_code_ref_chips(
                 id_prefix,

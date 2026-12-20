@@ -119,7 +119,6 @@ impl ReviewFileCacheKey {
 #[derive(Clone)]
 pub struct CachedFileEntry {
     pub diff: Option<DiffDocument>,
-    pub hunk_count: usize,
     pub omitted_reason: String,
     pub before_content: String,
     pub after_content: String,
@@ -214,7 +213,6 @@ mod tests {
                 before,
                 after,
             )),
-            hunk_count: 1,
             omitted_reason: String::new(),
             before_content: before.to_string(),
             after_content: after.to_string(),

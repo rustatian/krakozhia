@@ -5,7 +5,6 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use gpui_component::text::TextView;
 use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -14,8 +13,8 @@ use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, neutral_badge,
-    surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, markdown_view,
+    neutral_badge, surface_card, tone_badge,
 };
 use crate::ui::review::{ReviewDiagramProps, render_review_diagram};
 
@@ -176,11 +175,14 @@ impl TutorialDetailView {
                 .flex_wrap()
                 .gap(px(8.)),
             pb::TutorialExplorerMode::Presets | pb::TutorialExplorerMode::Unspecified => h_flex()
-                .w_full()
-                .min_w_0()
                 .items_center()
                 .flex_wrap()
-                .gap(px(6.)),
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(Metrics::RADIUS_MD))
+                .bg(palette.surface_2)
+                .border_1()
+                .border_color(palette.border),
         };
 
         for (idx, item) in explorer.items.iter().enumerate() {
@@ -363,16 +365,14 @@ impl TutorialDetailView {
                         }),
                 )
                 .when(!item.detail_md.trim().is_empty(), |el| {
-                    el.child(
-                        TextView::markdown(
-                            SharedString::from(format!(
-                                "tut-explorer-md-{step_index}-{visual_index}-{selected_idx}"
-                            )),
-                            item.detail_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    )
+                    el.child(markdown_view(
+                        SharedString::from(format!(
+                            "tut-explorer-md-{step_index}-{visual_index}-{selected_idx}"
+                        )),
+                        item.detail_md.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    ))
                 })
                 .when(!item.steps.is_empty(), |el| el.child(steps_list))
         });
@@ -411,7 +411,18 @@ impl TutorialDetailView {
                                 .child(explorer.prompt.clone()),
                         )
                     })
-                    .when(!explorer.items.is_empty(), |el| el.child(selector))
+                    .when(!explorer.items.is_empty(), |el| {
+                        let selector_el = if matches!(
+                            explorer.mode,
+                            pb::TutorialExplorerMode::Presets
+                                | pb::TutorialExplorerMode::Unspecified
+                        ) {
+                            h_flex().w_full().min_w_0().child(selector)
+                        } else {
+                            selector
+                        };
+                        el.child(selector_el)
+                    })
                     .when_some(detail_panel, |el, panel| el.child(panel)),
             )
             .into_any_element()
@@ -427,7 +438,7 @@ impl TutorialDetailView {
         if visuals.is_empty() {
             return None;
         }
-        let mut container = v_flex().gap(px(12.));
+        let mut container = v_flex().w_full().min_w_0().gap(px(12.));
         for (visual_index, visual) in visuals.iter().enumerate() {
             match visual.kind {
                 pb::TutorialVisualKind::Diagram => {
@@ -441,6 +452,8 @@ impl TutorialDetailView {
                         let toggle_key = diagram_key.clone();
                         container = container.child(
                             v_flex()
+                                .w_full()
+                                .min_w_0()
                                 .gap(px(6.))
                                 .when(
                                     !visual.title.is_empty() || !visual.subtitle.is_empty(),

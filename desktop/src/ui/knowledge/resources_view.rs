@@ -4,18 +4,16 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState, ParentElement as _,
+    SharedString, Styled as _, Subscription, Task, Window, div, list, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_component::clipboard::Clipboard;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
-use gpui_component::text::TextView;
+use gpui_component::scroll::Scrollbar;
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -27,8 +25,9 @@ use crate::pb;
 use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
-    neutral_badge, pane_header, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SelectMenuOption,
+    SelectMenuSpec, action_button, copy_button, empty_state, error_panel, markdown_view,
+    neutral_badge, pane_header, select_menu, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -36,13 +35,21 @@ use crate::ui::review::badges::now_unix_secs;
 use crate::ui::review::valid_http_url;
 
 use super::{
-    LanguageScopeFilter, ProjectScopeFilter, collect_project_options, open_safe_markdown_link,
-    render_language_scope_menu, render_project_scope_menu, resolve_scope_filter,
+    LanguageScopeFilter, ProjectScopeFilter, ProjectSelectMenuSpec, VirtualizedListSync,
+    VirtualizedListSyncRequest, collect_project_options, render_language_scope_menu,
+    render_project_scope_menu, render_project_select_menu, resolve_scope_filter,
 };
 
 const RESOURCES_LIST_LIMIT: i32 = 200;
+const LIST_OVERDRAW_PX: f32 = 400.;
 const QUERY_DEBOUNCE: Duration = Duration::from_millis(180);
 const WORKSPACE_RELOAD_DEBOUNCE: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResourcesListRow {
+    Error,
+    FormCard,
+}
 
 /// Events emitted from `ResourcesView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +136,8 @@ pub struct ResourcesView {
     pub(crate) query: String,
     pub(crate) query_input: Entity<InputState>,
     resources: Vec<ResourceItem>,
+    pub(super) list_state: ListState,
+    list_sync: VirtualizedListSync<ResourcesListRow>,
     known_projects: BTreeSet<String>,
     known_languages: BTreeSet<String>,
     known_topics: BTreeSet<String>,
@@ -137,6 +146,7 @@ pub struct ResourcesView {
     pub(crate) form_project: String,
     pub(crate) form_error: Option<String>,
     form_baseline: Option<ResourceFormSnapshot>,
+    form_focus_handle: FocusHandle,
     pub(crate) form_inputs: ResourceFormInputs,
     pub(crate) loading: bool,
     pub(crate) busy: bool,
@@ -144,6 +154,7 @@ pub struct ResourcesView {
     connected: bool,
     is_active: bool,
     stale: bool,
+    pending_scroll_to_top: bool,
     load_generation: u64,
     connection_generation: u64,
     last_ws_sig: ResourcesWorkspaceSignature,
@@ -218,6 +229,8 @@ impl ResourcesView {
             query: String::new(),
             query_input,
             resources: Vec::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
+            list_sync: VirtualizedListSync::new(px(120.)),
             known_projects,
             known_languages: BTreeSet::new(),
             known_topics: BTreeSet::new(),
@@ -226,6 +239,7 @@ impl ResourcesView {
             form_project: String::new(),
             form_error: None,
             form_baseline: None,
+            form_focus_handle: cx.focus_handle(),
             form_inputs,
             loading: false,
             busy: false,
@@ -233,6 +247,7 @@ impl ResourcesView {
             connected,
             is_active: false,
             stale: false,
+            pending_scroll_to_top: false,
             load_generation: 0,
             connection_generation: 0,
             last_ws_sig: initial_sig,
@@ -342,12 +357,78 @@ impl ResourcesView {
         }
         self.project_filter = next;
         if self.is_active {
-            self.stale = false;
-            self.reload(true, cx);
+            self.reload_from_top(true, cx);
         } else {
+            self.pending_scroll_to_top = true;
             self.stale = true;
             cx.notify();
         }
+    }
+
+    fn reload_from_top(&mut self, show_spinner: bool, cx: &mut Context<Self>) {
+        if self.connected {
+            self.stale = false;
+            self.pending_scroll_to_top = true;
+            self.reload(show_spinner, cx);
+        } else {
+            self.stale = true;
+            self.pending_scroll_to_top = false;
+            self.scroll_list_to_top();
+            cx.notify();
+        }
+    }
+
+    fn sync_list_rows(&mut self) -> bool {
+        self.sync_list_rows_with_scroll(false)
+    }
+
+    fn sync_list_rows_with_scroll(&mut self, force_scroll_top: bool) -> bool {
+        let mut next_prefix = Vec::with_capacity(2);
+        let mut next_prefix_handles = Vec::with_capacity(2);
+        if self.error.is_some() {
+            next_prefix.push(ResourcesListRow::Error);
+            next_prefix_handles.push(None);
+        }
+        if self.form_open {
+            next_prefix.push(ResourcesListRow::FormCard);
+            next_prefix_handles.push(Some(self.form_focus_handle.clone()));
+        }
+        self.list_sync.sync(
+            &mut self.list_state,
+            VirtualizedListSyncRequest {
+                next_prefix,
+                next_prefix_handles,
+                next_tail: &self.resources,
+                id_of: |r: &ResourceItem| r.id.as_str(),
+                tail_focus_handles: Vec::new(),
+                connected: self.connected,
+                force_scroll_top,
+                should_scroll_top: |prev: &[ResourcesListRow], next: &[ResourcesListRow]| {
+                    next.contains(&ResourcesListRow::Error)
+                        && !prev.contains(&ResourcesListRow::Error)
+                },
+            },
+        )
+    }
+
+    fn remeasure_form_card(&mut self) {
+        self.sync_list_rows();
+        if let Some(ix) = self
+            .list_sync
+            .prefix_rows
+            .iter()
+            .position(|r| matches!(r, ResourcesListRow::FormCard))
+        {
+            self.list_state.remeasure_items(ix..ix + 1);
+        }
+    }
+
+    fn scroll_list_to_top(&mut self) {
+        self.sync_list_rows();
+        self.list_state.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
     }
 
     /// Resets cached resources across connection switches.
@@ -397,8 +478,11 @@ impl ResourcesView {
             self.last_ws_sig = workspace_resources_signature(state);
         }
         if connected && self.is_active {
+            self.pending_scroll_to_top = true;
             self.reload(true, cx);
         } else {
+            self.pending_scroll_to_top = false;
+            self.scroll_list_to_top();
             cx.notify();
         }
     }
@@ -414,6 +498,7 @@ impl ResourcesView {
         self.loading = false;
         self.busy = false;
         self.connected = false;
+        self.pending_scroll_to_top = false;
         cx.notify();
     }
 
@@ -457,6 +542,7 @@ impl ResourcesView {
                 }
                 this.loading = false;
                 this.load_task = None;
+                let force_scroll_top = std::mem::take(&mut this.pending_scroll_to_top);
                 match outcome {
                     Ok(res) => {
                         for p in res.facets.projects {
@@ -495,9 +581,14 @@ impl ResourcesView {
                         this.resources = res.resources;
                         this.stale = false;
                         this.error = None;
+                        let changed = this.sync_list_rows_with_scroll(force_scroll_top);
+                        if !changed {
+                            this.list_state.remeasure();
+                        }
                     }
                     Err(err) => {
                         this.error = Some(err.to_string());
+                        this.sync_list_rows_with_scroll(force_scroll_top);
                     }
                 }
                 cx.notify();
@@ -566,7 +657,7 @@ impl ResourcesView {
                     return;
                 }
                 this.query_debounce_task = None;
-                this.reload(false, cx);
+                this.reload_from_top(false, cx);
             });
         }));
         cx.notify();
@@ -575,7 +666,7 @@ impl ResourcesView {
     fn apply_query_immediately(&mut self, cx: &mut Context<Self>) {
         self.query_debounce_task = None;
         self.query = self.query_input.read(cx).value().trim().to_string();
-        self.reload(true, cx);
+        self.reload_from_top(true, cx);
     }
 
     pub(crate) fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -586,7 +677,7 @@ impl ResourcesView {
         self.query.clear();
         self.query_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.reload(true, cx);
+        self.reload_from_top(true, cx);
     }
 
     pub(crate) fn open_create_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -632,6 +723,7 @@ impl ResourcesView {
             when_to_read: String::new(),
             notes: String::new(),
         });
+        self.scroll_list_to_top();
         cx.notify();
     }
 
@@ -678,6 +770,7 @@ impl ResourcesView {
             when_to_read: item.when_to_read.clone(),
             notes: item.notes.clone(),
         });
+        self.scroll_list_to_top();
         cx.notify();
     }
 
@@ -754,6 +847,7 @@ impl ResourcesView {
                     }
                     Err(err) => {
                         this.form_error = Some(err.to_string());
+                        this.remeasure_form_card();
                     }
                 }
                 cx.notify();
@@ -853,10 +947,11 @@ impl gpui::Render for ResourcesView {
             "resources-project-filter",
             self.project_filter.clone(),
             project_options,
+            palette,
             Rc::new(move |next, _, cx| {
                 proj_entity.update(cx, |this, cx| {
                     this.project_filter = next;
-                    this.reload(true, cx);
+                    this.reload_from_top(true, cx);
                 });
             }),
         );
@@ -867,10 +962,11 @@ impl gpui::Render for ResourcesView {
             "resources-lang-filter",
             self.language_filter.clone(),
             lang_options,
+            palette,
             Rc::new(move |next, _, cx| {
                 lang_entity.update(cx, |this, cx| {
                     this.language_filter = next;
-                    this.reload(true, cx);
+                    this.reload_from_top(true, cx);
                 });
             }),
         );
@@ -878,42 +974,43 @@ impl gpui::Render for ResourcesView {
         let topic_options: Vec<String> = self.known_topics.iter().cloned().collect();
         let active_topic = self.topic_filter.clone();
         let topic_entity = cx.entity();
-        let topic_menu = Button::new("resources-topic-filter")
-            .outline()
-            .small()
-            .label(if active_topic.is_empty() {
-                "All topics".to_string()
-            } else {
-                format!("Topic: {active_topic}")
-            })
-            .dropdown_menu(move |mut menu, _, _| {
-                let e_all = topic_entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("All topics")
-                        .checked(active_topic.is_empty())
-                        .on_click(move |_, _, cx| {
-                            e_all.update(cx, |this, cx| {
-                                this.topic_filter.clear();
-                                this.reload(true, cx);
-                            });
-                        }),
-                );
-                for topic in &topic_options {
-                    let target = topic.clone();
-                    let e_t = topic_entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(topic.clone())
-                            .checked(active_topic == *topic)
-                            .on_click(move |_, _, cx| {
-                                e_t.update(cx, |this, cx| {
-                                    this.topic_filter = target.clone();
-                                    this.reload(true, cx);
-                                });
-                            }),
-                    );
+        let mut topic_values = Vec::with_capacity(topic_options.len() + 1);
+        let mut topic_menu_options = Vec::with_capacity(topic_options.len() + 1);
+        topic_values.push(String::new());
+        topic_menu_options.push(SelectMenuOption::new("All topics", active_topic.is_empty()));
+        for topic in topic_options {
+            topic_menu_options.push(SelectMenuOption::new(topic.clone(), active_topic == topic));
+            topic_values.push(topic);
+        }
+        let topic_menu = select_menu(
+            SelectMenuSpec::new(
+                DropdownButtonSpec {
+                    id: "resources-topic-filter".into(),
+                    label: if active_topic.is_empty() {
+                        "All topics".into()
+                    } else {
+                        format!("Topic: {active_topic}").into()
+                    },
+                    icon: None,
+                    size: ActionSize::Standard,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                topic_menu_options,
+            )
+            .anchor(Anchor::TopLeft)
+            .min_width(200.0)
+            .search_placeholder("Search topics..."),
+            move |idx, _, cx| {
+                if let Some(target) = topic_values.get(idx) {
+                    topic_entity.update(cx, |this, cx| {
+                        this.topic_filter = target.clone();
+                        this.reload_from_top(true, cx);
+                    });
                 }
-                menu
-            });
+            },
+        );
 
         let has_active_filters = self.project_filter != ProjectScopeFilter::All
             || self.language_filter != LanguageScopeFilter::All
@@ -944,6 +1041,8 @@ impl gpui::Render for ResourcesView {
         );
 
         let header = v_flex()
+            .debug_selector(|| "resources-header".to_string())
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .px(px(Metrics::PAGE_EDGE))
@@ -977,10 +1076,12 @@ impl gpui::Render for ResourcesView {
                     .child(lang_menu)
                     .child(topic_menu)
                     .child(
-                        div()
-                            .w(px(220.))
-                            .min_w_0()
-                            .child(Input::new(&self.query_input).small()),
+                        div().w(px(220.)).min_w_0().child(
+                            Input::new(&self.query_input)
+                                .small()
+                                .h(px(Metrics::BTN_H))
+                                .rounded(px(Metrics::RADIUS_MD)),
+                        ),
                     )
                     .when(has_active_filters, |el| {
                         let view_clear = view_clear.clone();
@@ -1002,50 +1103,44 @@ impl gpui::Render for ResourcesView {
                     }),
             );
 
-        let mut body = v_flex().w_full().min_w_0().max_w(px(1140.)).gap(px(12.));
+        self.sync_list_rows();
+        let list_view = cx.entity();
+        let total_rows = self.list_sync.total_len();
+        let list_el = list(self.list_state.clone(), move |ix, _window, cx| {
+            let content = list_view
+                .read(cx)
+                .render_list_row(ix, now, palette, &list_view);
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(Metrics::PAGE_EDGE))
+                .pt(if ix == 0 {
+                    px(Metrics::PAGE_EDGE)
+                } else {
+                    px(0.)
+                })
+                .pb(if ix + 1 == total_rows {
+                    px(Metrics::PAGE_EDGE)
+                } else {
+                    px(12.)
+                })
+                .child(content)
+                .into_any_element()
+        })
+        .size_full();
 
-        if let Some(err) = &self.error {
-            body = body.child(error_panel(
-                "resources-view-error",
-                err.clone(),
-                palette,
-                None,
-            ));
-        }
-
-        if self.form_open {
-            body = body.child(self.render_form_card(palette, cx));
-        }
-
-        if !self.connected {
-            body = body.child(surface_card(palette).child(empty_state(
-                IconName::Unplug,
-                "Connection required",
-                "Connect to Krakozhia in Settings to manage curated resources.",
-                None,
-                palette,
-            )));
-        } else if self.loading && self.resources.is_empty() {
-            body = body.child(surface_card(palette).child(empty_state(
-                IconName::Bookmark,
-                "Loading resources",
-                "Loading curated reading resources...",
-                None,
-                palette,
-            )));
-        } else if self.resources.is_empty() {
-            body = body.child(surface_card(palette).child(empty_state(
-                IconName::Bookmark,
-                "No curated resources",
-                "No curated resources match the active filters.",
-                None,
-                palette,
-            )));
-        } else {
-            for (idx, res) in self.resources.iter().enumerate() {
-                body = body.child(self.render_resource_card(idx, res, now, palette, cx));
-            }
-        }
+        let list_hint_view = cx.entity();
+        let tracked_list = div()
+            .on_children_prepainted(move |_, window, cx| {
+                let rehinted = list_hint_view.update(cx, |this, _| {
+                    this.list_sync.keep_row_height_hint(&mut this.list_state)
+                });
+                if rehinted {
+                    window.request_animation_frame();
+                }
+            })
+            .size_full()
+            .child(list_el);
 
         v_flex()
             .id("resources-view")
@@ -1057,65 +1152,107 @@ impl gpui::Render for ResourcesView {
             .child(
                 div()
                     .id("resources-view-scroll")
+                    .debug_selector(|| "resources-view-scroll".to_string())
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(Metrics::PAGE_EDGE))
-                    .child(body),
+                    .overflow_hidden()
+                    .child(tracked_list)
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(Scrollbar::vertical(&self.list_state).viewport_from_layout()),
+                    ),
             )
     }
 }
 
 impl ResourcesView {
-    fn render_form_card(&self, palette: ThemePalette, cx: &Context<Self>) -> AnyElement {
+    fn render_list_row(
+        &self,
+        ix: usize,
+        now: i64,
+        palette: ThemePalette,
+        view: &Entity<Self>,
+    ) -> AnyElement {
+        if let Some(prefix) = self.list_sync.prefix_rows.get(ix).copied() {
+            return match prefix {
+                ResourcesListRow::Error => match &self.error {
+                    Some(err) => error_panel("resources-view-error", err.clone(), palette, None),
+                    None => div().into_any_element(),
+                },
+                ResourcesListRow::FormCard => self.render_form_card(palette, view),
+            };
+        }
+        if self.list_sync.is_empty() {
+            let card = if !self.connected {
+                surface_card(palette).child(empty_state(
+                    IconName::Unplug,
+                    "Connection required",
+                    "Connect to Krakozhia in Settings to manage curated resources.",
+                    None,
+                    palette,
+                ))
+            } else if self.loading && self.resources.is_empty() {
+                surface_card(palette).child(empty_state(
+                    IconName::Bookmark,
+                    "Loading resources",
+                    "Loading curated reading resources...",
+                    None,
+                    palette,
+                ))
+            } else {
+                surface_card(palette).child(empty_state(
+                    IconName::Bookmark,
+                    "No curated resources",
+                    "No curated resources match the active filters.",
+                    None,
+                    palette,
+                ))
+            };
+            return card
+                .debug_selector(|| "resources-empty-state".to_string())
+                .into_any_element();
+        }
+        let card_ix = ix - self.list_sync.prefix_rows.len();
+        match self.resources.get(card_ix) {
+            Some(res) => self.render_resource_card(card_ix, res, now, palette, view),
+            None => div().into_any_element(),
+        }
+    }
+
+    fn render_form_card(&self, palette: ThemePalette, view: &Entity<Self>) -> AnyElement {
         let is_edit = self.editing_id.is_some();
         let project_options = self.project_options(Some(&self.form_project));
         let cur_proj = self.form_project.clone();
-        let entity = cx.entity();
+        let entity = view.clone();
 
-        let project_picker = Button::new("resource-form-project")
-            .outline()
-            .small()
-            .label(if cur_proj.trim().is_empty() {
-                "General (all projects)".to_string()
-            } else {
-                cur_proj.clone()
-            })
-            .dropdown_menu(move |mut menu, _, _| {
-                let e_g = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("General (all projects)")
-                        .checked(cur_proj.trim().is_empty())
-                        .on_click(move |_, _, cx| {
-                            e_g.update(cx, |this, cx| {
-                                this.form_project.clear();
-                                cx.notify();
-                            });
-                        }),
-                );
-                for p in &project_options {
-                    let target = p.clone();
-                    let e_p = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(p.clone())
-                            .checked(cur_proj == *p)
-                            .on_click(move |_, _, cx| {
-                                e_p.update(cx, |this, cx| {
-                                    this.form_project = target.clone();
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let project_picker = render_project_select_menu(
+            ProjectSelectMenuSpec {
+                id: "resource-form-project".into(),
+                selected_project: &cur_proj,
+                general_label: "General (all projects)",
+                options: project_options,
+                size: ActionSize::Standard,
+                min_width: 220.0,
+                palette,
+            },
+            move |target, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.form_project = target;
+                    cx.notify();
+                });
+            },
+        );
 
-        let view_cancel = cx.entity();
-        let view_submit = cx.entity();
+        let view_cancel = view.clone();
+        let view_submit = view.clone();
 
         surface_card(palette)
             .id("resource-form-card")
+            .track_focus(&self.form_focus_handle)
             .border_color(palette.accent)
             .p(px(16.))
             .child(
@@ -1187,7 +1324,12 @@ impl ResourcesView {
                                             .text_color(palette.fg_muted)
                                             .child("Title"),
                                     )
-                                    .child(Input::new(&self.form_inputs.title).small()),
+                                    .child(
+                                        Input::new(&self.form_inputs.title)
+                                            .small()
+                                            .h(px(Metrics::BTN_H))
+                                            .rounded(px(Metrics::RADIUS_MD)),
+                                    ),
                             )
                             .child(
                                 v_flex()
@@ -1200,7 +1342,12 @@ impl ResourcesView {
                                             .text_color(palette.fg_muted)
                                             .child("URL (http/https)"),
                                     )
-                                    .child(Input::new(&self.form_inputs.url).small()),
+                                    .child(
+                                        Input::new(&self.form_inputs.url)
+                                            .small()
+                                            .h(px(Metrics::BTN_H))
+                                            .rounded(px(Metrics::RADIUS_MD)),
+                                    ),
                             ),
                     )
                     .child(
@@ -1233,7 +1380,12 @@ impl ResourcesView {
                                                 .text_color(palette.fg_muted)
                                                 .child("ID slug (optional)"),
                                         )
-                                        .child(Input::new(&self.form_inputs.id).small()),
+                                        .child(
+                                            Input::new(&self.form_inputs.id)
+                                                .small()
+                                                .h(px(Metrics::BTN_H))
+                                                .rounded(px(Metrics::RADIUS_MD)),
+                                        ),
                                 )
                             })
                             .child(
@@ -1247,7 +1399,12 @@ impl ResourcesView {
                                             .text_color(palette.fg_muted)
                                             .child("Languages (CSV)"),
                                     )
-                                    .child(Input::new(&self.form_inputs.languages).small()),
+                                    .child(
+                                        Input::new(&self.form_inputs.languages)
+                                            .small()
+                                            .h(px(Metrics::BTN_H))
+                                            .rounded(px(Metrics::RADIUS_MD)),
+                                    ),
                             )
                             .child(
                                 v_flex()
@@ -1260,7 +1417,12 @@ impl ResourcesView {
                                             .text_color(palette.fg_muted)
                                             .child("Topics (CSV)"),
                                     )
-                                    .child(Input::new(&self.form_inputs.topics).small()),
+                                    .child(
+                                        Input::new(&self.form_inputs.topics)
+                                            .small()
+                                            .h(px(Metrics::BTN_H))
+                                            .rounded(px(Metrics::RADIUS_MD)),
+                                    ),
                             ),
                     )
                     .child(
@@ -1331,15 +1493,16 @@ impl ResourcesView {
         item: &ResourceItem,
         now: i64,
         palette: ThemePalette,
-        cx: &Context<Self>,
+        view: &Entity<Self>,
     ) -> AnyElement {
         let safe_url = valid_http_url(&item.url);
         let id_del = item.id.clone();
         let title_del = item.title.clone();
         let item_for_edit = item.clone();
-        let view_proj = cx.entity();
-        let view_edit = cx.entity();
-        let view_del = cx.entity();
+        let view_proj = view.clone();
+        let view_edit = view.clone();
+        let view_del = view.clone();
+        let view_url = view.clone();
 
         let project_chip = if item.project.trim().is_empty() {
             neutral_badge("general", palette).into_any_element()
@@ -1368,6 +1531,7 @@ impl ResourcesView {
 
         surface_card(palette)
             .id(SharedString::from(format!("resource-card-{idx}")))
+            .debug_selector(move || format!("resource-card-{idx}"))
             .p(px(14.))
             .child(
                 v_flex()
@@ -1397,11 +1561,12 @@ impl ResourcesView {
                                         .small()
                                         .icon(IconName::ExternalLink)
                                         .label(item.title.clone())
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.emit(ResourcesViewEvent::OpenExternalUrl(
-                                                url.clone(),
-                                            ));
-                                        }))
+                                        .on_click(move |_, _, cx| {
+                                            let url = url.clone();
+                                            view_url.update(cx, |_, cx| {
+                                                cx.emit(ResourcesViewEvent::OpenExternalUrl(url));
+                                            });
+                                        })
                                         .into_any_element(),
                                         None => div()
                                             .min_w_0()
@@ -1446,10 +1611,12 @@ impl ResourcesView {
                                             )),
                                     )
                                     .child(
-                                        Clipboard::new(SharedString::from(format!(
-                                            "res-copy-{idx}"
-                                        )))
-                                        .value(item.url.clone())
+                                        copy_button(
+                                            format!("res-copy-{}", item.id),
+                                            item.url.clone(),
+                                            ActionSize::Row,
+                                            palette,
+                                        )
                                         .tooltip("Copy URL"),
                                     )
                                     .child(action_button(
@@ -1539,15 +1706,12 @@ impl ResourcesView {
                                 .bg(palette.surface_2)
                                 .border_1()
                                 .border_color(palette.border_subtle)
-                                .child(
-                                    TextView::markdown(
-                                        SharedString::from(format!("res-notes-md-{}", item.id)),
-                                        item.notes.clone(),
-                                    )
-                                    .plugin(self.mermaid_plugin.clone())
-                                    .selectable(true)
-                                    .on_link_click(open_safe_markdown_link),
-                                ),
+                                .child(markdown_view(
+                                    SharedString::from(format!("res-notes-md-{}", item.id)),
+                                    item.notes.clone(),
+                                    self.mermaid_plugin.clone(),
+                                    palette,
+                                )),
                         )
                     }),
             )

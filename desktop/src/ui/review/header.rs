@@ -3,18 +3,16 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement as _,
+    Anchor, AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement as _,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant};
+use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::{AlertDialog, DialogClose, DialogFooter};
 use gpui_component::input::{Textarea, TextareaState};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
@@ -25,8 +23,9 @@ use crate::pb;
 use crate::state::AppRoute;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
-    empty_state, neutral_badge, segmented_control, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
+    SelectMenuOption, SelectMenuSpec, action_button, empty_state, markdown_view, neutral_badge,
+    segmented_control, select_menu, surface_card, tone_badge,
 };
 use crate::ui::push_toast;
 
@@ -71,7 +70,7 @@ fn review_tab_has_primary_cta(
         ReviewTab::Changes => inline_composer_visible,
         ReviewTab::Findings => fix_queue_primary_active,
         ReviewTab::Overview => false,
-        ReviewTab::Discussion => true,
+        ReviewTab::Discussion => false,
     }
 }
 
@@ -136,34 +135,48 @@ impl ReviewDetailView {
 
         let revision_picker = (detail.revisions.len() > 1).then(|| {
             let active_rev = current_rev;
-            let revisions = detail.revisions.clone();
-            let entity = view.clone();
-            Button::new("review-revision-select")
-                .outline()
-                .xsmall()
-                .label(format!("r{active_rev}"))
-                .dropdown_menu(move |mut menu, _, _| {
-                    for rev in revisions.iter().rev() {
-                        let rev_num = rev.revision;
-                        let short: String = rev.head_sha.chars().take(7).collect();
-                        let label = if short.is_empty() {
-                            format!("r{rev_num}")
-                        } else {
-                            format!("r{rev_num} ({short})")
-                        };
-                        let entity = entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(label)
-                                .checked(rev_num == active_rev)
-                                .on_click(move |_, window, cx| {
-                                    entity.update(cx, |this, cx| {
-                                        this.select_revision(rev_num, window, cx);
-                                    });
-                                }),
-                        );
+            let rev_numbers: Vec<i32> = detail.revisions.iter().rev().map(|r| r.revision).collect();
+            let options: Vec<SelectMenuOption> = detail
+                .revisions
+                .iter()
+                .rev()
+                .map(|rev| {
+                    let short: String = rev.head_sha.chars().take(7).collect();
+                    let opt = SelectMenuOption::new(
+                        format!("r{}", rev.revision),
+                        rev.revision == active_rev,
+                    );
+                    if short.is_empty() {
+                        opt
+                    } else {
+                        opt.with_mono_detail(short)
                     }
-                    menu
                 })
+                .collect();
+            let entity = view.clone();
+            select_menu(
+                SelectMenuSpec::new(
+                    DropdownButtonSpec {
+                        id: "review-revision-select".into(),
+                        label: format!("r{active_rev}").into(),
+                        icon: None,
+                        size: ActionSize::Standard,
+                        disabled: false,
+                        tooltip: Some("Switch review revision".into()),
+                        palette,
+                    },
+                    options,
+                )
+                .anchor(Anchor::TopRight)
+                .min_width(180.0),
+                move |idx, window, cx| {
+                    if let Some(&rev_num) = rev_numbers.get(idx) {
+                        entity.update(cx, |this, cx| {
+                            this.select_revision(rev_num, window, cx);
+                        });
+                    }
+                },
+            )
         });
 
         let compare_candidates: Vec<_> = detail
@@ -181,36 +194,46 @@ impl ReviewDetailView {
                 } else {
                     "Base diff".to_string()
                 };
-                Button::new("review-compare-select")
-                    .outline()
-                    .xsmall()
-                    .label(label)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        let entity_base = entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new("Base diff")
-                                .checked(cmp_rev == 0)
-                                .on_click(move |_, window, cx| {
-                                    entity_base.update(cx, |this, cx| {
-                                        this.select_compare_revision(0, window, cx);
-                                    });
-                                }),
-                        );
-                        for rev in compare_candidates.iter().rev() {
-                            let rnum = rev.revision;
-                            let entity_cmp = entity.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(format!("vs r{rnum}"))
-                                    .checked(cmp_rev == rnum)
-                                    .on_click(move |_, window, cx| {
-                                        entity_cmp.update(cx, |this, cx| {
-                                            this.select_compare_revision(rnum, window, cx);
-                                        });
-                                    }),
-                            );
+                let mut target_revs = Vec::with_capacity(compare_candidates.len() + 1);
+                let mut options = Vec::with_capacity(compare_candidates.len() + 1);
+                target_revs.push(0);
+                options.push(SelectMenuOption::new("Base diff", cmp_rev == 0));
+                for rev in compare_candidates.iter().rev() {
+                    let short: String = rev.head_sha.chars().take(7).collect();
+                    let opt = SelectMenuOption::new(
+                        format!("vs r{}", rev.revision),
+                        cmp_rev == rev.revision,
+                    );
+                    options.push(if short.is_empty() {
+                        opt
+                    } else {
+                        opt.with_mono_detail(short)
+                    });
+                    target_revs.push(rev.revision);
+                }
+                select_menu(
+                    SelectMenuSpec::new(
+                        DropdownButtonSpec {
+                            id: "review-compare-select".into(),
+                            label: label.into(),
+                            icon: None,
+                            size: ActionSize::Standard,
+                            disabled: false,
+                            tooltip: Some("Compare against another revision".into()),
+                            palette,
+                        },
+                        options,
+                    )
+                    .anchor(Anchor::TopRight)
+                    .min_width(180.0),
+                    move |idx, window, cx| {
+                        if let Some(&rnum) = target_revs.get(idx) {
+                            entity.update(cx, |this, cx| {
+                                this.select_compare_revision(rnum, window, cx);
+                            });
                         }
-                        menu
-                    })
+                    },
+                )
             });
 
         let top_bar = h_flex()
@@ -232,7 +255,7 @@ impl ReviewDetailView {
                             id: "review-back-inbox".into(),
                             label: Some("Reviews".into()),
                             icon: Some(IconName::ChevronLeft),
-                            variant: ActionVariant::Ghost,
+                            variant: ActionVariant::Secondary,
                             size: ActionSize::Row,
                             disabled: false,
                             tooltip: None,
@@ -266,7 +289,7 @@ impl ReviewDetailView {
                     .child(
                         div()
                             .min_w_0()
-                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_size(px(Metrics::TYPE_UI))
                             .font_family(MONO_FONT)
                             .text_color(palette.fg_muted)
                             .truncate()
@@ -294,7 +317,7 @@ impl ReviewDetailView {
                             label: Some("Sync branch".into()),
                             icon: Some(IconName::RefreshCw),
                             variant: ActionVariant::Secondary,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: self.busy || is_archived,
                             tooltip: is_archived.then_some(
                                 "Reopen this archived review to sync the branch.".into(),
@@ -314,7 +337,7 @@ impl ReviewDetailView {
                             label: Some("Learn PR".into()),
                             icon: Some(IconName::BookOpen),
                             variant: ActionVariant::Secondary,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: self.busy,
                             tooltip: None,
                             palette,
@@ -334,7 +357,7 @@ impl ReviewDetailView {
                                 label: Some("Reopen".into()),
                                 icon: Some(IconName::RotateCcw),
                                 variant: ActionVariant::Secondary,
-                                size: ActionSize::Row,
+                                size: ActionSize::Standard,
                                 disabled: self.busy,
                                 tooltip: None,
                                 palette,
@@ -358,7 +381,7 @@ impl ReviewDetailView {
                                 } else {
                                     ActionVariant::Secondary
                                 },
-                                size: ActionSize::Row,
+                                size: ActionSize::Standard,
                                 disabled: self.busy || approve_reason.is_some(),
                                 tooltip: approve_reason.map(SharedString::from),
                                 palette,
@@ -378,7 +401,7 @@ impl ReviewDetailView {
                                 label: Some("Archive".into()),
                                 icon: Some(IconName::Archive),
                                 variant: ActionVariant::Secondary,
-                                size: ActionSize::Row,
+                                size: ActionSize::Standard,
                                 disabled: self.busy,
                                 tooltip: None,
                                 palette,
@@ -396,7 +419,7 @@ impl ReviewDetailView {
                             label: Some("Delete".into()),
                             icon: Some(IconName::Trash),
                             variant: ActionVariant::Danger,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: self.busy,
                             tooltip: None,
                             palette,
@@ -440,6 +463,7 @@ impl ReviewDetailView {
         );
 
         v_flex()
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .bg(palette.surface)
@@ -1066,14 +1090,12 @@ impl ReviewDetailView {
                                 )
                                 .child(tone_badge(run_style.label, run_style.into())),
                         )
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("audit-prompt-md-{idx}")),
-                                run.prompt_md.clone(),
-                            )
-                            .plugin(mermaid_plugin.clone())
-                            .selectable(true),
-                        );
+                        .child(markdown_view(
+                            SharedString::from(format!("audit-prompt-md-{idx}")),
+                            run.prompt_md.clone(),
+                            mermaid_plugin.clone(),
+                            palette,
+                        ));
 
                     if !run.injected_context.is_empty() {
                         let mut ctx_box = v_flex().w_full().min_w_0().gap(px(6.)).child(
@@ -1110,16 +1132,14 @@ impl ReviewDetailView {
                                         )
                                     })
                                     .when(!item.content_md.trim().is_empty(), |el| {
-                                        el.child(
-                                            TextView::markdown(
-                                                SharedString::from(format!(
-                                                    "audit-prompt-ctx-{idx}-{ctx_idx}"
-                                                )),
-                                                item.content_md.clone(),
-                                            )
-                                            .plugin(mermaid_plugin.clone())
-                                            .selectable(true),
-                                        )
+                                        el.child(markdown_view(
+                                            SharedString::from(format!(
+                                                "audit-prompt-ctx-{idx}-{ctx_idx}"
+                                            )),
+                                            item.content_md.clone(),
+                                            mermaid_plugin.clone(),
+                                            palette,
+                                        ))
                                     }),
                             );
                         }
@@ -1136,7 +1156,9 @@ impl ReviewDetailView {
                     div()
                         .id("audit-prompts-dialog-scroll")
                         .max_h(px(540.))
+                        .overflow_x_hidden()
                         .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
                         .child(body),
                 )
                 .footer(DialogFooter::new().child(DialogClose::new().trigger(|b| b.label("Close"))))
@@ -1167,11 +1189,11 @@ mod tests {
                 expected: false,
             },
             Case {
-                name: "discussion tab always renders post comment primary cta",
+                name: "discussion tab has no header-competing primary cta",
                 tab: ReviewTab::Discussion,
                 composer_visible: false,
                 fix_queue_active: false,
-                expected: true,
+                expected: false,
             },
             Case {
                 name: "changes tab claims primary only when inline composer is visible",

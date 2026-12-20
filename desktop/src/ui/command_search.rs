@@ -678,6 +678,7 @@ impl Render for CommandSearch {
                         .id(("command-search-hit", idx))
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .px(px(10.))
                         .py(px(8.))
                         .rounded(px(Metrics::RADIUS_SM))
@@ -766,6 +767,7 @@ impl Render for CommandSearch {
                     .id(("command-search-local", global_idx))
                     .w_full()
                     .min_w_0()
+                    .flex_shrink_0()
                     .px(px(10.))
                     .py(px(8.))
                     .rounded(px(Metrics::RADIUS_SM))
@@ -838,6 +840,7 @@ impl Render for CommandSearch {
 
         let group_label = |label: &'static str, pad_top: f32| {
             div()
+                .flex_shrink_0()
                 .px(px(6.))
                 .pt(px(pad_top))
                 .pb(px(2.))
@@ -852,7 +855,9 @@ impl Render for CommandSearch {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .overflow_x_hidden()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.scroll_handle)
             .p(px(8.))
             .gap(px(2.));
@@ -864,6 +869,7 @@ impl Render for CommandSearch {
             } else {
                 results_container = results_container.child(
                     div()
+                        .flex_shrink_0()
                         .p(px(12.))
                         .text_size(px(Metrics::TYPE_UI))
                         .text_color(palette.fg_muted)
@@ -878,6 +884,7 @@ impl Render for CommandSearch {
             }
             results_container = results_container.child(
                 div()
+                    .flex_shrink_0()
                     .p(px(10.))
                     .text_size(px(Metrics::TYPE_DESC))
                     .text_color(palette.fg_muted)
@@ -894,6 +901,7 @@ impl Render for CommandSearch {
         } else if remote_rows.is_empty() && local_rows.is_empty() {
             results_container = results_container.child(
                 div()
+                    .flex_shrink_0()
                     .p(px(12.))
                     .text_size(px(Metrics::TYPE_UI))
                     .text_color(palette.fg_muted)
@@ -939,6 +947,7 @@ impl Render for CommandSearch {
             .flex_col()
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .px(px(12.))
@@ -964,7 +973,7 @@ impl Render for CommandSearch {
                             label: None,
                             icon: Some(IconName::X),
                             variant: ActionVariant::Ghost,
-                            size: ActionSize::Row,
+                            size: ActionSize::Standard,
                             disabled: false,
                             tooltip: Some("Close (Esc)".into()),
                             palette,
@@ -976,6 +985,7 @@ impl Render for CommandSearch {
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .flex_wrap()
@@ -1001,6 +1011,7 @@ impl Render for CommandSearch {
             .child(results_container)
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .px(px(12.))

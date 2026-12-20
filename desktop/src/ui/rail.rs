@@ -254,7 +254,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                 div()
                     .px(px(8.))
                     .pb(px(2.))
-                    .text_size(px(10.5))
+                    .text_size(px(Metrics::TYPE_META))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(palette.fg_subtle)
                     .child(group.title),
@@ -336,7 +336,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                                         .rounded(px(Metrics::RADIUS_SM))
                                         .bg(badge.bg)
                                         .font_family(MONO_FONT)
-                                        .text_size(px(10.5))
+                                        .text_size(px(Metrics::TYPE_META))
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(badge.fg)
                                         .child(badge.text),
@@ -380,7 +380,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                                 .child(lucide_icon(chevron, px(ICON_MICRO), palette.fg_subtle))
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(Metrics::TYPE_META))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(palette.fg_subtle)
                                         .child("ACTIVE REVIEWS"),
@@ -389,7 +389,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                         .child(
                             div()
                                 .font_family(MONO_FONT)
-                                .text_size(px(10.5))
+                                .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_subtle)
                                 .child(quick_jump_count.to_string()),
                         ),
@@ -479,7 +479,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                                     div()
                                         .flex_shrink_0()
                                         .font_family(MONO_FONT)
-                                        .text_size(px(10.))
+                                        .text_size(px(Metrics::TYPE_META))
                                         .text_color(palette.warn)
                                         .child(format!("{}c", summary.open_comment_count)),
                                 )
@@ -508,6 +508,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                 .gap(px(12.))
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .h(px(30.))
                         .px(px(8.))
                         .items_center()
@@ -536,23 +537,25 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                         ),
                 )
                 .child(
-                    v_flex()
+                    div()
                         .id("rail-scroll-area")
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
                         .overflow_x_hidden()
-                        .gap(px(14.))
-                        .child(groups_el)
-                        .when(show_quick_jump, |el| {
-                            el.child(
-                                div()
-                                    .pt(px(8.))
-                                    .border_t_1()
-                                    .border_color(palette.border_subtle)
-                                    .child(quick_jump_el),
-                            )
-                        }),
+                        .restrict_scroll_to_axis()
+                        .child(v_flex().w_full().gap(px(14.)).child(groups_el).when(
+                            show_quick_jump,
+                            |el| {
+                                el.child(
+                                    div()
+                                        .pt(px(8.))
+                                        .border_t_1()
+                                        .border_color(palette.border_subtle)
+                                        .child(quick_jump_el),
+                                )
+                            },
+                        )),
                 ),
         )
         .child(

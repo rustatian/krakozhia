@@ -4,18 +4,17 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
+    InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState, ParentElement as _,
+    SharedString, Styled as _, Subscription, Task, Window, div, list, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant};
+use gpui_component::button::ButtonVariant;
 use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
-use gpui_component::text::TextView;
+use gpui_component::scroll::Scrollbar;
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -30,9 +29,10 @@ use crate::state::{
 };
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
-    disclosure_button, empty_state, error_panel, neutral_badge, pane_header, segmented_control,
-    surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
+    SelectMenuOption, SelectMenuSpec, action_button, disclosure_button, empty_state, error_panel,
+    markdown_view, neutral_badge, pane_header, segmented_control, select_menu, surface_card,
+    tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -40,14 +40,23 @@ use crate::ui::review::badges::now_unix_secs;
 
 use super::{
     LEARNING_CONTENT_SOFT_LIMIT, LanguageScopeFilter, MAX_MERGE_LEARNINGS, ProjectScopeFilter,
+    ProjectSelectMenuSpec, VirtualizedListSync, VirtualizedListSyncRequest,
     collect_project_options, learning_category_label, learning_status_style,
-    open_safe_markdown_link, render_language_scope_menu, render_project_scope_menu,
+    render_language_scope_menu, render_project_scope_menu, render_project_select_menu,
     resolve_scope_filter,
 };
 
 const LEARNINGS_LIST_LIMIT: i32 = 200;
+const LIST_OVERDRAW_PX: f32 = 400.;
 const QUERY_DEBOUNCE: Duration = Duration::from_millis(180);
 const WORKSPACE_RELOAD_DEBOUNCE: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LearningsListRow {
+    Error,
+    SaveWarning,
+    ActivePanel,
+}
 
 /// Events emitted from `LearningsView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,6 +316,8 @@ pub struct LearningsView {
     pub(crate) query: String,
     pub(crate) query_input: Entity<InputState>,
     learnings: Vec<LearningItem>,
+    pub(super) list_state: ListState,
+    list_sync: VirtualizedListSync<LearningsListRow>,
     pub(crate) overlaps: HashMap<String, Vec<SimilarLearningItem>>,
     known_projects: BTreeSet<String>,
     known_languages: BTreeSet<String>,
@@ -316,6 +327,8 @@ pub struct LearningsView {
     pub(crate) editing_scope_project: String,
     pub(crate) scope_langs_input: Entity<InputState>,
     pub(crate) panel: ActiveLearningPanel,
+    panel_focus_handle: FocusHandle,
+    scope_edit_focus_handle: FocusHandle,
     pub(crate) form_inputs: LearningFormInputs,
     pub(crate) save_warning: Option<SaveWarningNotice>,
     pub(crate) form_error: Option<String>,
@@ -323,9 +336,10 @@ pub struct LearningsView {
     pub(crate) loading: bool,
     pub(crate) busy: bool,
     pub(crate) error: Option<String>,
-    connected: bool,
+    pub(super) connected: bool,
     is_active: bool,
-    stale: bool,
+    pub(super) stale: bool,
+    pub(super) pending_scroll_to_top: bool,
     load_generation: u64,
     connection_generation: u64,
     last_ws_sig: LearningsWorkspaceSignature,
@@ -408,6 +422,8 @@ impl LearningsView {
             query: String::new(),
             query_input,
             learnings: Vec::new(),
+            list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
+            list_sync: VirtualizedListSync::new(px(120.)),
             overlaps: HashMap::new(),
             known_projects,
             known_languages: BTreeSet::new(),
@@ -417,6 +433,8 @@ impl LearningsView {
             editing_scope_project: String::new(),
             scope_langs_input,
             panel: ActiveLearningPanel::None,
+            panel_focus_handle: cx.focus_handle(),
+            scope_edit_focus_handle: cx.focus_handle(),
             form_inputs,
             save_warning: None,
             form_error: None,
@@ -427,6 +445,7 @@ impl LearningsView {
             connected,
             is_active: false,
             stale: false,
+            pending_scroll_to_top: false,
             load_generation: 0,
             connection_generation: 0,
             last_ws_sig: initial_sig,
@@ -549,12 +568,94 @@ impl LearningsView {
         }
         self.project_filter = next;
         if self.is_active {
-            self.stale = false;
-            self.reload(true, cx);
+            self.reload_from_top(true, cx);
         } else {
+            self.pending_scroll_to_top = true;
             self.stale = true;
             cx.notify();
         }
+    }
+
+    fn reload_from_top(&mut self, show_spinner: bool, cx: &mut Context<Self>) {
+        if self.connected {
+            self.stale = false;
+            self.pending_scroll_to_top = true;
+            self.reload(show_spinner, cx);
+        } else {
+            self.stale = true;
+            self.pending_scroll_to_top = false;
+            self.scroll_list_to_top();
+            cx.notify();
+        }
+    }
+
+    fn sync_list_rows(&mut self) -> bool {
+        self.sync_list_rows_with_scroll(false)
+    }
+
+    fn sync_list_rows_with_scroll(&mut self, force_scroll_top: bool) -> bool {
+        let mut next_prefix = Vec::with_capacity(3);
+        let mut next_prefix_handles = Vec::with_capacity(3);
+        if self.error.is_some() {
+            next_prefix.push(LearningsListRow::Error);
+            next_prefix_handles.push(None);
+        }
+        if self.save_warning.is_some() {
+            next_prefix.push(LearningsListRow::SaveWarning);
+            next_prefix_handles.push(None);
+        }
+        if !matches!(self.panel, ActiveLearningPanel::None) {
+            next_prefix.push(LearningsListRow::ActivePanel);
+            next_prefix_handles.push(Some(self.panel_focus_handle.clone()));
+        }
+        let tail_focus_handles = self
+            .editing_scope_id
+            .as_deref()
+            .map(|target_id| {
+                self.learnings
+                    .iter()
+                    .map(|l| (l.id == target_id).then(|| self.scope_edit_focus_handle.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.list_sync.sync(
+            &mut self.list_state,
+            VirtualizedListSyncRequest {
+                next_prefix,
+                next_prefix_handles,
+                next_tail: &self.learnings,
+                id_of: |l: &LearningItem| l.id.as_str(),
+                tail_focus_handles,
+                connected: self.connected,
+                force_scroll_top,
+                should_scroll_top: |prev: &[LearningsListRow], next: &[LearningsListRow]| {
+                    (next.contains(&LearningsListRow::Error)
+                        && !prev.contains(&LearningsListRow::Error))
+                        || (next.contains(&LearningsListRow::SaveWarning)
+                            && !prev.contains(&LearningsListRow::SaveWarning))
+                },
+            },
+        )
+    }
+
+    fn remeasure_active_panel(&mut self) {
+        self.sync_list_rows();
+        if let Some(ix) = self
+            .list_sync
+            .prefix_rows
+            .iter()
+            .position(|r| matches!(r, LearningsListRow::ActivePanel))
+        {
+            self.list_state.remeasure_items(ix..ix + 1);
+        }
+    }
+
+    fn scroll_list_to_top(&mut self) {
+        self.sync_list_rows();
+        self.list_state.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
     }
 
     /// Resets lists and filters across connection switches.
@@ -602,8 +703,11 @@ impl LearningsView {
             self.last_ws_sig = workspace_learnings_signature(state);
         }
         if connected && self.is_active {
+            self.pending_scroll_to_top = true;
             self.reload(true, cx);
         } else {
+            self.pending_scroll_to_top = false;
+            self.scroll_list_to_top();
             cx.notify();
         }
     }
@@ -621,6 +725,7 @@ impl LearningsView {
         self.loading = false;
         self.busy = false;
         self.connected = false;
+        self.pending_scroll_to_top = false;
         cx.notify();
     }
 
@@ -665,6 +770,7 @@ impl LearningsView {
                 }
                 this.loading = false;
                 this.load_task = None;
+                let force_scroll_top = std::mem::take(&mut this.pending_scroll_to_top);
                 match outcome {
                     Ok(res) => {
                         for p in res.facets.projects {
@@ -695,9 +801,14 @@ impl LearningsView {
                         this.overlaps = res.overlaps;
                         this.stale = false;
                         this.error = None;
+                        let changed = this.sync_list_rows_with_scroll(force_scroll_top);
+                        if !changed {
+                            this.list_state.remeasure();
+                        }
                     }
                     Err(err) => {
                         this.error = Some(err.to_string());
+                        this.sync_list_rows_with_scroll(force_scroll_top);
                     }
                 }
                 cx.notify();
@@ -760,7 +871,7 @@ impl LearningsView {
                     return;
                 }
                 this.query_debounce_task = None;
-                this.reload(false, cx);
+                this.reload_from_top(false, cx);
             });
         }));
         cx.notify();
@@ -769,7 +880,7 @@ impl LearningsView {
     fn apply_query_immediately(&mut self, cx: &mut Context<Self>) {
         self.query_debounce_task = None;
         self.query = self.query_input.read(cx).value().trim().to_string();
-        self.reload(true, cx);
+        self.reload_from_top(true, cx);
     }
 
     pub(crate) fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -781,7 +892,7 @@ impl LearningsView {
         self.query.clear();
         self.query_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.reload(true, cx);
+        self.reload_from_top(true, cx);
     }
 
     pub(crate) fn toggle_merge_id(
@@ -838,6 +949,7 @@ impl LearningsView {
             status: pb::LearningStatus::Active,
             initial_languages: default_langs,
         };
+        self.scroll_list_to_top();
         cx.notify();
     }
 
@@ -918,6 +1030,7 @@ impl LearningsView {
                     }
                     Err(err) => {
                         this.form_error = Some(err.to_string());
+                        this.remeasure_active_panel();
                     }
                 }
                 cx.notify();
@@ -958,6 +1071,7 @@ impl LearningsView {
             drafting: true,
             loaded: false,
         };
+        self.scroll_list_to_top();
         let call = cx.read_global::<GrpcClient, _>(|client, _| {
             client.draft_learning_merge(source_ids.clone())
         });
@@ -977,6 +1091,7 @@ impl LearningsView {
                         if let ActiveLearningPanel::MergeDraft { drafting, .. } = &mut this.panel {
                             *drafting = false;
                         }
+                        this.remeasure_active_panel();
                     }
                 }
                 cx.notify();
@@ -1030,6 +1145,7 @@ impl LearningsView {
             loaded: true,
         };
         self.form_error = None;
+        self.remeasure_active_panel();
     }
 
     pub(crate) fn submit_apply_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1113,6 +1229,7 @@ impl LearningsView {
                     }
                     Err(err) => {
                         this.form_error = Some(err.to_string());
+                        this.remeasure_active_panel();
                     }
                 }
                 cx.notify();
@@ -1357,7 +1474,7 @@ impl gpui::Render for LearningsView {
             move |idx, _window, cx| {
                 view_tabs.update(cx, |this, cx| {
                     this.status_filter = LearningStatusFilter::from_index(idx);
-                    this.reload(true, cx);
+                    this.reload_from_top(true, cx);
                 });
             },
         );
@@ -1368,10 +1485,11 @@ impl gpui::Render for LearningsView {
             "learnings-project-filter",
             self.project_filter.clone(),
             project_options,
+            palette,
             Rc::new(move |next, _, cx| {
                 proj_entity.update(cx, |this, cx| {
                     this.project_filter = next;
-                    this.reload(true, cx);
+                    this.reload_from_top(true, cx);
                 });
             }),
         );
@@ -1382,36 +1500,45 @@ impl gpui::Render for LearningsView {
             "learnings-lang-filter",
             self.language_filter.clone(),
             lang_options,
+            palette,
             Rc::new(move |next, _, cx| {
                 lang_entity.update(cx, |this, cx| {
                     this.language_filter = next;
-                    this.reload(true, cx);
+                    this.reload_from_top(true, cx);
                 });
             }),
         );
 
         let active_cat = self.category_filter;
         let cat_entity = cx.entity();
-        let cat_menu = Button::new("learnings-category-filter")
-            .outline()
-            .small()
-            .label(active_cat.label())
-            .dropdown_menu(move |mut menu, _, _| {
-                for opt in LearningCategoryFilter::ALL {
-                    let e_c = cat_entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(opt.label())
-                            .checked(active_cat == opt)
-                            .on_click(move |_, _, cx| {
-                                e_c.update(cx, |this, cx| {
-                                    this.category_filter = opt;
-                                    this.reload(true, cx);
-                                });
-                            }),
-                    );
+        let cat_options: Vec<SelectMenuOption> = LearningCategoryFilter::ALL
+            .into_iter()
+            .map(|opt| SelectMenuOption::new(opt.label(), active_cat == opt))
+            .collect();
+        let cat_menu = select_menu(
+            SelectMenuSpec::new(
+                DropdownButtonSpec {
+                    id: "learnings-category-filter".into(),
+                    label: active_cat.label().into(),
+                    icon: None,
+                    size: ActionSize::Standard,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                cat_options,
+            )
+            .anchor(Anchor::TopLeft)
+            .min_width(180.0),
+            move |idx, _, cx| {
+                if let Some(&opt) = LearningCategoryFilter::ALL.get(idx) {
+                    cat_entity.update(cx, |this, cx| {
+                        this.category_filter = opt;
+                        this.reload_from_top(true, cx);
+                    });
                 }
-                menu
-            });
+            },
+        );
 
         let has_active_filters = self.status_filter != LearningStatusFilter::All
             || self.project_filter != ProjectScopeFilter::All
@@ -1448,6 +1575,8 @@ impl gpui::Render for LearningsView {
         );
 
         let header = v_flex()
+            .debug_selector(|| "learnings-header".to_string())
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .px(px(Metrics::PAGE_EDGE))
@@ -1483,10 +1612,12 @@ impl gpui::Render for LearningsView {
                     .child(lang_menu)
                     .child(cat_menu)
                     .child(
-                        div()
-                            .w(px(220.))
-                            .min_w_0()
-                            .child(Input::new(&self.query_input).small()),
+                        div().w(px(220.)).min_w_0().child(
+                            Input::new(&self.query_input)
+                                .small()
+                                .h(px(Metrics::BTN_H))
+                                .rounded(px(Metrics::RADIUS_MD)),
+                        ),
                     )
                     .when(has_active_filters, |el| {
                         let view_clear = view_clear.clone();
@@ -1508,54 +1639,31 @@ impl gpui::Render for LearningsView {
                     }),
             );
 
-        let mut body = v_flex().w_full().min_w_0().max_w(px(1140.)).gap(px(12.));
-
-        if let Some(err) = &self.error {
-            body = body.child(error_panel(
-                "learnings-view-error",
-                err.clone(),
-                palette,
-                None,
-            ));
-        }
-
-        if let Some(warn) = &self.save_warning {
-            body = body.child(self.render_save_warning_banner(warn, palette, cx));
-        }
-
-        if panel_open {
-            body = body.child(self.render_active_panel(palette, cx));
-        }
-
-        if !self.connected {
-            body = body.child(surface_card(palette).child(empty_state(
-                IconName::Unplug,
-                "Connection required",
-                "Connect to Krakozhia in Settings to curate learnings.",
-                None,
-                palette,
-            )));
-        } else if self.loading && self.learnings.is_empty() {
-            body = body.child(surface_card(palette).child(empty_state(
-                IconName::Sparkles,
-                "Loading learnings",
-                "Loading learnings and overlap matches...",
-                None,
-                palette,
-            )));
-        } else if self.learnings.is_empty() {
-            body = body.child(surface_card(palette).child(empty_state(
-                IconName::Sparkles,
-                "No matching learnings",
-                "No learnings match the current filters.",
-                None,
-                palette,
-            )));
-        } else {
-            for (idx, item) in self.learnings.iter().enumerate() {
-                body = body.child(self.render_learning_card(idx, item, now, palette, cx));
-            }
-        }
+        self.sync_list_rows();
+        let list_view = cx.entity();
+        let total_rows = self.list_sync.total_len();
+        let list_el = list(self.list_state.clone(), move |ix, _window, cx| {
+            let content = list_view
+                .read(cx)
+                .render_list_row(ix, now, palette, &list_view, cx);
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(Metrics::PAGE_EDGE))
+                .pt(if ix == 0 {
+                    px(Metrics::PAGE_EDGE)
+                } else {
+                    px(0.)
+                })
+                .pb(if ix + 1 == total_rows {
+                    px(Metrics::PAGE_EDGE)
+                } else {
+                    px(12.)
+                })
+                .child(content)
+                .into_any_element()
+        })
+        .size_full();
 
         let merge_bar = (!self.selected_merge_ids.is_empty()).then(|| {
             let count = self.selected_merge_ids.len();
@@ -1564,6 +1672,7 @@ impl gpui::Render for LearningsView {
             let view_chip = cx.entity();
             h_flex()
                 .id("learnings-merge-bar")
+                .flex_shrink_0()
                 .w_full()
                 .min_w_0()
                 .px(px(Metrics::PAGE_EDGE))
@@ -1667,6 +1776,19 @@ impl gpui::Render for LearningsView {
                 )
         });
 
+        let list_hint_view = cx.entity();
+        let tracked_list = div()
+            .on_children_prepainted(move |_, window, cx| {
+                let rehinted = list_hint_view.update(cx, |this, _| {
+                    this.list_sync.keep_row_height_hint(&mut this.list_state)
+                });
+                if rehinted {
+                    window.request_animation_frame();
+                }
+            })
+            .size_full()
+            .child(list_el);
+
         v_flex()
             .id("learnings-view")
             .size_full()
@@ -1677,25 +1799,90 @@ impl gpui::Render for LearningsView {
             .child(
                 div()
                     .id("learnings-view-scroll")
+                    .debug_selector(|| "learnings-view-scroll".to_string())
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(Metrics::PAGE_EDGE))
-                    .child(body),
+                    .overflow_hidden()
+                    .child(tracked_list)
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(Scrollbar::vertical(&self.list_state).viewport_from_layout()),
+                    ),
             )
             .when_some(merge_bar, |el, bar| el.child(bar))
     }
 }
 
 impl LearningsView {
+    fn render_list_row(
+        &self,
+        ix: usize,
+        now: i64,
+        palette: ThemePalette,
+        view: &Entity<Self>,
+        cx: &App,
+    ) -> AnyElement {
+        if let Some(prefix) = self.list_sync.prefix_rows.get(ix).copied() {
+            return match prefix {
+                LearningsListRow::Error => match &self.error {
+                    Some(err) => error_panel("learnings-view-error", err.clone(), palette, None),
+                    None => div().into_any_element(),
+                },
+                LearningsListRow::SaveWarning => match &self.save_warning {
+                    Some(warn) => self.render_save_warning_banner(warn, palette, view),
+                    None => div().into_any_element(),
+                },
+                LearningsListRow::ActivePanel => self.render_active_panel(palette, view, cx),
+            };
+        }
+        if self.list_sync.is_empty() {
+            let card = if !self.connected {
+                surface_card(palette).child(empty_state(
+                    IconName::Unplug,
+                    "Connection required",
+                    "Connect to Krakozhia in Settings to curate learnings.",
+                    None,
+                    palette,
+                ))
+            } else if self.loading && self.learnings.is_empty() {
+                surface_card(palette).child(empty_state(
+                    IconName::Sparkles,
+                    "Loading learnings",
+                    "Loading learnings and overlap matches...",
+                    None,
+                    palette,
+                ))
+            } else {
+                surface_card(palette).child(empty_state(
+                    IconName::Sparkles,
+                    "No matching learnings",
+                    "No learnings match the current filters.",
+                    None,
+                    palette,
+                ))
+            };
+            return card
+                .debug_selector(|| "learnings-empty-state".to_string())
+                .into_any_element();
+        }
+        let card_ix = ix - self.list_sync.prefix_rows.len();
+        match self.learnings.get(card_ix) {
+            Some(item) => self.render_learning_card(card_ix, item, now, palette, view),
+            None => div().into_any_element(),
+        }
+    }
+
     fn render_save_warning_banner(
         &self,
         warn: &SaveWarningNotice,
         palette: ThemePalette,
-        cx: &Context<Self>,
+        view: &Entity<Self>,
     ) -> AnyElement {
-        let view_dismiss = cx.entity();
+        let view_dismiss = view.clone();
         v_flex()
             .id("learnings-save-warning")
             .w_full()
@@ -1772,7 +1959,12 @@ impl LearningsView {
             .into_any_element()
     }
 
-    fn render_active_panel(&self, palette: ThemePalette, cx: &Context<Self>) -> AnyElement {
+    fn render_active_panel(
+        &self,
+        palette: ThemePalette,
+        view: &Entity<Self>,
+        cx: &App,
+    ) -> AnyElement {
         let is_merge = matches!(self.panel, ActiveLearningPanel::MergeDraft { .. });
         let props = match &self.panel {
             ActiveLearningPanel::Create {
@@ -1814,96 +2006,100 @@ impl LearningsView {
         let content_chars = self.form_inputs.content.read(cx).value().chars().count();
         let over_soft_limit = content_chars > LEARNING_CONTENT_SOFT_LIMIT;
         let project_options = self.project_options(Some(&props.project));
-        let entity = cx.entity();
+        let entity = view.clone();
 
-        let picker_proj = props.project.clone();
-        let project_picker = Button::new("learning-form-project")
-            .outline()
-            .small()
-            .label(if props.project.trim().is_empty() {
-                "General (all projects)".to_string()
-            } else {
-                props.project.clone()
-            })
-            .dropdown_menu(move |mut menu, _, _| {
-                let e_gen = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("General (all projects)")
-                        .checked(picker_proj.trim().is_empty())
-                        .on_click(move |_, _, cx| {
-                            e_gen.update(cx, |this, cx| {
-                                this.set_panel_project(String::new(), cx);
-                            });
-                        }),
-                );
-                for proj in &project_options {
-                    let target = proj.clone();
-                    let e_p = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(proj.clone())
-                            .checked(picker_proj == *proj)
-                            .on_click(move |_, _, cx| {
-                                e_p.update(cx, |this, cx| {
-                                    this.set_panel_project(target.clone(), cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let project_picker = render_project_select_menu(
+            ProjectSelectMenuSpec {
+                id: "learning-form-project".into(),
+                selected_project: &props.project,
+                general_label: "General (all projects)",
+                options: project_options,
+                size: ActionSize::Standard,
+                min_width: 220.0,
+                palette,
+            },
+            move |target, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.set_panel_project(target, cx);
+                });
+            },
+        );
 
-        let cat_entity = cx.entity();
+        let cat_entity = view.clone();
         let current_category = props.category;
-        let category_picker = Button::new("learning-form-category")
-            .outline()
-            .small()
-            .label(learning_category_label(current_category))
-            .dropdown_menu(move |mut menu, _, _| {
-                for cat in MUTABLE_LEARNING_CATEGORIES {
-                    let e_c = cat_entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(learning_category_label(cat))
-                            .checked(current_category == cat)
-                            .on_click(move |_, _, cx| {
-                                e_c.update(cx, |this, cx| {
-                                    this.set_panel_category(cat, cx);
-                                });
-                            }),
-                    );
+        let form_cat_options: Vec<SelectMenuOption> = MUTABLE_LEARNING_CATEGORIES
+            .into_iter()
+            .map(|cat| SelectMenuOption::new(learning_category_label(cat), current_category == cat))
+            .collect();
+        let category_picker = select_menu(
+            SelectMenuSpec::new(
+                DropdownButtonSpec {
+                    id: "learning-form-category".into(),
+                    label: learning_category_label(current_category).into(),
+                    icon: None,
+                    size: ActionSize::Standard,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                form_cat_options,
+            )
+            .anchor(Anchor::TopLeft)
+            .min_width(180.0),
+            move |idx, _, cx| {
+                if let Some(&cat) = MUTABLE_LEARNING_CATEGORIES.get(idx) {
+                    cat_entity.update(cx, |this, cx| {
+                        this.set_panel_category(cat, cx);
+                    });
                 }
-                menu
-            });
+            },
+        );
 
-        let status_entity = cx.entity();
+        let status_entity = view.clone();
         let current_status = props.status;
-        let status_picker = Button::new("learning-form-status")
-            .outline()
-            .small()
-            .label(learning_status_style(current_status, palette).label)
-            .dropdown_menu(move |mut menu, _, _| {
-                for st in [pb::LearningStatus::Active, pb::LearningStatus::Candidate] {
-                    let e_s = status_entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(learning_status_style(st, palette).label)
-                            .checked(current_status == st)
-                            .on_click(move |_, _, cx| {
-                                e_s.update(cx, |this, cx| {
-                                    this.set_panel_status(st, cx);
-                                });
-                            }),
-                    );
+        let status_choices = [pb::LearningStatus::Active, pb::LearningStatus::Candidate];
+        let status_options: Vec<SelectMenuOption> = status_choices
+            .into_iter()
+            .map(|st| {
+                SelectMenuOption::new(
+                    learning_status_style(st, palette).label,
+                    current_status == st,
+                )
+            })
+            .collect();
+        let status_picker = select_menu(
+            SelectMenuSpec::new(
+                DropdownButtonSpec {
+                    id: "learning-form-status".into(),
+                    label: learning_status_style(current_status, palette).label.into(),
+                    icon: None,
+                    size: ActionSize::Standard,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                status_options,
+            )
+            .anchor(Anchor::TopLeft)
+            .min_width(160.0),
+            move |idx, _, cx| {
+                if let Some(&st) = status_choices.get(idx) {
+                    status_entity.update(cx, |this, cx| {
+                        this.set_panel_status(st, cx);
+                    });
                 }
-                menu
-            });
+            },
+        );
 
         let regen_sources = props.source_ids.clone();
-        let view_close = cx.entity();
-        let view_regen = cx.entity();
-        let view_submit = cx.entity();
+        let view_close = view.clone();
+        let view_regen = view.clone();
+        let view_submit = view.clone();
 
         surface_card(palette)
             .id("learning-active-panel")
-            .border_color(palette.accent)
+            .track_focus(&self.panel_focus_handle)
+            .border_color(palette.border_strong)
             .p(px(16.))
             .child(
                 v_flex()
@@ -2024,7 +2220,12 @@ impl LearningsView {
                                                         "ID slug (optional)"
                                                     }),
                                             )
-                                            .child(Input::new(&self.form_inputs.id).small()),
+                                            .child(
+                                                Input::new(&self.form_inputs.id)
+                                                    .small()
+                                                    .h(px(Metrics::BTN_H))
+                                                    .rounded(px(Metrics::RADIUS_MD)),
+                                            ),
                                     )
                                     .child(
                                         v_flex()
@@ -2037,7 +2238,12 @@ impl LearningsView {
                                                     .text_color(palette.fg_muted)
                                                     .child("Title"),
                                             )
-                                            .child(Input::new(&self.form_inputs.title).small()),
+                                            .child(
+                                                Input::new(&self.form_inputs.title)
+                                                    .small()
+                                                    .h(px(Metrics::BTN_H))
+                                                    .rounded(px(Metrics::RADIUS_MD)),
+                                            ),
                                     ),
                             )
                             .child(
@@ -2091,7 +2297,12 @@ impl LearningsView {
                                                     .text_color(palette.fg_muted)
                                                     .child("Languages (CSV)"),
                                             )
-                                            .child(Input::new(&self.form_inputs.languages).small()),
+                                            .child(
+                                                Input::new(&self.form_inputs.languages)
+                                                    .small()
+                                                    .h(px(Metrics::BTN_H))
+                                                    .rounded(px(Metrics::RADIUS_MD)),
+                                            ),
                                     ),
                             )
                             .child(
@@ -2253,7 +2464,7 @@ impl LearningsView {
         item: &LearningItem,
         now: i64,
         palette: ThemePalette,
-        cx: &Context<Self>,
+        view: &Entity<Self>,
     ) -> AnyElement {
         let st_style = learning_status_style(item.status, palette);
         let editable = is_merge_eligible(item.status);
@@ -2264,7 +2475,7 @@ impl LearningsView {
         let is_editing_scope = self.editing_scope_id.as_deref() == Some(&item.id);
         let overlaps = self.overlaps.get(&item.id);
 
-        let view = cx.entity();
+        let view = view.clone();
         let project_pill = if item.project.trim().is_empty() {
             neutral_badge("general", palette).into_any_element()
         } else {
@@ -2298,6 +2509,10 @@ impl LearningsView {
 
         surface_card(palette)
             .id(SharedString::from(format!("learning-card-{idx}")))
+            .debug_selector(move || format!("learning-card-{idx}"))
+            .when(is_editing_scope, |el| {
+                el.track_focus(&self.scope_edit_focus_handle)
+            })
             .border_color(if is_selected {
                 palette.accent
             } else {
@@ -2326,6 +2541,7 @@ impl LearningsView {
                                     .gap(px(6.))
                                     .when(editable, |el| {
                                         let id_select = item.id.clone();
+                                        let view_cb = view.clone();
                                         el.child(
                                             Checkbox::new(SharedString::from(format!(
                                                 "learning-check-{idx}"
@@ -2337,9 +2553,12 @@ impl LearningsView {
                                             .checked(is_selected)
                                             .disabled(merge_full || is_pending)
                                             .small()
-                                            .on_change(cx.listener(move |this, _, window, cx| {
-                                                this.toggle_merge_id(id_select.clone(), window, cx);
-                                            })),
+                                            .on_change(move |_, window, cx| {
+                                                let id_select = id_select.clone();
+                                                view_cb.update(cx, |this, cx| {
+                                                    this.toggle_merge_id(id_select, window, cx);
+                                                });
+                                            }),
                                         )
                                     })
                                     .child(
@@ -2381,15 +2600,12 @@ impl LearningsView {
                                     )),
                             ),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("learning-md-{}", item.id)),
-                            item.content.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true)
-                        .on_link_click(open_safe_markdown_link),
-                    )
+                    .child(markdown_view(
+                        SharedString::from(format!("learning-md-{}", item.id)),
+                        item.content.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    ))
                     .when(!item.evidence.trim().is_empty(), |el| {
                         let id_ev = item.id.clone();
                         let view_ev = view.clone();
@@ -2422,18 +2638,15 @@ impl LearningsView {
                                             .bg(palette.surface_2)
                                             .border_1()
                                             .border_color(palette.border_subtle)
-                                            .child(
-                                                TextView::markdown(
-                                                    SharedString::from(format!(
-                                                        "learning-ev-md-{}",
-                                                        item.id
-                                                    )),
-                                                    item.evidence.clone(),
-                                                )
-                                                .plugin(self.mermaid_plugin.clone())
-                                                .selectable(true)
-                                                .on_link_click(open_safe_markdown_link),
-                                            ),
+                                            .child(markdown_view(
+                                                SharedString::from(format!(
+                                                    "learning-ev-md-{}",
+                                                    item.id
+                                                )),
+                                                item.evidence.clone(),
+                                                self.mermaid_plugin.clone(),
+                                                palette,
+                                            )),
                                     )
                                 }),
                         )
@@ -2523,54 +2736,33 @@ impl LearningsView {
                                 .bg(palette.surface_2)
                                 .border_1()
                                 .border_color(palette.border_subtle)
+                                .child(render_project_select_menu(
+                                    ProjectSelectMenuSpec {
+                                        id: SharedString::from(format!(
+                                            "learning-scope-proj-{}",
+                                            item.id
+                                        )),
+                                        selected_project: &scope_proj,
+                                        general_label: "General",
+                                        options: scope_projects,
+                                        size: ActionSize::Row,
+                                        min_width: 200.0,
+                                        palette,
+                                    },
+                                    move |target, _, cx| {
+                                        scope_entity.update(cx, |this, cx| {
+                                            this.editing_scope_project = target;
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
                                 .child(
-                                    Button::new(SharedString::from(format!(
-                                        "learning-scope-proj-{idx}"
-                                    )))
-                                    .outline()
-                                    .xsmall()
-                                    .label(if scope_proj.trim().is_empty() {
-                                        "General".to_string()
-                                    } else {
-                                        scope_proj.clone()
-                                    })
-                                    .dropdown_menu(
-                                        move |mut menu, _, _| {
-                                            let e_g = scope_entity.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new("General")
-                                                    .checked(scope_proj.trim().is_empty())
-                                                    .on_click(move |_, _, cx| {
-                                                        e_g.update(cx, |this, cx| {
-                                                            this.editing_scope_project.clear();
-                                                            cx.notify();
-                                                        });
-                                                    }),
-                                            );
-                                            for p in &scope_projects {
-                                                let target = p.clone();
-                                                let e_p = scope_entity.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(p.clone())
-                                                        .checked(scope_proj == *p)
-                                                        .on_click(move |_, _, cx| {
-                                                            e_p.update(cx, |this, cx| {
-                                                                this.editing_scope_project =
-                                                                    target.clone();
-                                                                cx.notify();
-                                                            });
-                                                        }),
-                                                );
-                                            }
-                                            menu
-                                        },
+                                    div().w(px(200.)).min_w_0().child(
+                                        Input::new(&self.scope_langs_input)
+                                            .small()
+                                            .h(px(Metrics::ROW_BTN_H))
+                                            .rounded(px(Metrics::RADIUS_SM)),
                                     ),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(200.))
-                                        .min_w_0()
-                                        .child(Input::new(&self.scope_langs_input).small()),
                                 )
                                 .child(action_button(
                                     ActionButtonSpec {

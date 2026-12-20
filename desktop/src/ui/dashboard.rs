@@ -9,7 +9,10 @@ use gpui::{
 use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
-use crate::api::{ConnectionState, ReviewSummary, relative_time_label};
+use crate::api::{
+    ConnectionState, KnowledgeRecordKind, ReviewSummary, is_blocking_audit_status,
+    relative_time_label,
+};
 use crate::assets::{ICON_MICRO, ICON_NAV, ICON_ROW, lucide_icon};
 use crate::pb;
 use crate::state::{AppRoute, WorkspaceActivityEntry, WorkspaceState, WorkspaceStreamStatus};
@@ -17,11 +20,18 @@ use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 
 use super::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, StatTileSpec, action_button,
-    grouped_card, neutral_badge, pane_header, section_header, stat_tile, status_dot, surface_card,
+    grouped_card, neutral_badge, pane_header, section_header, stat_tile, status_pill, surface_card,
     tone_badge,
 };
-use super::knowledge::learning_category_label;
+use super::knowledge::{job_status_style, learning_category_label, route_for_record_link};
 use super::rail::{NavigateHandler, ToggleHandler};
+use super::review::badges::audit_status_style;
+use super::tutorial::tutorial_status_style;
+
+pub(crate) const DASH_COL_DIFF_ADD_W: f32 = 56.0;
+pub(crate) const DASH_COL_DIFF_DEL_W: f32 = 52.0;
+pub(crate) const DASH_COL_COUNTER_PILL_W: f32 = 56.0;
+pub(crate) const DASH_COL_STEPS_W: f32 = 104.0;
 
 /// Callback invoked when triaging a candidate learning inline (`Active` or `Rejected`).
 pub type LearningTriageHandler = Rc<dyn Fn(String, pb::LearningStatus, &mut Window, &mut App)>;
@@ -111,7 +121,6 @@ fn empty_state_card(
     on_action: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     surface_card(palette)
-        .max_w(px(760.))
         .p(px(20.))
         .child(
             v_flex()
@@ -171,8 +180,28 @@ fn empty_state_card(
         .into_any_element()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReviewAttentionColumnLayout {
+    show_open_comments: bool,
+    show_unfixed_findings: bool,
+}
+
+impl ReviewAttentionColumnLayout {
+    fn from_reviews(reviews: &[&ReviewSummary]) -> Self {
+        Self {
+            show_open_comments: reviews.iter().any(|r| r.open_comment_count > 0),
+            show_unfixed_findings: reviews.iter().any(|r| {
+                r.audit_summary
+                    .as_ref()
+                    .is_some_and(|a| (a.confirmed_count - a.fixed_count) > 0)
+            }),
+        }
+    }
+}
+
 fn render_review_attention_row(
     summary: &ReviewSummary,
+    layout: ReviewAttentionColumnLayout,
     now_epoch_secs: i64,
     palette: ThemePalette,
     on_navigate: NavigateHandler,
@@ -254,7 +283,8 @@ fn render_review_attention_row(
                         .items_start()
                         .gap(px(10.))
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(180.))
+                        .max_w_full()
                         .child(div().pt(px(2.)).flex_shrink_0().child(lucide_icon(
                             status_style.icon,
                             px(ICON_ROW),
@@ -325,18 +355,29 @@ fn render_review_attention_row(
                                 .text_size(px(Metrics::TYPE_META))
                                 .child(
                                     div()
+                                        .min_w(px(DASH_COL_DIFF_ADD_W))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .whitespace_nowrap()
                                         .text_color(palette.ok)
                                         .child(format!("+{}", summary.added_lines)),
                                 )
                                 .child(
                                     div()
+                                        .min_w(px(DASH_COL_DIFF_DEL_W))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .whitespace_nowrap()
                                         .text_color(palette.danger)
                                         .child(format!("-{}", summary.deleted_lines)),
                                 ),
                         )
-                        .when(summary.open_comment_count > 0, |el| {
-                            el.child(
+                        .when(layout.show_open_comments, |el| {
+                            el.child(if summary.open_comment_count > 0 {
                                 h_flex()
+                                    .min_w(px(DASH_COL_COUNTER_PILL_W))
+                                    .flex_shrink_0()
+                                    .justify_center()
                                     .items_center()
                                     .gap(px(4.))
                                     .px(px(6.))
@@ -356,12 +397,21 @@ fn render_review_attention_row(
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(palette.warn)
                                             .child(summary.open_comment_count.to_string()),
-                                    ),
-                            )
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w(px(DASH_COL_COUNTER_PILL_W))
+                                    .flex_shrink_0()
+                                    .into_any_element()
+                            })
                         })
-                        .when(unfixed_findings > 0, |el| {
-                            el.child(
+                        .when(layout.show_unfixed_findings, |el| {
+                            el.child(if unfixed_findings > 0 {
                                 h_flex()
+                                    .min_w(px(DASH_COL_COUNTER_PILL_W))
+                                    .flex_shrink_0()
+                                    .justify_center()
                                     .items_center()
                                     .gap(px(4.))
                                     .px(px(6.))
@@ -381,8 +431,14 @@ fn render_review_attention_row(
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(palette.danger)
                                             .child(unfixed_findings.to_string()),
-                                    ),
-                            )
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w(px(DASH_COL_COUNTER_PILL_W))
+                                    .flex_shrink_0()
+                                    .into_any_element()
+                            })
                         }),
                 ),
         )
@@ -517,26 +573,7 @@ fn render_dashboard_header(
     let right_actions = h_flex()
         .items_center()
         .gap(px(8.))
-        .child(
-            h_flex()
-                .h(px(Metrics::BTN_H))
-                .items_center()
-                .gap(px(6.))
-                .px(px(10.))
-                .rounded(px(Metrics::RADIUS_MD))
-                .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .child(status_dot(badge.dot))
-                .child(
-                    div()
-                        .text_size(px(Metrics::TYPE_META))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(palette.fg_muted)
-                        .whitespace_nowrap()
-                        .child(badge.label),
-                ),
-        )
+        .child(status_pill(badge.dot, badge.label, palette))
         .child(action_button(
             ActionButtonSpec {
                 id: "dashboard-open-search".into(),
@@ -686,148 +723,99 @@ fn render_kpi_strip(props: &DashboardProps<'_>, handlers: &DashboardHandlers) ->
         .into_any_element()
 }
 
+fn render_failed_jobs_banner(
+    workspace: &WorkspaceState,
+    palette: ThemePalette,
+    on_navigate: &NavigateHandler,
+) -> Option<AnyElement> {
+    let failed_jobs = workspace.failed_job_count();
+    if failed_jobs == 0 {
+        return None;
+    }
+    let on_jobs = Rc::clone(on_navigate);
+    Some(
+        div()
+            .id("dashboard-failed-jobs-alert")
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .px(px(14.))
+            .py(px(10.))
+            .rounded(px(Metrics::RADIUS_LG))
+            .bg(palette.danger_bg)
+            .border_1()
+            .border_color(palette.danger_border)
+            .cursor_pointer()
+            .hover(move |s| s.bg(palette.danger_bg.opacity(0.85)))
+            .on_click(move |_, window, cx| on_jobs(AppRoute::Jobs, window, cx))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_shrink_0().child(lucide_icon(
+                                IconName::TriangleAlert,
+                                px(ICON_ROW),
+                                palette.danger,
+                            )))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(Metrics::TYPE_DESC))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.danger)
+                                    .child(if failed_jobs == 1 {
+                                        "1 enrichment job failed".to_string()
+                                    } else {
+                                        format!("{failed_jobs} enrichment jobs failed")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(palette.danger)
+                            .child("Inspect jobs"),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
 fn render_needs_attention_card(
     props: &DashboardProps<'_>,
     on_navigate: &NavigateHandler,
 ) -> AnyElement {
     let palette = props.palette;
-    let workspace = props.workspace;
-    let failed_jobs = workspace.failed_job_count();
-    let attention_reviews = workspace.attention_reviews();
-    let attention_count =
-        attention_reviews.len() + workspace.tutorials.len() + usize::from(failed_jobs > 0);
+    let attention_reviews = props.workspace.attention_reviews();
+    let review_count = attention_reviews.len();
 
-    let mut rows: Vec<AnyElement> = Vec::new();
-    if failed_jobs > 0 {
-        let on_jobs = Rc::clone(on_navigate);
-        rows.push(
-            div()
-                .id("dashboard-failed-jobs-alert")
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .px(px(14.))
-                .py(px(10.))
-                .bg(palette.danger_bg)
-                .cursor_pointer()
-                .hover(move |s| s.bg(palette.danger_bg.opacity(0.85)))
-                .on_click(move |_, window, cx| on_jobs(AppRoute::Jobs, window, cx))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(div().flex_shrink_0().child(lucide_icon(
-                                    IconName::TriangleAlert,
-                                    px(ICON_ROW),
-                                    palette.danger,
-                                )))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(Metrics::TYPE_DESC))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(palette.danger)
-                                        .child(if failed_jobs == 1 {
-                                            "1 enrichment job failed".to_string()
-                                        } else {
-                                            format!("{failed_jobs} enrichment jobs failed")
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .text_size(px(Metrics::TYPE_DESC))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(palette.danger)
-                                .child("Inspect jobs"),
-                        ),
-                )
-                .into_any_element(),
-        );
-    }
-
-    for summary in attention_reviews.into_iter().take(8) {
-        rows.push(render_review_attention_row(
-            summary,
-            props.now_epoch_secs,
-            palette,
-            Rc::clone(on_navigate),
-        ));
-    }
-
-    for tutorial in workspace.tutorials.iter().take(4) {
-        let id = tutorial.id.clone();
-        let title = if tutorial.title.trim().is_empty() {
-            id.clone()
-        } else {
-            tutorial.title.clone()
-        };
-        let on_tut = Rc::clone(on_navigate);
-        let tut_id = id.clone();
-        rows.push(
-            div()
-                .id(gpui::SharedString::from(format!("dashboard-tutorial:{id}")))
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .px(px(14.))
-                .py(px(10.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(palette.hover))
-                .on_click(move |_, window, cx| {
-                    on_tut(AppRoute::TutorialDetail { id: tut_id.clone() }, window, cx)
-                })
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .items_center()
-                                .gap(px(10.))
-                                .min_w_0()
-                                .child(div().flex_shrink_0().child(lucide_icon(
-                                    IconName::BookOpen,
-                                    px(ICON_ROW),
-                                    palette.aqua,
-                                )))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_size(px(Metrics::TYPE_UI))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(palette.fg)
-                                        .truncate()
-                                        .child(title),
-                                ),
-                        )
-                        .child(neutral_badge(
-                            format!(
-                                "{}/{} steps",
-                                tutorial.completed_step_count, tutorial.step_count
-                            ),
-                            palette,
-                        )),
-                )
-                .into_any_element(),
-        );
-    }
+    let visible_reviews: Vec<&ReviewSummary> = attention_reviews.into_iter().take(8).collect();
+    let review_layout = ReviewAttentionColumnLayout::from_reviews(&visible_reviews);
+    let rows: Vec<AnyElement> = visible_reviews
+        .into_iter()
+        .map(|summary| {
+            render_review_attention_row(
+                summary,
+                review_layout,
+                props.now_epoch_secs,
+                palette,
+                Rc::clone(on_navigate),
+            )
+        })
+        .collect();
 
     let body = if rows.is_empty() {
         surface_card(palette)
@@ -842,7 +830,7 @@ fn render_needs_attention_card(
                         div()
                             .text_size(px(Metrics::TYPE_DESC))
                             .text_color(palette.fg_muted)
-                            .child("Nothing waiting for review."),
+                            .child("No reviews waiting for attention."),
                     ),
             )
             .into_any_element()
@@ -853,9 +841,9 @@ fn render_needs_attention_card(
     let trailing = h_flex()
         .items_center()
         .gap(px(8.))
-        .when(attention_count > 0, |el| {
+        .when(review_count > 0, |el| {
             el.child(tone_badge(
-                attention_count.to_string(),
+                review_count.to_string(),
                 ToneStyle {
                     bg: palette.info_bg,
                     border: palette.info_border,
@@ -886,7 +874,207 @@ fn render_needs_attention_card(
         .w_full()
         .min_w_0()
         .gap(px(Metrics::LABEL_GAP))
-        .child(section_header("Needs attention", Some(trailing), palette))
+        .child(section_header(
+            "Reviews needing attention",
+            Some(trailing),
+            palette,
+        ))
+        .child(body)
+        .into_any_element()
+}
+
+fn render_active_tutorials_card(
+    props: &DashboardProps<'_>,
+    on_navigate: &NavigateHandler,
+) -> AnyElement {
+    let palette = props.palette;
+    let tutorials = &props.workspace.tutorials;
+    let total_tutorials = tutorials.len();
+
+    let rows: Vec<AnyElement> = tutorials
+        .iter()
+        .take(6)
+        .map(|tutorial| {
+            let id = tutorial.id.clone();
+            let title = if tutorial.title.trim().is_empty() {
+                id.clone()
+            } else {
+                tutorial.title.clone()
+            };
+            let on_tut = Rc::clone(on_navigate);
+            let tut_id = id.clone();
+            let show_meta = !tutorial.project.trim().is_empty()
+                || tutorial.status != pb::TutorialStatus::Ready
+                || tutorial.updated_at.is_some();
+            let st_style = tutorial_status_style(tutorial.status, palette);
+            let updated_label = relative_time_label(tutorial.updated_at, props.now_epoch_secs);
+
+            div()
+                .id(gpui::SharedString::from(format!("dashboard-tutorial:{id}")))
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .px(px(14.))
+                .py(px(10.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(palette.hover))
+                .on_click(move |_, window, cx| {
+                    on_tut(AppRoute::TutorialDetail { id: tut_id.clone() }, window, cx)
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .items_start()
+                                .gap(px(10.))
+                                .min_w_0()
+                                .child(div().pt(px(2.)).flex_shrink_0().child(lucide_icon(
+                                    IconName::BookOpen,
+                                    px(ICON_ROW),
+                                    palette.aqua,
+                                )))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_size(px(Metrics::TYPE_UI))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(palette.fg)
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .when(show_meta, |el| {
+                                            el.child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .flex_wrap()
+                                                    .when(
+                                                        !tutorial.project.trim().is_empty(),
+                                                        |meta| {
+                                                            meta.child(neutral_badge(
+                                                                tutorial.project.clone(),
+                                                                palette,
+                                                            ))
+                                                        },
+                                                    )
+                                                    .when(
+                                                        tutorial.status
+                                                            != pb::TutorialStatus::Ready,
+                                                        |meta| {
+                                                            meta.child(
+                                                                div()
+                                                                    .text_size(px(
+                                                                        Metrics::TYPE_META,
+                                                                    ))
+                                                                    .text_color(st_style.fg)
+                                                                    .child(st_style.label),
+                                                            )
+                                                        },
+                                                    )
+                                                    .when(tutorial.updated_at.is_some(), |meta| {
+                                                        meta.child(
+                                                            div()
+                                                                .text_size(px(Metrics::TYPE_META))
+                                                                .text_color(palette.fg_subtle)
+                                                                .child(updated_label),
+                                                        )
+                                                    }),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            neutral_badge(
+                                format!(
+                                    "{}/{} steps",
+                                    tutorial.completed_step_count, tutorial.step_count
+                                ),
+                                palette,
+                            )
+                            .w(px(DASH_COL_STEPS_W))
+                            .justify_center()
+                            .font_family(MONO_FONT),
+                        ),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    let body = if rows.is_empty() {
+        surface_card(palette)
+            .px(px(14.))
+            .py(px(12.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(lucide_icon(
+                        IconName::BookOpen,
+                        px(ICON_ROW),
+                        palette.fg_subtle,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.fg_muted)
+                            .child("No active tutorials."),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        grouped_card(rows, palette)
+    };
+
+    let trailing = h_flex()
+        .items_center()
+        .gap(px(8.))
+        .when(total_tutorials > 0, |el| {
+            el.child(tone_badge(
+                total_tutorials.to_string(),
+                ToneStyle {
+                    bg: palette.info_bg,
+                    border: palette.info_border,
+                    fg: palette.info,
+                },
+            ))
+        })
+        .child(action_button(
+            ActionButtonSpec {
+                id: "dashboard-view-all-tutorials".into(),
+                label: Some("All tutorials".into()),
+                icon: None,
+                variant: ActionVariant::Ghost,
+                size: ActionSize::Row,
+                disabled: false,
+                tooltip: None,
+                palette,
+            },
+            {
+                let nav = Rc::clone(on_navigate);
+                move |window, cx| nav(AppRoute::Tutorials, window, cx)
+            },
+        ))
+        .into_any_element();
+
+    v_flex()
+        .id("dashboard-active-tutorials")
+        .w_full()
+        .min_w_0()
+        .gap(px(Metrics::LABEL_GAP))
+        .child(section_header("Active tutorials", Some(trailing), palette))
         .child(body)
         .into_any_element()
 }
@@ -1110,6 +1298,274 @@ struct WorkersSummary<'a> {
     inf_status: &'a str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ActiveWorkerTaskKind {
+    ReviewAudit {
+        review_id: String,
+        status: pb::AuditStatus,
+        done_reviewers: i32,
+        total_reviewers: i32,
+    },
+    TutorialBuild {
+        tutorial_id: String,
+        status: pb::TutorialStatus,
+    },
+    EnrichmentJob {
+        route: AppRoute,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveWorkerTask {
+    title: String,
+    detail: String,
+    kind: ActiveWorkerTaskKind,
+}
+
+struct WorkerTaskPresentation {
+    icon: IconName,
+    icon_color: Hsla,
+    badge_label: &'static str,
+    badge_tone: ToneStyle,
+    progress: Option<String>,
+    route: AppRoute,
+}
+
+fn join_non_empty(parts: Vec<String>) -> String {
+    parts
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn collect_active_worker_tasks(workspace: &WorkspaceState) -> Vec<ActiveWorkerTask> {
+    let mut tasks = Vec::new();
+
+    for summary in &workspace.reviews {
+        let Some(audit) = &summary.audit_summary else {
+            continue;
+        };
+        if !is_blocking_audit_status(audit.status) {
+            continue;
+        }
+        let title = if summary.review.title.trim().is_empty() {
+            summary.review.id.clone()
+        } else {
+            summary.review.title.clone()
+        };
+        let rev_label = if audit.revision > 0 {
+            format!("r{}", audit.revision)
+        } else {
+            String::new()
+        };
+        let detail = join_non_empty(vec![
+            summary.review.project.clone(),
+            rev_label,
+            summary.review.branch.clone(),
+        ]);
+        tasks.push(ActiveWorkerTask {
+            title,
+            detail,
+            kind: ActiveWorkerTaskKind::ReviewAudit {
+                review_id: summary.review.id.clone(),
+                status: audit.status,
+                done_reviewers: audit.done_reviewers,
+                total_reviewers: audit.total_reviewers,
+            },
+        });
+    }
+
+    for tutorial in &workspace.tutorials {
+        if !matches!(
+            tutorial.status,
+            pb::TutorialStatus::Generating | pb::TutorialStatus::Requested
+        ) {
+            continue;
+        }
+        let title = if tutorial.title.trim().is_empty() {
+            tutorial.id.clone()
+        } else {
+            tutorial.title.clone()
+        };
+        let detail = join_non_empty(vec![
+            tutorial.project.clone(),
+            tutorial.worker_id.clone(),
+            tutorial.status_message.clone(),
+        ]);
+        tasks.push(ActiveWorkerTask {
+            title,
+            detail,
+            kind: ActiveWorkerTaskKind::TutorialBuild {
+                tutorial_id: tutorial.id.clone(),
+                status: tutorial.status,
+            },
+        });
+    }
+
+    for job in workspace
+        .jobs
+        .jobs
+        .iter()
+        .filter(|j| j.status == pb::JobStatus::Running)
+        .take(4)
+    {
+        let title = if job.target_kind.trim().is_empty() {
+            job.target_id.clone()
+        } else {
+            format!("{}:{}", job.target_kind, job.target_id)
+        };
+        let target_kind = KnowledgeRecordKind::from_proto_str(&job.target_kind);
+        let route = route_for_record_link(&target_kind, &job.target_id).unwrap_or(AppRoute::Jobs);
+        let detail = join_non_empty(vec![
+            job.job_type.clone(),
+            job.project.clone(),
+            job.lease_owner.clone(),
+        ]);
+        tasks.push(ActiveWorkerTask {
+            title,
+            detail,
+            kind: ActiveWorkerTaskKind::EnrichmentJob { route },
+        });
+    }
+
+    tasks
+}
+
+fn render_worker_task_row(
+    idx: usize,
+    task: ActiveWorkerTask,
+    palette: ThemePalette,
+    on_navigate: NavigateHandler,
+) -> AnyElement {
+    let presentation = match task.kind {
+        ActiveWorkerTaskKind::ReviewAudit {
+            review_id,
+            status,
+            done_reviewers,
+            total_reviewers,
+        } => {
+            let st = audit_status_style(status, palette);
+            let progress =
+                (total_reviewers > 0).then(|| format!("{done_reviewers}/{total_reviewers}"));
+            WorkerTaskPresentation {
+                icon: IconName::ShieldCheck,
+                icon_color: palette.ai,
+                badge_label: st.label,
+                badge_tone: st.into(),
+                progress,
+                route: AppRoute::ReviewDetail { id: review_id },
+            }
+        }
+        ActiveWorkerTaskKind::TutorialBuild {
+            tutorial_id,
+            status,
+        } => {
+            let st = tutorial_status_style(status, palette);
+            WorkerTaskPresentation {
+                icon: IconName::BookOpen,
+                icon_color: palette.aqua,
+                badge_label: st.label,
+                badge_tone: st.into(),
+                progress: None,
+                route: AppRoute::TutorialDetail { id: tutorial_id },
+            }
+        }
+        ActiveWorkerTaskKind::EnrichmentJob { route } => {
+            let st = job_status_style(pb::JobStatus::Running, palette);
+            WorkerTaskPresentation {
+                icon: IconName::Activity,
+                icon_color: palette.info,
+                badge_label: st.label,
+                badge_tone: st.into(),
+                progress: None,
+                route,
+            }
+        }
+    };
+
+    div()
+        .id(gpui::SharedString::from(format!(
+            "dashboard-worker-task-{idx}"
+        )))
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .px(px(12.))
+        .py(px(9.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.hover))
+        .on_click(move |_, window, cx| on_navigate(presentation.route.clone(), window, cx))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(div().pt(px(2.)).flex_shrink_0().child(lucide_icon(
+                            presentation.icon,
+                            px(ICON_ROW),
+                            presentation.icon_color,
+                        )))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(Metrics::TYPE_DESC))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(palette.fg)
+                                        .child(task.title),
+                                )
+                                .when(!task.detail.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(Metrics::TYPE_META))
+                                            .text_color(palette.fg_subtle)
+                                            .child(task.detail),
+                                    )
+                                }),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.))
+                        .when_some(presentation.progress, |el, prog| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(Metrics::TYPE_META))
+                                    .text_color(palette.ai)
+                                    .child(prog),
+                            )
+                        })
+                        .child(tone_badge(
+                            presentation.badge_label,
+                            presentation.badge_tone,
+                        )),
+                ),
+        )
+        .into_any_element()
+}
+
 fn render_workers_pulse_card(
     workspace: &WorkspaceState,
     palette: ThemePalette,
@@ -1129,6 +1585,7 @@ fn render_workers_pulse_card(
             inf_status: "-",
         },
     };
+    let active_tasks = collect_active_worker_tasks(workspace);
 
     let trailing = action_button(
         ActionButtonSpec {
@@ -1147,82 +1604,113 @@ fn render_workers_pulse_card(
         },
     );
 
-    let card = grouped_card(
-        vec![
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .p(px(12.))
-                .gap(px(8.))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .p(px(10.))
-                        .rounded(px(Metrics::RADIUS_MD))
-                        .bg(palette.surface_2)
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(Metrics::TYPE_META))
-                                .text_color(palette.fg_subtle)
-                                .child("Review agents"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(Metrics::TYPE_DISPLAY))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.fg)
-                                .child(summary.agents.to_string()),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .p(px(10.))
-                        .rounded(px(Metrics::RADIUS_MD))
-                        .bg(palette.surface_2)
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(Metrics::TYPE_META))
-                                .text_color(palette.fg_subtle)
-                                .child("Tutorial workers"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(Metrics::TYPE_DISPLAY))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.fg)
-                                .child(summary.workers.to_string()),
-                        ),
-                )
-                .into_any_element(),
-            h_flex()
+    let mut card_rows: Vec<AnyElement> = vec![
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .p(px(12.))
+            .gap(px(8.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .p(px(10.))
+                    .rounded(px(Metrics::RADIUS_MD))
+                    .bg(palette.surface_2)
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(Metrics::TYPE_META))
+                            .text_color(palette.fg_subtle)
+                            .child("Review agents"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(Metrics::TYPE_DISPLAY))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.fg)
+                            .child(summary.agents.to_string()),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .p(px(10.))
+                    .rounded(px(Metrics::RADIUS_MD))
+                    .bg(palette.surface_2)
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(Metrics::TYPE_META))
+                            .text_color(palette.fg_subtle)
+                            .child("Tutorial workers"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(Metrics::TYPE_DISPLAY))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.fg)
+                            .child(summary.workers.to_string()),
+                    ),
+            )
+            .into_any_element(),
+    ];
+
+    if active_tasks.is_empty() {
+        let idle_msg = idle_worker_status_message(
+            summary.agents,
+            summary.workers,
+            workspace.jobs.running,
+            workspace.reviews_snapshot_capped || workspace.tutorials_snapshot_capped,
+        );
+        card_rows.push(
+            div()
                 .w_full()
                 .min_w_0()
                 .px(px(12.))
-                .py(px(10.))
-                .flex_wrap()
-                .gap_x(px(12.))
-                .gap_y(px(4.))
-                .text_size(px(Metrics::TYPE_META))
-                .text_color(palette.fg_muted)
-                .child(format!("DB: {}", summary.db_status))
-                .child(format!("Inference: {}", summary.inf_status))
-                .child(format!("Running: {}", workspace.jobs.running))
-                .child(format!("Pending: {}", workspace.jobs.pending))
+                .py(px(9.))
+                .text_size(px(Metrics::TYPE_DESC))
+                .text_color(palette.fg_subtle)
+                .child(idle_msg)
                 .into_any_element(),
-        ],
-        palette,
+        );
+    } else {
+        for (idx, task) in active_tasks.into_iter().enumerate() {
+            card_rows.push(render_worker_task_row(
+                idx,
+                task,
+                palette,
+                Rc::clone(on_navigate),
+            ));
+        }
+    }
+
+    card_rows.push(
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .px(px(12.))
+            .py(px(10.))
+            .flex_wrap()
+            .gap_x(px(12.))
+            .gap_y(px(4.))
+            .text_size(px(Metrics::TYPE_META))
+            .text_color(palette.fg_muted)
+            .child(format!("DB: {}", summary.db_status))
+            .child(format!("Inference: {}", summary.inf_status))
+            .child(format!("Running: {}", workspace.jobs.running))
+            .child(format!("Pending: {}", workspace.jobs.pending))
+            .into_any_element(),
     );
+
+    let card = grouped_card(card_rows, palette);
 
     v_flex()
         .id("dashboard-workers-pulse")
@@ -1521,14 +2009,19 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
     let kpi_strip = render_kpi_strip(&props, &handlers);
     let left_col = v_flex()
         .flex_1()
-        .min_w(px(280.))
+        .min_w(px(340.))
         .overflow_hidden()
         .gap(px(Metrics::SECTION_GAP))
+        .when_some(
+            render_failed_jobs_banner(workspace, palette, &handlers.on_navigate),
+            |el, banner| el.child(banner),
+        )
         .child(render_needs_attention_card(&props, &handlers.on_navigate))
+        .child(render_active_tutorials_card(&props, &handlers.on_navigate))
         .child(render_candidate_learnings_card(&props, &handlers));
     let right_col = v_flex()
         .flex_1()
-        .min_w(px(240.))
+        .min_w(px(300.))
         .overflow_hidden()
         .gap(px(Metrics::SECTION_GAP))
         .child(render_workers_pulse_card(
@@ -1543,7 +2036,6 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
     v_flex()
         .w_full()
         .min_w_0()
-        .max_w(px(1220.))
         .gap(px(Metrics::SECTION_GAP))
         .when_some(reconnect_banner, |el, banner| {
             let on_settings = Rc::clone(&on_settings_banner);
@@ -1602,6 +2094,32 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
         )
         .child(projects_section)
         .into_any_element()
+}
+
+fn idle_worker_status_message(
+    agents: i32,
+    workers: i32,
+    running_jobs: i64,
+    snapshot_capped: bool,
+) -> &'static str {
+    let online = agents > 0 || workers > 0;
+    if running_jobs > 0 {
+        if online {
+            "Workers online. Background jobs are running; see Jobs for live details."
+        } else {
+            "Background jobs are running; see Jobs for live details."
+        }
+    } else if snapshot_capped {
+        if online {
+            "Workers online. Active work may exist outside the loaded snapshot."
+        } else {
+            "No active work in the loaded snapshot; active work may exist outside it."
+        }
+    } else if online {
+        "Workers online. No review audits, tutorial builds, or enrichment jobs running."
+    } else {
+        "No active review audits, tutorial builds, or enrichment jobs."
+    }
 }
 
 #[cfg(test)]
@@ -1744,6 +2262,194 @@ mod tests {
 
         for case in cases {
             assert_eq!(learning_category_label(case.category), case.expected);
+        }
+    }
+
+    #[test]
+    fn collect_active_worker_tasks_filters_active_work() {
+        use crate::api::{ReviewAuditSummary, ReviewInfo};
+        use crate::state::{WorkspaceJobItem, WorkspaceJobsState, WorkspaceTutorialItem};
+
+        let make_review = |id: &str, audit_status: Option<pb::AuditStatus>| ReviewSummary {
+            review: ReviewInfo {
+                id: id.to_string(),
+                project: "krakozhia".to_string(),
+                title: format!("Review {id}"),
+                branch: format!("feat/{id}"),
+                ..Default::default()
+            },
+            audit_summary: audit_status.map(|status| ReviewAuditSummary {
+                revision: 2,
+                status,
+                done_reviewers: 1,
+                total_reviewers: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let make_tutorial = |id: &str, status: pb::TutorialStatus| WorkspaceTutorialItem {
+            id: id.to_string(),
+            project: "krakozhia".to_string(),
+            title: format!("Tutorial {id}"),
+            status,
+            worker_id: "worker-1".to_string(),
+            status_message: "building".to_string(),
+            ..Default::default()
+        };
+
+        let make_job = |id: i64, status: pb::JobStatus| WorkspaceJobItem {
+            id,
+            job_type: "enrich_doc".to_string(),
+            target_kind: "doc".to_string(),
+            target_id: format!("doc-{id}"),
+            project: "krakozhia".to_string(),
+            status,
+            lease_owner: "lease-1".to_string(),
+            ..Default::default()
+        };
+
+        struct WorkerTaskCase {
+            name: &'static str,
+            workspace: WorkspaceState,
+            expected_titles: Vec<&'static str>,
+        }
+
+        let cases = [
+            WorkerTaskCase {
+                name: "review audits include only blocking statuses",
+                workspace: WorkspaceState {
+                    reviews: vec![
+                        make_review("r_queued", Some(pb::AuditStatus::Queued)),
+                        make_review("r_reviewing", Some(pb::AuditStatus::Reviewing)),
+                        make_review("r_triage", Some(pb::AuditStatus::AwaitingTriage)),
+                        make_review("r_rebuttal", Some(pb::AuditStatus::RebuttalRunning)),
+                        make_review("r_completed", Some(pb::AuditStatus::Completed)),
+                        make_review("r_human", Some(pb::AuditStatus::AwaitingHuman)),
+                        make_review("r_failed", Some(pb::AuditStatus::Failed)),
+                        make_review("r_cancelled", Some(pb::AuditStatus::Cancelled)),
+                        make_review("r_none", None),
+                    ],
+                    ..Default::default()
+                },
+                expected_titles: vec![
+                    "Review r_queued",
+                    "Review r_reviewing",
+                    "Review r_triage",
+                    "Review r_rebuttal",
+                ],
+            },
+            WorkerTaskCase {
+                name: "tutorials include generating and requested only",
+                workspace: WorkspaceState {
+                    tutorials: vec![
+                        make_tutorial("t_gen", pb::TutorialStatus::Generating),
+                        make_tutorial("t_req", pb::TutorialStatus::Requested),
+                        make_tutorial("t_ready", pb::TutorialStatus::Ready),
+                    ],
+                    ..Default::default()
+                },
+                expected_titles: vec!["Tutorial t_gen", "Tutorial t_req"],
+            },
+            WorkerTaskCase {
+                name: "enrichment jobs include running only",
+                workspace: WorkspaceState {
+                    jobs: WorkspaceJobsState {
+                        jobs: vec![
+                            make_job(1, pb::JobStatus::Running),
+                            make_job(2, pb::JobStatus::Pending),
+                            make_job(3, pb::JobStatus::Done),
+                            make_job(4, pb::JobStatus::Failed),
+                        ],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                expected_titles: vec!["doc:doc-1"],
+            },
+        ];
+
+        for case in cases {
+            let tasks = collect_active_worker_tasks(&case.workspace);
+            let actual_titles: Vec<&str> = tasks.iter().map(|t| t.title.as_str()).collect();
+            assert_eq!(actual_titles, case.expected_titles, "case: {}", case.name);
+        }
+    }
+
+    #[test]
+    fn idle_worker_status_message_covers_jobs_cap_and_presence_table() {
+        struct StatusCase {
+            name: &'static str,
+            agents: i32,
+            workers: i32,
+            running_jobs: i64,
+            snapshot_capped: bool,
+            expected: &'static str,
+        }
+
+        let cases = [
+            StatusCase {
+                name: "online with running jobs",
+                agents: 1,
+                workers: 0,
+                running_jobs: 2,
+                snapshot_capped: true,
+                expected: "Workers online. Background jobs are running; see Jobs for live details.",
+            },
+            StatusCase {
+                name: "offline with running jobs",
+                agents: 0,
+                workers: 0,
+                running_jobs: 1,
+                snapshot_capped: true,
+                expected: "Background jobs are running; see Jobs for live details.",
+            },
+            StatusCase {
+                name: "online with capped snapshot",
+                agents: 0,
+                workers: 1,
+                running_jobs: 0,
+                snapshot_capped: true,
+                expected: "Workers online. Active work may exist outside the loaded snapshot.",
+            },
+            StatusCase {
+                name: "offline with capped snapshot",
+                agents: 0,
+                workers: 0,
+                running_jobs: 0,
+                snapshot_capped: true,
+                expected: "No active work in the loaded snapshot; active work may exist outside it.",
+            },
+            StatusCase {
+                name: "online idle",
+                agents: 1,
+                workers: 1,
+                running_jobs: 0,
+                snapshot_capped: false,
+                expected: "Workers online. No review audits, tutorial builds, or enrichment jobs running.",
+            },
+            StatusCase {
+                name: "offline idle",
+                agents: 0,
+                workers: 0,
+                running_jobs: 0,
+                snapshot_capped: false,
+                expected: "No active review audits, tutorial builds, or enrichment jobs.",
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                idle_worker_status_message(
+                    case.agents,
+                    case.workers,
+                    case.running_jobs,
+                    case.snapshot_capped,
+                ),
+                case.expected,
+                "case: {}",
+                case.name
+            );
         }
     }
 }

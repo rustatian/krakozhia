@@ -7,7 +7,7 @@ use gpui::{
 };
 use gpui_component::WindowExt as _;
 use gpui_component::dialog::{DialogClose, DialogFooter};
-use gpui_component::text::TextView;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -15,11 +15,12 @@ use crate::api::{ReviewDesignDoc, ReviewDetail, ReviewRevision};
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::code_diff::DiffSide;
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state,
-    section_header, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, PaneResizeDrag, PaneResizeUpdate,
+    ResizeHandleAnchor, action_button, empty_state, markdown_view, pane_resize_capture_layer,
+    section_header, surface_card, tone_badge, update_pane_resize_drag, vertical_resize_handle,
 };
 
-use super::detail::ReviewDetailView;
+use super::detail::{OVERVIEW_RAIL_DEFAULT_W, OVERVIEW_RAIL_MIN_W, ReviewDetailView};
 use super::diagram::{
     DiagramJumpHandler, DiagramToggleCodeHandler, ReviewDiagramProps, render_review_diagram,
 };
@@ -217,14 +218,12 @@ impl ReviewDetailView {
                         )),
                 );
             }
-            card_body = card_body.child(
-                TextView::markdown(
-                    SharedString::from(format!("{}-{sec_idx}", opts.id_prefix)),
-                    sec.markdown,
-                )
-                .plugin(self.mermaid_plugin.clone())
-                .selectable(true),
-            );
+            card_body = card_body.child(markdown_view(
+                SharedString::from(format!("{}-{sec_idx}", opts.id_prefix)),
+                sec.markdown,
+                self.mermaid_plugin.clone(),
+                opts.palette,
+            ));
             sections.push(
                 surface_card(opts.palette)
                     .child(card_body)
@@ -254,7 +253,7 @@ impl ReviewDetailView {
         };
         window.open_dialog(cx, move |dialog, _, cx| {
             let palette = ThemePalette::for_mode(cx.theme().mode);
-            let mut body = v_flex().gap(px(10.));
+            let mut body = v_flex().w_full().min_w_0().gap(px(10.));
             if !subtitle.is_empty() {
                 body = body.child(
                     div()
@@ -271,14 +270,12 @@ impl ReviewDetailView {
                         .child("No design document content recorded for this revision."),
                 );
             } else {
-                body = body.child(
-                    TextView::markdown(
-                        SharedString::from(format!("design-doc-modal-{}", doc.id)),
-                        doc.content_md.clone(),
-                    )
-                    .plugin(mermaid_plugin.clone())
-                    .selectable(true),
-                );
+                body = body.child(markdown_view(
+                    SharedString::from(format!("design-doc-modal-{}", doc.id)),
+                    doc.content_md.clone(),
+                    mermaid_plugin.clone(),
+                    palette,
+                ));
             }
             dialog
                 .title(title.clone())
@@ -286,8 +283,12 @@ impl ReviewDetailView {
                 .child(
                     div()
                         .id("overview-design-doc-modal-scroll")
+                        .w_full()
+                        .min_w_0()
                         .max_h(px(620.))
+                        .overflow_x_hidden()
                         .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
                         .child(body),
                 )
                 .footer(DialogFooter::new().child(DialogClose::new().trigger(|b| b.label("Close"))))
@@ -298,11 +299,13 @@ impl ReviewDetailView {
         &self,
         detail: &ReviewDetail,
         palette: ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.compare_revision > 0 {
             return self.render_compare_overview(detail, palette);
         }
+        let overview_rail_w = self.effective_overview_rail_width(window);
 
         let rev = &detail.revision;
         let view = cx.entity();
@@ -403,14 +406,12 @@ impl ReviewDetailView {
                                     .text_color(palette.accent)
                                     .child(band_title),
                             )
-                            .child(
-                                TextView::markdown(
-                                    SharedString::from(format!("overview-step-r{}", rev.revision)),
-                                    rev.step_summary_md.clone(),
-                                )
-                                .plugin(self.mermaid_plugin.clone())
-                                .selectable(true),
-                            ),
+                            .child(markdown_view(
+                                SharedString::from(format!("overview-step-r{}", rev.revision)),
+                                rev.step_summary_md.clone(),
+                                self.mermaid_plugin.clone(),
+                                palette,
+                            )),
                     )
                     .into_any_element(),
             );
@@ -495,17 +496,15 @@ impl ReviewDetailView {
                                         )),
                                 )
                                 .when(expanded, |el| {
-                                    el.child(
-                                        TextView::markdown(
-                                            SharedString::from(format!(
-                                                "overview-branch-r{}",
-                                                rev.revision
-                                            )),
-                                            rev.summary_md.clone(),
-                                        )
-                                        .plugin(self.mermaid_plugin.clone())
-                                        .selectable(true),
-                                    )
+                                    el.child(markdown_view(
+                                        SharedString::from(format!(
+                                            "overview-branch-r{}",
+                                            rev.revision
+                                        )),
+                                        rev.summary_md.clone(),
+                                        self.mermaid_plugin.clone(),
+                                        palette,
+                                    ))
                                 }),
                         )
                         .into_any_element(),
@@ -691,17 +690,12 @@ impl ReviewDetailView {
                                         ))
                                     }),
                             )
-                            .child(
-                                TextView::markdown(
-                                    SharedString::from(format!(
-                                        "overview-mermaid-r{}",
-                                        rev.revision
-                                    )),
-                                    fenced,
-                                )
-                                .plugin(self.mermaid_plugin.clone())
-                                .selectable(true),
-                            ),
+                            .child(markdown_view(
+                                SharedString::from(format!("overview-mermaid-r{}", rev.revision)),
+                                fenced,
+                                self.mermaid_plugin.clone(),
+                                palette,
+                            )),
                     )
                     .into_any_element(),
             );
@@ -739,14 +733,25 @@ impl ReviewDetailView {
             .min_w_0()
             .min_h_0()
             .h_full()
+            .overflow_x_hidden()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .pr(px(4.))
             .flex()
             .flex_col()
             .gap(px(14.))
             .children(sections);
 
+        let view_drag_move = cx.entity();
+        let view_drag_up = cx.entity();
+        let view_drag_start = cx.entity();
+        let view_drag_reset = cx.entity();
+        let show_rail = !toc_entries.is_empty() || !rev.reading_order.is_empty();
+        let rail_dragging = show_rail && self.resizing_overview_rail.is_some();
+
         let mut outer = h_flex()
+            .id("review-overview-outer")
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -754,16 +759,67 @@ impl ReviewDetailView {
             .items_start()
             .gap(px(16.))
             .p(px(Metrics::PAGE_EDGE))
+            .child(pane_resize_capture_layer(
+                rail_dragging,
+                move |ev, window, cx| {
+                    if view_drag_move.read(cx).resizing_overview_rail.is_none() {
+                        return false;
+                    }
+                    view_drag_move.update(cx, |this, cx| {
+                        if !show_rail {
+                            this.resizing_overview_rail = None;
+                            cx.notify();
+                            return false;
+                        }
+                        let max_w = this.effective_overview_rail_max_w(window);
+                        let mut width = this.effective_overview_rail_width(window);
+                        match update_pane_resize_drag(
+                            &mut this.resizing_overview_rail,
+                            &mut width,
+                            ev,
+                            OVERVIEW_RAIL_MIN_W,
+                            max_w,
+                            true,
+                        ) {
+                            PaneResizeUpdate::Resized => {
+                                this.overview_rail_width = width;
+                                cx.notify();
+                            }
+                            PaneResizeUpdate::Ended => {
+                                cx.notify();
+                            }
+                            PaneResizeUpdate::Unchanged => {}
+                        }
+                        true
+                    })
+                },
+                move |_, cx| {
+                    if view_drag_up.read(cx).resizing_overview_rail.is_none() {
+                        return false;
+                    }
+                    view_drag_up.update(cx, |this, cx| {
+                        if this.resizing_overview_rail.take().is_some() {
+                            cx.notify();
+                            show_rail
+                        } else {
+                            false
+                        }
+                    })
+                },
+            ))
             .child(scroll_pane);
 
-        if !toc_entries.is_empty() || !rev.reading_order.is_empty() {
+        if show_rail {
             let mut rail = div()
                 .id("review-overview-rail")
-                .w(px(260.))
+                .track_scroll(&self.overview_rail_scroll_handle)
+                .w(px(overview_rail_w))
+                .h_full()
+                .min_h_0()
                 .flex_shrink_0()
-                .max_h_full()
                 .overflow_x_hidden()
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .flex()
                 .flex_col()
                 .gap(px(12.));
@@ -772,10 +828,12 @@ impl ReviewDetailView {
                 let mut toc_list = v_flex().w_full().min_w_0().gap(px(2.));
                 for (idx, entry) in toc_entries.into_iter().enumerate() {
                     let item_ix = entry.item_index;
+                    let tip_title = SharedString::from(entry.title.clone());
                     let indent = px(6. + 10. * f32::from(entry.level.saturating_sub(1)));
                     toc_list = toc_list.child(
                         div()
                             .id(SharedString::from(format!("overview-toc-{idx}")))
+                            .debug_selector(move || format!("overview-toc-{idx}"))
                             .w_full()
                             .min_w_0()
                             .pl(indent)
@@ -785,6 +843,9 @@ impl ReviewDetailView {
                             .cursor_pointer()
                             .text_size(px(Metrics::TYPE_DESC))
                             .text_color(palette.fg_muted)
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tip_title.clone()).build(window, cx)
+                            })
                             .hover(move |s| s.bg(palette.hover).text_color(palette.fg))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.overview_scroll_handle.scroll_to_top_of_item(item_ix);
@@ -810,27 +871,77 @@ impl ReviewDetailView {
                 let mut order_list = v_flex().w_full().min_w_0().gap(px(2.));
                 for (idx, path) in rev.reading_order.iter().enumerate() {
                     let target = path.clone();
+                    let tip_path = SharedString::from(path.clone());
+                    let (dir_part, file_name) = match path.rsplit_once('/') {
+                        Some((dir, name)) if !dir.is_empty() && !name.is_empty() => {
+                            (Some(dir), name)
+                        }
+                        _ => (None, path.as_str()),
+                    };
+                    let num_label = format!("{}.", idx + 1);
+                    let file_label = file_name.to_string();
+                    let dir_label = dir_part.map(str::to_string);
                     order_list = order_list.child(
                         div()
                             .id(SharedString::from(format!("reading-order-{idx}")))
                             .w_full()
                             .min_w_0()
                             .px(px(6.))
-                            .py(px(4.))
+                            .py(px(5.))
                             .rounded(px(Metrics::RADIUS_SM))
                             .cursor_pointer()
-                            .text_size(px(Metrics::TYPE_DESC))
-                            .font_family(MONO_FONT)
-                            .text_color(palette.fg_muted)
-                            .hover(move |s| s.bg(palette.hover).text_color(palette.fg))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tip_path.clone()).build(window, cx)
+                            })
+                            .hover(move |s| s.bg(palette.hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.jump_to_file_header(&target, window, cx);
                             }))
-                            .child(div().min_w_0().truncate().child(format!(
-                                "{}. {}",
-                                idx + 1,
-                                path
-                            ))),
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .w(px(22.))
+                                                    .flex_shrink_0()
+                                                    .text_size(px(Metrics::TYPE_META))
+                                                    .font_family(MONO_FONT)
+                                                    .text_color(palette.fg_subtle)
+                                                    .child(num_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(Metrics::TYPE_DESC))
+                                                    .font_family(MONO_FONT)
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(palette.fg)
+                                                    .child(file_label),
+                                            ),
+                                    )
+                                    .when_some(dir_label, |el, dir| {
+                                        el.child(
+                                            div()
+                                                .pl(px(28.))
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(Metrics::TYPE_META))
+                                                .font_family(MONO_FONT)
+                                                .text_color(palette.fg_subtle)
+                                                .child(dir),
+                                        )
+                                    }),
+                            ),
                     );
                 }
                 rail = rail.child(
@@ -846,7 +957,27 @@ impl ReviewDetailView {
                 );
             }
 
-            outer = outer.child(rail);
+            outer = outer.child(rail).child(vertical_resize_handle(
+                "review-overview-rail-resize-handle",
+                ResizeHandleAnchor::Right(Metrics::PAGE_EDGE + overview_rail_w + 8.0),
+                rail_dragging,
+                palette,
+                move |start_x, window, cx| {
+                    view_drag_start.update(cx, |this, cx| {
+                        this.resizing_overview_rail = Some(PaneResizeDrag {
+                            start_x,
+                            start_width: this.effective_overview_rail_width(window),
+                        });
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    view_drag_reset.update(cx, |this, cx| {
+                        this.overview_rail_width = OVERVIEW_RAIL_DEFAULT_W;
+                        cx.notify();
+                    });
+                },
+            ));
         }
 
         outer.into_any_element()
@@ -903,12 +1034,12 @@ impl ReviewDetailView {
                                 .child("No step summary recorded for this revision.")
                                 .into_any_element()
                         } else {
-                            TextView::markdown(
+                            markdown_view(
                                 SharedString::from(format!("compare-delta-r{}", rev.revision)),
                                 rev.step_summary_md.clone(),
+                                self.mermaid_plugin.clone(),
+                                palette,
                             )
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true)
                             .into_any_element()
                         }),
                 ),
@@ -928,9 +1059,13 @@ impl ReviewDetailView {
         div()
             .id("review-compare-overview-scroll")
             .flex_1()
+            .h_full()
             .min_w_0()
             .min_h_0()
+            .overflow_x_hidden()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.overview_scroll_handle)
             .p(px(Metrics::PAGE_EDGE))
             .child(container)
             .into_any_element()

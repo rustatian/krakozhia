@@ -13,6 +13,7 @@ pub use settings::{
     DEFAULT_GRPC_URL, DesktopSettings, ImportedCliConfig, SettingsError, cli_config_candidates,
     default_settings_path,
 };
+pub(crate) use workspace::{RecordSortKey, cmp_review_summary_desc, cmp_tutorial_sort_key_desc};
 pub use workspace::{
     WorkspaceActivityEntry, WorkspaceHealthState, WorkspaceJobItem, WorkspaceJobsState,
     WorkspaceLearningItem, WorkspaceProjectItem, WorkspaceState, WorkspaceStore,

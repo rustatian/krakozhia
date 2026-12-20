@@ -216,7 +216,6 @@ pub fn parse_unified_diff(
         return None;
     }
 
-    let hunk_count = segments.len();
     let language = normalize_language(explicit_language, path);
     Some(DiffDocument::from_parsed_segments(
         path,
@@ -226,7 +225,6 @@ pub fn parse_unified_diff(
         segments,
         additions,
         deletions,
-        hunk_count,
     ))
 }
 
@@ -261,6 +259,7 @@ mod tests {
         .expect("parse empty rename");
         assert_eq!(doc_ren.status(), DiffFileStatus::Renamed);
         assert!(doc_ren.segments().is_empty());
-        assert_eq!(doc_ren.hunk_count(), 0);
+        assert_eq!(doc_ren.additions(), 0);
+        assert_eq!(doc_ren.deletions(), 0);
     }
 }

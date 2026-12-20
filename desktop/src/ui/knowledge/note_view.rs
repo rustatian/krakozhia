@@ -6,8 +6,6 @@ use gpui::{
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, px,
 };
-use gpui_component::clipboard::Clipboard;
-use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -17,14 +15,14 @@ use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGloba
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::UrlHandler;
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
-    neutral_badge, pane_header, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, copy_button, empty_state,
+    error_panel, markdown_view, neutral_badge, pane_header, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::rail::NavigateHandler;
 use crate::ui::review::badges::now_unix_secs;
 
-use super::{open_safe_markdown_link, render_related_records_card};
+use super::render_related_records_card;
 
 /// Events emitted from `NoteView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,11 +256,7 @@ impl gpui::Render for NoteView {
         };
 
         let header = self.render_header(now, palette, cx);
-        let mut body = v_flex()
-            .w_full()
-            .min_w_0()
-            .max_w(px(1080.))
-            .gap(px(Metrics::SECTION_GAP));
+        let mut body = v_flex().w_full().min_w_0().gap(px(Metrics::SECTION_GAP));
 
         if let Some(err) = &self.error {
             body = body.child(error_panel("note-view-error", err.clone(), palette, None));
@@ -290,17 +284,12 @@ impl gpui::Render for NoteView {
             } else {
                 note.content.clone()
             };
-            body = body.child(
-                surface_card(palette).p(px(20.)).child(
-                    TextView::markdown(
-                        SharedString::from(format!("note-markdown-{}", note.id)),
-                        content_md,
-                    )
-                    .plugin(self.mermaid_plugin.clone())
-                    .selectable(true)
-                    .on_link_click(open_safe_markdown_link),
-                ),
-            );
+            body = body.child(surface_card(palette).p(px(20.)).child(markdown_view(
+                SharedString::from(format!("note-markdown-{}", note.id)),
+                content_md,
+                self.mermaid_plugin.clone(),
+                palette,
+            )));
 
             if let Some(related_card) = render_related_records_card(
                 "note-related",
@@ -328,7 +317,9 @@ impl gpui::Render for NoteView {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
@@ -359,14 +350,19 @@ impl NoteView {
         });
 
         let right_actions = self.note.as_ref().map(|note| {
-            Clipboard::new("note-copy-md")
-                .value(note.content.clone())
-                .tooltip("Copy Markdown")
-                .into_any_element()
+            copy_button(
+                "note-copy-md",
+                note.content.clone(),
+                ActionSize::Standard,
+                palette,
+            )
+            .tooltip("Copy Markdown")
+            .into_any_element()
         });
         let view_proj = cx.entity();
 
         v_flex()
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .px(px(Metrics::PAGE_EDGE))

@@ -249,9 +249,9 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
                         .child(
                             div()
                                 .id("titlebar-search-trigger")
-                                .h(px(26.))
+                                .h(px(Metrics::ROW_BTN_H))
                                 .px(px(8.))
-                                .rounded(px(Metrics::RADIUS_MD))
+                                .rounded(px(Metrics::RADIUS_SM))
                                 .bg(palette.bg)
                                 .border_1()
                                 .border_color(palette.border)

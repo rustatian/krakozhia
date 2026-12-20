@@ -2,18 +2,17 @@ use std::collections::{BTreeSet, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
+    Anchor, AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::tooltip::Tooltip;
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
-    EnrichmentJobItem, GrpcClient, JobStatusCounts, JobsStreamSnapshot, ListJobsFilter,
-    StreamEvent, WatchJobsFilter, relative_time_label,
+    EnrichmentJobItem, GrpcClient, JobStatusCounts, JobsStreamSnapshot, StreamEvent,
+    WatchJobsFilter, relative_time_label,
 };
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
@@ -22,9 +21,10 @@ use crate::state::{
 };
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
-    empty_state, error_panel, grouped_card, neutral_badge, pane_header, segmented_control,
-    status_dot, surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
+    SelectMenuOption, SelectMenuSpec, action_button, empty_state, error_panel, grouped_card,
+    neutral_badge, pane_header, segmented_control, select_menu, status_pill, surface_card,
+    tone_badge,
 };
 use crate::ui::review::badges::now_unix_secs;
 
@@ -32,6 +32,14 @@ use super::{job_status_style, route_for_record_link};
 
 const JOBS_WATCH_LIMIT: i32 = 100;
 const JOBS_RECONCILE_INTERVAL_SECS: i32 = 30;
+const COL_ID_W: f32 = 60.0;
+pub(crate) const COL_TYPE_W: f32 = 148.0;
+const COL_PROJECT_W: f32 = 112.0;
+const COL_STATUS_W: f32 = 76.0;
+const STATUS_BADGE_W: f32 = 70.0;
+pub(crate) const COL_TRIES_W: f32 = 58.0;
+pub(crate) const COL_TIME_W: f32 = 82.0;
+const ROW_GAP: f32 = 8.0;
 
 /// Events emitted from `JobsView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +108,6 @@ pub enum JobsStreamHealth {
     Idle,
     Connecting,
     Live,
-    Paused,
     Reconnecting(String),
     Failed(String),
 }
@@ -163,7 +170,6 @@ fn project_workspace_jobs(
 pub struct JobsView {
     project_filter: String,
     status_filter: JobStatusFilter,
-    paused: bool,
     is_active: bool,
     connected: bool,
     has_stream_frame: bool,
@@ -171,11 +177,8 @@ pub struct JobsView {
     known_projects: BTreeSet<String>,
     pub(crate) expanded_errors: HashSet<i64>,
     pub(crate) stream_health: JobsStreamHealth,
-    pub(crate) list_error: Option<String>,
     stream_generation: u64,
-    list_generation: u64,
     watch_task: Option<Task<()>>,
-    list_task: Option<Task<()>>,
     workspace_store: Option<Entity<WorkspaceStore>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -196,7 +199,6 @@ impl JobsView {
         Self {
             project_filter: String::new(),
             status_filter: JobStatusFilter::All,
-            paused: false,
             is_active: false,
             connected,
             has_stream_frame: false,
@@ -208,19 +210,11 @@ impl JobsView {
             } else {
                 JobsStreamHealth::Disconnected
             },
-            list_error: None,
             stream_generation: 0,
-            list_generation: 0,
             watch_task: None,
-            list_task: None,
             workspace_store,
             _subscriptions: subscriptions,
         }
-    }
-
-    /// Returns whether live `WatchJobs` updates are currently paused.
-    pub fn is_paused(&self) -> bool {
-        self.paused
     }
 
     /// Returns the active jobs snapshot currently displayed.
@@ -247,48 +241,18 @@ impl JobsView {
             return;
         }
         self.project_filter = trimmed;
-        if self.paused {
-            self.load_once_while_paused(cx);
-        } else {
-            self.has_stream_frame = false;
-            self.sync_stream(cx);
-        }
+        self.has_stream_frame = false;
+        self.sync_stream(cx);
         cx.notify();
     }
 
-    /// Switches status tab filter and restarts the live stream (or runs one-shot query if paused).
+    /// Switches status tab filter and restarts the live stream.
     pub fn set_status_filter(&mut self, status: JobStatusFilter, cx: &mut Context<Self>) {
         if self.status_filter == status {
             return;
         }
         self.status_filter = status;
-        if self.paused {
-            self.load_once_while_paused(cx);
-        } else {
-            self.has_stream_frame = false;
-            self.sync_stream(cx);
-        }
-        cx.notify();
-    }
-
-    /// Toggles live `WatchJobs` stream pause/resume without discarding the frozen table.
-    pub fn toggle_pause(&mut self, cx: &mut Context<Self>) {
-        self.paused = !self.paused;
-        self.list_error = None;
-        if self.paused && !self.has_stream_frame {
-            self.snapshot = self
-                .workspace_store
-                .as_ref()
-                .map(|ws| {
-                    project_workspace_jobs(
-                        &ws.read(cx).state.jobs,
-                        &self.project_filter,
-                        self.status_filter,
-                    )
-                })
-                .unwrap_or_default();
-            self.has_stream_frame = true;
-        }
+        self.has_stream_frame = false;
         self.sync_stream(cx);
         cx.notify();
     }
@@ -301,14 +265,11 @@ impl JobsView {
         cx: &mut Context<Self>,
     ) {
         self.stream_generation = self.stream_generation.wrapping_add(1);
-        self.list_generation = self.list_generation.wrapping_add(1);
         self.watch_task = None;
-        self.list_task = None;
         self.connected = connected;
         self.has_stream_frame = false;
         self.snapshot = JobsStreamSnapshot::default();
         self.expanded_errors.clear();
-        self.list_error = None;
         if clear_filters {
             self.project_filter.clear();
             self.known_projects.clear();
@@ -319,11 +280,8 @@ impl JobsView {
     /// Stops active streams when gRPC disconnects or fails authentication.
     pub fn disconnect_for_connection(&mut self, cx: &mut Context<Self>) {
         self.stream_generation = self.stream_generation.wrapping_add(1);
-        self.list_generation = self.list_generation.wrapping_add(1);
         self.watch_task = None;
-        self.list_task = None;
         self.connected = false;
-        self.list_error = None;
         self.stream_health = JobsStreamHealth::Disconnected;
         cx.notify();
     }
@@ -344,18 +302,11 @@ impl JobsView {
 
     fn sync_stream(&mut self, cx: &mut Context<Self>) {
         self.stream_generation = self.stream_generation.wrapping_add(1);
-        self.list_generation = self.list_generation.wrapping_add(1);
         let stream_gen = self.stream_generation;
         self.watch_task = None;
-        self.list_task = None;
 
         if !self.connected {
             self.stream_health = JobsStreamHealth::Disconnected;
-            cx.notify();
-            return;
-        }
-        if self.paused {
-            self.stream_health = JobsStreamHealth::Paused;
             cx.notify();
             return;
         }
@@ -377,7 +328,7 @@ impl JobsView {
             let rx = sub.receiver.clone();
             while let Ok(event) = rx.recv().await {
                 let keep_going = view.update(cx, |this, cx| {
-                    if this.stream_generation != stream_gen || !this.connected || this.paused {
+                    if this.stream_generation != stream_gen || !this.connected {
                         return false;
                     }
                     match event {
@@ -386,7 +337,6 @@ impl JobsView {
                         }
                         StreamEvent::Item(snap) => {
                             this.stream_health = JobsStreamHealth::Live;
-                            this.list_error = None;
                             for job in &snap.jobs {
                                 let proj = job.project.trim();
                                 if !proj.is_empty() {
@@ -420,50 +370,6 @@ impl JobsView {
         cx.notify();
     }
 
-    fn load_once_while_paused(&mut self, cx: &mut Context<Self>) {
-        if !self.connected {
-            return;
-        }
-        self.list_generation = self.list_generation.wrapping_add(1);
-        let list_gen = self.list_generation;
-        let filter = ListJobsFilter {
-            project: self.project_filter.clone(),
-            status: self.status_filter.to_proto(),
-            limit: JOBS_WATCH_LIMIT,
-        };
-        let call = cx.read_global::<GrpcClient, _>(|client, _| client.list_jobs(filter));
-        self.list_task = Some(cx.spawn(async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update(cx, |this, cx| {
-                if this.list_generation != list_gen || !this.connected || !this.paused {
-                    return;
-                }
-                this.list_task = None;
-                match outcome {
-                    Ok(page) => {
-                        for job in &page.jobs {
-                            let proj = job.project.trim();
-                            if !proj.is_empty() {
-                                this.known_projects.insert(proj.to_string());
-                            }
-                        }
-                        this.snapshot = JobsStreamSnapshot {
-                            jobs: page.jobs,
-                            counts: page.counts,
-                            sampled_at: this.snapshot.sampled_at,
-                        };
-                        this.has_stream_frame = true;
-                        this.list_error = None;
-                    }
-                    Err(err) => {
-                        this.list_error = Some(err.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        }));
-    }
-
     pub(crate) fn toggle_error_expanded(&mut self, job_id: i64, cx: &mut Context<Self>) {
         if !self.expanded_errors.remove(&job_id) {
             self.expanded_errors.insert(job_id);
@@ -490,7 +396,7 @@ fn ingest_projects_from_workspace(state: &WorkspaceState, target: &mut BTreeSet<
 }
 
 impl gpui::Render for JobsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let active_snapshot = if self.has_stream_frame {
@@ -514,10 +420,6 @@ impl gpui::Render for JobsView {
                 dot: palette.ok,
                 label: "Live stream",
             },
-            JobsStreamHealth::Paused => StreamChip {
-                dot: palette.warn,
-                label: "Paused",
-            },
             JobsStreamHealth::Idle => StreamChip {
                 dot: palette.fg_subtle,
                 label: "Idle",
@@ -539,25 +441,7 @@ impl gpui::Render for JobsView {
                 label: "Offline",
             },
         };
-        let status_badge = h_flex()
-            .h(px(Metrics::ROW_BTN_H))
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(6.))
-            .px(px(8.))
-            .rounded(px(Metrics::RADIUS_SM))
-            .bg(palette.surface_2)
-            .border_1()
-            .border_color(palette.border_subtle)
-            .child(status_dot(chip.dot))
-            .child(
-                div()
-                    .text_size(px(Metrics::TYPE_META))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(palette.fg_muted)
-                    .whitespace_nowrap()
-                    .child(chip.label),
-            );
+        let status_badge = status_pill(chip.dot, chip.label, palette);
 
         let entity = cx.entity();
         let projects: Vec<String> = self.known_projects.iter().cloned().collect();
@@ -567,36 +451,41 @@ impl gpui::Render for JobsView {
         } else {
             format!("Project: {current_project}")
         };
-        let project_menu = Button::new("jobs-project-filter")
-            .outline()
-            .small()
-            .label(project_label)
-            .dropdown_menu(move |mut menu, _, _| {
-                let all_entity = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new("All projects")
-                        .checked(current_project.is_empty())
-                        .on_click(move |_, _, cx| {
-                            all_entity.update(cx, |this, cx| {
-                                this.set_project_filter(String::new(), cx);
-                            });
-                        }),
-                );
-                for proj in &projects {
-                    let target_proj = proj.clone();
-                    let row_entity = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(proj.clone())
-                            .checked(current_project == *proj)
-                            .on_click(move |_, _, cx| {
-                                row_entity.update(cx, |this, cx| {
-                                    this.set_project_filter(target_proj.clone(), cx);
-                                });
-                            }),
-                    );
+        let mut values = Vec::with_capacity(projects.len() + 1);
+        let mut options = Vec::with_capacity(projects.len() + 1);
+        values.push(String::new());
+        options.push(SelectMenuOption::new(
+            "All projects",
+            current_project.is_empty(),
+        ));
+        for proj in projects {
+            options.push(SelectMenuOption::new(proj.clone(), current_project == proj));
+            values.push(proj);
+        }
+        let project_menu = select_menu(
+            SelectMenuSpec::new(
+                DropdownButtonSpec {
+                    id: "jobs-project-filter".into(),
+                    label: project_label.into(),
+                    icon: None,
+                    size: ActionSize::Standard,
+                    disabled: false,
+                    tooltip: Some("Filter jobs by project".into()),
+                    palette,
+                },
+                options,
+            )
+            .anchor(Anchor::TopRight)
+            .min_width(210.0)
+            .search_placeholder("Search projects..."),
+            move |idx, _, cx| {
+                if let Some(target) = values.get(idx) {
+                    entity.update(cx, |this, cx| {
+                        this.set_project_filter(target.clone(), cx);
+                    });
                 }
-                menu
-            });
+            },
+        );
 
         let counts = &active_snapshot.counts;
         let segment_options = JobStatusFilter::ALL
@@ -625,7 +514,6 @@ impl gpui::Render for JobsView {
             },
         );
 
-        let view_pause = cx.entity();
         let subtitle = active_snapshot.sampled_at.map(|ts| {
             SharedString::from(format!("Updated {}", relative_time_label(Some(ts), now)))
         });
@@ -636,35 +524,10 @@ impl gpui::Render for JobsView {
             .gap(px(8.))
             .child(status_badge)
             .child(project_menu)
-            .child(action_button(
-                ActionButtonSpec {
-                    id: "jobs-pause-toggle".into(),
-                    label: Some(
-                        if self.paused {
-                            "Resume stream"
-                        } else {
-                            "Pause stream"
-                        }
-                        .into(),
-                    ),
-                    icon: Some(if self.paused {
-                        IconName::Play
-                    } else {
-                        IconName::Pause
-                    }),
-                    variant: ActionVariant::Secondary,
-                    size: ActionSize::Standard,
-                    disabled: false,
-                    tooltip: None,
-                    palette,
-                },
-                move |_window, cx| {
-                    view_pause.update(cx, |this, cx| this.toggle_pause(cx));
-                },
-            ))
             .into_any_element();
 
         let header = div()
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .px(px(Metrics::PAGE_EDGE))
@@ -680,12 +543,10 @@ impl gpui::Render for JobsView {
                 palette,
             ));
 
-        let mut body = v_flex().w_full().min_w_0().max_w(px(1200.)).gap(px(12.));
+        let mut body = v_flex().w_full().min_w_0().gap(px(12.));
 
         if let JobsStreamHealth::Failed(err) = &self.stream_health {
             body = body.child(error_panel("jobs-stream-error", err.clone(), palette, None));
-        } else if let Some(err) = &self.list_error {
-            body = body.child(error_panel("jobs-list-error", err.clone(), palette, None));
         } else if let JobsStreamHealth::Reconnecting(msg) = &self.stream_health {
             body = body.child(
                 div()
@@ -720,12 +581,12 @@ impl gpui::Render for JobsView {
                 palette,
             )));
         } else {
-            let rows = active_snapshot
-                .jobs
-                .iter()
-                .enumerate()
-                .map(|(idx, job)| self.render_job_row(idx, job, now, palette, cx))
-                .collect();
+            let compact_table = f32::from(window.viewport_size().width) - 288.0 < 684.0;
+            let mut rows = Vec::with_capacity(active_snapshot.jobs.len() + 1);
+            rows.push(render_jobs_header_row(compact_table, palette));
+            for (idx, job) in active_snapshot.jobs.iter().enumerate() {
+                rows.push(self.render_job_row(idx, job, now, compact_table, palette, cx));
+            }
             body = body.child(grouped_card(rows, palette));
         }
 
@@ -742,11 +603,55 @@ impl gpui::Render for JobsView {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
     }
+}
+
+fn render_jobs_header_row(compact_table: bool, palette: ThemePalette) -> AnyElement {
+    let header_cell = |label: &'static str, width: f32, right_align: bool, center: bool| {
+        div()
+            .w(px(width))
+            .flex_shrink_0()
+            .when(right_align, |d| d.text_right())
+            .when(center, |d| d.flex().justify_center())
+            .text_size(px(Metrics::TYPE_META))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(palette.fg_subtle)
+            .child(label)
+    };
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap(px(ROW_GAP))
+        .px(px(14.))
+        .py(px(8.))
+        .bg(palette.surface_2)
+        .when(!compact_table, |el| {
+            el.child(header_cell("ID", COL_ID_W, false, false))
+        })
+        .child(header_cell("TYPE", COL_TYPE_W, false, false))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(100.))
+                .text_size(px(Metrics::TYPE_META))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(palette.fg_subtle)
+                .child("TARGET"),
+        )
+        .child(header_cell("PROJECT", COL_PROJECT_W, false, false))
+        .child(header_cell("STATUS", COL_STATUS_W, false, true))
+        .when(!compact_table, |el| {
+            el.child(header_cell("TRIES", COL_TRIES_W, true, false))
+        })
+        .child(header_cell("UPDATED", COL_TIME_W, true, false))
+        .into_any_element()
 }
 
 impl JobsView {
@@ -755,6 +660,7 @@ impl JobsView {
         idx: usize,
         job: &EnrichmentJobItem,
         now: i64,
+        compact_table: bool,
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -770,6 +676,136 @@ impl JobsView {
         let job_id = job.id;
         let view_proj = cx.entity();
 
+        let target_el = match target_route {
+            Some(route) => div()
+                .id(SharedString::from(format!("job-target-{job_id}")))
+                .debug_selector(move || format!("job-target-{job_id}"))
+                .tab_index(0)
+                .role(gpui::Role::Link)
+                .aria_label(target_label.clone())
+                .rounded(px(Metrics::RADIUS_XS))
+                .flex_1()
+                .min_w(px(80.))
+                .truncate()
+                .cursor_pointer()
+                .font_family(MONO_FONT)
+                .text_size(px(Metrics::TYPE_UI))
+                .text_color(palette.accent)
+                .hover(|s| s.underline())
+                .focus_visible(move |s| s.underline().bg(palette.hover))
+                .on_any_mouse_down(|_, window, _| window.prevent_default())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(JobsViewEvent::Navigate(route.clone()));
+                }))
+                .child(target_label)
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .min_w(px(80.))
+                .truncate()
+                .font_family(MONO_FONT)
+                .text_size(px(Metrics::TYPE_UI))
+                .text_color(palette.fg)
+                .child(target_label)
+                .into_any_element(),
+        };
+
+        let target_line = h_flex()
+            .w_full()
+            .min_w(px(100.))
+            .overflow_hidden()
+            .items_center()
+            .gap(px(6.))
+            .child(target_el);
+
+        let lease_owner = job.lease_owner.trim().to_string();
+        let has_lease_owner = !lease_owner.is_empty();
+        let target_col = v_flex()
+            .flex_1()
+            .min_w(px(100.))
+            .overflow_hidden()
+            .gap(px(2.))
+            .child(target_line)
+            .when(compact_table || has_lease_owner, |el| {
+                let owner_tip = SharedString::from(lease_owner.clone());
+                let owner_badge = has_lease_owner.then(|| {
+                    div()
+                        .id(SharedString::from(format!("job-lease-{}", job.id)))
+                        .min_w_0()
+                        .max_w(px(140.))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(owner_tip.clone()).build(window, cx)
+                        })
+                        .child(
+                            tone_badge(
+                                lease_owner.clone(),
+                                ToneStyle {
+                                    bg: palette.info_bg,
+                                    border: palette.info_border,
+                                    fg: palette.info,
+                                },
+                            )
+                            .max_w(px(140.))
+                            .font_family(MONO_FONT),
+                        )
+                });
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(compact_table, |row| {
+                            row.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(Metrics::TYPE_META))
+                                    .text_color(palette.fg_subtle)
+                                    .child(format!("#{} · {} try", job.id, job.attempts)),
+                            )
+                        })
+                        .when_some(owner_badge, |row, badge| row.child(badge)),
+                )
+            });
+
+        let project_col = div()
+            .w(px(COL_PROJECT_W))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .child(if !job.project.trim().is_empty() {
+                let proj = job.project.clone();
+                action_button(
+                    ActionButtonSpec {
+                        id: format!("job-proj-{idx}").into(),
+                        label: Some(proj.clone().into()),
+                        icon: None,
+                        variant: ActionVariant::Secondary,
+                        size: ActionSize::Row,
+                        disabled: false,
+                        tooltip: None,
+                        palette,
+                    },
+                    move |_window, cx| {
+                        view_proj.update(cx, |_, cx| {
+                            cx.emit(JobsViewEvent::Navigate(AppRoute::Project {
+                                name: proj.clone(),
+                            }));
+                        });
+                    },
+                )
+            } else {
+                div()
+                    .text_size(px(Metrics::TYPE_DESC))
+                    .text_color(palette.fg_subtle)
+                    .child("-")
+                    .into_any_element()
+            });
+
         v_flex()
             .w_full()
             .min_w_0()
@@ -781,102 +817,67 @@ impl JobsView {
                     .w_full()
                     .min_w_0()
                     .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.))
+                    .gap(px(ROW_GAP))
+                    .when(!compact_table, |el| {
+                        el.child(
+                            div()
+                                .w(px(COL_ID_W))
+                                .flex_shrink_0()
+                                .truncate()
+                                .font_family(MONO_FONT)
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.fg_subtle)
+                                .child(format!("#{}", job.id)),
+                        )
+                    })
                     .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
+                        div()
+                            .w(px(COL_TYPE_W))
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .flex()
                             .items_center()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(Metrics::TYPE_META))
-                                    .text_color(palette.fg_subtle)
-                                    .child(format!("#{}", job.id)),
-                            )
                             .child(
                                 neutral_badge(job.job_type.clone(), palette).font_family(MONO_FONT),
-                            )
-                            .child(match target_route {
-                                Some(route) => {
-                                    Button::new(SharedString::from(format!("job-target-{idx}")))
-                                        .link()
-                                        .xsmall()
-                                        .label(target_label)
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.emit(JobsViewEvent::Navigate(route.clone()));
-                                        }))
-                                        .into_any_element()
-                                }
-                                None => div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(Metrics::TYPE_DESC))
-                                    .text_color(palette.fg_muted)
-                                    .child(target_label)
-                                    .into_any_element(),
-                            })
-                            .when(!job.project.trim().is_empty(), |el| {
-                                let proj = job.project.clone();
-                                let view_proj = view_proj.clone();
-                                el.child(action_button(
-                                    ActionButtonSpec {
-                                        id: format!("job-proj-{idx}").into(),
-                                        label: Some(proj.clone().into()),
-                                        icon: None,
-                                        variant: ActionVariant::Secondary,
-                                        size: ActionSize::Row,
-                                        disabled: false,
-                                        tooltip: None,
-                                        palette,
-                                    },
-                                    move |_window, cx| {
-                                        view_proj.update(cx, |_, cx| {
-                                            cx.emit(JobsViewEvent::Navigate(AppRoute::Project {
-                                                name: proj.clone(),
-                                            }));
-                                        });
-                                    },
-                                ))
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(tone_badge(st_style.label, st_style.into()))
-                            .when(!job.lease_owner.trim().is_empty(), |el| {
-                                el.child(
-                                    tone_badge(
-                                        job.lease_owner.clone(),
-                                        ToneStyle {
-                                            bg: palette.info_bg,
-                                            border: palette.info_border,
-                                            fg: palette.info,
-                                        },
-                                    )
-                                    .font_family(MONO_FONT),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(Metrics::TYPE_META))
-                                    .text_color(palette.fg_muted)
-                                    .child(format!("{} try", job.attempts)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(Metrics::TYPE_META))
-                                    .text_color(palette.fg_subtle)
-                                    .child(relative_time_label(job.updated_at, now)),
                             ),
+                    )
+                    .child(target_col)
+                    .child(project_col)
+                    .child(
+                        div()
+                            .w(px(COL_STATUS_W))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                tone_badge(st_style.label, st_style.into())
+                                    .w(px(STATUS_BADGE_W))
+                                    .justify_center(),
+                            ),
+                    )
+                    .when(!compact_table, |el| {
+                        el.child(
+                            div()
+                                .w(px(COL_TRIES_W))
+                                .flex_shrink_0()
+                                .text_right()
+                                .whitespace_nowrap()
+                                .font_family(MONO_FONT)
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.fg_muted)
+                                .child(format!("{} try", job.attempts)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w(px(COL_TIME_W))
+                            .flex_shrink_0()
+                            .text_right()
+                            .whitespace_nowrap()
+                            .font_family(MONO_FONT)
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.fg_subtle)
+                            .child(relative_time_label(job.updated_at, now)),
                     ),
             )
             .when(!job.last_error.trim().is_empty(), |el| {

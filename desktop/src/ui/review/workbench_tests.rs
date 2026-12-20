@@ -852,8 +852,8 @@ impl ReviewService for MockReviewSvc {
                     old_path: String::new(),
                     change_type: pb::FileChangeType::Modified as i32,
                     language: "rust".to_string(),
-                    added_lines: 1,
-                    deleted_lines: 1,
+                    added_lines: 0,
+                    deleted_lines: 0,
                     before_sha: "b101".to_string(),
                     after_sha: "a101".to_string(),
                     omitted_reason: String::new(),
@@ -868,7 +868,7 @@ impl ReviewService for MockReviewSvc {
                     change_type: pb::FileChangeType::Deleted as i32,
                     language: "rust".to_string(),
                     added_lines: 0,
-                    deleted_lines: 1,
+                    deleted_lines: 0,
                     before_sha: "b199".to_string(),
                     after_sha: String::new(),
                     omitted_reason: String::new(),
@@ -1594,8 +1594,10 @@ fn review_workbench_inbox_filters_status_mutations_and_navigation(cx: &mut TestA
         })
     });
 
-    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
-        inbox.set_project_filter("krakozhia".to_string(), cx);
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |inbox, cx| {
+            inbox.set_project_filter("krakozhia".to_string(), cx);
+        });
     });
     pump_until(visual_cx, "inbox filtered by project", || {
         visual_cx.read_entity(&inbox_entity, |inbox, _| {
@@ -3507,18 +3509,17 @@ fn review_workbench_inbox_custom_project_input_and_concurrent_reload_mutation(
         })
     });
 
-    // #492: Free-text project filter queries an unlisted project and survives reload().
-    visual_cx.update(|window, cx| {
+    // #492: Custom unlisted project filter queries server and survives reload().
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox.project_filter_input.clone().update(cx, |input, cx| {
-                input.set_value("  unlisted-proj  ", window, cx)
-            });
-            inbox.apply_project_input(cx);
+            inbox.add_project_filter("  unlisted-proj  ".to_string(), cx);
         });
     });
     pump_until(visual_cx, "custom project filter applied", || {
         visual_cx.read_entity(&inbox_entity, |inbox, _| {
-            !inbox.loading && inbox.project_filter == "unlisted-proj"
+            !inbox.loading
+                && inbox.selected_projects.len() == 1
+                && inbox.selected_projects.contains("unlisted-proj")
         })
     });
     visual_cx.update_entity(&inbox_entity, |inbox, cx| {
@@ -3528,7 +3529,7 @@ fn review_workbench_inbox_custom_project_input_and_concurrent_reload_mutation(
         visual_cx.read_entity(&inbox_entity, |inbox, _| !inbox.loading)
     });
     visual_cx.read_entity(&inbox_entity, |inbox, _| {
-        assert_eq!(inbox.project_filter, "unlisted-proj");
+        assert!(inbox.selected_projects.contains("unlisted-proj"));
         assert!(inbox.reviews.is_empty());
     });
     assert!(
@@ -3541,18 +3542,14 @@ fn review_workbench_inbox_custom_project_input_and_concurrent_reload_mutation(
             .any(|r| r.project == "unlisted-proj")
     );
 
-    visual_cx.update(|window, cx| {
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox
-                .project_filter_input
-                .clone()
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            inbox.apply_project_input(cx);
+            inbox.clear_project_filter(cx);
         });
     });
     pump_until(visual_cx, "project filter cleared", || {
         visual_cx.read_entity(&inbox_entity, |inbox, _| {
-            !inbox.loading && inbox.project_filter.is_empty() && inbox.reviews.len() == 1
+            !inbox.loading && inbox.selected_projects.is_empty() && inbox.reviews.len() == 1
         })
     });
 
@@ -3814,7 +3811,7 @@ fn review_workbench_audit_draft_retry_and_stream_recovery_guards(cx: &mut TestAp
         assert!(
             view.failed_load_target
                 .as_ref()
-                .is_some_and(|f| f.target.revision == 1 && f.target.reset_view_state)
+                .is_some_and(|f| f.target.revision == 1 && f.target.is_switching())
         );
     });
     visual_cx.update(|window, cx| {
@@ -5145,20 +5142,34 @@ fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppC
         "live WorkspaceStore snapshot should update Inbox without ListReviews"
     );
 
-    // Filter as you type without clicking Apply (exact slug match matching server ListReviews).
-    let filter_input =
-        visual_cx.read_entity(&inbox_entity, |inbox, _| inbox.project_filter_input.clone());
-    visual_cx.update(|window, cx| {
-        filter_input.update(cx, |state, cx| state.insert("rapira", window, cx));
+    // Multi-select project filtering projects locally from WorkspaceStore with zero extra RPCs.
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |inbox, cx| {
+            inbox.add_project_filter("rapira".to_string(), cx);
+        });
     });
     pump_until(
         visual_cx,
-        "typeahead project filter projected matching WorkspaceStore row",
+        "single project filter projected matching WorkspaceStore row",
         || {
             visual_cx.read_entity(&inbox_entity, |inbox, _| {
-                inbox.project_filter == "rapira"
+                inbox.selected_projects.contains("rapira")
                     && inbox.reviews.len() == 1
                     && inbox.reviews[0].review.id == "rev_ws_2"
+            })
+        },
+    );
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |inbox, cx| {
+            inbox.add_project_filter("krakozhia".to_string(), cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "multi-project filter projected both WorkspaceStore rows",
+        || {
+            visual_cx.read_entity(&inbox_entity, |inbox, _| {
+                inbox.selected_projects.len() == 2 && inbox.reviews.len() == 2
             })
         },
     );
@@ -5173,9 +5184,29 @@ fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppC
         "WorkspaceStore projection should filter without extra ListReviews calls"
     );
 
-    // Clear input and push an incremental WorkspaceDelta upsert.
-    visual_cx.update(|window, cx| {
-        filter_input.update(cx, |state, cx| state.clean(window, cx));
+    // Removing one pill narrows back to the remaining project; clearing shows live deltas too.
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |inbox, cx| {
+            inbox.remove_project_filter("rapira", cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "removing one project pill narrows to remaining project",
+        || {
+            visual_cx.read_entity(&inbox_entity, |inbox, _| {
+                inbox.selected_projects.len() == 1
+                    && inbox.selected_projects.contains("krakozhia")
+                    && inbox.reviews.len() == 1
+                    && inbox.reviews[0].review.id == "rev_ws_1"
+            })
+        },
+    );
+
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |inbox, cx| {
+            inbox.clear_project_filter(cx);
+        });
     });
     visual_cx.update_entity(&ws_entity, |store, cx| {
         store.state.apply_delta(pb::WorkspaceDelta {
@@ -5201,7 +5232,7 @@ fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppC
         "incremental WorkspaceDelta reflected without Refresh",
         || {
             visual_cx.read_entity(&inbox_entity, |inbox, _| {
-                inbox.project_filter.is_empty()
+                inbox.selected_projects.is_empty()
                     && inbox.reviews.len() == 3
                     && inbox.reviews.iter().any(|r| r.review.id == "rev_ws_3")
             })
@@ -5430,4 +5461,3169 @@ fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppC
                 && visual_cx.read_entity(&inbox_entity, |inbox, _| !inbox.loading)
         },
     );
+}
+
+#[gpui::test]
+async fn overview_tab_cards_keep_full_height_and_scroll_with_toc(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "review detail loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| view.detail.is_some())
+    });
+
+    // Replace design doc with 15 verbose sections so content overflows a standard window height.
+    let mut big_md = String::new();
+    for i in 1..=15 {
+        big_md.push_str(&format!(
+            "## Section {i}\n\nParagraph one explaining architectural decision {i} in detail.\n\n- Detail item A for section {i}\n- Detail item B for section {i}\n- Detail item C for section {i}\n\n"
+        ));
+    }
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            if let Some(detail) = view.detail.as_mut()
+                && let Some(doc) = detail.design_doc.as_mut()
+            {
+                doc.content_md = big_md;
+            }
+            view.set_tab(ReviewTab::Overview, window, cx);
+        });
+    });
+    draw_frames(visual_cx, 3);
+
+    let max_scroll_y = visual_cx.read_entity(&detail_entity, |view, _| {
+        view.overview_scroll_handle.max_offset().y
+    });
+    assert!(
+        max_scroll_y > gpui::px(200.),
+        "overview scroll container should overflow vertically instead of shrinking cards, got max_offset.y={max_scroll_y:?}"
+    );
+
+    let toc_bounds = visual_cx
+        .debug_bounds("overview-toc-10")
+        .expect("overview TOC entry 10 bounds must exist");
+    visual_cx.simulate_click(toc_bounds.center(), gpui::Modifiers::default());
+    draw_frames(visual_cx, 2);
+    let scrolled_y = visual_cx.read_entity(&detail_entity, |view, _| {
+        view.overview_scroll_handle.offset().y
+    });
+    assert!(
+        scrolled_y < gpui::px(0.),
+        "scrolling overview to a later TOC section must move scroll offset upward, got {scrolled_y:?}"
+    );
+}
+
+#[gpui::test]
+async fn review_overview_code_jump_back_restores_tab_and_scroll_offset(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "review detail loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| view.detail.is_some())
+    });
+
+    let mut big_md = String::new();
+    for i in 1..=15 {
+        big_md.push_str(&format!(
+            "## Section {i}\n\nParagraph one explaining architectural decision {i} in detail.\n\n- Detail item A for section {i}\n- Detail item B for section {i}\n\n"
+        ));
+    }
+    let first_file = visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            let path = view
+                .detail
+                .as_ref()
+                .expect("detail loaded")
+                .files_meta
+                .first()
+                .expect("at least one file")
+                .path
+                .clone();
+            if let Some(detail) = view.detail.as_mut()
+                && let Some(doc) = detail.design_doc.as_mut()
+            {
+                doc.content_md = big_md;
+            }
+            view.set_tab(ReviewTab::Overview, window, cx);
+            path
+        })
+    });
+    draw_frames(visual_cx, 3);
+
+    visual_cx.update(|_, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.overview_scroll_handle
+                .set_offset(gpui::point(gpui::px(0.), gpui::px(-140.)));
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let saved_y = visual_cx.read_entity(&detail_entity, |view, _| {
+        view.overview_scroll_handle.offset().y
+    });
+    assert!(
+        saved_y < gpui::px(0.),
+        "overview should start scrolled: {saved_y:?}"
+    );
+
+    let jumped = visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.jump_to_file_header(&first_file, window, cx)
+        })
+    });
+    assert!(jumped, "jump_to_file_header must succeed for {first_file}");
+    draw_frames(visual_cx, 2);
+
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Changes);
+        assert_eq!(view.back_return_label(), Some("Overview"));
+        assert!(view.can_go_back());
+    });
+
+    let went_back = visual_cx
+        .update(|window, cx| detail_entity.update(cx, |view, cx| view.go_back(window, cx)));
+    assert!(went_back);
+    draw_frames(visual_cx, 3);
+
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Overview);
+        assert_eq!(
+            view.overview_scroll_handle.offset().y,
+            saved_y,
+            "returning to Overview must restore scroll offset"
+        );
+        assert!(view.can_go_forward());
+    });
+
+    let went_forward = visual_cx
+        .update(|window, cx| detail_entity.update(cx, |view, cx| view.go_forward(window, cx)));
+    assert!(went_forward);
+    draw_frames(visual_cx, 2);
+
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Changes);
+        assert_eq!(
+            view.selected_file_path.as_deref(),
+            Some(first_file.as_str())
+        );
+    });
+}
+
+#[gpui::test]
+async fn shell_navigate_back_unwinds_intra_review_history_before_route(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "review detail loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| view.detail.is_some())
+    });
+
+    let first_file = visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            let path = view
+                .detail
+                .as_ref()
+                .expect("detail loaded")
+                .files_meta
+                .first()
+                .expect("at least one file")
+                .path
+                .clone();
+            view.set_tab(ReviewTab::Overview, window, cx);
+            assert!(view.jump_to_file_header(&path, window, cx));
+            path
+        })
+    });
+    assert!(!first_file.is_empty());
+    draw_frames(visual_cx, 2);
+
+    // Back #1 returns from Changes to Overview within ReviewDetail.
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_back(window, cx));
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&h.shell, |shell, cx| {
+        assert_eq!(
+            shell.route(),
+            &AppRoute::ReviewDetail {
+                id: "rev_1".to_string(),
+            }
+        );
+        assert_eq!(detail_entity.read(cx).active_tab, ReviewTab::Overview);
+    });
+
+    // Back #2 returns from Overview to Changes within ReviewDetail.
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_back(window, cx));
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&h.shell, |shell, cx| {
+        assert_eq!(
+            shell.route(),
+            &AppRoute::ReviewDetail {
+                id: "rev_1".to_string(),
+            }
+        );
+        assert_eq!(detail_entity.read(cx).active_tab, ReviewTab::Changes);
+    });
+
+    // Back #3 exits ReviewDetail back to Reviews inbox.
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_back(window, cx));
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&h.shell, |shell, _| {
+        assert_eq!(shell.route(), &AppRoute::Reviews);
+    });
+
+    // Forward re-enters ReviewDetail.
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_forward(window, cx));
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&h.shell, |shell, _| {
+        assert_eq!(
+            shell.route(),
+            &AppRoute::ReviewDetail {
+                id: "rev_1".to_string(),
+            }
+        );
+    });
+}
+
+#[gpui::test]
+async fn inbox_and_list_columns_fit_worst_case_labels_without_overlap(cx: &mut TestAppContext) {
+    use gpui::{Font, FontFeatures, FontStyle, FontWeight, TextRun, px};
+    use gpui_component::ActiveTheme as _;
+
+    use crate::api::{ReviewInfo, ReviewSummary, relative_time_label};
+    use crate::assets::ICON_MICRO;
+    use crate::theme::MONO_FONT;
+    use crate::ui::dashboard::{
+        DASH_COL_COUNTER_PILL_W, DASH_COL_DIFF_ADD_W, DASH_COL_DIFF_DEL_W, DASH_COL_STEPS_W,
+    };
+    use crate::ui::kit::Metrics;
+    use crate::ui::knowledge::jobs_view::{
+        COL_TIME_W as JOBS_COL_TIME_W, COL_TRIES_W as JOBS_COL_TRIES_W,
+        COL_TYPE_W as JOBS_COL_TYPE_W,
+    };
+    use crate::ui::knowledge::project_detail::{
+        PROJ_COL_GH_KIND_W, PROJ_COL_GH_STATE_W, PROJ_COL_JOB_STATUS_W, PROJ_COL_REV_W,
+        PROJ_COL_REVIEW_STATUS_WIDE_W, PROJ_COL_STEPS_W, PROJ_COL_TIME_W,
+        PROJ_COL_TUTORIAL_STATUS_W, PROJ_COL_TYPE_W,
+    };
+    use crate::ui::review::badges::now_unix_secs;
+    use crate::ui::review::inbox::{
+        COL_ACTION_BTN_W, COL_APPROVE_BTN_W, COL_AUDIT_COMPACT_W, COL_AUDIT_WIDE_W,
+        COL_CONFIRMED_W, COL_DIFF_ADD_W, COL_DIFF_DEL_W, COL_DIFF_FILES_W, COL_OPEN_COMMENTS_W,
+        COL_REVIEWER_PROGRESS_W, COL_STATUS_COMPACT_W, COL_STATUS_WIDE_W, COL_TIME_W,
+    };
+    use crate::ui::tutorial::inbox::{
+        COL_OPEN_COMMENTS_W as TUT_COL_OPEN_COMMENTS_W, COL_STATUS_W as TUT_COL_STATUS_W,
+        COL_STEPS_LABEL_W as TUT_COL_STEPS_LABEL_W, COL_TIME_W as TUT_COL_TIME_W,
+    };
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    struct ColumnWidthCase {
+        name: &'static str,
+        text: &'static str,
+        mono: bool,
+        font_size: f32,
+        weight: FontWeight,
+        chrome_px: f32,
+        col_width: f32,
+    }
+
+    let badge_chrome = 16.0;
+    let icon_badge_chrome = 16.0 + 4.0 + ICON_MICRO;
+    let counter_pill_chrome = 14.0 + 4.0 + ICON_MICRO;
+
+    let cases = [
+        ColumnWidthCase {
+            name: "review status compact",
+            text: "archived",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_STATUS_COMPACT_W,
+        },
+        ColumnWidthCase {
+            name: "review status wide",
+            text: "changes_requested",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_STATUS_WIDE_W,
+        },
+        ColumnWidthCase {
+            name: "review open comments",
+            text: "999 open",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_OPEN_COMMENTS_W,
+        },
+        ColumnWidthCase {
+            name: "review audit compact",
+            text: "completed",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_AUDIT_COMPACT_W,
+        },
+        ColumnWidthCase {
+            name: "review audit wide",
+            text: "rebuttal_running",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_AUDIT_WIDE_W,
+        },
+        ColumnWidthCase {
+            name: "review reviewer progress",
+            text: "10/10",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_REVIEWER_PROGRESS_W,
+        },
+        ColumnWidthCase {
+            name: "review confirmed",
+            text: "99 confirmed",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_CONFIRMED_W,
+        },
+        ColumnWidthCase {
+            name: "review diff add",
+            text: "+123456",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_DIFF_ADD_W,
+        },
+        ColumnWidthCase {
+            name: "review diff del",
+            text: "-123456",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_DIFF_DEL_W,
+        },
+        ColumnWidthCase {
+            name: "review diff files 172f",
+            text: "(172f)",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_DIFF_FILES_W,
+        },
+        ColumnWidthCase {
+            name: "review diff files 1234f",
+            text: "(1234f)",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_DIFF_FILES_W,
+        },
+        ColumnWidthCase {
+            name: "review time 10h ago",
+            text: "10h ago",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_TIME_W,
+        },
+        ColumnWidthCase {
+            name: "review time just now",
+            text: "just now",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_TIME_W,
+        },
+        ColumnWidthCase {
+            name: "review time date",
+            text: "2026-12-19",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_TIME_W,
+        },
+        ColumnWidthCase {
+            name: "review approve button",
+            text: "Approve",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: 23.0 + ICON_MICRO,
+            col_width: COL_APPROVE_BTN_W,
+        },
+        ColumnWidthCase {
+            name: "review archive button",
+            text: "Archive",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: 23.0 + ICON_MICRO,
+            col_width: COL_ACTION_BTN_W,
+        },
+        ColumnWidthCase {
+            name: "review reopen button",
+            text: "Reopen",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: 23.0 + ICON_MICRO,
+            col_width: COL_ACTION_BTN_W,
+        },
+        ColumnWidthCase {
+            name: "tutorial status",
+            text: "generating",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: TUT_COL_STATUS_W,
+        },
+        ColumnWidthCase {
+            name: "tutorial steps label",
+            text: "12/12 steps",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: TUT_COL_STEPS_LABEL_W,
+        },
+        ColumnWidthCase {
+            name: "tutorial open comments",
+            text: "99 open",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: icon_badge_chrome,
+            col_width: TUT_COL_OPEN_COMMENTS_W,
+        },
+        ColumnWidthCase {
+            name: "tutorial time date",
+            text: "2026-12-19",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: TUT_COL_TIME_W,
+        },
+        ColumnWidthCase {
+            name: "dashboard diff add",
+            text: "+123456",
+            mono: true,
+            font_size: Metrics::TYPE_META,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: DASH_COL_DIFF_ADD_W,
+        },
+        ColumnWidthCase {
+            name: "dashboard diff del",
+            text: "-123456",
+            mono: true,
+            font_size: Metrics::TYPE_META,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: DASH_COL_DIFF_DEL_W,
+        },
+        ColumnWidthCase {
+            name: "dashboard counter pill",
+            text: "999",
+            mono: false,
+            font_size: Metrics::TYPE_META,
+            weight: FontWeight::MEDIUM,
+            chrome_px: counter_pill_chrome,
+            col_width: DASH_COL_COUNTER_PILL_W,
+        },
+        ColumnWidthCase {
+            name: "dashboard tutorial steps",
+            text: "12/12 steps",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: DASH_COL_STEPS_W,
+        },
+        ColumnWidthCase {
+            name: "project detail time date",
+            text: "2026-12-19",
+            mono: true,
+            font_size: Metrics::TYPE_META,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: PROJ_COL_TIME_W,
+        },
+        ColumnWidthCase {
+            name: "project detail type",
+            text: "reference",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_TYPE_W,
+        },
+        ColumnWidthCase {
+            name: "project detail rev",
+            text: "r100",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_REV_W,
+        },
+        ColumnWidthCase {
+            name: "project detail github kind",
+            text: "discussion",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_GH_KIND_W,
+        },
+        ColumnWidthCase {
+            name: "project detail github state",
+            text: "closed",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_GH_STATE_W,
+        },
+        ColumnWidthCase {
+            name: "project detail review status wide",
+            text: "changes_requested",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_REVIEW_STATUS_WIDE_W,
+        },
+        ColumnWidthCase {
+            name: "project detail tutorial status",
+            text: "generating",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_TUTORIAL_STATUS_W,
+        },
+        ColumnWidthCase {
+            name: "project detail steps",
+            text: "12/12 steps",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_STEPS_W,
+        },
+        ColumnWidthCase {
+            name: "project detail job status",
+            text: "running",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_JOB_STATUS_W,
+        },
+        ColumnWidthCase {
+            name: "jobs type embed_github_item",
+            text: "embed_github_item",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: JOBS_COL_TYPE_W,
+        },
+        ColumnWidthCase {
+            name: "jobs type extract_learnings",
+            text: "extract_learnings",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: JOBS_COL_TYPE_W,
+        },
+        ColumnWidthCase {
+            name: "jobs tries",
+            text: "100 try",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: JOBS_COL_TRIES_W,
+        },
+        ColumnWidthCase {
+            name: "jobs time date",
+            text: "2026-12-19",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: JOBS_COL_TIME_W,
+        },
+    ];
+
+    let mut failures = Vec::new();
+    visual_cx.update(|window, cx| {
+        let sans_font = cx.theme().font_family.clone();
+        for case in &cases {
+            let run = TextRun {
+                len: case.text.len(),
+                font: Font {
+                    family: if case.mono {
+                        SharedString::from(MONO_FONT)
+                    } else {
+                        sans_font.clone()
+                    },
+                    features: FontFeatures::default(),
+                    fallbacks: None,
+                    weight: case.weight,
+                    style: FontStyle::Normal,
+                },
+                color: gpui::white(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(case.text),
+                px(case.font_size),
+                &[run],
+                None,
+            );
+            let needed = f32::from(shaped.width) + case.chrome_px + 2.0;
+            if needed > case.col_width {
+                failures.push(format!(
+                    "{}: '{}' needs {:.2}px (text {:.2}px + chrome {:.2}px + 2.0px) > col_width {:.2}px",
+                    case.name,
+                    case.text,
+                    needed,
+                    f32::from(shaped.width),
+                    case.chrome_px,
+                    case.col_width
+                ));
+            }
+        }
+    });
+    assert!(
+        failures.is_empty(),
+        "undersized columns:\n{}",
+        failures.join("\n")
+    );
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.reviews_inbox.clone());
+    pump_until(visual_cx, "reviews inbox loaded", || {
+        visual_cx.read_entity(&inbox_entity, |view, _| !view.loading)
+    });
+
+    let now = now_unix_secs();
+    let row_51_ts = now - 10 * 3600;
+    let row_172_ts = now - 14 * 86_400;
+    let row_51_label = relative_time_label(Some(row_51_ts), now);
+    let row_172_label = relative_time_label(Some(row_172_ts), now);
+
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |view, cx| {
+            view.reviews = vec![
+                ReviewSummary {
+                    review: ReviewInfo {
+                        id: "rev_51f".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Monotonic delta sequence".to_string(),
+                        branch: "fix/delta-seq".to_string(),
+                        base_ref: "main".to_string(),
+                        status: pb::ReviewStatus::Open,
+                        current_revision: 3,
+                        updated_at: Some(row_51_ts),
+                        ..Default::default()
+                    },
+                    added_lines: 5761,
+                    deleted_lines: 391,
+                    file_count: 51,
+                    ..Default::default()
+                },
+                ReviewSummary {
+                    review: ReviewInfo {
+                        id: "rev_172f".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Large refactor".to_string(),
+                        branch: "refactor/core".to_string(),
+                        base_ref: "main".to_string(),
+                        status: pb::ReviewStatus::Open,
+                        current_revision: 1,
+                        updated_at: Some(row_172_ts),
+                        ..Default::default()
+                    },
+                    added_lines: 42608,
+                    deleted_lines: 908,
+                    file_count: 172,
+                    ..Default::default()
+                },
+            ];
+            view.loading = false;
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+
+    for (id, files_sel, time_sel, time_label) in [
+        (
+            "rev_51f",
+            "review-inbox-files-rev_51f",
+            "review-inbox-time-rev_51f",
+            row_51_label,
+        ),
+        (
+            "rev_172f",
+            "review-inbox-files-rev_172f",
+            "review-inbox-time-rev_172f",
+            row_172_label,
+        ),
+    ] {
+        let files_bounds = visual_cx
+            .debug_bounds(files_sel)
+            .unwrap_or_else(|| panic!("missing bounds for {files_sel}"));
+        let time_bounds = visual_cx
+            .debug_bounds(time_sel)
+            .unwrap_or_else(|| panic!("missing bounds for {time_sel}"));
+        let shaped_time_w = visual_cx.update(|window, _| {
+            let run = TextRun {
+                len: time_label.len(),
+                font: Font {
+                    family: SharedString::from(MONO_FONT),
+                    features: FontFeatures::default(),
+                    fallbacks: None,
+                    weight: FontWeight::NORMAL,
+                    style: FontStyle::Normal,
+                },
+                color: gpui::white(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            f32::from(
+                window
+                    .text_system()
+                    .shape_line(
+                        SharedString::from(time_label.clone()),
+                        px(Metrics::TYPE_DESC),
+                        &[run],
+                        None,
+                    )
+                    .width,
+            )
+        });
+        assert!(
+            f32::from(files_bounds.right()) + 7.5 <= f32::from(time_bounds.left()),
+            "{id}: files right {:.2} overlaps time left {:.2}",
+            f32::from(files_bounds.right()),
+            f32::from(time_bounds.left())
+        );
+        assert!(
+            f32::from(time_bounds.size.width) >= shaped_time_w,
+            "{id}: time bounds width {:.2} < shaped '{}' width {:.2}",
+            f32::from(time_bounds.size.width),
+            time_label,
+            shaped_time_w
+        );
+    }
+}
+
+#[gpui::test]
+async fn reviews_inbox_keeps_actions_visible_at_900_and_1280(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+
+    use crate::api::{ReviewAuditSummary, ReviewInfo, ReviewSummary};
+    use crate::ui::review::badges::now_unix_secs;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.reviews_inbox.clone());
+    pump_until(visual_cx, "reviews inbox loaded", || {
+        visual_cx.read_entity(&inbox_entity, |view, _| !view.loading)
+    });
+
+    let now = now_unix_secs();
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |view, cx| {
+            view.reviews = vec![
+                ReviewSummary {
+                    review: ReviewInfo {
+                        id: "rev_wide".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Wide review row with every optional badge visible".to_string(),
+                        branch: "fix/long-feature-branch-name".to_string(),
+                        base_ref: "main".to_string(),
+                        status: pb::ReviewStatus::ChangesRequested,
+                        current_revision: 4,
+                        updated_at: Some(now - 10 * 3600),
+                        ..Default::default()
+                    },
+                    open_comment_count: 12,
+                    added_lines: 42608,
+                    deleted_lines: 13456,
+                    file_count: 172,
+                    audit_summary: Some(ReviewAuditSummary {
+                        status: pb::AuditStatus::AwaitingTriage,
+                        done_reviewers: 2,
+                        total_reviewers: 2,
+                        confirmed_count: 14,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ReviewSummary {
+                    review: ReviewInfo {
+                        id: "rev_approvable".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Approvable review row with Approve button".to_string(),
+                        branch: "fix/approvable".to_string(),
+                        base_ref: "main".to_string(),
+                        status: pb::ReviewStatus::Open,
+                        current_revision: 2,
+                        updated_at: Some(now - 3600),
+                        ..Default::default()
+                    },
+                    open_comment_count: 0,
+                    added_lines: 120,
+                    deleted_lines: 45,
+                    file_count: 6,
+                    audit_summary: Some(ReviewAuditSummary {
+                        status: pb::AuditStatus::Completed,
+                        done_reviewers: 2,
+                        total_reviewers: 2,
+                        confirmed_count: 3,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ];
+            view.loading = false;
+            cx.notify();
+        });
+    });
+
+    for width in [1600.0_f32, 1280.0_f32, 900.0_f32] {
+        visual_cx.simulate_resize(size(px(width), px(720.)));
+        draw_frames(visual_cx, 2);
+        let wide_archive = visual_cx
+            .debug_bounds("inbox-archive-rev_wide")
+            .expect("wide archive button bounds must exist");
+        let approve_bounds = visual_cx
+            .debug_bounds("inbox-approve-rev_approvable")
+            .expect("approve button bounds must exist");
+        let approvable_archive = visual_cx
+            .debug_bounds("inbox-archive-rev_approvable")
+            .expect("approvable archive button bounds must exist");
+        let max_right = width - 50.0;
+        assert!(
+            f32::from(wide_archive.right()) <= max_right,
+            "width {width}: wide archive button right {:.2} exceeds {max_right:.2}",
+            f32::from(wide_archive.right())
+        );
+        assert!(
+            f32::from(approve_bounds.right()) <= max_right,
+            "width {width}: approve button right {:.2} exceeds {max_right:.2}",
+            f32::from(approve_bounds.right())
+        );
+        assert!(
+            f32::from(approvable_archive.right()) <= max_right,
+            "width {width}: approvable archive button right {:.2} exceeds {max_right:.2}",
+            f32::from(approvable_archive.right())
+        );
+        if width == 1600.0 {
+            assert!(
+                (f32::from(wide_archive.left()) - f32::from(approvable_archive.left())).abs()
+                    <= 1.0,
+                "single-line mode at 1600px must align Archive column across rows ({:?} vs {:?})",
+                wide_archive.left(),
+                approvable_archive.left()
+            );
+        }
+    }
+}
+
+#[gpui::test]
+async fn cross_revision_history_back_resets_stale_state_and_preserves_focused_mode(
+    cx: &mut TestAppContext,
+) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 r2 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    let target_focused = visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            let flipped = !view.focused_mode;
+            view.set_focused_mode(flipped, window, cx);
+            view.file_filter_input
+                .update(cx, |input, cx| input.set_value("src", window, cx));
+            view.select_revision(1, window, cx);
+            flipped
+        })
+    });
+    pump_until(visual_cx, "switched to r1", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_focused_mode(!target_focused, window, cx);
+            view.expanded_code_refs.insert("stale-ref".to_string());
+            view.file_filter_input
+                .update(cx, |input, cx| input.set_value("r1-only", window, cx));
+            let went_back = view.go_back(window, cx);
+            assert!(went_back, "history back must start loading r2");
+            assert_eq!(
+                view.file_filter_input.read(cx).value(),
+                "r1-only",
+                "file filter must wait until r2 finishes loading"
+            );
+        });
+    });
+    pump_until(visual_cx, "history back restored r2", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    visual_cx.read_entity(&detail_entity, |view, cx| {
+        assert_eq!(view.focused_mode, target_focused);
+        assert_eq!(view.file_filter_input.read(cx).value(), "src");
+        assert!(view.expanded_code_refs.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn same_revision_history_step_keeps_metadata_reload_and_cancels_cross_revision_load(
+    cx: &mut TestAppContext,
+) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 r2 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Overview, window, cx);
+            view.reload(window, cx);
+            assert!(view.loading, "same-revision metadata reload must be active");
+            assert!(view.go_back(window, cx));
+            assert!(
+                view.loading
+                    && view
+                        .pending_load_target
+                        .as_ref()
+                        .is_some_and(|t| !t.is_switching()),
+                "same-revision history step must keep in-flight same-revision metadata reload"
+            );
+        });
+    });
+    pump_until(visual_cx, "same-revision reload finished", || {
+        visual_cx.read_entity(&detail_entity, |view, _| !view.loading)
+    });
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.go_forward(window, cx));
+            view.select_revision(1, window, cx);
+            assert!(
+                view.pending_load_target
+                    .as_ref()
+                    .is_some_and(|t| t.is_switching() && t.revision == 1),
+                "cross-revision load must be active"
+            );
+            assert!(view.go_back(window, cx));
+            assert!(
+                !view.loading && view.pending_load_target.is_none(),
+                "same-revision history step must cancel in-flight cross-revision load"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+async fn history_restore_guards_draft_retry_preserves_reload_and_rolls_back_on_dismiss_or_cancel(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::review::detail::LoadKind;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 r2 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    // Switch to r1 so r2 is on nav_back.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "switched to r1", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+
+    // #727: Failed cross-revision history back rolls back nav_back/nav_forward on Dismiss.
+    h.server.state.lock().expect("lock").fail_next_get_review = true;
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.go_back(window, cx));
+        });
+    });
+    pump_until(visual_cx, "history back failed", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.error.is_some()
+        })
+    });
+
+    // #725/#763: Retrying failed history restore with an unsent inline draft opens confirmation and preserves failed_load_target.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.open_inline_composer(
+                &DiffLineRange::new("src/lib.rs", DiffSide::Modified, 3, 3),
+                window,
+                cx,
+            );
+            view.inline_composer
+                .as_ref()
+                .expect("inline composer")
+                .input
+                .update(cx, |ta, cx| ta.set_value("unsent draft", window, cx));
+            view.retry_load(window, cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "retry with unsent inline draft must ask for confirmation"
+            );
+            assert!(
+                view.failed_load_target.is_some(),
+                "failed_load_target must stay set while confirmation is open"
+            );
+            assert_eq!(
+                view.nav_back.len(),
+                0,
+                "retry must not push duplicate history checkpoints"
+            );
+        });
+    });
+    visual_cx.update(|window, cx| {
+        window.close_dialog(cx);
+        detail_entity.update(cx, |view, cx| {
+            view.cancel_inline_composer(cx);
+            view.dismiss_load_error(cx);
+            assert!(
+                view.error.is_none() && view.failed_load_target.is_none(),
+                "dismiss must clear error and failed target"
+            );
+            assert!(
+                view.can_go_back() && !view.can_go_forward(),
+                "dismiss must roll back history stacks"
+            );
+        });
+    });
+
+    // #726: reload() while a cross-revision RestoreCheckpoint is in flight preserves the checkpoint.
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    h.server.state.lock().expect("lock").hold_get_review = Some(release_rx);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.go_back(window, cx));
+            view.reload(window, cx);
+            assert!(
+                matches!(
+                    view.pending_load_target.as_ref().map(|t| &t.kind),
+                    Some(LoadKind::RestoreCheckpoint(_))
+                ),
+                "reload during history restore must keep RestoreCheckpoint"
+            );
+        });
+    });
+    let _ = release_tx.send(());
+    pump_until(visual_cx, "history back completed after reload", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Changes);
+        assert!(view.nav_back.is_empty());
+        assert_eq!(
+            view.nav_forward
+                .iter()
+                .map(|c| c.viewed_revision)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    });
+
+    // #765: Manual tab switch cancels a truly held cross-revision restore and ignores late response.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "switched back to r1", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+    let (release_tx2, release_rx2) = tokio::sync::oneshot::channel();
+    h.server.state.lock().expect("lock").hold_get_review = Some(release_rx2);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.go_back(window, cx));
+            assert!(view.loading && view.is_switching_view());
+            view.set_tab(ReviewTab::Overview, window, cx);
+            assert!(
+                !view.loading && view.pending_load_target.is_none(),
+                "manual tab switch must cancel in-flight cross-revision restore"
+            );
+            let back_revs: Vec<i32> = view.nav_back.iter().map(|c| c.viewed_revision).collect();
+            assert_eq!(
+                back_revs,
+                vec![2, 1],
+                "manual tab switch must roll back history to [r2] before pushing r1"
+            );
+            assert!(
+                view.nav_forward.is_empty(),
+                "manual tab switch must clear nav_forward after rollback"
+            );
+        });
+    });
+    let _ = release_tx2.send(());
+    draw_frames(visual_cx, 3);
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(
+            view.viewed_revision, 1,
+            "cancelled restore response must not overwrite viewed_revision"
+        );
+        assert_eq!(
+            view.active_tab,
+            ReviewTab::Overview,
+            "cancelled restore response must not overwrite active_tab"
+        );
+    });
+
+    // #725/#763: Confirming "Discard and retry" on a failed SwitchView actually retries the load.
+    h.server.state.lock().expect("lock").fail_next_get_review = true;
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(2, window, cx);
+        });
+    });
+    pump_until(visual_cx, "switch view to r2 failed", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.error.is_some()
+        })
+    });
+    // #789/#808: Back on failed SwitchView rolls back history stacks cleanly.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.go_back(window, cx));
+            assert!(view.error.is_none() && view.failed_load_target.is_none());
+            assert_eq!(
+                view.nav_back
+                    .iter()
+                    .map(|c| c.viewed_revision)
+                    .collect::<Vec<_>>(),
+                vec![2, 1]
+            );
+        });
+    });
+    // Fail again, open inline draft, click retry -> confirm "Discard and retry" -> load succeeds.
+    h.server.state.lock().expect("lock").fail_next_get_review = true;
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(2, window, cx);
+        });
+    });
+    pump_until(visual_cx, "second switch view to r2 failed", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.error.is_some()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.open_inline_composer(
+                &DiffLineRange::new("src/lib.rs", DiffSide::Modified, 3, 3),
+                window,
+                cx,
+            );
+            view.inline_composer
+                .as_ref()
+                .expect("inline composer")
+                .input
+                .update(cx, |ta, cx| ta.set_value("unsent retry draft", window, cx));
+            view.retry_load(window, cx);
+            assert!(window.has_active_dialog(cx));
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        window.dispatch_action(
+            Box::new(gpui_component::dialog::Confirm { secondary: false }),
+            cx,
+        );
+    });
+    pump_until(visual_cx, "confirmed retry loaded r2", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading && view.error.is_none()
+        })
+    });
+
+    // #800: Re-selecting displayed revision cancels in-flight switch without reload or duplicate checkpoint.
+    let (hold_r1_tx, hold_r1_rx) = tokio::sync::oneshot::channel();
+    h.server.state.lock().expect("lock").hold_get_review = Some(hold_r1_rx);
+    let back_before_switch = visual_cx.read_entity(&detail_entity, |view, _| view.nav_back.len());
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(1, window, cx);
+            assert!(view.loading && view.pending_load_target.is_some());
+            view.select_revision(2, window, cx);
+            assert!(
+                !view.loading && view.pending_load_target.is_none(),
+                "re-selecting displayed revision must cancel in-flight switch"
+            );
+            assert_eq!(
+                view.nav_back.len(),
+                back_before_switch,
+                "re-selecting displayed revision must not push duplicate checkpoint"
+            );
+        });
+    });
+    let _ = hold_r1_tx.send(());
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.viewed_revision, 2);
+    });
+}
+
+#[gpui::test]
+async fn rapid_history_steps_preserve_intermediate_checkpoint_and_narrow_viewport_clamps_panes(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{px, size};
+
+    use crate::ui::kit::Metrics;
+    use crate::ui::review::detail::{FILES_PANE_MAX_W, OVERVIEW_RAIL_MAX_W, REVIEW_MIN_CENTER_W};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 r2 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    // #766: Narrow viewport clamps stored max pane widths and expands when sidebar collapses.
+    visual_cx.simulate_resize(size(px(860.), px(720.)));
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.files_pane_width = FILES_PANE_MAX_W;
+            view.overview_rail_width = OVERVIEW_RAIL_MAX_W;
+            view.set_sidebar_collapsed(false, cx);
+            let files_w = view.effective_files_pane_width(window);
+            let rail_w = view.effective_overview_rail_width(window);
+            assert!(
+                files_w <= 860.0 - Metrics::SIDEBAR_W - Metrics::PANEL_INSET - 2.0 - REVIEW_MIN_CENTER_W,
+                "expanded sidebar must clamp files pane width, got {files_w}"
+            );
+            assert!(
+                rail_w <= 860.0 - Metrics::SIDEBAR_W - Metrics::PANEL_INSET - 2.0 - Metrics::PAGE_EDGE * 2.0 - 16.0 - REVIEW_MIN_CENTER_W,
+                "expanded sidebar must clamp overview rail width, got {rail_w}"
+            );
+            view.set_sidebar_collapsed(true, cx);
+            let collapsed_files_w = view.effective_files_pane_width(window);
+            assert!(
+                collapsed_files_w > files_w,
+                "collapsing sidebar must widen effective files pane ({collapsed_files_w} vs {files_w})"
+            );
+        });
+    });
+
+    // #762: Rapid Back+Back preserves the intermediate checkpoint on nav_forward.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Overview, window, cx);
+            view.select_revision(1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "switched to r1", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            // Back #1 jumps to r2 (Overview); before it completes, Back #2 pops r2 (Changes).
+            assert!(view.go_back(window, cx));
+            assert!(view.go_back(window, cx));
+            let forward_steps: Vec<(i32, ReviewTab)> = view
+                .nav_forward
+                .iter()
+                .map(|c| (c.viewed_revision, c.active_tab))
+                .collect();
+            assert_eq!(
+                forward_steps,
+                vec![(1, ReviewTab::Overview), (2, ReviewTab::Overview)],
+                "rapid Back+Back must preserve intermediate r2 Overview checkpoint on nav_forward"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+async fn rev5_review_anchor_restore_dialog_focus_drag_release_and_inbox_title(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::code_diff::DiffLinePosition;
+    use crate::ui::kit::PaneResizeDrag;
+    use crate::ui::review::detail::{FILES_PANE_MAX_W, OVERVIEW_RAIL_MAX_W};
+    use gpui::{Focusable as _, Modifiers, point, px, size};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    // #820: Long project slug must leave clickable inbox open link >= 80px wide.
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.reviews_inbox.clone());
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    pump_until(visual_cx, "inbox loaded initial reviews", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            !inbox.reviews.is_empty() && !inbox.loading
+        })
+    });
+    let long_project = "very-long-project-slug-name-for-layout-truncation-check".to_string();
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        let mut r = inbox.reviews[0].clone();
+        r.review.id = "rev_long_proj".to_string();
+        r.review.project = long_project.clone();
+        r.review.title = "Review title must stay visible next to long project".to_string();
+        inbox.reviews = vec![r];
+        cx.notify();
+    });
+    visual_cx.simulate_resize(size(px(720.), px(600.)));
+    draw_frames(visual_cx, 3);
+    let title_bounds = visual_cx
+        .debug_bounds("review-inbox-open-rev_long_proj")
+        .expect("review inbox open link bounds");
+    let badge_bounds = visual_cx
+        .debug_bounds("review-inbox-project-rev_long_proj")
+        .expect("review inbox project badge bounds");
+    assert!(
+        f32::from(title_bounds.size.width) >= 80.0,
+        "long project slug must not collapse title link below 80px, got {:?}",
+        title_bounds.size.width
+    );
+    assert!(
+        f32::from(badge_bounds.size.width) <= 140.5,
+        "long project badge must stay capped at 140px, got {:?}",
+        badge_bounds.size.width
+    );
+
+    // Screenshot UI bug: short title keeps the project badge immediately beside it (gap 8px), not floated right.
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        let mut r = inbox.reviews[0].clone();
+        r.review.id = "rev_short_proj".to_string();
+        r.review.project = "krakozhia".to_string();
+        r.review.title = "Short review title".to_string();
+        inbox.reviews = vec![r];
+        cx.notify();
+    });
+    visual_cx.simulate_resize(size(px(1200.), px(600.)));
+    draw_frames(visual_cx, 3);
+    let short_title = visual_cx
+        .debug_bounds("review-inbox-open-rev_short_proj")
+        .expect("short title bounds");
+    let short_badge = visual_cx
+        .debug_bounds("review-inbox-project-rev_short_proj")
+        .expect("short badge bounds");
+    assert!(
+        (f32::from(short_badge.origin.x) - f32::from(short_title.right()) - 8.0).abs() <= 1.0,
+        "project badge must sit 8px after title (title={short_title:?}, badge={short_badge:?})"
+    );
+    assert!(
+        f32::from(short_title.size.width) < 260.0,
+        "short title must not stretch across the row, got {:?}",
+        short_title.size.width
+    );
+
+    // Mount rev_1 detail and check #801 / #838 / #870 (missing anchor ignores stale offset after files load).
+    visual_cx.simulate_resize(size(px(1200.), px(800.)));
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 and files loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, cx| {
+            view.viewed_revision == 2
+                && !view.loading
+                && !view.diff_state.read(cx).files().is_empty()
+                && view.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.diff_state.update(cx, |s, cx| {
+                s.restore_scroll_top(
+                    gpui::ListOffset {
+                        item_ix: 1,
+                        offset_in_item: px(0.),
+                    },
+                    cx,
+                );
+                assert_eq!(
+                    s.scroll_top().item_ix,
+                    1,
+                    "fixture diff must allow scrolling to item_ix 1"
+                );
+                s.restore_scroll_top(
+                    gpui::ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    },
+                    cx,
+                );
+            });
+            view.pending_diff_restore_anchor = Some(crate::ui::code_diff::DiffTopAnchor {
+                anchor: crate::ui::code_diff::DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/nonexistent_file.rs",
+                    DiffSide::Modified,
+                    42,
+                )),
+                offset_in_item: px(0.),
+                mode: crate::ui::code_diff::DiffMode::Unified,
+            });
+            view.pending_diff_scroll_top = Some(gpui::ListOffset {
+                item_ix: 1,
+                offset_in_item: px(10.),
+            });
+            view.sync_tree_and_diff(window, cx);
+            assert!(!view.diff_state.read(cx).files().is_empty());
+            assert!(view.pending_diff_restore_anchor.is_none());
+            assert!(view.pending_diff_scroll_top.is_none());
+            assert_eq!(
+                view.diff_state.read(cx).scroll_top(),
+                gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                },
+                "missing pending_diff_restore_anchor must not fall back to stale ListOffset"
+            );
+        });
+    });
+
+    // #786: Non-dragging mouse release must not overwrite stored preferred widths with clamped values.
+    visual_cx.simulate_resize(size(px(860.), px(720.)));
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Changes, window, cx);
+            view.focused_mode = false;
+            view.files_pane_width = FILES_PANE_MAX_W;
+            view.overview_rail_width = OVERVIEW_RAIL_MAX_W;
+            view.set_sidebar_collapsed(false, cx);
+            view.resizing_files_pane = Some(PaneResizeDrag {
+                start_x: px(300.),
+                start_width: 240.0,
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.simulate_mouse_move(point(px(400.), px(400.)), None, Modifiers::none());
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(
+            view.files_pane_width, FILES_PANE_MAX_W,
+            "non-dragging mouse move must not overwrite stored files_pane_width"
+        );
+        assert!(view.resizing_files_pane.is_none());
+    });
+    visual_cx.simulate_resize(size(px(1200.), px(800.)));
+    draw_frames(visual_cx, 2);
+
+    // #811: Compare overview tracks overview_scroll_handle for checkpoint capture.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Overview, window, cx);
+            view.compare_revisions(2, 1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "compare r1..r2 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.compare_revision == 1 && !view.loading
+        })
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        let h = detail_entity.read(cx).overview_scroll_handle.clone();
+        assert!(
+            h.bounds().size.height > px(0.),
+            "compare overview must attach overview_scroll_handle, got {:?}",
+            h.bounds()
+        );
+    });
+
+    // #814: Confirmed cross-revision history dialog focuses ReviewDetailView.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "rev_1 r1 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.open_inline_composer(
+                &DiffLineRange::new("src/lib.rs", DiffSide::Modified, 3, 3),
+                window,
+                cx,
+            );
+            view.inline_composer
+                .as_ref()
+                .expect("inline composer")
+                .input
+                .update(cx, |ta, cx| ta.set_value("unsent nav draft", window, cx));
+            assert!(view.go_back(window, cx));
+            assert!(window.has_active_dialog(cx));
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        window.dispatch_action(
+            Box::new(gpui_component::dialog::Confirm { secondary: false }),
+            cx,
+        );
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let focused = detail_entity.read(cx).focus_handle(cx).is_focused(window);
+        assert!(
+            focused,
+            "confirming cross-revision history dialog must restore focus to ReviewDetailView"
+        );
+    });
+    pump_until(visual_cx, "confirmed back loaded r2", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+}
+
+#[gpui::test]
+async fn rev6_review_reselect_failed_switch_hidden_drag_scroll_reset_focus_filter_and_anchors(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::code_diff::{DiffDocument, DiffFileStatus, DiffLinePosition, DiffRowAnchor};
+    use crate::ui::kit::PaneResizeDrag;
+    use gpui::{Modifiers, MouseButton, point, px, size};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 r2 and files loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, cx| {
+            view.viewed_revision == 2
+                && !view.loading
+                && !view.diff_state.read(cx).files().is_empty()
+                && view.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.simulate_resize(size(px(1200.), px(800.)));
+    draw_frames(visual_cx, 2);
+
+    // #841: Re-selecting displayed revision rolls back a failed switch and clears error.
+    let (back_before, fwd_before) = visual_cx.read_entity(&detail_entity, |v, _| {
+        (v.nav_back.len(), v.nav_forward.len())
+    });
+    h.server.state.lock().expect("lock").fail_next_get_review = true;
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| v.select_revision(1, window, cx));
+    });
+    pump_until(visual_cx, "switch to r1 failed", || {
+        visual_cx.read_entity(&detail_entity, |v, _| v.error.is_some() && !v.loading)
+    });
+    visual_cx.read_entity(&detail_entity, |v, _| {
+        assert!(v.failed_load_target.is_some());
+        assert_eq!(v.nav_back.len(), back_before + 1);
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| v.select_revision(2, window, cx));
+    });
+    visual_cx.read_entity(&detail_entity, |v, _| {
+        assert!(v.error.is_none());
+        assert!(v.failed_load_target.is_none());
+        assert_eq!(v.nav_back.len(), back_before);
+        assert_eq!(v.nav_forward.len(), fwd_before);
+    });
+
+    // #858: focus_file_filter routes through set_tab so history is recorded and forward cleared.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.nav_back.clear();
+            v.nav_forward.clear();
+            v.set_tab(ReviewTab::Overview, window, cx);
+            v.set_tab(ReviewTab::Discussion, window, cx);
+            assert!(v.go_back(window, cx));
+            let back_after_overview = v.nav_back.len();
+            assert!(!v.nav_forward.is_empty());
+            v.focus_file_filter(window, cx);
+            assert_eq!(v.active_tab, ReviewTab::Changes);
+            assert!(v.files_pane_open);
+            assert_eq!(v.nav_back.len(), back_after_overview + 1);
+            assert_eq!(
+                v.nav_back.back().map(|cp| cp.active_tab),
+                Some(ReviewTab::Overview)
+            );
+            assert!(v.nav_forward.is_empty());
+            let stable_len = v.nav_back.len();
+            v.focus_file_filter(window, cx);
+            assert_eq!(v.nav_back.len(), stable_len);
+        });
+    });
+
+    // #842 & #843: View switch clears drag flags and resets tab scroll offsets (compare overview starts at top).
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.files_pane_open = true;
+            v.set_tab(ReviewTab::Overview, window, cx);
+            v.overview_scroll_handle
+                .set_offset(point(px(0.), px(-120.)));
+            v.resizing_files_pane = Some(PaneResizeDrag {
+                start_x: px(200.),
+                start_width: 240.0,
+            });
+            v.resizing_overview_rail = Some(PaneResizeDrag {
+                start_x: px(900.),
+                start_width: 240.0,
+            });
+            v.compare_revisions(2, 1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "compare r1..r2 loaded for #843", || {
+        visual_cx.read_entity(&detail_entity, |v, _| v.compare_revision == 1 && !v.loading)
+    });
+    visual_cx.read_entity(&detail_entity, |v, _| {
+        assert!(v.resizing_files_pane.is_none());
+        assert!(v.resizing_overview_rail.is_none());
+        assert_eq!(v.overview_scroll_handle.offset().y, px(0.));
+    });
+
+    // Switch back to r2 and verify disconnect_for_connection clears resize drags (#842).
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.select_revision(2, window, cx);
+        });
+    });
+    pump_until(visual_cx, "rev_1 r2 reloaded", || {
+        visual_cx.read_entity(&detail_entity, |v, _| {
+            v.viewed_revision == 2 && v.compare_revision == 0 && !v.loading
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.set_tab(ReviewTab::Changes, window, cx);
+            v.resizing_files_pane = Some(PaneResizeDrag {
+                start_x: px(200.),
+                start_width: 240.0,
+            });
+            v.resizing_overview_rail = Some(PaneResizeDrag {
+                start_x: px(900.),
+                start_width: 240.0,
+            });
+            v.disconnect_for_connection(cx);
+            assert!(v.resizing_files_pane.is_none());
+            assert!(v.resizing_overview_rail.is_none());
+        });
+    });
+
+    // Reconnect for #849, #850, #851.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| v.reset_for_connection(true, window, cx));
+    });
+    pump_until(visual_cx, "rev_1 r2 reconnected and files loaded", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.viewed_revision == 2
+                && !v.loading
+                && !v.diff_state.read(cx).files().is_empty()
+                && v.file_load_tasks.is_empty()
+        })
+    });
+
+    // #849: Incremental Stream load keeps FileHeader at row 0 with its pixel offset.
+    let (held_tx, held_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 103,
+        gate: held_rx,
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.set_focused_mode(false, window, cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "initial stream files loaded while 103 held",
+        || {
+            visual_cx.read_entity(&detail_entity, |v, cx| {
+                v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/lib.rs")
+                    && !v.file_load_tasks.is_empty()
+            })
+        },
+    );
+    let files_before_release =
+        visual_cx.read_entity(&detail_entity, |v, cx| v.diff_state.read(cx).files().len());
+    visual_cx.update(|_window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.diff_state.update(cx, |s, cx| {
+                s.restore_scroll_top(
+                    gpui::ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(12.),
+                    },
+                    cx,
+                );
+            });
+        });
+    });
+    let _ = held_tx.send(());
+    pump_until(visual_cx, "held stream file loaded", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.file_load_tasks.is_empty()
+                && v.diff_state.read(cx).files().len() > files_before_release
+        })
+    });
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert_eq!(v.diff_state.read(cx).scroll_top().item_ix, 0);
+        assert_eq!(v.diff_state.read(cx).scroll_top().offset_in_item, px(12.));
+    });
+
+    // #850: Same-revision history restore re-expands collapsed fold and lands on interior line 20.
+    let before_lines: Vec<String> = (1..=40).map(|i| format!("let line_{i} = {i};")).collect();
+    let mut after_lines = before_lines.clone();
+    after_lines[0] = "let line_1 = 999;".to_string();
+    after_lines[39] = "let line_40 = 888;".to_string();
+    let before_str = before_lines.join("\n") + "\n";
+    let after_str = after_lines.join("\n") + "\n";
+    let foldable_doc = DiffDocument::from_snapshots(
+        "src/lib.rs",
+        None,
+        DiffFileStatus::Modified,
+        "rust",
+        &before_str,
+        &after_str,
+    );
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.nav_back.clear();
+            v.nav_forward.clear();
+            v.set_focused_mode(true, window, cx);
+            let meta = v
+                .detail
+                .as_ref()
+                .expect("detail")
+                .files_meta
+                .iter()
+                .find(|m| m.path == "src/lib.rs")
+                .cloned()
+                .expect("src/lib.rs meta");
+            let key = v.cache_key_for_parts(2, meta.id, &meta.path);
+            v.file_cache.insert(
+                key,
+                crate::state::CachedFileEntry {
+                    omitted_reason: String::new(),
+                    before_content: before_str.clone(),
+                    after_content: after_str.clone(),
+                    diff: Some(foldable_doc),
+                },
+            );
+            v.last_diff_keys.clear();
+            v.selected_file_path = Some("src/lib.rs".to_string());
+            v.sync_tree_and_diff(window, cx);
+            v.diff_state.update(cx, |s, cx| {
+                s.restore_top_anchor(
+                    &crate::ui::code_diff::DiffTopAnchor {
+                        anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                            "src/lib.rs",
+                            DiffSide::Modified,
+                            20,
+                        )),
+                        offset_in_item: px(0.),
+                        mode: crate::ui::code_diff::DiffMode::Unified,
+                    },
+                    true,
+                    cx,
+                );
+            });
+            v.set_tab(ReviewTab::Findings, window, cx);
+            v.select_file_by_path("src/api.rs", window, cx);
+            assert!(
+                v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/api.rs")
+            );
+            v.set_tab(ReviewTab::Changes, window, cx);
+            assert!(v.go_back(window, cx));
+            assert!(v.go_back(window, cx));
+        });
+    });
+    pump_until(visual_cx, "src/lib.rs restored", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.active_tab == ReviewTab::Changes
+                && v.selected_file_path.as_deref() == Some("src/lib.rs")
+                && !v.diff_state.read(cx).files().is_empty()
+        })
+    });
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        let anchor = v
+            .diff_state
+            .read(cx)
+            .top_visible_anchor()
+            .expect("restored anchor");
+        assert_eq!(
+            anchor.anchor,
+            DiffRowAnchor::Line(DiffLinePosition::new("src/lib.rs", DiffSide::Modified, 20))
+        );
+    });
+
+    // #851: Back/Forward while a pending jump file fetch is in flight preserves pending_scroll_line.
+    let (held_tx2, held_rx2) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 101,
+        gate: held_rx2,
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.set_tab(ReviewTab::Findings, window, cx);
+            v.jump_to_file_line(None, "src/lib.rs", DiffSide::Modified, 3, window, cx);
+            assert_eq!(
+                v.pending_scroll_line,
+                Some(DiffLinePosition::new("src/lib.rs", DiffSide::Modified, 3))
+            );
+            assert!(v.go_back(window, cx));
+            assert_eq!(v.active_tab, ReviewTab::Findings);
+            assert!(v.pending_scroll_line.is_none());
+            assert!(v.go_forward(window, cx));
+            assert_eq!(
+                v.pending_scroll_line,
+                Some(DiffLinePosition::new("src/lib.rs", DiffSide::Modified, 3))
+            );
+        });
+    });
+    let _ = held_tx2.send(());
+    pump_until(visual_cx, "pending jump resolved after forward", || {
+        visual_cx.read_entity(&detail_entity, |v, _| v.pending_scroll_line.is_none())
+    });
+
+    // #845: Aborting a drag on a hidden pane clears resizing_files_pane without stopping move propagation.
+    let saw_move = std::rc::Rc::new(std::cell::Cell::new(false));
+    let saw_move_clone = std::rc::Rc::clone(&saw_move);
+    visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |shell, cx| shell.navigate(AppRoute::Home, window, cx));
+        detail_entity.update(cx, |v, cx| {
+            v.set_tab(ReviewTab::Changes, window, cx);
+            v.files_pane_open = false;
+            v.resizing_files_pane = Some(PaneResizeDrag {
+                start_x: px(300.),
+                start_width: 240.0,
+            });
+            cx.notify();
+        });
+    });
+    struct MoveProbe {
+        detail: Entity<crate::ui::review::ReviewDetailView>,
+        saw_move: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+    impl gpui::Render for MoveProbe {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
+            let saw_move = std::rc::Rc::clone(&self.saw_move);
+            gpui::div()
+                .size_full()
+                .on_mouse_move(move |_, _, _| saw_move.set(true))
+                .child(self.detail.clone())
+        }
+    }
+    let detail_for_probe = detail_entity.clone();
+    let (_probe_root, probe_cx) = cx.add_window_view(move |window, cx| {
+        let probe = cx.new(|_| MoveProbe {
+            detail: detail_for_probe,
+            saw_move: saw_move_clone,
+        });
+        gpui_component::Root::new(probe, window, cx)
+    });
+    probe_cx.simulate_resize(size(px(1200.), px(800.)));
+    draw_frames(probe_cx, 2);
+    probe_cx.simulate_mouse_move(
+        point(px(350.), px(500.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(probe_cx, 1);
+    probe_cx.read_entity(&detail_entity, |v, _| {
+        assert!(v.resizing_files_pane.is_none());
+    });
+    assert!(
+        saw_move.get(),
+        "hidden-pane drag abort must not swallow MouseMoveEvent"
+    );
+
+    // #879: Hidden-pane mouse-up also clears drag without swallowing MouseUpEvent.
+    let saw_up = std::rc::Rc::new(std::cell::Cell::new(false));
+    let saw_up_clone = std::rc::Rc::clone(&saw_up);
+    probe_cx.update(|_window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.files_pane_open = false;
+            v.resizing_files_pane = Some(PaneResizeDrag {
+                start_x: px(300.),
+                start_width: 240.0,
+            });
+            cx.notify();
+        });
+    });
+    struct UpProbe {
+        detail: Entity<crate::ui::review::ReviewDetailView>,
+        saw_up: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+    impl gpui::Render for UpProbe {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
+            let saw_up = std::rc::Rc::clone(&self.saw_up);
+            gpui::div()
+                .size_full()
+                .on_mouse_up(MouseButton::Left, move |_, _, _| saw_up.set(true))
+                .child(self.detail.clone())
+        }
+    }
+    let detail_for_up = detail_entity.clone();
+    let (_up_root, up_cx) = cx.add_window_view(move |window, cx| {
+        let probe = cx.new(|_| UpProbe {
+            detail: detail_for_up,
+            saw_up: saw_up_clone,
+        });
+        gpui_component::Root::new(probe, window, cx)
+    });
+    up_cx.simulate_resize(size(px(1200.), px(800.)));
+    draw_frames(up_cx, 2);
+    up_cx.simulate_mouse_up(
+        point(px(350.), px(500.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(up_cx, 1);
+    up_cx.read_entity(&detail_entity, |v, _| {
+        assert!(v.resizing_files_pane.is_none());
+    });
+    assert!(
+        saw_up.get(),
+        "hidden-pane drag release must not swallow MouseUpEvent"
+    );
+}
+
+#[gpui::test]
+async fn rev7_review_badge_no_shrink_disconnect_scroll_reset_and_hunk_nav_clears_restore(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::code_diff::{DiffLinePosition, DiffRowAnchor, DiffTopAnchor};
+    use crate::ui::kit::PaneResizeDrag;
+    use gpui::{Modifiers, point, px, size};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    // #872: Long title must not shrink project badge wrapper below its capped/natural width.
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.reviews_inbox.clone());
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    pump_until(visual_cx, "inbox loaded for badge test", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            !inbox.reviews.is_empty() && !inbox.loading
+        })
+    });
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        let mut r = inbox.reviews[0].clone();
+        r.review.id = "rev_badge_noshrink".to_string();
+        r.review.project = "krakozhia".to_string();
+        r.review.title =
+            "Very long review title that must truncate before shrinking the adjacent project pill"
+                .to_string();
+        inbox.reviews = vec![r];
+        cx.notify();
+    });
+    visual_cx.simulate_resize(size(px(1200.), px(700.)));
+    draw_frames(visual_cx, 3);
+    let wide_badge_w = visual_cx
+        .debug_bounds("review-inbox-project-rev_badge_noshrink")
+        .expect("wide badge bounds")
+        .size
+        .width;
+    visual_cx.simulate_resize(size(px(720.), px(700.)));
+    draw_frames(visual_cx, 3);
+    let narrow_badge_w = visual_cx
+        .debug_bounds("review-inbox-project-rev_badge_noshrink")
+        .expect("narrow badge bounds")
+        .size
+        .width;
+    assert!(
+        f32::from(narrow_badge_w) >= f32::from(wide_badge_w) - 0.5,
+        "project badge must not shrink below natural width (wide={wide_badge_w:?}, narrow={narrow_badge_w:?})"
+    );
+
+    // #876 & #893: disconnect resets all 4 non-diff scroll handles; history restore clears drags.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 loaded for rev7", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            !v.loading && !v.diff_state.read(cx).files().is_empty() && v.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.overview_scroll_handle.set_offset(point(px(0.), px(-40.)));
+            v.overview_rail_scroll_handle
+                .set_offset(point(px(0.), px(-25.)));
+            v.findings_scroll_handle.set_offset(point(px(0.), px(-30.)));
+            v.discussion_scroll_handle
+                .set_offset(point(px(0.), px(-20.)));
+            v.disconnect_for_connection(cx);
+            assert_eq!(v.overview_scroll_handle.offset(), point(px(0.), px(0.)));
+            assert_eq!(
+                v.overview_rail_scroll_handle.offset(),
+                point(px(0.), px(0.))
+            );
+            assert_eq!(v.findings_scroll_handle.offset(), point(px(0.), px(0.)));
+            assert_eq!(v.discussion_scroll_handle.offset(), point(px(0.), px(0.)));
+
+            v.reset_for_connection(true, window, cx);
+        });
+    });
+    pump_until(visual_cx, "rev_1 reconnected for #884/#893", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            !v.loading && !v.diff_state.read(cx).files().is_empty() && v.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.set_tab(ReviewTab::Changes, window, cx);
+            v.set_tab(ReviewTab::Overview, window, cx);
+            v.resizing_files_pane = Some(PaneResizeDrag {
+                start_x: px(200.),
+                start_width: 240.0,
+            });
+            v.resizing_overview_rail = Some(PaneResizeDrag {
+                start_x: px(800.),
+                start_width: 240.0,
+            });
+            assert!(v.go_back(window, cx));
+            assert!(v.resizing_files_pane.is_none());
+            assert!(v.resizing_overview_rail.is_none());
+        });
+    });
+
+    // #884: Pressing Next change clears pending_diff_restore_anchor so late Stream fetch cannot overwrite.
+    visual_cx.simulate_resize(size(px(1200.), px(800.)));
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|_window, cx| {
+        detail_entity.update(cx, |v, _| {
+            v.pending_diff_restore_anchor = Some(DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/lib.rs",
+                    DiffSide::Modified,
+                    12,
+                )),
+                offset_in_item: px(0.),
+                mode: DiffMode::Unified,
+            });
+            v.pending_diff_scroll_top = Some(gpui::ListOffset {
+                item_ix: 5,
+                offset_in_item: px(0.),
+            });
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let next_btn = visual_cx
+        .debug_bounds("changes-next-hunk")
+        .expect("next hunk button");
+    visual_cx.simulate_click(next_btn.center(), Modifiers::none());
+    visual_cx.run_until_parked();
+    visual_cx.read_entity(&detail_entity, |v, _| {
+        assert!(v.pending_diff_restore_anchor.is_none());
+        assert!(v.pending_diff_scroll_top.is_none());
+    });
+
+    // #930: Leaving Changes via set_tab or history restore cancels DiffState.resizing_split.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.set_diff_mode(DiffMode::Split, cx);
+            v.diff_state.update(cx, |s, cx| {
+                s.begin_split_resize(px(400.), 800.0, 0.2, 0.8, cx)
+            });
+            assert!(v.diff_state.read(cx).is_resizing_split());
+            v.set_tab(ReviewTab::Overview, window, cx);
+            assert!(!v.diff_state.read(cx).is_resizing_split());
+            v.set_tab(ReviewTab::Changes, window, cx);
+            v.diff_state.update(cx, |s, cx| {
+                s.begin_split_resize(px(400.), 800.0, 0.2, 0.8, cx)
+            });
+            assert!(v.diff_state.read(cx).is_resizing_split());
+            assert!(v.go_back(window, cx));
+            assert!(!v.diff_state.read(cx).is_resizing_split());
+            v.set_tab(ReviewTab::Changes, window, cx);
+            v.set_diff_mode(DiffMode::Unified, cx);
+        });
+    });
+
+    // #909 / #919: Early anchor restore runs before unrelated held fetch finishes,
+    // and manual scrolling while waiting cancels pending restore.
+    let (held_tx, held_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 103,
+        gate: held_rx,
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.set_focused_mode(false, window, cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "lib.rs loaded while 103 held for #909/#919",
+        || {
+            visual_cx.read_entity(&detail_entity, |v, cx| {
+                v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/lib.rs")
+                    && !v.file_load_tasks.is_empty()
+            })
+        },
+    );
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            // Early restore succeeds immediately even while file 103 is still held.
+            let target = DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/lib.rs",
+                    DiffSide::Modified,
+                    1,
+                )),
+                offset_in_item: px(4.),
+                mode: DiffMode::Unified,
+            };
+            v.pending_diff_restore_anchor = Some(target.clone());
+            v.sync_tree_and_diff(window, cx);
+            // #945 / #958: Restores immediately while remaining armed until trailing fetch completes.
+            assert_eq!(v.pending_diff_restore_anchor, Some(target.clone()));
+            assert_eq!(v.diff_state.read(cx).top_visible_anchor(), Some(target));
+
+            // Pending restore for an unloaded file is cancelled if the user scrolls manually.
+            v.pending_diff_restore_anchor = Some(DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/not_yet_loaded.rs",
+                    DiffSide::Modified,
+                    10,
+                )),
+                offset_in_item: px(0.),
+                mode: DiffMode::Unified,
+            });
+            v.sync_tree_and_diff(window, cx);
+            assert!(v.pending_diff_restore_anchor.is_some());
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let vp = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).viewport_bounds()
+    });
+    assert!(
+        !vp.is_empty(),
+        "diff viewport must be laid out before scroll, got {vp:?}"
+    );
+    let gen_before = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).user_scroll_generation()
+    });
+    let scroll_pos = vp.origin + gpui::point(px(24.), px(24.));
+    visual_cx.update(|window, cx| {
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: scroll_pos,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-24.))),
+                modifiers: Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::default(),
+            }),
+            cx,
+        );
+    });
+    let gen_after = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).user_scroll_generation()
+    });
+    assert!(
+        gen_after > gen_before,
+        "ScrollEvent at {vp:?} must bump user_scroll_generation (before={gen_before}, after={gen_after})"
+    );
+    let scrolled_top =
+        visual_cx.read_entity(&detail_entity, |v, cx| v.diff_state.read(cx).scroll_top());
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.sync_tree_and_diff(window, cx);
+            assert!(
+                v.pending_diff_restore_anchor.is_none(),
+                "manual scroll must cancel pending restore before held fetch completes"
+            );
+        });
+    });
+    let _ = held_tx.send(());
+    pump_until(visual_cx, "held 103 finished for #919", || {
+        visual_cx.read_entity(&detail_entity, |v, _| v.file_load_tasks.is_empty())
+    });
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert!(v.pending_diff_restore_anchor.is_none());
+        assert_eq!(v.diff_state.read(cx).scroll_top(), scrolled_top);
+    });
+}
+
+#[gpui::test]
+fn rev9_compare_counts_stream_clamp_checkpoint_scroll_and_jump_drag_cleanup(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::code_diff::{
+        DiffLinePosition, DiffMode, DiffRowAnchor, DiffSide, DiffTopAnchor,
+    };
+    use gpui::{Modifiers, px};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "rev_1 loaded for rev9", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .review_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail")
+    });
+    visual_cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+    draw_frames(visual_cx, 2);
+
+    // #951: prepare_file_jump from Overview clears resizing_overview_rail.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.set_tab(ReviewTab::Overview, window, cx);
+            v.resizing_overview_rail = Some(crate::ui::kit::PaneResizeDrag {
+                start_x: px(300.),
+                start_width: 320.0,
+            });
+            assert!(v.prepare_file_jump("src/lib.rs", window, cx).is_some());
+            assert!(v.resizing_overview_rail.is_none());
+            assert_eq!(v.active_tab, ReviewTab::Changes);
+        });
+    });
+
+    // #956: Compare mode shows snapshot +1 and -1 even when compare_files_meta zeroes counts.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.select_compare_revision(1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "compare r1->r2 loaded for #956", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.compare_revision == 1
+                && v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/lib.rs")
+        })
+    });
+    draw_frames(visual_cx, 3);
+    assert!(
+        visual_cx.debug_bounds("diff-added-src/lib.rs").is_some(),
+        "compare header must display addition count even when metadata count is 0"
+    );
+    assert!(
+        visual_cx.debug_bounds("diff-deleted-src/lib.rs").is_some(),
+        "compare header must display deletion count even when metadata count is 0"
+    );
+
+    // Return to single-revision Stream mode for #945/#958 and #962.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.select_compare_revision(0, window, cx);
+        });
+    });
+    pump_until(visual_cx, "single rev r2 reloaded", || {
+        visual_cx.read_entity(&detail_entity, |v, _| v.compare_revision == 0 && !v.loading)
+    });
+
+    // #945 / #958: GPUI upward clamping while a trailing 40-line file is held must not lose target anchor.
+    let long_before = (1..=45)
+        .map(|n| format!("tail line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let long_after = (1..=45)
+        .map(|n| format!("tail line {n} updated"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        if let Some(f) = guard.files_by_id.get_mut(&113) {
+            f.before_content = long_before;
+            f.after_content = long_after;
+        }
+    }
+    let (tail_tx, tail_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 113,
+        gate: tail_rx,
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.focused_mode = false;
+            v.selected_file_path = Some("src/module_11.rs".to_string());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "module_11 loaded while trailing 113 held for #945/#958",
+        || {
+            visual_cx.read_entity(&detail_entity, |v, cx| {
+                v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/module_11.rs")
+                    && !v.file_load_tasks.is_empty()
+            })
+        },
+    );
+    let tail_target = DiffTopAnchor {
+        anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+            "src/module_11.rs",
+            DiffSide::Modified,
+            1,
+        )),
+        offset_in_item: px(0.),
+        mode: DiffMode::Unified,
+    };
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.pending_diff_restore_anchor = Some(tail_target.clone());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert_eq!(v.pending_diff_restore_anchor, Some(tail_target.clone()));
+        assert_ne!(
+            v.diff_state.read(cx).top_visible_anchor(),
+            Some(tail_target.clone()),
+            "expected GPUI layout_items to clamp partial Stream list upward before trailing file loads"
+        );
+    });
+    let _ = tail_tx.send(());
+    pump_until(visual_cx, "trailing 113 loaded for #945/#958", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.file_load_tasks.is_empty()
+                && v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/module_12.rs")
+        })
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert!(v.pending_diff_restore_anchor.is_none());
+        assert_eq!(
+            v.diff_state.read(cx).top_visible_anchor(),
+            Some(tail_target),
+            "trailing file arrival must restore original target anchor after GPUI clamping"
+        );
+    });
+
+    // #962: Manual scroll before leaving Changes saves scrolled position instead of obsolete pending target.
+    let (hold2_tx, hold2_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 103,
+        gate: hold2_rx,
+    });
+    let obsolete_target = DiffTopAnchor {
+        anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+            "src/module_2.rs",
+            DiffSide::Modified,
+            1,
+        )),
+        offset_in_item: px(0.),
+        mode: DiffMode::Unified,
+    };
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.selected_file_path = Some("src/lib.rs".to_string());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    pump_until(visual_cx, "lib.rs loaded while 103 held for #962", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.diff_state
+                .read(cx)
+                .files()
+                .iter()
+                .any(|f| f.path().as_ref() == "src/lib.rs")
+                && !v.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.pending_diff_restore_anchor = Some(obsolete_target.clone());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    draw_frames(visual_cx, 4);
+    let vp = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).viewport_bounds()
+    });
+    assert!(
+        !vp.is_empty(),
+        "diff viewport must be laid out before scroll, got {vp:?}"
+    );
+    let gen_before = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).user_scroll_generation()
+    });
+    let scroll_pos = vp.origin + gpui::point(px(24.), px(24.));
+    visual_cx.update(|window, cx| {
+        let _ = window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: scroll_pos,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-44.))),
+                modifiers: Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::default(),
+            }),
+            cx,
+        );
+    });
+    let gen_after = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).user_scroll_generation()
+    });
+    assert!(
+        gen_after > gen_before,
+        "ScrollEvent at {vp:?} must bump user_scroll_generation (before={gen_before}, after={gen_after})"
+    );
+    let scrolled_anchor = visual_cx.read_entity(&detail_entity, |v, cx| {
+        v.diff_state.read(cx).top_visible_anchor()
+    });
+    assert!(scrolled_anchor.is_some());
+    assert_ne!(scrolled_anchor, Some(obsolete_target.clone()));
+    assert_ne!(
+        scrolled_anchor,
+        Some(DiffTopAnchor {
+            anchor: DiffRowAnchor::FileHeader {
+                path: "src/lib.rs".into(),
+            },
+            offset_in_item: px(0.),
+            mode: DiffMode::Unified,
+        }),
+        "manual scroll must advance past the top FileHeader anchor"
+    );
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.set_tab(ReviewTab::Overview, window, cx);
+        });
+    });
+    let _ = hold2_tx.send(());
+    pump_until(visual_cx, "held 103 finished for #962", || {
+        visual_cx.read_entity(&detail_entity, |v, _| v.file_load_tasks.is_empty())
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            assert!(v.go_back(window, cx));
+            assert_ne!(
+                v.pending_diff_restore_anchor,
+                Some(obsolete_target),
+                "checkpoint captured after manual scroll must not save obsolete pending target"
+            );
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert_eq!(
+            v.diff_state.read(cx).top_visible_anchor(),
+            scrolled_anchor,
+            "go_back after manual scroll must restore the manually scrolled anchor"
+        );
+    });
+}
+
+#[gpui::test]
+fn rev9_review_inbox_title_supports_tab_and_enter(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    pump_until(visual_cx, "reviews loaded for #957", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            !shell.reviews_inbox.read(cx).reviews.is_empty()
+        })
+    });
+    visual_cx.simulate_accessibility_activation();
+    visual_cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(720.)));
+    draw_frames(visual_cx, 3);
+    assert!(visual_cx.debug_bounds("review-inbox-open-rev_1").is_some());
+    let want_title = visual_cx.read_entity(&h.shell, |shell, cx| {
+        shell
+            .reviews_inbox
+            .read(cx)
+            .reviews
+            .iter()
+            .find(|r| r.review.id == "rev_1")
+            .expect("rev_1 summary")
+            .review
+            .title
+            .clone()
+    });
+    let tree_json =
+        visual_cx.update(|window, _| window.debug_a11y_tree_json().expect("a11y tree json"));
+    let tree: serde_json::Value = serde_json::from_str(&tree_json).expect("parse a11y tree json");
+    let link_node = tree["nodes"]
+        .as_object()
+        .expect("nodes object")
+        .values()
+        .find(|n| n["element_id"].as_str() == Some("Name(\"inbox-open-rev_1\")"))
+        .unwrap_or_else(|| panic!("missing a11y node for inbox-open-rev_1 in {tree_json}"));
+    assert_eq!(link_node["aria"]["role"].as_str(), Some("Link"));
+    assert_eq!(
+        link_node["aria"]["label"].as_str(),
+        Some(want_title.as_str())
+    );
+
+    // #1002: Whitespace-only review title falls back to review_id for aria_label.
+    visual_cx.update(|_, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.reviews_inbox.update(cx, |inbox, cx| {
+                if let Some(r) = inbox.reviews.iter_mut().find(|r| r.review.id == "rev_1") {
+                    r.review.title = "   ".to_string();
+                }
+                cx.notify();
+            });
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let empty_tree_json =
+        visual_cx.update(|window, _| window.debug_a11y_tree_json().expect("a11y tree json"));
+    let empty_tree: serde_json::Value =
+        serde_json::from_str(&empty_tree_json).expect("parse empty title a11y tree json");
+    let empty_link_node = empty_tree["nodes"]
+        .as_object()
+        .expect("nodes object")
+        .values()
+        .find(|n| n["element_id"].as_str() == Some("Name(\"inbox-open-rev_1\")"))
+        .unwrap_or_else(|| panic!("missing a11y node for inbox-open-rev_1 in {empty_tree_json}"));
+    assert_eq!(empty_link_node["aria"]["role"].as_str(), Some("Link"));
+    assert_eq!(empty_link_node["aria"]["label"].as_str(), Some("rev_1"));
+    visual_cx.update(|_, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.reviews_inbox.update(cx, |inbox, cx| {
+                if let Some(r) = inbox.reviews.iter_mut().find(|r| r.review.id == "rev_1") {
+                    r.review.title = want_title.clone();
+                }
+                cx.notify();
+            });
+        });
+    });
+    draw_frames(visual_cx, 2);
+
+    let enter = gpui::Keystroke::parse("enter").expect("enter keystroke");
+    let mut opened = false;
+    for _ in 0..40 {
+        visual_cx.simulate_keystrokes("tab");
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual_cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: enter.clone(),
+        });
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        let route = visual_cx.read_entity(&h.shell, |s, _| s.route().clone());
+        if matches!(route, AppRoute::ReviewDetail { .. }) {
+            opened = true;
+            break;
+        }
+        if !matches!(route, AppRoute::Reviews) {
+            visual_cx.update(|window, cx| {
+                h.shell.update(cx, |shell, cx| {
+                    shell.navigate(AppRoute::Reviews, window, cx);
+                });
+            });
+            draw_frames(visual_cx, 2);
+        }
+    }
+    assert!(
+        opened,
+        "Tab + Enter in Reviews inbox must activate a review title link"
+    );
+}
+
+#[gpui::test]
+fn rev10_tab_switch_preserves_pending_file_jump_and_hunks_clears_restore(cx: &mut TestAppContext) {
+    use crate::ui::code_diff::{
+        DiffLinePosition, DiffMode, DiffRowAnchor, DiffSide, DiffTopAnchor,
+    };
+    use gpui::px;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "rev_1 loaded for rev10", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .review_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let detail_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
+        .expect("review detail entity");
+
+    let long_before = (1..=45)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let long_after_all_changed = (1..=45)
+        .map(|n| format!("line {n} changed"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let long_after_one_changed = (1..=45)
+        .map(|n| {
+            if n == 1 {
+                "line 1 modified".to_string()
+            } else {
+                format!("line {n}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        if let Some(f) = guard.files_by_id.get_mut(&113) {
+            f.before_content = long_before;
+            f.after_content = long_after_all_changed;
+        }
+    }
+
+    // #987: Ordinary tab switches preserve pending_scroll_file until the held file loads.
+    let (file_tx, file_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 113,
+        gate: file_rx,
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.focused_mode = false;
+            v.selected_file_path = Some("src/lib.rs".to_string());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    pump_until(visual_cx, "lib.rs loaded while 113 held for #987", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.diff_state
+                .read(cx)
+                .files()
+                .iter()
+                .any(|f| f.path().as_ref() == "src/lib.rs")
+                && !v.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            assert!(v.jump_to_file_header("src/module_12.rs", window, cx));
+            v.set_tab(ReviewTab::Overview, window, cx);
+            assert_eq!(v.pending_scroll_file.as_deref(), Some("src/module_12.rs"));
+        });
+    });
+    let _ = file_tx.send(());
+    pump_until(visual_cx, "held 113 loaded for #987", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.file_load_tasks.is_empty()
+                && v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/module_12.rs")
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.set_tab(ReviewTab::Changes, window, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert!(v.pending_scroll_file.is_none());
+        let top_anchor = v
+            .diff_state
+            .read(cx)
+            .top_visible_anchor()
+            .expect("top visible anchor for #987");
+        let top_path = match &top_anchor.anchor {
+            DiffRowAnchor::FileHeader { path } | DiffRowAnchor::HunkHeader { path, .. } => {
+                path.as_ref()
+            }
+            DiffRowAnchor::Fold { first_line } | DiffRowAnchor::Line(first_line) => {
+                first_line.path().as_ref()
+            }
+        };
+        assert_eq!(
+            top_path, "src/module_12.rs",
+            "returning to Changes after held file loads must jump to src/module_12.rs, got {top_anchor:?}"
+        );
+    });
+
+    // #988: Switching from Full to Hunks clears retained pending_diff_restore_anchor so a late
+    // Stream response cannot re-expand the folded block.
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        if let Some(f) = guard.files_by_id.get_mut(&113) {
+            f.after_content = long_after_one_changed;
+        }
+    }
+    let (tail_tx, tail_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 103,
+        gate: tail_rx,
+    });
+    let anchor_in_unchanged = DiffTopAnchor {
+        anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+            "src/module_12.rs",
+            DiffSide::Modified,
+            25,
+        )),
+        offset_in_item: px(0.),
+        mode: DiffMode::Unified,
+    };
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.focused_mode = false;
+            v.show_full_context = true;
+            v.selected_file_path = Some("src/module_12.rs".to_string());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "module_12 loaded while 103 held for #988",
+        || {
+            visual_cx.read_entity(&detail_entity, |v, cx| {
+                v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/module_12.rs")
+                    && !v.file_load_tasks.is_empty()
+            })
+        },
+    );
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.pending_diff_restore_anchor = Some(anchor_in_unchanged.clone());
+            v.sync_tree_and_diff(window, cx);
+            assert_eq!(
+                v.pending_diff_restore_anchor,
+                Some(anchor_in_unchanged.clone())
+            );
+            assert!(
+                matches!(
+                    v.diff_state.read(cx).top_visible_anchor(),
+                    Some(DiffTopAnchor {
+                        anchor: DiffRowAnchor::Line(ref pos),
+                        ..
+                    }) if pos.path().as_ref() == "src/module_12.rs" && pos.line() == 25
+                ),
+                "Full context must show src/module_12.rs line 25 unfolded"
+            );
+            v.toggle_full_context(cx);
+            assert!(v.pending_diff_restore_anchor.is_none());
+            assert!(
+                matches!(
+                    v.diff_state.read(cx).top_visible_anchor(),
+                    Some(DiffTopAnchor {
+                        anchor: DiffRowAnchor::Fold { ref first_line },
+                        ..
+                    }) if first_line.path().as_ref() == "src/module_12.rs"
+                ),
+                "switching to Hunks must fold unchanged block in src/module_12.rs"
+            );
+        });
+    });
+    let _ = tail_tx.send(());
+    pump_until(visual_cx, "held 103 loaded for #988", || {
+        visual_cx.read_entity(&detail_entity, |v, _| v.file_load_tasks.is_empty())
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        detail_entity.update(cx, |v, cx| {
+            assert!(v.pending_diff_restore_anchor.is_none());
+            let top = v.diff_state.read(cx).top_visible_anchor();
+            assert_ne!(
+                top,
+                Some(anchor_in_unchanged.clone()),
+                "late Stream response must not restore unfolded line 25 after selecting Hunks"
+            );
+            let mut still_folded = false;
+            v.diff_state.update(cx, |s, cx| {
+                assert!(s.restore_top_anchor(&anchor_in_unchanged, false, cx));
+                still_folded = matches!(
+                    s.top_visible_anchor(),
+                    Some(DiffTopAnchor {
+                        anchor: DiffRowAnchor::Fold { ref first_line },
+                        ..
+                    }) if first_line.path().as_ref() == "src/module_12.rs"
+                );
+            });
+            assert!(
+                still_folded,
+                "late Stream response must keep unchanged block in src/module_12.rs folded"
+            );
+        });
+    });
+
+    // #1004: Switching from Hunks to Full while the target file is still loading preserves the
+    // pending restore anchor so it restores once the file arrives.
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        if let Some(f) = guard.files_by_id.get_mut(&113) {
+            f.before_content = (1..=80)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            f.after_content = (1..=80)
+                .map(|n| {
+                    if n == 1 {
+                        "line 1 modified".to_string()
+                    } else {
+                        format!("line {n}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+        }
+    }
+    let (full_tx, full_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 113,
+        gate: full_rx,
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.focused_mode = false;
+            v.show_full_context = false;
+            v.selected_file_path = Some("src/lib.rs".to_string());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    pump_until(visual_cx, "lib.rs loaded while 113 held for #1004", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.diff_state
+                .read(cx)
+                .files()
+                .iter()
+                .any(|f| f.path().as_ref() == "src/lib.rs")
+                && !v.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.pending_diff_restore_anchor = Some(anchor_in_unchanged.clone());
+            v.sync_tree_and_diff(window, cx);
+            assert_eq!(
+                v.pending_diff_restore_anchor,
+                Some(anchor_in_unchanged.clone())
+            );
+            v.toggle_full_context(cx);
+            assert!(v.show_full_context);
+            assert_eq!(
+                v.pending_diff_restore_anchor,
+                Some(anchor_in_unchanged.clone()),
+                "switching to Full while file is loading must preserve pending restore anchor"
+            );
+        });
+    });
+    let _ = full_tx.send(());
+    pump_until(visual_cx, "held 113 loaded for #1004", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.file_load_tasks.is_empty()
+                && v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/module_12.rs")
+        })
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert!(v.pending_diff_restore_anchor.is_none());
+        assert_eq!(
+            v.diff_state.read(cx).top_visible_anchor(),
+            Some(anchor_in_unchanged),
+            "pending anchor must restore on src/module_12.rs line 25 after switching to Full"
+        );
+    });
 }

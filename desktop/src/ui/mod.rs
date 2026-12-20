@@ -10,6 +10,7 @@ pub mod review;
 pub mod settings_view;
 pub mod shell;
 pub mod status_bar;
+pub mod tag_filter;
 pub mod titlebar;
 pub mod tutorial;
 
