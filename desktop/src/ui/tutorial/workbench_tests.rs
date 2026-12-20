@@ -3374,6 +3374,7 @@ async fn rev5_tutorial_pane_toggles_anchor_restore_disconnect_and_dialog_focus(
                             ),
                         ),
                         offset_in_item: px(0.),
+                        mode: crate::ui::code_diff::DiffMode::Unified,
                     },
                     true,
                     cx,
@@ -3409,6 +3410,7 @@ async fn rev5_tutorial_pane_toggles_anchor_restore_disconnect_and_dialog_focus(
             let anchor = crate::ui::code_diff::DiffTopAnchor {
                 anchor: crate::ui::code_diff::DiffRowAnchor::Line(pos.clone()),
                 offset_in_item: px(0.),
+                mode: crate::ui::code_diff::DiffMode::Unified,
             };
             tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos));
             tut.disconnect_for_connection(cx);
@@ -3596,6 +3598,7 @@ async fn rev6_tutorial_inbox_badges_pending_clears_reset_priority_and_hidden_dra
             let anchor = DiffTopAnchor {
                 anchor: DiffRowAnchor::Line(pos.clone()),
                 offset_in_item: px(0.),
+                mode: crate::ui::code_diff::DiffMode::Unified,
             };
 
             tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos.clone()));
@@ -3967,6 +3970,7 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
                 Some(TutorialDiffCheckpointTarget::TopAnchor(DiffTopAnchor {
                     anchor: DiffRowAnchor::Line(pos.clone()),
                     offset_in_item: px(0.),
+                    mode: crate::ui::code_diff::DiffMode::Unified,
                 }));
             tut.sync_step_views(window, cx);
             assert!(tut.pending_diff_target.is_none());

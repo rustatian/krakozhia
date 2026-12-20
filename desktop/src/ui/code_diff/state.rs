@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::hash::{Hash as _, Hasher as _};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
@@ -153,6 +154,7 @@ pub struct DiffState {
     focus_handle: FocusHandle,
     annotation_tracking: RefCell<AnnotationTracking>,
     unified_marker_cache: Cell<UnifiedMarkerCache>,
+    user_scroll_generation: Rc<Cell<u64>>,
 }
 
 impl Focusable for DiffState {
@@ -165,6 +167,12 @@ impl DiffState {
     /// Creates a new `DiffState` in Unified mode with `Some(3)` default context lines.
     pub fn new(files: Vec<DiffDocument>, cx: &mut Context<Self>) -> Self {
         let files_doc_hash = hash_file_doc_ids(&files);
+        let user_scroll_generation: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+        let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
+        let scroll_gen_for_handler = Rc::clone(&user_scroll_generation);
+        list_state.set_scroll_handler(move |_, _, _| {
+            scroll_gen_for_handler.set(scroll_gen_for_handler.get().wrapping_add(1));
+        });
         let mut state = Self {
             files,
             files_doc_hash,
@@ -184,17 +192,32 @@ impl DiffState {
             resizing_split: None,
             active_change_row: None,
             hinted_width: None,
-            list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
+            list_state,
             horizontal_scroll: ScrollHandle::new(),
             left_scroll: ScrollHandle::new(),
             right_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             annotation_tracking: RefCell::new(AnnotationTracking::default()),
             unified_marker_cache: Cell::new(UnifiedMarkerCache::default()),
+            user_scroll_generation,
         };
         state.rebuild_rows(true);
         state.prefetch_initial_highlights(cx);
         state
+    }
+
+    /// Monotonic counter incremented on user vertical scroll, scrollbar, collapse, or fold actions.
+    pub fn user_scroll_generation(&self) -> u64 {
+        self.user_scroll_generation.get()
+    }
+
+    pub(super) fn user_scroll_generation_cell(&self) -> Rc<Cell<u64>> {
+        Rc::clone(&self.user_scroll_generation)
+    }
+
+    fn bump_user_scroll_generation(&self) {
+        self.user_scroll_generation
+            .set(self.user_scroll_generation.get().wrapping_add(1));
     }
 
     pub fn files(&self) -> &[DiffDocument] {
@@ -256,11 +279,7 @@ impl DiffState {
         self.left_scroll.set_offset(point(px(0.), px(0.)));
         self.right_scroll.set_offset(point(px(0.), px(0.)));
         self.rebuild_rows(true);
-        if let Some(mut a) = anchor {
-            // Split pairs deleted/original annotations with modified lines, so reset row pixel offset on mode switch.
-            if matches!(a.anchor, DiffRowAnchor::Line(_)) {
-                a.offset_in_item = px(0.);
-            }
+        if let Some(a) = anchor {
             self.apply_top_anchor(&a, false);
         }
         cx.notify();
@@ -309,7 +328,11 @@ impl DiffState {
                 .files
                 .iter()
                 .find(|d| d.path() == path)
-                .is_some_and(|d| d.segments().get(*segment_ix).is_some()),
+                .is_some_and(|d| {
+                    d.segments()
+                        .get(*segment_ix)
+                        .is_some_and(|s| s.header.is_some())
+                }),
             DiffRowAnchor::Fold { first_line } | DiffRowAnchor::Line(first_line) => {
                 self.has_line(first_line)
             }
@@ -370,6 +393,7 @@ impl DiffState {
         Some(DiffTopAnchor {
             anchor,
             offset_in_item: scroll_top.offset_in_item,
+            mode: self.mode,
         })
     }
 
@@ -439,7 +463,7 @@ impl DiffState {
                 else {
                     return false;
                 };
-                if !self.has_line(first_line) {
+                if !self.files[file_ix].has_line(first_line) {
                     return false;
                 }
                 if expand_if_hidden && self.collapsed_files.remove(first_line.path()) {
@@ -477,9 +501,15 @@ impl DiffState {
                     return false;
                 };
                 if let Some(row_ix) = self.find_row_for_position(pos) {
+                    // Split pairs deleted/original annotations with modified lines, so reset row pixel offset when modes differ.
+                    let offset_in_item = if anchor.mode == self.mode {
+                        anchor.offset_in_item
+                    } else {
+                        px(0.)
+                    };
                     self.list_state.scroll_to(ListOffset {
                         item_ix: row_ix,
-                        offset_in_item: anchor.offset_in_item,
+                        offset_in_item,
                     });
                     true
                 } else if !expand_if_hidden
@@ -757,11 +787,13 @@ impl DiffState {
             self.collapsed_files.insert(path);
         }
         self.splice_file_body(file_ix);
+        self.bump_user_scroll_generation();
         cx.notify();
     }
 
     pub(super) fn expand_fold(&mut self, key: FoldKey, cx: &mut Context<Self>) {
         if self.expand_fold_internal(key) {
+            self.bump_user_scroll_generation();
             cx.notify();
         }
     }
@@ -1532,6 +1564,7 @@ mod tests {
                         2,
                     )),
                     offset_in_item: px(0.),
+                    mode: DiffMode::Unified,
                 },
                 true,
                 cx,
@@ -1595,6 +1628,7 @@ mod tests {
                         3,
                     )),
                     offset_in_item: px(12.),
+                    mode: DiffMode::Split,
                 },
                 true,
                 cx,
@@ -1689,12 +1723,14 @@ mod tests {
                     segment_ix: 99,
                 },
                 offset_in_item: px(0.),
+                mode: DiffMode::Unified,
             };
             let stale_fold = DiffTopAnchor {
                 anchor: DiffRowAnchor::Fold {
                     first_line: DiffLinePosition::new("src/folded.rs", DiffSide::Modified, 9999),
                 },
                 offset_in_item: px(0.),
+                mode: DiffMode::Unified,
             };
             assert!(!s.restore_top_anchor(&stale_hunk, true, cx));
             assert!(!s.restore_top_anchor(&stale_fold, true, cx));
@@ -1733,6 +1769,7 @@ mod tests {
                     path: "src/multi.rs".into(),
                 },
                 offset_in_item: px(0.),
+                mode: DiffMode::Unified,
             };
             assert!(s.restore_top_anchor(&header_anchor, true, cx));
             assert_eq!(s.active_change_row, None);
@@ -1753,6 +1790,83 @@ mod tests {
             );
             s.set_mode(DiffMode::Unified, cx);
             assert_eq!(s.scroll_top().offset_in_item, px(0.));
+        });
+    }
+
+    #[gpui::test]
+    async fn headerless_hunk_anchor_cross_mode_offset_and_scroll_gen(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let doc = thirty_line_doc("src/snap.rs");
+        let state = cx.new(|cx| DiffState::new(vec![doc.clone()], cx));
+        state.update(cx, |s, cx| {
+            // #947: Snapshot segment 0 has header == None; has_anchor and restore_top_anchor agree.
+            let headerless = DiffRowAnchor::HunkHeader {
+                path: "src/snap.rs".into(),
+                segment_ix: 0,
+            };
+            assert!(!s.has_anchor(&headerless));
+            assert!(!s.restore_top_anchor(
+                &DiffTopAnchor {
+                    anchor: headerless,
+                    offset_in_item: px(0.),
+                    mode: DiffMode::Unified,
+                },
+                true,
+                cx,
+            ));
+
+            // #959: Line anchor captured in Split resets offset in Unified, keeps it in Split.
+            let split_anchor = DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/snap.rs",
+                    DiffSide::Modified,
+                    3,
+                )),
+                offset_in_item: px(150.),
+                mode: DiffMode::Split,
+            };
+            assert!(s.restore_top_anchor(&split_anchor, true, cx));
+            assert_eq!(s.scroll_top().offset_in_item, px(0.));
+
+            s.set_mode(DiffMode::Split, cx);
+            assert!(s.restore_top_anchor(&split_anchor, true, cx));
+            assert_eq!(s.scroll_top().offset_in_item, px(150.));
+
+            // Programmatic updates do not bump user_scroll_generation; user toggles do.
+            let gen0 = s.user_scroll_generation();
+            s.restore_scroll_top(
+                ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(4.),
+                },
+                cx,
+            );
+            s.set_files(vec![doc], cx);
+            assert_eq!(s.user_scroll_generation(), gen0);
+
+            let fold_key = s
+                .rows()
+                .iter()
+                .find_map(|r| match *r {
+                    DisplayRow::Fold {
+                        file_ix,
+                        segment_ix,
+                        start_line_ix,
+                        ..
+                    } => Some(FoldKey {
+                        doc_id: s.files()[file_ix].doc_id(),
+                        segment_ix,
+                        start_line_ix,
+                    }),
+                    _ => None,
+                })
+                .expect("fold row");
+            s.expand_fold(fold_key, cx);
+            assert_eq!(s.user_scroll_generation(), gen0 + 1);
+            s.toggle_file_collapsed(0, cx);
+            assert_eq!(s.user_scroll_generation(), gen0 + 2);
         });
     }
 }

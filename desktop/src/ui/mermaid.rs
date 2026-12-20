@@ -10,7 +10,7 @@ use gpui_component::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, m
 use gpui_component::{ActiveTheme as _, ThemeMode};
 use merman::svg::{RenderError as SvgRenderError, SvgPipeline};
 use merman::theme::{Appearance, ThemeCompiler, ThemeSelection};
-use merman::{DrawList, MermaidConfig, OperationControl, RenderError, Renderer};
+use merman::{MermaidConfig, OperationControl, RenderError, Renderer};
 
 use crate::state::BoundedLru;
 use crate::theme::{MONO_FONT, ThemePalette};
@@ -103,13 +103,13 @@ struct MermaidCacheKey {
 
 #[derive(Clone)]
 enum CachedMermaidBlock {
-    DrawList(Arc<DrawList>),
+    DrawList(Arc<mermaid_draw::PreparedDrawList>),
     SvgImage(Arc<RenderImage>),
     Failed(SharedString),
 }
 
 enum MermaidRenderOutput {
-    DrawList(Arc<DrawList>),
+    DrawList(Arc<mermaid_draw::PreparedDrawList>),
     Svg(String),
 }
 
@@ -218,7 +218,9 @@ fn render_mermaid_output(source: &str, mode: ThemeMode) -> Result<MermaidRenderO
         Ok(draw_list) if mermaid_draw::draw_list_requires_svg_fallback(&draw_list) => {
             render_mermaid_svg(source, mode).map(MermaidRenderOutput::Svg)
         }
-        Ok(draw_list) => Ok(MermaidRenderOutput::DrawList(Arc::new(draw_list))),
+        Ok(draw_list) => Ok(MermaidRenderOutput::DrawList(Arc::new(
+            mermaid_draw::PreparedDrawList::new(draw_list),
+        ))),
         Err(RenderError::Svg(SvgRenderError::UnsupportedSvgOutputProfile { .. })) => {
             render_mermaid_svg(source, mode).map(MermaidRenderOutput::Svg)
         }
@@ -379,7 +381,7 @@ impl MermaidMarkdownPlugin {
 
         match lookup {
             CacheLookup::Hit(CachedMermaidBlock::DrawList(draw_list)) => {
-                let sz = mermaid_draw::draw_list_size(&draw_list);
+                let sz = draw_list.size();
                 let paint_list = Arc::clone(&draw_list);
                 let diagram_canvas = canvas(
                     |_, _, _| (),
@@ -732,7 +734,9 @@ mod tests {
         let seq = "sequenceDiagram\n  A->>B: Ping";
         let seq_list = match render_mermaid_output(seq, ThemeMode::Dark) {
             Ok(MermaidRenderOutput::DrawList(list)) => {
-                assert!(!mermaid_draw::draw_list_requires_svg_fallback(&list));
+                assert!(!mermaid_draw::draw_list_requires_svg_fallback(
+                    list.draw_list()
+                ));
                 list
             }
             Ok(MermaidRenderOutput::Svg(_)) => {
@@ -743,7 +747,7 @@ mod tests {
 
         let s = std::f64::consts::FRAC_1_SQRT_2;
         let mut rotated_json =
-            serde_json::to_value(seq_list.as_ref()).expect("serialize sequence DrawList");
+            serde_json::to_value(seq_list.draw_list()).expect("serialize sequence DrawList");
         let groups = rotated_json["groups"].as_array_mut().expect("groups array");
         let path_item = groups
             .iter_mut()
@@ -761,6 +765,50 @@ mod tests {
             mermaid_draw::draw_list_requires_svg_fallback(&rotated),
             "rotated TransformedRect clip must trigger SVG fallback"
         );
+    }
+
+    #[test]
+    fn zero_width_stroke_renders_natively_and_preserves_fill() {
+        let zero_src = "flowchart LR\n  A[Box]\n  style A stroke-width:0px";
+        let pos_src = "flowchart LR\n  A[Box]\n  style A stroke-width:2px";
+        let zero_list = match render_mermaid_output(zero_src, ThemeMode::Dark) {
+            Ok(MermaidRenderOutput::DrawList(list)) => list,
+            Ok(MermaidRenderOutput::Svg(_)) => panic!("expected native DrawList for zero stroke"),
+            Err(err) => panic!("zero stroke render failed: {err}"),
+        };
+        let pos_list = match render_mermaid_output(pos_src, ThemeMode::Dark) {
+            Ok(MermaidRenderOutput::DrawList(list)) => list,
+            Ok(MermaidRenderOutput::Svg(_)) => {
+                panic!("expected native DrawList for positive stroke")
+            }
+            Err(err) => panic!("positive stroke render failed: {err}"),
+        };
+        let zero_has_zero_stroke_with_fill = zero_list.draw_list().groups().iter().any(|g| {
+            g.items.iter().any(|item| match item {
+                merman::draw_list::DrawItem::Rect { paint, .. }
+                | merman::draw_list::DrawItem::Polygon { paint, .. } => {
+                    paint.fill.is_some() && paint.stroke.is_some_and(|s| s.width == 0.0)
+                }
+                merman::draw_list::DrawItem::Path(path) => {
+                    path.paint.fill.is_some() && path.paint.stroke.is_some_and(|s| s.width == 0.0)
+                }
+                _ => false,
+            })
+        });
+        let pos_has_positive_stroke = pos_list.draw_list().groups().iter().any(|g| {
+            g.items.iter().any(|item| match item {
+                merman::draw_list::DrawItem::Rect { paint, .. }
+                | merman::draw_list::DrawItem::Polygon { paint, .. } => {
+                    paint.stroke.is_some_and(|s| s.width > 0.0)
+                }
+                merman::draw_list::DrawItem::Path(path) => {
+                    path.paint.stroke.is_some_and(|s| s.width > 0.0)
+                }
+                _ => false,
+            })
+        });
+        assert!(zero_has_zero_stroke_with_fill);
+        assert!(pos_has_positive_stroke);
     }
 
     #[gpui::test]

@@ -103,11 +103,12 @@ pub enum DiffRowAnchor {
     Line(DiffLinePosition),
 }
 
-/// Pairs a topmost diff row identity with its own vertical pixel offset.
+/// Pairs a topmost diff row identity with its own vertical pixel offset and capture mode.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffTopAnchor {
     pub anchor: DiffRowAnchor,
     pub offset_in_item: Pixels,
+    pub mode: DiffMode,
 }
 
 /// Inclusive 1-based line range within a file (may span sides when created programmatically).

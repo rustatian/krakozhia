@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
 use std::rc::Rc;
@@ -8,12 +8,12 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Axis, Bounds, ClipboardItem, Element, ElementId, Entity, FocusHandle,
     Focusable as _, GlobalElementId, Hsla, InspectorElementId, InteractiveElement as _,
-    IntoElement, LayoutId, ListState, ParentElement as _, Pixels, Refineable as _, RenderOnce,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled,
-    StyledText, Window, div, fill, list, point, px, relative, size,
+    IntoElement, LayoutId, ListState, ParentElement as _, Pixels, Point, Refineable as _,
+    RenderOnce, ScrollHandle, SharedString, Size, StatefulInteractiveElement as _, StyleRefinement,
+    Styled, StyledText, Window, div, fill, list, point, px, relative, size,
 };
 use gpui_component::input::Copy as CopyAction;
-use gpui_component::scroll::{ScrollableMask, Scrollbar, ScrollbarMode};
+use gpui_component::scroll::{ScrollableMask, Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Icon, ThemeMode, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -34,6 +34,40 @@ use super::state::{
     DiffState, DisplayRow, FoldKey, LINE_HEIGHT_PX, SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MIN,
     SplitTextWidths,
 };
+
+#[derive(Clone)]
+struct DiffVerticalScrollbarHandle {
+    list_state: ListState,
+    user_scroll_generation: Rc<Cell<u64>>,
+}
+
+impl ScrollbarHandle for DiffVerticalScrollbarHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list_state.viewport_bounds()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        self.list_state.scroll_px_offset_for_scrollbar()
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.user_scroll_generation
+            .set(self.user_scroll_generation.get().wrapping_add(1));
+        self.list_state.set_offset_from_scrollbar(offset);
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        self.list_state.viewport_bounds().size + self.list_state.max_offset_for_scrollbar().into()
+    }
+
+    fn start_drag(&self) {
+        self.list_state.scrollbar_drag_started();
+    }
+
+    fn end_drag(&self) {
+        self.list_state.scrollbar_drag_ended();
+    }
+}
 
 /// Key context attached to the `Diff` root container for `Cmd+C` line-selection copy.
 pub const CODE_DIFF_CONTEXT: &str = "CodeDiff";
@@ -528,7 +562,10 @@ impl RenderOnce for Diff {
         let horizontal = snapshot.horizontal_scroll.clone();
         let left_scroll = snapshot.left_scroll.clone();
         let right_scroll = snapshot.right_scroll.clone();
-        let vertical_list = snapshot.list_state.clone();
+        let vertical_list = DiffVerticalScrollbarHandle {
+            list_state: snapshot.list_state.clone(),
+            user_scroll_generation: self.state.read(cx).user_scroll_generation_cell(),
+        };
         let entity_uid = self.state.entity_id().as_u64();
         let soft_wrap = self.soft_wrap;
         let is_split = snapshot.mode == DiffMode::Split;
@@ -2872,6 +2909,7 @@ mod tests {
                             200,
                         )),
                         offset_in_item: px(0.),
+                        mode: DiffMode::Unified,
                     },
                     true,
                     cx,
@@ -3447,5 +3485,74 @@ mod tests {
             "final fold row must include 16px bottom clearance (26 + 16 = 42), got {:?}",
             bounds.size.height
         );
+    }
+
+    #[gpui::test]
+    async fn wheel_scroll_and_scrollbar_set_offset_bump_user_scroll_generation(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let mut content = String::new();
+        for i in 1..=80 {
+            content.push_str(&format!("line {i}\n"));
+        }
+        let doc = DiffDocument::from_snapshots(
+            "src/scroll.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            &content,
+            &content,
+        );
+        let diff_state_slot: Rc<RefCell<Option<Entity<DiffState>>>> = Rc::new(RefCell::new(None));
+        let slot_for_view = Rc::clone(&diff_state_slot);
+        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
+            let diff_state = cx.new(|cx| DiffState::new(vec![doc], cx));
+            *slot_for_view.borrow_mut() = Some(diff_state.clone());
+            let probe = cx.new(|_| HoverProbeView { diff_state });
+            Root::new(probe, window, cx)
+        });
+        visual_cx.simulate_resize(size(px(800.), px(400.)));
+        draw_frames(visual_cx, 4);
+
+        let diff_state = diff_state_slot
+            .borrow()
+            .clone()
+            .expect("diff state initialized");
+        let (list_state, gen_cell, gen0) = visual_cx.update(|_, cx| {
+            let s = diff_state.read(cx);
+            (
+                s.list_state(),
+                s.user_scroll_generation_cell(),
+                s.user_scroll_generation(),
+            )
+        });
+        visual_cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                    position: point(px(200.), px(200.)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-88.))),
+                    modifiers: gpui::Modifiers::none(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: gpui::ScrollSource::default(),
+                }),
+                cx,
+            );
+        });
+        let after_wheel = visual_cx.read_entity(&diff_state, |s, _| s.user_scroll_generation());
+        assert!(
+            after_wheel > gen0,
+            "vertical wheel scroll must bump user_scroll_generation (before={gen0}, after={after_wheel})"
+        );
+
+        let handle = DiffVerticalScrollbarHandle {
+            list_state,
+            user_scroll_generation: gen_cell,
+        };
+        handle.set_offset(point(px(0.), px(-160.)));
+        let after_sb = visual_cx.read_entity(&diff_state, |s, _| s.user_scroll_generation());
+        assert_eq!(after_sb, after_wheel + 1);
     }
 }

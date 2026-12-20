@@ -7044,6 +7044,7 @@ async fn rev5_review_anchor_restore_dialog_focus_drag_release_and_inbox_title(
                     42,
                 )),
                 offset_in_item: px(0.),
+                mode: crate::ui::code_diff::DiffMode::Unified,
             });
             view.pending_diff_scroll_top = Some(gpui::ListOffset {
                 item_ix: 1,
@@ -7423,6 +7424,7 @@ async fn rev6_review_reselect_failed_switch_hidden_drag_scroll_reset_focus_filte
                             20,
                         )),
                         offset_in_item: px(0.),
+                        mode: crate::ui::code_diff::DiffMode::Unified,
                     },
                     true,
                     cx,
@@ -7733,6 +7735,7 @@ async fn rev7_review_badge_no_shrink_disconnect_scroll_reset_and_hunk_nav_clears
                     12,
                 )),
                 offset_in_item: px(0.),
+                mode: DiffMode::Unified,
             });
             v.pending_diff_scroll_top = Some(gpui::ListOffset {
                 item_ix: 5,
@@ -7812,6 +7815,7 @@ async fn rev7_review_badge_no_shrink_disconnect_scroll_reset_and_hunk_nav_clears
                     1,
                 )),
                 offset_in_item: px(4.),
+                mode: DiffMode::Unified,
             };
             v.pending_diff_restore_anchor = Some(target.clone());
             v.sync_tree_and_diff(window, cx);
@@ -7826,6 +7830,7 @@ async fn rev7_review_badge_no_shrink_disconnect_scroll_reset_and_hunk_nav_clears
                     10,
                 )),
                 offset_in_item: px(0.),
+                mode: DiffMode::Unified,
             });
             v.sync_tree_and_diff(window, cx);
             assert!(v.pending_diff_restore_anchor.is_some());
