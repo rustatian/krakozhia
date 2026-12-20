@@ -1975,7 +1975,8 @@ fn tutorial_workbench_step_lazy_lru_modes_build_mode_visuals_and_completion(
                 1,
                 cx,
             );
-            tut.toggle_checks_drawer(window.viewport_size().width, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.toggle_checks_drawer(window, cx);
             tut.toggle_step_completed(1, true, window, cx);
         });
     });
@@ -3057,6 +3058,64 @@ async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
         (final_rail - initial_rail).abs() <= 1.5,
         "rail must drag back to {initial_rail} without ratcheting, got {final_rail}"
     );
+    // #816: Dragging CurriculumRail must not mutate stored files_pane_width.
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(tut.files_pane_width, TUTORIAL_FILES_PANE_MAX_W);
+    });
+
+    // #787: Dragging FilesPane preserves curriculum_rail_width, and non-dragging move clears drag without overwriting.
+    let (rail_after_first, files_w) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail"),
+            layout.files_pane.expect("files"),
+        )
+    });
+    let rail_before_files_drag =
+        visual_cx.read_entity(&tut_entity, |tut, _| tut.curriculum_rail_width);
+    let files_handle_x = px(Metrics::SIDEBAR_W + rail_after_first + files_w);
+    visual_cx.simulate_mouse_down(
+        point(files_handle_x, drag_y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_move(
+        point(files_handle_x + px(40.), drag_y),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        point(files_handle_x + px(40.), drag_y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert_eq!(
+            tut.curriculum_rail_width, rail_before_files_drag,
+            "dragging FilesPane must not mutate stored curriculum_rail_width"
+        );
+    });
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.files_pane_width = TUTORIAL_FILES_PANE_MAX_W;
+            tut.resizing_pane = Some(super::detail::TutorialPaneResize {
+                target: super::detail::TutorialResizeTarget::FilesPane,
+                drag: crate::ui::kit::PaneResizeDrag {
+                    start_x: px(400.),
+                    start_width: 220.0,
+                },
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::none());
+    draw_frames(visual_cx, 1);
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.resizing_pane.is_none());
+        assert_eq!(tut.files_pane_width, TUTORIAL_FILES_PANE_MAX_W);
+    });
 
     // #731: After switching steps, empty filtered_paths must still update tree_state and last_tree_paths.
     visual_cx.update(|window, cx| {
@@ -3066,6 +3125,9 @@ async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
             });
             tut.select_step(2, window, cx);
             assert_eq!(tut.last_tree_paths.as_deref(), Some(&[][..]));
+            let tree = tut.tree_state.read(cx);
+            assert!(tree.entry(0).is_none());
+            assert!(tree.selected_item().is_none());
         });
     });
 
@@ -3153,5 +3215,179 @@ async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
             assert!(tut.last_tree_paths.is_none());
             assert!(tut.pending_diff_scroll_top.is_none());
         });
+    });
+}
+
+#[gpui::test]
+async fn rev5_tutorial_pane_toggles_anchor_restore_disconnect_and_dialog_focus(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Focusable as _, px, size};
+
+    use super::detail::min_required_pane_budget;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    // #788 / #815: At 900px with sidebar open, toggling files_pane closes curriculum_rail to fit budget.
+    visual_cx.simulate_resize(size(px(900.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_open = true;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = false;
+            let layout = tut.effective_pane_layout(window);
+            assert!(layout.files_pane.is_none());
+            assert!(layout.curriculum_rail.is_some());
+            tut.toggle_files_pane(window, cx);
+            let layout_after = tut.effective_pane_layout(window);
+            assert!(layout_after.files_pane.is_some());
+            assert!(layout_after.curriculum_rail.is_none());
+        });
+    });
+    assert!(min_required_pane_budget(true, true, false) > 690.0);
+
+    // #810: History checkpoint restores exact DiffLinePosition across fold expansion.
+    visual_cx.simulate_resize(size(px(1200.), px(720.)));
+    let before_lines: Vec<String> = (1..=40).map(|i| format!("let line_{i} = {i};")).collect();
+    let mut after_lines = before_lines.clone();
+    after_lines[0] = "let line_1 = 999;".to_string();
+    after_lines[39] = "let line_40 = 888;".to_string();
+    let long_file = crate::api::TutorialFile {
+        id: 1001,
+        tutorial_id: "tut_1".to_string(),
+        step_index: 1,
+        path: "src/tut.rs".to_string(),
+        change_type: crate::pb::FileChangeType::Modified,
+        language: "rust".to_string(),
+        added_lines: 2,
+        deleted_lines: 2,
+        before_content: before_lines.join("\n") + "\n",
+        after_content: after_lines.join("\n") + "\n",
+        unified_diff: String::new(),
+    };
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.step_files_cache.insert(
+                StepFileCacheKey {
+                    tutorial_id: "tut_1".to_string(),
+                    step_index: 1,
+                },
+                vec![long_file],
+            );
+            tut.selected_file_path = Some("src/tut.rs".to_string());
+            tut.last_diff_signature = None;
+            tut.show_full_context = false;
+            tut.sync_step_views(window, cx);
+            tut.diff_state.update(cx, |diff, cx| {
+                diff.scroll_to_line_exact(
+                    crate::ui::code_diff::DiffLinePosition::new(
+                        "src/tut.rs",
+                        DiffSide::Modified,
+                        40,
+                    ),
+                    px(0.),
+                    cx,
+                );
+            });
+            tut.select_step(2, window, cx);
+            tut.show_full_context = true;
+            assert!(tut.go_back(window, cx));
+            let restored = tut
+                .diff_state
+                .read(cx)
+                .top_visible_any_line()
+                .expect("restored anchor");
+            assert_eq!(restored.line(), 40);
+        });
+    });
+
+    // #802: disconnect_for_connection and reset_for_connection clear pending scroll anchors.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            let pos =
+                crate::ui::code_diff::DiffLinePosition::new("src/tut.rs", DiffSide::Modified, 5);
+            tut.pending_scroll_line = Some(pos.clone());
+            tut.pending_diff_restore_line = Some(pos.clone());
+            tut.disconnect_for_connection(cx);
+            assert!(tut.pending_scroll_line.is_none());
+            assert!(tut.pending_diff_restore_line.is_none());
+
+            tut.pending_scroll_line = Some(pos.clone());
+            tut.pending_diff_restore_line = Some(pos);
+            tut.reset_for_connection(false, false, window, cx);
+            assert!(tut.pending_scroll_line.is_none());
+            assert!(tut.pending_diff_restore_line.is_none());
+        });
+    });
+
+    // #814: Confirming cross-step history dialog restores focus to TutorialDetailView.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.reset_for_connection(true, false, window, cx);
+        });
+    });
+    pump_until(visual_cx, "tut_1 reloaded for #814", || {
+        visual_cx.read_entity(&tut_entity, |tut, _| tut.detail.is_some())
+    });
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.select_step(2, window, cx);
+            let range = DiffLineRange::new(
+                gpui::SharedString::from("src/step2.rs"),
+                DiffSide::Modified,
+                1,
+                1,
+            );
+            tut.open_inline_composer(2, &range, "sec".to_string(), 1, 2, window, cx);
+            tut.inline_composer
+                .as_ref()
+                .expect("inline composer")
+                .input
+                .update(cx, |ta, cx| ta.set_value("unsent tut draft", window, cx));
+            assert!(tut.go_back(window, cx));
+            assert!(window.has_active_dialog(cx));
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        window.dispatch_action(
+            Box::new(gpui_component::dialog::Confirm { secondary: false }),
+            cx,
+        );
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let focused = tut_entity.read(cx).focus_handle(cx).is_focused(window);
+        assert!(
+            focused,
+            "confirming tutorial history dialog must restore focus to TutorialDetailView"
+        );
     });
 }

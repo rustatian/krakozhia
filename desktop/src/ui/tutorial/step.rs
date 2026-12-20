@@ -34,6 +34,7 @@ use crate::ui::review::badges::{file_change_style, now_unix_secs};
 use super::detail::{
     GuidedDiffKey, TUTORIAL_CHECKS_DRAWER_W, TUTORIAL_FILES_PANE_DEFAULT_W, TutorialDetailView,
     TutorialInlineComposerState, TutorialPaneResize, TutorialResizeTarget,
+    min_required_pane_budget,
 };
 use super::discussion::{
     CommentCardOptions, filter_visible_notes, lines_overlap, note_ids_rendered_in_sections,
@@ -611,25 +612,30 @@ impl TutorialDetailView {
                         ))
                     })
                     .when(self.code_mode != TutorialCodeMode::Guided, |el| {
+                        let pane_layout = self.effective_pane_layout(window);
+                        let drawer_visible = pane_layout.show_checks_drawer;
+                        let can_open_drawer = min_required_pane_budget(false, false, true)
+                            <= self.content_pane_budget(window);
                         let view = view.clone();
                         el.child(action_button(
                             ActionButtonSpec {
                                 id: "tut-toggle-checks-drawer".into(),
                                 label: Some("Checks & Q&A".into()),
                                 icon: Some(IconName::PanelRight),
-                                variant: if self.checks_drawer_open {
+                                variant: if drawer_visible {
                                     ActionVariant::Secondary
                                 } else {
                                     ActionVariant::Ghost
                                 },
                                 size: ActionSize::Standard,
-                                disabled: false,
-                                tooltip: None,
+                                disabled: !drawer_visible && !can_open_drawer,
+                                tooltip: (!drawer_visible && !can_open_drawer)
+                                    .then_some("Window too narrow to show checks drawer".into()),
                                 palette,
                             },
                             move |window, cx| {
                                 view.update(cx, |this, cx| {
-                                    this.toggle_checks_drawer(window.viewport_size().width, cx);
+                                    this.toggle_checks_drawer(window, cx);
                                 });
                             },
                         ))
@@ -1740,35 +1746,45 @@ impl TutorialDetailView {
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.))
-                    .child(action_button(
-                        ActionButtonSpec {
-                            id: "tut-toggle-files-pane".into(),
-                            label: Some(
-                                if self.files_pane_open {
-                                    "Hide files"
+                    .child({
+                        let files_visible = pane_layout.files_pane.is_some();
+                        let can_open_files = min_required_pane_budget(false, true, false)
+                            <= self.content_pane_budget(window);
+                        action_button(
+                            ActionButtonSpec {
+                                id: "tut-toggle-files-pane".into(),
+                                label: Some(
+                                    if files_visible {
+                                        "Hide files"
+                                    } else {
+                                        "Files"
+                                    }
+                                    .into(),
+                                ),
+                                icon: Some(if files_visible {
+                                    IconName::PanelLeftClose
                                 } else {
-                                    "Files"
+                                    IconName::PanelLeftOpen
+                                }),
+                                variant: if files_visible {
+                                    ActionVariant::Secondary
+                                } else {
+                                    ActionVariant::Ghost
+                                },
+                                size: ActionSize::Standard,
+                                disabled: !files_visible && !can_open_files,
+                                tooltip: (!files_visible && !can_open_files)
+                                    .then_some("Window too narrow to show files pane".into()),
+                                palette,
+                            },
+                            {
+                                let view = view.clone();
+                                move |window, cx| {
+                                    view.update(cx, |this, cx| this.toggle_files_pane(window, cx));
                                 }
-                                .into(),
-                            ),
-                            icon: Some(if self.files_pane_open {
-                                IconName::PanelLeftClose
-                            } else {
-                                IconName::PanelLeftOpen
-                            }),
-                            variant: ActionVariant::Secondary,
-                            size: ActionSize::Standard,
-                            disabled: false,
-                            tooltip: None,
-                            palette,
-                        },
-                        {
-                            let view = view.clone();
-                            move |_, cx| {
-                                view.update(cx, |this, cx| this.toggle_files_pane(cx));
-                            }
-                        },
-                    ))
+                            },
+                        )
+                    })
                     .when(self.code_mode == TutorialCodeMode::Diff, |el| {
                         let view_mode = view.clone();
                         let view_ctx = view.clone();
@@ -2142,15 +2158,12 @@ impl TutorialDetailView {
                         view_files_start.update(cx, |this, cx| {
                             let layout = this.effective_pane_layout(window);
                             let effective_w = layout.files_pane.unwrap_or(this.files_pane_width);
-                            let peer_w =
-                                layout.curriculum_rail.unwrap_or(this.curriculum_rail_width);
                             this.resizing_pane = Some(TutorialPaneResize {
                                 target: TutorialResizeTarget::FilesPane,
                                 drag: PaneResizeDrag {
                                     start_x,
                                     start_width: effective_w,
                                 },
-                                peer_width_snapshot: peer_w,
                             });
                             cx.notify();
                         });

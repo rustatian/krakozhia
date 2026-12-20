@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
@@ -16,7 +16,7 @@ use crate::ui::kit::{
     neutral_badge, section_header, tone_badge,
 };
 
-use super::detail::TutorialDetailView;
+use super::detail::{TutorialDetailView, min_required_pane_budget};
 use super::discussion::open_question_counts_for_step;
 use super::{
     TutorialDetailEvent, TutorialSelection, format_short_sha, tutorial_status_style,
@@ -68,6 +68,7 @@ impl TutorialDetailView {
         &self,
         detail: &TutorialDetailData,
         palette: ThemePalette,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let tut = &detail.tutorial;
@@ -99,6 +100,10 @@ impl TutorialDetailView {
             tut.title.clone()
         };
 
+        let pane_layout = self.effective_pane_layout(window);
+        let rail_visible = pane_layout.curriculum_rail.is_some();
+        let can_open_rail = min_required_pane_budget(true, false, false)
+            <= self.content_pane_budget(window);
         let view = cx.entity();
         let top_row = h_flex()
             .w_full()
@@ -118,17 +123,23 @@ impl TutorialDetailView {
                         ActionButtonSpec {
                             id: "tut-toggle-curriculum".into(),
                             label: None,
-                            icon: Some(if self.curriculum_rail_open {
+                            icon: Some(if rail_visible {
                                 IconName::PanelLeftClose
                             } else {
                                 IconName::PanelLeftOpen
                             }),
-                            variant: ActionVariant::Secondary,
+                            variant: if rail_visible {
+                                ActionVariant::Secondary
+                            } else {
+                                ActionVariant::Ghost
+                            },
                             size: ActionSize::Row,
-                            disabled: false,
+                            disabled: !rail_visible && !can_open_rail,
                             tooltip: Some(
-                                if self.curriculum_rail_open {
+                                if rail_visible {
                                     "Hide curriculum"
+                                } else if !can_open_rail {
+                                    "Window too narrow to show curriculum rail"
                                 } else {
                                     "Show curriculum"
                                 }
@@ -138,14 +149,17 @@ impl TutorialDetailView {
                         },
                         {
                             let view = view.clone();
-                            move |_, cx| {
-                                view.update(cx, |this, cx| this.toggle_curriculum_rail(cx));
+                            move |window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.toggle_curriculum_rail(window, cx);
+                                });
                             }
                         },
                     ))
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_1()
+                            .min_w(px(120.))
                             .truncate()
                             .text_size(px(Metrics::TYPE_BODY))
                             .font_weight(gpui::FontWeight::SEMIBOLD)

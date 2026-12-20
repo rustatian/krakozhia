@@ -212,7 +212,7 @@ fn merge_tutorial_pages(
     merged.sort_by(|a, b| {
         Reverse(a.tutorial.updated_at.unwrap_or(i64::MIN))
             .cmp(&Reverse(b.tutorial.updated_at.unwrap_or(i64::MIN)))
-            .then_with(|| a.tutorial.id.cmp(&b.tutorial.id))
+            .then_with(|| Reverse(&a.tutorial.id).cmp(&Reverse(&b.tutorial.id)))
     });
     merged.truncate(INBOX_FETCH_LIMIT as usize);
     merged
@@ -1323,10 +1323,12 @@ mod tests {
             vec![
                 row("tut_old", 10, pb::TutorialStatus::Ready),
                 row("tut_dup", 20, pb::TutorialStatus::Ready),
+                row("tut_tie_a", 25, pb::TutorialStatus::Ready),
                 row("tut_failed", 50, pb::TutorialStatus::Failed),
             ],
             vec![
                 row("tut_dup", 20, pb::TutorialStatus::Ready),
+                row("tut_tie_b", 25, pb::TutorialStatus::Ready),
                 row("tut_new", 30, pb::TutorialStatus::Generating),
             ],
         ];
@@ -1335,12 +1337,25 @@ mod tests {
                 .into_iter()
                 .map(|r| r.tutorial.id)
                 .collect();
-        assert_eq!(active_ids, vec!["tut_new", "tut_dup", "tut_old"]);
+        assert_eq!(
+            active_ids,
+            vec!["tut_new", "tut_tie_b", "tut_tie_a", "tut_dup", "tut_old"]
+        );
 
         let all_ids: Vec<String> = merge_tutorial_pages(pages, TutorialStatusFilter::All)
             .into_iter()
             .map(|r| r.tutorial.id)
             .collect();
-        assert_eq!(all_ids, vec!["tut_failed", "tut_new", "tut_dup", "tut_old"]);
+        assert_eq!(
+            all_ids,
+            vec![
+                "tut_failed",
+                "tut_new",
+                "tut_tie_b",
+                "tut_tie_a",
+                "tut_dup",
+                "tut_old"
+            ]
+        );
     }
 }
