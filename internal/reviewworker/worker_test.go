@@ -1078,6 +1078,79 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 	})
 
+	t.Run("worker_stop_during_reset_session_skips_fresh_fallback", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		countFile := filepath.Join(tmpDir, "count")
+		fakeAgy := filepath.Join(tmpDir, "fake-agy-stale-reset")
+		script := "#!/bin/sh\n" +
+			"echo x >> \"" + countFile + "\"\n" +
+			"echo 'session stale-1 not found' >&2\n" +
+			"exit 1\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
+			t.Fatalf("write stale reset fake agy: %v", err)
+		}
+
+		stopCh := make(chan struct{})
+		var closeOnce sync.Once
+		var failCalls atomic.Int32
+		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+			getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+				return &pb.GetReviewAuditContextResponse{
+					ReviewDetail: &pb.ReviewAuditDetailPayload{
+						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+						Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 1},
+						Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
+					},
+				}, nil
+			},
+			updateRunStatus: func(_ context.Context, req *pb.UpdateReviewAuditRunStatusRequest) (*pb.UpdateReviewAuditRunStatusResponse, error) {
+				if strings.Contains(req.GetStageMessage(), "Previous session unavailable") {
+					closeOnce.Do(func() { close(stopCh) })
+				}
+				return &pb.UpdateReviewAuditRunStatusResponse{}, nil
+			},
+			failRun: func(_ context.Context, _ *pb.FailReviewAuditRunRequest) (*pb.FailReviewAuditRunResponse, error) {
+				failCalls.Add(1)
+				return &pb.FailReviewAuditRunResponse{}, nil
+			},
+		})
+
+		acts := &reviewWorkerActivities{
+			client:       apiClient,
+			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
+			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
+		}
+
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestActivityEnvironment()
+		env.RegisterActivityWithOptions(acts.RunReviewer, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewer})
+		env.SetWorkerStopChannel(stopCh)
+
+		_, err := env.ExecuteActivity(reviewwf.ActivityRunReviewer, reviewwf.ReviewerTaskInput{
+			AuditID:        "aud_stop_reset",
+			ReviewID:       "rev_1",
+			Revision:       1,
+			Mode:           reviewwf.AuditModeFull,
+			Reviewer:       reviewwf.ReviewerAgy,
+			PriorSessionID: "stale-1",
+		})
+		appErr, ok := errors.AsType[*temporal.ApplicationError](err)
+		if !ok || appErr.NonRetryable() || !strings.Contains(appErr.Message(), worker.ErrWorkerShutdown.Error()) {
+			t.Fatalf("expected retryable worker.ErrWorkerShutdown ApplicationError, got %v", err)
+		}
+		rawCount, readErr := os.ReadFile(countFile)
+		if readErr != nil {
+			t.Fatalf("read count file: %v", readErr)
+		}
+		if lines := strings.Count(string(rawCount), "\n"); lines != 1 {
+			t.Fatalf("fake agy invoked %d times, want 1 (no fresh fallback when stop arrives during ResetSession)", lines)
+		}
+		if failCalls.Load() != 0 {
+			t.Fatalf("failCalls = %d, want 0", failCalls.Load())
+		}
+	})
+
 	t.Run("explicit_activity_cancellation_aborts_cli_immediately", func(t *testing.T) {
 		t.Parallel()
 		tmpDir := t.TempDir()
@@ -1634,15 +1707,16 @@ func TestValidateConfig(t *testing.T) {
 	t.Parallel()
 
 	tmpDir := t.TempDir()
-	fakeBin := filepath.Join(tmpDir, "fake-cli")
-	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\n"), 0o700); err != nil {
-		t.Fatalf("write fake binary: %v", err)
+	fakeBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
 	}
 
 	cases := []struct {
 		name      string
 		cfg       *Config
 		wantErr   bool
+		wantErrIs error
 		wantQueue string
 		wantRevs  []string
 	}{
@@ -1675,6 +1749,16 @@ func TestValidateConfig(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "non_positive_concurrency_for_custom_reviewer_rejected",
+			cfg: &Config{
+				TemporalAddress:  "127.0.0.1:7233",
+				Reviewers:        []string{"claude"},
+				AgyConcurrency:   0,
+				CodexConcurrency: 1,
+			},
+			wantErr: true,
+		},
+		{
 			name: "default_workflow_task_queue_populated",
 			cfg: &Config{
 				TemporalAddress:  "127.0.0.1:7233",
@@ -1686,14 +1770,15 @@ func TestValidateConfig(t *testing.T) {
 			wantRevs:  []string{store.ReviewerCodex},
 		},
 		{
-			name: "unknown_reviewer_rejected",
+			name: "invalid_reviewer_name_rejected",
 			cfg: &Config{
 				TemporalAddress:  "127.0.0.1:7233",
-				Reviewers:        []string{"unknown-reviewer"},
+				Reviewers:        []string{"bad/reviewer"},
 				AgyConcurrency:   1,
 				CodexConcurrency: 1,
 			},
-			wantErr: true,
+			wantErr:   true,
+			wantErrIs: store.ErrInvalidInput,
 		},
 		{
 			name: "missing_executable_rejected",
@@ -1715,6 +1800,9 @@ func TestValidateConfig(t *testing.T) {
 				t.Fatalf("validateConfig err = %v, wantErr %v", err, tc.wantErr)
 			}
 			if tc.wantErr {
+				if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+					t.Fatalf("validateConfig err = %v, want errors.Is(%v)", err, tc.wantErrIs)
+				}
 				return
 			}
 			if tc.cfg.WorkflowTaskQueue != tc.wantQueue {
@@ -1845,4 +1933,50 @@ func TestRunWorkflowWorkerLoop(t *testing.T) {
 			t.Fatalf("backoff cancellation took %v, expected prompt exit", elapsed)
 		}
 	})
+}
+
+func TestActivityHeartbeaterSkipsPerEventHeartbeatDuringDrain(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu   sync.Mutex
+		seen []reviewwf.ReviewerHeartbeat
+	)
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestActivityEnvironment()
+	stopCh := make(chan struct{})
+	env.SetWorkerStopChannel(stopCh)
+	env.SetOnActivityHeartbeatListener(func(_ *activity.Info, details converter.EncodedValues) {
+		var hb reviewwf.ReviewerHeartbeat
+		if err := details.Get(&hb); err == nil {
+			mu.Lock()
+			seen = append(seen, hb)
+			mu.Unlock()
+		}
+	})
+	actFn := func(ctx context.Context) error {
+		hb := startActivityHeartbeater(ctx, nil, "rev_1", "aud_1", store.ReviewerAgy, "sess-1", "start")
+		defer hb.Close()
+		close(stopCh)
+		hb.Update(ctx, "sess-1", "step-1")
+		hb.Update(ctx, "sess-1", "step-2")
+		hb.Update(ctx, "sess-2", "step-3")
+		return nil
+	}
+	env.RegisterActivity(actFn)
+	if _, err := env.ExecuteActivity(actFn); err != nil {
+		t.Fatalf("ExecuteActivity: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("heartbeat count = %d (%+v), want 2 (initial + session change only)", len(seen), seen)
+	}
+	if seen[0].SessionID != "sess-1" || seen[0].Stage != "start" {
+		t.Fatalf("first heartbeat = %+v, want sess-1/start", seen[0])
+	}
+	if seen[1].SessionID != "sess-2" || seen[1].Stage != "step-3" {
+		t.Fatalf("second heartbeat = %+v, want sess-2/step-3", seen[1])
+	}
 }

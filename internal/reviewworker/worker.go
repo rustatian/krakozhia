@@ -103,6 +103,13 @@ type Config struct {
 	Stdout                io.Writer
 }
 
+func reviewerConcurrency(cfg *Config, reviewer string) int {
+	if reviewer == store.ReviewerCodex {
+		return cfg.CodexConcurrency
+	}
+	return cfg.AgyConcurrency
+}
+
 func validateConfig(cfg *Config) (map[string]string, error) {
 	if cfg == nil {
 		return nil, errors.New("worker config is required")
@@ -140,15 +147,8 @@ func validateConfig(cfg *Config) (map[string]string, error) {
 		if _, exists := resolvedBins[norm]; exists {
 			continue
 		}
-		switch norm {
-		case store.ReviewerAgy:
-			if cfg.AgyConcurrency <= 0 {
-				return nil, errors.New("agy concurrency must be positive")
-			}
-		case store.ReviewerCodex:
-			if cfg.CodexConcurrency <= 0 {
-				return nil, errors.New("codex concurrency must be positive")
-			}
+		if reviewerConcurrency(cfg, norm) <= 0 {
+			return nil, fmt.Errorf("%s concurrency must be positive", norm)
 		}
 		var rawBin string
 		switch norm {
@@ -241,36 +241,29 @@ func runWorkflowWorkerLoop(
 			return
 		}
 		w, fatalCh, err := startFn()
-		if err != nil {
-			if ctx.Err() != nil {
+		msg := "temporal review workflow worker start failed; retrying"
+		if err == nil {
+			startedAt := time.Now()
+			select {
+			case <-ctx.Done():
+				w.Stop()
 				return
+			case err = <-fatalCh:
+				w.Stop()
+				if time.Since(startedAt) >= workflowWorkerHealthyReset {
+					backoff = initialBackoff
+				}
+				msg = "temporal review workflow worker stopped with fatal error; retrying"
 			}
-			logger.Warn("temporal review workflow worker start failed; retrying", "task_queue", taskQueue, "backoff", backoff, "error", err)
-			if !waitForRetry(ctx, backoff) {
-				return
-			}
-			backoff = min(backoff*2, maxBackoff)
-			continue
 		}
-		startedAt := time.Now()
-		select {
-		case <-ctx.Done():
-			w.Stop()
+		if ctx.Err() != nil {
 			return
-		case fatalErr := <-fatalCh:
-			w.Stop()
-			if ctx.Err() != nil {
-				return
-			}
-			if time.Since(startedAt) >= workflowWorkerHealthyReset {
-				backoff = initialBackoff
-			}
-			logger.Warn("temporal review workflow worker stopped with fatal error; retrying", "task_queue", taskQueue, "backoff", backoff, "error", fatalErr)
-			if !waitForRetry(ctx, backoff) {
-				return
-			}
-			backoff = min(backoff*2, maxBackoff)
 		}
+		logger.Warn(msg, "task_queue", taskQueue, "backoff", backoff, "error", err)
+		if !waitForRetry(ctx, backoff) {
+			return
+		}
+		backoff = min(backoff*2, maxBackoff)
 	}
 }
 
@@ -314,10 +307,7 @@ func Run(ctx context.Context, apiClient *apiclient.Client, cfg *Config) error {
 		workers = append(workers, newWorkflowWorker(wfClient.Raw(), cfg.WorkflowTaskQueue, apiWorkflowCallbacks{client: apiClient}, nil))
 	}
 	for _, reviewer := range cfg.Reviewers {
-		conc := cfg.AgyConcurrency
-		if reviewer == store.ReviewerCodex {
-			conc = cfg.CodexConcurrency
-		}
+		conc := reviewerConcurrency(cfg, reviewer)
 		q := reviewwf.ReviewerTaskQueue(cfg.ReviewerQueuePrefix, reviewwf.Reviewer(reviewer))
 		rw := worker.New(wfClient.Raw(), q, worker.Options{
 			MaxConcurrentActivityExecutionSize: conc,
@@ -338,10 +328,16 @@ func Run(ctx context.Context, apiClient *apiclient.Client, cfg *Config) error {
 			cfg.TemporalAddress, cfg.TemporalNamespace, cfg.WorkflowTaskQueue, strings.Join(cfg.Reviewers, ","))
 	}
 
+	stopLogDone := make(chan struct{})
 	stopLog := context.AfterFunc(ctx, func() {
+		defer close(stopLogDone)
 		_, _ = fmt.Fprintf(cfg.Stdout, "review worker shutting down; draining in-flight activities (stop_timeout=%s)\n", reviewActivityWorkerStopTimeout)
 	})
-	defer stopLog()
+	defer func() {
+		if !stopLog() {
+			<-stopLogDone
+		}
+	}()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -443,6 +439,9 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		}
 		_ = os.Remove(outFile)
 		hb.ResetSession(ctx, "Previous session unavailable; starting fresh review session")
+		if isWorkerStopping(ctx) {
+			return reviewwf.ReviewerTaskResult{}, worker.ErrWorkerShutdown
+		}
 		cliRes, runErr = runReviewerCLI(ctx, &reviewerRunOptions{
 			Reviewer:   reviewer,
 			Binary:     bin,
@@ -597,6 +596,9 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		}
 		_ = os.Remove(outFile)
 		hb.ResetSession(ctx, "Starting fresh follow-up session")
+		if isWorkerStopping(ctx) {
+			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
+		}
 		cliRes, runErr = runReviewerCLI(ctx, &reviewerRunOptions{
 			Reviewer:   reviewer,
 			Binary:     bin,
@@ -772,6 +774,7 @@ func startActivityHeartbeater(
 
 func (hb *activityHeartbeater) Update(ctx context.Context, sessionID, stage string) {
 	hb.mu.Lock()
+	sessionChanged := sessionID != "" && sessionID != hb.latestHB.SessionID
 	if sessionID != "" {
 		hb.latestHB.SessionID = sessionID
 	}
@@ -787,7 +790,9 @@ func (hb *activityHeartbeater) Update(ctx context.Context, sessionID, stage stri
 	}
 	hb.mu.Unlock()
 
-	recordActivityHeartbeat(ctx, snap)
+	if sessionChanged || !isWorkerStopping(ctx) {
+		recordActivityHeartbeat(ctx, snap)
+	}
 	if shouldPush {
 		hb.pushStatusBounded(ctx, snap)
 	}
