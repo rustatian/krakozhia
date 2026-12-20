@@ -724,7 +724,7 @@ impl JobsView {
                 let owner_badge = has_lease_owner.then(|| {
                     div()
                         .id(SharedString::from(format!("job-lease-{}", job.id)))
-                        .flex_shrink_0()
+                        .min_w_0()
                         .max_w(px(140.))
                         .tooltip(move |window, cx| {
                             Tooltip::new(owner_tip.clone()).build(window, cx)
@@ -746,6 +746,7 @@ impl JobsView {
                     h_flex()
                         .w_full()
                         .min_w_0()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(6.))
                         .when(compact_table, |row| {

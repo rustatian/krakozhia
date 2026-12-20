@@ -354,11 +354,19 @@ impl ResourcesView {
             return;
         }
         self.project_filter = next;
-        self.scroll_list_to_top();
         if self.is_active {
             self.stale = false;
-            self.reload(true, cx);
+            if self.connected {
+                self.pending_scroll_to_top = true;
+                self.reload(true, cx);
+            } else {
+                self.pending_scroll_to_top = false;
+                self.scroll_list_to_top();
+                cx.notify();
+            }
         } else {
+            self.pending_scroll_to_top = false;
+            self.scroll_list_to_top();
             self.stale = true;
             cx.notify();
         }
@@ -520,6 +528,7 @@ impl ResourcesView {
                 }
                 this.loading = false;
                 this.load_task = None;
+                let force_scroll_top = std::mem::take(&mut this.pending_scroll_to_top);
                 match outcome {
                     Ok(res) => {
                         for p in res.facets.projects {
@@ -558,7 +567,6 @@ impl ResourcesView {
                         this.resources = res.resources;
                         this.stale = false;
                         this.error = None;
-                        let force_scroll_top = std::mem::take(&mut this.pending_scroll_to_top);
                         let changed = this.sync_list_rows_with_scroll(force_scroll_top);
                         if !changed {
                             this.list_state.remeasure();
