@@ -977,11 +977,9 @@ impl Render for ReviewsInboxView {
                             )
                             .when(!summary.review.project.is_empty(), |el| {
                                 el.child(
-                                    div()
-                                        .max_w(px(140.))
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .child(neutral_badge(summary.review.project.clone(), palette)),
+                                    div().max_w(px(140.)).min_w_0().overflow_hidden().child(
+                                        neutral_badge(summary.review.project.clone(), palette),
+                                    ),
                                 )
                             }),
                     )

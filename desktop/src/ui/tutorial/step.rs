@@ -1754,12 +1754,7 @@ impl TutorialDetailView {
                             ActionButtonSpec {
                                 id: "tut-toggle-files-pane".into(),
                                 label: Some(
-                                    if files_visible {
-                                        "Hide files"
-                                    } else {
-                                        "Files"
-                                    }
-                                    .into(),
+                                    if files_visible { "Hide files" } else { "Files" }.into(),
                                 ),
                                 icon: Some(if files_visible {
                                     IconName::PanelLeftClose

@@ -2848,7 +2848,10 @@ mod tests {
         let hdr_bounds = visual_cx
             .debug_bounds("code-diff-file-header-0")
             .expect("file header bounds");
-        visual_cx.simulate_click(point(divider_x, hdr_bounds.center().y), Modifiers::default());
+        visual_cx.simulate_click(
+            point(divider_x, hdr_bounds.center().y),
+            Modifiers::default(),
+        );
         draw_frames(visual_cx, 2);
         let collapsed = visual_cx.update(|_, cx| {
             diff_state
@@ -2915,9 +2918,8 @@ mod tests {
             right_bounds.size.width
         );
 
-        let tracked_w = visual_cx.update(|_, cx| {
-            f32::from(diff_state.read(cx).horizontal_scroll().bounds().size.width)
-        });
+        let tracked_w = visual_cx
+            .update(|_, cx| f32::from(diff_state.read(cx).horizontal_scroll().bounds().size.width));
         assert!(
             (tracked_w - 320.0).abs() <= 2.0,
             "Split + soft_wrap(true) must track viewport width, got {tracked_w}"
@@ -2931,10 +2933,11 @@ mod tests {
     impl Render for FramedProbeView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div().size_full().child(
-                div()
-                    .w(px(500.))
-                    .h(px(300.))
-                    .child(Diff::new(&self.diff_state).size_full().syntax_highlight(false)),
+                div().w(px(500.)).h(px(300.)).child(
+                    Diff::new(&self.diff_state)
+                        .size_full()
+                        .syntax_highlight(false),
+                ),
             )
         }
     }
@@ -2983,7 +2986,11 @@ mod tests {
             Some(MouseButton::Left),
             Modifiers::default(),
         );
-        visual_cx.simulate_mouse_up(point(px(350.), px(420.)), MouseButton::Left, Modifiers::default());
+        visual_cx.simulate_mouse_up(
+            point(px(350.), px(420.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
         draw_frames(visual_cx, 2);
 
         let (ratio, resizing) = visual_cx.update(|_, cx| {

@@ -1852,7 +1852,8 @@ impl ReviewDetailView {
         }
         .is_some_and(|cp| {
             cp.viewed_revision > 0
-                && (cp.viewed_revision != active_rev || cp.compare_revision != self.compare_revision)
+                && (cp.viewed_revision != active_rev
+                    || cp.compare_revision != self.compare_revision)
         });
 
         let rollback = if peeked_will_switch {

@@ -102,8 +102,8 @@ impl TutorialDetailView {
 
         let pane_layout = self.effective_pane_layout(window);
         let rail_visible = pane_layout.curriculum_rail.is_some();
-        let can_open_rail = min_required_pane_budget(true, false, false)
-            <= self.content_pane_budget(window);
+        let can_open_rail =
+            min_required_pane_budget(true, false, false) <= self.content_pane_budget(window);
         let view = cx.entity();
         let top_row = h_flex()
             .w_full()

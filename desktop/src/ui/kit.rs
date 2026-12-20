@@ -2890,11 +2890,7 @@ mod tests {
             state_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<CopyButtonState>>>>,
         }
         impl Render for CopyHarness {
-            fn render(
-                &mut self,
-                window: &mut Window,
-                cx: &mut Context<Self>,
-            ) -> impl IntoElement {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let palette = ThemePalette::for_mode(ThemeMode::Dark);
                 let state = window.use_keyed_state(
                     SharedString::from("copy-btn-state:reused-copy"),
@@ -2905,13 +2901,9 @@ mod tests {
                     },
                 );
                 *self.state_slot.borrow_mut() = Some(state);
-                let btn_el = copy_button(
-                    "reused-copy",
-                    self.value.clone(),
-                    ActionSize::Row,
-                    palette,
-                )
-                .render(window, cx);
+                let btn_el =
+                    copy_button("reused-copy", self.value.clone(), ActionSize::Row, palette)
+                        .render(window, cx);
                 div().size_full().child(btn_el)
             }
         }
