@@ -525,6 +525,11 @@ impl ReviewDetailView {
         self.watch_stream_state = WatchStreamState::Connecting;
         self.resizing_files_pane = None;
         self.resizing_overview_rail = None;
+        self.overview_scroll_handle.set_offset(Point::default());
+        self.overview_rail_scroll_handle
+            .set_offset(Point::default());
+        self.findings_scroll_handle.set_offset(Point::default());
+        self.discussion_scroll_handle.set_offset(Point::default());
         self.pending_scroll_line = None;
         self.pending_scroll_file = None;
         self.pending_diff_scroll_top = None;
@@ -820,12 +825,12 @@ impl ReviewDetailView {
             cx.notify();
             return;
         }
-        self.pending_load_target = Some(target.clone());
         let params = GetReviewParams::metadata(
             self.review_id.clone(),
             target.revision,
             target.compare_revision,
         );
+        self.pending_load_target = Some(target);
         let call = cx.global::<GrpcClient>().get_review(params);
         self.loading = true;
         self.error = None;
@@ -837,7 +842,9 @@ impl ReviewDetailView {
                 if this.load_generation != generation {
                     return;
                 }
-                this.pending_load_target = None;
+                let Some(target) = this.pending_load_target.take() else {
+                    return;
+                };
                 this.loading = false;
                 this.load_task = None;
                 match outcome {
@@ -887,6 +894,8 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.resizing_files_pane = None;
+        self.resizing_overview_rail = None;
         self.active_tab = cp.active_tab;
         self.selected_file_path = cp.selected_file_path;
         self.focused_mode = cp.focused_mode;

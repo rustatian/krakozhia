@@ -337,13 +337,54 @@ pub struct WorkspaceState {
     pub recent_activity: Vec<WorkspaceActivityEntry>,
 }
 
+/// Sort key matching backend `(updated_at, id)` ordering across reviews and tutorials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordSortKey<'a> {
+    pub updated_at: Option<i64>,
+    pub updated_at_nanos: i32,
+    pub id: &'a str,
+}
+
+fn cmp_updated_at_desc(a: RecordSortKey<'_>, b: RecordSortKey<'_>) -> std::cmp::Ordering {
+    let ts_a = a
+        .updated_at
+        .map_or((i64::MIN, 0), |s| (s, a.updated_at_nanos));
+    let ts_b = b
+        .updated_at
+        .map_or((i64::MIN, 0), |s| (s, b.updated_at_nanos));
+    std::cmp::Reverse(ts_a).cmp(&std::cmp::Reverse(ts_b))
+}
+
+/// Orders reviews by `updated_at DESC, id ASC` (matching `internal/store/reviews.go`).
+pub(crate) fn cmp_review_sort_key_desc(
+    a: RecordSortKey<'_>,
+    b: RecordSortKey<'_>,
+) -> std::cmp::Ordering {
+    cmp_updated_at_desc(a, b).then_with(|| a.id.cmp(b.id))
+}
+
+/// Orders tutorials by `updated_at DESC, id DESC` (matching `internal/store/tutorials.go`).
+pub(crate) fn cmp_tutorial_sort_key_desc(
+    a: RecordSortKey<'_>,
+    b: RecordSortKey<'_>,
+) -> std::cmp::Ordering {
+    cmp_updated_at_desc(a, b).then_with(|| std::cmp::Reverse(a.id).cmp(&std::cmp::Reverse(b.id)))
+}
+
 fn sort_reviews(reviews: &mut [ReviewSummary]) {
     reviews.sort_by(|a, b| {
-        b.review
-            .updated_at
-            .unwrap_or(0)
-            .cmp(&a.review.updated_at.unwrap_or(0))
-            .then_with(|| a.review.id.cmp(&b.review.id))
+        cmp_review_sort_key_desc(
+            RecordSortKey {
+                updated_at: a.review.updated_at,
+                updated_at_nanos: a.review.updated_at_nanos,
+                id: &a.review.id,
+            },
+            RecordSortKey {
+                updated_at: b.review.updated_at,
+                updated_at_nanos: b.review.updated_at_nanos,
+                id: &b.review.id,
+            },
+        )
     });
 }
 
@@ -358,13 +399,18 @@ fn sort_learnings(learnings: &mut [WorkspaceLearningItem]) {
 
 fn sort_tutorials(tutorials: &mut [WorkspaceTutorialItem]) {
     tutorials.sort_by(|a, b| {
-        let key = |t: &WorkspaceTutorialItem| {
-            t.updated_at
-                .map_or((i64::MIN, 0), |s| (s, t.updated_at_nanos))
-        };
-        std::cmp::Reverse(key(a))
-            .cmp(&std::cmp::Reverse(key(b)))
-            .then_with(|| std::cmp::Reverse(&a.id).cmp(&std::cmp::Reverse(&b.id)))
+        cmp_tutorial_sort_key_desc(
+            RecordSortKey {
+                updated_at: a.updated_at,
+                updated_at_nanos: a.updated_at_nanos,
+                id: &a.id,
+            },
+            RecordSortKey {
+                updated_at: b.updated_at,
+                updated_at_nanos: b.updated_at_nanos,
+                id: &b.id,
+            },
+        )
     });
 }
 
@@ -543,12 +589,19 @@ impl WorkspaceState {
             review_attention_tier(b)
                 .cmp(&review_attention_tier(a))
                 .then_with(|| {
-                    b.review
-                        .updated_at
-                        .unwrap_or(0)
-                        .cmp(&a.review.updated_at.unwrap_or(0))
+                    cmp_review_sort_key_desc(
+                        RecordSortKey {
+                            updated_at: a.review.updated_at,
+                            updated_at_nanos: a.review.updated_at_nanos,
+                            id: &a.review.id,
+                        },
+                        RecordSortKey {
+                            updated_at: b.review.updated_at,
+                            updated_at_nanos: b.review.updated_at_nanos,
+                            id: &b.review.id,
+                        },
+                    )
                 })
-                .then_with(|| a.review.id.cmp(&b.review.id))
         });
         items
     }
@@ -1194,5 +1247,65 @@ mod tests {
             assert!(!s.state.tutorials_snapshot_capped);
             assert!(s.state.tutorials.is_empty());
         });
+    }
+
+    #[test]
+    fn sort_reviews_and_tutorials_handle_subsecond_nanos_and_id_tiebreak() {
+        let mut reviews = vec![
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_a_old".to_string(),
+                    updated_at: Some(100),
+                    updated_at_nanos: 100,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_z_new".to_string(),
+                    updated_at: Some(100),
+                    updated_at_nanos: 500,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_a_tie".to_string(),
+                    updated_at: Some(100),
+                    updated_at_nanos: 500,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        sort_reviews(&mut reviews);
+        let review_ids: Vec<&str> = reviews.iter().map(|r| r.review.id.as_str()).collect();
+        assert_eq!(review_ids, vec!["rev_a_tie", "rev_z_new", "rev_a_old"]);
+
+        let mut tutorials = vec![
+            WorkspaceTutorialItem {
+                id: "tut_z_old".to_string(),
+                updated_at: Some(100),
+                updated_at_nanos: 100,
+                ..Default::default()
+            },
+            WorkspaceTutorialItem {
+                id: "tut_a_new".to_string(),
+                updated_at: Some(100),
+                updated_at_nanos: 500,
+                ..Default::default()
+            },
+            WorkspaceTutorialItem {
+                id: "tut_m_tie".to_string(),
+                updated_at: Some(100),
+                updated_at_nanos: 500,
+                ..Default::default()
+            },
+        ];
+        sort_tutorials(&mut tutorials);
+        let tutorial_ids: Vec<&str> = tutorials.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(tutorial_ids, vec!["tut_m_tie", "tut_a_new", "tut_z_old"]);
     }
 }

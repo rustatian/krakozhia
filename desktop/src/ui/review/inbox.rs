@@ -1,4 +1,3 @@
-use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 
@@ -123,7 +122,7 @@ impl ReviewInboxColumnLayout {
         if self.show_approve {
             right_w += COL_APPROVE_BTN_W + 8.0;
         }
-        192.0 + right_w
+        240.0 + right_w
     }
 }
 
@@ -273,7 +272,7 @@ fn project_workspace_reviews(
 }
 
 fn merge_review_pages(pages: Vec<Vec<ReviewSummary>>) -> Vec<ReviewSummary> {
-    let multi_page = pages.len() > 1;
+    let multi_page = pages.iter().filter(|page| !page.is_empty()).count() > 1;
     let mut seen = HashSet::new();
     let mut merged = Vec::new();
     for page in pages {
@@ -285,9 +284,18 @@ fn merge_review_pages(pages: Vec<Vec<ReviewSummary>>) -> Vec<ReviewSummary> {
     }
     if multi_page {
         merged.sort_by(|a, b| {
-            Reverse(a.review.updated_at.unwrap_or(i64::MIN))
-                .cmp(&Reverse(b.review.updated_at.unwrap_or(i64::MIN)))
-                .then_with(|| a.review.id.cmp(&b.review.id))
+            crate::state::cmp_review_sort_key_desc(
+                crate::state::RecordSortKey {
+                    updated_at: a.review.updated_at,
+                    updated_at_nanos: a.review.updated_at_nanos,
+                    id: &a.review.id,
+                },
+                crate::state::RecordSortKey {
+                    updated_at: b.review.updated_at,
+                    updated_at_nanos: b.review.updated_at_nanos,
+                    id: &b.review.id,
+                },
+            )
         });
     }
     merged.truncate(INBOX_FETCH_LIMIT as usize);
@@ -904,7 +912,7 @@ impl Render for ReviewsInboxView {
 
                 let left_info = v_flex()
                     .flex_1()
-                    .min_w(px(if use_two_line { 120.0 } else { 180.0 }))
+                    .min_w(px(if use_two_line { 120.0 } else { 228.0 }))
                     .overflow_hidden()
                     .gap(px(4.))
                     .child(
@@ -946,6 +954,7 @@ impl Render for ReviewsInboxView {
                                             let id = review_id.clone();
                                             move || format!("review-inbox-project-{id}")
                                         })
+                                        .flex_shrink_0()
                                         .max_w(px(140.))
                                         .min_w_0()
                                         .overflow_hidden()
@@ -1268,11 +1277,12 @@ mod tests {
 
     #[test]
     fn merge_and_project_reviews_support_multiple_selected_projects() {
-        let row = |id: &str, project: &str, updated_at: i64| ReviewSummary {
+        let row = |id: &str, project: &str, updated_at: i64, nanos: i32| ReviewSummary {
             review: crate::api::ReviewInfo {
                 id: id.to_string(),
                 project: project.to_string(),
                 updated_at: Some(updated_at),
+                updated_at_nanos: nanos,
                 status: pb::ReviewStatus::Open,
                 ..Default::default()
             },
@@ -1280,27 +1290,40 @@ mod tests {
         };
 
         let merged = merge_review_pages(vec![
-            vec![row("rev_a", "alpha", 10), row("rev_dup", "alpha", 20)],
-            vec![row("rev_dup", "alpha", 20), row("rev_b", "beta", 30)],
+            vec![
+                row("rev_a_old", "alpha", 20, 100),
+                row("rev_dup", "alpha", 20, 500),
+            ],
+            vec![
+                row("rev_dup", "alpha", 20, 500),
+                row("rev_z_new", "beta", 20, 900),
+                row("rev_a_tie", "beta", 20, 900),
+            ],
         ]);
         let merged_ids: Vec<String> = merged.iter().map(|r| r.review.id.clone()).collect();
-        assert_eq!(merged_ids, vec!["rev_b", "rev_dup", "rev_a"]);
+        assert_eq!(
+            merged_ids,
+            vec!["rev_a_tie", "rev_z_new", "rev_dup", "rev_a_old"]
+        );
 
-        // Single-page response preserves backend order while still removing duplicates.
-        let single = merge_review_pages(vec![vec![
-            row("rev_first", "alpha", 10),
-            row("rev_second", "alpha", 30),
-            row("rev_first", "alpha", 10),
-        ]]);
+        // One non-empty page plus an empty page preserves backend order while removing duplicates.
+        let single = merge_review_pages(vec![
+            vec![
+                row("rev_first", "alpha", 10, 0),
+                row("rev_second", "alpha", 30, 0),
+                row("rev_first", "alpha", 10, 0),
+            ],
+            Vec::new(),
+        ]);
         let single_ids: Vec<String> = single.iter().map(|r| r.review.id.clone()).collect();
         assert_eq!(single_ids, vec!["rev_first", "rev_second"]);
 
         let ws = WorkspaceState {
             has_snapshot: true,
             reviews: vec![
-                row("rev_1", "krakozhia", 1),
-                row("rev_2", "rapira", 2),
-                row("rev_3", "infra", 3),
+                row("rev_1", "krakozhia", 1, 0),
+                row("rev_2", "rapira", 2, 0),
+                row("rev_3", "infra", 3, 0),
             ],
             ..Default::default()
         };

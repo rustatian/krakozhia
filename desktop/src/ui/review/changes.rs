@@ -120,36 +120,22 @@ fn build_diff_gutter_markers(
     revision_audit: Option<&ReviewAuditDetail>,
     visible_paths: &HashSet<&str>,
 ) -> Vec<DiffGutterMarker> {
-    #[derive(Clone, PartialEq, Eq, Hash)]
-    struct MarkerKey {
-        path: SharedString,
-        side: DiffSide,
-        line: usize,
+    struct PendingGutterMarker {
+        id: (&'static str, u64),
+        pos: DiffLinePosition,
+        label: String,
     }
 
     let viewed_rev = detail.revision.revision;
-    let mut out: Vec<DiffGutterMarker> = Vec::new();
-    let mut by_line: HashMap<MarkerKey, usize> = HashMap::new();
+    let mut pending: Vec<PendingGutterMarker> = Vec::new();
+    let mut by_line: HashMap<DiffLinePosition, usize> = HashMap::new();
     let mut push_marker = |id: (&'static str, u64), pos: DiffLinePosition, label: String| {
-        let key = MarkerKey {
-            path: pos.path().clone(),
-            side: pos.side(),
-            line: pos.line(),
-        };
-        if let Some(&idx) = by_line.get(&key) {
-            let existing = out[idx].label().to_string();
-            let merged_label = if existing.is_empty() {
-                label
-            } else if label.is_empty() {
-                existing
-            } else {
-                format!("{existing}\n{label}")
-            };
-            let existing_marker = out[idx].clone();
-            out[idx] = existing_marker.with_label(merged_label);
+        if let Some(&idx) = by_line.get(&pos) {
+            pending[idx].label.push('\n');
+            pending[idx].label.push_str(&label);
         } else {
-            by_line.insert(key, out.len());
-            out.push(DiffGutterMarker::new(id, pos).with_label(label));
+            by_line.insert(pos.clone(), pending.len());
+            pending.push(PendingGutterMarker { id, pos, label });
         }
     };
 
@@ -195,7 +181,10 @@ fn build_diff_gutter_markers(
         );
     }
 
-    out
+    pending
+        .into_iter()
+        .map(|entry| DiffGutterMarker::new(entry.id, entry.pos).with_label(entry.label))
+        .collect()
 }
 
 fn build_diff_decorations(
@@ -410,6 +399,9 @@ impl ReviewDetailView {
                             move |_, cx| {
                                 view.update(cx, |this, cx| {
                                     this.files_pane_open = !this.files_pane_open;
+                                    if !this.files_pane_open {
+                                        this.resizing_files_pane = None;
+                                    }
                                     cx.notify();
                                 });
                             }
@@ -482,6 +474,10 @@ impl ReviewDetailView {
                             let view = view.clone();
                             move |_, cx| {
                                 view.update(cx, |this, cx| {
+                                    this.pending_diff_restore_anchor = None;
+                                    this.pending_diff_scroll_top = None;
+                                    this.pending_scroll_line = None;
+                                    this.pending_scroll_file = None;
                                     this.diff_state
                                         .update(cx, |state, cx| state.previous_change(cx));
                                 });
@@ -503,6 +499,10 @@ impl ReviewDetailView {
                             let view = view.clone();
                             move |_, cx| {
                                 view.update(cx, |this, cx| {
+                                    this.pending_diff_restore_anchor = None;
+                                    this.pending_diff_scroll_top = None;
+                                    this.pending_scroll_line = None;
+                                    this.pending_scroll_file = None;
                                     this.diff_state
                                         .update(cx, |state, cx| state.next_change(cx));
                                 });
@@ -931,7 +931,7 @@ impl ReviewDetailView {
                             view_drag_up.update(cx, |this, cx| {
                                 if this.resizing_files_pane.take().is_some() {
                                     cx.notify();
-                                    true
+                                    this.files_pane_open
                                 } else {
                                     false
                                 }

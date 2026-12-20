@@ -186,10 +186,12 @@ pub struct ReviewInfo {
     pub current_revision: i32,
     pub created_at: Option<i64>,
     pub updated_at: Option<i64>,
+    pub updated_at_nanos: i32,
 }
 
 impl From<pb::Review> for ReviewInfo {
     fn from(r: pb::Review) -> Self {
+        let updated_at_nanos = r.updated_at.as_ref().map_or(0, |ts| ts.nanos);
         Self {
             id: r.id,
             project: r.project,
@@ -203,6 +205,7 @@ impl From<pb::Review> for ReviewInfo {
             current_revision: r.current_revision,
             created_at: ts_seconds(r.created_at),
             updated_at: ts_seconds(r.updated_at),
+            updated_at_nanos,
         }
     }
 }

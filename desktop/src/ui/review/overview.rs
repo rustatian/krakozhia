@@ -800,7 +800,7 @@ impl ReviewDetailView {
                     view_drag_up.update(cx, |this, cx| {
                         if this.resizing_overview_rail.take().is_some() {
                             cx.notify();
-                            true
+                            show_rail
                         } else {
                             false
                         }

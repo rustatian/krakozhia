@@ -7550,4 +7550,204 @@ async fn rev6_review_reselect_failed_switch_hidden_drag_scroll_reset_focus_filte
         saw_move.get(),
         "hidden-pane drag abort must not swallow MouseMoveEvent"
     );
+
+    // #879: Hidden-pane mouse-up also clears drag without swallowing MouseUpEvent.
+    let saw_up = std::rc::Rc::new(std::cell::Cell::new(false));
+    let saw_up_clone = std::rc::Rc::clone(&saw_up);
+    probe_cx.update(|_window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.files_pane_open = false;
+            v.resizing_files_pane = Some(PaneResizeDrag {
+                start_x: px(300.),
+                start_width: 240.0,
+            });
+            cx.notify();
+        });
+    });
+    struct UpProbe {
+        detail: Entity<crate::ui::review::ReviewDetailView>,
+        saw_up: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+    impl gpui::Render for UpProbe {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
+            let saw_up = std::rc::Rc::clone(&self.saw_up);
+            gpui::div()
+                .size_full()
+                .on_mouse_up(MouseButton::Left, move |_, _, _| saw_up.set(true))
+                .child(self.detail.clone())
+        }
+    }
+    let detail_for_up = detail_entity.clone();
+    let (_up_root, up_cx) = cx.add_window_view(move |window, cx| {
+        let probe = cx.new(|_| UpProbe {
+            detail: detail_for_up,
+            saw_up: saw_up_clone,
+        });
+        gpui_component::Root::new(probe, window, cx)
+    });
+    up_cx.simulate_resize(size(px(1200.), px(800.)));
+    draw_frames(up_cx, 2);
+    up_cx.simulate_mouse_up(
+        point(px(350.), px(500.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(up_cx, 1);
+    up_cx.read_entity(&detail_entity, |v, _| {
+        assert!(v.resizing_files_pane.is_none());
+    });
+    assert!(
+        saw_up.get(),
+        "hidden-pane drag release must not swallow MouseUpEvent"
+    );
+}
+
+#[gpui::test]
+async fn rev7_review_badge_no_shrink_disconnect_scroll_reset_and_hunk_nav_clears_restore(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::code_diff::{DiffLinePosition, DiffRowAnchor, DiffTopAnchor};
+    use crate::ui::kit::PaneResizeDrag;
+    use gpui::{Modifiers, point, px, size};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    // #872: Long title must not shrink project badge wrapper below its capped/natural width.
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.reviews_inbox.clone());
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    pump_until(visual_cx, "inbox loaded for badge test", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            !inbox.reviews.is_empty() && !inbox.loading
+        })
+    });
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        let mut r = inbox.reviews[0].clone();
+        r.review.id = "rev_badge_noshrink".to_string();
+        r.review.project = "krakozhia".to_string();
+        r.review.title =
+            "Very long review title that must truncate before shrinking the adjacent project pill"
+                .to_string();
+        inbox.reviews = vec![r];
+        cx.notify();
+    });
+    visual_cx.simulate_resize(size(px(1200.), px(700.)));
+    draw_frames(visual_cx, 3);
+    let wide_badge_w = visual_cx
+        .debug_bounds("review-inbox-project-rev_badge_noshrink")
+        .expect("wide badge bounds")
+        .size
+        .width;
+    visual_cx.simulate_resize(size(px(720.), px(700.)));
+    draw_frames(visual_cx, 3);
+    let narrow_badge_w = visual_cx
+        .debug_bounds("review-inbox-project-rev_badge_noshrink")
+        .expect("narrow badge bounds")
+        .size
+        .width;
+    assert!(
+        f32::from(narrow_badge_w) >= f32::from(wide_badge_w) - 0.5,
+        "project badge must not shrink below natural width (wide={wide_badge_w:?}, narrow={narrow_badge_w:?})"
+    );
+
+    // #876 & #893: disconnect resets all 4 non-diff scroll handles; history restore clears drags.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 loaded for rev7", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            !v.loading && !v.diff_state.read(cx).files().is_empty() && v.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.overview_scroll_handle.set_offset(point(px(0.), px(-40.)));
+            v.overview_rail_scroll_handle
+                .set_offset(point(px(0.), px(-25.)));
+            v.findings_scroll_handle.set_offset(point(px(0.), px(-30.)));
+            v.discussion_scroll_handle
+                .set_offset(point(px(0.), px(-20.)));
+            v.disconnect_for_connection(cx);
+            assert_eq!(v.overview_scroll_handle.offset(), point(px(0.), px(0.)));
+            assert_eq!(
+                v.overview_rail_scroll_handle.offset(),
+                point(px(0.), px(0.))
+            );
+            assert_eq!(v.findings_scroll_handle.offset(), point(px(0.), px(0.)));
+            assert_eq!(v.discussion_scroll_handle.offset(), point(px(0.), px(0.)));
+
+            v.reset_for_connection(true, window, cx);
+        });
+    });
+    pump_until(visual_cx, "rev_1 reconnected for #884/#893", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            !v.loading && !v.diff_state.read(cx).files().is_empty() && v.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.set_tab(ReviewTab::Changes, window, cx);
+            v.set_tab(ReviewTab::Overview, window, cx);
+            v.resizing_files_pane = Some(PaneResizeDrag {
+                start_x: px(200.),
+                start_width: 240.0,
+            });
+            v.resizing_overview_rail = Some(PaneResizeDrag {
+                start_x: px(800.),
+                start_width: 240.0,
+            });
+            assert!(v.go_back(window, cx));
+            assert!(v.resizing_files_pane.is_none());
+            assert!(v.resizing_overview_rail.is_none());
+        });
+    });
+
+    // #884: Pressing Next change clears pending_diff_restore_anchor so late Stream fetch cannot overwrite.
+    visual_cx.simulate_resize(size(px(1200.), px(800.)));
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|_window, cx| {
+        detail_entity.update(cx, |v, _| {
+            v.pending_diff_restore_anchor = Some(DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/lib.rs",
+                    DiffSide::Modified,
+                    12,
+                )),
+                offset_in_item: px(0.),
+            });
+            v.pending_diff_scroll_top = Some(gpui::ListOffset {
+                item_ix: 5,
+                offset_in_item: px(0.),
+            });
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let next_btn = visual_cx
+        .debug_bounds("changes-next-hunk")
+        .expect("next hunk button");
+    visual_cx.simulate_click(next_btn.center(), Modifiers::none());
+    visual_cx.run_until_parked();
+    visual_cx.read_entity(&detail_entity, |v, _| {
+        assert!(v.pending_diff_restore_anchor.is_none());
+        assert!(v.pending_diff_scroll_top.is_none());
+    });
 }
