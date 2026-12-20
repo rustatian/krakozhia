@@ -2,9 +2,8 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement as _, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::dialog::{DialogClose, DialogFooter};
@@ -17,8 +16,8 @@ use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::code_diff::DiffSide;
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, PaneResizeDrag, PaneResizeUpdate,
-    ResizeHandleAnchor, action_button, empty_state, markdown_view, section_header, surface_card,
-    tone_badge, update_pane_resize_drag, vertical_resize_handle,
+    ResizeHandleAnchor, action_button, empty_state, markdown_view, pane_resize_capture_layer,
+    section_header, surface_card, tone_badge, update_pane_resize_drag, vertical_resize_handle,
 };
 
 use super::detail::{OVERVIEW_RAIL_DEFAULT_W, OVERVIEW_RAIL_MIN_W, ReviewDetailView};
@@ -745,7 +744,6 @@ impl ReviewDetailView {
 
         let view_drag_move = cx.entity();
         let view_drag_up = cx.entity();
-        let view_drag_out = cx.entity();
         let view_drag_start = cx.entity();
         let view_drag_reset = cx.entity();
         let rail_dragging = self.resizing_overview_rail.is_some();
@@ -760,46 +758,46 @@ impl ReviewDetailView {
             .items_start()
             .gap(px(16.))
             .p(px(Metrics::PAGE_EDGE))
-            .on_mouse_move(move |ev, window, cx| {
-                if view_drag_move.read(cx).resizing_overview_rail.is_none() {
-                    return;
-                }
-                view_drag_move.update(cx, |this, cx| {
-                    let max_w = this.effective_overview_rail_max_w(window);
-                    let mut width = this.effective_overview_rail_width(window);
-                    match update_pane_resize_drag(
-                        &mut this.resizing_overview_rail,
-                        &mut width,
-                        ev,
-                        OVERVIEW_RAIL_MIN_W,
-                        max_w,
-                        true,
-                    ) {
-                        PaneResizeUpdate::Resized => {
-                            this.overview_rail_width = width;
-                            cx.notify();
+            .child(pane_resize_capture_layer(
+                rail_dragging,
+                move |ev, window, cx| {
+                    if view_drag_move.read(cx).resizing_overview_rail.is_none() {
+                        return false;
+                    }
+                    view_drag_move.update(cx, |this, cx| {
+                        let max_w = this.effective_overview_rail_max_w(window);
+                        let mut width = this.effective_overview_rail_width(window);
+                        match update_pane_resize_drag(
+                            &mut this.resizing_overview_rail,
+                            &mut width,
+                            ev,
+                            OVERVIEW_RAIL_MIN_W,
+                            max_w,
+                            true,
+                        ) {
+                            PaneResizeUpdate::Resized => {
+                                this.overview_rail_width = width;
+                                cx.notify();
+                            }
+                            PaneResizeUpdate::Ended => {
+                                cx.notify();
+                            }
+                            PaneResizeUpdate::Unchanged => {}
                         }
-                        PaneResizeUpdate::Ended => {
+                        true
+                    })
+                },
+                move |_, cx| {
+                    view_drag_up.update(cx, |this, cx| {
+                        if this.resizing_overview_rail.take().is_some() {
                             cx.notify();
+                            true
+                        } else {
+                            false
                         }
-                        PaneResizeUpdate::Unchanged => {}
-                    }
-                });
-            })
-            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                view_drag_up.update(cx, |this, cx| {
-                    if this.resizing_overview_rail.take().is_some() {
-                        cx.notify();
-                    }
-                });
-            })
-            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                view_drag_out.update(cx, |this, cx| {
-                    if this.resizing_overview_rail.take().is_some() {
-                        cx.notify();
-                    }
-                });
-            })
+                    })
+                },
+            ))
             .child(scroll_pane);
 
         if !toc_entries.is_empty() || !rev.reading_order.is_empty() {
@@ -1052,11 +1050,13 @@ impl ReviewDetailView {
         div()
             .id("review-compare-overview-scroll")
             .flex_1()
+            .h_full()
             .min_w_0()
             .min_h_0()
             .overflow_x_hidden()
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
+            .track_scroll(&self.overview_scroll_handle)
             .p(px(Metrics::PAGE_EDGE))
             .child(container)
             .into_any_element()

@@ -256,29 +256,6 @@ impl DiffState {
         self.files.iter().any(|doc| doc.has_line(pos))
     }
 
-    /// Returns the topmost visible code line on `side` for scroll-anchor preservation across reloads.
-    pub fn top_visible_line(&self, side: DiffSide) -> Option<DiffLinePosition> {
-        if self.rows.is_empty() {
-            return None;
-        }
-        let start_ix = self
-            .list_state
-            .logical_scroll_top()
-            .item_ix
-            .min(self.rows.len() - 1);
-        for row in &self.rows[start_ix..] {
-            if let Some(pos) = self.row_position(row, side) {
-                return Some(pos);
-            }
-        }
-        for row in self.rows[..start_ix].iter().rev() {
-            if let Some(pos) = self.row_position(row, side) {
-                return Some(pos);
-            }
-        }
-        None
-    }
-
     /// Returns the topmost visible code line across either side, preferring `Modified` over `Original` per row.
     pub fn top_visible_any_line(&self) -> Option<DiffLinePosition> {
         if self.rows.is_empty() {

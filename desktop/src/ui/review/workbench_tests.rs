@@ -1594,8 +1594,10 @@ fn review_workbench_inbox_filters_status_mutations_and_navigation(cx: &mut TestA
         })
     });
 
-    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
-        inbox.set_project_filter("krakozhia".to_string(), cx);
+    visual_cx.update(|window, cx| {
+        inbox_entity.update(cx, |inbox, cx| {
+            inbox.set_project_filter_with_input("krakozhia".to_string(), window, cx);
+        });
     });
     pump_until(visual_cx, "inbox filtered by project", || {
         visual_cx.read_entity(&inbox_entity, |inbox, _| {
@@ -6668,21 +6670,31 @@ async fn history_restore_guards_draft_retry_preserves_reload_and_rolls_back_on_d
             view.viewed_revision == 2 && !view.loading
         })
     });
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Changes);
+        assert!(view.nav_back.is_empty());
+        assert_eq!(
+            view.nav_forward
+                .iter()
+                .map(|c| c.viewed_revision)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    });
 
-    // #765: Manual tab switch cancels an in-flight cross-revision restore and rolls back history.
-    let (release_tx2, release_rx2) = tokio::sync::oneshot::channel();
-    h.server.state.lock().expect("lock").hold_get_review = Some(release_rx2);
+    // #765: Manual tab switch cancels a truly held cross-revision restore and ignores late response.
     visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
             view.select_revision(1, window, cx);
         });
     });
-    let _ = release_tx2.send(());
     pump_until(visual_cx, "switched back to r1", || {
         visual_cx.read_entity(&detail_entity, |view, _| {
             view.viewed_revision == 1 && !view.loading
         })
     });
+    let (release_tx2, release_rx2) = tokio::sync::oneshot::channel();
+    h.server.state.lock().expect("lock").hold_get_review = Some(release_rx2);
     visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
             assert!(view.go_back(window, cx));
@@ -6703,6 +6715,112 @@ async fn history_restore_guards_draft_retry_preserves_reload_and_rolls_back_on_d
                 "manual tab switch must clear nav_forward after rollback"
             );
         });
+    });
+    let _ = release_tx2.send(());
+    draw_frames(visual_cx, 3);
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(
+            view.viewed_revision, 1,
+            "cancelled restore response must not overwrite viewed_revision"
+        );
+        assert_eq!(
+            view.active_tab,
+            ReviewTab::Overview,
+            "cancelled restore response must not overwrite active_tab"
+        );
+    });
+
+    // #725/#763: Confirming "Discard and retry" on a failed SwitchView actually retries the load.
+    h.server.state.lock().expect("lock").fail_next_get_review = true;
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(2, window, cx);
+        });
+    });
+    pump_until(visual_cx, "switch view to r2 failed", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.error.is_some()
+        })
+    });
+    // #789/#808: Back on failed SwitchView rolls back history stacks cleanly.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.go_back(window, cx));
+            assert!(view.error.is_none() && view.failed_load_target.is_none());
+            assert_eq!(
+                view.nav_back
+                    .iter()
+                    .map(|c| c.viewed_revision)
+                    .collect::<Vec<_>>(),
+                vec![2, 1]
+            );
+        });
+    });
+    // Fail again, open inline draft, click retry -> confirm "Discard and retry" -> load succeeds.
+    h.server.state.lock().expect("lock").fail_next_get_review = true;
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(2, window, cx);
+        });
+    });
+    pump_until(visual_cx, "second switch view to r2 failed", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.error.is_some()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.open_inline_composer(
+                &DiffLineRange::new("src/lib.rs", DiffSide::Modified, 3, 3),
+                window,
+                cx,
+            );
+            view.inline_composer
+                .as_ref()
+                .expect("inline composer")
+                .input
+                .update(cx, |ta, cx| ta.set_value("unsent retry draft", window, cx));
+            view.retry_load(window, cx);
+            assert!(window.has_active_dialog(cx));
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        window.dispatch_action(
+            Box::new(gpui_component::dialog::Confirm { secondary: false }),
+            cx,
+        );
+    });
+    pump_until(visual_cx, "confirmed retry loaded r2", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading && view.error.is_none()
+        })
+    });
+
+    // #800: Re-selecting displayed revision cancels in-flight switch without reload or duplicate checkpoint.
+    let (hold_r1_tx, hold_r1_rx) = tokio::sync::oneshot::channel();
+    h.server.state.lock().expect("lock").hold_get_review = Some(hold_r1_rx);
+    let back_before_switch = visual_cx.read_entity(&detail_entity, |view, _| view.nav_back.len());
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(1, window, cx);
+            assert!(view.loading && view.pending_load_target.is_some());
+            view.select_revision(2, window, cx);
+            assert!(
+                !view.loading && view.pending_load_target.is_none(),
+                "re-selecting displayed revision must cancel in-flight switch"
+            );
+            assert_eq!(
+                view.nav_back.len(),
+                back_before_switch,
+                "re-selecting displayed revision must not push duplicate checkpoint"
+            );
+        });
+    });
+    let _ = hold_r1_tx.send(());
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.viewed_revision, 2);
     });
 }
 
@@ -6791,5 +6909,188 @@ async fn rapid_history_steps_preserve_intermediate_checkpoint_and_narrow_viewpor
                 "rapid Back+Back must preserve intermediate r2 Overview checkpoint on nav_forward"
             );
         });
+    });
+}
+
+#[gpui::test]
+async fn rev5_review_anchor_restore_dialog_focus_drag_release_and_inbox_title(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::code_diff::DiffLinePosition;
+    use crate::ui::kit::PaneResizeDrag;
+    use crate::ui::review::detail::{FILES_PANE_MAX_W, OVERVIEW_RAIL_MAX_W};
+    use gpui::{Focusable as _, Modifiers, point, px, size};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    // #820: Long project slug must leave clickable inbox open link >= 80px wide.
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.reviews_inbox.clone());
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    pump_until(visual_cx, "inbox loaded initial reviews", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| !inbox.reviews.is_empty())
+    });
+    let long_project = "very-long-project-slug-name-for-layout-truncation-check".to_string();
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        let mut r = inbox.reviews[0].clone();
+        r.review.id = "rev_long_proj".to_string();
+        r.review.project = long_project.clone();
+        r.review.title = "Review title must stay visible next to long project".to_string();
+        inbox.reviews = vec![r];
+        cx.notify();
+    });
+    visual_cx.simulate_resize(size(px(720.), px(600.)));
+    draw_frames(visual_cx, 3);
+    let title_bounds = visual_cx
+        .debug_bounds("review-inbox-open-rev_long_proj")
+        .expect("review inbox open link bounds");
+    assert!(
+        f32::from(title_bounds.size.width) >= 80.0,
+        "long project slug must not collapse title link below 80px, got {:?}",
+        title_bounds.size.width
+    );
+
+    // Mount rev_1 detail and check #801 (missing pending_diff_restore_line ignores stale offset).
+    visual_cx.simulate_resize(size(px(1200.), px(800.)));
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.pending_diff_restore_line = Some(DiffLinePosition::new(
+                "src/nonexistent_file.rs",
+                DiffSide::Modified,
+                42,
+            ));
+            view.pending_diff_scroll_top = Some(gpui::ListOffset {
+                item_ix: 1,
+                offset_in_item: px(10.),
+            });
+            view.sync_tree_and_diff(window, cx);
+            assert_eq!(
+                view.diff_state.read(cx).scroll_top().item_ix,
+                0,
+                "missing pending_diff_restore_line must not fall back to stale ListOffset"
+            );
+        });
+    });
+
+    // #786: Non-dragging mouse release must not overwrite stored preferred widths with clamped values.
+    visual_cx.simulate_resize(size(px(860.), px(720.)));
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Changes, window, cx);
+            view.focused_mode = false;
+            view.files_pane_width = FILES_PANE_MAX_W;
+            view.overview_rail_width = OVERVIEW_RAIL_MAX_W;
+            view.set_sidebar_collapsed(false, cx);
+            view.resizing_files_pane = Some(PaneResizeDrag {
+                start_x: px(300.),
+                start_width: 240.0,
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.simulate_mouse_move(point(px(400.), px(400.)), None, Modifiers::none());
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(
+            view.files_pane_width, FILES_PANE_MAX_W,
+            "non-dragging mouse move must not overwrite stored files_pane_width"
+        );
+        assert!(view.resizing_files_pane.is_none());
+    });
+    visual_cx.simulate_resize(size(px(1200.), px(800.)));
+    draw_frames(visual_cx, 2);
+
+    // #811: Compare overview tracks overview_scroll_handle for checkpoint capture.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Overview, window, cx);
+            view.compare_revisions(2, 1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "compare r1..r2 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.compare_revision == 1 && !view.loading
+        })
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        let h = detail_entity.read(cx).overview_scroll_handle.clone();
+        assert!(
+            h.bounds().size.height > px(0.),
+            "compare overview must attach overview_scroll_handle, got {:?}",
+            h.bounds()
+        );
+    });
+
+    // #814: Confirmed cross-revision history dialog focuses ReviewDetailView.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "rev_1 r1 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.open_inline_composer(
+                &DiffLineRange::new("src/lib.rs", DiffSide::Modified, 3, 3),
+                window,
+                cx,
+            );
+            view.inline_composer
+                .as_ref()
+                .expect("inline composer")
+                .input
+                .update(cx, |ta, cx| ta.set_value("unsent nav draft", window, cx));
+            assert!(view.go_back(window, cx));
+            assert!(window.has_active_dialog(cx));
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        window.dispatch_action(
+            Box::new(gpui_component::dialog::Confirm { secondary: false }),
+            cx,
+        );
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let focused = detail_entity.read(cx).focus_handle(cx).is_focused(window);
+        assert!(
+            focused,
+            "confirming cross-revision history dialog must restore focus to ReviewDetailView"
+        );
+    });
+    pump_until(visual_cx, "confirmed back loaded r2", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
     });
 }

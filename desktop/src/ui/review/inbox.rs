@@ -537,35 +537,6 @@ impl ReviewsInboxView {
         }
     }
 
-    /// Replaces active project filters with a single project slug (or clears when empty).
-    pub fn set_project_filter(&mut self, project: String, cx: &mut Context<Self>) {
-        let trimmed = project.trim().to_string();
-        let next = if trimmed.is_empty() {
-            BTreeSet::new()
-        } else {
-            BTreeSet::from([trimmed])
-        };
-        self.set_project_filters(next, cx);
-    }
-
-    /// Replaces active project filters with `projects` and refreshes matching reviews.
-    pub fn set_project_filters(&mut self, projects: BTreeSet<String>, cx: &mut Context<Self>) {
-        let next: BTreeSet<String> = projects
-            .into_iter()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
-        if self.selected_projects == next {
-            return;
-        }
-        for slug in &next {
-            self.known_projects.insert(slug.clone());
-        }
-        self.selected_projects = next;
-        self.project_combobox_sync.mark_full();
-        self.refresh_active_view(cx);
-    }
-
     /// Adds one project slug (including unlisted custom slugs) to the active filter set.
     pub fn add_project_filter(&mut self, project: String, cx: &mut Context<Self>) {
         let trimmed = project.trim().to_string();
@@ -603,14 +574,18 @@ impl ReviewsInboxView {
         } else {
             BTreeSet::from([trimmed])
         };
-        let changed = self.selected_projects != next;
+        let mut known_changed = false;
         for slug in &next {
-            self.known_projects.insert(slug.clone());
+            known_changed |= self.known_projects.insert(slug.clone());
+        }
+        let selected_changed = self.selected_projects != next;
+        if !selected_changed && !known_changed {
+            return;
         }
         self.selected_projects = next;
         self.project_combobox_sync.mark_full();
         self.sync_combobox_if_dirty(window, cx);
-        if changed {
+        if selected_changed {
             self.refresh_active_view(cx);
         }
     }
@@ -978,7 +953,12 @@ impl Render for ReviewsInboxView {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("inbox-open-{review_id}")))
-                                    .min_w_0()
+                                    .debug_selector({
+                                        let id = review_id.clone();
+                                        move || format!("review-inbox-open-{id}")
+                                    })
+                                    .flex_1()
+                                    .min_w(px(80.))
                                     .truncate()
                                     .cursor_pointer()
                                     .text_size(px(Metrics::TYPE_BODY))
@@ -995,7 +975,15 @@ impl Render for ReviewsInboxView {
                                     })
                                     .child(summary.review.title.clone()),
                             )
-                            .child(neutral_badge(summary.review.project.clone(), palette)),
+                            .when(!summary.review.project.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .max_w(px(140.))
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(neutral_badge(summary.review.project.clone(), palette)),
+                                )
+                            }),
                     )
                     .child(
                         h_flex()

@@ -128,10 +128,14 @@ pub(super) struct ThreadComposerEntry {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct PendingHistoryRestore {
-    pub(super) target: Box<ReviewJumpCheckpoint>,
+pub(super) struct HistoryRollback {
     pub(super) prev_back: VecDeque<ReviewJumpCheckpoint>,
     pub(super) prev_forward: VecDeque<ReviewJumpCheckpoint>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingHistoryRestore {
+    pub(super) target: Box<ReviewJumpCheckpoint>,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +150,7 @@ pub(super) struct LoadTarget {
     pub(super) revision: i32,
     pub(super) compare_revision: i32,
     pub(super) kind: LoadKind,
+    pub(super) history_rollback: Option<HistoryRollback>,
 }
 
 impl LoadTarget {
@@ -280,8 +285,8 @@ pub struct ReviewDetailView {
     pub(crate) selected_file_path: Option<String>,
     pub(crate) pending_scroll_line: Option<DiffLinePosition>,
     pub(super) pending_scroll_file: Option<String>,
-    pending_diff_scroll_top: Option<ListOffset>,
-    pending_diff_restore_line: Option<DiffLinePosition>,
+    pub(super) pending_diff_scroll_top: Option<ListOffset>,
+    pub(super) pending_diff_restore_line: Option<DiffLinePosition>,
     pending_jump: Option<PendingJump>,
     pub(super) pending_load_target: Option<LoadTarget>,
     pub(super) failed_load_target: Option<FailedLoadTarget>,
@@ -697,6 +702,7 @@ impl ReviewDetailView {
             revision: self.viewed_revision,
             compare_revision: self.compare_revision,
             kind: LoadKind::Refresh,
+            history_rollback: None,
         });
         self.load_review(target, window, cx);
     }
@@ -737,25 +743,35 @@ impl ReviewDetailView {
         self.reload(window, cx);
     }
 
-    pub(super) fn dismiss_load_error(&mut self, cx: &mut Context<Self>) {
-        self.error = None;
-        if let Some(FailedLoadTarget {
-            target:
-                LoadTarget {
-                    kind: LoadKind::RestoreCheckpoint(restore),
-                    ..
-                },
-        }) = self.failed_load_target.take()
-        {
-            self.rollback_history_restore(restore, cx);
+    fn capture_history_rollback(&self) -> HistoryRollback {
+        HistoryRollback {
+            prev_back: self.nav_back.clone(),
+            prev_forward: self.nav_forward.clone(),
         }
-        cx.notify();
     }
 
-    fn rollback_history_restore(&mut self, restore: PendingHistoryRestore, cx: &mut Context<Self>) {
-        self.nav_back = restore.prev_back;
-        self.nav_forward = restore.prev_forward;
+    fn apply_history_rollback(&mut self, rollback: HistoryRollback, cx: &mut Context<Self>) {
+        self.nav_back = rollback.prev_back;
+        self.nav_forward = rollback.prev_forward;
         cx.emit(ReviewDetailEvent::NavHistoryChanged);
+    }
+
+    fn rollback_load_target(&mut self, target: LoadTarget, cx: &mut Context<Self>) {
+        if let Some(rollback) = target.history_rollback {
+            self.apply_history_rollback(rollback, cx);
+        }
+    }
+
+    fn take_and_rollback_failed_load(&mut self, cx: &mut Context<Self>) {
+        if let Some(failed) = self.failed_load_target.take() {
+            self.rollback_load_target(failed.target, cx);
+        }
+    }
+
+    pub(super) fn dismiss_load_error(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        self.take_and_rollback_failed_load(cx);
+        cx.notify();
     }
 
     fn cancel_in_flight_view_switch(&mut self, cx: &mut Context<Self>) {
@@ -768,53 +784,30 @@ impl ReviewDetailView {
             self.load_generation = self.load_generation.wrapping_add(1);
             self.load_task = None;
             self.loading = false;
-            if let Some(LoadTarget {
-                kind: LoadKind::RestoreCheckpoint(restore),
-                ..
-            }) = cancelled
-            {
-                self.rollback_history_restore(restore, cx);
+            if let Some(target) = cancelled {
+                self.rollback_load_target(target, cx);
             }
             cx.notify();
         }
-        if matches!(
-            self.failed_load_target.as_ref().map(|f| &f.target.kind),
-            Some(LoadKind::RestoreCheckpoint(_))
-        ) {
+        if self
+            .failed_load_target
+            .as_ref()
+            .is_some_and(|f| f.target.history_rollback.is_some())
+        {
             self.error = None;
-            if let Some(FailedLoadTarget {
-                target:
-                    LoadTarget {
-                        kind: LoadKind::RestoreCheckpoint(restore),
-                        ..
-                    },
-            }) = self.failed_load_target.take()
-            {
-                self.rollback_history_restore(restore, cx);
-            }
+            self.take_and_rollback_failed_load(cx);
             cx.notify();
         }
     }
 
     fn load_review(&mut self, target: LoadTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.debounced_refresh_task = None;
-        if let Some(FailedLoadTarget {
-            target:
-                LoadTarget {
-                    kind: LoadKind::RestoreCheckpoint(restore),
-                    ..
-                },
-        }) = self.failed_load_target.take()
-        {
-            self.rollback_history_restore(restore, cx);
-        }
+        self.take_and_rollback_failed_load(cx);
         self.pending_viewed_updates.clear();
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         if !self.connected {
-            if let LoadKind::RestoreCheckpoint(restore) = target.kind {
-                self.rollback_history_restore(restore, cx);
-            }
+            self.rollback_load_target(target, cx);
             self.pending_load_target = None;
             self.pending_jump = None;
             self.loading = false;
@@ -1221,6 +1214,7 @@ impl ReviewDetailView {
 
         self.diff_state.update(cx, |state, cx| {
             let mut prev_anchor = None;
+            let mut prev_anchor_offset = px(0.);
             if files_changed {
                 let prev_selection = state.selected_lines();
                 if pending_line.is_none()
@@ -1228,9 +1222,8 @@ impl ReviewDetailView {
                     && pending_diff_scroll_top.is_none()
                     && pending_diff_restore_line.is_none()
                 {
-                    prev_anchor = state
-                        .top_visible_line(DiffSide::Modified)
-                        .or_else(|| state.top_visible_line(DiffSide::Original));
+                    prev_anchor = state.top_visible_any_line();
+                    prev_anchor_offset = state.scroll_top().offset_in_item;
                 }
                 state.set_files(diff_files, cx);
                 if state.context_lines() != context_lines {
@@ -1283,10 +1276,12 @@ impl ReviewDetailView {
                 && !has_pending_visible_fetches
             {
                 if !state.files().is_empty() {
-                    if let Some(pos) = pending_diff_restore_line.as_ref()
-                        && state.has_line(pos)
-                    {
-                        state.scroll_to_line(pos.clone(), cx);
+                    if let Some(pos) = pending_diff_restore_line.as_ref() {
+                        if state.has_line(pos) {
+                            let offset_in_item =
+                                pending_diff_scroll_top.map_or(px(0.), |o| o.offset_in_item);
+                            state.scroll_to_line_exact(pos.clone(), offset_in_item, cx);
+                        }
                     } else if let Some(scroll_top) = pending_diff_scroll_top {
                         state.restore_scroll_top(scroll_top, cx);
                     }
@@ -1299,7 +1294,7 @@ impl ReviewDetailView {
                 && let Some(anchor) = prev_anchor
                 && state.has_line(&anchor)
             {
-                state.scroll_to_line(anchor, cx);
+                state.scroll_to_line_exact(anchor, prev_anchor_offset, cx);
             }
         });
 
@@ -1663,9 +1658,7 @@ impl ReviewDetailView {
             .map_or(self.viewed_revision, |d| d.revision.revision);
         let diff = self.diff_state.read(cx);
         let diff_scroll_top = diff.scroll_top();
-        let diff_top_line = diff
-            .top_visible_line(DiffSide::Modified)
-            .or_else(|| diff.top_visible_line(DiffSide::Original));
+        let diff_top_line = diff.top_visible_any_line();
         ReviewJumpCheckpoint {
             viewed_revision,
             compare_revision: self.compare_revision,
@@ -1697,8 +1690,7 @@ impl ReviewDetailView {
     fn apply_restored_nav_checkpoint(
         &mut self,
         cp: ReviewJumpCheckpoint,
-        prev_back: VecDeque<ReviewJumpCheckpoint>,
-        prev_forward: VecDeque<ReviewJumpCheckpoint>,
+        history_rollback: Option<HistoryRollback>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1717,9 +1709,8 @@ impl ReviewDetailView {
                     compare_revision: cp.compare_revision,
                     kind: LoadKind::RestoreCheckpoint(PendingHistoryRestore {
                         target: Box::new(cp),
-                        prev_back,
-                        prev_forward,
                     }),
+                    history_rollback,
                 },
                 window,
                 cx,
@@ -1739,6 +1730,14 @@ impl ReviewDetailView {
                 self.pending_jump = None;
                 self.loading = false;
             }
+            if self
+                .failed_load_target
+                .as_ref()
+                .is_some_and(|f| f.target.is_switching())
+            {
+                self.failed_load_target = None;
+                self.error = None;
+            }
             if self.detail.is_some() {
                 self.sync_tree_and_diff(window, cx);
             }
@@ -1753,6 +1752,17 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if dir == HistoryStepDirection::Back
+            && (self.pending_load_target.as_ref().is_some_and(|t| {
+                matches!(t.kind, LoadKind::SwitchView { .. }) && t.history_rollback.is_some()
+            }) || self.failed_load_target.as_ref().is_some_and(|f| {
+                matches!(f.target.kind, LoadKind::SwitchView { .. })
+                    && f.target.history_rollback.is_some()
+            }))
+        {
+            self.cancel_in_flight_view_switch(cx);
+            return true;
+        }
         let Some(peeked) = (match dir {
             HistoryStepDirection::Back => self.nav_back.back(),
             HistoryStepDirection::Forward => self.nav_forward.back(),
@@ -1781,7 +1791,9 @@ impl ReviewDetailView {
                     .cancel_text("Stay")
                     .on_ok(move |_, window, cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            this.commit_history_step(dir, window, cx);
+                            if this.commit_history_step(dir, window, cx) {
+                                this.focus_handle.focus(window, cx);
+                            }
                         });
                         true
                     })
@@ -1797,56 +1809,93 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (pending_restore, from_failed, saved_error) = if matches!(
+        struct ChainedRestoreState {
+            target: LoadTarget,
+            from_failed: bool,
+            saved_error: Option<String>,
+        }
+
+        let mut chained = if matches!(
             self.pending_load_target.as_ref().map(|t| &t.kind),
             Some(LoadKind::RestoreCheckpoint(_))
         ) {
-            (self.pending_load_target.take(), false, None)
+            self.pending_load_target
+                .take()
+                .map(|target| ChainedRestoreState {
+                    target,
+                    from_failed: false,
+                    saved_error: None,
+                })
         } else if matches!(
             self.failed_load_target.as_ref().map(|f| &f.target.kind),
             Some(LoadKind::RestoreCheckpoint(_))
         ) {
-            let err = self.error.take();
-            (self.failed_load_target.take().map(|f| f.target), true, err)
+            let saved_error = self.error.take();
+            self.failed_load_target
+                .take()
+                .map(|failed| ChainedRestoreState {
+                    target: failed.target,
+                    from_failed: true,
+                    saved_error,
+                })
         } else {
-            (None, false, None)
+            None
         };
-        let (orig_prev_back, orig_prev_forward, current) = if let Some(LoadTarget {
+
+        let active_rev = self
+            .detail
+            .as_ref()
+            .map_or(self.viewed_revision, |d| d.revision.revision);
+        let peeked_will_switch = match dir {
+            HistoryStepDirection::Back => self.nav_back.back(),
+            HistoryStepDirection::Forward => self.nav_forward.back(),
+        }
+        .is_some_and(|cp| {
+            cp.viewed_revision > 0
+                && (cp.viewed_revision != active_rev || cp.compare_revision != self.compare_revision)
+        });
+
+        let rollback = if peeked_will_switch {
+            chained
+                .as_mut()
+                .and_then(|c| c.target.history_rollback.take())
+                .or_else(|| Some(self.capture_history_rollback()))
+        } else {
+            None
+        };
+        let current = if let Some(LoadTarget {
             kind: LoadKind::RestoreCheckpoint(restore),
             ..
-        }) = &pending_restore
+        }) = chained.as_ref().map(|c| &c.target)
         {
-            (
-                restore.prev_back.clone(),
-                restore.prev_forward.clone(),
-                (*restore.target).clone(),
-            )
+            (*restore.target).clone()
         } else {
-            (
-                self.nav_back.clone(),
-                self.nav_forward.clone(),
-                self.capture_nav_checkpoint(cx),
-            )
+            self.capture_nav_checkpoint(cx)
         };
         let Some(target) =
             commit_history_step(dir, &mut self.nav_back, &mut self.nav_forward, current)
         else {
-            if let Some(prev) = pending_restore {
-                if from_failed {
-                    self.error = saved_error;
-                    self.failed_load_target = Some(FailedLoadTarget { target: prev });
+            if let Some(mut prev) = chained {
+                if prev.target.history_rollback.is_none() {
+                    prev.target.history_rollback = rollback;
+                }
+                if prev.from_failed {
+                    self.error = prev.saved_error;
+                    self.failed_load_target = Some(FailedLoadTarget {
+                        target: prev.target,
+                    });
                 } else {
-                    self.pending_load_target = Some(prev);
+                    self.pending_load_target = Some(prev.target);
                 }
             }
             return false;
         };
-        if pending_restore.is_some() {
+        if chained.is_some() {
             self.load_generation = self.load_generation.wrapping_add(1);
             self.load_task = None;
             self.loading = false;
         }
-        self.apply_restored_nav_checkpoint(target, orig_prev_back, orig_prev_forward, window, cx);
+        self.apply_restored_nav_checkpoint(target, rollback, window, cx);
         true
     }
 
@@ -2047,6 +2096,8 @@ impl ReviewDetailView {
         if self.active_tab == tab {
             return;
         }
+        self.resizing_files_pane = None;
+        self.resizing_overview_rail = None;
         self.cancel_in_flight_view_switch(cx);
         self.push_nav_checkpoint(cx);
         self.active_tab = tab;
@@ -2141,9 +2192,14 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let active = self
+        let displayed = self.detail.as_ref().map(|d| ActiveViewTarget {
+            revision: d.revision.revision,
+            compare_revision: self.compare_revision,
+        });
+        let in_flight = self
             .pending_load_target
             .as_ref()
+            .filter(|t| t.is_switching())
             .map(|t| ActiveViewTarget {
                 revision: if t.revision > 0 {
                     t.revision
@@ -2151,38 +2207,44 @@ impl ReviewDetailView {
                     self.viewed_revision
                 },
                 compare_revision: t.compare_revision,
-            })
-            .or_else(|| {
-                self.detail.as_ref().map(|d| ActiveViewTarget {
-                    revision: d.revision.revision,
-                    compare_revision: self.compare_revision,
-                })
-            })
-            .unwrap_or(ActiveViewTarget {
-                revision: self.viewed_revision,
-                compare_revision: self.compare_revision,
             });
+        let active = in_flight.or(displayed).unwrap_or(ActiveViewTarget {
+            revision: self.viewed_revision,
+            compare_revision: self.compare_revision,
+        });
         let resolved_target_rev = if target_revision == 0 {
             active.revision
         } else {
             target_revision
         };
-        if pending_jump.is_none()
-            && active.revision > 0
-            && resolved_target_rev == active.revision
-            && target_compare == active.compare_revision
-        {
-            return;
+        if pending_jump.is_none() && resolved_target_rev > 0 {
+            if let Some(flight) = in_flight
+                && resolved_target_rev == flight.revision
+                && target_compare == flight.compare_revision
+            {
+                return;
+            }
+            if let Some(shown) = displayed
+                && resolved_target_rev == shown.revision
+                && target_compare == shown.compare_revision
+            {
+                if in_flight.is_some() {
+                    self.cancel_in_flight_view_switch(cx);
+                }
+                return;
+            }
         }
 
         if !self.has_unsent_inline_draft(cx) {
             self.cancel_in_flight_view_switch(cx);
+            let rollback = self.capture_history_rollback();
             self.push_nav_checkpoint(cx);
             self.load_review(
                 LoadTarget {
                     revision: target_revision,
                     compare_revision: target_compare,
                     kind: LoadKind::SwitchView { pending_jump },
+                    history_rollback: Some(rollback),
                 },
                 window,
                 cx,
@@ -2206,12 +2268,14 @@ impl ReviewDetailView {
                     let jump = jump.clone();
                     let _ = weak.update(cx, |this, cx| {
                         this.cancel_in_flight_view_switch(cx);
+                        let rollback = this.capture_history_rollback();
                         this.push_nav_checkpoint(cx);
                         this.load_review(
                             LoadTarget {
                                 revision: target_revision,
                                 compare_revision: target_compare,
                                 kind: LoadKind::SwitchView { pending_jump: jump },
+                                history_rollback: Some(rollback),
                             },
                             window,
                             cx,

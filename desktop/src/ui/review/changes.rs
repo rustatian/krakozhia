@@ -2,9 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::list::ListItem;
@@ -27,8 +26,9 @@ use crate::ui::code_diff::{
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
     PaneResizeDrag, PaneResizeUpdate, ResizeHandleAnchor, SegmentOption, action_button,
-    composer_card, empty_state, error_panel, markdown_view, neutral_badge, segmented_control,
-    surface_card, tone_badge, tree_filter_field, update_pane_resize_drag, vertical_resize_handle,
+    composer_card, empty_state, error_panel, markdown_view, neutral_badge,
+    pane_resize_capture_layer, segmented_control, surface_card, tone_badge, tree_filter_field,
+    update_pane_resize_drag, vertical_resize_handle,
 };
 
 use super::badges::{file_change_style, finding_severity_style, now_unix_secs};
@@ -818,8 +818,7 @@ impl ReviewDetailView {
         let view_drag_down = view.clone();
         let view_drag_reset = view.clone();
         let view_drag_move = view.clone();
-        let view_drag_up = view.clone();
-        let view_drag_out = view;
+        let view_drag_up = view;
 
         let resize_handle = vertical_resize_handle(
             "review-changes-resize-handle",
@@ -859,46 +858,51 @@ impl ReviewDetailView {
                     .min_h_0()
                     .size_full()
                     .overflow_hidden()
-                    .on_mouse_move(move |ev, window, cx| {
-                        if view_drag_move.read(cx).resizing_files_pane.is_none() {
-                            return;
-                        }
-                        view_drag_move.update(cx, |this, cx| {
-                            let max_w = this.effective_files_pane_max_w(window);
-                            let mut width = this.effective_files_pane_width(window);
-                            match update_pane_resize_drag(
-                                &mut this.resizing_files_pane,
-                                &mut width,
-                                ev,
-                                FILES_PANE_MIN_W,
-                                max_w,
-                                false,
-                            ) {
-                                PaneResizeUpdate::Resized => {
-                                    this.files_pane_width = width;
+                    .child(pane_resize_capture_layer(
+                        is_dragging,
+                        move |ev, window, cx| {
+                            if view_drag_move.read(cx).resizing_files_pane.is_none() {
+                                return false;
+                            }
+                            view_drag_move.update(cx, |this, cx| {
+                                if !this.files_pane_open {
+                                    this.resizing_files_pane = None;
                                     cx.notify();
+                                    return true;
                                 }
-                                PaneResizeUpdate::Ended => {
+                                let max_w = this.effective_files_pane_max_w(window);
+                                let mut width = this.effective_files_pane_width(window);
+                                match update_pane_resize_drag(
+                                    &mut this.resizing_files_pane,
+                                    &mut width,
+                                    ev,
+                                    FILES_PANE_MIN_W,
+                                    max_w,
+                                    false,
+                                ) {
+                                    PaneResizeUpdate::Resized => {
+                                        this.files_pane_width = width;
+                                        cx.notify();
+                                    }
+                                    PaneResizeUpdate::Ended => {
+                                        cx.notify();
+                                    }
+                                    PaneResizeUpdate::Unchanged => {}
+                                }
+                                true
+                            })
+                        },
+                        move |_, cx| {
+                            view_drag_up.update(cx, |this, cx| {
+                                if this.resizing_files_pane.take().is_some() {
                                     cx.notify();
+                                    true
+                                } else {
+                                    false
                                 }
-                                PaneResizeUpdate::Unchanged => {}
-                            }
-                        });
-                    })
-                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                        view_drag_up.update(cx, |this, cx| {
-                            if this.resizing_files_pane.take().is_some() {
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                        view_drag_out.update(cx, |this, cx| {
-                            if this.resizing_files_pane.take().is_some() {
-                                cx.notify();
-                            }
-                        });
-                    })
+                            })
+                        },
+                    ))
                     .when_some(sidebar_panel, |el, panel| el.child(panel))
                     .child(right_panel)
                     .when(self.files_pane_open, |el| el.child(resize_handle)),

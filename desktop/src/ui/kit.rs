@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, Animation, AnimationExt as _, AnyElement, App, ClickEvent, ClipboardItem, Div,
-    ElementId, Entity, FocusHandle, Focusable as _, FontWeight, Hsla, InteractiveElement,
-    Interactivity, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, ParentElement as _,
-    Pixels, RenderOnce, ScrollEvent, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, Subscription, Task, Window, div,
-    ease_out_quint, point, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, ClickEvent, ClipboardItem, CursorStyle,
+    DispatchPhase, Div, ElementId, Entity, FocusHandle, Focusable as _, FontWeight, Hsla,
+    InteractiveElement, Interactivity, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, RenderOnce, ScrollEvent, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Subscription, Task, Window,
+    canvas, div, ease_out_quint, point, px,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::notification::NotificationType;
@@ -180,6 +180,45 @@ pub fn vertical_resize_handle(
                 .group_hover(group_hover_name, move |s| s.bg(hover_color)),
         )
         .into_any_element()
+}
+
+/// Registers window-level capture listeners for a vertical split-pane resize drag.
+pub fn pane_resize_capture_layer(
+    active: bool,
+    on_move: impl Fn(&MouseMoveEvent, &mut Window, &mut App) -> bool + 'static,
+    on_up: impl Fn(&mut Window, &mut App) -> bool + 'static,
+) -> AnyElement {
+    let on_move = Rc::new(on_move);
+    let on_up = Rc::new(on_up);
+    canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            if active {
+                window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+            }
+            let on_move = Rc::clone(&on_move);
+            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                if on_move(ev, window, cx) && ev.dragging() {
+                    cx.stop_propagation();
+                }
+            });
+            let on_up = Rc::clone(&on_up);
+            window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                    return;
+                }
+                if on_up(window, cx) {
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }
 
 fn compact_search_box(
