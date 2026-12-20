@@ -25,7 +25,7 @@ use crate::theme::{ThemePreference, apply_theme, register_bundled_fonts};
 use crate::ui::code_diff::{DiffLineRange, DiffSide};
 use crate::ui::{AppShell, NextTutorialStep, PrevTutorialStep, bind_keys};
 
-use super::detail::{ExplorerKey, StepFileCacheKey, WatchStreamState};
+use super::detail::{ExplorerKey, StepFileCacheKey, TutorialResizeTarget, WatchStreamState};
 use super::{
     TutorialCodeMode, TutorialSelection, TutorialStatusFilter, TutorialsInboxEvent,
     tutorial_notification_tag,
@@ -3703,5 +3703,236 @@ async fn rev6_tutorial_inbox_badges_pending_clears_reset_priority_and_hidden_dra
     assert!(
         saw_move.get(),
         "hidden pane drag abort must not swallow mouse move propagation"
+    );
+}
+
+#[gpui::test]
+async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_and_toggle(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, point, px, size};
+
+    use crate::ui::code_diff::{DiffLinePosition, DiffRowAnchor, DiffTopAnchor};
+    use crate::ui::kit::Metrics;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    // #872 / #883: Long tutorial title must not shrink language or project badge wrappers,
+    // and language badge stays capped at 96px.
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.tutorials_inbox.clone());
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Tutorials, window, cx);
+        });
+    });
+    pump_until(visual_cx, "tutorial inbox loaded for rev7", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            !inbox.tutorials.is_empty() && !inbox.loading
+        })
+    });
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        let mut r = inbox.tutorials[0].clone();
+        r.tutorial.id = "tut_lang_cap".to_string();
+        r.tutorial.title =
+            "Very long tutorial title that must truncate before shrinking adjacent badges"
+                .to_string();
+        r.tutorial.project = "krakozhia".to_string();
+        r.tutorial.language = "typescript-react-extended-edition".to_string();
+        inbox.tutorials = vec![r];
+        cx.notify();
+    });
+    visual_cx.simulate_resize(size(px(1280.), px(720.)));
+    draw_frames(visual_cx, 3);
+    let wide_proj = visual_cx
+        .debug_bounds("tutorial-inbox-project-tut_lang_cap")
+        .expect("wide tutorial project badge")
+        .size
+        .width;
+    let wide_lang = visual_cx
+        .debug_bounds("tutorial-inbox-language-tut_lang_cap")
+        .expect("wide tutorial language badge")
+        .size
+        .width;
+    assert!(
+        f32::from(wide_lang) <= 96.5,
+        "tutorial language badge must cap at 96px, got {wide_lang:?}"
+    );
+    visual_cx.simulate_resize(size(px(860.), px(720.)));
+    draw_frames(visual_cx, 3);
+    let narrow_proj = visual_cx
+        .debug_bounds("tutorial-inbox-project-tut_lang_cap")
+        .expect("narrow tutorial project badge")
+        .size
+        .width;
+    let narrow_lang = visual_cx
+        .debug_bounds("tutorial-inbox-language-tut_lang_cap")
+        .expect("narrow tutorial language badge")
+        .size
+        .width;
+    assert!(
+        f32::from(narrow_proj) >= f32::from(wide_proj) - 0.5,
+        "project badge must not shrink (wide={wide_proj:?}, narrow={narrow_proj:?})"
+    );
+    assert!(
+        f32::from(narrow_lang) >= f32::from(wide_lang) - 0.5,
+        "language badge must not shrink (wide={wide_lang:?}, narrow={narrow_lang:?})"
+    );
+
+    // Navigate to TutorialDetail for #878, #885, #887, #892.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded for rev7", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    // #878: select_step and set_code_mode clear pending_scroll_line, and missing anchor skips ListOffset fallback.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            let pos = DiffLinePosition::new("src/missing.rs", DiffSide::Modified, 9);
+            tut.pending_scroll_line = Some(pos.clone());
+            tut.set_code_mode(TutorialCodeMode::Full, window, cx);
+            assert!(tut.pending_scroll_line.is_none());
+
+            tut.pending_scroll_line = Some(pos);
+            tut.select_step(2, window, cx);
+            assert!(tut.pending_scroll_line.is_none());
+        });
+    });
+    pump_until(visual_cx, "step 2 files loaded for #878", || {
+        visual_cx.read_entity(&tut_entity, |tut, cx| {
+            !tut.diff_state.read(cx).files().is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            let pos = DiffLinePosition::new("src/missing.rs", DiffSide::Modified, 9);
+            tut.diff_state.update(cx, |s, cx| {
+                s.restore_scroll_top(
+                    gpui::ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    },
+                    cx,
+                );
+            });
+            tut.pending_diff_restore_anchor = Some(DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(pos),
+                offset_in_item: px(0.),
+            });
+            tut.pending_diff_scroll_top = Some(gpui::ListOffset {
+                item_ix: 2,
+                offset_in_item: px(10.),
+            });
+            tut.sync_step_views(window, cx);
+            assert!(tut.pending_diff_restore_anchor.is_none());
+            assert!(tut.pending_diff_scroll_top.is_none());
+            assert_eq!(tut.diff_state.read(cx).scroll_top().item_ix, 0);
+        });
+    });
+
+    // #885: Capturing history while pending_scroll_line is set preserves it across Back -> Forward.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            let pending_pos = DiffLinePosition::new("src/uncached.rs", DiffSide::Modified, 4);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.pending_scroll_line = Some(pending_pos.clone());
+            tut.select_overview(window, cx);
+            assert!(tut.pending_scroll_line.is_none());
+            assert!(tut.go_back(window, cx));
+            assert_eq!(tut.pending_scroll_line, Some(pending_pos));
+        });
+    });
+
+    // #892: Opening curriculum rail at 1000px closes Checks drawer before hiding Files pane.
+    visual_cx.simulate_resize(size(px(1000.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_open = false;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = true;
+            tut.toggle_curriculum_rail(window, cx);
+            assert!(tut.curriculum_rail_open);
+            assert!(tut.files_pane_open);
+            assert!(!tut.checks_drawer_open);
+        });
+    });
+
+    // #887: Dragging Files divider left while CurriculumRail is clamped moves the Files divider left.
+    visual_cx.simulate_resize(size(px(1060.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_open = true;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = false;
+            tut.curriculum_rail_width = 360.0;
+            tut.files_pane_width = 260.0;
+            tut.last_resized_pane = Some(TutorialResizeTarget::FilesPane);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let (rail_before, files_before) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail before"),
+            layout.files_pane.expect("files before"),
+        )
+    });
+    let files_handle_x = px(Metrics::SIDEBAR_W + rail_before + files_before);
+    visual_cx.simulate_mouse_down(
+        point(files_handle_x, px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_move(
+        point(files_handle_x - px(40.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        point(files_handle_x - px(40.), px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 2);
+    let (rail_after, files_after) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail after"),
+            layout.files_pane.expect("files after"),
+        )
+    });
+    assert!(
+        (rail_after - rail_before).abs() <= 1.0,
+        "clamped rail must not expand while dragging Files left (before={rail_before}, after={rail_after})"
+    );
+    assert!(
+        (files_after - (files_before - 40.0)).abs() <= 1.5,
+        "Files divider must track cursor left by 40px (before={files_before}, after={files_after})"
     );
 }

@@ -1,4 +1,3 @@
-use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 use std::rc::Rc;
 
@@ -195,7 +194,7 @@ fn merge_tutorial_pages(
     pages: Vec<Vec<TutorialSummaryItem>>,
     status_filter: TutorialStatusFilter,
 ) -> Vec<TutorialSummaryItem> {
-    let multi_page = pages.len() > 1;
+    let multi_page = pages.iter().filter(|page| !page.is_empty()).count() > 1;
     let mut seen = HashSet::new();
     let mut merged = Vec::new();
     for page in pages {
@@ -212,14 +211,18 @@ fn merge_tutorial_pages(
     }
     if multi_page {
         merged.sort_by(|a, b| {
-            let key = |r: &TutorialSummaryItem| {
-                r.tutorial
-                    .updated_at
-                    .map_or((i64::MIN, 0), |s| (s, r.tutorial.updated_at_nanos))
-            };
-            Reverse(key(a))
-                .cmp(&Reverse(key(b)))
-                .then_with(|| Reverse(&a.tutorial.id).cmp(&Reverse(&b.tutorial.id)))
+            crate::state::cmp_tutorial_sort_key_desc(
+                crate::state::RecordSortKey {
+                    updated_at: a.tutorial.updated_at,
+                    updated_at_nanos: a.tutorial.updated_at_nanos,
+                    id: &a.tutorial.id,
+                },
+                crate::state::RecordSortKey {
+                    updated_at: b.tutorial.updated_at,
+                    updated_at_nanos: b.tutorial.updated_at_nanos,
+                    id: &b.tutorial.id,
+                },
+            )
         });
     }
     merged.truncate(INBOX_FETCH_LIMIT as usize);
@@ -929,6 +932,7 @@ impl Render for TutorialsInboxView {
 
                 let id_dbg = id.clone();
                 let id_proj = id.clone();
+                let id_lang = id.clone();
                 let mut left = v_flex()
                     .flex_1()
                     .min_w(px(220.))
@@ -969,6 +973,7 @@ impl Render for TutorialsInboxView {
                                         .debug_selector(move || {
                                             format!("tutorial-inbox-project-{id_proj}")
                                         })
+                                        .flex_shrink_0()
                                         .min_w_0()
                                         .max_w(px(140.))
                                         .overflow_hidden()
@@ -980,10 +985,18 @@ impl Render for TutorialsInboxView {
                             })
                             .when(!row.tutorial.language.is_empty(), |el| {
                                 el.child(
-                                    div().min_w_0().max_w(px(96.)).overflow_hidden().child(
-                                        neutral_badge(row.tutorial.language.clone(), palette)
-                                            .font_family(MONO_FONT),
-                                    ),
+                                    div()
+                                        .debug_selector(move || {
+                                            format!("tutorial-inbox-language-{id_lang}")
+                                        })
+                                        .flex_shrink_0()
+                                        .min_w_0()
+                                        .max_w(px(96.))
+                                        .overflow_hidden()
+                                        .child(
+                                            neutral_badge(row.tutorial.language.clone(), palette)
+                                                .font_family(MONO_FONT),
+                                        ),
                                 )
                             }),
                     );
@@ -1013,7 +1026,7 @@ impl Render for TutorialsInboxView {
                     );
                 }
 
-                let required_single_line_w = 332.0
+                let required_single_line_w = 344.0
                     + 374.0
                     + if layout.show_open_comments {
                         100.0
@@ -1293,13 +1306,16 @@ mod tests {
                 ..Default::default()
             }
         };
-        // Single-page response preserves backend order while removing duplicates.
+        // Single non-empty page plus an empty page preserves backend order while removing duplicates.
         let single_ids: Vec<String> = merge_tutorial_pages(
-            vec![vec![
-                row("tut_first", 10, 0, pb::TutorialStatus::Ready),
-                row("tut_second", 30, 0, pb::TutorialStatus::Ready),
-                row("tut_first", 10, 0, pb::TutorialStatus::Ready),
-            ]],
+            vec![
+                vec![
+                    row("tut_first", 10, 0, pb::TutorialStatus::Ready),
+                    row("tut_second", 30, 0, pb::TutorialStatus::Ready),
+                    row("tut_first", 10, 0, pb::TutorialStatus::Ready),
+                ],
+                Vec::new(),
+            ],
             TutorialStatusFilter::Active,
         )
         .into_iter()
@@ -1307,17 +1323,18 @@ mod tests {
         .collect();
         assert_eq!(single_ids, vec!["tut_first", "tut_second"]);
 
+        // Higher nanos must win even when its ID is lexicographically smaller (#904).
         let pages = vec![
             vec![
                 row("tut_old", 10, 0, pb::TutorialStatus::Ready),
                 row("tut_dup", 20, 0, pb::TutorialStatus::Ready),
-                row("tut_subsec_lo", 25, 100, pb::TutorialStatus::Ready),
-                row("tut_tie_a", 25, 500, pb::TutorialStatus::Ready),
+                row("tut_z_older", 25, 100, pb::TutorialStatus::Ready),
+                row("tut_a_newer", 25, 500, pb::TutorialStatus::Ready),
                 row("tut_failed", 50, 0, pb::TutorialStatus::Failed),
             ],
             vec![
                 row("tut_dup", 20, 0, pb::TutorialStatus::Ready),
-                row("tut_tie_b", 25, 500, pb::TutorialStatus::Ready),
+                row("tut_m_tie", 25, 500, pb::TutorialStatus::Ready),
                 row("tut_new", 30, 0, pb::TutorialStatus::Generating),
             ],
         ];
@@ -1330,9 +1347,9 @@ mod tests {
             active_ids,
             vec![
                 "tut_new",
-                "tut_tie_b",
-                "tut_tie_a",
-                "tut_subsec_lo",
+                "tut_m_tie",
+                "tut_a_newer",
+                "tut_z_older",
                 "tut_dup",
                 "tut_old"
             ]
@@ -1347,9 +1364,9 @@ mod tests {
             vec![
                 "tut_failed",
                 "tut_new",
-                "tut_tie_b",
-                "tut_tie_a",
-                "tut_subsec_lo",
+                "tut_m_tie",
+                "tut_a_newer",
+                "tut_z_older",
                 "tut_dup",
                 "tut_old"
             ]

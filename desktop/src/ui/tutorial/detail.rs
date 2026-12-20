@@ -96,6 +96,13 @@ pub(super) fn min_required_pane_budget(rail: bool, files: bool, drawer: bool) ->
 }
 
 #[derive(Debug, Clone, PartialEq)]
+enum TutorialDiffCheckpointTarget {
+    PendingLine(DiffLinePosition),
+    TopAnchor(DiffTopAnchor),
+    ScrollOffset(ListOffset),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 struct TutorialJumpCheckpoint {
     selection: TutorialSelection,
     code_mode: TutorialCodeMode,
@@ -104,8 +111,7 @@ struct TutorialJumpCheckpoint {
     checks_drawer_open: bool,
     overview_scroll_offset: Point<Pixels>,
     guided_scroll_offset: Point<Pixels>,
-    diff_scroll_top: ListOffset,
-    diff_top_anchor: Option<DiffTopAnchor>,
+    diff_target: TutorialDiffCheckpointTarget,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -934,6 +940,17 @@ impl TutorialDetailView {
     }
 
     fn capture_nav_checkpoint(&self, cx: &App) -> TutorialJumpCheckpoint {
+        let diff_target = if let Some(pos) = self.pending_scroll_line.clone() {
+            TutorialDiffCheckpointTarget::PendingLine(pos)
+        } else if let Some(anchor) = self.pending_diff_restore_anchor.clone() {
+            TutorialDiffCheckpointTarget::TopAnchor(anchor)
+        } else if let Some(scroll_top) = self.pending_diff_scroll_top {
+            TutorialDiffCheckpointTarget::ScrollOffset(scroll_top)
+        } else if let Some(anchor) = self.diff_state.read(cx).top_visible_anchor() {
+            TutorialDiffCheckpointTarget::TopAnchor(anchor)
+        } else {
+            TutorialDiffCheckpointTarget::ScrollOffset(self.diff_state.read(cx).scroll_top())
+        };
         TutorialJumpCheckpoint {
             selection: self.selection,
             code_mode: self.code_mode,
@@ -942,8 +959,7 @@ impl TutorialDetailView {
             checks_drawer_open: self.checks_drawer_open,
             overview_scroll_offset: self.overview_scroll_handle.offset(),
             guided_scroll_offset: self.guided_scroll_handle.offset(),
-            diff_scroll_top: self.diff_state.read(cx).scroll_top(),
-            diff_top_anchor: self.diff_state.read(cx).top_visible_anchor(),
+            diff_target,
         }
     }
 
@@ -989,14 +1005,28 @@ impl TutorialDetailView {
             });
         }
         self.checks_drawer_open = cp.checks_drawer_open;
+        self.resizing_pane = None;
         self.inline_composer = None;
         self.last_diff_signature = None;
         self.last_tree_paths = None;
         self.pending_scroll_line = None;
+        self.pending_diff_restore_anchor = None;
+        self.pending_diff_scroll_top = None;
         let restore_diff = matches!(self.selection, TutorialSelection::Step(_))
             && self.code_mode != TutorialCodeMode::Guided;
-        self.pending_diff_restore_anchor = restore_diff.then_some(cp.diff_top_anchor).flatten();
-        self.pending_diff_scroll_top = restore_diff.then_some(cp.diff_scroll_top);
+        if restore_diff {
+            match cp.diff_target {
+                TutorialDiffCheckpointTarget::PendingLine(pos) => {
+                    self.pending_scroll_line = Some(pos);
+                }
+                TutorialDiffCheckpointTarget::TopAnchor(anchor) => {
+                    self.pending_diff_restore_anchor = Some(anchor);
+                }
+                TutorialDiffCheckpointTarget::ScrollOffset(offset) => {
+                    self.pending_diff_scroll_top = Some(offset);
+                }
+            }
+        }
         self.overview_scroll_handle
             .set_offset(cp.overview_scroll_offset);
         self.guided_scroll_handle
@@ -1114,6 +1144,7 @@ impl TutorialDetailView {
             self.selected_file_path = None;
             self.last_diff_signature = None;
             self.last_tree_paths = None;
+            self.pending_scroll_line = None;
             self.pending_diff_scroll_top = None;
             self.pending_diff_restore_anchor = None;
         }
@@ -1174,6 +1205,7 @@ impl TutorialDetailView {
         self.code_mode = mode;
         self.inline_composer = None;
         self.last_diff_signature = None;
+        self.pending_scroll_line = None;
         self.pending_diff_scroll_top = None;
         self.pending_diff_restore_anchor = None;
         self.sync_step_views(window, cx);
@@ -1233,6 +1265,15 @@ impl TutorialDetailView {
         }
         self.curriculum_rail_open = true;
         let step_code = self.showing_step_code_panes();
+        // Close Checks drawer before hiding Files pane when opening the curriculum rail (#892).
+        if min_required_pane_budget(
+            true,
+            step_code && self.files_pane_open,
+            step_code && self.checks_drawer_open,
+        ) > budget
+        {
+            self.checks_drawer_open = false;
+        }
         if min_required_pane_budget(
             true,
             step_code && self.files_pane_open,
@@ -1246,14 +1287,6 @@ impl TutorialDetailView {
             {
                 self.resizing_pane = None;
             }
-        }
-        if min_required_pane_budget(
-            true,
-            step_code && self.files_pane_open,
-            step_code && self.checks_drawer_open,
-        ) > budget
-        {
-            self.checks_drawer_open = false;
         }
         cx.notify();
     }
@@ -1731,11 +1764,7 @@ impl TutorialDetailView {
                 }
             } else if let Some(anchor) = pending_diff_restore_anchor.as_ref() {
                 if !state.files().is_empty() {
-                    if !state.restore_top_anchor(anchor, true, cx)
-                        && let Some(scroll_top) = pending_diff_scroll_top
-                    {
-                        state.restore_scroll_top(scroll_top, cx);
-                    }
+                    let _ = state.restore_top_anchor(anchor, true, cx);
                     clear_pending_diff_restore_anchor = true;
                     clear_pending_diff_scroll_top = true;
                 }
@@ -2846,6 +2875,10 @@ impl Render for TutorialDetailView {
                                             this.curriculum_rail_width = width;
                                         }
                                         TutorialResizeTarget::FilesPane => {
+                                            if let Some(effective_rail) = layout.curriculum_rail {
+                                                this.curriculum_rail_width =
+                                                    this.curriculum_rail_width.min(effective_rail);
+                                            }
                                             this.files_pane_width = width;
                                         }
                                     }
