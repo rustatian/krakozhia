@@ -844,12 +844,6 @@ fn compute_pair_emphasis(old_text: &str, new_text: &str) -> Option<PairEmphasisM
     input.update_after(new_tokens.iter().map(|t| t.slice));
     let diff = ImaraDiff::compute(Algorithm::Myers, &input);
 
-    let removed_count = diff.count_removals() as usize;
-    let added_count = diff.count_additions() as usize;
-    if removed_count == 0 && added_count == 0 {
-        return None;
-    }
-
     let old_non_ws_bytes: usize = old_tokens
         .iter()
         .filter(|t| !is_whitespace_token(t.slice))
@@ -860,9 +854,6 @@ fn compute_pair_emphasis(old_text: &str, new_text: &str) -> Option<PairEmphasisM
         .filter(|t| !is_whitespace_token(t.slice))
         .map(|t| t.slice.len())
         .sum();
-    if old_non_ws_bytes == 0 || new_non_ws_bytes == 0 {
-        return None;
-    }
 
     let mut unchanged_non_ws_bytes = 0usize;
     let mut unchanged_word_tokens = 0usize;

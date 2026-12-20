@@ -688,6 +688,79 @@ fn split_file_display_path(path: &str) -> FileDisplayPath<'_> {
     }
 }
 
+struct FileHeaderLabels {
+    primary: String,
+    secondary: Option<String>,
+    tooltip: SharedString,
+}
+
+fn file_header_labels(doc: &DiffDocument) -> FileHeaderLabels {
+    let path_str = doc.path().as_ref();
+    let parts = split_file_display_path(path_str);
+    let (tooltip, secondary) = match doc.old_path() {
+        Some(old) if old.as_ref() != path_str => {
+            let label = format!("{old} -> {path_str}");
+            (SharedString::from(label.clone()), Some(label))
+        }
+        _ => (doc.path().clone(), parts.dir.map(str::to_string)),
+    };
+    FileHeaderLabels {
+        primary: parts.name.to_string(),
+        secondary,
+        tooltip,
+    }
+}
+
+fn render_gutter_add_button(
+    id: (&'static str, usize),
+    row_group: SharedString,
+    selected: bool,
+    add_target: Option<(&AddAnnotationFn, DiffLinePosition)>,
+    state_entity: &Entity<DiffState>,
+    palette: ThemePalette,
+) -> AnyElement {
+    let Some((on_add, pos)) = add_target else {
+        return div()
+            .w(px(ADD_BTN_WIDTH_PX))
+            .flex_shrink_0()
+            .into_any_element();
+    };
+    let on_add = Rc::clone(on_add);
+    let state_add = state_entity.clone();
+    let interactive_hover = palette.interactive.opacity(0.88);
+    div()
+        .w(px(ADD_BTN_WIDTH_PX))
+        .h(px(LINE_HEIGHT_PX))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id(id)
+                .w(px(18.))
+                .h(px(18.))
+                .rounded(px(Metrics::RADIUS_SM))
+                .bg(palette.interactive)
+                .shadow_xs()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(gpui::white())
+                .when(!selected, |el| {
+                    el.opacity(0.0).group_hover(row_group, |s| s.opacity(1.0))
+                })
+                .hover(move |s| s.bg(interactive_hover))
+                .on_click(move |_, window, cx| {
+                    let range = state_add.read(cx).range_for_add_button(pos.clone());
+                    on_add(&range, window, cx);
+                })
+                .child(Icon::new(IconName::Plus).size(px(11.))),
+        )
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_file_header_row(
     row_ix: usize,
@@ -707,30 +780,22 @@ fn render_file_header_row(
     } else {
         IconName::ChevronDown
     };
-    let path_str = doc.path().as_ref();
-    let parts = split_file_display_path(path_str);
-    let (tooltip_text, secondary_text) = match doc.old_path() {
-        Some(old) if old.as_ref() != path_str => {
-            let tip = SharedString::from(format!("{old} -> {path_str}"));
-            let dir_part = match parts.dir {
-                Some(dir) => format!("{old} -> {dir}"),
-                None => old.to_string(),
-            };
-            (tip, Some(dir_part))
-        }
-        _ => (doc.path().clone(), parts.dir.map(str::to_string)),
-    };
-    let primary_name = parts.name.to_string();
+    let FileHeaderLabels {
+        primary: primary_name,
+        secondary: secondary_text,
+        tooltip: tooltip_text,
+    } = file_header_labels(doc);
     let prefix_el = cfg.header_prefix.as_ref().map(|f| f(doc, window, cx));
     let suffix_el = cfg.header_suffix.as_ref().map(|f| f(doc, window, cx));
 
     let header = pin_to_viewport(
         h_flex()
+            .id(("code-diff-file-hdr", row_ix))
             .w_full()
             .min_w_0()
             .min_h(px(38.))
             .bg(palette.surface)
-            .when(row_ix == 0 || !prev_is_file_header, |el| el.border_t_1())
+            .when(!prev_is_file_header, |el| el.border_t_1())
             .border_b_1()
             .border_color(palette.border_subtle)
             .items_center()
@@ -1054,6 +1119,7 @@ impl Element for WordDiffText {
 #[allow(clippy::too_many_arguments)]
 fn build_code_element(
     line: &DiffLine,
+    side: DiffSide,
     segment_ix: usize,
     line_ix: usize,
     syntax_highlight: bool,
@@ -1066,7 +1132,7 @@ fn build_code_element(
     let styled_text = if text_str.is_empty() {
         StyledText::new(SharedString::from(" "))
     } else if syntax_highlight
-        && let Some(runs) = highlighted.and_then(|h| h.syntax_line_runs(segment_ix, line_ix))
+        && let Some(runs) = highlighted.and_then(|h| h.syntax_line_runs(side, segment_ix, line_ix))
         && !runs.is_empty()
     {
         StyledText::new(line.text.clone()).with_highlights(runs.iter().cloned())
@@ -1288,54 +1354,18 @@ fn render_unified_line_row(
 
     let row_group = SharedString::from(format!("code-diff-row-grp-{row_ix}"));
     let show_marker_col = !cfg.overlays.gutter_markers.is_empty();
-    let add_btn = if let (Some(on_add), Some(add_anchor)) = (&cfg.on_add_annotation, add_anchor) {
-        let on_add = Rc::clone(on_add);
-        let state_add = state_entity.clone();
-        let path_add = doc.path().clone();
-        let interactive_hover = palette.interactive.opacity(0.88);
-        div()
-            .w(px(ADD_BTN_WIDTH_PX))
-            .h(px(LINE_HEIGHT_PX))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .id(("code-diff-add", row_ix))
-                    .w(px(18.))
-                    .h(px(18.))
-                    .rounded(px(Metrics::RADIUS_SM))
-                    .bg(palette.interactive)
-                    .shadow_xs()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_color(gpui::white())
-                    .when(!selected, |el| {
-                        el.opacity(0.0)
-                            .group_hover(row_group.clone(), |s| s.opacity(1.0))
-                    })
-                    .hover(move |s| s.bg(interactive_hover))
-                    .on_click(move |_, window, cx| {
-                        let pos = DiffLinePosition::new(
-                            path_add.clone(),
-                            add_anchor.side,
-                            add_anchor.line,
-                        );
-                        let range = state_add.read(cx).range_for_add_button(pos);
-                        on_add(&range, window, cx);
-                    })
-                    .child(Icon::new(IconName::Plus).size(px(11.))),
-            )
-            .into_any_element()
-    } else {
-        div()
-            .w(px(ADD_BTN_WIDTH_PX))
-            .flex_shrink_0()
-            .into_any_element()
-    };
+    let add_target = cfg
+        .on_add_annotation
+        .as_ref()
+        .zip(add_anchor.map(|a| DiffLinePosition::new(doc.path().clone(), a.side, a.line)));
+    let add_btn = render_gutter_add_button(
+        ("code-diff-add", row_ix),
+        row_group.clone(),
+        selected,
+        add_target,
+        state_entity,
+        palette,
+    );
 
     let num_cell = |id_tag: &'static str, num: Option<usize>, click_side: DiffSide| {
         let entity_sel = state_entity.clone();
@@ -1377,8 +1407,13 @@ fn render_unified_line_row(
             })
     };
 
+    let highlight_side = match line.kind {
+        DiffLineKind::Deleted => DiffSide::Original,
+        DiffLineKind::Added | DiffLineKind::Context => DiffSide::Modified,
+    };
     let code_el = build_code_element(
         line,
+        highlight_side,
         segment_ix,
         line_ix,
         cfg.syntax_highlight,
@@ -1459,16 +1494,18 @@ fn render_unified_line_row(
         for ann in anns {
             ann_stack = ann_stack.child(render_ann(ann, window, cx));
         }
+        let scroll_w = f32::from(cfg.horizontal_scroll.bounds().size.width);
+        let avail_w = if scroll_w > 0.0 {
+            scroll_w
+        } else {
+            f32::from(window.viewport_size().width)
+        };
+        let left_pad = unified_gutter_width(cfg, single_column).min((avail_w - 320.0).max(16.0));
         return v_flex()
             .w_full()
             .min_w_0()
             .child(line_row)
-            .child(render_annotation_tray(
-                unified_gutter_width(cfg, single_column),
-                ann_stack,
-                cfg,
-                palette,
-            ))
+            .child(render_annotation_tray(left_pad, ann_stack, cfg, palette))
             .into_any_element();
     }
 
@@ -1549,50 +1586,18 @@ fn render_split_side_cell(
 
     let cell_group = SharedString::from(format!("{row_id_tag}-grp-{row_ix}"));
     let show_marker_col = !cfg.overlays.gutter_markers.is_empty();
-    let add_btn = if let (Some(on_add), Some(num)) = (&cfg.on_add_annotation, line_no) {
-        let on_add = Rc::clone(on_add);
-        let state_add = state_entity.clone();
-        let path_add = doc.path().clone();
-        let interactive_hover = palette.interactive.opacity(0.88);
-        div()
-            .w(px(ADD_BTN_WIDTH_PX))
-            .h(px(LINE_HEIGHT_PX))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .id((id_suffix, row_ix))
-                    .w(px(18.))
-                    .h(px(18.))
-                    .rounded(px(Metrics::RADIUS_SM))
-                    .bg(palette.interactive)
-                    .shadow_xs()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_color(gpui::white())
-                    .when(!selected, |el| {
-                        el.opacity(0.0)
-                            .group_hover(cell_group.clone(), |s| s.opacity(1.0))
-                    })
-                    .hover(move |s| s.bg(interactive_hover))
-                    .on_click(move |_, window, cx| {
-                        let pos = DiffLinePosition::new(path_add.clone(), side, num);
-                        let range = state_add.read(cx).range_for_add_button(pos);
-                        on_add(&range, window, cx);
-                    })
-                    .child(Icon::new(IconName::Plus).size(px(11.))),
-            )
-            .into_any_element()
-    } else {
-        div()
-            .w(px(ADD_BTN_WIDTH_PX))
-            .flex_shrink_0()
-            .into_any_element()
-    };
+    let add_target = cfg
+        .on_add_annotation
+        .as_ref()
+        .zip(line_no.map(|num| DiffLinePosition::new(doc.path().clone(), side, num)));
+    let add_btn = render_gutter_add_button(
+        (id_suffix, row_ix),
+        cell_group.clone(),
+        selected,
+        add_target,
+        state_entity,
+        palette,
+    );
 
     let entity_sel = state_entity.clone();
     let path_sel = doc.path().clone();
@@ -1603,6 +1608,7 @@ fn render_split_side_cell(
 
     let code_el = build_code_element(
         line,
+        side,
         segment_ix,
         line_ix,
         cfg.syntax_highlight,
@@ -1841,12 +1847,10 @@ mod tests {
 
     struct HoverProbeView {
         diff_state: Entity<DiffState>,
-        render_count: Rc<Cell<usize>>,
     }
 
     impl Render for HoverProbeView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            self.render_count.set(self.render_count.get() + 1);
             div().size_full().child(
                 Diff::new(&self.diff_state)
                     .size_full()
@@ -1868,25 +1872,38 @@ mod tests {
             "fn alpha() { let x = 1; }\n",
             "fn alpha() { let x = 2; }\n",
         );
-        let render_count = Rc::new(Cell::new(0usize));
-        let count_for_view = Rc::clone(&render_count);
+        let notify_count = Rc::new(Cell::new(0usize));
+        let notify_for_probe = Rc::clone(&notify_count);
         let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
             let diff_state = cx.new(|cx| DiffState::new(vec![doc], cx));
-            let probe = cx.new(|_| HoverProbeView {
-                diff_state,
-                render_count: count_for_view,
-            });
+            let probe = cx.new(|_| HoverProbeView { diff_state });
+            cx.observe(&probe, move |_, _, _| {
+                notify_for_probe.set(notify_for_probe.get() + 1);
+            })
+            .detach();
             Root::new(probe, window, cx)
         });
         draw_frames(visual_cx, 3);
-        let before_hover = render_count.get();
+        let before_hover = notify_count.get();
 
-        // Point inside the code text area of row 1 (past the 141px gutter and below the 36px file header).
+        // Point inside the code text area of row 1 (past the 141px gutter and below the 38px file header).
         visual_cx.simulate_mouse_move(point(px(320.), px(46.)), None, Modifiers::default());
-        draw_frames(visual_cx, 2);
-        assert!(
-            render_count.get() > before_hover,
-            "hovering over the code text area must trigger a hover redraw"
+        assert_eq!(
+            notify_count.get(),
+            before_hover + 1,
+            "entering the code text area must notify the enclosing view once"
+        );
+        visual_cx.simulate_mouse_move(point(px(340.), px(46.)), None, Modifiers::default());
+        assert_eq!(
+            notify_count.get(),
+            before_hover + 1,
+            "moving within the same row must not notify again"
+        );
+        visual_cx.simulate_mouse_move(point(px(320.), px(200.)), None, Modifiers::default());
+        assert_eq!(
+            notify_count.get(),
+            before_hover + 2,
+            "leaving the code text area must notify the enclosing view once"
         );
     }
 
@@ -2096,6 +2113,28 @@ mod tests {
         assert!(
             collapsed_after_header,
             "clicking left header region must collapse file"
+        );
+    }
+
+    #[test]
+    fn renamed_file_header_labels_include_full_old_and_new_paths() {
+        let doc = DiffDocument::from_snapshots(
+            "pkg/new/service.go",
+            Some("pkg/old/handler.go".to_string()),
+            DiffFileStatus::Renamed,
+            "go",
+            "package old\n",
+            "package new\n",
+        );
+        let labels = file_header_labels(&doc);
+        assert_eq!(labels.primary, "service.go");
+        assert_eq!(
+            labels.secondary.as_deref(),
+            Some("pkg/old/handler.go -> pkg/new/service.go")
+        );
+        assert_eq!(
+            labels.tooltip.as_ref(),
+            "pkg/old/handler.go -> pkg/new/service.go"
         );
     }
 }
