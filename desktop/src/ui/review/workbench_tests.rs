@@ -5509,12 +5509,10 @@ async fn overview_tab_cards_keep_full_height_and_scroll_with_toc(cx: &mut TestAp
         "overview scroll container should overflow vertically instead of shrinking cards, got max_offset.y={max_scroll_y:?}"
     );
 
-    visual_cx.update(|_, cx| {
-        detail_entity.update(cx, |view, cx| {
-            view.overview_scroll_handle.scroll_to_top_of_item(10);
-            cx.notify();
-        });
-    });
+    let toc_bounds = visual_cx
+        .debug_bounds("overview-toc-10")
+        .expect("overview TOC entry 10 bounds must exist");
+    visual_cx.simulate_click(toc_bounds.center(), gpui::Modifiers::default());
     draw_frames(visual_cx, 2);
     let scrolled_y = visual_cx.read_entity(&detail_entity, |view, _| {
         view.overview_scroll_handle.offset().y

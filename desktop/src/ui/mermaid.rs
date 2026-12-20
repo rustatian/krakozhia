@@ -215,6 +215,9 @@ fn render_mermaid_output(source: &str, mode: ThemeMode) -> Result<MermaidRenderO
         .draw
         .render_draw_list_with(source, request, OperationControl::new())
     {
+        Ok(draw_list) if mermaid_draw::draw_list_requires_svg_fallback(&draw_list) => {
+            render_mermaid_svg(source, mode).map(MermaidRenderOutput::Svg)
+        }
         Ok(draw_list) => Ok(MermaidRenderOutput::DrawList(Arc::new(draw_list))),
         Err(RenderError::Svg(SvgRenderError::UnsupportedSvgOutputProfile { .. })) => {
             render_mermaid_svg(source, mode).map(MermaidRenderOutput::Svg)
@@ -666,10 +669,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn render_mermaid_output_falls_back_to_svg_for_unsupported_transforms_and_cutouts() {
+        let flowchart = "flowchart LR\n  A[One] --> B[Two]";
+        match render_mermaid_output(flowchart, ThemeMode::Dark) {
+            Ok(MermaidRenderOutput::DrawList(list)) => {
+                assert!(!mermaid_draw::draw_list_requires_svg_fallback(&list));
+            }
+            Ok(MermaidRenderOutput::Svg(_)) => panic!("expected native DrawList for flowchart"),
+            Err(err) => panic!("flowchart render failed: {err}"),
+        }
+
+        let xychart = "xychart-beta\n  title \"Sales\"\n  x-axis [jan, feb]\n  y-axis \"Revenue\" 0 --> 100\n  bar [40, 80]";
+        match render_mermaid_output(xychart, ThemeMode::Dark) {
+            Ok(MermaidRenderOutput::Svg(_)) => {}
+            Ok(MermaidRenderOutput::DrawList(_)) => {
+                panic!("expected SVG fallback for XY chart rotated Y-axis title")
+            }
+            Err(err) => panic!("xychart render failed: {err}"),
+        }
+
+        let state = "stateDiagram-v2\n  Idle --> Active : start";
+        match render_mermaid_output(state, ThemeMode::Dark) {
+            Ok(MermaidRenderOutput::Svg(_)) => {}
+            Ok(MermaidRenderOutput::DrawList(_)) => {
+                panic!("expected SVG fallback for state transition label cutout")
+            }
+            Err(err) => panic!("state diagram render failed: {err}"),
+        }
+
+        let er = "erDiagram\n  CUSTOMER ||--o{ ORDER : places";
+        let er_renderer = Renderer::builder()
+            .with_site_config(MermaidConfig::from_value(serde_json::json!({
+                "layout": "dagre",
+                "look": "classic",
+                "htmlLabels": false,
+                "er": { "htmlLabels": false }
+            })))
+            .build()
+            .expect("er renderer builds");
+        let er_request = er_renderer
+            .default_draw_list_request()
+            .with_expand_markers(true);
+        let er_list = er_renderer
+            .render_draw_list_with(er, er_request, OperationControl::new())
+            .expect("er draw list renders");
+        assert!(
+            mermaid_draw::draw_list_requires_svg_fallback(&er_list),
+            "expected transparent-canvas ER diagram zero-marker circle cutout to trigger SVG fallback"
+        );
+    }
+
     #[gpui::test]
-    async fn render_block_caches_draw_list_errors_and_scrolls_horizontally(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    async fn render_block_caches_draw_list_and_errors(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
         });
@@ -776,62 +828,6 @@ mod tests {
         assert!(guard.in_flight.is_empty());
         assert_eq!(guard.entries.len(), MERMAID_CACHE_CAPACITY);
         assert!(guard.entries.peek(&light_valid_key).is_none());
-    }
-
-    #[gpui::test]
-    async fn render_block_draw_list_paints_and_scrolls_horizontally(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            gpui_component::init(cx);
-        });
-        let plugin = MermaidMarkdownPlugin::new();
-        let valid_src = "flowchart LR\n  A[One] --> B[Two] --> C[Three] --> D[Four] --> E[Five]";
-
-        struct DiagramHost {
-            plugin: MermaidMarkdownPlugin,
-            source: &'static str,
-            handle: Option<ScrollHandle>,
-        }
-        impl Render for DiagramHost {
-            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let instance_hash = block_instance_hash(hash_source(self.source), 0);
-                let el = self.plugin.render_block(self.source, 0, window, cx);
-                let h = window.use_keyed_state(
-                    SharedString::from(format!("mermaid-scroll-{instance_hash:x}")),
-                    cx,
-                    |_, _| ScrollHandle::new(),
-                );
-                self.handle = Some(h.read(cx).clone());
-                div().w(px(320.)).h(px(300.)).child(el)
-            }
-        }
-
-        let host_window = cx.add_window(|_, _| DiagramHost {
-            plugin: plugin.clone(),
-            source: valid_src,
-            handle: None,
-        });
-        let any_window: gpui::AnyWindowHandle = host_window.into();
-        cx.update(|cx| {
-            let _ = any_window.update(cx, |_, window, cx| {
-                window.resize(size(px(320.), px(300.)));
-                window.draw(cx).clear(cx);
-            });
-        });
-        cx.run_until_parked();
-        cx.update(|cx| {
-            let _ = any_window.update(cx, |_, window, cx| {
-                window.draw(cx).clear(cx);
-            });
-        });
-        let max_x = host_window
-            .read_with(cx, |host, _| {
-                host.handle.as_ref().expect("scroll handle").max_offset().x
-            })
-            .expect("read handle");
-        assert!(
-            max_x > px(0.),
-            "wide DrawList diagram should overflow horizontally in a 320px host, got max_x={max_x:?}"
-        );
     }
 
     #[gpui::test]

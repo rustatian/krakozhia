@@ -817,6 +817,7 @@ impl ReviewDetailView {
                     toc_list = toc_list.child(
                         div()
                             .id(SharedString::from(format!("overview-toc-{idx}")))
+                            .debug_selector(move || format!("overview-toc-{idx}"))
                             .w_full()
                             .min_w_0()
                             .pl(indent)

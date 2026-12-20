@@ -544,29 +544,64 @@ fn paint_draw_text_runs(
     }
 }
 
-fn paint_draw_path_with_clips(
+/// Returns true when `draw_list` uses transforms or cutout windows that require SVG rendering.
+pub(super) fn draw_list_requires_svg_fallback(draw_list: &DrawList) -> bool {
+    for group in draw_list.groups() {
+        let non_identity =
+            !is_axis_aligned_identity(group.effects.as_ref().and_then(|e| e.transform));
+        for item in &group.items {
+            match item {
+                DrawItem::WindowedPath { path, window } => {
+                    if !window.cutouts.is_empty() || !window.circle_cutouts.is_empty() {
+                        return true;
+                    }
+                    if non_identity
+                        && (path.paint.stroke.is_some()
+                            || path
+                                .commands
+                                .iter()
+                                .any(|cmd| matches!(cmd, DrawPathCommand::ArcTo { .. })))
+                    {
+                        return true;
+                    }
+                }
+                DrawItem::Text(_) | DrawItem::TextRuns(_) if non_identity => return true,
+                DrawItem::Rect { paint, .. }
+                | DrawItem::Circle { paint, .. }
+                | DrawItem::Ellipse { paint, .. }
+                | DrawItem::Polygon { paint, .. }
+                    if non_identity && paint.stroke.is_some() =>
+                {
+                    return true;
+                }
+                DrawItem::Path(path)
+                    if non_identity
+                        && (path.paint.stroke.is_some()
+                            || path
+                                .commands
+                                .iter()
+                                .any(|cmd| matches!(cmd, DrawPathCommand::ArcTo { .. }))) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn paint_with_masks(
+    masks: &[ContentMask<Pixels>],
     draw_path: &DrawPath,
     opacity: f64,
     transform: Option<DrawGroupTransform>,
     ctx: &DrawContext,
     window: &mut Window,
 ) {
-    let mask = draw_path.clips.iter().find_map(|clip| match *clip {
-        DrawLocalClip::Rect { bounds, .. } => Some(ContentMask {
-            bounds: ctx.map_box(bounds, transform),
-        }),
-        DrawLocalClip::TransformedRect { .. } => None,
-    });
-    if let Some(mask) = mask {
-        window.with_content_mask(Some(mask), |window| {
-            paint_path_commands(
-                &draw_path.commands,
-                draw_path.paint,
-                opacity,
-                transform,
-                ctx,
-                window,
-            );
+    if let Some((first, rest)) = masks.split_first() {
+        window.with_content_mask(Some(*first), |window| {
+            paint_with_masks(rest, draw_path, opacity, transform, ctx, window);
         });
     } else {
         paint_path_commands(
@@ -578,6 +613,26 @@ fn paint_draw_path_with_clips(
             window,
         );
     }
+}
+
+fn paint_draw_path_with_clips(
+    draw_path: &DrawPath,
+    opacity: f64,
+    transform: Option<DrawGroupTransform>,
+    ctx: &DrawContext,
+    window: &mut Window,
+) {
+    let masks: Vec<ContentMask<Pixels>> = draw_path
+        .clips
+        .iter()
+        .filter_map(|clip| match *clip {
+            DrawLocalClip::Rect { bounds, .. } => Some(ContentMask {
+                bounds: ctx.map_box(bounds, transform),
+            }),
+            DrawLocalClip::TransformedRect { .. } => None,
+        })
+        .collect();
+    paint_with_masks(&masks, draw_path, opacity, transform, ctx, window);
 }
 
 fn paint_item(
