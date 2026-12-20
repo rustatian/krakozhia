@@ -8226,6 +8226,42 @@ fn rev9_review_inbox_title_supports_tab_and_enter(cx: &mut TestAppContext) {
         Some(want_title.as_str())
     );
 
+    // #1002: Whitespace-only review title falls back to review_id for aria_label.
+    visual_cx.update(|_, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.reviews_inbox.update(cx, |inbox, cx| {
+                if let Some(r) = inbox.reviews.iter_mut().find(|r| r.review.id == "rev_1") {
+                    r.review.title = "   ".to_string();
+                }
+                cx.notify();
+            });
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let empty_tree_json =
+        visual_cx.update(|window, _| window.debug_a11y_tree_json().expect("a11y tree json"));
+    let empty_tree: serde_json::Value =
+        serde_json::from_str(&empty_tree_json).expect("parse empty title a11y tree json");
+    let empty_link_node = empty_tree["nodes"]
+        .as_object()
+        .expect("nodes object")
+        .values()
+        .find(|n| n["element_id"].as_str() == Some("Name(\"inbox-open-rev_1\")"))
+        .unwrap_or_else(|| panic!("missing a11y node for inbox-open-rev_1 in {empty_tree_json}"));
+    assert_eq!(empty_link_node["aria"]["role"].as_str(), Some("Link"));
+    assert_eq!(empty_link_node["aria"]["label"].as_str(), Some("rev_1"));
+    visual_cx.update(|_, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.reviews_inbox.update(cx, |inbox, cx| {
+                if let Some(r) = inbox.reviews.iter_mut().find(|r| r.review.id == "rev_1") {
+                    r.review.title = want_title.clone();
+                }
+                cx.notify();
+            });
+        });
+    });
+    draw_frames(visual_cx, 2);
+
     let enter = gpui::Keystroke::parse("enter").expect("enter keystroke");
     let mut opened = false;
     for _ in 0..40 {
@@ -8502,5 +8538,92 @@ fn rev10_tab_switch_preserves_pending_file_jump_and_hunks_clears_restore(cx: &mu
                 "late Stream response must keep unchanged block in src/module_12.rs folded"
             );
         });
+    });
+
+    // #1004: Switching from Hunks to Full while the target file is still loading preserves the
+    // pending restore anchor so it restores once the file arrives.
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        if let Some(f) = guard.files_by_id.get_mut(&113) {
+            f.before_content = (1..=80)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            f.after_content = (1..=80)
+                .map(|n| {
+                    if n == 1 {
+                        "line 1 modified".to_string()
+                    } else {
+                        format!("line {n}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+        }
+    }
+    let (full_tx, full_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 113,
+        gate: full_rx,
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.focused_mode = false;
+            v.show_full_context = false;
+            v.selected_file_path = Some("src/lib.rs".to_string());
+            v.sync_tree_and_diff(window, cx);
+        });
+    });
+    pump_until(visual_cx, "lib.rs loaded while 113 held for #1004", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.diff_state
+                .read(cx)
+                .files()
+                .iter()
+                .any(|f| f.path().as_ref() == "src/lib.rs")
+                && !v.file_load_tasks.is_empty()
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.pending_diff_restore_anchor = Some(anchor_in_unchanged.clone());
+            v.sync_tree_and_diff(window, cx);
+            assert_eq!(
+                v.pending_diff_restore_anchor,
+                Some(anchor_in_unchanged.clone())
+            );
+            v.toggle_full_context(cx);
+            assert!(v.show_full_context);
+            assert_eq!(
+                v.pending_diff_restore_anchor,
+                Some(anchor_in_unchanged.clone()),
+                "switching to Full while file is loading must preserve pending restore anchor"
+            );
+        });
+    });
+    let _ = full_tx.send(());
+    pump_until(visual_cx, "held 113 loaded for #1004", || {
+        visual_cx.read_entity(&detail_entity, |v, cx| {
+            v.file_load_tasks.is_empty()
+                && v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/module_12.rs")
+        })
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert!(v.pending_diff_restore_anchor.is_none());
+        assert_eq!(
+            v.diff_state.read(cx).top_visible_anchor(),
+            Some(anchor_in_unchanged),
+            "pending anchor must restore on src/module_12.rs line 25 after switching to Full"
+        );
     });
 }

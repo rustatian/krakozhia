@@ -644,18 +644,16 @@ impl RenderOnce for Diff {
         let scroll_observer = gpui::canvas(
             |_, _, _| (),
             move |_, (), window, _| {
-                let before_scroll: Rc<Cell<Option<gpui::ListOffset>>> = Rc::new(Cell::new(None));
-                let list_state = list_state_obs.clone();
-                let scroll_gen = Rc::clone(&scroll_gen_obs);
+                let mut before_scroll: Option<gpui::ListOffset> = None;
                 window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, _| match phase {
                     gpui::DispatchPhase::Capture => {
-                        before_scroll.set(Some(list_state.logical_scroll_top()));
+                        before_scroll = Some(list_state_obs.logical_scroll_top());
                     }
                     gpui::DispatchPhase::Bubble => {
                         if let Some(prev) = before_scroll.take()
-                            && list_state.logical_scroll_top() != prev
+                            && list_state_obs.logical_scroll_top() != prev
                         {
-                            scroll_gen.set(scroll_gen.get().wrapping_add(1));
+                            scroll_gen_obs.set(scroll_gen_obs.get().wrapping_add(1));
                         }
                     }
                 });

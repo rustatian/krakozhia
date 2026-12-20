@@ -1031,7 +1031,6 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                     Some(PopoverActiveItem::AddCustom) => filtered_indices
                         .iter()
                         .position(|&orig_idx| options[orig_idx].label.as_ref() == raw_trimmed)
-                        .or_else(|| (!filtered_indices.is_empty()).then_some(0))
                         .and_then(option_item_at),
                     Some(PopoverActiveItem::Option { row_ix, key }) => {
                         let matched_by_key = filtered_indices.iter().position(|&orig_idx| {

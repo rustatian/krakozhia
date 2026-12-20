@@ -857,68 +857,77 @@ mod tests {
             "transformed positive-width stroke must trigger SVG fallback"
         );
 
-        let mut paint_and_inspect = |prepared: std::sync::Arc<mermaid_draw::PreparedDrawList>| {
-            let (_root, visual_cx) = cx.add_window_view(move |_window, _cx| {
-                struct Probe(std::sync::Arc<mermaid_draw::PreparedDrawList>);
-                impl gpui::Render for Probe {
-                    fn render(
-                        &mut self,
-                        _window: &mut gpui::Window,
-                        _cx: &mut gpui::Context<Self>,
-                    ) -> impl gpui::IntoElement {
-                        let bounds = gpui::Bounds::new(
-                            gpui::point(gpui::px(0.), gpui::px(0.)),
-                            gpui::size(gpui::px(400.), gpui::px(400.)),
-                        );
-                        let mask = gpui::ContentMask { bounds };
-                        let p = std::sync::Arc::clone(&self.0);
-                        gpui::canvas(
-                            |_, _, _| (),
-                            move |_, (), window, cx| {
-                                window.with_content_mask(Some(mask), |window| {
-                                    mermaid_draw::paint_draw_list(bounds, &p, window, cx);
-                                });
-                            },
-                        )
+        struct PaintQuadCounts {
+            filled_node_quads: usize,
+            bordered_quads: usize,
+        }
+        let mut paint_and_inspect =
+            |prepared: std::sync::Arc<mermaid_draw::PreparedDrawList>| -> PaintQuadCounts {
+                let (_root, visual_cx) = cx.add_window_view(move |_window, _cx| {
+                    struct Probe(std::sync::Arc<mermaid_draw::PreparedDrawList>);
+                    impl gpui::Render for Probe {
+                        fn render(
+                            &mut self,
+                            _window: &mut gpui::Window,
+                            _cx: &mut gpui::Context<Self>,
+                        ) -> impl gpui::IntoElement {
+                            let bounds = gpui::Bounds::new(
+                                gpui::point(gpui::px(0.), gpui::px(0.)),
+                                gpui::size(gpui::px(400.), gpui::px(400.)),
+                            );
+                            let mask = gpui::ContentMask { bounds };
+                            let p = std::sync::Arc::clone(&self.0);
+                            gpui::canvas(
+                                |_, _, _| (),
+                                move |_, (), window, cx| {
+                                    window.with_content_mask(Some(mask), |window| {
+                                        mermaid_draw::paint_draw_list(bounds, &p, window, cx);
+                                    });
+                                },
+                            )
+                        }
                     }
-                }
-                Probe(prepared)
-            });
-            visual_cx.update(|window, cx| {
-                window.draw(cx).clear(cx);
-                let scale = window.scale_factor();
-                let quads = window.painted_quads();
-                let zero_scaled = gpui::px(0.).scale(scale);
-                let max_scaled = gpui::px(399.).scale(scale);
-                let filled_node_quads = quads
-                    .iter()
-                    .filter(|q| {
-                        q.bounds.size.width > zero_scaled
-                            && q.bounds.size.width < max_scaled
-                            && q.background != gpui::transparent_black().into()
-                    })
-                    .count();
-                let bordered_quads = quads
-                    .iter()
-                    .filter(|q| q.border_widths != gpui::Edges::all(zero_scaled))
-                    .count();
-                (filled_node_quads, bordered_quads)
-            })
-        };
+                    Probe(prepared)
+                });
+                visual_cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    let scale = window.scale_factor();
+                    let quads = window.painted_quads();
+                    let zero_scaled = gpui::px(0.).scale(scale);
+                    let max_scaled = gpui::px(399.).scale(scale);
+                    let filled_node_quads = quads
+                        .iter()
+                        .filter(|q| {
+                            q.bounds.size.width > zero_scaled
+                                && q.bounds.size.width < max_scaled
+                                && q.background != gpui::transparent_black().into()
+                        })
+                        .count();
+                    let bordered_quads = quads
+                        .iter()
+                        .filter(|q| q.border_widths != gpui::Edges::all(zero_scaled))
+                        .count();
+                    PaintQuadCounts {
+                        filled_node_quads,
+                        bordered_quads,
+                    }
+                })
+            };
 
-        let (zero_filled, zero_bordered) = paint_and_inspect(zero_list);
-        let (_pos_filled, pos_bordered) = paint_and_inspect(pos_list);
+        let zero_counts = paint_and_inspect(zero_list);
+        let pos_counts = paint_and_inspect(pos_list);
         assert!(
-            zero_filled >= 1,
+            zero_counts.filled_node_quads >= 1,
             "zero-width stroke node must preserve fill quad"
         );
         assert_eq!(
-            zero_bordered, 0,
+            zero_counts.bordered_quads, 0,
             "zero-width stroke node must not emit bordered quads"
         );
         assert!(
-            pos_bordered >= 1,
-            "positive-width stroke control must emit bordered quad (got {pos_bordered})"
+            pos_counts.bordered_quads >= 1,
+            "positive-width stroke control must emit bordered quad (got {})",
+            pos_counts.bordered_quads
         );
     }
 

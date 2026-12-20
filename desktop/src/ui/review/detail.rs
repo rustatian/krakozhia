@@ -2157,9 +2157,7 @@ impl ReviewDetailView {
         }
         self.cancel_in_flight_view_switch(cx);
         self.focused_mode = focused;
-        self.pending_diff_scroll_top = None;
-        self.pending_diff_restore_anchor = None;
-        self.pending_diff_restore_scroll_gen = None;
+        self.clear_pending_diff_restore_targets();
         self.stream_sync_task = None;
         if focused {
             let selected_key = self.detail.as_ref().and_then(|detail| {
@@ -2179,9 +2177,7 @@ impl ReviewDetailView {
         }
         self.cancel_in_flight_view_switch(cx);
         self.findings_only = only;
-        self.pending_diff_scroll_top = None;
-        self.pending_diff_restore_anchor = None;
-        self.pending_diff_restore_scroll_gen = None;
+        self.clear_pending_diff_restore_targets();
         self.sync_tree_and_diff(window, cx);
     }
 
@@ -2197,8 +2193,11 @@ impl ReviewDetailView {
     }
 
     pub fn toggle_full_context(&mut self, cx: &mut Context<Self>) {
-        self.clear_pending_diff_restore_targets();
         self.show_full_context = !self.show_full_context;
+        // #1004: Clear pending restore when switching to Hunks; preserve when switching to Full.
+        if !self.show_full_context {
+            self.clear_pending_diff_restore_targets();
+        }
         let context_lines = if self.show_full_context {
             None
         } else {

@@ -797,22 +797,37 @@ impl TutorialDetailView {
         }
     }
 
-    fn prune_expired_rail_cap(&mut self, window: &Window) {
-        let Some(cap) = self.constrained_rail_cap else {
-            return;
-        };
-        let layout = self.effective_pane_layout(window);
+    fn is_rail_cap_expired(&self, cap: ConstrainedRailCap, layout: &TutorialPaneLayout) -> bool {
         if layout.curriculum_rail.is_none() || layout.files_pane.is_none() {
-            self.constrained_rail_cap = None;
-            return;
+            return true;
         }
         let preferred_rail = self
             .curriculum_rail_width
             .clamp(CURRICULUM_RAIL_MIN_W, CURRICULUM_RAIL_MAX_W);
         let max_rail = (cap.rail_width + (layout.side_budget - cap.side_budget).max(0.0))
             .clamp(CURRICULUM_RAIL_MIN_W, CURRICULUM_RAIL_MAX_W);
-        if max_rail + 0.5 >= preferred_rail {
+        max_rail + 0.5 >= preferred_rail
+    }
+
+    fn prune_expired_rail_cap(&mut self, window: &Window) {
+        let active_files_lock = self
+            .resizing_pane
+            .filter(|r| r.target == TutorialResizeTarget::FilesPane)
+            .and_then(|r| r.locked_rail);
+        if self.constrained_rail_cap.is_none() && active_files_lock.is_none() {
+            return;
+        }
+        let layout = self.effective_pane_layout(window);
+        if let Some(cap) = self.constrained_rail_cap
+            && self.is_rail_cap_expired(cap, &layout)
+        {
             self.constrained_rail_cap = None;
+        }
+        if let Some(lock) = active_files_lock
+            && self.is_rail_cap_expired(lock, &layout)
+            && let Some(resize) = self.resizing_pane.as_mut()
+        {
+            resize.locked_rail = None;
         }
     }
 

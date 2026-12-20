@@ -623,6 +623,11 @@ mod tests {
                 "partial match must not steal selection from exact match, got {:?}",
                 h.selected
             );
+            assert!(
+                h.added.is_empty(),
+                "exact match selection must not invoke on_add_custom, got {:?}",
+                h.added
+            );
         });
     }
 }

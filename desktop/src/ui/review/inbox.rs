@@ -904,7 +904,12 @@ impl Render for ReviewsInboxView {
                             .overflow_hidden()
                             .items_center()
                             .gap(px(8.))
-                            .child(
+                            .child({
+                                let title = if summary.review.title.trim().is_empty() {
+                                    review_id.clone()
+                                } else {
+                                    summary.review.title.clone()
+                                };
                                 div()
                                     .id(SharedString::from(format!("inbox-open-{review_id}")))
                                     .debug_selector({
@@ -913,7 +918,7 @@ impl Render for ReviewsInboxView {
                                     })
                                     .tab_index(0)
                                     .role(gpui::Role::Link)
-                                    .aria_label(summary.review.title.clone())
+                                    .aria_label(title.clone())
                                     .rounded(px(Metrics::RADIUS_XS))
                                     .flex_initial()
                                     .min_w(px(80.))
@@ -935,8 +940,8 @@ impl Render for ReviewsInboxView {
                                             });
                                         })
                                     })
-                                    .child(summary.review.title.clone()),
-                            )
+                                    .child(title)
+                            })
                             .when(!summary.review.project.is_empty(), |el| {
                                 el.child(
                                     div()

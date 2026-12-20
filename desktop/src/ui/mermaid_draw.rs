@@ -1606,14 +1606,17 @@ mod tests {
                     _cx: &mut gpui::Context<Self>,
                 ) -> impl gpui::IntoElement {
                     let bounds = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(500.)));
-                    let mask = ContentMask { bounds };
+                    // #1007: Narrower 350px scroll mask inside 500px canvas proves painter checks window_mask.
+                    let mask = ContentMask {
+                        bounds: Bounds::new(point(px(0.), px(0.)), size(px(350.), px(500.))),
+                    };
                     let near = self.prepared.group_bounds[0];
                     let far = if self.cull_far {
                         Some(DiagramBounds {
-                            min_x: 900.0,
-                            min_y: 900.0,
-                            max_x: 950.0,
-                            max_y: 950.0,
+                            min_x: 400.0,
+                            min_y: 300.0,
+                            max_x: 440.0,
+                            max_y: 340.0,
                         })
                     } else {
                         self.prepared.group_bounds[1]
@@ -1639,21 +1642,25 @@ mod tests {
                 cull_far: false,
             }
         });
-        let (has_near_unculled, has_far_unculled) = visual_cx.update(|window, cx| {
+        struct PaintedRectPresence {
+            has_near: bool,
+            has_far: bool,
+        }
+        let unculled = visual_cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let scale = window.scale_factor();
             let quads = window.painted_quads();
-            (
-                quads
+            PaintedRectPresence {
+                has_near: quads
                     .iter()
                     .any(|q| q.bounds.origin.x < px(50.).scale(scale)),
-                quads
+                has_far: quads
                     .iter()
                     .any(|q| q.bounds.origin.x >= px(250.).scale(scale)),
-            )
+            }
         });
-        assert!(has_near_unculled, "un-culled near rect must be painted");
-        assert!(has_far_unculled, "un-culled far rect must be painted");
+        assert!(unculled.has_near, "un-culled near rect must be painted");
+        assert!(unculled.has_far, "un-culled far rect must be painted");
 
         visual_cx.update(|window, cx| {
             probe.update(cx, |p, cx| {

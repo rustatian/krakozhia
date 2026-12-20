@@ -3826,9 +3826,14 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
         "language badge must not shrink (wide={wide_lang:?}, narrow={narrow_lang:?})"
     );
 
-    // #917 / #985 / #997: Restore mixed project rows before interactive TutorialsInboxView filter check.
+    // #917 / #985 / #997 / #1006: Keep synthetic tut_lang_cap alongside infra row before filtering
+    // so the test proves the server refresh replaced tut_lang_cap with tut_1.
+    let infra_row = saved_tutorials
+        .into_iter()
+        .find(|t| t.tutorial.project == "infra")
+        .expect("infra tutorial row");
     visual_cx.update_entity(&inbox_entity, |inbox, cx| {
-        inbox.tutorials = saved_tutorials;
+        inbox.tutorials.push(infra_row);
         cx.notify();
     });
     draw_frames(visual_cx, 2);
@@ -3838,8 +3843,12 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
                 .tutorials
                 .iter()
                 .any(|t| t.tutorial.project == "infra")
+                && inbox
+                    .tutorials
+                    .iter()
+                    .any(|t| t.tutorial.id == "tut_lang_cap")
         }),
-        "infra row must be present before filtering to krakozhia"
+        "both infra row and synthetic tut_lang_cap must be present before filtering to krakozhia"
     );
     let proj_trigger = visual_cx
         .debug_bounds("tutorials-project-filter-trigger")
@@ -4616,13 +4625,10 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
         });
     });
     draw_frames(visual_cx, 2);
-    let (rail_start, files_start) = visual_cx.update(|window, cx| {
-        let layout = tut_entity.read(cx).effective_pane_layout(window);
-        (
-            layout.curriculum_rail.expect("rail start"),
-            layout.files_pane.expect("files start"),
-        )
-    });
+    let start_layout =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_start = start_layout.curriculum_rail.expect("rail start");
+    let files_start = start_layout.files_pane.expect("files start");
     let handle_x = px(Metrics::SIDEBAR_W + rail_start + files_start);
     visual_cx.simulate_mouse_down(
         point(handle_x, px(300.)),
@@ -4659,13 +4665,10 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
         Modifiers::none(),
     );
     draw_frames(visual_cx, 2);
-    let (rail_shrunk, files_shrunk) = visual_cx.update(|window, cx| {
-        let layout = tut_entity.read(cx).effective_pane_layout(window);
-        (
-            layout.curriculum_rail.expect("rail shrunk"),
-            layout.files_pane.expect("files shrunk"),
-        )
-    });
+    let shrunk_layout =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_shrunk = shrunk_layout.curriculum_rail.expect("rail shrunk");
+    let files_shrunk = shrunk_layout.files_pane.expect("files shrunk");
     assert!(
         (rail_shrunk - 200.0).abs() <= 1.0,
         "rail must shrink to 200px at 980px viewport (got {rail_shrunk})"
@@ -4709,13 +4712,10 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
         });
     });
     draw_frames(visual_cx, 2);
-    let (rail_982, files_982) = visual_cx.update(|window, cx| {
-        let layout = tut_entity.read(cx).effective_pane_layout(window);
-        (
-            layout.curriculum_rail.expect("rail 982"),
-            layout.files_pane.expect("files 982"),
-        )
-    });
+    let layout_982 =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_982 = layout_982.curriculum_rail.expect("rail 982");
+    let files_982 = layout_982.files_pane.expect("files 982");
     let h982_x = px(Metrics::SIDEBAR_W + rail_982 + files_982);
     visual_cx.simulate_mouse_down(
         point(h982_x, px(300.)),
@@ -4765,13 +4765,10 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
         });
     });
     draw_frames(visual_cx, 2);
-    let (rail_990, files_990) = visual_cx.update(|window, cx| {
-        let layout = tut_entity.read(cx).effective_pane_layout(window);
-        (
-            layout.curriculum_rail.expect("rail 990"),
-            layout.files_pane.expect("files 990"),
-        )
-    });
+    let layout_990 =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_990 = layout_990.curriculum_rail.expect("rail 990");
+    let files_990 = layout_990.files_pane.expect("files 990");
     let h990_x = px(Metrics::SIDEBAR_W + rail_990 + files_990);
     visual_cx.simulate_mouse_down(
         point(h990_x, px(300.)),
@@ -4812,6 +4809,72 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
     assert!(
         (rail_after_990 - 360.0).abs() <= 1.0,
         "widening layout mid-drag via sidebar collapse must keep preferred 360px rail (got {rail_after_990})"
+    );
+
+    // #1005: Widening then narrowing during one active Files drag must prune expired locked_rail.
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(false, cx);
+            tut.curriculum_rail_width = 360.0;
+            tut.files_pane_width = 260.0;
+            tut.constrained_rail_cap = None;
+            tut.last_resized_pane = Some(TutorialResizeTarget::FilesPane);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let layout_1005 =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_1005 = layout_1005.curriculum_rail.expect("rail 1005");
+    let files_1005 = layout_1005.files_pane.expect("files 1005");
+    let h1005_x = px(Metrics::SIDEBAR_W + rail_1005 + files_1005);
+    visual_cx.simulate_mouse_down(
+        point(h1005_x, px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_move(
+        point(h1005_x - px(20.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 1);
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(true, cx);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.update(|_window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(false, cx);
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.simulate_mouse_move(
+        point(h1005_x - px(15.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        point(h1005_x - px(15.), px(300.)),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 2);
+    let after_1005 =
+        visual_cx.update(|window, cx| tut_entity.read(cx).effective_pane_layout(window));
+    let rail_after_1005 = after_1005.curriculum_rail.expect("rail after 1005");
+    let files_after_1005 = after_1005.files_pane.expect("files after 1005");
+    assert!(
+        (rail_after_1005 - 290.0).abs() <= 1.5,
+        "expired locked_rail must not snap rail back to 270px (got {rail_after_1005})"
+    );
+    assert!(
+        (files_after_1005 - 240.0).abs() <= 1.5,
+        "Files divider must stay near 240px instead of jumping left (got {files_after_1005})"
     );
 
     // #967: Mode shortcuts on Overview do not mutate code_mode or clear Forward history.
