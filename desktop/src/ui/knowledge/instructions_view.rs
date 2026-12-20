@@ -28,8 +28,6 @@ use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 use crate::ui::review::badges::now_unix_secs;
 
-use super::open_safe_markdown_link;
-
 /// Display and editing modes for Global Instructions (`AGENTS.md`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum InstructionsMode {
@@ -804,17 +802,12 @@ impl gpui::Render for InstructionsView {
                     } else {
                         editor_value
                     };
-                    body = body.child(
-                        surface_card(palette).p(px(20.)).child(
-                            markdown_view(
-                                SharedString::from(format!("instructions-md-r{}", item.revision)),
-                                md,
-                                self.mermaid_plugin.clone(),
-                                palette,
-                            )
-                            .on_link_click(open_safe_markdown_link),
-                        ),
-                    );
+                    body = body.child(surface_card(palette).p(px(20.)).child(markdown_view(
+                        SharedString::from(format!("instructions-md-r{}", item.revision)),
+                        md,
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    )));
                 }
                 InstructionsMode::Raw => {
                     body = body.child(

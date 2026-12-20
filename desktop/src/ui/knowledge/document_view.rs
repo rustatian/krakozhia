@@ -25,7 +25,7 @@ use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::rail::NavigateHandler;
 use crate::ui::review::badges::now_unix_secs;
 
-use super::{open_safe_markdown_link, render_related_records_card};
+use super::render_related_records_card;
 
 /// Events emitted from `DocumentView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,17 +383,12 @@ impl gpui::Render for DocumentView {
             } else {
                 doc.content_md.clone()
             };
-            body = body.child(
-                surface_card(palette).p(px(20.)).child(
-                    markdown_view(
-                        SharedString::from(format!("doc-markdown-{}-r{}", doc.id, doc.revision)),
-                        markdown_content,
-                        self.mermaid_plugin.clone(),
-                        palette,
-                    )
-                    .on_link_click(open_safe_markdown_link),
-                ),
-            );
+            body = body.child(surface_card(palette).p(px(20.)).child(markdown_view(
+                SharedString::from(format!("doc-markdown-{}-r{}", doc.id, doc.revision)),
+                markdown_content,
+                self.mermaid_plugin.clone(),
+                palette,
+            )));
 
             if let Some(related_card) = render_related_records_card(
                 "doc-related",

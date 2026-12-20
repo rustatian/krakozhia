@@ -440,7 +440,7 @@ impl gpui::Render for JobsView {
                 label: "Offline",
             },
         };
-        let status_badge = status_pill(None, chip.dot, chip.label, palette);
+        let status_badge = status_pill(chip.dot, chip.label, palette);
 
         let entity = cx.entity();
         let projects: Vec<String> = self.known_projects.iter().cloned().collect();

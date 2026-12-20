@@ -3,14 +3,16 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Div, ElementId, Entity,
-    Focusable as _, FontWeight, Hsla, InteractiveElement, Interactivity, IntoElement, MouseButton,
-    ParentElement as _, Pixels, RenderOnce, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div, ease_out_quint, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, ClickEvent, ClipboardItem, Div,
+    ElementId, Entity, FocusHandle, Focusable as _, FontWeight, Hsla, InteractiveElement,
+    Interactivity, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels, RenderOnce,
+    ScrollEvent, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
+    StyleRefinement, Styled, Subscription, Window, div, ease_out_quint, point, px,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::notification::NotificationType;
 use gpui_component::popover::Popover;
-use gpui_component::scroll::Scrollbar;
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Selectable, Sizable as _, h_flex, v_flex};
@@ -19,6 +21,8 @@ use gpui_kit_assets::IconName;
 use crate::assets::{ICON_MICRO, ICON_NAV, ICON_ROW, lucide_icon};
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
+use crate::ui::push_toast;
+use crate::ui::review::valid_http_url;
 
 /// Tracks an active horizontal pointer drag on a vertical split-pane resize divider.
 #[derive(Debug, Clone, Copy)]
@@ -75,10 +79,12 @@ pub fn vertical_resize_handle(
         .top_0()
         .bottom_0()
         .w(px(8.))
+        .occlude()
         .cursor_col_resize()
         .flex()
         .justify_center()
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            cx.stop_propagation();
             if ev.click_count >= 2 {
                 on_reset(window, cx);
             } else {
@@ -101,15 +107,14 @@ pub fn vertical_resize_handle(
         .into_any_element()
 }
 
-/// Renders a compact OpenCode-style file-tree filter input with a leading search icon and inline clear button.
-pub fn tree_filter_field(
-    clear_id: impl Into<ElementId>,
+fn compact_search_box(
     input: &Entity<InputState>,
-    has_value: bool,
+    icon_size: f32,
+    clear_slot: Option<AnyElement>,
+    debug_selector: Option<String>,
     palette: ThemePalette,
-    on_clear: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    h_flex()
+    let row = h_flex()
         .flex_shrink_0()
         .w_full()
         .min_w_0()
@@ -121,31 +126,47 @@ pub fn tree_filter_field(
         .border_1()
         .border_color(palette.border)
         .items_center()
-        .child(lucide_icon(IconName::Search, px(13.), palette.fg_subtle))
+        .when_some(debug_selector, |el, sel| el.debug_selector(move || sel))
+        .child(lucide_icon(
+            IconName::Search,
+            px(icon_size),
+            palette.fg_subtle,
+        ))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .child(Input::new(input).appearance(false).small()),
         )
-        .when(has_value, |el| {
-            el.child(
-                div()
-                    .id(clear_id)
-                    .w(px(18.))
-                    .h(px(18.))
-                    .flex_shrink_0()
-                    .rounded(px(Metrics::RADIUS_SM))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(palette.hover))
-                    .on_click(move |_, window, cx| on_clear(window, cx))
-                    .child(lucide_icon(IconName::X, px(12.), palette.fg_subtle)),
-            )
-        })
-        .into_any_element()
+        .when_some(clear_slot, |el, btn| el.child(btn));
+    row.into_any_element()
+}
+
+/// Renders a compact OpenCode-style file-tree filter input with a leading search icon and inline clear button.
+pub fn tree_filter_field(
+    clear_id: impl Into<ElementId>,
+    input: &Entity<InputState>,
+    has_value: bool,
+    palette: ThemePalette,
+    on_clear: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let clear_slot = has_value.then(|| {
+        div()
+            .id(clear_id)
+            .w(px(18.))
+            .h(px(18.))
+            .flex_shrink_0()
+            .rounded(px(Metrics::RADIUS_SM))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(palette.hover))
+            .on_click(move |_, window, cx| on_clear(window, cx))
+            .child(lucide_icon(IconName::X, px(12.), palette.fg_subtle))
+            .into_any_element()
+    });
+    compact_search_box(input, 13.0, clear_slot, None, palette)
 }
 
 /// Spatial, radius, and typography tokens aligned with the Hex / OpenCode design system (4pt base).
@@ -349,10 +370,8 @@ pub struct DropdownButtonSpec {
     pub palette: ThemePalette,
 }
 
-/// Selectable dropdown trigger element that implements `gpui_component::menu::DropdownMenu`
-/// with exact `kit::action_button` heights, radii, font weights, and OpenCode colors.
 #[derive(IntoElement)]
-pub struct DropdownTrigger {
+struct DropdownTrigger {
     base: Stateful<Div>,
     spec: DropdownButtonSpec,
     selected: bool,
@@ -441,8 +460,7 @@ impl RenderOnce for DropdownTrigger {
     }
 }
 
-/// Renders a unified dropdown button matching `action_button` pixel-for-pixel.
-pub fn dropdown_button(spec: DropdownButtonSpec) -> DropdownTrigger {
+fn dropdown_button(spec: DropdownButtonSpec) -> DropdownTrigger {
     let base = div().id(spec.id.clone());
     DropdownTrigger {
         base,
@@ -524,14 +542,41 @@ impl SelectMenuSpec {
         self
     }
 
-    pub fn max_width(mut self, width: f32) -> Self {
-        self.max_width = width;
-        self
-    }
-
     pub fn search_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.search_placeholder = Some(placeholder.into());
         self
+    }
+}
+
+struct SelectMenuRuntimeState {
+    needs_focus: bool,
+    active_ix: Option<usize>,
+    last_query: String,
+    focus_handle: FocusHandle,
+    _open_sub: Subscription,
+}
+
+fn scroll_select_menu_row_into_view(scroll_handle: &ScrollHandle, row_ix: usize) {
+    const ROW_HEIGHT: f32 = 32.0;
+    const ROW_STRIDE: f32 = 34.0;
+    const VIEWPORT_MAX_H: f32 = 300.0;
+    let max_y = f32::from(scroll_handle.max_offset().y).max(0.0);
+    if max_y <= 0.0 {
+        return;
+    }
+    let offset = scroll_handle.offset();
+    let cur_top = (-f32::from(offset.y)).max(0.0);
+    let row_top = row_ix as f32 * ROW_STRIDE;
+    let row_bottom = row_top + ROW_HEIGHT;
+    let next_top = if row_top < cur_top {
+        Some(row_top)
+    } else if row_bottom > cur_top + VIEWPORT_MAX_H {
+        Some(row_bottom - VIEWPORT_MAX_H)
+    } else {
+        None
+    };
+    if let Some(top) = next_top {
+        scroll_handle.set_offset(point(offset.x, px(-top.clamp(0.0, max_y))));
     }
 }
 
@@ -545,6 +590,9 @@ pub fn select_menu(
     spec: SelectMenuSpec,
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    if spec.trigger.disabled {
+        return dropdown_button(spec.trigger).into_any_element();
+    }
     let trigger_id = spec.trigger.id.clone();
     let palette = spec.trigger.palette;
     let options = Rc::new(spec.options);
@@ -581,6 +629,42 @@ pub fn select_menu(
                     },
                 )
             });
+            let runtime_state = window.use_keyed_state(
+                SharedString::from(format!("select-menu-runtime:{menu_trigger_id}")),
+                cx,
+                {
+                    let popover_obs = popover_entity.clone();
+                    let search_obs = search_state.clone();
+                    move |window, cx| {
+                        let focus_handle = cx.focus_handle();
+                        let sub = cx.observe_in(
+                            &popover_obs,
+                            window,
+                            move |this: &mut SelectMenuRuntimeState, pop, window, cx| {
+                                if !pop.read(cx).is_open() {
+                                    this.needs_focus = true;
+                                    this.active_ix = None;
+                                    this.last_query.clear();
+                                    if let Some(search) = &search_obs {
+                                        search.update(cx, |state, cx| {
+                                            if !state.value().is_empty() {
+                                                state.set_value("", window, cx);
+                                            }
+                                        });
+                                    }
+                                }
+                            },
+                        );
+                        SelectMenuRuntimeState {
+                            needs_focus: true,
+                            active_ix: None,
+                            last_query: String::new(),
+                            focus_handle,
+                            _open_sub: sub,
+                        }
+                    }
+                },
+            );
             let query = search_state
                 .as_ref()
                 .map(|s| s.read(cx).value().trim().to_ascii_lowercase())
@@ -601,6 +685,46 @@ pub fn select_menu(
                 })
                 .map(|(orig_idx, option)| IndexedSelectOption { orig_idx, option })
                 .collect();
+
+            let filtered_indices: Rc<Vec<usize>> =
+                Rc::new(filtered.iter().map(|entry| entry.orig_idx).collect());
+            let first_selected_ix = filtered.iter().position(|entry| entry.option.selected);
+            let focus_handle = runtime_state.read(cx).focus_handle.clone();
+            let mut active_ix = runtime_state.read(cx).active_ix;
+            let needs_focus = runtime_state.read(cx).needs_focus;
+            let query_changed = runtime_state.read(cx).last_query != query;
+
+            if needs_focus {
+                let initial_ix = first_selected_ix.or_else(|| (!filtered.is_empty()).then_some(0));
+                runtime_state.update(cx, |state, _| {
+                    state.needs_focus = false;
+                    state.active_ix = initial_ix;
+                    state.last_query = query.clone();
+                });
+                active_ix = initial_ix;
+                let focus_target = search_state
+                    .as_ref()
+                    .map(|s| s.focus_handle(cx))
+                    .unwrap_or_else(|| focus_handle.clone());
+                window.defer(cx, move |window, cx| {
+                    focus_target.focus(window, cx);
+                });
+            } else if query_changed {
+                let next_ix = (!filtered.is_empty()).then_some(0);
+                runtime_state.update(cx, |state, _| {
+                    state.active_ix = next_ix;
+                    state.last_query = query.clone();
+                });
+                active_ix = next_ix;
+            } else if let Some(ix) = active_ix
+                && ix >= filtered.len()
+            {
+                let clamped = (!filtered.is_empty()).then_some(filtered.len() - 1);
+                runtime_state.update(cx, |state, _| {
+                    state.active_ix = clamped;
+                });
+                active_ix = clamped;
+            }
 
             let scroll_state = window.use_keyed_state(
                 SharedString::from(format!("select-menu-scroll:{menu_trigger_id}")),
@@ -627,10 +751,11 @@ pub fn select_menu(
                         .child("No matching options"),
                 );
             } else {
-                for entry in filtered {
+                for (row_pos, entry) in filtered.into_iter().enumerate() {
                     let orig_idx = entry.orig_idx;
                     let opt = entry.option;
                     let selected = opt.selected;
+                    let is_active = active_ix == Some(row_pos);
                     let row_id = SharedString::from(format!("{menu_trigger_id}-opt-{orig_idx}"));
                     let row_debug_id = row_id.clone();
                     let row_popover = popover_entity.clone();
@@ -650,7 +775,8 @@ pub fn select_menu(
                             .justify_between()
                             .gap(px(12.))
                             .cursor_pointer()
-                            .when(selected, |el| el.bg(palette.hover))
+                            .when(is_active, |el| el.bg(palette.surface_3))
+                            .when(!is_active && selected, |el| el.bg(palette.hover))
                             .hover(move |s| s.bg(palette.surface_3))
                             .on_click(move |_, window, cx| {
                                 if let Some(search) = &row_search {
@@ -717,9 +843,85 @@ pub fn select_menu(
 
             let list_debug_id = format!("{menu_trigger_id}-list");
             let search_debug_id = format!("{menu_trigger_id}-search");
+            let key_runtime = runtime_state.clone();
+            let key_scroll = scroll_handle.clone();
+            let key_search = search_state.clone();
+            let key_popover = popover_entity;
+            let key_on_select = Rc::clone(&on_select);
             v_flex()
                 .w_full()
                 .min_w_0()
+                .track_focus(&focus_handle)
+                .capture_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    let mods = ev.keystroke.modifiers;
+                    if mods.control || mods.alt || mods.platform || mods.function {
+                        return;
+                    }
+                    match ev.keystroke.key.as_str() {
+                        "down" => {
+                            if !filtered_indices.is_empty() {
+                                let len = filtered_indices.len();
+                                let next_ix = key_runtime
+                                    .read(cx)
+                                    .active_ix
+                                    .map_or(0, |ix| (ix + 1) % len);
+                                key_runtime.update(cx, |state, cx| {
+                                    state.active_ix = Some(next_ix);
+                                    cx.notify();
+                                });
+                                scroll_select_menu_row_into_view(&key_scroll, next_ix);
+                                window.refresh();
+                            }
+                            cx.stop_propagation();
+                        }
+                        "up" => {
+                            if !filtered_indices.is_empty() {
+                                let len = filtered_indices.len();
+                                let next_ix = key_runtime
+                                    .read(cx)
+                                    .active_ix
+                                    .map_or(len - 1, |ix| if ix == 0 { len - 1 } else { ix - 1 });
+                                key_runtime.update(cx, |state, cx| {
+                                    state.active_ix = Some(next_ix);
+                                    cx.notify();
+                                });
+                                scroll_select_menu_row_into_view(&key_scroll, next_ix);
+                                window.refresh();
+                            }
+                            cx.stop_propagation();
+                        }
+                        "enter" => {
+                            let target = key_runtime
+                                .read(cx)
+                                .active_ix
+                                .and_then(|ix| filtered_indices.get(ix).copied());
+                            if let Some(orig_idx) = target {
+                                if let Some(search) = &key_search {
+                                    search.update(cx, |state, cx| {
+                                        state.set_value("", window, cx);
+                                    });
+                                }
+                                key_popover.update(cx, |state, cx| {
+                                    state.dismiss(window, cx);
+                                });
+                                key_on_select(orig_idx, window, cx);
+                            }
+                            cx.stop_propagation();
+                        }
+                        "escape" => {
+                            if let Some(search) = &key_search {
+                                search.update(cx, |state, cx| {
+                                    state.set_value("", window, cx);
+                                });
+                            }
+                            key_popover.update(cx, |state, cx| {
+                                state.dismiss(window, cx);
+                            });
+                            cx.stop_propagation();
+                        }
+                        _ => {}
+                    }
+                })
                 .when_some(search_state, |el, search| {
                     el.child(
                         div()
@@ -729,31 +931,13 @@ pub fn select_menu(
                             .pb(px(5.))
                             .border_b_1()
                             .border_color(palette.border_subtle)
-                            .child(
-                                h_flex()
-                                    .debug_selector(move || search_debug_id)
-                                    .w_full()
-                                    .min_w_0()
-                                    .h(px(28.))
-                                    .px(px(8.))
-                                    .gap(px(6.))
-                                    .rounded(px(Metrics::RADIUS_MD))
-                                    .bg(palette.bg)
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .items_center()
-                                    .child(lucide_icon(
-                                        IconName::Search,
-                                        px(12.),
-                                        palette.fg_subtle,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(Input::new(&search).appearance(false).small()),
-                                    ),
-                            ),
+                            .child(compact_search_box(
+                                &search,
+                                12.0,
+                                None,
+                                Some(search_debug_id),
+                                palette,
+                            )),
                     )
                 })
                 .child(
@@ -789,12 +973,11 @@ pub fn select_menu(
 
 /// Renders a standardized `28px` live-status pill for pane headers (`Dashboard`, `Jobs`).
 pub fn status_pill(
-    id: Option<SharedString>,
     dot_color: Hsla,
     label: impl Into<SharedString>,
     palette: ThemePalette,
 ) -> AnyElement {
-    let pill = h_flex()
+    h_flex()
         .h(px(Metrics::BTN_H))
         .flex_shrink_0()
         .items_center()
@@ -812,11 +995,8 @@ pub fn status_pill(
                 .text_color(palette.fg_muted)
                 .whitespace_nowrap()
                 .child(label.into()),
-        );
-    match id {
-        Some(el_id) => pill.id(el_id).into_any_element(),
-        None => pill.into_any_element(),
-    }
+        )
+        .into_any_element()
 }
 
 /// Copy-to-clipboard button matching `action_button` heights and copied checkmark feedback.
@@ -1331,7 +1511,112 @@ pub fn composer_card(
     }
 }
 
-/// Builds a selectable Markdown `TextView` with Mermaid diagram support and OpenCode translucent inline code pills.
+/// Configuration for a horizontally scrollable diagram frame with Shift+wheel support.
+pub(crate) struct DiagramViewportSpec {
+    pub frame_id: SharedString,
+    pub viewport_id: SharedString,
+    pub hbar_id: SharedString,
+    pub scroll_handle: ScrollHandle,
+    pub palette: ThemePalette,
+    pub outer_margin_y: f32,
+    pub inner_pad: f32,
+    pub wrap_flex_shrink_0: bool,
+    pub viewport_debug_selector: Option<String>,
+    pub content_debug_selector: Option<String>,
+}
+
+/// Renders a bordered, horizontally scrollable diagram viewport with Shift+wheel and persistent scrollbar.
+pub(crate) fn scrollable_diagram_viewport(
+    spec: DiagramViewportSpec,
+    content: AnyElement,
+) -> AnyElement {
+    let shift_handle = spec.scroll_handle.clone();
+    let inner_content = if spec.wrap_flex_shrink_0 {
+        div()
+            .flex_shrink_0()
+            .when_some(spec.content_debug_selector, |el, sel| {
+                el.debug_selector(move || sel)
+            })
+            .child(content)
+            .into_any_element()
+    } else {
+        content
+    };
+    div()
+        .id(spec.frame_id)
+        .relative()
+        .when(spec.outer_margin_y > 0.0, |el| {
+            el.my(px(spec.outer_margin_y))
+        })
+        .w_full()
+        .min_w_0()
+        .rounded(px(Metrics::RADIUS_LG))
+        .bg(spec.palette.bg)
+        .border_1()
+        .border_color(spec.palette.border)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .id(spec.viewport_id)
+                .when_some(spec.viewport_debug_selector, |el, sel| {
+                    el.debug_selector(move || sel)
+                })
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&spec.scroll_handle)
+                .on_scroll(move |event: &ScrollEvent, window, cx| {
+                    if !event.modifiers.shift {
+                        return;
+                    }
+                    let max_x = shift_handle.max_offset().x;
+                    if max_x <= px(0.) {
+                        return;
+                    }
+                    let pixel_delta = event.delta.pixel_delta(px(20.));
+                    if pixel_delta.x != px(0.) || pixel_delta.y == px(0.) {
+                        return;
+                    }
+                    let offset = shift_handle.offset();
+                    let next_x = (offset.x + pixel_delta.y).clamp(-max_x, px(0.));
+                    if next_x != offset.x {
+                        shift_handle.set_offset(point(next_x, offset.y));
+                        window.refresh();
+                    }
+                    cx.stop_propagation();
+                })
+                .when(spec.inner_pad > 0.0, |el| el.p(px(spec.inner_pad)))
+                .pb(px(18.))
+                .child(inner_content),
+        )
+        .child(
+            Scrollbar::horizontal(&spec.scroll_handle)
+                .id(spec.hbar_id)
+                .mode(ScrollbarMode::Always),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn open_safe_markdown_link(
+    url: &SharedString,
+    _event: &ClickEvent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(safe) = valid_http_url(url.as_ref()) {
+        cx.open_url(&safe);
+    } else {
+        push_toast(
+            window,
+            NotificationType::Warning,
+            "Blocked unsafe external URL",
+            cx,
+        );
+    }
+}
+
+/// Builds a selectable Markdown `TextView` with safe link validation, Mermaid support, and inline code pills.
 pub fn markdown_view(
     id: impl Into<ElementId>,
     source: impl Into<SharedString>,
@@ -1342,6 +1627,7 @@ pub fn markdown_view(
         .plugin(mermaid_plugin)
         .selectable(true)
         .inline_code_style(StyleRefinement::default().bg(palette.inline_code_bg))
+        .on_link_click(open_safe_markdown_link)
 }
 
 /// Returns a standard `8px` radius card with subtle hairline border sitting on `bg_base`.
@@ -2068,5 +2354,182 @@ mod tests {
         });
         assert_eq!(resets.get(), 1, "double-click on seam must trigger reset");
         assert_eq!(starts.get(), 2, "double-click must not increment starts");
+    }
+
+    #[gpui::test]
+    async fn vertical_resize_handle_stops_click_propagation_to_underlying_button(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Context, Modifiers, Render, VisualTestContext, point};
+        use gpui_component::{Root, ThemeMode};
+        use std::cell::Cell;
+
+        struct OverlapHarness {
+            starts: Rc<Cell<usize>>,
+            under_clicks: Rc<Cell<usize>>,
+        }
+        impl Render for OverlapHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                let starts = Rc::clone(&self.starts);
+                let under = Rc::clone(&self.under_clicks);
+                h_flex()
+                    .relative()
+                    .size_full()
+                    .child(
+                        div().w(px(200.)).h_full().flex_shrink_0().child(
+                            div()
+                                .id("underlying-row-btn")
+                                .w_full()
+                                .h(px(120.))
+                                .on_click(move |_, _, _| under.set(under.get() + 1)),
+                        ),
+                    )
+                    .child(div().flex_1().h_full().occlude())
+                    .child(vertical_resize_handle(
+                        "test-resize-stop-prop",
+                        ResizeHandleAnchor::Left(200.0),
+                        false,
+                        palette,
+                        move |_, _, _| starts.set(starts.get() + 1),
+                        move |_, _| {},
+                    ))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let starts = Rc::new(Cell::new(0usize));
+        let under_clicks = Rc::new(Cell::new(0usize));
+        let starts_ref = Rc::clone(&starts);
+        let under_ref = Rc::clone(&under_clicks);
+        let window_handle = cx.add_window(|window, cx| {
+            let view = cx.new(|_| OverlapHarness {
+                starts: starts_ref,
+                under_clicks: under_ref,
+            });
+            Root::new(view, window, cx)
+        });
+        let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        visual_cx.simulate_click(point(px(198.), px(60.)), Modifiers::none());
+        assert_eq!(starts.get(), 1);
+        assert_eq!(
+            under_clicks.get(),
+            0,
+            "resize handle must prevent underlying button click"
+        );
+    }
+
+    #[gpui::test]
+    async fn select_menu_supports_keyboard_selection_autofocus_and_disabled_trigger(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Context, Modifiers, Render, VisualTestContext};
+        use gpui_component::{Root, ThemeMode};
+        use std::cell::Cell;
+
+        struct MenuHarness {
+            selected_idx: Rc<Cell<Option<usize>>>,
+            disabled_clicks: Rc<Cell<usize>>,
+        }
+        impl Render for MenuHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                let selected_idx = Rc::clone(&self.selected_idx);
+                let disabled_clicks = Rc::clone(&self.disabled_clicks);
+                let options: Vec<SelectMenuOption> = (0..10)
+                    .map(|i| SelectMenuOption::new(format!("Option {i}"), i == 0))
+                    .collect();
+                h_flex()
+                    .gap(px(16.))
+                    .p(px(20.))
+                    .child(select_menu(
+                        SelectMenuSpec::new(
+                            DropdownButtonSpec {
+                                id: "kb-menu".into(),
+                                label: "Choose".into(),
+                                icon: None,
+                                size: ActionSize::Standard,
+                                disabled: false,
+                                tooltip: None,
+                                palette,
+                            },
+                            options,
+                        ),
+                        move |idx, _, _| selected_idx.set(Some(idx)),
+                    ))
+                    .child(select_menu(
+                        SelectMenuSpec::new(
+                            DropdownButtonSpec {
+                                id: "disabled-menu".into(),
+                                label: "Disabled".into(),
+                                icon: None,
+                                size: ActionSize::Standard,
+                                disabled: true,
+                                tooltip: None,
+                                palette,
+                            },
+                            vec![SelectMenuOption::new("Only", true)],
+                        ),
+                        move |_, _, _| disabled_clicks.set(disabled_clicks.get() + 1),
+                    ))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let selected_idx = Rc::new(Cell::new(None));
+        let disabled_clicks = Rc::new(Cell::new(0usize));
+        let sel_ref = Rc::clone(&selected_idx);
+        let dis_ref = Rc::clone(&disabled_clicks);
+        let window_handle = cx.add_window(|window, cx| {
+            let view = cx.new(|_| MenuHarness {
+                selected_idx: sel_ref,
+                disabled_clicks: dis_ref,
+            });
+            Root::new(view, window, cx)
+        });
+        let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let disabled_bounds = visual_cx
+            .debug_bounds("disabled-menu")
+            .expect("disabled trigger bounds");
+        visual_cx.simulate_click(disabled_bounds.center(), Modifiers::none());
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            visual_cx.debug_bounds("disabled-menu-list").is_none(),
+            "disabled select_menu must not open popover"
+        );
+
+        let trigger_bounds = visual_cx
+            .debug_bounds("kb-menu")
+            .expect("menu trigger bounds");
+        visual_cx.simulate_click(trigger_bounds.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            visual_cx.debug_bounds("kb-menu-search").is_some(),
+            "searchable select_menu must render search field"
+        );
+
+        visual_cx.simulate_keystrokes("down enter");
+        visual_cx.run_until_parked();
+        assert_eq!(
+            selected_idx.get(),
+            Some(1),
+            "ArrowDown then Enter must select Option 1"
+        );
+        assert_eq!(disabled_clicks.get(), 0);
     }
 }

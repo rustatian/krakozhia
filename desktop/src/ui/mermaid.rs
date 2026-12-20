@@ -3,13 +3,11 @@ use std::hash::{Hash as _, Hasher as _};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    App, AppContext as _, InteractiveElement as _, IntoElement, ParentElement as _, RenderImage,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
-    img, px,
+    App, AppContext as _, IntoElement, ParentElement as _, RenderImage, ScrollHandle, SharedString,
+    Styled as _, Window, canvas, div, img, px,
 };
-use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast};
-use gpui_component::{ActiveTheme as _, ThemeMode, h_flex};
+use gpui_component::{ActiveTheme as _, ThemeMode};
 use merman::svg::{RenderError as SvgRenderError, SvgPipeline};
 use merman::theme::{Appearance, ThemeCompiler, ThemeSelection};
 use merman::{DrawList, MermaidConfig, OperationControl, RenderError, Renderer};
@@ -293,70 +291,21 @@ fn wrap_scrollable_diagram(
         |_, _| ScrollHandle::new(),
     );
     let handle = scroll_handle.read(cx).clone();
-    let shift_handle = handle.clone();
-    let vp_selector = format!("mermaid-vp-{instance_hash:x}");
-    let content_selector = format!("mermaid-content-{instance_hash:x}");
-    div()
-        .id(SharedString::from(format!(
-            "mermaid-frame-{instance_hash:x}"
-        )))
-        .relative()
-        .my_2()
-        .w_full()
-        .min_w_0()
-        .rounded(px(Metrics::RADIUS_LG))
-        .bg(palette.bg)
-        .border_1()
-        .border_color(palette.border)
-        .overflow_hidden()
-        .child(
-            h_flex()
-                .id(SharedString::from(format!(
-                    "mermaid-scroll-vp-{instance_hash:x}"
-                )))
-                .debug_selector(move || vp_selector)
-                .w_full()
-                .min_w_0()
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(&handle)
-                .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
-                    if !event.modifiers.shift {
-                        return;
-                    }
-                    let max_x = shift_handle.max_offset().x;
-                    if max_x <= px(0.) {
-                        return;
-                    }
-                    let pixel_delta = event.delta.pixel_delta(px(20.));
-                    if pixel_delta.x != px(0.) || pixel_delta.y == px(0.) {
-                        return;
-                    }
-                    let offset = shift_handle.offset();
-                    let next_x = (offset.x + pixel_delta.y).clamp(-max_x, px(0.));
-                    if next_x != offset.x {
-                        shift_handle.set_offset(gpui::point(next_x, offset.y));
-                        window.refresh();
-                    }
-                    cx.stop_propagation();
-                })
-                .p(px(12.))
-                .pb(px(18.))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .debug_selector(move || content_selector)
-                        .child(content),
-                ),
-        )
-        .child(
-            Scrollbar::horizontal(&handle)
-                .id(SharedString::from(format!(
-                    "mermaid-hbar-{instance_hash:x}"
-                )))
-                .mode(ScrollbarMode::Always),
-        )
-        .into_any_element()
+    crate::ui::kit::scrollable_diagram_viewport(
+        crate::ui::kit::DiagramViewportSpec {
+            frame_id: SharedString::from(format!("mermaid-frame-{instance_hash:x}")),
+            viewport_id: SharedString::from(format!("mermaid-scroll-vp-{instance_hash:x}")),
+            hbar_id: SharedString::from(format!("mermaid-hbar-{instance_hash:x}")),
+            scroll_handle: handle,
+            palette,
+            outer_margin_y: 8.0,
+            inner_pad: 12.0,
+            wrap_flex_shrink_0: true,
+            viewport_debug_selector: Some(format!("mermaid-vp-{instance_hash:x}")),
+            content_debug_selector: Some(format!("mermaid-content-{instance_hash:x}")),
+        },
+        content,
+    )
 }
 
 /// `TextView` plugin intercepting `mermaid` fenced code blocks into native GPUI `DrawList` canvases
@@ -586,6 +535,7 @@ impl MarkdownPlugin for MermaidMarkdownPlugin {
 mod tests {
     use super::*;
     use gpui::{Context, Render, size};
+    use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
 
     #[test]
     fn opencode_themes_compile_and_render_draw_list_and_svg_fallback() {

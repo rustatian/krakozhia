@@ -24,11 +24,10 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, ClickEvent, IntoElement as _, ParentElement as _, SharedString,
-    Styled as _, Window, div, px,
+    Anchor, AnyElement, App, IntoElement as _, ParentElement as _, SharedString, Styled as _,
+    Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::notification::NotificationType;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -36,6 +35,7 @@ use crate::api::{KnowledgeRecordKind, RecordLinkItem, RelatedRecordItem, Related
 use crate::pb;
 use crate::state::AppRoute;
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
+use crate::ui::UrlHandler;
 use crate::ui::kit::{
     ActionSize, DropdownButtonSpec, Metrics, SelectMenuOption, SelectMenuSpec, grouped_card,
     neutral_badge, section_header, select_menu, tone_badge,
@@ -43,7 +43,6 @@ use crate::ui::kit::{
 use crate::ui::rail::NavigateHandler;
 use crate::ui::review::badges::BadgeColors;
 use crate::ui::review::valid_http_url;
-use crate::ui::{UrlHandler, push_toast};
 
 /// Maximum number of learnings selectable for a single AI consolidation merge.
 pub const MAX_MERGE_LEARNINGS: usize = 6;
@@ -335,24 +334,6 @@ pub fn benchmark_status_style(status: pb::BenchmarkStatus, palette: ThemePalette
             border: palette.border,
             fg: palette.fg_muted,
         },
-    }
-}
-
-pub(crate) fn open_safe_markdown_link(
-    url: &SharedString,
-    _event: &ClickEvent,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    if let Some(safe) = valid_http_url(url.as_ref()) {
-        cx.open_url(&safe);
-    } else {
-        push_toast(
-            window,
-            NotificationType::Warning,
-            "Blocked unsafe external URL",
-            cx,
-        );
     }
 }
 

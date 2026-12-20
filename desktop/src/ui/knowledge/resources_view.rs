@@ -35,8 +35,8 @@ use crate::ui::review::badges::now_unix_secs;
 use crate::ui::review::valid_http_url;
 
 use super::{
-    LanguageScopeFilter, ProjectScopeFilter, collect_project_options, open_safe_markdown_link,
-    render_language_scope_menu, render_project_scope_menu, resolve_scope_filter,
+    LanguageScopeFilter, ProjectScopeFilter, collect_project_options, render_language_scope_menu,
+    render_project_scope_menu, resolve_scope_filter,
 };
 
 const RESOURCES_LIST_LIMIT: i32 = 200;
@@ -1709,15 +1709,12 @@ impl ResourcesView {
                                 .bg(palette.surface_2)
                                 .border_1()
                                 .border_color(palette.border_subtle)
-                                .child(
-                                    markdown_view(
-                                        SharedString::from(format!("res-notes-md-{}", item.id)),
-                                        item.notes.clone(),
-                                        self.mermaid_plugin.clone(),
-                                        palette,
-                                    )
-                                    .on_link_click(open_safe_markdown_link),
-                                ),
+                                .child(markdown_view(
+                                    SharedString::from(format!("res-notes-md-{}", item.id)),
+                                    item.notes.clone(),
+                                    self.mermaid_plugin.clone(),
+                                    palette,
+                                )),
                         )
                     }),
             )

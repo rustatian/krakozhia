@@ -572,7 +572,7 @@ fn render_dashboard_header(
     let right_actions = h_flex()
         .items_center()
         .gap(px(8.))
-        .child(status_pill(None, badge.dot, badge.label, palette))
+        .child(status_pill(badge.dot, badge.label, palette))
         .child(action_button(
             ActionButtonSpec {
                 id: "dashboard-open-search".into(),

@@ -7,7 +7,6 @@ use gpui::{
     Point, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
     Window, canvas, div, px,
 };
-use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{h_flex, v_flex};
 
 use crate::api::{ReviewDiagram, ReviewDiagramEdge, ReviewDiagramNode};
@@ -1026,56 +1025,23 @@ fn diagram_scroll_viewport(
     handle: ScrollHandle,
     palette: ThemePalette,
 ) -> AnyElement {
-    let shift_handle = handle.clone();
     let frame_id = SharedString::from(format!("{id}-frame"));
     let hbar_id = SharedString::from(format!("{id}-hbar"));
-    div()
-        .id(frame_id)
-        .relative()
-        .w_full()
-        .min_w_0()
-        .rounded(px(Metrics::RADIUS_LG))
-        .bg(palette.bg)
-        .border_1()
-        .border_color(palette.border)
-        .overflow_hidden()
-        .child(
-            h_flex()
-                .id(id)
-                .w_full()
-                .min_w_0()
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .track_scroll(&handle)
-                .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
-                    if !event.modifiers.shift {
-                        return;
-                    }
-                    let max_x = shift_handle.max_offset().x;
-                    if max_x <= px(0.) {
-                        return;
-                    }
-                    let pixel_delta = event.delta.pixel_delta(px(20.));
-                    if pixel_delta.x != px(0.) || pixel_delta.y == px(0.) {
-                        return;
-                    }
-                    let offset = shift_handle.offset();
-                    let next_x = (offset.x + pixel_delta.y).clamp(-max_x, px(0.));
-                    if next_x != offset.x {
-                        shift_handle.set_offset(gpui::point(next_x, offset.y));
-                        window.refresh();
-                    }
-                    cx.stop_propagation();
-                })
-                .pb(px(18.))
-                .child(content),
-        )
-        .child(
-            Scrollbar::horizontal(&handle)
-                .id(hbar_id)
-                .mode(ScrollbarMode::Always),
-        )
-        .into_any_element()
+    crate::ui::kit::scrollable_diagram_viewport(
+        crate::ui::kit::DiagramViewportSpec {
+            frame_id,
+            viewport_id: id,
+            hbar_id,
+            scroll_handle: handle,
+            palette,
+            outer_margin_y: 0.0,
+            inner_pad: 0.0,
+            wrap_flex_shrink_0: false,
+            viewport_debug_selector: None,
+            content_debug_selector: None,
+        },
+        content,
+    )
 }
 
 #[derive(IntoElement)]

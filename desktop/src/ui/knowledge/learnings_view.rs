@@ -41,8 +41,7 @@ use crate::ui::review::badges::now_unix_secs;
 use super::{
     LEARNING_CONTENT_SOFT_LIMIT, LanguageScopeFilter, MAX_MERGE_LEARNINGS, ProjectScopeFilter,
     collect_project_options, learning_category_label, learning_status_style,
-    open_safe_markdown_link, render_language_scope_menu, render_project_scope_menu,
-    resolve_scope_filter,
+    render_language_scope_menu, render_project_scope_menu, resolve_scope_filter,
 };
 
 const LEARNINGS_LIST_LIMIT: i32 = 200;
@@ -2584,15 +2583,12 @@ impl LearningsView {
                                     )),
                             ),
                     )
-                    .child(
-                        markdown_view(
-                            SharedString::from(format!("learning-md-{}", item.id)),
-                            item.content.clone(),
-                            self.mermaid_plugin.clone(),
-                            palette,
-                        )
-                        .on_link_click(open_safe_markdown_link),
-                    )
+                    .child(markdown_view(
+                        SharedString::from(format!("learning-md-{}", item.id)),
+                        item.content.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    ))
                     .when(!item.evidence.trim().is_empty(), |el| {
                         let id_ev = item.id.clone();
                         let view_ev = view.clone();
@@ -2625,18 +2621,15 @@ impl LearningsView {
                                             .bg(palette.surface_2)
                                             .border_1()
                                             .border_color(palette.border_subtle)
-                                            .child(
-                                                markdown_view(
-                                                    SharedString::from(format!(
-                                                        "learning-ev-md-{}",
-                                                        item.id
-                                                    )),
-                                                    item.evidence.clone(),
-                                                    self.mermaid_plugin.clone(),
-                                                    palette,
-                                                )
-                                                .on_link_click(open_safe_markdown_link),
-                                            ),
+                                            .child(markdown_view(
+                                                SharedString::from(format!(
+                                                    "learning-ev-md-{}",
+                                                    item.id
+                                                )),
+                                                item.evidence.clone(),
+                                                self.mermaid_plugin.clone(),
+                                                palette,
+                                            )),
                                     )
                                 }),
                         )
