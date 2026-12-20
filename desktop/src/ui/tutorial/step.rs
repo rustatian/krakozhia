@@ -2144,11 +2144,6 @@ impl TutorialDetailView {
                             let effective_w = layout.files_pane.unwrap_or(this.files_pane_width);
                             let peer_w =
                                 layout.curriculum_rail.unwrap_or(this.curriculum_rail_width);
-                            if layout.curriculum_rail.is_some()
-                                && this.curriculum_rail_width > peer_w
-                            {
-                                this.curriculum_rail_width = peer_w;
-                            }
                             this.resizing_pane = Some(TutorialPaneResize {
                                 target: TutorialResizeTarget::FilesPane,
                                 drag: PaneResizeDrag {

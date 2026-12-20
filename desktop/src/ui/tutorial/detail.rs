@@ -819,6 +819,13 @@ impl TutorialDetailView {
         }
         self.step_drafts
             .retain(|step_idx, _| data.steps.iter().any(|s| s.step_index == *step_idx));
+        self.reply_composers.retain(|comment_id, _| {
+            data.comments.iter().any(|t| {
+                t.root.id == *comment_id
+                    && (t.root.step_index <= 0
+                        || data.steps.iter().any(|s| s.step_index == t.root.step_index))
+            })
+        });
         let step_exists = |sel: TutorialSelection| match sel {
             TutorialSelection::Overview => true,
             TutorialSelection::Step(idx) => data.steps.iter().any(|s| s.step_index == idx),
@@ -2665,12 +2672,8 @@ impl Render for TutorialDetailView {
                                     if peer_visible {
                                         let peer_cap =
                                             (side_budget - width).max(TUTORIAL_FILES_PANE_MIN_W);
-                                        if this.files_pane_width > peer_cap
-                                            || resize.peer_width_snapshot > peer_cap
-                                        {
-                                            this.files_pane_width =
-                                                resize.peer_width_snapshot.min(peer_cap);
-                                        }
+                                        this.files_pane_width =
+                                            resize.peer_width_snapshot.min(peer_cap);
                                     }
                                 }
                                 updated
@@ -2698,12 +2701,8 @@ impl Render for TutorialDetailView {
                                     if peer_visible {
                                         let peer_cap =
                                             (side_budget - width).max(CURRICULUM_RAIL_MIN_W);
-                                        if this.curriculum_rail_width > peer_cap
-                                            || resize.peer_width_snapshot > peer_cap
-                                        {
-                                            this.curriculum_rail_width =
-                                                resize.peer_width_snapshot.min(peer_cap);
-                                        }
+                                        this.curriculum_rail_width =
+                                            resize.peer_width_snapshot.min(peer_cap);
                                     }
                                 }
                                 updated
@@ -2779,11 +2778,6 @@ impl Render for TutorialDetailView {
                                             .unwrap_or(this.curriculum_rail_width);
                                         let peer_w =
                                             layout.files_pane.unwrap_or(this.files_pane_width);
-                                        if layout.files_pane.is_some()
-                                            && this.files_pane_width > peer_w
-                                        {
-                                            this.files_pane_width = peer_w;
-                                        }
                                         this.resizing_pane = Some(TutorialPaneResize {
                                             target: TutorialResizeTarget::CurriculumRail,
                                             drag: PaneResizeDrag {
