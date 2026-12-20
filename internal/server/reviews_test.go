@@ -474,6 +474,8 @@ func TestServerReviewsLiveWatch(t *testing.T) {
 		return ev.Event == "comment.created" && ev.Comment != nil && ev.Comment.Body == "First question before watch"
 	}, "replayed c1 comment")
 	cancelReplay()
+	for range replayCh {
+	}
 	c1 := *replayed.Comment
 	if replayed.AfterComment != c1.ID {
 		t.Fatalf("replayed AfterComment = %d, want %d", replayed.AfterComment, c1.ID)
