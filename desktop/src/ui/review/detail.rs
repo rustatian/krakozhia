@@ -1193,14 +1193,11 @@ impl ReviewDetailView {
             self.spawn_entry_fetch(
                 key,
                 call,
-                |cmp| {
-                    let built = build_diff_from_compare(&cmp);
-                    CachedFileEntry {
-                        diff: built.file,
-                        omitted_reason: cmp.omitted_reason,
-                        before_content: cmp.before_content,
-                        after_content: cmp.after_content,
-                    }
+                |cmp| CachedFileEntry {
+                    diff: build_diff_from_compare(&cmp),
+                    omitted_reason: cmp.omitted_reason,
+                    before_content: cmp.before_content,
+                    after_content: cmp.after_content,
                 },
                 window,
                 cx,
@@ -1212,14 +1209,11 @@ impl ReviewDetailView {
             self.spawn_entry_fetch(
                 key,
                 call,
-                |file| {
-                    let built = build_diff_from_review(&file);
-                    CachedFileEntry {
-                        diff: built.file,
-                        omitted_reason: file.omitted_reason,
-                        before_content: file.before_content,
-                        after_content: file.after_content,
-                    }
+                |file| CachedFileEntry {
+                    diff: build_diff_from_review(&file),
+                    omitted_reason: file.omitted_reason,
+                    before_content: file.before_content,
+                    after_content: file.after_content,
                 },
                 window,
                 cx,

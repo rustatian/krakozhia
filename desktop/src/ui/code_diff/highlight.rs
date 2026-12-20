@@ -9,7 +9,7 @@ use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator as _};
 
 use crate::state::BoundedLru;
 
-use super::model::{DiffDocument, DiffLineKind, DiffSide};
+use super::model::{DiffDocument, DiffFileStatus, DiffLineKind, DiffSide};
 
 const HIGHLIGHT_CACHE_CAPACITY: usize = 128;
 
@@ -44,10 +44,15 @@ impl SideHighlights {
 
 pub type HighlightRun = (Range<usize>, HighlightStyle);
 
-#[derive(Default)]
-struct SyntaxLinePair {
-    original: Vec<HighlightRun>,
-    modified: Vec<HighlightRun>,
+enum SyntaxLineRuns {
+    Empty,
+    Original(Vec<HighlightRun>),
+    Modified(Vec<HighlightRun>),
+    Shared(Vec<HighlightRun>),
+    Split {
+        original: Vec<HighlightRun>,
+        modified: Vec<HighlightRun>,
+    },
 }
 
 /// Cached `tree-sitter` syntax highlight runs for a `DiffDocument`.
@@ -56,7 +61,7 @@ struct SyntaxLinePair {
 /// rounded pills blend cleanly over row, hover, selection, and decoration colors.
 #[derive(Default)]
 pub struct HighlightedDocument {
-    syntax_lines: Vec<Vec<SyntaxLinePair>>,
+    syntax_lines: Vec<Vec<SyntaxLineRuns>>,
 }
 
 impl HighlightedDocument {
@@ -67,10 +72,16 @@ impl HighlightedDocument {
         segment_ix: usize,
         line_ix: usize,
     ) -> Option<&[HighlightRun]> {
-        let pair = self.syntax_lines.get(segment_ix)?.get(line_ix)?;
-        Some(match side {
-            DiffSide::Original => pair.original.as_slice(),
-            DiffSide::Modified => pair.modified.as_slice(),
+        let entry = self.syntax_lines.get(segment_ix)?.get(line_ix)?;
+        Some(match (entry, side) {
+            (SyntaxLineRuns::Empty, _) => &[],
+            (SyntaxLineRuns::Original(v), DiffSide::Original) => v.as_slice(),
+            (SyntaxLineRuns::Original(_), DiffSide::Modified) => &[],
+            (SyntaxLineRuns::Modified(v), DiffSide::Modified) => v.as_slice(),
+            (SyntaxLineRuns::Modified(_), DiffSide::Original) => &[],
+            (SyntaxLineRuns::Shared(v), _) => v.as_slice(),
+            (SyntaxLineRuns::Split { original, .. }, DiffSide::Original) => original.as_slice(),
+            (SyntaxLineRuns::Split { modified, .. }, DiffSide::Modified) => modified.as_slice(),
         })
     }
 }
@@ -274,37 +285,72 @@ fn precompute_syntax_lines(
     doc: &DiffDocument,
     original: &SideHighlights,
     modified: &SideHighlights,
-) -> Vec<Vec<SyntaxLinePair>> {
+    same_sides: bool,
+) -> Vec<Vec<SyntaxLineRuns>> {
     doc.segments()
         .iter()
         .map(|seg| {
             seg.lines
                 .iter()
                 .map(|line| match line.kind {
-                    DiffLineKind::Deleted => SyntaxLinePair {
-                        original: resolve_syntax_runs(
+                    DiffLineKind::Deleted => {
+                        let runs = resolve_syntax_runs(
                             line.text.as_ref(),
                             line.old_line.map(|n| original.get(n)).unwrap_or(&[]),
-                        ),
-                        modified: Vec::new(),
-                    },
-                    DiffLineKind::Added => SyntaxLinePair {
-                        original: Vec::new(),
-                        modified: resolve_syntax_runs(
+                        );
+                        if runs.is_empty() {
+                            SyntaxLineRuns::Empty
+                        } else {
+                            SyntaxLineRuns::Original(runs)
+                        }
+                    }
+                    DiffLineKind::Added => {
+                        let runs = resolve_syntax_runs(
                             line.text.as_ref(),
                             line.new_line.map(|n| modified.get(n)).unwrap_or(&[]),
-                        ),
-                    },
-                    DiffLineKind::Context => SyntaxLinePair {
-                        original: resolve_syntax_runs(
+                        );
+                        if runs.is_empty() {
+                            SyntaxLineRuns::Empty
+                        } else {
+                            SyntaxLineRuns::Modified(runs)
+                        }
+                    }
+                    DiffLineKind::Context if same_sides => {
+                        let runs = resolve_syntax_runs(
+                            line.text.as_ref(),
+                            line.new_line
+                                .or(line.old_line)
+                                .map(|n| modified.get(n))
+                                .unwrap_or(&[]),
+                        );
+                        if runs.is_empty() {
+                            SyntaxLineRuns::Empty
+                        } else {
+                            SyntaxLineRuns::Shared(runs)
+                        }
+                    }
+                    DiffLineKind::Context => {
+                        let orig_runs = resolve_syntax_runs(
                             line.text.as_ref(),
                             line.old_line.map(|n| original.get(n)).unwrap_or(&[]),
-                        ),
-                        modified: resolve_syntax_runs(
+                        );
+                        let mod_runs = resolve_syntax_runs(
                             line.text.as_ref(),
                             line.new_line.map(|n| modified.get(n)).unwrap_or(&[]),
-                        ),
-                    },
+                        );
+                        if orig_runs == mod_runs {
+                            if orig_runs.is_empty() {
+                                SyntaxLineRuns::Empty
+                            } else {
+                                SyntaxLineRuns::Shared(orig_runs)
+                            }
+                        } else {
+                            SyntaxLineRuns::Split {
+                                original: orig_runs,
+                                modified: mod_runs,
+                            }
+                        }
+                    }
                 })
                 .collect()
         })
@@ -320,6 +366,10 @@ pub(super) fn highlight_document_sync(
     if lang.is_empty() || compiled_language(lang).is_none() {
         return HighlightedDocument::default();
     }
+
+    let same_sides = doc.before_source().is_none()
+        && doc.after_source().is_some()
+        && doc.status() != DiffFileStatus::Added;
 
     let original = if let Some(before) = doc.before_source() {
         SideHighlights::Dense(highlight_source_lines(lang, before.as_ref(), theme))
@@ -337,7 +387,7 @@ pub(super) fn highlight_document_sync(
         SideHighlights::Empty
     };
 
-    let syntax_lines = precompute_syntax_lines(doc, &original, &modified);
+    let syntax_lines = precompute_syntax_lines(doc, &original, &modified, same_sides);
     HighlightedDocument { syntax_lines }
 }
 
@@ -696,6 +746,36 @@ mod tests {
             orig_runs, mod_runs,
             "split context line must keep distinct original and modified syntax runs"
         );
+
+        let renamed = DiffDocument::from_snapshots(
+            "src/new_name.rs",
+            Some("src/old_name.rs".to_string()),
+            DiffFileStatus::Renamed,
+            "rust",
+            "fn moved() -> usize { 42 }\n",
+            "fn moved() -> usize { 42 }\n",
+        );
+        let renamed_hl = highlight_document_sync(&renamed, &theme);
+        let renamed_orig = renamed_hl
+            .syntax_line_runs(DiffSide::Original, 0, 0)
+            .expect("renamed original runs");
+        let renamed_mod = renamed_hl
+            .syntax_line_runs(DiffSide::Modified, 0, 0)
+            .expect("renamed modified runs");
+        assert!(!renamed_orig.is_empty());
+        assert_eq!(renamed_orig, renamed_mod);
+
+        let unchanged =
+            DiffDocument::unchanged("src/same.rs", "rust", "fn same() -> bool { true }\n");
+        let unchanged_hl = highlight_document_sync(&unchanged, &theme);
+        let unchanged_orig = unchanged_hl
+            .syntax_line_runs(DiffSide::Original, 0, 0)
+            .expect("unchanged original runs");
+        let unchanged_mod = unchanged_hl
+            .syntax_line_runs(DiffSide::Modified, 0, 0)
+            .expect("unchanged modified runs");
+        assert!(!unchanged_orig.is_empty());
+        assert_eq!(unchanged_orig, unchanged_mod);
     }
 
     #[test]

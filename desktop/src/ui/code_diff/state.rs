@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, FocusHandle, Focusable, ListAlignment, ListOffset, ListState, Pixels,
-    ScrollHandle, SharedString, WeakEntity, point, px,
+    App, Context, FocusHandle, Focusable, ListAlignment, ListOffset, ListState, MouseMoveEvent,
+    Pixels, ScrollHandle, SharedString, WeakEntity, point, px,
 };
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::{ActiveTheme as _, ThemeMode};
@@ -20,9 +20,26 @@ use super::model::{
 const LIST_OVERDRAW_PX: f32 = 240.0;
 const EAGER_HIGHLIGHT_DOCS: usize = 4;
 const MIN_FOLD_LINES: usize = 3;
-const MONO_CHAR_WIDTH_PX: f32 = 8.2;
+const MONO_CHAR_WIDTH_PX: f32 = 8.4;
 const UNIFIED_CHROME_WIDTH_PX: f32 = 160.0;
-const SPLIT_SIDE_CHROME_WIDTH_PX: f32 = 112.0;
+const TEXT_PAD_ESTIMATE_PX: f32 = 28.0;
+
+pub(super) const SPLIT_RATIO_DEFAULT: f32 = 0.5;
+pub(super) const SPLIT_RATIO_MIN: f32 = 0.2;
+pub(super) const SPLIT_RATIO_MAX: f32 = 0.8;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SplitRatioDrag {
+    pub start_x: Pixels,
+    pub start_ratio: f32,
+    pub viewport_w: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SplitTextWidths {
+    pub left: f32,
+    pub right: f32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct FoldKey {
@@ -60,11 +77,18 @@ pub(super) enum DisplayRow {
     },
 }
 
+#[derive(Default)]
+struct RowWidths {
+    max_line_chars: usize,
+    max_left_chars: usize,
+    max_right_chars: usize,
+}
+
 struct RowIndex {
     rows: Vec<DisplayRow>,
     file_header_rows: Vec<usize>,
     change_rows: Vec<usize>,
-    max_line_chars: usize,
+    widths: RowWidths,
 }
 
 #[derive(Default)]
@@ -86,9 +110,15 @@ pub struct DiffState {
     file_header_rows: Vec<usize>,
     change_rows: Vec<usize>,
     max_line_chars: usize,
+    max_left_chars: usize,
+    max_right_chars: usize,
+    split_ratio: f32,
+    resizing_split: Option<SplitRatioDrag>,
     active_change_row: Option<usize>,
     list_state: ListState,
     horizontal_scroll: ScrollHandle,
+    left_scroll: ScrollHandle,
+    right_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     annotation_tracking: RefCell<AnnotationTracking>,
 }
@@ -114,9 +144,15 @@ impl DiffState {
             file_header_rows: Vec::new(),
             change_rows: Vec::new(),
             max_line_chars: 0,
+            max_left_chars: 0,
+            max_right_chars: 0,
+            split_ratio: SPLIT_RATIO_DEFAULT,
+            resizing_split: None,
             active_change_row: None,
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
             horizontal_scroll: ScrollHandle::new(),
+            left_scroll: ScrollHandle::new(),
+            right_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             annotation_tracking: RefCell::new(AnnotationTracking::default()),
         };
@@ -159,6 +195,8 @@ impl DiffState {
         self.selection_anchor = None;
         self.active_change_row = None;
         self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
+        self.left_scroll.set_offset(point(px(0.), px(0.)));
+        self.right_scroll.set_offset(point(px(0.), px(0.)));
         self.rebuild_rows(true);
         self.prefetch_initial_highlights(cx);
         cx.notify();
@@ -173,6 +211,8 @@ impl DiffState {
             .or_else(|| self.top_visible_line(DiffSide::Original));
         self.mode = mode;
         self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
+        self.left_scroll.set_offset(point(px(0.), px(0.)));
+        self.right_scroll.set_offset(point(px(0.), px(0.)));
         self.rebuild_rows(true);
         if let Some(pos) = anchor
             && let Some(row_ix) = self.find_row_for_position(&pos)
@@ -386,12 +426,86 @@ impl DiffState {
         self.horizontal_scroll.clone()
     }
 
-    /// Estimates minimum horizontal content width in pixels so long lines scroll cleanly when unwrapped.
+    pub(super) fn left_scroll(&self) -> ScrollHandle {
+        self.left_scroll.clone()
+    }
+
+    pub(super) fn right_scroll(&self) -> ScrollHandle {
+        self.right_scroll.clone()
+    }
+
+    pub(super) fn split_ratio(&self) -> f32 {
+        self.split_ratio
+    }
+
+    pub(super) fn set_split_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        let clamped = ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX);
+        if (clamped - self.split_ratio).abs() > 0.001 {
+            self.split_ratio = clamped;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn is_resizing_split(&self) -> bool {
+        self.resizing_split.is_some()
+    }
+
+    pub(super) fn begin_split_resize(
+        &mut self,
+        start_x: Pixels,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.resizing_split = Some(SplitRatioDrag {
+            start_x,
+            start_ratio: self.split_ratio,
+            viewport_w,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn update_split_resize(
+        &mut self,
+        ev: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(drag) = self.resizing_split else {
+            return false;
+        };
+        if !ev.dragging() {
+            self.resizing_split = None;
+            cx.notify();
+            return true;
+        }
+        let denom = (drag.viewport_w - 1.0).max(1.0);
+        let delta_ratio = f32::from(ev.position.x - drag.start_x) / denom;
+        let next = (drag.start_ratio + delta_ratio).clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX);
+        if (next - self.split_ratio).abs() > 0.001 {
+            self.split_ratio = next;
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn end_split_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing_split.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Estimates minimum horizontal content width in pixels so long lines scroll cleanly when unwrapped in Unified mode.
     pub(super) fn estimated_content_width(&self) -> Pixels {
-        let text_w = self.max_line_chars as f32 * MONO_CHAR_WIDTH_PX + 24.0;
-        match self.mode {
-            DiffMode::Unified => px(UNIFIED_CHROME_WIDTH_PX + text_w),
-            DiffMode::Split => px((SPLIT_SIDE_CHROME_WIDTH_PX + text_w) * 2.0 + 1.0),
+        let text_w = self.max_line_chars as f32 * MONO_CHAR_WIDTH_PX + TEXT_PAD_ESTIMATE_PX;
+        px(UNIFIED_CHROME_WIDTH_PX + text_w)
+    }
+
+    /// Estimates horizontal text widths for the left and right panes in Split mode.
+    pub(super) fn estimated_split_text_widths(&self) -> SplitTextWidths {
+        SplitTextWidths {
+            left: self.max_left_chars as f32 * MONO_CHAR_WIDTH_PX + TEXT_PAD_ESTIMATE_PX,
+            right: self.max_right_chars as f32 * MONO_CHAR_WIDTH_PX + TEXT_PAD_ESTIMATE_PX,
         }
     }
 
@@ -689,13 +803,19 @@ impl DiffState {
             .unwrap_or(index.rows.len());
         let new_body_len = new_body_end.saturating_sub(new_body_start);
 
+        self.apply_row_index(index);
+        self.list_state
+            .splice(old_body_start..old_body_end, new_body_len);
+    }
+
+    fn apply_row_index(&mut self, index: RowIndex) {
         self.rows = index.rows;
         self.file_header_rows = index.file_header_rows;
         self.change_rows = index.change_rows;
-        self.max_line_chars = index.max_line_chars;
+        self.max_line_chars = index.widths.max_line_chars;
+        self.max_left_chars = index.widths.max_left_chars;
+        self.max_right_chars = index.widths.max_right_chars;
         self.active_change_row = None;
-        self.list_state
-            .splice(old_body_start..old_body_end, new_body_len);
     }
 
     fn expand_fold_internal(&mut self, key: FoldKey) -> bool {
@@ -724,11 +844,7 @@ impl DiffState {
             &self.expanded_folds,
         );
         let new_len = index.rows.len();
-        self.rows = index.rows;
-        self.file_header_rows = index.file_header_rows;
-        self.change_rows = index.change_rows;
-        self.max_line_chars = index.max_line_chars;
-        self.active_change_row = None;
+        self.apply_row_index(index);
 
         if let Some(row_ix) = fold_row_ix {
             let inserted = new_len.saturating_sub(old_len) + 1;
@@ -748,11 +864,7 @@ impl DiffState {
             &self.collapsed_files,
             &self.expanded_folds,
         );
-        self.rows = index.rows;
-        self.file_header_rows = index.file_header_rows;
-        self.change_rows = index.change_rows;
-        self.max_line_chars = index.max_line_chars;
-        self.active_change_row = None;
+        self.apply_row_index(index);
         if reset_scroll {
             self.list_state.reset(self.rows.len());
         } else {
@@ -772,7 +884,7 @@ fn build_row_index(
     let mut rows = Vec::new();
     let mut file_header_rows = Vec::with_capacity(files.len());
     let mut change_rows = Vec::new();
-    let mut max_line_chars = 0usize;
+    let mut widths = RowWidths::default();
 
     for (file_ix, doc) in files.iter().enumerate() {
         file_header_rows.push(rows.len());
@@ -827,7 +939,7 @@ fn build_row_index(
                             mode,
                             &mut rows,
                             &mut change_rows,
-                            &mut max_line_chars,
+                            &mut widths,
                         );
                     }
                     continue;
@@ -846,7 +958,7 @@ fn build_row_index(
                     mode,
                     &mut rows,
                     &mut change_rows,
-                    &mut max_line_chars,
+                    &mut widths,
                 );
             }
         }
@@ -856,7 +968,7 @@ fn build_row_index(
         rows,
         file_header_rows,
         change_rows,
-        max_line_chars,
+        widths,
     }
 }
 
@@ -884,6 +996,10 @@ fn compute_visible_mask(
     visible
 }
 
+fn visual_char_width(text: &str) -> usize {
+    text.chars().map(|ch| if ch == '\t' { 4 } else { 1 }).sum()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_visible_run(
     file_ix: usize,
@@ -894,10 +1010,19 @@ fn emit_visible_run(
     mode: DiffMode,
     rows: &mut Vec<DisplayRow>,
     change_rows: &mut Vec<usize>,
-    max_line_chars: &mut usize,
+    widths: &mut RowWidths,
 ) {
     for line in &lines[start..end] {
-        *max_line_chars = (*max_line_chars).max(line.text.chars().count());
+        let w = visual_char_width(line.text.as_ref());
+        widths.max_line_chars = widths.max_line_chars.max(w);
+        match line.kind {
+            DiffLineKind::Deleted => widths.max_left_chars = widths.max_left_chars.max(w),
+            DiffLineKind::Added => widths.max_right_chars = widths.max_right_chars.max(w),
+            DiffLineKind::Context => {
+                widths.max_left_chars = widths.max_left_chars.max(w);
+                widths.max_right_chars = widths.max_right_chars.max(w);
+            }
+        }
     }
     match mode {
         DiffMode::Unified => {

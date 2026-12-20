@@ -5,7 +5,7 @@ mod unified_fallback;
 mod view;
 
 pub use model::{
-    BuiltDiff, DiffAnnotation, DiffChangeIndicator, DiffDecoration, DiffDocument, DiffFileStatus,
+    DiffAnnotation, DiffChangeIndicator, DiffDecoration, DiffDocument, DiffFileStatus,
     DiffGutterMarker, DiffHoverHighlight, DiffLine, DiffLineKind, DiffLinePosition, DiffLineRange,
     DiffMode, DiffSegment, DiffSide, InlineSpan, SourceLineRef, build_diff_from_compare,
     build_diff_from_review, build_diff_from_tutorial, build_excerpt_file_for_tutorial,

@@ -705,12 +705,6 @@ impl DiffDocument {
     }
 }
 
-/// Built diff document and hunk count produced in one pass over structured snapshots.
-pub struct BuiltDiff {
-    pub file: Option<DiffDocument>,
-    pub hunk_count: usize,
-}
-
 fn strip_line_ending(line: &str) -> &str {
     let without_lf = line.strip_suffix('\n').unwrap_or(line);
     without_lf.strip_suffix('\r').unwrap_or(without_lf)
@@ -835,9 +829,6 @@ fn compute_pair_emphasis(old_text: &str, new_text: &str) -> Option<PairEmphasisM
 
     let old_tokens = tokenize_line(old_body);
     let new_tokens = tokenize_line(new_body);
-    if old_tokens.is_empty() || new_tokens.is_empty() {
-        return None;
-    }
 
     let mut input = InternedInput::default();
     input.update_before(old_tokens.iter().map(|t| t.slice));
@@ -938,7 +929,7 @@ pub(super) fn apply_inline_word_diffs(lines: &mut [DiffLine]) {
 
         let del_len = del_end - del_start;
         let add_len = add_end - add_start;
-        if del_len == 0 || del_len != add_len || del_len > MAX_WORD_DIFF_BLOCK_LINES {
+        if del_len != add_len || del_len > MAX_WORD_DIFF_BLOCK_LINES {
             continue;
         }
 
@@ -1060,12 +1051,9 @@ fn status_from_source(src: &SnapshotSource<'_>) -> DiffFileStatus {
     }
 }
 
-fn build_diff_from_source(src: SnapshotSource<'_>) -> BuiltDiff {
+fn build_diff_from_source(src: SnapshotSource<'_>) -> Option<DiffDocument> {
     if !src.omitted_reason.is_empty() {
-        return BuiltDiff {
-            file: None,
-            hunk_count: 0,
-        };
+        return None;
     }
 
     if src.change_type == pb::FileChangeType::Context {
@@ -1074,21 +1062,15 @@ fn build_diff_from_source(src: SnapshotSource<'_>) -> BuiltDiff {
         } else {
             src.before_content
         };
-        return BuiltDiff {
-            file: Some(DiffDocument::unchanged(src.path, src.language, content)),
-            hunk_count: 0,
-        };
+        return Some(DiffDocument::unchanged(src.path, src.language, content));
     }
 
     if src.force_unchanged {
-        return BuiltDiff {
-            file: Some(DiffDocument::unchanged(
-                src.path,
-                src.language,
-                src.after_content,
-            )),
-            hunk_count: 0,
-        };
+        return Some(DiffDocument::unchanged(
+            src.path,
+            src.language,
+            src.after_content,
+        ));
     }
 
     let status = status_from_source(&src);
@@ -1097,37 +1079,27 @@ fn build_diff_from_source(src: SnapshotSource<'_>) -> BuiltDiff {
 
     if src.before_content.is_empty() && src.after_content.is_empty() && !src.unified_diff.is_empty()
     {
-        let parsed = parse_unified_diff(
+        return parse_unified_diff(
             src.path,
             src.old_path,
             status,
             src.language,
             src.unified_diff,
         );
-        let hunk_count = parsed.as_ref().map_or(0, DiffDocument::hunk_count);
-        return BuiltDiff {
-            file: parsed,
-            hunk_count,
-        };
     }
 
-    let doc = DiffDocument::from_snapshots(
+    Some(DiffDocument::from_snapshots(
         src.path,
         old_path,
         status,
         src.language,
         src.before_content,
         src.after_content,
-    );
-    let hunk_count = doc.hunk_count();
-    BuiltDiff {
-        file: Some(doc),
-        hunk_count,
-    }
+    ))
 }
 
-/// Builds a structured full-context `DiffDocument` and hunk count directly from a `ReviewFile`.
-pub fn build_diff_from_review(file: &ReviewFile) -> BuiltDiff {
+/// Builds a structured full-context `DiffDocument` directly from a `ReviewFile`.
+pub fn build_diff_from_review(file: &ReviewFile) -> Option<DiffDocument> {
     build_diff_from_source(SnapshotSource {
         path: &file.path,
         old_path: &file.old_path,
@@ -1141,8 +1113,8 @@ pub fn build_diff_from_review(file: &ReviewFile) -> BuiltDiff {
     })
 }
 
-/// Builds a structured full-context `DiffDocument` and hunk count directly from a `CompareFileResult`.
-pub fn build_diff_from_compare(cmp: &CompareFileResult) -> BuiltDiff {
+/// Builds a structured full-context `DiffDocument` directly from a `CompareFileResult`.
+pub fn build_diff_from_compare(cmp: &CompareFileResult) -> Option<DiffDocument> {
     build_diff_from_source(SnapshotSource {
         path: &cmp.path,
         old_path: &cmp.old_path,
@@ -1188,8 +1160,8 @@ fn slice_one_based_lines(content: &str, start_line: i32, end_line: i32) -> Optio
     Some(LineSlice { start_line, text })
 }
 
-/// Builds a structured full-context `DiffDocument` and hunk count for a tutorial step file.
-pub fn build_diff_from_tutorial(file: &TutorialFile) -> BuiltDiff {
+/// Builds a structured full-context `DiffDocument` for a tutorial step file.
+pub fn build_diff_from_tutorial(file: &TutorialFile) -> Option<DiffDocument> {
     build_diff_from_source(SnapshotSource {
         path: &file.path,
         old_path: "",
@@ -1452,15 +1424,15 @@ mod tests {
         for case in cases {
             let built = build_diff_from_review(&case.file);
             assert_eq!(
-                built.hunk_count, case.expected_hunk_count,
+                built.as_ref().map_or(0, DiffDocument::hunk_count),
+                case.expected_hunk_count,
                 "case '{}' hunk_count",
                 case.name
             );
             match case.expected_status {
-                None => assert!(built.file.is_none(), "case '{}' expected None", case.name),
+                None => assert!(built.is_none(), "case '{}' expected None", case.name),
                 Some(status) => {
                     let df = built
-                        .file
                         .unwrap_or_else(|| panic!("case '{}' expected DiffDocument", case.name));
                     assert_eq!(df.status(), status, "case '{}' status", case.name);
                     assert_eq!(
@@ -1500,9 +1472,8 @@ mod tests {
             unchanged: true,
             ..Default::default()
         };
-        let cmp_built = build_diff_from_compare(&cmp_unchanged);
-        assert_eq!(cmp_built.hunk_count, 0);
-        let cmp_df = cmp_built.file.expect("compare unchanged");
+        let cmp_df = build_diff_from_compare(&cmp_unchanged).expect("compare unchanged");
+        assert_eq!(cmp_df.hunk_count(), 0);
         assert_eq!(cmp_df.status(), DiffFileStatus::Unchanged);
         assert_eq!(cmp_df.source_lines().count(), 1);
     }
@@ -1797,9 +1768,8 @@ mod tests {
             ..Default::default()
         };
 
-        let diff_built = build_diff_from_tutorial(&modified);
-        assert_eq!(diff_built.hunk_count, 1);
-        let diff_df = diff_built.file.expect("tutorial diff");
+        let diff_df = build_diff_from_tutorial(&modified).expect("tutorial diff");
+        assert_eq!(diff_df.hunk_count(), 1);
         assert_eq!(diff_df.status(), DiffFileStatus::Modified);
         assert_eq!(diff_df.language().as_ref(), "rust");
 

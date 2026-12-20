@@ -1512,7 +1512,7 @@ impl TutorialDetailView {
         let files_changed = self.last_diff_signature.as_deref() != Some(mode_sig.as_str());
         let diff_file = if files_changed {
             match self.code_mode {
-                TutorialCodeMode::Diff => build_diff_from_tutorial(file).file,
+                TutorialCodeMode::Diff => build_diff_from_tutorial(file),
                 TutorialCodeMode::Full => build_full_file_for_tutorial(file),
                 TutorialCodeMode::Guided => None,
             }
