@@ -581,5 +581,48 @@ mod tests {
         visual_cx.simulate_keystrokes("escape");
         visual_cx.run_until_parked();
         draw_frames(&mut visual_cx, 2);
+
+        // #991: When Add custom is highlighted and a live update inserts the exact match,
+        // Enter selects the exact match instead of falling through to the first partial match.
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.options = vec!["alpha-api".to_string()];
+                h.selected.clear();
+                h.added.clear();
+                cx.notify();
+            });
+        });
+        let trigger = visual_cx
+            .debug_bounds("proj-filter-trigger")
+            .expect("trigger bounds for #991");
+        visual_cx.simulate_click(trigger.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+        visual_cx.simulate_keystrokes("a p i down");
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.options.push("api".to_string());
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+        visual_cx.simulate_keystrokes("enter");
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+        visual_cx.read_entity(&view, |h, _| {
+            assert!(
+                h.selected.contains("api"),
+                "exact match inserted while Add is active must be selected, got {:?}",
+                h.selected
+            );
+            assert!(
+                !h.selected.contains("alpha-api"),
+                "partial match must not steal selection from exact match, got {:?}",
+                h.selected
+            );
+        });
     }
 }

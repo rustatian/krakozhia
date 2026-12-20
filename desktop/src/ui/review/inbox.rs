@@ -913,6 +913,7 @@ impl Render for ReviewsInboxView {
                                     })
                                     .tab_index(0)
                                     .role(gpui::Role::Link)
+                                    .aria_label(summary.review.title.clone())
                                     .rounded(px(Metrics::RADIUS_XS))
                                     .flex_initial()
                                     .min_w(px(80.))

@@ -3454,9 +3454,21 @@ fn rev9_job_target_keyboard_activation_and_offscreen_form_focus(cx: &mut TestApp
     pump_until(visual_cx, "jobs loaded for #957", || {
         visual_cx.read_entity(&jobs, |v, _| !v.jobs().is_empty())
     });
+    visual_cx.simulate_accessibility_activation();
     visual_cx.simulate_resize(gpui::size(px(1200.), px(720.)));
     draw_frames(visual_cx, 3);
     assert!(visual_cx.debug_bounds("job-target-101").is_some());
+    let tree_json =
+        visual_cx.update(|window, _| window.debug_a11y_tree_json().expect("a11y tree json"));
+    let tree: serde_json::Value = serde_json::from_str(&tree_json).expect("parse a11y tree json");
+    let link_node = tree["nodes"]
+        .as_object()
+        .expect("nodes object")
+        .values()
+        .find(|n| n["element_id"].as_str() == Some("Name(\"job-target-101\")"))
+        .unwrap_or_else(|| panic!("missing a11y node for job-target-101 in {tree_json}"));
+    assert_eq!(link_node["aria"]["role"].as_str(), Some("Link"));
+    assert_eq!(link_node["aria"]["label"].as_str(), Some("doc:doc-1"));
     let mut navigated = false;
     let enter = gpui::Keystroke::parse("enter").expect("enter keystroke");
     for _ in 0..40 {

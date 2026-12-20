@@ -682,6 +682,7 @@ impl JobsView {
                 .debug_selector(move || format!("job-target-{job_id}"))
                 .tab_index(0)
                 .role(gpui::Role::Link)
+                .aria_label(target_label.clone())
                 .rounded(px(Metrics::RADIUS_XS))
                 .flex_1()
                 .min_w(px(80.))

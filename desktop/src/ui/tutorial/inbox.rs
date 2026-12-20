@@ -946,6 +946,7 @@ impl Render for TutorialsInboxView {
                                     .debug_selector(move || format!("tutorial-inbox-open-{id_dbg}"))
                                     .tab_index(0)
                                     .role(gpui::Role::Link)
+                                    .aria_label(title.clone())
                                     .rounded(px(Metrics::RADIUS_XS))
                                     .flex_initial()
                                     .min_w(px(80.))

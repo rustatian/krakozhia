@@ -8195,9 +8195,36 @@ fn rev9_review_inbox_title_supports_tab_and_enter(cx: &mut TestAppContext) {
             !shell.reviews_inbox.read(cx).reviews.is_empty()
         })
     });
+    visual_cx.simulate_accessibility_activation();
     visual_cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(720.)));
     draw_frames(visual_cx, 3);
     assert!(visual_cx.debug_bounds("review-inbox-open-rev_1").is_some());
+    let want_title = visual_cx.read_entity(&h.shell, |shell, cx| {
+        shell
+            .reviews_inbox
+            .read(cx)
+            .reviews
+            .iter()
+            .find(|r| r.review.id == "rev_1")
+            .expect("rev_1 summary")
+            .review
+            .title
+            .clone()
+    });
+    let tree_json =
+        visual_cx.update(|window, _| window.debug_a11y_tree_json().expect("a11y tree json"));
+    let tree: serde_json::Value = serde_json::from_str(&tree_json).expect("parse a11y tree json");
+    let link_node = tree["nodes"]
+        .as_object()
+        .expect("nodes object")
+        .values()
+        .find(|n| n["element_id"].as_str() == Some("Name(\"inbox-open-rev_1\")"))
+        .unwrap_or_else(|| panic!("missing a11y node for inbox-open-rev_1 in {tree_json}"));
+    assert_eq!(link_node["aria"]["role"].as_str(), Some("Link"));
+    assert_eq!(
+        link_node["aria"]["label"].as_str(),
+        Some(want_title.as_str())
+    );
 
     let enter = gpui::Keystroke::parse("enter").expect("enter keystroke");
     let mut opened = false;

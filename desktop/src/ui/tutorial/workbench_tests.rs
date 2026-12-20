@@ -4248,12 +4248,29 @@ fn rev9_tutorial_inbox_title_supports_tab_and_enter(cx: &mut TestAppContext) {
             !shell.tutorials_inbox.read(cx).tutorials.is_empty()
         })
     });
+    visual_cx.simulate_accessibility_activation();
     visual_cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(720.)));
     draw_frames(visual_cx, 3);
     assert!(
         visual_cx
             .debug_bounds("tutorial-inbox-open-tut_1")
             .is_some()
+    );
+    let tree_json =
+        visual_cx.update(|window, _| window.debug_a11y_tree_json().expect("a11y tree json"));
+    let tree: serde_json::Value = serde_json::from_str(&tree_json).expect("parse a11y tree json");
+    let link_node = tree["nodes"]
+        .as_object()
+        .expect("nodes object")
+        .values()
+        .find(|n| n["element_id"].as_str() == Some("Name(\"tutorial-inbox-open-tut_1\")"))
+        .unwrap_or_else(|| {
+            panic!("missing a11y node for tutorial-inbox-open-tut_1 in {tree_json}")
+        });
+    assert_eq!(link_node["aria"]["role"].as_str(), Some("Link"));
+    assert_eq!(
+        link_node["aria"]["label"].as_str(),
+        Some("Learn GPUI Desktop Architecture")
     );
 
     let enter = gpui::Keystroke::parse("enter").expect("enter keystroke");

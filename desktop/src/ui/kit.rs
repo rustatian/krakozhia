@@ -1028,6 +1028,11 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                     Some(PopoverActiveItem::AddCustom) if show_add => {
                         Some(PopoverActiveItem::AddCustom)
                     }
+                    Some(PopoverActiveItem::AddCustom) => filtered_indices
+                        .iter()
+                        .position(|&orig_idx| options[orig_idx].label.as_ref() == raw_trimmed)
+                        .or_else(|| (!filtered_indices.is_empty()).then_some(0))
+                        .and_then(option_item_at),
                     Some(PopoverActiveItem::Option { row_ix, key }) => {
                         let matched_by_key = filtered_indices.iter().position(|&orig_idx| {
                             let opt = &options[orig_idx];
@@ -1454,7 +1459,7 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent)
                             .when(is_add_active, |el| el.bg(palette.surface_3))
-                            .hover(move |s| s.bg(palette.hover))
+                            .hover(move |s| s.bg(palette.surface_3))
                             .on_click(move |_, window, cx| {
                                 if let Some(search) = &footer_search {
                                     search.update(cx, |state, cx| {
