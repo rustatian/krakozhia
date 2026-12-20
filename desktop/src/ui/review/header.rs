@@ -70,7 +70,7 @@ fn review_tab_has_primary_cta(
         ReviewTab::Changes => inline_composer_visible,
         ReviewTab::Findings => fix_queue_primary_active,
         ReviewTab::Overview => false,
-        ReviewTab::Discussion => true,
+        ReviewTab::Discussion => false,
     }
 }
 
@@ -1189,11 +1189,11 @@ mod tests {
                 expected: false,
             },
             Case {
-                name: "discussion tab always renders post comment primary cta",
+                name: "discussion tab has no header-competing primary cta",
                 tab: ReviewTab::Discussion,
                 composer_visible: false,
                 fix_queue_active: false,
-                expected: true,
+                expected: false,
             },
             Case {
                 name: "changes tab claims primary only when inline composer is visible",

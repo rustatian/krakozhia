@@ -33,8 +33,9 @@ use crate::ui::code_diff::{
     build_diff_from_review,
 };
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, PaneResizeDrag, action_button,
-    empty_state, error_panel, surface_card,
+    ActionButtonSpec, ActionSize, ActionVariant, HistoryStepDirection, Metrics, PaneResizeDrag,
+    action_button, commit_history_step, empty_state, error_panel, push_bounded_checkpoint,
+    surface_card,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -45,7 +46,6 @@ use super::changes::build_file_tree_items;
 const WATCH_REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
 const STREAM_SYNC_DEBOUNCE: Duration = Duration::from_millis(80);
 const MAX_CONCURRENT_FILE_FETCHES: usize = 8;
-const MAX_INTRA_VIEW_HISTORY: usize = 64;
 pub(super) const MAX_STREAM_MODE_FILES: usize = 256;
 
 /// Tabs available inside `ReviewDetailView`.
@@ -86,12 +86,6 @@ pub enum ReviewDetailEvent {
     ReviewDeleted { id: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistoryStepDirection {
-    Back,
-    Forward,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 struct ReviewJumpCheckpoint {
     viewed_revision: i32,
@@ -108,14 +102,9 @@ struct ReviewJumpCheckpoint {
     diff_scroll_top: ListOffset,
 }
 
-fn push_bounded_checkpoint<T: PartialEq>(stack: &mut VecDeque<T>, item: T) {
-    if stack.back() == Some(&item) {
-        return;
-    }
-    if stack.len() >= MAX_INTRA_VIEW_HISTORY {
-        stack.pop_front();
-    }
-    stack.push_back(item);
+struct PendingReviewCheckpointRestore {
+    file_filter: String,
+    diff_scroll_top: Option<ListOffset>,
 }
 
 pub(super) struct InlineComposerState {
@@ -147,6 +136,7 @@ pub(super) struct LoadTarget {
     pub(super) revision: i32,
     pub(super) compare_revision: i32,
     pub(super) reset_view_state: bool,
+    pub(super) preserve_focused_mode: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -276,8 +266,9 @@ pub struct ReviewDetailView {
     pub(crate) pending_scroll_line: Option<DiffLinePosition>,
     pub(super) pending_scroll_file: Option<String>,
     pending_diff_scroll_top: Option<ListOffset>,
+    pending_checkpoint_restore: Option<PendingReviewCheckpointRestore>,
     pending_jump: Option<PendingJump>,
-    pending_load_target: Option<LoadTarget>,
+    pub(super) pending_load_target: Option<LoadTarget>,
     pub(super) failed_load_target: Option<FailedLoadTarget>,
     nav_back: VecDeque<ReviewJumpCheckpoint>,
     nav_forward: VecDeque<ReviewJumpCheckpoint>,
@@ -416,6 +407,7 @@ impl ReviewDetailView {
             pending_scroll_line: None,
             pending_scroll_file: None,
             pending_diff_scroll_top: None,
+            pending_checkpoint_restore: None,
             pending_jump: None,
             pending_load_target: None,
             failed_load_target: None,
@@ -644,20 +636,18 @@ impl ReviewDetailView {
             revision: self.viewed_revision,
             compare_revision: self.compare_revision,
             reset_view_state: false,
+            preserve_focused_mode: false,
         });
-        self.load_review(
-            target.revision,
-            target.compare_revision,
-            target.reset_view_state,
-            window,
-            cx,
-        );
+        self.load_review(target, window, cx);
     }
 
     /// Retries the failed revision, comparison, or metadata load.
     pub fn retry_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(failed) = self.failed_load_target.clone() {
-            if self.detail.is_some() && failed.target.reset_view_state {
+            if self.detail.is_some()
+                && failed.target.reset_view_state
+                && !failed.target.preserve_focused_mode
+            {
                 self.confirm_or_switch_view(
                     failed.target.revision,
                     failed.target.compare_revision,
@@ -668,29 +658,17 @@ impl ReviewDetailView {
             } else {
                 self.failed_load_target = None;
                 self.pending_jump = failed.pending_jump;
-                self.load_review(
-                    failed.target.revision,
-                    failed.target.compare_revision,
-                    failed.target.reset_view_state,
-                    window,
-                    cx,
-                );
+                self.load_review(failed.target, window, cx);
             }
             return;
         }
         self.reload(window, cx);
     }
 
-    fn load_review(
-        &mut self,
-        target_revision: i32,
-        target_compare: i32,
-        reset_view_state: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn load_review(&mut self, target: LoadTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.debounced_refresh_task = None;
         self.failed_load_target = None;
+        self.pending_checkpoint_restore = None;
         self.pending_viewed_updates.clear();
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
@@ -702,13 +680,12 @@ impl ReviewDetailView {
             cx.notify();
             return;
         }
-        self.pending_load_target = Some(LoadTarget {
-            revision: target_revision,
-            compare_revision: target_compare,
-            reset_view_state,
-        });
-        let params =
-            GetReviewParams::metadata(self.review_id.clone(), target_revision, target_compare);
+        self.pending_load_target = Some(target);
+        let params = GetReviewParams::metadata(
+            self.review_id.clone(),
+            target.revision,
+            target.compare_revision,
+        );
         let call = cx.global::<GrpcClient>().get_review(params);
         self.loading = true;
         self.error = None;
@@ -728,21 +705,19 @@ impl ReviewDetailView {
                         this.failed_load_target = None;
                         this.apply_loaded_detail(
                             detail,
-                            target_compare,
-                            reset_view_state,
+                            target.compare_revision,
+                            target.reset_view_state,
+                            target.preserve_focused_mode,
                             window,
                             cx,
                         );
                     }
                     Err(err) => {
                         let failed_jump = this.pending_jump.take();
+                        this.pending_checkpoint_restore = None;
                         this.pending_viewed_updates.clear();
                         this.failed_load_target = Some(FailedLoadTarget {
-                            target: LoadTarget {
-                                revision: target_revision,
-                                compare_revision: target_compare,
-                                reset_view_state,
-                            },
+                            target,
                             pending_jump: failed_jump,
                         });
                         this.error = Some(err.to_string());
@@ -783,6 +758,7 @@ impl ReviewDetailView {
         mut detail: ReviewDetail,
         target_compare: i32,
         reset_view_state: bool,
+        preserve_focused_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -829,11 +805,20 @@ impl ReviewDetailView {
             self.diff_state.update(cx, |state, cx| {
                 state.set_files(Vec::new(), cx);
             });
-            if reset_view_state {
+            if reset_view_state && !preserve_focused_mode {
                 self.focused_mode_initialized = false;
             }
             self.last_revealed_file_path = None;
             self.expanded_code_refs.clear();
+        }
+        self.pending_diff_scroll_top = None;
+        if let Some(restore) = self.pending_checkpoint_restore.take() {
+            if self.file_filter_input.read(cx).value().as_ref() != restore.file_filter {
+                self.file_filter_input.update(cx, |input, cx| {
+                    input.set_value(restore.file_filter, window, cx);
+                });
+            }
+            self.pending_diff_scroll_top = restore.diff_scroll_top;
         }
         if self
             .pending_revision_notice
@@ -1037,6 +1022,15 @@ impl ReviewDetailView {
             }
         }
 
+        let has_pending_visible_fetches = !to_fetch.is_empty()
+            || active_metas.iter().any(|meta| {
+                meta.omitted_reason.is_empty()
+                    && self.file_load_tasks.contains_key(&self.cache_key_for_parts(
+                        head_revision,
+                        meta.id,
+                        &meta.path,
+                    ))
+            });
         let files_changed = next_diff_keys != self.last_diff_keys;
         let line_target_resolved = self.pending_scroll_line.as_ref().is_some_and(|pos| {
             self.is_target_path_resolved(head_revision, &active_metas, pos.path().as_ref())
@@ -1117,11 +1111,16 @@ impl ReviewDetailView {
                 && pending_line.is_none()
                 && pending_file.is_none()
                 && let Some(scroll_top) = pending_diff_scroll_top
-                && !state.files().is_empty()
             {
-                state.restore_scroll_top(scroll_top, cx);
-                did_explicit_scroll = true;
-                clear_pending_diff_scroll_top = true;
+                if !state.files().is_empty()
+                    && (scroll_top.item_ix < state.rows_len() || !has_pending_visible_fetches)
+                {
+                    state.restore_scroll_top(scroll_top, cx);
+                    did_explicit_scroll = true;
+                    clear_pending_diff_scroll_top = true;
+                } else if state.files().is_empty() && !has_pending_visible_fetches {
+                    clear_pending_diff_scroll_top = true;
+                }
             }
             if files_changed
                 && !did_explicit_scroll
@@ -1184,7 +1183,6 @@ impl ReviewDetailView {
                     let built = build_diff_from_compare(&cmp);
                     CachedFileEntry {
                         diff: built.file,
-                        hunk_count: built.hunk_count,
                         omitted_reason: cmp.omitted_reason,
                         before_content: cmp.before_content,
                         after_content: cmp.after_content,
@@ -1204,7 +1202,6 @@ impl ReviewDetailView {
                     let built = build_diff_from_review(&file);
                     CachedFileEntry {
                         diff: built.file,
-                        hunk_count: built.hunk_count,
                         omitted_reason: file.omitted_reason,
                         before_content: file.before_content,
                         after_content: file.after_content,
@@ -1417,6 +1414,7 @@ impl ReviewDetailView {
 
     pub fn select_file_by_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_scroll_line = None;
+        self.pending_diff_scroll_top = None;
         self.selected_file_path = Some(path.to_string());
         if self.focused_mode {
             self.pending_scroll_file = None;
@@ -1538,11 +1536,6 @@ impl ReviewDetailView {
         self.selected_file_path = cp.selected_file_path;
         self.focused_mode = cp.focused_mode;
         self.findings_only = cp.findings_only;
-        if self.file_filter_input.read(cx).value().as_ref() != cp.file_filter {
-            self.file_filter_input.update(cx, |input, cx| {
-                input.set_value(cp.file_filter, window, cx);
-            });
-        }
         self.overview_scroll_handle
             .set_offset(cp.overview_scroll_offset);
         self.overview_rail_scroll_handle
@@ -1553,17 +1546,46 @@ impl ReviewDetailView {
             .set_offset(cp.discussion_scroll_offset);
         self.pending_scroll_line = None;
         self.pending_scroll_file = None;
-        self.pending_diff_scroll_top =
-            (cp.active_tab == ReviewTab::Changes).then_some(cp.diff_scroll_top);
 
         if will_switch_revision {
+            self.pending_jump = None;
             self.focused_mode_initialized = true;
-            self.load_review(cp.viewed_revision, cp.compare_revision, false, window, cx);
+            self.load_review(
+                LoadTarget {
+                    revision: cp.viewed_revision,
+                    compare_revision: cp.compare_revision,
+                    reset_view_state: true,
+                    preserve_focused_mode: true,
+                },
+                window,
+                cx,
+            );
+            if self.load_task.is_some() {
+                self.pending_checkpoint_restore = Some(PendingReviewCheckpointRestore {
+                    file_filter: cp.file_filter,
+                    diff_scroll_top: (cp.active_tab == ReviewTab::Changes)
+                        .then_some(cp.diff_scroll_top),
+                });
+            }
         } else {
-            if self.load_task.is_some() || self.pending_load_target.is_some() {
+            if self.file_filter_input.read(cx).value().as_ref() != cp.file_filter {
+                self.file_filter_input.update(cx, |input, cx| {
+                    input.set_value(cp.file_filter, window, cx);
+                });
+            }
+            self.pending_diff_scroll_top =
+                (cp.active_tab == ReviewTab::Changes).then_some(cp.diff_scroll_top);
+            let should_cancel_load = self.pending_load_target.is_some_and(|t| {
+                t.reset_view_state
+                    || t.revision != cp.viewed_revision
+                    || t.compare_revision != cp.compare_revision
+            });
+            if should_cancel_load {
                 self.load_generation = self.load_generation.wrapping_add(1);
                 self.load_task = None;
                 self.pending_load_target = None;
+                self.pending_jump = None;
+                self.pending_checkpoint_restore = None;
                 self.loading = false;
             }
             if self.detail.is_some() {
@@ -1624,18 +1646,12 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let target = match dir {
-            HistoryStepDirection::Back => self.nav_back.pop_back(),
-            HistoryStepDirection::Forward => self.nav_forward.pop_back(),
-        };
-        let Some(target) = target else {
+        let current = self.capture_nav_checkpoint(cx);
+        let Some(target) =
+            commit_history_step(dir, &mut self.nav_back, &mut self.nav_forward, current)
+        else {
             return false;
         };
-        let current = self.capture_nav_checkpoint(cx);
-        match dir {
-            HistoryStepDirection::Back => push_bounded_checkpoint(&mut self.nav_forward, current),
-            HistoryStepDirection::Forward => push_bounded_checkpoint(&mut self.nav_back, current),
-        }
         self.apply_restored_nav_checkpoint(target, window, cx);
         true
     }
@@ -1843,6 +1859,7 @@ impl ReviewDetailView {
             return;
         }
         self.focused_mode = focused;
+        self.pending_diff_scroll_top = None;
         self.stream_sync_task = None;
         if focused {
             let selected_key = self.detail.as_ref().and_then(|detail| {
@@ -1861,6 +1878,7 @@ impl ReviewDetailView {
             return;
         }
         self.findings_only = only;
+        self.pending_diff_scroll_top = None;
         self.sync_tree_and_diff(window, cx);
     }
 
@@ -1956,7 +1974,16 @@ impl ReviewDetailView {
         if !self.has_unsent_inline_draft(cx) {
             self.push_nav_checkpoint(cx);
             self.pending_jump = pending_jump;
-            self.load_review(target_revision, target_compare, true, window, cx);
+            self.load_review(
+                LoadTarget {
+                    revision: target_revision,
+                    compare_revision: target_compare,
+                    reset_view_state: true,
+                    preserve_focused_mode: false,
+                },
+                window,
+                cx,
+            );
             return;
         }
         let weak: WeakEntity<Self> = cx.entity().downgrade();
@@ -1977,7 +2004,16 @@ impl ReviewDetailView {
                     let _ = weak.update(cx, |this, cx| {
                         this.push_nav_checkpoint(cx);
                         this.pending_jump = jump;
-                        this.load_review(target_revision, target_compare, true, window, cx);
+                        this.load_review(
+                            LoadTarget {
+                                revision: target_revision,
+                                compare_revision: target_compare,
+                                reset_view_state: true,
+                                preserve_focused_mode: false,
+                            },
+                            window,
+                            cx,
+                        );
                     });
                     true
                 })

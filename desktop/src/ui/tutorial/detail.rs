@@ -35,8 +35,9 @@ use crate::ui::code_diff::{
     build_excerpt_file_for_tutorial, build_full_file_for_tutorial, extract_tutorial_code_snippet,
 };
 use crate::ui::kit::{
-    Metrics, PaneResizeDrag, ResizeHandleAnchor, clamp_pane_width, empty_state, error_panel,
-    surface_card, vertical_resize_handle,
+    HistoryStepDirection, Metrics, PaneResizeDrag, ResizeHandleAnchor, commit_history_step,
+    empty_state, error_panel, push_bounded_checkpoint, surface_card, update_pane_resize_drag,
+    vertical_resize_handle,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -50,7 +51,9 @@ use super::{
 
 const STEP_CACHE_CAPACITY: usize = 16;
 const WATCH_REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
-const MAX_INTRA_VIEW_HISTORY: usize = 64;
+const APP_SIDEBAR_EXPANDED_W: f32 = 200.0;
+pub(super) const TUTORIAL_MIN_CENTER_CODE_W: f32 = 320.0;
+pub(super) const TUTORIAL_CHECKS_DRAWER_W: f32 = 300.0;
 
 pub(super) const CURRICULUM_RAIL_DEFAULT_W: f32 = 260.0;
 pub(super) const CURRICULUM_RAIL_MIN_W: f32 = 200.0;
@@ -71,31 +74,16 @@ pub(super) struct TutorialPaneResize {
     pub(super) drag: PaneResizeDrag,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistoryStepDirection {
-    Back,
-    Forward,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 struct TutorialJumpCheckpoint {
     selection: TutorialSelection,
     code_mode: TutorialCodeMode,
     selected_file_path: Option<String>,
+    file_filter: String,
     checks_drawer_open: bool,
     overview_scroll_offset: Point<Pixels>,
     guided_scroll_offset: Point<Pixels>,
     diff_scroll_top: ListOffset,
-}
-
-fn push_bounded_checkpoint<T: PartialEq>(stack: &mut VecDeque<T>, item: T) {
-    if stack.back() == Some(&item) {
-        return;
-    }
-    if stack.len() >= MAX_INTRA_VIEW_HISTORY {
-        stack.pop_front();
-    }
-    stack.push_back(item);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -263,7 +251,6 @@ pub struct TutorialDetailView {
     pub(super) file_filter_input: Entity<InputState>,
     last_tree_paths: Vec<String>,
     last_diff_signature: Option<String>,
-    pub(super) current_diff_hunk_count: usize,
     pending_scroll_line: Option<DiffLinePosition>,
     pending_diff_scroll_top: Option<ListOffset>,
     nav_back: VecDeque<TutorialJumpCheckpoint>,
@@ -288,6 +275,7 @@ pub struct TutorialDetailView {
     last_notified_status: Option<pb::TutorialStatus>,
     pub(super) overview_composer: Entity<TextareaState>,
     pub(super) step_composer: Entity<TextareaState>,
+    step_drafts: HashMap<i32, String>,
     pub(super) inline_composer: Option<TutorialInlineComposerState>,
     pub(super) reply_composers: HashMap<i64, TutorialThreadComposerEntry>,
     pub(super) focus_handle: FocusHandle,
@@ -418,7 +406,6 @@ impl TutorialDetailView {
             file_filter_input,
             last_tree_paths: Vec::new(),
             last_diff_signature: None,
-            current_diff_hunk_count: 0,
             pending_scroll_line: None,
             pending_diff_scroll_top: None,
             nav_back: VecDeque::new(),
@@ -443,6 +430,7 @@ impl TutorialDetailView {
             last_notified_status: None,
             overview_composer,
             step_composer,
+            step_drafts: HashMap::new(),
             inline_composer: None,
             reply_composers: HashMap::new(),
             focus_handle: cx.focus_handle(),
@@ -520,6 +508,7 @@ impl TutorialDetailView {
     pub fn has_unsent_drafts(&self, cx: &App) -> bool {
         if !self.overview_composer.read(cx).value().trim().is_empty()
             || !self.step_composer.read(cx).value().trim().is_empty()
+            || self.step_drafts.values().any(|d| !d.trim().is_empty())
         {
             return true;
         }
@@ -542,7 +531,6 @@ impl TutorialDetailView {
         self.step_files_errors.clear();
         self.guided_diffs.clear();
         self.last_diff_signature = None;
-        self.current_diff_hunk_count = 0;
     }
 
     /// Updates connection state when switching endpoints and reloads detail + stream when connected.
@@ -564,6 +552,9 @@ impl TutorialDetailView {
         self.nav_back.clear();
         self.nav_forward.clear();
         self.pending_diff_scroll_top = None;
+        self.step_drafts.clear();
+        self.step_composer
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.detail = None;
         self.error = None;
         self.loading = false;
@@ -648,6 +639,89 @@ impl TutorialDetailView {
         }));
     }
 
+    fn showing_step_code_panes(&self) -> bool {
+        matches!(self.selection, TutorialSelection::Step(_))
+            && self.code_mode != TutorialCodeMode::Guided
+    }
+
+    pub(super) fn effective_curriculum_rail_max_w(&self, window: &Window) -> f32 {
+        let viewport_w = f32::from(window.viewport_size().width);
+        let files_w = if self.showing_step_code_panes() && self.files_pane_open {
+            self.files_pane_width
+                .clamp(TUTORIAL_FILES_PANE_MIN_W, TUTORIAL_FILES_PANE_MAX_W)
+        } else {
+            0.0
+        };
+        let drawer_w = if self.showing_step_code_panes() && self.checks_drawer_open {
+            TUTORIAL_CHECKS_DRAWER_W
+        } else {
+            0.0
+        };
+        (viewport_w - APP_SIDEBAR_EXPANDED_W - files_w - drawer_w - TUTORIAL_MIN_CENTER_CODE_W)
+            .clamp(CURRICULUM_RAIL_MIN_W, CURRICULUM_RAIL_MAX_W)
+    }
+
+    pub(super) fn effective_curriculum_rail_width(&self, window: &Window) -> f32 {
+        self.curriculum_rail_width.clamp(
+            CURRICULUM_RAIL_MIN_W,
+            self.effective_curriculum_rail_max_w(window),
+        )
+    }
+
+    pub(super) fn effective_files_pane_max_w(&self, window: &Window) -> f32 {
+        let viewport_w = f32::from(window.viewport_size().width);
+        let rail_w = if self.curriculum_rail_open {
+            self.curriculum_rail_width
+                .clamp(CURRICULUM_RAIL_MIN_W, CURRICULUM_RAIL_MAX_W)
+        } else {
+            0.0
+        };
+        let drawer_w = if self.showing_step_code_panes() && self.checks_drawer_open {
+            TUTORIAL_CHECKS_DRAWER_W
+        } else {
+            0.0
+        };
+        (viewport_w - APP_SIDEBAR_EXPANDED_W - rail_w - drawer_w - TUTORIAL_MIN_CENTER_CODE_W)
+            .clamp(TUTORIAL_FILES_PANE_MIN_W, TUTORIAL_FILES_PANE_MAX_W)
+    }
+
+    pub(super) fn effective_files_pane_width(&self, window: &Window) -> f32 {
+        self.files_pane_width.clamp(
+            TUTORIAL_FILES_PANE_MIN_W,
+            self.effective_files_pane_max_w(window),
+        )
+    }
+
+    fn set_selection(
+        &mut self,
+        next: TutorialSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selection == next {
+            return;
+        }
+        if let TutorialSelection::Step(prev_step) = self.selection {
+            let current_draft = self.step_composer.read(cx).value().to_string();
+            if current_draft.trim().is_empty() {
+                self.step_drafts.remove(&prev_step);
+            } else {
+                self.step_drafts.insert(prev_step, current_draft);
+            }
+        }
+        self.selection = next;
+        let restored = match next {
+            TutorialSelection::Step(next_step) => {
+                self.step_drafts.remove(&next_step).unwrap_or_default()
+            }
+            TutorialSelection::Overview => String::new(),
+        };
+        if self.step_composer.read(cx).value().as_ref() != restored {
+            self.step_composer
+                .update(cx, |input, cx| input.set_value(restored, window, cx));
+        }
+    }
+
     fn apply_loaded_detail(
         &mut self,
         data: TutorialDetailData,
@@ -658,17 +732,23 @@ impl TutorialDetailView {
         if data.worker_online && self.worker_status == pb::WorkerPresenceStatus::Offline {
             self.worker_status = pb::WorkerPresenceStatus::Online;
         }
+        self.step_drafts
+            .retain(|step_idx, _| data.steps.iter().any(|s| s.step_index == *step_idx));
         if let TutorialSelection::Step(step_idx) = self.selection
             && !data.steps.iter().any(|s| s.step_index == step_idx)
         {
-            self.selection = TutorialSelection::Overview;
+            self.set_selection(TutorialSelection::Overview, window, cx);
         }
         let step_exists = |sel: TutorialSelection| match sel {
             TutorialSelection::Overview => true,
             TutorialSelection::Step(idx) => data.steps.iter().any(|s| s.step_index == idx),
         };
+        let back_len = self.nav_back.len();
+        let forward_len = self.nav_forward.len();
         self.nav_back.retain(|cp| step_exists(cp.selection));
         self.nav_forward.retain(|cp| step_exists(cp.selection));
+        let history_changed =
+            self.nav_back.len() != back_len || self.nav_forward.len() != forward_len;
         self.detail = Some(data);
         self.error = None;
 
@@ -676,6 +756,9 @@ impl TutorialDetailView {
             self.ensure_step_files_loaded(step_idx, window, cx);
         }
         self.sync_step_views(window, cx);
+        if history_changed {
+            cx.emit(TutorialDetailEvent::NavHistoryChanged);
+        }
         cx.notify();
     }
 
@@ -745,6 +828,7 @@ impl TutorialDetailView {
             selection: self.selection,
             code_mode: self.code_mode,
             selected_file_path: self.selected_file_path.clone(),
+            file_filter: self.file_filter_input.read(cx).value().to_string(),
             checks_drawer_open: self.checks_drawer_open,
             overview_scroll_offset: self.overview_scroll_handle.offset(),
             guided_scroll_offset: self.guided_scroll_handle.offset(),
@@ -785,9 +869,14 @@ impl TutorialDetailView {
                 }
             }
         };
-        self.selection = valid_selection;
+        self.set_selection(valid_selection, window, cx);
         self.code_mode = cp.code_mode;
         self.selected_file_path = cp.selected_file_path;
+        if self.file_filter_input.read(cx).value().as_ref() != cp.file_filter {
+            self.file_filter_input.update(cx, |input, cx| {
+                input.set_value(cp.file_filter, window, cx);
+            });
+        }
         self.checks_drawer_open = cp.checks_drawer_open;
         self.inline_composer = None;
         self.last_diff_signature = None;
@@ -850,18 +939,12 @@ impl TutorialDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let target = match dir {
-            HistoryStepDirection::Back => self.nav_back.pop_back(),
-            HistoryStepDirection::Forward => self.nav_forward.pop_back(),
-        };
-        let Some(target) = target else {
+        let current = self.capture_nav_checkpoint(cx);
+        let Some(target) =
+            commit_history_step(dir, &mut self.nav_back, &mut self.nav_forward, current)
+        else {
             return false;
         };
-        let current = self.capture_nav_checkpoint(cx);
-        match dir {
-            HistoryStepDirection::Back => push_bounded_checkpoint(&mut self.nav_forward, current),
-            HistoryStepDirection::Forward => push_bounded_checkpoint(&mut self.nav_back, current),
-        }
         self.apply_restored_nav_checkpoint(target, window, cx);
         true
     }
@@ -893,7 +976,7 @@ impl TutorialDetailView {
         if record {
             self.push_nav_checkpoint(cx);
         }
-        self.selection = TutorialSelection::Overview;
+        self.set_selection(TutorialSelection::Overview, window, cx);
         self.inline_composer = None;
         self.pending_scroll_line = None;
         self.pending_diff_scroll_top = None;
@@ -917,7 +1000,7 @@ impl TutorialDetailView {
             if record {
                 self.push_nav_checkpoint(cx);
             }
-            self.selection = next;
+            self.set_selection(next, window, cx);
             self.inline_composer = None;
             self.selected_file_path = None;
             self.last_diff_signature = None;
@@ -1057,6 +1140,7 @@ impl TutorialDetailView {
             return;
         }
         self.selected_file_path = Some(path.to_string());
+        self.pending_diff_scroll_top = None;
         self.inline_composer = None;
         self.sync_step_views(window, cx);
         cx.notify();
@@ -1200,7 +1284,7 @@ impl TutorialDetailView {
             } else {
                 DiffSide::Modified
             };
-            self.selection = TutorialSelection::Step(step_idx);
+            self.set_selection(TutorialSelection::Step(step_idx), window, cx);
             self.code_mode = next_mode;
             self.inline_composer = None;
             self.selected_file_path = Some(file_path.to_string());
@@ -1391,15 +1475,8 @@ impl TutorialDetailView {
         let files_changed = self.last_diff_signature.as_deref() != Some(mode_sig.as_str());
         let diff_file = if files_changed {
             match self.code_mode {
-                TutorialCodeMode::Diff => {
-                    let built = build_diff_from_tutorial(file);
-                    self.current_diff_hunk_count = built.hunk_count;
-                    built.file
-                }
-                TutorialCodeMode::Full => {
-                    self.current_diff_hunk_count = 0;
-                    build_full_file_for_tutorial(file)
-                }
+                TutorialCodeMode::Diff => build_diff_from_tutorial(file).file,
+                TutorialCodeMode::Full => build_full_file_for_tutorial(file),
                 TutorialCodeMode::Guided => None,
             }
         } else {
@@ -1949,13 +2026,23 @@ impl TutorialDetailView {
                 this.action_task = None;
                 match outcome {
                     Ok(comment) => {
-                        let target = if is_overview {
-                            &this.overview_composer
-                        } else {
-                            &this.step_composer
-                        };
-                        if target.read(cx).value().trim() == submitted {
-                            target.update(cx, |s, cx| s.set_value("", window, cx));
+                        if is_overview {
+                            if this.overview_composer.read(cx).value().trim() == submitted {
+                                this.overview_composer
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                            }
+                        } else if this.selection == TutorialSelection::Step(step_index) {
+                            if this.step_composer.read(cx).value().trim() == submitted {
+                                this.step_composer
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                this.step_drafts.remove(&step_index);
+                            }
+                        } else if this
+                            .step_drafts
+                            .get(&step_index)
+                            .is_some_and(|d| d.trim() == submitted)
+                        {
+                            this.step_drafts.remove(&step_index);
                         }
                         this.upsert_root_comment(comment);
                     }
@@ -2444,6 +2531,7 @@ impl Render for TutorialDetailView {
             let view_up_out = cx.entity();
             let view_rail_start = cx.entity();
             let view_rail_reset = cx.entity();
+            let curriculum_rail_w = self.effective_curriculum_rail_width(window);
             let rail_dragging = self
                 .resizing_pane
                 .is_some_and(|r| r.target == TutorialResizeTarget::CurriculumRail);
@@ -2452,7 +2540,7 @@ impl Render for TutorialDetailView {
                 .id("tut-detail-root")
                 .key_context(TUTORIAL_DETAIL_CONTEXT)
                 .track_focus(&self.focus_handle)
-                .on_mouse_move(move |ev, _, cx| {
+                .on_mouse_move(move |ev, window, cx| {
                     if view_move.read(cx).resizing_pane.is_none() {
                         return;
                     }
@@ -2460,39 +2548,32 @@ impl Render for TutorialDetailView {
                         let Some(resize) = this.resizing_pane else {
                             return;
                         };
-                        if !ev.dragging() {
+                        let rail_max_w = this.effective_curriculum_rail_max_w(window);
+                        let files_max_w = this.effective_files_pane_max_w(window);
+                        let mut drag = Some(resize.drag);
+                        let changed = match resize.target {
+                            TutorialResizeTarget::CurriculumRail => update_pane_resize_drag(
+                                &mut drag,
+                                &mut this.curriculum_rail_width,
+                                ev,
+                                CURRICULUM_RAIL_MIN_W,
+                                rail_max_w,
+                                false,
+                            ),
+                            TutorialResizeTarget::FilesPane => update_pane_resize_drag(
+                                &mut drag,
+                                &mut this.files_pane_width,
+                                ev,
+                                TUTORIAL_FILES_PANE_MIN_W,
+                                files_max_w,
+                                false,
+                            ),
+                        };
+                        if drag.is_none() {
                             this.resizing_pane = None;
-                            cx.notify();
-                            return;
                         }
-                        let delta = f32::from(ev.position.x - resize.drag.start_x);
-                        match resize.target {
-                            TutorialResizeTarget::CurriculumRail => {
-                                let next = clamp_pane_width(
-                                    resize.drag.start_width,
-                                    delta,
-                                    CURRICULUM_RAIL_MIN_W,
-                                    CURRICULUM_RAIL_MAX_W,
-                                    false,
-                                );
-                                if (next - this.curriculum_rail_width).abs() > 0.5 {
-                                    this.curriculum_rail_width = next;
-                                    cx.notify();
-                                }
-                            }
-                            TutorialResizeTarget::FilesPane => {
-                                let next = clamp_pane_width(
-                                    resize.drag.start_width,
-                                    delta,
-                                    TUTORIAL_FILES_PANE_MIN_W,
-                                    TUTORIAL_FILES_PANE_MAX_W,
-                                    false,
-                                );
-                                if (next - this.files_pane_width).abs() > 0.5 {
-                                    this.files_pane_width = next;
-                                    cx.notify();
-                                }
-                            }
+                        if changed {
+                            cx.notify();
                         }
                     });
                 })
@@ -2541,22 +2622,24 @@ impl Render for TutorialDetailView {
                         .w_full()
                         .overflow_hidden()
                         .when(self.curriculum_rail_open, |el| {
-                            el.child(self.render_step_rail(&detail, palette, cx))
+                            el.child(self.render_step_rail(&detail, curriculum_rail_w, palette, cx))
                         })
                         .child(main_content)
                         .when(self.curriculum_rail_open, |el| {
                             el.child(vertical_resize_handle(
                                 "tut-curriculum-resize-handle",
-                                ResizeHandleAnchor::Left(self.curriculum_rail_width),
+                                ResizeHandleAnchor::Left(curriculum_rail_w),
                                 rail_dragging,
                                 palette,
-                                move |start_x, _, cx| {
+                                move |start_x, window, cx| {
                                     view_rail_start.update(cx, |this, cx| {
+                                        let effective_w =
+                                            this.effective_curriculum_rail_width(window);
                                         this.resizing_pane = Some(TutorialPaneResize {
                                             target: TutorialResizeTarget::CurriculumRail,
                                             drag: PaneResizeDrag {
                                                 start_x,
-                                                start_width: this.curriculum_rail_width,
+                                                start_width: effective_w,
                                             },
                                         });
                                         cx.notify();

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -5,9 +6,10 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, ClickEvent, ClipboardItem, Div,
     ElementId, Entity, FocusHandle, Focusable as _, FontWeight, Hsla, InteractiveElement,
-    Interactivity, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels, RenderOnce,
-    ScrollEvent, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
-    StyleRefinement, Styled, Subscription, Window, div, ease_out_quint, point, px,
+    Interactivity, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent, ParentElement as _,
+    Pixels, RenderOnce, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, Subscription, Window, div,
+    ease_out_quint, point, px,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::notification::NotificationType;
@@ -45,6 +47,71 @@ pub fn clamp_pane_width(
         start_width + delta_x
     };
     raw.clamp(min_w, max_w)
+}
+
+/// Applies one pointer move to a split-pane resize drag and returns true when callers should notify.
+pub fn update_pane_resize_drag(
+    drag_slot: &mut Option<PaneResizeDrag>,
+    current_width: &mut f32,
+    ev: &MouseMoveEvent,
+    min_w: f32,
+    max_w: f32,
+    invert: bool,
+) -> bool {
+    let Some(drag) = *drag_slot else {
+        return false;
+    };
+    if !ev.dragging() {
+        *drag_slot = None;
+        return true;
+    }
+    let delta = f32::from(ev.position.x - drag.start_x);
+    let next = clamp_pane_width(drag.start_width, delta, min_w, max_w, invert);
+    if (next - *current_width).abs() > 0.5 {
+        *current_width = next;
+        true
+    } else {
+        false
+    }
+}
+
+/// Maximum number of intra-view jump checkpoints retained per history stack.
+pub const MAX_INTRA_VIEW_HISTORY: usize = 64;
+
+/// Direction for stepping through bounded intra-view jump history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryStepDirection {
+    Back,
+    Forward,
+}
+
+/// Appends a checkpoint to a bounded history stack, skipping consecutive duplicates.
+pub fn push_bounded_checkpoint<T: PartialEq>(stack: &mut VecDeque<T>, item: T) {
+    if stack.back() == Some(&item) {
+        return;
+    }
+    if stack.len() >= MAX_INTRA_VIEW_HISTORY {
+        stack.pop_front();
+    }
+    stack.push_back(item);
+}
+
+/// Pops the next checkpoint from `back` or `forward` and pushes `current` onto the opposite stack.
+pub fn commit_history_step<T: PartialEq>(
+    dir: HistoryStepDirection,
+    back: &mut VecDeque<T>,
+    forward: &mut VecDeque<T>,
+    current: T,
+) -> Option<T> {
+    let target = match dir {
+        HistoryStepDirection::Back => back.pop_back(),
+        HistoryStepDirection::Forward => forward.pop_back(),
+    }?;
+    match dir {
+        HistoryStepDirection::Back => push_bounded_checkpoint(forward, current),
+        HistoryStepDirection::Forward => push_bounded_checkpoint(back, current),
+    }
+    Some(target)
 }
 
 /// Horizontal anchor edge for an `.absolute()` split-pane resize overlay (`offset` is measured from that edge).

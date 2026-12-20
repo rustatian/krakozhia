@@ -2540,8 +2540,13 @@ fn tutorial_workbench_generating_to_ready_and_steps_replaced_live_refresh(cx: &m
     pump_until(visual_cx, "tut_2 step 1 Diff loaded with 1 hunk", || {
         visual_cx.read_entity(&tut_entity, |tut, cx| {
             tut.cached_step_files(1).is_some()
-                && tut.current_diff_hunk_count == 1
-                && !tut.diff_state.read(cx).files().is_empty()
+                && tut
+                    .diff_state
+                    .read(cx)
+                    .files()
+                    .first()
+                    .map(|f| f.hunk_count())
+                    == Some(1)
         })
     });
     draw_frames(visual_cx, 2);
@@ -2643,12 +2648,18 @@ fn tutorial_workbench_generating_to_ready_and_steps_replaced_live_refresh(cx: &m
                 .filter(|c| c.tutorial_id == "tut_2" && c.step_index == 1)
                 .count();
             calls_now > calls_before_steps
-                && visual_cx.read_entity(&tut_entity, |tut, _| {
+                && visual_cx.read_entity(&tut_entity, |tut, cx| {
                     tut.cached_step_files(1).is_some_and(|files| {
                         files
                             .iter()
                             .any(|f| f.after_content.contains("updated step content"))
-                    }) && tut.current_diff_hunk_count == 2
+                    }) && tut
+                        .diff_state
+                        .read(cx)
+                        .files()
+                        .first()
+                        .map(|f| f.hunk_count())
+                        == Some(2)
                 })
         },
     );
@@ -2756,5 +2767,175 @@ async fn tutorial_overview_code_jump_back_restores_selection_and_scroll(cx: &mut
     visual_cx.read_entity(&tut_entity, |tut, _| {
         assert_eq!(tut.selection(), TutorialSelection::Step(1));
         assert_eq!(tut.selected_file_path.as_deref(), Some("src/tut.rs"));
+    });
+}
+
+#[gpui::test]
+async fn tutorial_jump_checkpoint_restores_file_filter(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.file_filter_input
+                .update(cx, |input, cx| input.set_value("tut", window, cx));
+            tut.open_section_in_mode(TutorialCodeMode::Full, "src/tut.rs", 1, window, cx);
+            tut.file_filter_input
+                .update(cx, |input, cx| input.set_value("other", window, cx));
+            assert!(tut.go_back(window, cx));
+        });
+    });
+    draw_frames(visual_cx, 1);
+
+    visual_cx.read_entity(&tut_entity, |tut, cx| {
+        assert_eq!(tut.code_mode(), TutorialCodeMode::Diff);
+        assert_eq!(tut.file_filter_input.read(cx).value(), "tut");
+    });
+}
+
+#[gpui::test]
+async fn tutorial_step_drafts_preserve_per_step_text_and_guard_unsent_drafts(
+    cx: &mut TestAppContext,
+) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.step_composer.update(cx, |input, cx| {
+                input.set_value("question for step 1", window, cx);
+            });
+            tut.select_step(2, window, cx);
+            assert_eq!(tut.step_composer.read(cx).value(), "");
+            assert!(tut.has_unsent_drafts(cx));
+            tut.step_composer.update(cx, |input, cx| {
+                input.set_value("question for step 2", window, cx);
+            });
+            tut.select_step(1, window, cx);
+            assert_eq!(tut.step_composer.read(cx).value(), "question for step 1");
+            tut.select_step(2, window, cx);
+            assert_eq!(tut.step_composer.read(cx).value(), "question for step 2");
+        });
+    });
+}
+
+#[gpui::test]
+async fn tutorial_narrow_viewport_clamps_side_panes_to_preserve_center_width(
+    cx: &mut TestAppContext,
+) {
+    use super::detail::{
+        CURRICULUM_RAIL_MAX_W, CURRICULUM_RAIL_MIN_W, TUTORIAL_FILES_PANE_MAX_W,
+        TUTORIAL_FILES_PANE_MIN_W, TUTORIAL_MIN_CENTER_CODE_W,
+    };
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.curriculum_rail_width = CURRICULUM_RAIL_MAX_W;
+            tut.files_pane_width = TUTORIAL_FILES_PANE_MAX_W;
+            tut.checks_drawer_open = true;
+            cx.notify();
+        });
+    });
+
+    visual_cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(720.)));
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let tut = tut_entity.read(cx);
+        assert_eq!(
+            tut.effective_curriculum_rail_width(window),
+            CURRICULUM_RAIL_MIN_W
+        );
+        assert_eq!(
+            tut.effective_files_pane_width(window),
+            TUTORIAL_FILES_PANE_MIN_W
+        );
+    });
+
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.checks_drawer_open = false;
+            cx.notify();
+        });
+    });
+    visual_cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(720.)));
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let tut = tut_entity.read(cx);
+        let rail_w = tut.effective_curriculum_rail_width(window);
+        let files_w = tut.effective_files_pane_width(window);
+        assert!(rail_w < CURRICULUM_RAIL_MAX_W);
+        assert!(files_w < TUTORIAL_FILES_PANE_MAX_W);
+        assert!(1200.0 - 200.0 - rail_w - files_w >= TUTORIAL_MIN_CENTER_CODE_W);
     });
 }

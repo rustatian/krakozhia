@@ -17,8 +17,8 @@ use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::code_diff::DiffSide;
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, PaneResizeDrag, ResizeHandleAnchor,
-    action_button, clamp_pane_width, empty_state, markdown_view, section_header, surface_card,
-    tone_badge, vertical_resize_handle,
+    action_button, empty_state, markdown_view, section_header, surface_card, tone_badge,
+    update_pane_resize_drag, vertical_resize_handle,
 };
 
 use super::detail::{
@@ -765,24 +765,14 @@ impl ReviewDetailView {
                     return;
                 }
                 view_drag_move.update(cx, |this, cx| {
-                    let Some(drag) = this.resizing_overview_rail else {
-                        return;
-                    };
-                    if !ev.dragging() {
-                        this.resizing_overview_rail = None;
-                        cx.notify();
-                        return;
-                    }
-                    let delta = f32::from(ev.position.x - drag.start_x);
-                    let next = clamp_pane_width(
-                        drag.start_width,
-                        delta,
+                    if update_pane_resize_drag(
+                        &mut this.resizing_overview_rail,
+                        &mut this.overview_rail_width,
+                        ev,
                         OVERVIEW_RAIL_MIN_W,
                         OVERVIEW_RAIL_MAX_W,
                         true,
-                    );
-                    if (next - this.overview_rail_width).abs() > 0.5 {
-                        this.overview_rail_width = next;
+                    ) {
                         cx.notify();
                     }
                 });

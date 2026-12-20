@@ -32,8 +32,8 @@ use crate::ui::kit::{
 use crate::ui::review::badges::{file_change_style, now_unix_secs};
 
 use super::detail::{
-    GuidedDiffKey, TUTORIAL_FILES_PANE_DEFAULT_W, TutorialDetailView, TutorialInlineComposerState,
-    TutorialPaneResize, TutorialResizeTarget,
+    GuidedDiffKey, TUTORIAL_CHECKS_DRAWER_W, TUTORIAL_FILES_PANE_DEFAULT_W, TutorialDetailView,
+    TutorialInlineComposerState, TutorialPaneResize, TutorialResizeTarget,
 };
 use super::discussion::{
     CommentCardOptions, filter_visible_notes, lines_overlap, note_ids_rendered_in_sections,
@@ -1415,10 +1415,11 @@ impl TutorialDetailView {
         let view = cx.entity();
         let entity_tree = view.clone();
 
+        let files_pane_w = self.effective_files_pane_width(window);
         let left_tree = self.files_pane_open.then(|| {
             let view_clear = view.clone();
             v_flex()
-                .w(px(self.files_pane_width))
+                .w(px(files_pane_w))
                 .flex_shrink_0()
                 .h_full()
                 .min_h_0()
@@ -2097,7 +2098,7 @@ impl TutorialDetailView {
                 .id(SharedString::from(format!(
                     "tut-drawer-scroll-{step_index}"
                 )))
-                .w(px(300.))
+                .w(px(TUTORIAL_CHECKS_DRAWER_W))
                 .flex_shrink_0()
                 .h_full()
                 .min_w_0()
@@ -2131,16 +2132,17 @@ impl TutorialDetailView {
             .when(self.files_pane_open, |el| {
                 el.child(vertical_resize_handle(
                     "tut-files-resize-handle",
-                    ResizeHandleAnchor::Left(self.files_pane_width),
+                    ResizeHandleAnchor::Left(files_pane_w),
                     files_dragging,
                     palette,
-                    move |start_x, _, cx| {
+                    move |start_x, window, cx| {
                         view_files_start.update(cx, |this, cx| {
+                            let effective_w = this.effective_files_pane_width(window);
                             this.resizing_pane = Some(TutorialPaneResize {
                                 target: TutorialResizeTarget::FilesPane,
                                 drag: PaneResizeDrag {
                                     start_x,
-                                    start_width: this.files_pane_width,
+                                    start_width: effective_w,
                                 },
                             });
                             cx.notify();

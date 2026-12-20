@@ -373,6 +373,7 @@ impl TutorialDetailView {
     pub(super) fn render_step_rail(
         &self,
         detail: &TutorialDetailData,
+        curriculum_rail_w: f32,
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -558,7 +559,7 @@ impl TutorialDetailView {
         };
 
         v_flex()
-            .w(px(self.curriculum_rail_width))
+            .w(px(curriculum_rail_w))
             .flex_shrink_0()
             .h_full()
             .min_h_0()

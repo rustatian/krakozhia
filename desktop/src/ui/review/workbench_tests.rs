@@ -6338,3 +6338,134 @@ async fn reviews_inbox_keeps_actions_visible_at_900_and_1280(cx: &mut TestAppCon
         );
     }
 }
+
+#[gpui::test]
+async fn cross_revision_history_back_resets_stale_state_and_preserves_focused_mode(
+    cx: &mut TestAppContext,
+) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 r2 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    let target_focused = visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            let flipped = !view.focused_mode;
+            view.set_focused_mode(flipped, window, cx);
+            view.file_filter_input
+                .update(cx, |input, cx| input.set_value("src", window, cx));
+            view.select_revision(1, window, cx);
+            flipped
+        })
+    });
+    pump_until(visual_cx, "switched to r1", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_focused_mode(!target_focused, window, cx);
+            view.expanded_code_refs.insert("stale-ref".to_string());
+            view.file_filter_input
+                .update(cx, |input, cx| input.set_value("r1-only", window, cx));
+            let went_back = view.go_back(window, cx);
+            assert!(went_back, "history back must start loading r2");
+            assert_eq!(
+                view.file_filter_input.read(cx).value(),
+                "r1-only",
+                "file filter must wait until r2 finishes loading"
+            );
+        });
+    });
+    pump_until(visual_cx, "history back restored r2", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    visual_cx.read_entity(&detail_entity, |view, cx| {
+        assert_eq!(view.focused_mode, target_focused);
+        assert_eq!(view.file_filter_input.read(cx).value(), "src");
+        assert!(view.expanded_code_refs.is_empty());
+    });
+}
+
+#[gpui::test]
+async fn same_revision_history_step_keeps_metadata_reload_and_cancels_cross_revision_load(
+    cx: &mut TestAppContext,
+) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 r2 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Overview, window, cx);
+            view.reload(window, cx);
+            assert!(view.loading, "same-revision metadata reload must be active");
+            assert!(view.go_back(window, cx));
+            assert!(
+                view.loading
+                    && view
+                        .pending_load_target
+                        .is_some_and(|t| !t.reset_view_state),
+                "same-revision history step must keep in-flight same-revision metadata reload"
+            );
+        });
+    });
+    pump_until(visual_cx, "same-revision reload finished", || {
+        visual_cx.read_entity(&detail_entity, |view, _| !view.loading)
+    });
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.go_forward(window, cx));
+            view.select_revision(1, window, cx);
+            assert!(
+                view.pending_load_target
+                    .is_some_and(|t| t.reset_view_state && t.revision == 1),
+                "cross-revision load must be active"
+            );
+            assert!(view.go_back(window, cx));
+            assert!(
+                !view.loading && view.pending_load_target.is_none(),
+                "same-revision history step must cancel in-flight cross-revision load"
+            );
+        });
+    });
+}

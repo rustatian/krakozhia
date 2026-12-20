@@ -374,6 +374,10 @@ impl DiffState {
         &self.rows
     }
 
+    pub fn rows_len(&self) -> usize {
+        self.rows.len()
+    }
+
     pub(super) fn list_state(&self) -> ListState {
         self.list_state.clone()
     }

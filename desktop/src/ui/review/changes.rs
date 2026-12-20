@@ -26,9 +26,9 @@ use crate::ui::code_diff::{
 };
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
-    PaneResizeDrag, ResizeHandleAnchor, SegmentOption, action_button, clamp_pane_width,
-    composer_card, empty_state, error_panel, markdown_view, neutral_badge, segmented_control,
-    surface_card, tone_badge, tree_filter_field, vertical_resize_handle,
+    PaneResizeDrag, ResizeHandleAnchor, SegmentOption, action_button, composer_card, empty_state,
+    error_panel, markdown_view, neutral_badge, segmented_control, surface_card, tone_badge,
+    tree_filter_field, update_pane_resize_drag, vertical_resize_handle,
 };
 
 use super::badges::{file_change_style, finding_severity_style, now_unix_secs};
@@ -862,24 +862,14 @@ impl ReviewDetailView {
                             return;
                         }
                         view_drag_move.update(cx, |this, cx| {
-                            let Some(drag) = this.resizing_files_pane else {
-                                return;
-                            };
-                            if !ev.dragging() {
-                                this.resizing_files_pane = None;
-                                cx.notify();
-                                return;
-                            }
-                            let delta = f32::from(ev.position.x - drag.start_x);
-                            let next = clamp_pane_width(
-                                drag.start_width,
-                                delta,
+                            if update_pane_resize_drag(
+                                &mut this.resizing_files_pane,
+                                &mut this.files_pane_width,
+                                ev,
                                 FILES_PANE_MIN_W,
                                 FILES_PANE_MAX_W,
                                 false,
-                            );
-                            if (next - this.files_pane_width).abs() > 0.5 {
-                                this.files_pane_width = next;
+                            ) {
                                 cx.notify();
                             }
                         });
