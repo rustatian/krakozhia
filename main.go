@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
 	"github.com/rustatian/krakozhia/internal/cli"
@@ -316,14 +317,14 @@ func (p *grpcListenerPair) serve(wg *sync.WaitGroup, errCh chan<- error, logOut 
 		} else {
 			_, _ = fmt.Fprintf(logOut, "krakozhia serve grpc listening on %s\n", p.externalListen)
 		}
-		if err := p.externalSrv.Serve(p.externalLis); err != nil {
+		if err := p.externalSrv.Serve(p.externalLis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			errCh <- fmt.Errorf("grpc serve: %w", err)
 		}
 	})
 	if p.internalSrv != nil {
 		wg.Go(func() {
 			_, _ = fmt.Fprintf(logOut, "krakozhia serve internal grpc (plaintext) listening on %s\n", p.internalListen)
-			if err := p.internalSrv.Serve(p.internalLis); err != nil {
+			if err := p.internalSrv.Serve(p.internalLis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 				errCh <- fmt.Errorf("internal grpc serve: %w", err)
 			}
 		})

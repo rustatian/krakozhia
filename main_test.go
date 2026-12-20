@@ -387,6 +387,21 @@ func TestDualGRPCListenersTLSAndInternalPlaintext(t *testing.T) {
 		var wg sync.WaitGroup
 		errCh := make(chan error, 1)
 		pair.serve(&wg, errCh, io.Discard)
+		tlsConn, err := grpc.NewClient(pair.externalLis.Addr().String(), grpc.WithTransportCredentials(credentials.NewClientTLSFromCert(pool, "localhost")))
+		if err != nil {
+			pair.shutdown(t.Context())
+			wg.Wait()
+			srv.Close()
+			t.Fatalf("dial tls: %v", err)
+		}
+		healthResp, err := healthpb.NewHealthClient(tlsConn).Check(t.Context(), &healthpb.HealthCheckRequest{})
+		_ = tlsConn.Close()
+		if err != nil || healthResp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+			pair.shutdown(t.Context())
+			wg.Wait()
+			srv.Close()
+			t.Fatalf("external tls health check = %v, %v; want SERVING", healthResp, err)
+		}
 		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
 		defer cancel()
 		pair.shutdown(shutCtx)
