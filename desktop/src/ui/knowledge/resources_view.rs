@@ -35,8 +35,9 @@ use crate::ui::review::badges::now_unix_secs;
 use crate::ui::review::valid_http_url;
 
 use super::{
-    LanguageScopeFilter, ProjectScopeFilter, collect_project_options, render_language_scope_menu,
-    render_project_scope_menu, resolve_scope_filter,
+    LanguageScopeFilter, ProjectScopeFilter, ProjectSelectMenuSpec, VirtualizedListSync,
+    collect_project_options, render_language_scope_menu, render_project_scope_menu,
+    render_project_select_menu, resolve_scope_filter,
 };
 
 const RESOURCES_LIST_LIMIT: i32 = 200;
@@ -48,8 +49,6 @@ const WORKSPACE_RELOAD_DEBOUNCE: Duration = Duration::from_millis(250);
 enum ResourcesListRow {
     Error,
     FormCard,
-    EmptyState,
-    Card(usize),
 }
 
 /// Events emitted from `ResourcesView` to `AppShell`.
@@ -138,10 +137,7 @@ pub struct ResourcesView {
     pub(crate) query_input: Entity<InputState>,
     resources: Vec<ResourceItem>,
     list_state: ListState,
-    list_prefix_rows: Vec<ResourcesListRow>,
-    list_rows: Vec<ResourcesListRow>,
-    list_tail_len: usize,
-    list_tail_is_empty: bool,
+    list_sync: VirtualizedListSync<ResourcesListRow>,
     known_projects: BTreeSet<String>,
     known_languages: BTreeSet<String>,
     known_topics: BTreeSet<String>,
@@ -232,10 +228,7 @@ impl ResourcesView {
             query_input,
             resources: Vec::new(),
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
-            list_prefix_rows: Vec::new(),
-            list_rows: Vec::new(),
-            list_tail_len: 0,
-            list_tail_is_empty: true,
+            list_sync: VirtualizedListSync::new(),
             known_projects,
             known_languages: BTreeSet::new(),
             known_topics: BTreeSet::new(),
@@ -369,7 +362,7 @@ impl ResourcesView {
         }
     }
 
-    fn sync_list_rows(&mut self) {
+    fn sync_list_rows(&mut self) -> bool {
         let mut next_prefix = Vec::with_capacity(2);
         if self.error.is_some() {
             next_prefix.push(ResourcesListRow::Error);
@@ -377,40 +370,27 @@ impl ResourcesView {
         if self.form_open {
             next_prefix.push(ResourcesListRow::FormCard);
         }
+        let next_tail_ids: Vec<String> = self.resources.iter().map(|r| r.id.clone()).collect();
+        self.list_sync.sync(
+            &mut self.list_state,
+            next_prefix,
+            next_tail_ids,
+            self.connected,
+            |prev, next| {
+                next.contains(&ResourcesListRow::Error) && !prev.contains(&ResourcesListRow::Error)
+            },
+        )
+    }
 
-        let next_tail_is_empty = !self.connected
-            || (self.loading && self.resources.is_empty())
-            || self.resources.is_empty();
-        let next_tail_len = if next_tail_is_empty {
-            1
-        } else {
-            self.resources.len()
-        };
-
-        let mut changed = false;
-        if next_prefix != self.list_prefix_rows {
-            self.list_state
-                .splice(0..self.list_prefix_rows.len(), next_prefix.len());
-            self.list_prefix_rows = next_prefix;
-            changed = true;
-        }
-        if next_tail_len != self.list_tail_len || next_tail_is_empty != self.list_tail_is_empty {
-            let prefix_len = self.list_prefix_rows.len();
-            self.list_state
-                .splice(prefix_len..prefix_len + self.list_tail_len, next_tail_len);
-            self.list_tail_len = next_tail_len;
-            self.list_tail_is_empty = next_tail_is_empty;
-            changed = true;
-        }
-        if changed || (self.list_rows.is_empty() && self.list_tail_len > 0) {
-            self.list_rows.clear();
-            self.list_rows.extend_from_slice(&self.list_prefix_rows);
-            if next_tail_is_empty {
-                self.list_rows.push(ResourcesListRow::EmptyState);
-            } else {
-                self.list_rows
-                    .extend((0..self.resources.len()).map(ResourcesListRow::Card));
-            }
+    fn remeasure_form_card(&mut self) {
+        self.sync_list_rows();
+        if let Some(ix) = self
+            .list_sync
+            .prefix_rows
+            .iter()
+            .position(|r| matches!(r, ResourcesListRow::FormCard))
+        {
+            self.list_state.remeasure_items(ix..ix + 1);
         }
     }
 
@@ -568,11 +548,8 @@ impl ResourcesView {
                         this.resources = res.resources;
                         this.stale = false;
                         this.error = None;
-                        let prev_tail = this.list_tail_len;
-                        let prev_empty = this.list_tail_is_empty;
-                        this.sync_list_rows();
-                        if this.list_tail_len == prev_tail && this.list_tail_is_empty == prev_empty
-                        {
+                        let changed = this.sync_list_rows();
+                        if !changed {
                             this.list_state.remeasure();
                         }
                     }
@@ -646,6 +623,7 @@ impl ResourcesView {
                     return;
                 }
                 this.query_debounce_task = None;
+                this.scroll_list_to_top();
                 this.reload(false, cx);
             });
         }));
@@ -838,6 +816,7 @@ impl ResourcesView {
                     }
                     Err(err) => {
                         this.form_error = Some(err.to_string());
+                        this.remeasure_form_card();
                     }
                 }
                 cx.notify();
@@ -1098,7 +1077,7 @@ impl gpui::Render for ResourcesView {
 
         self.sync_list_rows();
         let list_view = cx.entity();
-        let total_rows = self.list_rows.len();
+        let total_rows = self.list_sync.total_len();
         let list_el = list(self.list_state.clone(), move |ix, _window, cx| {
             let content = list_view
                 .read(cx)
@@ -1157,49 +1136,48 @@ impl ResourcesView {
         palette: ThemePalette,
         view: &Entity<Self>,
     ) -> AnyElement {
-        match self.list_rows.get(ix).copied() {
-            Some(ResourcesListRow::Error) => match &self.error {
-                Some(err) => error_panel("resources-view-error", err.clone(), palette, None),
-                None => div().into_any_element(),
-            },
-            Some(ResourcesListRow::FormCard) => self.render_form_card(palette, view),
-            Some(ResourcesListRow::EmptyState) => {
-                if !self.connected {
-                    surface_card(palette)
-                        .child(empty_state(
-                            IconName::Unplug,
-                            "Connection required",
-                            "Connect to Krakozhia in Settings to manage curated resources.",
-                            None,
-                            palette,
-                        ))
-                        .into_any_element()
-                } else if self.loading && self.resources.is_empty() {
-                    surface_card(palette)
-                        .child(empty_state(
-                            IconName::Bookmark,
-                            "Loading resources",
-                            "Loading curated reading resources...",
-                            None,
-                            palette,
-                        ))
-                        .into_any_element()
-                } else {
-                    surface_card(palette)
-                        .child(empty_state(
-                            IconName::Bookmark,
-                            "No curated resources",
-                            "No curated resources match the active filters.",
-                            None,
-                            palette,
-                        ))
-                        .into_any_element()
-                }
-            }
-            Some(ResourcesListRow::Card(idx)) => match self.resources.get(idx) {
-                Some(res) => self.render_resource_card(idx, res, now, palette, view),
-                None => div().into_any_element(),
-            },
+        if let Some(prefix) = self.list_sync.prefix_rows.get(ix).copied() {
+            return match prefix {
+                ResourcesListRow::Error => match &self.error {
+                    Some(err) => error_panel("resources-view-error", err.clone(), palette, None),
+                    None => div().into_any_element(),
+                },
+                ResourcesListRow::FormCard => self.render_form_card(palette, view),
+            };
+        }
+        if self.list_sync.is_empty() {
+            let card = if !self.connected {
+                surface_card(palette).child(empty_state(
+                    IconName::Unplug,
+                    "Connection required",
+                    "Connect to Krakozhia in Settings to manage curated resources.",
+                    None,
+                    palette,
+                ))
+            } else if self.loading && self.resources.is_empty() {
+                surface_card(palette).child(empty_state(
+                    IconName::Bookmark,
+                    "Loading resources",
+                    "Loading curated reading resources...",
+                    None,
+                    palette,
+                ))
+            } else {
+                surface_card(palette).child(empty_state(
+                    IconName::Bookmark,
+                    "No curated resources",
+                    "No curated resources match the active filters.",
+                    None,
+                    palette,
+                ))
+            };
+            return card
+                .debug_selector(|| "resources-empty-state".to_string())
+                .into_any_element();
+        }
+        let card_ix = ix - self.list_sync.prefix_rows.len();
+        match self.resources.get(card_ix) {
+            Some(res) => self.render_resource_card(card_ix, res, now, palette, view),
             None => div().into_any_element(),
         }
     }
@@ -1210,44 +1188,21 @@ impl ResourcesView {
         let cur_proj = self.form_project.clone();
         let entity = view.clone();
 
-        let mut proj_values = Vec::with_capacity(project_options.len() + 1);
-        let mut proj_menu_options = Vec::with_capacity(project_options.len() + 1);
-        proj_values.push(String::new());
-        proj_menu_options.push(SelectMenuOption::new(
-            "General (all projects)",
-            cur_proj.trim().is_empty(),
-        ));
-        for p in project_options {
-            proj_menu_options.push(SelectMenuOption::new(p.clone(), cur_proj == p));
-            proj_values.push(p);
-        }
-        let project_picker = select_menu(
-            SelectMenuSpec::new(
-                DropdownButtonSpec {
-                    id: "resource-form-project".into(),
-                    label: if cur_proj.trim().is_empty() {
-                        "General (all projects)".into()
-                    } else {
-                        cur_proj.into()
-                    },
-                    icon: None,
-                    size: ActionSize::Standard,
-                    disabled: false,
-                    tooltip: None,
-                    palette,
-                },
-                proj_menu_options,
-            )
-            .anchor(Anchor::TopLeft)
-            .min_width(220.0)
-            .search_placeholder("Search projects..."),
-            move |idx, _, cx| {
-                if let Some(target) = proj_values.get(idx) {
-                    entity.update(cx, |this, cx| {
-                        this.form_project = target.clone();
-                        cx.notify();
-                    });
-                }
+        let project_picker = render_project_select_menu(
+            ProjectSelectMenuSpec {
+                id: "resource-form-project".into(),
+                selected_project: &cur_proj,
+                general_label: "General (all projects)",
+                options: project_options,
+                size: ActionSize::Standard,
+                min_width: 220.0,
+                palette,
+            },
+            move |target, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.form_project = target;
+                    cx.notify();
+                });
             },
         );
 

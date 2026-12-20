@@ -6272,3 +6272,69 @@ async fn inbox_and_list_columns_fit_worst_case_labels_without_overlap(cx: &mut T
         );
     }
 }
+
+#[gpui::test]
+async fn reviews_inbox_keeps_actions_visible_at_900_and_1280(cx: &mut TestAppContext) {
+    use gpui::{px, size};
+
+    use crate::api::{ReviewAuditSummary, ReviewInfo, ReviewSummary};
+    use crate::ui::review::badges::now_unix_secs;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.reviews_inbox.clone());
+    pump_until(visual_cx, "reviews inbox loaded", || {
+        visual_cx.read_entity(&inbox_entity, |view, _| !view.loading)
+    });
+
+    let now = now_unix_secs();
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |view, cx| {
+            view.reviews = vec![ReviewSummary {
+                review: ReviewInfo {
+                    id: "rev_wide".to_string(),
+                    project: "krakozhia".to_string(),
+                    title: "Wide review row with every optional badge visible".to_string(),
+                    branch: "fix/long-feature-branch-name".to_string(),
+                    base_ref: "main".to_string(),
+                    status: pb::ReviewStatus::ChangesRequested,
+                    current_revision: 4,
+                    updated_at: Some(now - 10 * 3600),
+                    ..Default::default()
+                },
+                open_comment_count: 12,
+                added_lines: 42608,
+                deleted_lines: 13456,
+                file_count: 172,
+                audit_summary: Some(ReviewAuditSummary {
+                    status: pb::AuditStatus::AwaitingTriage,
+                    done_reviewers: 2,
+                    total_reviewers: 2,
+                    confirmed_count: 14,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }];
+            view.loading = false;
+            cx.notify();
+        });
+    });
+
+    for width in [1280.0_f32, 900.0_f32] {
+        visual_cx.simulate_resize(size(px(width), px(720.)));
+        draw_frames(visual_cx, 2);
+        let archive_bounds = visual_cx
+            .debug_bounds("inbox-archive-rev_wide")
+            .expect("archive button bounds must exist");
+        let max_right = width - 24.0;
+        assert!(
+            f32::from(archive_bounds.right()) <= max_right,
+            "width {width}: archive button right {:.2} exceeds {max_right:.2}",
+            f32::from(archive_bounds.right())
+        );
+    }
+}

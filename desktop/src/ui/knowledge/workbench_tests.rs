@@ -3083,6 +3083,10 @@ fn learnings_and_resources_transition_cleanly_between_zero_and_one_item(cx: &mut
     });
     draw_frames(visual_cx, 2);
     assert!(visual_cx.debug_bounds("learning-card-0").is_none());
+    assert!(
+        visual_cx.debug_bounds("learnings-empty-state").is_some(),
+        "initial empty learnings view must render learnings-empty-state"
+    );
 
     {
         let mut guard = h.server.state.lock().expect("lock state");
@@ -3124,6 +3128,10 @@ fn learnings_and_resources_transition_cleanly_between_zero_and_one_item(cx: &mut
         visual_cx.debug_bounds("learning-card-0").is_none(),
         "1 -> 0 learnings transition must replace learning-card-0 with EmptyState"
     );
+    assert!(
+        visual_cx.debug_bounds("learnings-empty-state").is_some(),
+        "1 -> 0 learnings transition must render learnings-empty-state"
+    );
 
     // Resources: 0 -> 1 -> 0.
     navigate_shell(&h.shell, visual_cx, AppRoute::Resources);
@@ -3135,6 +3143,10 @@ fn learnings_and_resources_transition_cleanly_between_zero_and_one_item(cx: &mut
     });
     draw_frames(visual_cx, 2);
     assert!(visual_cx.debug_bounds("resource-card-0").is_none());
+    assert!(
+        visual_cx.debug_bounds("resources-empty-state").is_some(),
+        "initial empty resources view must render resources-empty-state"
+    );
 
     {
         let mut guard = h.server.state.lock().expect("lock state");
@@ -3175,5 +3187,9 @@ fn learnings_and_resources_transition_cleanly_between_zero_and_one_item(cx: &mut
     assert!(
         visual_cx.debug_bounds("resource-card-0").is_none(),
         "1 -> 0 resources transition must replace resource-card-0 with EmptyState"
+    );
+    assert!(
+        visual_cx.debug_bounds("resources-empty-state").is_some(),
+        "1 -> 0 resources transition must render resources-empty-state"
     );
 }

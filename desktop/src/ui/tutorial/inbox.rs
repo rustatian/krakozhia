@@ -34,7 +34,7 @@ use crate::ui::review::badges::now_unix_secs;
 use crate::ui::tag_filter::{
     ProjectComboboxState, collect_sorted_project_options, new_project_combobox,
     render_project_combobox, render_selected_project_pills, selected_set_from_values,
-    sync_project_combobox,
+    sync_project_combobox_if_dirty,
 };
 
 use super::tutorial_status_style;
@@ -421,7 +421,12 @@ impl TutorialsInboxView {
     }
 
     /// Updates connection availability and clears cached tutorial rows when switching endpoints.
-    pub fn reset_for_connection(&mut self, connected: bool, cx: &mut Context<Self>) {
+    pub fn reset_for_connection(
+        &mut self,
+        connected: bool,
+        clear_filters: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.connection_generation = self.connection_generation.wrapping_add(1);
         self.load_task = None;
@@ -432,6 +437,10 @@ impl TutorialsInboxView {
         self.connected = connected;
         self.tutorials.clear();
         self.known_projects.clear();
+        if clear_filters {
+            self.selected_projects.clear();
+            self.selection_dirty = true;
+        }
         self.items_dirty = true;
         self.error = None;
         self.loading = false;
@@ -477,25 +486,6 @@ impl TutorialsInboxView {
         } else {
             cx.notify();
         }
-    }
-
-    /// Replaces active project filters with `projects` and refreshes matching tutorials.
-    pub fn set_project_filters(&mut self, projects: BTreeSet<String>, cx: &mut Context<Self>) {
-        let next: BTreeSet<String> = projects
-            .into_iter()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
-        if self.selected_projects == next {
-            return;
-        }
-        for slug in &next {
-            self.known_projects.insert(slug.clone());
-        }
-        self.selected_projects = next;
-        self.items_dirty = true;
-        self.selection_dirty = true;
-        self.refresh_active_view(cx);
     }
 
     /// Adds one project slug (including unlisted custom slugs) to the active filter set.
@@ -558,31 +548,16 @@ impl TutorialsInboxView {
     }
 
     fn sync_combobox_if_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.items_dirty && !self.selection_dirty {
-            return;
-        }
-        let items_dirty = std::mem::take(&mut self.items_dirty);
-        let selection_dirty = std::mem::take(&mut self.selection_dirty);
-        if selection_dirty {
-            let options = self.project_options();
-            sync_project_combobox(
-                &self.project_combobox,
-                &options,
-                &self.selected_projects,
-                window,
-                cx,
-            );
-        } else if items_dirty {
-            let options = self.project_options();
-            let items: Vec<SharedString> = options.into_iter().map(SharedString::from).collect();
-            self.project_combobox.update(cx, |state, cx| {
-                state.set_items(
-                    gpui_component::searchable_list::SearchableVec::new(items),
-                    window,
-                    cx,
-                );
-            });
-        }
+        let options = self.project_options();
+        sync_project_combobox_if_dirty(
+            &self.project_combobox,
+            &options,
+            &self.selected_projects,
+            &mut self.items_dirty,
+            &mut self.selection_dirty,
+            window,
+            cx,
+        );
     }
 
     /// Updates the active status tab filter and refreshes visible rows immediately.
@@ -1044,26 +1019,29 @@ impl Render for TutorialsInboxView {
                     );
                 }
 
+                let required_single_line_w = 232.0
+                    + 374.0
+                    + if layout.show_open_comments {
+                        100.0
+                    } else {
+                        0.0
+                    };
+                let available_row_w = f32::from(window.viewport_size().width) - 292.0;
+                let use_two_line = available_row_w < required_single_line_w;
+
                 let view_del = view.clone();
-                let right = h_flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        tone_badge(st_style.label, st_style.into())
-                            .w(px(COL_STATUS_W))
-                            .justify_center(),
-                    )
-                    .child(render_step_progress(
-                        row.completed_step_count,
-                        row.step_count,
-                        palette,
-                    ))
-                    .when(layout.show_open_comments, |el| {
-                        el.child(if row.open_comment_count > 0 {
+                let status_badge = tone_badge(st_style.label, st_style.into())
+                    .when(!use_two_line, |b| b.w(px(COL_STATUS_W)).justify_center());
+                let step_progress =
+                    render_step_progress(row.completed_step_count, row.step_count, palette);
+                let open_comments_el = (layout.show_open_comments
+                    && (!use_two_line || row.open_comment_count > 0))
+                    .then(|| {
+                        if row.open_comment_count > 0 {
                             tone_badge(format!("{} open", row.open_comment_count), warn_tone)
-                                .w(px(COL_OPEN_COMMENTS_W))
-                                .justify_center()
+                                .when(!use_two_line, |b| {
+                                    b.w(px(COL_OPEN_COMMENTS_W)).justify_center()
+                                })
                                 .child(lucide_icon(
                                     IconName::MessageSquare,
                                     px(ICON_MICRO),
@@ -1075,38 +1053,65 @@ impl Render for TutorialsInboxView {
                                 .w(px(COL_OPEN_COMMENTS_W))
                                 .flex_shrink_0()
                                 .into_any_element()
-                        })
-                    })
-                    .child(
-                        div()
-                            .min_w(px(COL_TIME_W))
-                            .flex_shrink_0()
-                            .text_right()
-                            .whitespace_nowrap()
-                            .text_size(px(Metrics::TYPE_DESC))
-                            .font_family(MONO_FONT)
-                            .text_color(palette.fg_subtle)
-                            .child(relative_time_label(row.tutorial.updated_at, now)),
-                    )
-                    .child(action_button(
-                        ActionButtonSpec {
-                            id: SharedString::from(format!("tutorial-inbox-delete-{id}")),
-                            label: None,
-                            icon: Some(IconName::Trash),
-                            variant: ActionVariant::Ghost,
-                            size: ActionSize::Row,
-                            disabled: busy,
-                            tooltip: Some("Delete tutorial".into()),
-                            palette,
-                        },
-                        move |window, cx| {
-                            view_del.update(cx, |this, cx| {
-                                this.open_delete_dialog(id.clone(), title.clone(), window, cx);
-                            });
-                        },
-                    ));
+                        }
+                    });
+                let time_el = div()
+                    .when(!use_two_line, |d| d.min_w(px(COL_TIME_W)).text_right())
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .text_size(px(Metrics::TYPE_DESC))
+                    .font_family(MONO_FONT)
+                    .text_color(palette.fg_subtle)
+                    .child(relative_time_label(row.tutorial.updated_at, now));
+                let delete_btn = action_button(
+                    ActionButtonSpec {
+                        id: SharedString::from(format!("tutorial-inbox-delete-{id}")),
+                        label: None,
+                        icon: Some(IconName::Trash),
+                        variant: ActionVariant::Ghost,
+                        size: ActionSize::Row,
+                        disabled: busy,
+                        tooltip: Some("Delete tutorial".into()),
+                        palette,
+                    },
+                    move |window, cx| {
+                        view_del.update(cx, |this, cx| {
+                            this.open_delete_dialog(id.clone(), title.clone(), window, cx);
+                        });
+                    },
+                );
 
-                rows.push(
+                let row_el = if use_two_line {
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.))
+                        .px(px(16.))
+                        .py(px(12.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(left)
+                                .child(delete_btn),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(status_badge)
+                                .child(step_progress)
+                                .when_some(open_comments_el, |el, c| el.child(c))
+                                .child(time_el),
+                        )
+                        .into_any_element()
+                } else {
                     h_flex()
                         .w_full()
                         .min_w_0()
@@ -1116,9 +1121,20 @@ impl Render for TutorialsInboxView {
                         .px(px(16.))
                         .py(px(12.))
                         .child(left)
-                        .child(right)
-                        .into_any_element(),
-                );
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(status_badge)
+                                .child(step_progress)
+                                .when_some(open_comments_el, |el, c| el.child(c))
+                                .child(time_el)
+                                .child(delete_btn),
+                        )
+                        .into_any_element()
+                };
+                rows.push(row_el);
             }
             grouped_card(rows, palette)
         };

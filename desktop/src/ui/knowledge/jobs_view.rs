@@ -395,7 +395,7 @@ fn ingest_projects_from_workspace(state: &WorkspaceState, target: &mut BTreeSet<
 }
 
 impl gpui::Render for JobsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let active_snapshot = if self.has_stream_frame {
@@ -580,10 +580,11 @@ impl gpui::Render for JobsView {
                 palette,
             )));
         } else {
+            let compact_table = f32::from(window.viewport_size().width) - 288.0 < 684.0;
             let mut rows = Vec::with_capacity(active_snapshot.jobs.len() + 1);
-            rows.push(render_jobs_header_row(palette));
+            rows.push(render_jobs_header_row(compact_table, palette));
             for (idx, job) in active_snapshot.jobs.iter().enumerate() {
-                rows.push(self.render_job_row(idx, job, now, palette, cx));
+                rows.push(self.render_job_row(idx, job, now, compact_table, palette, cx));
             }
             body = body.child(grouped_card(rows, palette));
         }
@@ -610,7 +611,7 @@ impl gpui::Render for JobsView {
     }
 }
 
-fn render_jobs_header_row(palette: ThemePalette) -> AnyElement {
+fn render_jobs_header_row(compact_table: bool, palette: ThemePalette) -> AnyElement {
     let header_cell = |label: &'static str, width: f32, right_align: bool, center: bool| {
         div()
             .w(px(width))
@@ -630,7 +631,9 @@ fn render_jobs_header_row(palette: ThemePalette) -> AnyElement {
         .px(px(14.))
         .py(px(8.))
         .bg(palette.surface_2)
-        .child(header_cell("ID", COL_ID_W, false, false))
+        .when(!compact_table, |el| {
+            el.child(header_cell("ID", COL_ID_W, false, false))
+        })
         .child(header_cell("TYPE", COL_TYPE_W, false, false))
         .child(
             div()
@@ -643,7 +646,9 @@ fn render_jobs_header_row(palette: ThemePalette) -> AnyElement {
         )
         .child(header_cell("PROJECT", COL_PROJECT_W, false, false))
         .child(header_cell("STATUS", COL_STATUS_W, false, true))
-        .child(header_cell("TRIES", COL_TRIES_W, true, false))
+        .when(!compact_table, |el| {
+            el.child(header_cell("TRIES", COL_TRIES_W, true, false))
+        })
         .child(header_cell("UPDATED", COL_TIME_W, true, false))
         .into_any_element()
 }
@@ -654,6 +659,7 @@ impl JobsView {
         idx: usize,
         job: &EnrichmentJobItem,
         now: i64,
+        compact_table: bool,
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -672,7 +678,8 @@ impl JobsView {
         let target_el = match target_route {
             Some(route) => div()
                 .id(SharedString::from(format!("job-target-{idx}")))
-                .min_w_0()
+                .flex_1()
+                .min_w(px(80.))
                 .truncate()
                 .cursor_pointer()
                 .font_family(MONO_FONT)
@@ -685,7 +692,8 @@ impl JobsView {
                 .child(target_label)
                 .into_any_element(),
             None => div()
-                .min_w_0()
+                .flex_1()
+                .min_w(px(80.))
                 .truncate()
                 .font_family(MONO_FONT)
                 .text_size(px(Metrics::TYPE_UI))
@@ -694,8 +702,8 @@ impl JobsView {
                 .into_any_element(),
         };
 
-        let target_col = h_flex()
-            .flex_1()
+        let target_line = h_flex()
+            .w_full()
             .min_w(px(100.))
             .overflow_hidden()
             .items_center()
@@ -711,7 +719,26 @@ impl JobsView {
                             fg: palette.info,
                         },
                     )
+                    .max_w(px(140.))
                     .font_family(MONO_FONT),
+                )
+            });
+
+        let target_col = v_flex()
+            .flex_1()
+            .min_w(px(100.))
+            .overflow_hidden()
+            .gap(px(2.))
+            .child(target_line)
+            .when(compact_table, |el| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(MONO_FONT)
+                        .text_size(px(Metrics::TYPE_META))
+                        .text_color(palette.fg_subtle)
+                        .child(format!("#{} · {} try", job.id, job.attempts)),
                 )
             });
 
@@ -762,16 +789,18 @@ impl JobsView {
                     .min_w_0()
                     .items_center()
                     .gap(px(ROW_GAP))
-                    .child(
-                        div()
-                            .w(px(COL_ID_W))
-                            .flex_shrink_0()
-                            .truncate()
-                            .font_family(MONO_FONT)
-                            .text_size(px(Metrics::TYPE_DESC))
-                            .text_color(palette.fg_subtle)
-                            .child(format!("#{}", job.id)),
-                    )
+                    .when(!compact_table, |el| {
+                        el.child(
+                            div()
+                                .w(px(COL_ID_W))
+                                .flex_shrink_0()
+                                .truncate()
+                                .font_family(MONO_FONT)
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.fg_subtle)
+                                .child(format!("#{}", job.id)),
+                        )
+                    })
                     .child(
                         div()
                             .w(px(COL_TYPE_W))
@@ -797,17 +826,19 @@ impl JobsView {
                                     .justify_center(),
                             ),
                     )
-                    .child(
-                        div()
-                            .w(px(COL_TRIES_W))
-                            .flex_shrink_0()
-                            .text_right()
-                            .whitespace_nowrap()
-                            .font_family(MONO_FONT)
-                            .text_size(px(Metrics::TYPE_DESC))
-                            .text_color(palette.fg_muted)
-                            .child(format!("{} try", job.attempts)),
-                    )
+                    .when(!compact_table, |el| {
+                        el.child(
+                            div()
+                                .w(px(COL_TRIES_W))
+                                .flex_shrink_0()
+                                .text_right()
+                                .whitespace_nowrap()
+                                .font_family(MONO_FONT)
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.fg_muted)
+                                .child(format!("{} try", job.attempts)),
+                        )
+                    })
                     .child(
                         div()
                             .w(px(COL_TIME_W))

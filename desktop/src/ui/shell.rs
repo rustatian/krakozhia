@@ -482,12 +482,6 @@ impl AppShell {
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
         let endpoint_changed = prev_grpc_url.trim() != cfg.grpc_url.trim();
-        if endpoint_changed {
-            self.reviews_inbox
-                .update(cx, |inbox, cx| inbox.clear_project_filter(window, cx));
-            self.tutorials_inbox
-                .update(cx, |inbox, cx| inbox.clear_project_filter(window, cx));
-        }
         self.reset_persistent_non_window_views(true, endpoint_changed, cx);
         reset_window_bound_views(
             self.window_bound_views(),
@@ -535,10 +529,12 @@ impl AppShell {
         clear_filters: bool,
         cx: &mut Context<Self>,
     ) {
-        self.reviews_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(connected, cx));
-        self.tutorials_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(connected, cx));
+        self.reviews_inbox.update(cx, |inbox, cx| {
+            inbox.reset_for_connection(connected, clear_filters, cx);
+        });
+        self.tutorials_inbox.update(cx, |inbox, cx| {
+            inbox.reset_for_connection(connected, clear_filters, cx);
+        });
         self.prompts_view
             .update(cx, |view, cx| view.reset_for_connection(connected, cx));
         self.jobs_view.update(cx, |view, cx| {
@@ -1207,9 +1203,9 @@ impl AppShell {
         self.workspace_store
             .update(cx, |store, cx| store.disconnect(cx));
         self.reviews_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
+            .update(cx, |inbox, cx| inbox.reset_for_connection(false, false, cx));
         self.tutorials_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
+            .update(cx, |inbox, cx| inbox.reset_for_connection(false, false, cx));
         if let Some(detail) = &self.review_detail {
             detail.update(cx, |view, cx| view.disconnect_for_connection(cx));
         }

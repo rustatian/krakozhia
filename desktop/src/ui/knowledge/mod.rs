@@ -24,8 +24,8 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, IntoElement as _, ParentElement as _, SharedString, Styled as _,
-    Window, div, px,
+    Anchor, AnyElement, App, IntoElement as _, ListOffset, ListState, ParentElement as _,
+    SharedString, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Sizable as _, h_flex, v_flex};
@@ -358,6 +358,172 @@ pub(crate) fn collect_project_options(
 
 pub(crate) type ProjectScopeSelect = Rc<dyn Fn(ProjectScopeFilter, &mut Window, &mut App)>;
 pub(crate) type LanguageScopeSelect = Rc<dyn Fn(LanguageScopeFilter, &mut Window, &mut App)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VirtualizedTailState {
+    Unseeded,
+    Empty,
+    Items(Vec<String>),
+}
+
+/// Tracks virtualized `ListState` prefix and tail rows with minimal ID-based splicing.
+pub(crate) struct VirtualizedListSync<P> {
+    pub(crate) prefix_rows: Vec<P>,
+    tail: VirtualizedTailState,
+}
+
+impl<P: PartialEq + Clone> VirtualizedListSync<P> {
+    pub(crate) fn new() -> Self {
+        Self {
+            prefix_rows: Vec::new(),
+            tail: VirtualizedTailState::Unseeded,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        !matches!(self.tail, VirtualizedTailState::Items(_))
+    }
+
+    pub(crate) fn total_len(&self) -> usize {
+        let tail_len = match &self.tail {
+            VirtualizedTailState::Unseeded => 0,
+            VirtualizedTailState::Empty => 1,
+            VirtualizedTailState::Items(ids) => ids.len(),
+        };
+        self.prefix_rows.len() + tail_len
+    }
+
+    pub(crate) fn sync(
+        &mut self,
+        list_state: &mut ListState,
+        next_prefix: Vec<P>,
+        next_tail_ids: Vec<String>,
+        connected: bool,
+        should_scroll_top: impl Fn(&[P], &[P]) -> bool,
+    ) -> bool {
+        let next_tail = if !connected || next_tail_ids.is_empty() {
+            VirtualizedTailState::Empty
+        } else {
+            VirtualizedTailState::Items(next_tail_ids)
+        };
+        let scroll_to_top = should_scroll_top(&self.prefix_rows, &next_prefix);
+        let mut changed = false;
+
+        if next_prefix != self.prefix_rows {
+            list_state.splice(0..self.prefix_rows.len(), next_prefix.len());
+            self.prefix_rows = next_prefix;
+            changed = true;
+        }
+
+        let prefix_len = self.prefix_rows.len();
+        match (&self.tail, &next_tail) {
+            (VirtualizedTailState::Items(old_ids), VirtualizedTailState::Items(new_ids)) => {
+                if old_ids != new_ids {
+                    let old_len = old_ids.len();
+                    let new_len = new_ids.len();
+                    let mut common_prefix = 0usize;
+                    while common_prefix < old_len
+                        && common_prefix < new_len
+                        && old_ids[common_prefix] == new_ids[common_prefix]
+                    {
+                        common_prefix += 1;
+                    }
+                    let mut common_suffix = 0usize;
+                    while common_suffix < old_len - common_prefix
+                        && common_suffix < new_len - common_prefix
+                        && old_ids[old_len - 1 - common_suffix]
+                            == new_ids[new_len - 1 - common_suffix]
+                    {
+                        common_suffix += 1;
+                    }
+                    let splice_start = prefix_len + common_prefix;
+                    let splice_end = prefix_len + old_len - common_suffix;
+                    let new_count = new_len - common_prefix - common_suffix;
+                    list_state.splice(splice_start..splice_end, new_count);
+                    self.tail = next_tail;
+                    changed = true;
+                }
+            }
+            (old, new) if old != new => {
+                let old_len = match old {
+                    VirtualizedTailState::Unseeded => 0,
+                    VirtualizedTailState::Empty => 1,
+                    VirtualizedTailState::Items(ids) => ids.len(),
+                };
+                let new_len = match new {
+                    VirtualizedTailState::Unseeded => 0,
+                    VirtualizedTailState::Empty => 1,
+                    VirtualizedTailState::Items(ids) => ids.len(),
+                };
+                list_state.splice(prefix_len..prefix_len + old_len, new_len);
+                self.tail = next_tail;
+                changed = true;
+            }
+            _ => {}
+        }
+
+        if scroll_to_top {
+            list_state.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        }
+        changed
+    }
+}
+
+pub(crate) struct ProjectSelectMenuSpec<'a> {
+    pub id: SharedString,
+    pub selected_project: &'a str,
+    pub general_label: &'static str,
+    pub options: Vec<String>,
+    pub size: ActionSize,
+    pub min_width: f32,
+    pub palette: ThemePalette,
+}
+
+pub(crate) fn render_project_select_menu(
+    spec: ProjectSelectMenuSpec<'_>,
+    on_select: impl Fn(String, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut values = Vec::with_capacity(spec.options.len() + 1);
+    let mut menu_options = Vec::with_capacity(spec.options.len() + 1);
+    let is_general = spec.selected_project.trim().is_empty();
+    values.push(String::new());
+    menu_options.push(SelectMenuOption::new(spec.general_label, is_general));
+    for proj in spec.options {
+        let selected = spec.selected_project == proj;
+        menu_options.push(SelectMenuOption::new(proj.clone(), selected));
+        values.push(proj);
+    }
+    let trigger_label: SharedString = if is_general {
+        spec.general_label.into()
+    } else {
+        spec.selected_project.to_string().into()
+    };
+    select_menu(
+        SelectMenuSpec::new(
+            DropdownButtonSpec {
+                id: spec.id,
+                label: trigger_label,
+                icon: None,
+                size: spec.size,
+                disabled: false,
+                tooltip: None,
+                palette: spec.palette,
+            },
+            menu_options,
+        )
+        .anchor(Anchor::TopLeft)
+        .min_width(spec.min_width)
+        .search_placeholder("Search projects..."),
+        move |idx, window, cx| {
+            if let Some(target) = values.get(idx) {
+                on_select(target.clone(), window, cx);
+            }
+        },
+    )
+}
 
 pub(crate) fn render_project_scope_menu(
     id: &'static str,
@@ -901,6 +1067,50 @@ mod tests {
                 case.want
             );
         }
+    }
+
+    #[test]
+    fn virtualized_list_sync_preserves_anchor_on_minimal_splice_and_scrolls_for_new_error() {
+        use gpui::ListAlignment;
+
+        let mut list_state = ListState::new(0, ListAlignment::Top, px(200.));
+        let mut sync: VirtualizedListSync<&'static str> = VirtualizedListSync::new();
+
+        // Initial seed of 5 cards.
+        let ids_5: Vec<String> = (0..5).map(|i| format!("id-{i}")).collect();
+        sync.sync(&mut list_state, vec![], ids_5, true, |prev, next| {
+            next.contains(&"error") && !prev.contains(&"error")
+        });
+        assert_eq!(sync.total_len(), 5);
+        list_state.scroll_to(ListOffset {
+            item_ix: 3,
+            offset_in_item: px(12.),
+        });
+
+        // Removing item 1 splices only 1..2, shifting anchor 3 -> 2 instead of resetting to 0.
+        let ids_4 = vec!["id-0", "id-2", "id-3", "id-4"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        sync.sync(&mut list_state, vec![], ids_4, true, |prev, next| {
+            next.contains(&"error") && !prev.contains(&"error")
+        });
+        assert_eq!(list_state.logical_scroll_top().item_ix, 2);
+
+        // Inserting an error prefix row scrolls back to index 0 so the error is visible.
+        let ids_4_again = vec!["id-0", "id-2", "id-3", "id-4"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        sync.sync(
+            &mut list_state,
+            vec!["error"],
+            ids_4_again,
+            true,
+            |prev, next| next.contains(&"error") && !prev.contains(&"error"),
+        );
+        assert_eq!(list_state.logical_scroll_top().item_ix, 0);
+        assert_eq!(list_state.logical_scroll_top().offset_in_item, px(0.));
     }
 }
 

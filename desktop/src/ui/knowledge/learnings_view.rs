@@ -40,8 +40,9 @@ use crate::ui::review::badges::now_unix_secs;
 
 use super::{
     LEARNING_CONTENT_SOFT_LIMIT, LanguageScopeFilter, MAX_MERGE_LEARNINGS, ProjectScopeFilter,
-    collect_project_options, learning_category_label, learning_status_style,
-    render_language_scope_menu, render_project_scope_menu, resolve_scope_filter,
+    ProjectSelectMenuSpec, VirtualizedListSync, collect_project_options, learning_category_label,
+    learning_status_style, render_language_scope_menu, render_project_scope_menu,
+    render_project_select_menu, resolve_scope_filter,
 };
 
 const LEARNINGS_LIST_LIMIT: i32 = 200;
@@ -54,8 +55,6 @@ enum LearningsListRow {
     Error,
     SaveWarning,
     ActivePanel,
-    EmptyState,
-    Card(usize),
 }
 
 /// Events emitted from `LearningsView` to `AppShell`.
@@ -317,10 +316,7 @@ pub struct LearningsView {
     pub(crate) query_input: Entity<InputState>,
     learnings: Vec<LearningItem>,
     list_state: ListState,
-    list_prefix_rows: Vec<LearningsListRow>,
-    list_rows: Vec<LearningsListRow>,
-    list_tail_len: usize,
-    list_tail_is_empty: bool,
+    list_sync: VirtualizedListSync<LearningsListRow>,
     pub(crate) overlaps: HashMap<String, Vec<SimilarLearningItem>>,
     known_projects: BTreeSet<String>,
     known_languages: BTreeSet<String>,
@@ -423,10 +419,7 @@ impl LearningsView {
             query_input,
             learnings: Vec::new(),
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
-            list_prefix_rows: Vec::new(),
-            list_rows: Vec::new(),
-            list_tail_len: 0,
-            list_tail_is_empty: true,
+            list_sync: VirtualizedListSync::new(),
             overlaps: HashMap::new(),
             known_projects,
             known_languages: BTreeSet::new(),
@@ -577,7 +570,7 @@ impl LearningsView {
         }
     }
 
-    fn sync_list_rows(&mut self) {
+    fn sync_list_rows(&mut self) -> bool {
         let mut next_prefix = Vec::with_capacity(3);
         if self.error.is_some() {
             next_prefix.push(LearningsListRow::Error);
@@ -588,40 +581,30 @@ impl LearningsView {
         if !matches!(self.panel, ActiveLearningPanel::None) {
             next_prefix.push(LearningsListRow::ActivePanel);
         }
+        let next_tail_ids: Vec<String> = self.learnings.iter().map(|l| l.id.clone()).collect();
+        self.list_sync.sync(
+            &mut self.list_state,
+            next_prefix,
+            next_tail_ids,
+            self.connected,
+            |prev, next| {
+                (next.contains(&LearningsListRow::Error)
+                    && !prev.contains(&LearningsListRow::Error))
+                    || (next.contains(&LearningsListRow::SaveWarning)
+                        && !prev.contains(&LearningsListRow::SaveWarning))
+            },
+        )
+    }
 
-        let next_tail_is_empty = !self.connected
-            || (self.loading && self.learnings.is_empty())
-            || self.learnings.is_empty();
-        let next_tail_len = if next_tail_is_empty {
-            1
-        } else {
-            self.learnings.len()
-        };
-
-        let mut changed = false;
-        if next_prefix != self.list_prefix_rows {
-            self.list_state
-                .splice(0..self.list_prefix_rows.len(), next_prefix.len());
-            self.list_prefix_rows = next_prefix;
-            changed = true;
-        }
-        if next_tail_len != self.list_tail_len || next_tail_is_empty != self.list_tail_is_empty {
-            let prefix_len = self.list_prefix_rows.len();
-            self.list_state
-                .splice(prefix_len..prefix_len + self.list_tail_len, next_tail_len);
-            self.list_tail_len = next_tail_len;
-            self.list_tail_is_empty = next_tail_is_empty;
-            changed = true;
-        }
-        if changed || (self.list_rows.is_empty() && self.list_tail_len > 0) {
-            self.list_rows.clear();
-            self.list_rows.extend_from_slice(&self.list_prefix_rows);
-            if next_tail_is_empty {
-                self.list_rows.push(LearningsListRow::EmptyState);
-            } else {
-                self.list_rows
-                    .extend((0..self.learnings.len()).map(LearningsListRow::Card));
-            }
+    fn remeasure_active_panel(&mut self) {
+        self.sync_list_rows();
+        if let Some(ix) = self
+            .list_sync
+            .prefix_rows
+            .iter()
+            .position(|r| matches!(r, LearningsListRow::ActivePanel))
+        {
+            self.list_state.remeasure_items(ix..ix + 1);
         }
     }
 
@@ -772,11 +755,8 @@ impl LearningsView {
                         this.overlaps = res.overlaps;
                         this.stale = false;
                         this.error = None;
-                        let prev_tail = this.list_tail_len;
-                        let prev_empty = this.list_tail_is_empty;
-                        this.sync_list_rows();
-                        if this.list_tail_len == prev_tail && this.list_tail_is_empty == prev_empty
-                        {
+                        let changed = this.sync_list_rows();
+                        if !changed {
                             this.list_state.remeasure();
                         }
                     }
@@ -844,6 +824,7 @@ impl LearningsView {
                     return;
                 }
                 this.query_debounce_task = None;
+                this.scroll_list_to_top();
                 this.reload(false, cx);
             });
         }));
@@ -1005,6 +986,7 @@ impl LearningsView {
                     }
                     Err(err) => {
                         this.form_error = Some(err.to_string());
+                        this.remeasure_active_panel();
                     }
                 }
                 cx.notify();
@@ -1065,6 +1047,7 @@ impl LearningsView {
                         if let ActiveLearningPanel::MergeDraft { drafting, .. } = &mut this.panel {
                             *drafting = false;
                         }
+                        this.remeasure_active_panel();
                     }
                 }
                 cx.notify();
@@ -1118,6 +1101,7 @@ impl LearningsView {
             loaded: true,
         };
         self.form_error = None;
+        self.remeasure_active_panel();
     }
 
     pub(crate) fn submit_apply_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1201,6 +1185,7 @@ impl LearningsView {
                     }
                     Err(err) => {
                         this.form_error = Some(err.to_string());
+                        this.remeasure_active_panel();
                     }
                 }
                 cx.notify();
@@ -1616,7 +1601,7 @@ impl gpui::Render for LearningsView {
 
         self.sync_list_rows();
         let list_view = cx.entity();
-        let total_rows = self.list_rows.len();
+        let total_rows = self.list_sync.total_len();
         let list_el = list(self.list_state.clone(), move |ix, _window, cx| {
             let content = list_view
                 .read(cx)
@@ -1788,53 +1773,52 @@ impl LearningsView {
         view: &Entity<Self>,
         cx: &App,
     ) -> AnyElement {
-        match self.list_rows.get(ix).copied() {
-            Some(LearningsListRow::Error) => match &self.error {
-                Some(err) => error_panel("learnings-view-error", err.clone(), palette, None),
-                None => div().into_any_element(),
-            },
-            Some(LearningsListRow::SaveWarning) => match &self.save_warning {
-                Some(warn) => self.render_save_warning_banner(warn, palette, view),
-                None => div().into_any_element(),
-            },
-            Some(LearningsListRow::ActivePanel) => self.render_active_panel(palette, view, cx),
-            Some(LearningsListRow::EmptyState) => {
-                if !self.connected {
-                    surface_card(palette)
-                        .child(empty_state(
-                            IconName::Unplug,
-                            "Connection required",
-                            "Connect to Krakozhia in Settings to curate learnings.",
-                            None,
-                            palette,
-                        ))
-                        .into_any_element()
-                } else if self.loading && self.learnings.is_empty() {
-                    surface_card(palette)
-                        .child(empty_state(
-                            IconName::Sparkles,
-                            "Loading learnings",
-                            "Loading learnings and overlap matches...",
-                            None,
-                            palette,
-                        ))
-                        .into_any_element()
-                } else {
-                    surface_card(palette)
-                        .child(empty_state(
-                            IconName::Sparkles,
-                            "No matching learnings",
-                            "No learnings match the current filters.",
-                            None,
-                            palette,
-                        ))
-                        .into_any_element()
-                }
-            }
-            Some(LearningsListRow::Card(idx)) => match self.learnings.get(idx) {
-                Some(item) => self.render_learning_card(idx, item, now, palette, view),
-                None => div().into_any_element(),
-            },
+        if let Some(prefix) = self.list_sync.prefix_rows.get(ix).copied() {
+            return match prefix {
+                LearningsListRow::Error => match &self.error {
+                    Some(err) => error_panel("learnings-view-error", err.clone(), palette, None),
+                    None => div().into_any_element(),
+                },
+                LearningsListRow::SaveWarning => match &self.save_warning {
+                    Some(warn) => self.render_save_warning_banner(warn, palette, view),
+                    None => div().into_any_element(),
+                },
+                LearningsListRow::ActivePanel => self.render_active_panel(palette, view, cx),
+            };
+        }
+        if self.list_sync.is_empty() {
+            let card = if !self.connected {
+                surface_card(palette).child(empty_state(
+                    IconName::Unplug,
+                    "Connection required",
+                    "Connect to Krakozhia in Settings to curate learnings.",
+                    None,
+                    palette,
+                ))
+            } else if self.loading && self.learnings.is_empty() {
+                surface_card(palette).child(empty_state(
+                    IconName::Sparkles,
+                    "Loading learnings",
+                    "Loading learnings and overlap matches...",
+                    None,
+                    palette,
+                ))
+            } else {
+                surface_card(palette).child(empty_state(
+                    IconName::Sparkles,
+                    "No matching learnings",
+                    "No learnings match the current filters.",
+                    None,
+                    palette,
+                ))
+            };
+            return card
+                .debug_selector(|| "learnings-empty-state".to_string())
+                .into_any_element();
+        }
+        let card_ix = ix - self.list_sync.prefix_rows.len();
+        match self.learnings.get(card_ix) {
+            Some(item) => self.render_learning_card(card_ix, item, now, palette, view),
             None => div().into_any_element(),
         }
     }
@@ -1971,44 +1955,20 @@ impl LearningsView {
         let project_options = self.project_options(Some(&props.project));
         let entity = view.clone();
 
-        let picker_proj = props.project.clone();
-        let mut proj_values = Vec::with_capacity(project_options.len() + 1);
-        let mut proj_menu_options = Vec::with_capacity(project_options.len() + 1);
-        proj_values.push(String::new());
-        proj_menu_options.push(SelectMenuOption::new(
-            "General (all projects)",
-            picker_proj.trim().is_empty(),
-        ));
-        for proj in project_options {
-            proj_menu_options.push(SelectMenuOption::new(proj.clone(), picker_proj == proj));
-            proj_values.push(proj);
-        }
-        let project_picker = select_menu(
-            SelectMenuSpec::new(
-                DropdownButtonSpec {
-                    id: "learning-form-project".into(),
-                    label: if props.project.trim().is_empty() {
-                        "General (all projects)".into()
-                    } else {
-                        props.project.clone().into()
-                    },
-                    icon: None,
-                    size: ActionSize::Standard,
-                    disabled: false,
-                    tooltip: None,
-                    palette,
-                },
-                proj_menu_options,
-            )
-            .anchor(Anchor::TopLeft)
-            .min_width(220.0)
-            .search_placeholder("Search projects..."),
-            move |idx, _, cx| {
-                if let Some(target) = proj_values.get(idx) {
-                    entity.update(cx, |this, cx| {
-                        this.set_panel_project(target.clone(), cx);
-                    });
-                }
+        let project_picker = render_project_select_menu(
+            ProjectSelectMenuSpec {
+                id: "learning-form-project".into(),
+                selected_project: &props.project,
+                general_label: "General (all projects)",
+                options: project_options,
+                size: ActionSize::Standard,
+                min_width: 220.0,
+                palette,
+            },
+            move |target, _, cx| {
+                entity.update(cx, |this, cx| {
+                    this.set_panel_project(target, cx);
+                });
             },
         );
 
@@ -2704,17 +2664,6 @@ impl LearningsView {
                         let scope_projects =
                             self.project_options(Some(&self.editing_scope_project));
                         let scope_proj = self.editing_scope_project.clone();
-                        let mut scope_values = Vec::with_capacity(scope_projects.len() + 1);
-                        let mut scope_options = Vec::with_capacity(scope_projects.len() + 1);
-                        scope_values.push(String::new());
-                        scope_options.push(SelectMenuOption::new(
-                            "General",
-                            scope_proj.trim().is_empty(),
-                        ));
-                        for p in scope_projects {
-                            scope_options.push(SelectMenuOption::new(p.clone(), scope_proj == p));
-                            scope_values.push(p);
-                        }
                         let scope_entity = view.clone();
                         let view_scope_save = view.clone();
                         let view_scope_cancel = view.clone();
@@ -2730,35 +2679,23 @@ impl LearningsView {
                                 .bg(palette.surface_2)
                                 .border_1()
                                 .border_color(palette.border_subtle)
-                                .child(select_menu(
-                                    SelectMenuSpec::new(
-                                        DropdownButtonSpec {
-                                            id: SharedString::from(format!(
-                                                "learning-scope-proj-{idx}"
-                                            )),
-                                            label: if scope_proj.trim().is_empty() {
-                                                "General".into()
-                                            } else {
-                                                scope_proj.into()
-                                            },
-                                            icon: None,
-                                            size: ActionSize::Row,
-                                            disabled: false,
-                                            tooltip: None,
-                                            palette,
-                                        },
-                                        scope_options,
-                                    )
-                                    .anchor(Anchor::TopLeft)
-                                    .min_width(200.0)
-                                    .search_placeholder("Search projects..."),
-                                    move |opt_idx, _, cx| {
-                                        if let Some(target) = scope_values.get(opt_idx) {
-                                            scope_entity.update(cx, |this, cx| {
-                                                this.editing_scope_project = target.clone();
-                                                cx.notify();
-                                            });
-                                        }
+                                .child(render_project_select_menu(
+                                    ProjectSelectMenuSpec {
+                                        id: SharedString::from(format!(
+                                            "learning-scope-proj-{idx}"
+                                        )),
+                                        selected_project: &scope_proj,
+                                        general_label: "General",
+                                        options: scope_projects,
+                                        size: ActionSize::Row,
+                                        min_width: 200.0,
+                                        palette,
+                                    },
+                                    move |target, _, cx| {
+                                        scope_entity.update(cx, |this, cx| {
+                                            this.editing_scope_project = target;
+                                            cx.notify();
+                                        });
                                     },
                                 ))
                                 .child(
