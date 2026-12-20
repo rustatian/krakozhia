@@ -1658,13 +1658,19 @@ mod tests {
 
     #[test]
     fn inline_word_diff_skips_indentation_only_changes() {
+        let before = "let value = 1;";
+        let after = "    let value = 1;";
+        assert!(
+            compute_pair_emphasis(before, after).is_none(),
+            "indentation-only change on word-bearing line must return None"
+        );
         let doc = DiffDocument::from_snapshots(
             "src/indent.rs",
             None,
             DiffFileStatus::Modified,
             "rust",
-            "}\n",
-            "    }\n",
+            "let value = 1;\n",
+            "    let value = 1;\n",
         );
         let lines = &doc.segments()[0].lines;
         assert_eq!(lines.len(), 2);

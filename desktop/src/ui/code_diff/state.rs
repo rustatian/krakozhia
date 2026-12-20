@@ -8,6 +8,7 @@ use gpui::{
 };
 use gpui_component::highlighter::HighlightTheme;
 use gpui_component::{ActiveTheme as _, ThemeMode};
+use unicode_width::UnicodeWidthChar;
 
 use super::highlight::{
     HighlightCacheKey, HighlightLookup, HighlightedDocument, finish_background_highlight,
@@ -17,6 +18,7 @@ use super::model::{
     DiffDocument, DiffLine, DiffLineKind, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
 };
 
+pub(super) const LINE_HEIGHT_PX: f32 = 22.0;
 const LIST_OVERDRAW_PX: f32 = 240.0;
 const EAGER_HIGHLIGHT_DOCS: usize = 4;
 const MIN_FOLD_LINES: usize = 3;
@@ -33,6 +35,8 @@ pub(super) struct SplitRatioDrag {
     pub start_x: Pixels,
     pub start_ratio: f32,
     pub viewport_w: f32,
+    pub min_ratio: f32,
+    pub max_ratio: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,6 +119,7 @@ pub struct DiffState {
     split_ratio: f32,
     resizing_split: Option<SplitRatioDrag>,
     active_change_row: Option<usize>,
+    hinted_width: Option<Pixels>,
     list_state: ListState,
     horizontal_scroll: ScrollHandle,
     left_scroll: ScrollHandle,
@@ -149,6 +154,7 @@ impl DiffState {
             split_ratio: SPLIT_RATIO_DEFAULT,
             resizing_split: None,
             active_change_row: None,
+            hinted_width: None,
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
             horizontal_scroll: ScrollHandle::new(),
             left_scroll: ScrollHandle::new(),
@@ -194,6 +200,7 @@ impl DiffState {
         self.selected_lines = None;
         self.selection_anchor = None;
         self.active_change_row = None;
+        self.resizing_split = None;
         self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
         self.left_scroll.set_offset(point(px(0.), px(0.)));
         self.right_scroll.set_offset(point(px(0.), px(0.)));
@@ -206,10 +213,10 @@ impl DiffState {
         if self.mode == mode {
             return;
         }
-        let anchor = self
-            .top_visible_line(DiffSide::Modified)
-            .or_else(|| self.top_visible_line(DiffSide::Original));
+        let anchor = self.top_visible_any_line();
+        let anchor_offset = self.list_state.logical_scroll_top().offset_in_item;
         self.mode = mode;
+        self.resizing_split = None;
         self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
         self.left_scroll.set_offset(point(px(0.), px(0.)));
         self.right_scroll.set_offset(point(px(0.), px(0.)));
@@ -219,7 +226,7 @@ impl DiffState {
         {
             self.list_state.scroll_to(ListOffset {
                 item_ix: row_ix,
-                offset_in_item: px(0.),
+                offset_in_item: anchor_offset,
             });
         }
         cx.notify();
@@ -229,9 +236,8 @@ impl DiffState {
         if self.context_lines == context_lines {
             return;
         }
-        let anchor = self
-            .top_visible_line(DiffSide::Modified)
-            .or_else(|| self.top_visible_line(DiffSide::Original));
+        let anchor = self.top_visible_any_line();
+        let anchor_offset = self.list_state.logical_scroll_top().offset_in_item;
         self.context_lines = context_lines;
         self.rebuild_rows(true);
         if let Some(pos) = anchor
@@ -239,7 +245,7 @@ impl DiffState {
         {
             self.list_state.scroll_to(ListOffset {
                 item_ix: row_ix,
-                offset_in_item: px(0.),
+                offset_in_item: anchor_offset,
             });
         }
         cx.notify();
@@ -273,24 +279,79 @@ impl DiffState {
         None
     }
 
-    /// Expands collapsed files or folds containing `pos` and scrolls `pos` into view.
-    pub fn scroll_to_line(&mut self, pos: DiffLinePosition, cx: &mut Context<Self>) {
-        let Some(file_ix) = self.files.iter().position(|f| f.path() == pos.path()) else {
-            return;
-        };
+    /// Returns the topmost visible code line across either side, preferring `Modified` over `Original` per row.
+    pub fn top_visible_any_line(&self) -> Option<DiffLinePosition> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let start_ix = self
+            .list_state
+            .logical_scroll_top()
+            .item_ix
+            .min(self.rows.len() - 1);
+        for row in &self.rows[start_ix..] {
+            if let Some(pos) = self
+                .row_position(row, DiffSide::Modified)
+                .or_else(|| self.row_position(row, DiffSide::Original))
+            {
+                return Some(pos);
+            }
+        }
+        for row in self.rows[..start_ix].iter().rev() {
+            if let Some(pos) = self
+                .row_position(row, DiffSide::Modified)
+                .or_else(|| self.row_position(row, DiffSide::Original))
+            {
+                return Some(pos);
+            }
+        }
+        None
+    }
 
+    fn ensure_line_visible(&mut self, pos: &DiffLinePosition) -> Option<usize> {
+        let file_ix = self.files.iter().position(|f| f.path() == pos.path())?;
         if self.collapsed_files.remove(pos.path()) {
             self.splice_file_body(file_ix);
         }
-
-        if let Some(fold_key) = self.find_fold_containing(file_ix, &pos) {
+        if let Some(fold_key) = self.find_fold_containing(file_ix, pos) {
             self.expand_fold_internal(fold_key);
         }
+        Some(file_ix)
+    }
 
+    /// Expands collapsed files or folds containing `pos` and scrolls `pos` into view with two lines of lead context.
+    pub fn scroll_to_line(&mut self, pos: DiffLinePosition, cx: &mut Context<Self>) {
+        let Some(file_ix) = self.ensure_line_visible(&pos) else {
+            return;
+        };
         if let Some(row_ix) = self.find_row_for_position(&pos) {
             self.list_state.scroll_to(ListOffset {
                 item_ix: row_ix.saturating_sub(2),
                 offset_in_item: px(0.),
+            });
+        } else if let Some(&hdr_ix) = self.file_header_rows.get(file_ix) {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: hdr_ix,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify();
+    }
+
+    /// Expands collapsed files or folds containing `pos` and restores the exact row and vertical pixel offset.
+    pub fn scroll_to_line_exact(
+        &mut self,
+        pos: DiffLinePosition,
+        offset_in_item: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(file_ix) = self.ensure_line_visible(&pos) else {
+            return;
+        };
+        if let Some(row_ix) = self.find_row_for_position(&pos) {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: row_ix,
+                offset_in_item,
             });
         } else if let Some(&hdr_ix) = self.file_header_rows.get(file_ix) {
             self.list_state.scroll_to(ListOffset {
@@ -414,10 +475,6 @@ impl DiffState {
         &self.rows
     }
 
-    pub fn rows_len(&self) -> usize {
-        self.rows.len()
-    }
-
     pub(super) fn list_state(&self) -> ListState {
         self.list_state.clone()
     }
@@ -454,12 +511,18 @@ impl DiffState {
         &mut self,
         start_x: Pixels,
         viewport_w: f32,
+        min_ratio: f32,
+        max_ratio: f32,
         cx: &mut Context<Self>,
     ) {
+        let min_ratio = min_ratio.clamp(SPLIT_RATIO_MIN, 0.5);
+        let max_ratio = max_ratio.clamp(0.5, SPLIT_RATIO_MAX);
         self.resizing_split = Some(SplitRatioDrag {
             start_x,
-            start_ratio: self.split_ratio,
+            start_ratio: self.split_ratio.clamp(min_ratio, max_ratio),
             viewport_w,
+            min_ratio,
+            max_ratio,
         });
         cx.notify();
     }
@@ -479,7 +542,7 @@ impl DiffState {
         }
         let denom = (drag.viewport_w - 1.0).max(1.0);
         let delta_ratio = f32::from(ev.position.x - drag.start_x) / denom;
-        let next = (drag.start_ratio + delta_ratio).clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX);
+        let next = (drag.start_ratio + delta_ratio).clamp(drag.min_ratio, drag.max_ratio);
         if (next - self.split_ratio).abs() > 0.001 {
             self.split_ratio = next;
             cx.notify();
@@ -806,6 +869,25 @@ impl DiffState {
         self.apply_row_index(index);
         self.list_state
             .splice(old_body_start..old_body_end, new_body_len);
+        self.apply_row_height_hint();
+    }
+
+    fn apply_row_height_hint(&mut self) {
+        self.list_state = self
+            .list_state
+            .clone()
+            .with_uniform_item_height(px(LINE_HEIGHT_PX));
+    }
+
+    /// Re-applies uniform row-height hints after GPUI clears item hints on first layout or width changes.
+    pub(super) fn keep_row_height_hint(&mut self) -> bool {
+        let width = self.list_state.viewport_bounds().size.width;
+        if width <= px(0.) || self.hinted_width == Some(width) {
+            return false;
+        }
+        self.hinted_width = Some(width);
+        self.apply_row_height_hint();
+        true
     }
 
     fn apply_row_index(&mut self, index: RowIndex) {
@@ -853,6 +935,7 @@ impl DiffState {
             let list_len = self.list_state.item_count();
             self.list_state.splice(0..list_len, new_len);
         }
+        self.apply_row_height_hint();
         true
     }
 
@@ -866,10 +949,13 @@ impl DiffState {
         );
         self.apply_row_index(index);
         if reset_scroll {
-            self.list_state.reset(self.rows.len());
+            self.hinted_width = None;
+            self.list_state
+                .reset_with_uniform_height(self.rows.len(), px(LINE_HEIGHT_PX));
         } else {
             let old_len = self.list_state.item_count();
             self.list_state.splice(0..old_len, self.rows.len());
+            self.apply_row_height_hint();
         }
     }
 }
@@ -997,7 +1083,15 @@ fn compute_visible_mask(
 }
 
 fn visual_char_width(text: &str) -> usize {
-    text.chars().map(|ch| if ch == '\t' { 4 } else { 1 }).sum()
+    text.chars()
+        .map(|ch| {
+            if ch == '\t' {
+                4
+            } else {
+                UnicodeWidthChar::width(ch).unwrap_or(0)
+            }
+        })
+        .sum()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1218,6 +1312,56 @@ mod tests {
                 .filter(|r| matches!(r, DisplayRow::SplitLine { .. }))
                 .count();
             assert_eq!(split_count, 30);
+        });
+    }
+
+    #[test]
+    fn visual_char_width_counts_tabs_wide_and_combining_chars() {
+        assert_eq!(visual_char_width("abc"), 3);
+        assert_eq!(visual_char_width("\ta"), 5);
+        assert_eq!(visual_char_width("日本語"), 6);
+        assert_eq!(visual_char_width("e\u{0301}x"), 2);
+    }
+
+    #[gpui::test]
+    async fn top_visible_any_line_anchors_deleted_file_and_set_mode_clears_drag(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let deleted = DiffDocument::from_snapshots(
+            "src/deleted.rs",
+            None,
+            DiffFileStatus::Deleted,
+            "rust",
+            "line 1\nline 2\nline 3\n",
+            "",
+        );
+        let added = DiffDocument::from_snapshots(
+            "src/added.rs",
+            None,
+            DiffFileStatus::Added,
+            "rust",
+            "",
+            "new 1\nnew 2\n",
+        );
+        let state = cx.new(|cx| DiffState::new(vec![deleted, added], cx));
+        state.update(cx, |s, cx| {
+            s.scroll_to_line_exact(
+                DiffLinePosition::new("src/deleted.rs", DiffSide::Original, 2),
+                px(0.),
+                cx,
+            );
+            let anchor = s.top_visible_any_line().expect("anchor on deleted file");
+            assert_eq!(anchor.path().as_ref(), "src/deleted.rs");
+            assert_eq!(anchor.side(), DiffSide::Original);
+            assert_eq!(anchor.line(), 2);
+
+            s.begin_split_resize(px(400.), 800.0, 0.2, 0.8, cx);
+            assert!(s.is_resizing_split());
+            s.set_mode(DiffMode::Split, cx);
+            assert!(!s.is_resizing_split());
         });
     }
 }

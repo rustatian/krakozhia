@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Axis, Bounds, ClipboardItem, Element, ElementId, Entity, FocusHandle,
-    Focusable as _, GlobalElementId, Hsla, InspectorElementId, InteractiveElement as _,
-    IntoElement, LayoutId, ListState, MouseButton, ParentElement as _, Pixels, Refineable as _,
-    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, StyleRefinement,
-    Styled, StyledText, Window, div, fill, list, point, px, relative, size,
+    AnyElement, App, Axis, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Element, ElementId,
+    Entity, FocusHandle, Focusable as _, GlobalElementId, Hsla, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, ListState, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Pixels, Refineable as _, RenderOnce, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled, StyledText, Window,
+    canvas, div, fill, list, point, px, relative, size,
 };
 use gpui_component::input::Copy as CopyAction;
 use gpui_component::scroll::{ScrollableMask, Scrollbar, ScrollbarMode};
@@ -28,15 +29,18 @@ use super::model::{
     DiffGutterMarker, DiffHoverHighlight, DiffLine, DiffLineKind, DiffLinePosition, DiffLineRange,
     DiffMode, DiffSide, InlineSpan,
 };
-use super::state::{DiffState, DisplayRow, FoldKey, SPLIT_RATIO_DEFAULT, SplitTextWidths};
+use super::state::{
+    DiffState, DisplayRow, FoldKey, LINE_HEIGHT_PX, SPLIT_RATIO_DEFAULT, SPLIT_RATIO_MIN,
+    SplitTextWidths,
+};
 
 /// Key context attached to the `Diff` root container for `Cmd+C` line-selection copy.
 pub const CODE_DIFF_CONTEXT: &str = "CodeDiff";
 
-const LINE_HEIGHT_PX: f32 = 22.0;
 const LINE_NUM_WIDTH_PX: f32 = 42.0;
 const ADD_BTN_WIDTH_PX: f32 = 20.0;
 const MARKER_SLOT_WIDTH_PX: f32 = 20.0;
+const SPLIT_MIN_CODE_WIDTH_PX: f32 = 48.0;
 
 type HeaderSlotFn = Rc<dyn Fn(&DiffDocument, &mut Window, &mut App) -> AnyElement>;
 type GutterMarkerFn = Rc<dyn Fn(&DiffGutterMarker, &mut Window, &mut App) -> AnyElement>;
@@ -169,9 +173,47 @@ struct RenderConfig {
     right_scroll: ScrollHandle,
     split_ratio: f32,
     split_viewport_w: f32,
+    split_left_w: f32,
+    split_min_ratio: f32,
+    split_max_ratio: f32,
+    resizing_split: bool,
     left_overflow: f32,
     right_overflow: f32,
     highlight_cache: RefCell<HashMap<u64, Option<Arc<HighlightedDocument>>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SplitPaneLayout {
+    left_w: f32,
+    right_w: f32,
+    min_ratio: f32,
+    max_ratio: f32,
+}
+
+fn compute_split_pane_layout(viewport_w: f32, ratio: f32, side_gutter: f32) -> SplitPaneLayout {
+    let avail = (viewport_w - 1.0).max(0.0);
+    let min_side = (side_gutter + SPLIT_MIN_CODE_WIDTH_PX).min(avail * 0.5);
+    let min_ratio = if avail > 0.0 {
+        (min_side / avail).clamp(SPLIT_RATIO_MIN, 0.5)
+    } else {
+        SPLIT_RATIO_MIN
+    };
+    let max_ratio = (1.0 - min_ratio).max(0.5);
+    let effective_ratio = ratio.clamp(min_ratio, max_ratio);
+    let left_w = (avail * effective_ratio).round();
+    let right_w = (avail - left_w).max(0.0);
+    SplitPaneLayout {
+        left_w,
+        right_w,
+        min_ratio,
+        max_ratio,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RowEdgePad {
+    top: bool,
+    bottom: bool,
 }
 
 /// Virtualized OpenCode-styled code diff viewer supporting Unified and Split modes, annotations, and inline word diffs.
@@ -392,21 +434,23 @@ impl RenderOnce for Diff {
         } else {
             0.0
         };
-        let left_w = if is_split && split_viewport_w > 1.0 {
-            ((split_viewport_w - 1.0) * snapshot.split_ratio).round()
-        } else {
-            0.0
-        };
-        let right_w = if is_split && split_viewport_w > 1.0 {
-            (split_viewport_w - 1.0 - left_w).max(0.0)
-        } else {
-            0.0
-        };
         let side_gutter = split_side_gutter_width(
             self.show_line_numbers,
             self.change_indicator,
             !overlays.gutter_markers.is_empty(),
         );
+        let split_layout = if is_split && split_viewport_w > 1.0 {
+            compute_split_pane_layout(split_viewport_w, snapshot.split_ratio, side_gutter)
+        } else {
+            SplitPaneLayout {
+                left_w: 0.0,
+                right_w: 0.0,
+                min_ratio: SPLIT_RATIO_MIN,
+                max_ratio: 1.0 - SPLIT_RATIO_MIN,
+            }
+        };
+        let left_w = split_layout.left_w;
+        let right_w = split_layout.right_w;
         let left_overflow = if is_split && !soft_wrap && split_viewport_w > 1.0 {
             (snapshot.split_text_widths.left - (left_w - side_gutter).max(0.0)).max(0.0)
         } else {
@@ -435,18 +479,20 @@ impl RenderOnce for Diff {
             right_scroll: right_scroll.clone(),
             split_ratio: snapshot.split_ratio,
             split_viewport_w,
+            split_left_w: left_w,
+            split_min_ratio: split_layout.min_ratio,
+            split_max_ratio: split_layout.max_ratio,
+            resizing_split: snapshot.resizing_split,
             left_overflow,
             right_overflow,
             highlight_cache: RefCell::new(HashMap::new()),
         });
 
         let state_for_rows = self.state.clone();
+        let state_for_hint = self.state.clone();
         let state_for_copy = self.state.clone();
         let state_for_move = self.state.clone();
         let state_for_up = self.state.clone();
-        let state_for_out = self.state.clone();
-        let state_for_resize_start = self.state.clone();
-        let state_for_resize_reset = self.state.clone();
         let palette = ThemePalette::for_mode(cx.theme().mode);
 
         let list_el = list(snapshot.list_state, move |ix, window, cx| {
@@ -472,18 +518,18 @@ impl RenderOnce for Diff {
             unified_w
         };
         let tracked_strip = div()
-            .when(!soft_wrap, |el| {
-                el.on_children_prepainted(move |_, window, _| {
-                    let laid_out_w = f32::from(horiz_for_prepaint.bounds().size.width);
-                    if (laid_out_w - expected_w).abs() > 0.5 {
-                        window.request_animation_frame();
-                    }
-                })
+            .on_children_prepainted(move |_, window, cx| {
+                let rehinted = state_for_hint.update(cx, |state, _| state.keep_row_height_hint());
+                let width_changed = (!soft_wrap || is_split)
+                    && (f32::from(horiz_for_prepaint.bounds().size.width) - expected_w).abs() > 0.5;
+                if rehinted || width_changed {
+                    window.request_animation_frame();
+                }
             })
             .id(("code-diff-strip", entity_uid))
             .size_full()
             .overflow_x_hidden()
-            .when(!soft_wrap, |el| el.track_scroll(&horizontal))
+            .when(!soft_wrap || is_split, |el| el.track_scroll(&horizontal))
             .child(list_el);
 
         let mut root = div()
@@ -498,30 +544,6 @@ impl RenderOnce for Diff {
                 } else {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
-            })
-            .on_mouse_move(move |ev, _, cx| {
-                if !state_for_move.read(cx).is_resizing_split() {
-                    return;
-                }
-                state_for_move.update(cx, |state, cx| {
-                    state.update_split_resize(ev, cx);
-                });
-            })
-            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                if !state_for_up.read(cx).is_resizing_split() {
-                    return;
-                }
-                state_for_up.update(cx, |state, cx| {
-                    state.end_split_resize(cx);
-                });
-            })
-            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                if !state_for_out.read(cx).is_resizing_split() {
-                    return;
-                }
-                state_for_out.update(cx, |state, cx| {
-                    state.end_split_resize(cx);
-                });
             })
             .bg(palette.bg)
             .text_color(palette.fg)
@@ -638,27 +660,42 @@ impl RenderOnce for Diff {
                         .child(unified_sb),
                 )
             })
-            .when(
-                is_split && snapshot.has_rows && split_viewport_w > 1.0,
-                |el| {
-                    el.child(vertical_resize_handle(
-                        "code-diff-split-resize",
-                        ResizeHandleAnchor::Left(left_w),
-                        snapshot.resizing_split,
-                        palette,
-                        move |start_x, _, cx| {
-                            state_for_resize_start.update(cx, |state, cx| {
-                                state.begin_split_resize(start_x, split_viewport_w, cx);
+            .when(snapshot.resizing_split, |el| {
+                let capture_layer = canvas(
+                    |_, _, _| (),
+                    move |_, (), window, _| {
+                        window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                        let state_move = state_for_move.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
+                            if phase != DispatchPhase::Capture
+                                || !state_move.read(cx).is_resizing_split()
+                            {
+                                return;
+                            }
+                            state_move.update(cx, |state, cx| {
+                                state.update_split_resize(ev, cx);
                             });
-                        },
-                        move |_, cx| {
-                            state_for_resize_reset.update(cx, |state, cx| {
-                                state.set_split_ratio(SPLIT_RATIO_DEFAULT, cx);
+                            cx.stop_propagation();
+                        });
+                        let state_up = state_for_up;
+                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
+                            if phase != DispatchPhase::Capture
+                                || ev.button != MouseButton::Left
+                                || !state_up.read(cx).is_resizing_split()
+                            {
+                                return;
+                            }
+                            state_up.update(cx, |state, cx| {
+                                state.end_split_resize(cx);
                             });
-                        },
-                    ))
-                },
-            );
+                            cx.stop_propagation();
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0();
+                el.child(capture_layer)
+            });
 
         root.style().refine(&self.style);
         root
@@ -754,7 +791,7 @@ fn render_list_row(
         bottom_pad,
     } = snap;
 
-    let (rendered, allow_edge_pad) = match row {
+    let (rendered, edge_pad) = match row {
         DisplayRow::FileHeader { file_ix } => (
             render_file_header_row(
                 ix,
@@ -768,11 +805,18 @@ fn render_list_row(
                 window,
                 cx,
             ),
-            false,
+            RowEdgePad {
+                top: false,
+                bottom: false,
+            },
         ),
-        DisplayRow::HunkHeader { header, .. } => {
-            (render_hunk_header_row(header, top_pad, cfg, palette), false)
-        }
+        DisplayRow::HunkHeader { header, .. } => (
+            render_hunk_header_row(header, top_pad, cfg, palette),
+            RowEdgePad {
+                top: false,
+                bottom: true,
+            },
+        ),
         DisplayRow::Fold {
             segment_ix,
             start_line_ix,
@@ -792,7 +836,10 @@ fn render_list_row(
                 cfg,
                 palette,
             ),
-            false,
+            RowEdgePad {
+                top: false,
+                bottom: true,
+            },
         ),
         DisplayRow::UnifiedLine {
             segment_ix,
@@ -816,7 +863,10 @@ fn render_list_row(
                     window,
                     cx,
                 ),
-                true,
+                RowEdgePad {
+                    top: true,
+                    bottom: true,
+                },
             )
         }
         DisplayRow::SplitLine {
@@ -843,20 +893,25 @@ fn render_list_row(
                     window,
                     cx,
                 ),
-                true,
+                RowEdgePad {
+                    top: true,
+                    bottom: true,
+                },
             )
         }
     };
 
-    if allow_edge_pad && (top_pad || bottom_pad) {
+    let apply_top = edge_pad.top && top_pad;
+    let apply_bottom = edge_pad.bottom && bottom_pad;
+    if apply_top || apply_bottom {
         return v_flex()
             .w_full()
             .min_w_0()
-            .when(top_pad, |el| {
+            .when(apply_top, |el| {
                 el.child(div().h(px(6.)).w_full().bg(palette.bg))
             })
             .child(rendered)
-            .when(bottom_pad, |el| {
+            .when(apply_bottom, |el| {
                 let pad_h = if cfg.soft_wrap { px(12.) } else { px(16.) };
                 el.child(div().h(pad_h).w_full().bg(palette.bg))
             })
@@ -1768,9 +1823,9 @@ fn render_unified_line_row(
 }
 
 fn split_cell_size<E: Styled>(el: E, side: DiffSide, cfg: &RenderConfig) -> E {
+    let el = el.overflow_hidden();
     if cfg.split_viewport_w > 1.0 && side == DiffSide::Original {
-        let left_w = ((cfg.split_viewport_w - 1.0) * cfg.split_ratio).round();
-        el.w(px(left_w)).flex_shrink_0()
+        el.w(px(cfg.split_left_w)).flex_shrink_0()
     } else if side == DiffSide::Original {
         el.w(relative(cfg.split_ratio)).flex_shrink_0()
     } else {
@@ -1895,17 +1950,13 @@ fn render_split_side_cell(
         split_shift_x,
         palette,
     );
-    let code_slot = if cfg.soft_wrap {
-        code_el
-    } else {
-        div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .child(code_el)
-            .into_any_element()
-    };
+    let code_slot = div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .child(code_el)
+        .into_any_element();
 
     let cell = h_flex()
         .id((row_id_tag, row_ix))
@@ -2036,12 +2087,36 @@ fn render_split_line_row(
     );
 
     let split_row = h_flex()
+        .relative()
         .w_full()
         .min_w_0()
         .items_stretch()
         .child(left_cell)
         .child(div().w(px(1.)).flex_shrink_0().bg(palette.border_subtle))
-        .child(right_cell);
+        .child(right_cell)
+        .when(cfg.split_viewport_w > 1.0, |el| {
+            let state_start = state_entity.clone();
+            let state_reset = state_entity.clone();
+            let viewport_w = cfg.split_viewport_w;
+            let min_ratio = cfg.split_min_ratio;
+            let max_ratio = cfg.split_max_ratio;
+            el.child(vertical_resize_handle(
+                SharedString::from(format!("code-diff-split-resize-{row_ix}")),
+                ResizeHandleAnchor::Left(cfg.split_left_w),
+                cfg.resizing_split,
+                palette,
+                move |start_x, _, cx| {
+                    state_start.update(cx, |state, cx| {
+                        state.begin_split_resize(start_x, viewport_w, min_ratio, max_ratio, cx);
+                    });
+                },
+                move |_, cx| {
+                    state_reset.update(cx, |state, cx| {
+                        state.set_split_ratio(SPLIT_RATIO_DEFAULT, cx);
+                    });
+                },
+            ))
+        });
 
     let mut anns: Vec<SplitAnnotationEntry<'_>> = Vec::new();
     let mut has_original = false;
@@ -2252,9 +2327,13 @@ mod tests {
             doc_b_header_row > 1,
             "doc_a must stay expanded so doc_b hits the spaced pt(8) header branch"
         );
-        let expanded_header_bounds = list_state
-            .bounds_for_item(doc_b_header_row)
-            .expect("expanded doc_b header bounds recorded");
+        assert_eq!(
+            doc_b_header_row, 4,
+            "doc_a has 1 header + 3 unified lines so doc_b header must sit at row 4"
+        );
+        let expanded_header_bounds = visual_cx
+            .debug_bounds("code-diff-file-header-4")
+            .expect("rendered expanded doc_b header bounds");
         let expanded_next_bounds = list_state
             .bounds_for_item(doc_b_header_row + 1)
             .expect("bounds for row after expanded doc_b header");
@@ -2577,6 +2656,397 @@ mod tests {
         assert_eq!(
             labels.tooltip.as_ref(),
             "pkg/old/handler.go -> pkg/new/service.go"
+        );
+    }
+
+    struct SoftWrapProbeView {
+        diff_state: Entity<DiffState>,
+    }
+
+    impl Render for SoftWrapProbeView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                Diff::new(&self.diff_state)
+                    .size_full()
+                    .syntax_highlight(false)
+                    .soft_wrap(true),
+            )
+        }
+    }
+
+    struct AnnotationProbeView {
+        diff_state: Entity<DiffState>,
+        annotations: Vec<DiffAnnotation>,
+        ann_clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for AnnotationProbeView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let clicks = Rc::clone(&self.ann_clicks);
+            div().size_full().child(
+                Diff::new(&self.diff_state)
+                    .size_full()
+                    .syntax_highlight(false)
+                    .annotations(self.annotations.clone())
+                    .render_annotation(move |_, _, _| {
+                        let clicks = Rc::clone(&clicks);
+                        div()
+                            .id("probe-ann-btn")
+                            .debug_selector(|| "probe-ann-btn".to_string())
+                            .w_full()
+                            .h(px(32.))
+                            .on_click(move |_, _, _| {
+                                clicks.set(clicks.get() + 1);
+                            })
+                            .into_any_element()
+                    }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    async fn vertical_scrollbar_keeps_full_height_hint_after_layout_and_resize(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let mut before = String::new();
+        let mut after = String::new();
+        for i in 1..=400 {
+            before.push_str(&format!("let line_{i} = {i};\n"));
+            if i == 1 || i == 400 {
+                after.push_str(&format!("let line_{i} = {};\n", i + 1));
+            } else {
+                after.push_str(&format!("let line_{i} = {i};\n"));
+            }
+        }
+        let doc = DiffDocument::from_snapshots(
+            "src/long.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            &before,
+            &after,
+        );
+        let diff_state_slot: Rc<RefCell<Option<Entity<DiffState>>>> = Rc::new(RefCell::new(None));
+        let slot_for_view = Rc::clone(&diff_state_slot);
+        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
+            let diff_state = cx.new(|cx| {
+                let mut s = DiffState::new(vec![doc], cx);
+                s.set_context_lines(None, cx);
+                s
+            });
+            *slot_for_view.borrow_mut() = Some(diff_state.clone());
+            let probe = cx.new(|_| HoverProbeView { diff_state });
+            Root::new(probe, window, cx)
+        });
+        visual_cx.simulate_resize(size(px(800.), px(400.)));
+        draw_frames(visual_cx, 4);
+
+        let diff_state = diff_state_slot
+            .borrow()
+            .clone()
+            .expect("diff state initialized");
+        let list_state = visual_cx.update(|_, cx| diff_state.read(cx).list_state());
+        let max_initial = list_state.max_offset_for_scrollbar().y;
+        assert!(
+            max_initial > px(6000.),
+            "initial max scrollbar offset must reflect unmeasured rows, got {max_initial:?}"
+        );
+
+        visual_cx.simulate_resize(size(px(640.), px(400.)));
+        draw_frames(visual_cx, 4);
+        let max_after_resize = list_state.max_offset_for_scrollbar().y;
+        assert!(
+            max_after_resize > px(6000.),
+            "max scrollbar offset must keep row hints after width resize, got {max_after_resize:?}"
+        );
+
+        visual_cx.update(|_, cx| {
+            diff_state.update(cx, |s, cx| {
+                s.scroll_to_line_exact(
+                    DiffLinePosition::new("src/long.rs", DiffSide::Modified, 200),
+                    px(0.),
+                    cx,
+                );
+            });
+        });
+        draw_frames(visual_cx, 4);
+        let cur_offset = -list_state.scroll_px_offset_for_scrollbar().y;
+        let max_mid = list_state.max_offset_for_scrollbar().y;
+        let fraction = f32::from(cur_offset) / f32::from(max_mid);
+        assert!(
+            (0.4..0.6).contains(&fraction),
+            "scrolling to line 200 of 400 must sit near 50% of scrollbar (cur={cur_offset:?}, max={max_mid:?}, fraction={fraction:.2})"
+        );
+    }
+
+    #[gpui::test]
+    async fn split_divider_does_not_occlude_file_header_or_annotation_tray(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let doc = DiffDocument::from_snapshots(
+            "src/tray.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            "let a = 1;\n",
+            "let a = 2;\n",
+        );
+        let ann = DiffAnnotation::line(
+            "note-1",
+            DiffLinePosition::new("src/tray.rs", DiffSide::Modified, 1),
+        );
+        let ann_clicks = Rc::new(Cell::new(0usize));
+        let clicks_for_view = Rc::clone(&ann_clicks);
+        let diff_state_slot: Rc<RefCell<Option<Entity<DiffState>>>> = Rc::new(RefCell::new(None));
+        let slot_for_view = Rc::clone(&diff_state_slot);
+        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
+            let diff_state = cx.new(|cx| {
+                let mut s = DiffState::new(vec![doc], cx);
+                s.set_mode(DiffMode::Split, cx);
+                s
+            });
+            *slot_for_view.borrow_mut() = Some(diff_state.clone());
+            let probe = cx.new(|_| AnnotationProbeView {
+                diff_state,
+                annotations: vec![ann],
+                ann_clicks: clicks_for_view,
+            });
+            Root::new(probe, window, cx)
+        });
+        visual_cx.simulate_resize(size(px(800.), px(400.)));
+        draw_frames(visual_cx, 4);
+
+        let diff_state = diff_state_slot
+            .borrow()
+            .clone()
+            .expect("diff state initialized");
+        let left_bounds = visual_cx
+            .debug_bounds("code-diff-split-left-row-1")
+            .expect("left split row bounds");
+        let divider_x = left_bounds.right();
+        let ann_btn_bounds = visual_cx
+            .debug_bounds("probe-ann-btn")
+            .expect("probe-ann-btn bounds");
+        visual_cx.simulate_click(
+            point(divider_x, ann_btn_bounds.center().y),
+            Modifiers::default(),
+        );
+        draw_frames(visual_cx, 2);
+        assert_eq!(
+            ann_clicks.get(),
+            1,
+            "clicking inline annotation tray at divider seam must reach annotation button"
+        );
+        assert!(!visual_cx.update(|_, cx| diff_state.read(cx).is_resizing_split()));
+
+        let hdr_bounds = visual_cx
+            .debug_bounds("code-diff-file-header-0")
+            .expect("file header bounds");
+        visual_cx.simulate_click(point(divider_x, hdr_bounds.center().y), Modifiers::default());
+        draw_frames(visual_cx, 2);
+        let collapsed = visual_cx.update(|_, cx| {
+            diff_state
+                .read(cx)
+                .is_file_collapsed(&SharedString::from("src/tray.rs"))
+        });
+        assert!(
+            collapsed,
+            "clicking file header at divider seam must toggle collapse"
+        );
+    }
+
+    #[gpui::test]
+    async fn split_narrow_viewport_clamps_ratio_and_soft_wrap_tracks_width(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let doc = DiffDocument::from_snapshots(
+            "src/narrow.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            "let before = \"value\";\n",
+            "let after = \"value\";\n",
+        );
+        let diff_state_slot: Rc<RefCell<Option<Entity<DiffState>>>> = Rc::new(RefCell::new(None));
+        let slot_for_view = Rc::clone(&diff_state_slot);
+        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
+            let diff_state = cx.new(|cx| {
+                let mut s = DiffState::new(vec![doc], cx);
+                s.set_mode(DiffMode::Split, cx);
+                s.set_split_ratio(0.2, cx);
+                s
+            });
+            *slot_for_view.borrow_mut() = Some(diff_state.clone());
+            let probe = cx.new(|_| SoftWrapProbeView { diff_state });
+            Root::new(probe, window, cx)
+        });
+        visual_cx.simulate_resize(size(px(320.), px(400.)));
+        draw_frames(visual_cx, 4);
+
+        let diff_state = diff_state_slot
+            .borrow()
+            .clone()
+            .expect("diff state initialized");
+        let left_bounds = visual_cx
+            .debug_bounds("code-diff-split-left-row-1")
+            .expect("narrow left cell bounds");
+        let right_bounds = visual_cx
+            .debug_bounds("code-diff-split-right-row-1")
+            .expect("narrow right cell bounds");
+        let min_pane = split_side_gutter_width(true, DiffChangeIndicator::Bars, false)
+            + SPLIT_MIN_CODE_WIDTH_PX;
+        assert!(
+            f32::from(left_bounds.size.width) >= min_pane - 1.0,
+            "left pane must stay >= {min_pane}px at 320px width, got {:?}",
+            left_bounds.size.width
+        );
+        assert!(
+            f32::from(right_bounds.size.width) >= min_pane - 1.0,
+            "right pane must stay >= {min_pane}px at 320px width, got {:?}",
+            right_bounds.size.width
+        );
+
+        let tracked_w = visual_cx.update(|_, cx| {
+            f32::from(diff_state.read(cx).horizontal_scroll().bounds().size.width)
+        });
+        assert!(
+            (tracked_w - 320.0).abs() <= 2.0,
+            "Split + soft_wrap(true) must track viewport width, got {tracked_w}"
+        );
+    }
+
+    struct FramedProbeView {
+        diff_state: Entity<DiffState>,
+    }
+
+    impl Render for FramedProbeView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                div()
+                    .w(px(500.))
+                    .h(px(300.))
+                    .child(Diff::new(&self.diff_state).size_full().syntax_highlight(false)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    async fn split_drag_continues_outside_diff_root(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let doc = DiffDocument::from_snapshots(
+            "src/drag.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            "let a = 1;\n",
+            "let a = 2;\n",
+        );
+        let diff_state_slot: Rc<RefCell<Option<Entity<DiffState>>>> = Rc::new(RefCell::new(None));
+        let slot_for_view = Rc::clone(&diff_state_slot);
+        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
+            let diff_state = cx.new(|cx| {
+                let mut s = DiffState::new(vec![doc], cx);
+                s.set_mode(DiffMode::Split, cx);
+                s
+            });
+            *slot_for_view.borrow_mut() = Some(diff_state.clone());
+            let probe = cx.new(|_| FramedProbeView { diff_state });
+            Root::new(probe, window, cx)
+        });
+        visual_cx.simulate_resize(size(px(800.), px(500.)));
+        draw_frames(visual_cx, 4);
+
+        let diff_state = diff_state_slot
+            .borrow()
+            .clone()
+            .expect("diff state initialized");
+        let left_bounds = visual_cx
+            .debug_bounds("code-diff-split-left-row-1")
+            .expect("left cell bounds");
+        let seam = point(left_bounds.right(), left_bounds.center().y);
+        visual_cx.simulate_mouse_down(seam, MouseButton::Left, Modifiers::default());
+        draw_frames(visual_cx, 2);
+        // Move outside the 500x300 diff container (y=420) and release.
+        visual_cx.simulate_mouse_move(
+            point(px(350.), px(420.)),
+            Some(MouseButton::Left),
+            Modifiers::default(),
+        );
+        visual_cx.simulate_mouse_up(point(px(350.), px(420.)), MouseButton::Left, Modifiers::default());
+        draw_frames(visual_cx, 2);
+
+        let (ratio, resizing) = visual_cx.update(|_, cx| {
+            let s = diff_state.read(cx);
+            (s.split_ratio(), s.is_resizing_split())
+        });
+        assert!(
+            ratio > 0.6,
+            "drag moving outside diff root must keep updating ratio, got {ratio}"
+        );
+        assert!(!resizing, "mouse release outside diff root must end drag");
+    }
+
+    #[gpui::test]
+    async fn final_fold_row_keeps_bottom_scrollbar_clearance(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let mut before = String::from("changed before\n");
+        let mut after = String::from("changed after\n");
+        for i in 2..=12 {
+            before.push_str(&format!("context {i}\n"));
+            after.push_str(&format!("context {i}\n"));
+        }
+        let doc = DiffDocument::from_snapshots(
+            "src/fold.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            &before,
+            &after,
+        );
+        let diff_state_slot: Rc<RefCell<Option<Entity<DiffState>>>> = Rc::new(RefCell::new(None));
+        let slot_for_view = Rc::clone(&diff_state_slot);
+        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
+            let diff_state = cx.new(|cx| DiffState::new(vec![doc], cx));
+            *slot_for_view.borrow_mut() = Some(diff_state.clone());
+            let probe = cx.new(|_| HoverProbeView { diff_state });
+            Root::new(probe, window, cx)
+        });
+        visual_cx.simulate_resize(size(px(800.), px(400.)));
+        draw_frames(visual_cx, 4);
+
+        let diff_state = diff_state_slot
+            .borrow()
+            .clone()
+            .expect("diff state initialized");
+        let (list_state, fold_row_ix) = visual_cx.update(|_, cx| {
+            let s = diff_state.read(cx);
+            let ix = s
+                .rows()
+                .iter()
+                .position(|r| matches!(r, DisplayRow::Fold { .. }))
+                .expect("trailing fold row");
+            (s.list_state(), ix)
+        });
+        let bounds = list_state
+            .bounds_for_item(fold_row_ix)
+            .expect("fold row bounds");
+        assert!(
+            f32::from(bounds.size.height) >= 42.0,
+            "final fold row must include 16px bottom clearance (26 + 16 = 42), got {:?}",
+            bounds.size.height
         );
     }
 }

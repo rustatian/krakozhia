@@ -3483,6 +3483,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tree-sitter",
+ "unicode-width",
  "url",
 ]
 
