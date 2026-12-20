@@ -2342,4 +2342,18 @@ mod tests {
             "expected sync_review_branch timeout near 600s, got {ms}ms ({timeout_hdr})"
         );
     }
+
+    #[test]
+    fn review_info_from_proto_preserves_updated_at_nanos() {
+        let info = ReviewInfo::from(pb::Review {
+            id: "rev_nanos".to_string(),
+            updated_at: Some(prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 123_456_789,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(info.updated_at, Some(1_700_000_000));
+        assert_eq!(info.updated_at_nanos, 123_456_789);
+    }
 }

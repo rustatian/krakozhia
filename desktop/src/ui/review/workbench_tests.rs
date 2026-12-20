@@ -7750,4 +7750,102 @@ async fn rev7_review_badge_no_shrink_disconnect_scroll_reset_and_hunk_nav_clears
         assert!(v.pending_diff_restore_anchor.is_none());
         assert!(v.pending_diff_scroll_top.is_none());
     });
+
+    // #930: Leaving Changes via set_tab or history restore cancels DiffState.resizing_split.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.set_diff_mode(DiffMode::Split, cx);
+            v.diff_state.update(cx, |s, cx| {
+                s.begin_split_resize(px(400.), 800.0, 0.2, 0.8, cx)
+            });
+            assert!(v.diff_state.read(cx).is_resizing_split());
+            v.set_tab(ReviewTab::Overview, window, cx);
+            assert!(!v.diff_state.read(cx).is_resizing_split());
+            v.set_tab(ReviewTab::Changes, window, cx);
+            v.diff_state.update(cx, |s, cx| {
+                s.begin_split_resize(px(400.), 800.0, 0.2, 0.8, cx)
+            });
+            assert!(v.diff_state.read(cx).is_resizing_split());
+            assert!(v.go_back(window, cx));
+            assert!(!v.diff_state.read(cx).is_resizing_split());
+            v.set_tab(ReviewTab::Changes, window, cx);
+            v.set_diff_mode(DiffMode::Unified, cx);
+        });
+    });
+
+    // #909 / #919: Early anchor restore runs before unrelated held fetch finishes,
+    // and manual scrolling while waiting cancels pending restore.
+    let (held_tx, held_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 103,
+        gate: held_rx,
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            v.file_cache.clear_review("rev_1");
+            v.last_diff_keys.clear();
+            v.diff_state.update(cx, |s, cx| s.set_files(Vec::new(), cx));
+            v.set_focused_mode(false, window, cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "lib.rs loaded while 103 held for #909/#919",
+        || {
+            visual_cx.read_entity(&detail_entity, |v, cx| {
+                v.diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/lib.rs")
+                    && !v.file_load_tasks.is_empty()
+            })
+        },
+    );
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |v, cx| {
+            // Early restore succeeds immediately even while file 103 is still held.
+            let target = DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/lib.rs",
+                    DiffSide::Modified,
+                    1,
+                )),
+                offset_in_item: px(4.),
+            };
+            v.pending_diff_restore_anchor = Some(target.clone());
+            v.sync_tree_and_diff(window, cx);
+            assert!(v.pending_diff_restore_anchor.is_none());
+            assert_eq!(v.diff_state.read(cx).top_visible_anchor(), Some(target));
+
+            // Pending restore for an unloaded file is cancelled if the user scrolls manually.
+            v.pending_diff_restore_anchor = Some(DiffTopAnchor {
+                anchor: DiffRowAnchor::Line(DiffLinePosition::new(
+                    "src/not_yet_loaded.rs",
+                    DiffSide::Modified,
+                    10,
+                )),
+                offset_in_item: px(0.),
+            });
+            v.sync_tree_and_diff(window, cx);
+            assert!(v.pending_diff_restore_anchor.is_some());
+            v.diff_state.update(cx, |s, cx| {
+                s.restore_scroll_top(
+                    gpui::ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(14.),
+                    },
+                    cx,
+                );
+            });
+        });
+    });
+    let _ = held_tx.send(());
+    pump_until(visual_cx, "held 103 finished for #919", || {
+        visual_cx.read_entity(&detail_entity, |v, _| v.file_load_tasks.is_empty())
+    });
+    visual_cx.read_entity(&detail_entity, |v, cx| {
+        assert!(v.pending_diff_restore_anchor.is_none());
+        assert_eq!(v.diff_state.read(cx).scroll_top().offset_in_item, px(14.));
+    });
 }

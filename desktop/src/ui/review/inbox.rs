@@ -283,20 +283,7 @@ fn merge_review_pages(pages: Vec<Vec<ReviewSummary>>) -> Vec<ReviewSummary> {
         }
     }
     if multi_page {
-        merged.sort_by(|a, b| {
-            crate::state::cmp_review_sort_key_desc(
-                crate::state::RecordSortKey {
-                    updated_at: a.review.updated_at,
-                    updated_at_nanos: a.review.updated_at_nanos,
-                    id: &a.review.id,
-                },
-                crate::state::RecordSortKey {
-                    updated_at: b.review.updated_at,
-                    updated_at_nanos: b.review.updated_at_nanos,
-                    id: &b.review.id,
-                },
-            )
-        });
+        merged.sort_by(crate::state::cmp_review_summary_desc);
     }
     merged.truncate(INBOX_FETCH_LIMIT as usize);
     merged

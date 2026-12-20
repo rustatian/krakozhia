@@ -683,11 +683,11 @@ impl DiffState {
         }
     }
 
-    pub(super) fn is_resizing_split(&self) -> bool {
+    pub(crate) fn is_resizing_split(&self) -> bool {
         self.resizing_split.is_some()
     }
 
-    pub(super) fn begin_split_resize(
+    pub(crate) fn begin_split_resize(
         &mut self,
         start_x: Pixels,
         viewport_w: f32,
@@ -725,7 +725,7 @@ impl DiffState {
         }
     }
 
-    pub(super) fn end_split_resize(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn end_split_resize(&mut self, cx: &mut Context<Self>) {
         if self.resizing_split.take().is_some() {
             cx.notify();
         }

@@ -474,10 +474,7 @@ impl ReviewDetailView {
                             let view = view.clone();
                             move |_, cx| {
                                 view.update(cx, |this, cx| {
-                                    this.pending_diff_restore_anchor = None;
-                                    this.pending_diff_scroll_top = None;
-                                    this.pending_scroll_line = None;
-                                    this.pending_scroll_file = None;
+                                    this.clear_pending_diff_scroll_targets();
                                     this.diff_state
                                         .update(cx, |state, cx| state.previous_change(cx));
                                 });
@@ -499,10 +496,7 @@ impl ReviewDetailView {
                             let view = view.clone();
                             move |_, cx| {
                                 view.update(cx, |this, cx| {
-                                    this.pending_diff_restore_anchor = None;
-                                    this.pending_diff_scroll_top = None;
-                                    this.pending_scroll_line = None;
-                                    this.pending_scroll_file = None;
+                                    this.clear_pending_diff_scroll_targets();
                                     this.diff_state
                                         .update(cx, |state, cx| state.next_change(cx));
                                 });
@@ -1358,7 +1352,6 @@ impl ReviewDetailView {
         let entity_gutter = entity.clone();
         let entity_ann = entity.clone();
         let entity_add = entity;
-        let diff_state_gutter = self.diff_state.clone();
 
         let mut diff_el = Diff::new(&self.diff_state)
             .flex_1()
@@ -1485,7 +1478,6 @@ impl ReviewDetailView {
                     };
                     let marker_pos = marker.position().clone();
                     let entity_click = entity_gutter.clone();
-                    let diff_state_click = diff_state_gutter.clone();
                     Button::new(marker.id().clone())
                         .ghost()
                         .xsmall()
@@ -1497,8 +1489,11 @@ impl ReviewDetailView {
                                     this.set_tab(super::detail::ReviewTab::Findings, window, cx);
                                 });
                             } else {
-                                diff_state_click.update(cx, |state, cx| {
-                                    state.scroll_to_line(marker_pos.clone(), cx);
+                                entity_click.update(cx, |this, cx| {
+                                    this.clear_pending_diff_scroll_targets();
+                                    this.diff_state.update(cx, |state, cx| {
+                                        state.scroll_to_line(marker_pos.clone(), cx);
+                                    });
                                 });
                             }
                         })

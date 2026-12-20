@@ -356,11 +356,18 @@ fn cmp_updated_at_desc(a: RecordSortKey<'_>, b: RecordSortKey<'_>) -> std::cmp::
 }
 
 /// Orders reviews by `updated_at DESC, id ASC` (matching `internal/store/reviews.go`).
-pub(crate) fn cmp_review_sort_key_desc(
-    a: RecordSortKey<'_>,
-    b: RecordSortKey<'_>,
-) -> std::cmp::Ordering {
-    cmp_updated_at_desc(a, b).then_with(|| a.id.cmp(b.id))
+pub fn cmp_review_summary_desc(a: &ReviewSummary, b: &ReviewSummary) -> std::cmp::Ordering {
+    let key_a = RecordSortKey {
+        updated_at: a.review.updated_at,
+        updated_at_nanos: a.review.updated_at_nanos,
+        id: &a.review.id,
+    };
+    let key_b = RecordSortKey {
+        updated_at: b.review.updated_at,
+        updated_at_nanos: b.review.updated_at_nanos,
+        id: &b.review.id,
+    };
+    cmp_updated_at_desc(key_a, key_b).then_with(|| key_a.id.cmp(key_b.id))
 }
 
 /// Orders tutorials by `updated_at DESC, id DESC` (matching `internal/store/tutorials.go`).
@@ -372,20 +379,7 @@ pub(crate) fn cmp_tutorial_sort_key_desc(
 }
 
 fn sort_reviews(reviews: &mut [ReviewSummary]) {
-    reviews.sort_by(|a, b| {
-        cmp_review_sort_key_desc(
-            RecordSortKey {
-                updated_at: a.review.updated_at,
-                updated_at_nanos: a.review.updated_at_nanos,
-                id: &a.review.id,
-            },
-            RecordSortKey {
-                updated_at: b.review.updated_at,
-                updated_at_nanos: b.review.updated_at_nanos,
-                id: &b.review.id,
-            },
-        )
-    });
+    reviews.sort_by(cmp_review_summary_desc);
 }
 
 fn sort_learnings(learnings: &mut [WorkspaceLearningItem]) {
@@ -588,20 +582,7 @@ impl WorkspaceState {
         items.sort_by(|a, b| {
             review_attention_tier(b)
                 .cmp(&review_attention_tier(a))
-                .then_with(|| {
-                    cmp_review_sort_key_desc(
-                        RecordSortKey {
-                            updated_at: a.review.updated_at,
-                            updated_at_nanos: a.review.updated_at_nanos,
-                            id: &a.review.id,
-                        },
-                        RecordSortKey {
-                            updated_at: b.review.updated_at,
-                            updated_at_nanos: b.review.updated_at_nanos,
-                            id: &b.review.id,
-                        },
-                    )
-                })
+                .then_with(|| cmp_review_summary_desc(a, b))
         });
         items
     }
@@ -1279,10 +1260,47 @@ mod tests {
                 },
                 ..Default::default()
             },
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_zero".to_string(),
+                    updated_at: Some(0),
+                    updated_at_nanos: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_neg".to_string(),
+                    updated_at: Some(-5),
+                    updated_at_nanos: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ReviewSummary {
+                review: crate::api::ReviewInfo {
+                    id: "rev_none".to_string(),
+                    updated_at: None,
+                    updated_at_nanos: 999,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
         ];
         sort_reviews(&mut reviews);
         let review_ids: Vec<&str> = reviews.iter().map(|r| r.review.id.as_str()).collect();
-        assert_eq!(review_ids, vec!["rev_a_tie", "rev_z_new", "rev_a_old"]);
+        assert_eq!(
+            review_ids,
+            vec![
+                "rev_a_tie",
+                "rev_z_new",
+                "rev_a_old",
+                "rev_zero",
+                "rev_neg",
+                "rev_none"
+            ]
+        );
 
         let mut tutorials = vec![
             WorkspaceTutorialItem {
