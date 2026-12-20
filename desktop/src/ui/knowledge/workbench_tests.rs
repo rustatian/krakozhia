@@ -3409,3 +3409,185 @@ fn rev5_knowledge_scroll_hints_inactive_filter_and_error_scroll(cx: &mut TestApp
         });
     });
 }
+
+#[gpui::test]
+fn rev9_job_target_keyboard_activation_and_offscreen_form_focus(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+    let now_ts = ts(1_797_640_000);
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.resources = (0..40)
+            .map(|idx| pb::Resource {
+                id: format!("res-{idx:02}"),
+                project: "alpha".to_string(),
+                languages: vec!["rust".to_string()],
+                topics: vec!["docs".to_string()],
+                title: format!("Guide {idx}"),
+                url: format!("https://example.com/{idx}"),
+                when_to_read: "Read when testing offscreen form focus.".to_string(),
+                notes: String::new(),
+                source_agent: "agent".to_string(),
+                created_at: Some(now_ts),
+                updated_at: Some(now_ts),
+            })
+            .collect();
+        guard.learnings = (0..40)
+            .map(|idx| pb::Learning {
+                id: format!("learn-{idx:02}"),
+                project: "alpha".to_string(),
+                languages: vec!["rust".to_string()],
+                category: pb::LearningCategory::Engineering as i32,
+                title: format!("Rule {idx}"),
+                content: "Keep focus when scrolled offscreen.".to_string(),
+                evidence: String::new(),
+                status: pb::LearningStatus::Active as i32,
+                source_agent: "agent".to_string(),
+                created_at: Some(now_ts),
+                updated_at: Some(now_ts),
+            })
+            .collect();
+    }
+
+    // #957: Tab reaches job-target-101 and Enter navigates to its document.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Jobs);
+    let jobs = visual_cx.read_entity(&h.shell, |this, _| this.jobs_view.clone());
+    pump_until(visual_cx, "jobs loaded for #957", || {
+        visual_cx.read_entity(&jobs, |v, _| !v.jobs().is_empty())
+    });
+    visual_cx.simulate_resize(gpui::size(px(1200.), px(720.)));
+    draw_frames(visual_cx, 3);
+    assert!(visual_cx.debug_bounds("job-target-101").is_some());
+    let mut navigated = false;
+    let enter = gpui::Keystroke::parse("enter").expect("enter keystroke");
+    for _ in 0..40 {
+        visual_cx.simulate_keystrokes("tab");
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual_cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: enter.clone(),
+        });
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        let route = visual_cx.read_entity(&h.shell, |s, _| s.route().clone());
+        if matches!(route, AppRoute::Document { .. }) {
+            navigated = true;
+            break;
+        }
+        if !matches!(route, AppRoute::Jobs) {
+            navigate_shell(&h.shell, visual_cx, AppRoute::Jobs);
+            draw_frames(visual_cx, 2);
+        }
+    }
+    assert!(
+        navigated,
+        "Tab + Enter in Jobs must activate a job target link"
+    );
+
+    // #960: Focused Resources form input stays reachable by keyboard after scrolling offscreen.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Resources);
+    let resources = visual_cx.read_entity(&h.shell, |this, _| this.resources_view.clone());
+    pump_until(visual_cx, "40 resources loaded for #960", || {
+        visual_cx.read_entity(&resources, |v, _| v.resources().len() == 40)
+    });
+    visual_cx.update(|window, cx| {
+        resources.update(cx, |v, cx| {
+            v.open_create_form(window, cx);
+            gpui::Focusable::focus_handle(v.form_inputs.title.read(cx), cx).focus(window, cx);
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.update(|_, cx| {
+        resources.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 30,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.simulate_keystrokes("x y z");
+    visual_cx.run_until_parked();
+    visual_cx.read_entity(&resources, |v, cx| {
+        assert_eq!(v.form_inputs.title.read(cx).value().as_ref(), "xyz");
+    });
+    visual_cx.update(|_, cx| {
+        resources.update(cx, |v, cx| {
+            v.form_open = false;
+            cx.notify();
+        });
+    });
+
+    // #960: Focused Learnings ActivePanel input stays reachable after scrolling offscreen.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Learnings);
+    let learnings = visual_cx.read_entity(&h.shell, |this, _| this.learnings_view.clone());
+    pump_until(visual_cx, "40 learnings loaded for #960", || {
+        visual_cx.read_entity(&learnings, |v, _| v.learnings().len() == 40)
+    });
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            v.open_create_form(window, cx);
+            gpui::Focusable::focus_handle(v.form_inputs.title.read(cx), cx).focus(window, cx);
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.update(|_, cx| {
+        learnings.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 30,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.simulate_keystrokes("a b c");
+    visual_cx.run_until_parked();
+    visual_cx.read_entity(&learnings, |v, cx| {
+        assert_eq!(v.form_inputs.title.read(cx).value().as_ref(), "abc");
+    });
+
+    // #960: Focused Learnings inline tail scope editor input stays reachable offscreen.
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            v.panel = ActiveLearningPanel::None;
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            let first = v.learnings()[0].clone();
+            v.open_scope_editor(&first, window, cx);
+            v.scope_langs_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.update(|window, cx| {
+        learnings.update(cx, |v, cx| {
+            gpui::Focusable::focus_handle(v.scope_langs_input.read(cx), cx).focus(window, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        learnings.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 30,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 3);
+    visual_cx.simulate_keystrokes("g o");
+    visual_cx.run_until_parked();
+    visual_cx.read_entity(&learnings, |v, cx| {
+        assert_eq!(v.scope_langs_input.read(cx).value().as_ref(), "go");
+    });
+}

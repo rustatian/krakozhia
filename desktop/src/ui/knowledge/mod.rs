@@ -24,8 +24,8 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, IntoElement as _, ListOffset, ListState, ParentElement as _, Pixels,
-    SharedString, Styled as _, Window, div, px,
+    Anchor, AnyElement, App, FocusHandle, IntoElement as _, ListOffset, ListState,
+    ParentElement as _, Pixels, SharedString, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Sizable as _, h_flex, v_flex};
@@ -360,10 +360,16 @@ pub(crate) type ProjectScopeSelect = Rc<dyn Fn(ProjectScopeFilter, &mut Window, 
 pub(crate) type LanguageScopeSelect = Rc<dyn Fn(LanguageScopeFilter, &mut Window, &mut App)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct VirtualizedTailItem {
+    id: String,
+    focus_handle: Option<FocusHandle>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum VirtualizedTailState {
     Unseeded,
     Empty,
-    Items(Vec<String>),
+    Items(Vec<VirtualizedTailItem>),
 }
 
 impl VirtualizedTailState {
@@ -371,7 +377,7 @@ impl VirtualizedTailState {
         match self {
             Self::Unseeded => 0,
             Self::Empty => 1,
-            Self::Items(ids) => ids.len(),
+            Self::Items(items) => items.len(),
         }
     }
 }
@@ -385,8 +391,10 @@ struct AnchoredTailOffset {
 /// Inputs for one `VirtualizedListSync::sync` reconciliation pass.
 pub(crate) struct VirtualizedListSyncRequest<'a, P, T> {
     pub(crate) next_prefix: Vec<P>,
+    pub(crate) next_prefix_handles: Vec<Option<FocusHandle>>,
     pub(crate) next_tail: &'a [T],
     pub(crate) id_of: fn(&T) -> &str,
+    pub(crate) tail_focus_handles: Vec<Option<FocusHandle>>,
     pub(crate) connected: bool,
     pub(crate) force_scroll_top: bool,
     pub(crate) should_scroll_top: fn(&[P], &[P]) -> bool,
@@ -395,6 +403,7 @@ pub(crate) struct VirtualizedListSyncRequest<'a, P, T> {
 /// Tracks virtualized `ListState` prefix and tail rows with minimal ID-based splicing.
 pub(crate) struct VirtualizedListSync<P> {
     pub(crate) prefix_rows: Vec<P>,
+    prefix_focus_handles: Vec<Option<FocusHandle>>,
     tail: VirtualizedTailState,
     row_height_hint: Pixels,
     hinted_width: Option<Pixels>,
@@ -404,6 +413,7 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
     pub(crate) fn new(row_height_hint: Pixels) -> Self {
         Self {
             prefix_rows: Vec::new(),
+            prefix_focus_handles: Vec::new(),
             tail: VirtualizedTailState::Unseeded,
             row_height_hint,
             hinted_width: None,
@@ -438,12 +448,18 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
     ) -> bool {
         let VirtualizedListSyncRequest {
             next_prefix,
+            next_prefix_handles,
             next_tail,
             id_of,
+            tail_focus_handles,
             connected,
             force_scroll_top,
             should_scroll_top,
         } = req;
+        let next_prefix_len = next_prefix.len();
+        let next_prefix_handles: Vec<Option<FocusHandle>> = (0..next_prefix_len)
+            .map(|ix| next_prefix_handles.get(ix).cloned().flatten())
+            .collect();
         let is_empty_tail = !connected || next_tail.is_empty();
         let scroll_to_top = force_scroll_top || should_scroll_top(&self.prefix_rows, &next_prefix);
         let old_prefix_len = self.prefix_rows.len();
@@ -453,11 +469,11 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
             None
         };
         let anchored_tail = before_top.and_then(|top| {
-            let VirtualizedTailState::Items(old_ids) = &self.tail else {
+            let VirtualizedTailState::Items(old_items) = &self.tail else {
                 return None;
             };
             let old_tail_ix = top.item_ix.checked_sub(old_prefix_len)?;
-            if old_tail_ix >= old_ids.len() {
+            if old_tail_ix >= old_items.len() {
                 return None;
             }
             Some(AnchoredTailOffset {
@@ -467,47 +483,74 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
         });
 
         let mut changed = false;
-        if next_prefix != self.prefix_rows {
-            list_state.splice(0..self.prefix_rows.len(), next_prefix.len());
+        if next_prefix != self.prefix_rows || next_prefix_handles != self.prefix_focus_handles {
+            list_state.splice_focusable(
+                0..self.prefix_rows.len(),
+                next_prefix_handles.iter().cloned(),
+            );
             self.prefix_rows = next_prefix;
+            self.prefix_focus_handles = next_prefix_handles;
             changed = true;
         }
 
         let prefix_len = self.prefix_rows.len();
+        let build_next_items = || -> Vec<VirtualizedTailItem> {
+            next_tail
+                .iter()
+                .enumerate()
+                .map(|(ix, item)| VirtualizedTailItem {
+                    id: id_of(item).to_string(),
+                    focus_handle: tail_focus_handles.get(ix).cloned().flatten(),
+                })
+                .collect()
+        };
         match (&self.tail, is_empty_tail) {
-            (VirtualizedTailState::Items(old_ids), false) => {
-                let ids_match = old_ids.len() == next_tail.len()
-                    && old_ids
-                        .iter()
-                        .zip(next_tail.iter())
-                        .all(|(old_id, item)| old_id == id_of(item));
-                if !ids_match {
-                    let old_len = old_ids.len();
+            (VirtualizedTailState::Items(old_items), false) => {
+                let items_match = old_items.len() == next_tail.len()
+                    && old_items.iter().enumerate().all(|(ix, old)| {
+                        old.id == id_of(&next_tail[ix])
+                            && old.focus_handle.as_ref()
+                                == tail_focus_handles.get(ix).and_then(Option::as_ref)
+                    });
+                if !items_match {
+                    let old_len = old_items.len();
                     let new_len = next_tail.len();
                     let mut common_prefix = 0usize;
                     while common_prefix < old_len
                         && common_prefix < new_len
-                        && old_ids[common_prefix] == id_of(&next_tail[common_prefix])
+                        && old_items[common_prefix].id == id_of(&next_tail[common_prefix])
+                        && old_items[common_prefix].focus_handle.as_ref()
+                            == tail_focus_handles
+                                .get(common_prefix)
+                                .and_then(Option::as_ref)
                     {
                         common_prefix += 1;
                     }
                     let mut common_suffix = 0usize;
                     while common_suffix < old_len - common_prefix
                         && common_suffix < new_len - common_prefix
-                        && old_ids[old_len - 1 - common_suffix]
+                        && old_items[old_len - 1 - common_suffix].id
                             == id_of(&next_tail[new_len - 1 - common_suffix])
+                        && old_items[old_len - 1 - common_suffix].focus_handle.as_ref()
+                            == tail_focus_handles
+                                .get(new_len - 1 - common_suffix)
+                                .and_then(Option::as_ref)
                     {
                         common_suffix += 1;
                     }
                     let splice_start = prefix_len + common_prefix;
                     let splice_end = prefix_len + old_len - common_suffix;
-                    let new_count = new_len - common_prefix - common_suffix;
-                    list_state.splice(splice_start..splice_end, new_count);
+                    let new_items = build_next_items();
+                    let new_slice = &new_items[common_prefix..new_len - common_suffix];
+                    list_state.splice_focusable(
+                        splice_start..splice_end,
+                        new_slice.iter().map(|item| item.focus_handle.clone()),
+                    );
                     if let Some(anchor) = anchored_tail
                         && anchor.old_tail_ix >= common_prefix
                         && anchor.old_tail_ix < old_len - common_suffix
                     {
-                        let anchor_id = old_ids[anchor.old_tail_ix].as_str();
+                        let anchor_id = old_items[anchor.old_tail_ix].id.as_str();
                         if let Some(new_tail_ix) =
                             next_tail.iter().position(|item| id_of(item) == anchor_id)
                         {
@@ -517,29 +560,25 @@ impl<P: PartialEq + Clone> VirtualizedListSync<P> {
                             });
                         }
                     }
-                    let next_tail_ids = next_tail
-                        .iter()
-                        .map(|item| id_of(item).to_string())
-                        .collect();
-                    self.tail = VirtualizedTailState::Items(next_tail_ids);
+                    self.tail = VirtualizedTailState::Items(new_items);
                     changed = true;
                 }
             }
             (VirtualizedTailState::Empty, true) => {}
             (old, true) => {
                 let old_len = old.len();
-                list_state.splice(prefix_len..prefix_len + old_len, 1);
+                list_state.splice_focusable(prefix_len..prefix_len + old_len, [None]);
                 self.tail = VirtualizedTailState::Empty;
                 changed = true;
             }
             (old, false) => {
                 let old_len = old.len();
-                let next_tail_ids = next_tail
-                    .iter()
-                    .map(|item| id_of(item).to_string())
-                    .collect();
-                list_state.splice(prefix_len..prefix_len + old_len, next_tail.len());
-                self.tail = VirtualizedTailState::Items(next_tail_ids);
+                let new_items = build_next_items();
+                list_state.splice_focusable(
+                    prefix_len..prefix_len + old_len,
+                    new_items.iter().map(|item| item.focus_handle.clone()),
+                );
+                self.tail = VirtualizedTailState::Items(new_items);
                 changed = true;
             }
         }
@@ -1196,8 +1235,10 @@ mod tests {
             &mut list_state,
             VirtualizedListSyncRequest {
                 next_prefix: vec![],
+                next_prefix_handles: vec![],
                 next_tail: &ids_5,
                 id_of: |id: &&str| *id,
+                tail_focus_handles: vec![],
                 connected: true,
                 force_scroll_top: false,
                 should_scroll_top: |prev: &[&str], next: &[&str]| {
@@ -1217,8 +1258,10 @@ mod tests {
             &mut list_state,
             VirtualizedListSyncRequest {
                 next_prefix: vec![],
+                next_prefix_handles: vec![],
                 next_tail: &ids_4,
                 id_of: |id: &&str| *id,
+                tail_focus_handles: vec![],
                 connected: true,
                 force_scroll_top: false,
                 should_scroll_top: |prev: &[&str], next: &[&str]| {
@@ -1239,8 +1282,10 @@ mod tests {
             &mut list_state,
             VirtualizedListSyncRequest {
                 next_prefix: vec![],
+                next_prefix_handles: vec![],
                 next_tail: &ids_moved,
                 id_of: |id: &&str| *id,
+                tail_focus_handles: vec![],
                 connected: true,
                 force_scroll_top: false,
                 should_scroll_top: |_, _| false,
@@ -1254,8 +1299,10 @@ mod tests {
             &mut list_state,
             VirtualizedListSyncRequest {
                 next_prefix: vec![],
+                next_prefix_handles: vec![],
                 next_tail: &ids_moved,
                 id_of: |id: &&str| *id,
+                tail_focus_handles: vec![],
                 connected: true,
                 force_scroll_top: true,
                 should_scroll_top: |_, _| false,
@@ -1273,8 +1320,10 @@ mod tests {
             &mut list_state,
             VirtualizedListSyncRequest {
                 next_prefix: vec!["error"],
+                next_prefix_handles: vec![],
                 next_tail: &ids_moved,
                 id_of: |id: &&str| *id,
+                tail_focus_handles: vec![],
                 connected: true,
                 force_scroll_top: false,
                 should_scroll_top: |prev: &[&str], next: &[&str]| {
@@ -1315,8 +1364,10 @@ mod tests {
                 &mut list_state,
                 VirtualizedListSyncRequest {
                     next_prefix: vec![],
+                    next_prefix_handles: vec![],
                     next_tail: &initial_ids,
                     id_of: |id: &&str| *id,
+                    tail_focus_handles: vec![],
                     connected: true,
                     force_scroll_top: false,
                     should_scroll_top: |_, _| false,
@@ -1334,8 +1385,10 @@ mod tests {
                 &mut h.list_state,
                 VirtualizedListSyncRequest {
                     next_prefix: vec![],
+                    next_prefix_handles: vec![],
                     next_tail: &ids,
                     id_of: |id: &&str| *id,
+                    tail_focus_handles: vec![],
                     connected: true,
                     force_scroll_top: false,
                     should_scroll_top: |_, _| false,

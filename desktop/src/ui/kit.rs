@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -680,10 +680,30 @@ struct SelectOptionKey {
     detail: Option<SharedString>,
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct OptionIdentityKey<'a> {
+    label: &'a str,
+    detail: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PopoverActiveItem {
+    Option { row_ix: usize, key: SelectOptionKey },
+    AddCustom,
+}
+
+impl PopoverActiveItem {
+    fn option_row_ix(&self) -> Option<usize> {
+        match *self {
+            Self::Option { row_ix, .. } => Some(row_ix),
+            Self::AddCustom => None,
+        }
+    }
+}
+
 struct SelectMenuRuntimeState {
     needs_focus: bool,
-    active_ix: Option<usize>,
-    active_key: Option<SelectOptionKey>,
+    active_item: Option<PopoverActiveItem>,
     pending_scroll_ix: Option<usize>,
     last_query: String,
     search: Option<Entity<InputState>>,
@@ -834,8 +854,7 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                             move |this: &mut SelectMenuRuntimeState, pop, window, cx| {
                                 if !pop.read(cx).is_open() {
                                     this.needs_focus = true;
-                                    this.active_ix = None;
-                                    this.active_key = None;
+                                    this.active_item = None;
                                     this.pending_scroll_ix = None;
                                     this.last_query.clear();
                                     scroll_obs.read(cx).set_offset(point(px(0.), px(0.)));
@@ -851,8 +870,7 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                         );
                         SelectMenuRuntimeState {
                             needs_focus: true,
-                            active_ix: None,
-                            active_key: None,
+                            active_item: None,
                             pending_scroll_ix: None,
                             last_query: String::new(),
                             search: initial_search,
@@ -869,7 +887,8 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                     .search
                     .as_ref()
                     .map(Entity::entity_id);
-                if prev_search_id != Some(latest_search.entity_id()) {
+                let latest_id = latest_search.entity_id();
+                if prev_search_id != Some(latest_id) {
                     let should_focus = prev_search_id.is_none()
                         && !runtime_state.read(cx).needs_focus
                         && focus_handle.contains_focused(window, cx);
@@ -879,11 +898,45 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                     });
                     if should_focus {
                         let focus_target = latest_search.focus_handle(cx);
+                        let popover_for_focus = popover_entity.clone();
+                        let runtime_for_focus = runtime_state.clone();
                         window.defer(cx, move |window, cx| {
-                            focus_target.focus(window, cx);
+                            if popover_for_focus.read(cx).is_open()
+                                && runtime_for_focus
+                                    .read(cx)
+                                    .search
+                                    .as_ref()
+                                    .map(Entity::entity_id)
+                                    == Some(latest_id)
+                            {
+                                focus_target.focus(window, cx);
+                            }
                         });
                     }
                 }
+            } else if let Some(prev_search) = runtime_state.read(cx).search.clone() {
+                let should_focus = !runtime_state.read(cx).needs_focus
+                    && (prev_search.focus_handle(cx).contains_focused(window, cx)
+                        || focus_handle.contains_focused(window, cx));
+                runtime_state.update(cx, |state, _| {
+                    state.search = None;
+                });
+                let popover_for_focus = popover_entity.clone();
+                let runtime_for_focus = runtime_state.clone();
+                let focus_target = focus_handle.clone();
+                window.defer(cx, move |window, cx| {
+                    prev_search.update(cx, |state, cx| {
+                        if !state.value().is_empty() {
+                            state.set_value("", window, cx);
+                        }
+                    });
+                    if should_focus
+                        && popover_for_focus.read(cx).is_open()
+                        && runtime_for_focus.read(cx).search.is_none()
+                    {
+                        focus_target.focus(window, cx);
+                    }
+                });
             }
             let scroll_handle = scroll_state.read(cx).clone();
             let raw_trimmed = search_state
@@ -891,6 +944,9 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                 .map(|s| s.read(cx).value().trim().to_string())
                 .unwrap_or_default();
             let query = raw_trimmed.to_lowercase();
+            let show_add = on_submit_query.is_some()
+                && !raw_trimmed.is_empty()
+                && !options.iter().any(|opt| opt.label.as_ref() == raw_trimmed);
 
             let filtered_indices: Rc<Vec<usize>> = Rc::new(
                 options
@@ -909,13 +965,16 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                     .map(|(orig_idx, _)| orig_idx)
                     .collect(),
             );
-            let option_key_at = |row_pos: usize| {
+            let option_item_at = |row_pos: usize| {
                 filtered_indices
                     .get(row_pos)
                     .and_then(|&orig_idx| options.get(orig_idx))
-                    .map(|opt| SelectOptionKey {
-                        label: opt.label.clone(),
-                        detail: opt.detail.clone(),
+                    .map(|opt| PopoverActiveItem::Option {
+                        row_ix: row_pos,
+                        key: SelectOptionKey {
+                            label: opt.label.clone(),
+                            detail: opt.detail.clone(),
+                        },
                     })
             };
             let first_selected_ix = initial_select_first_checked
@@ -925,71 +984,107 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                         .position(|&orig_idx| options[orig_idx].selected)
                 })
                 .flatten();
-            let mut active_ix = runtime_state.read(cx).active_ix;
-            let active_key = runtime_state.read(cx).active_key.clone();
+            let mut active_item = runtime_state.read(cx).active_item.clone();
             let needs_focus = runtime_state.read(cx).needs_focus;
             let query_changed = runtime_state.read(cx).last_query != query;
 
             if needs_focus {
-                let initial_ix =
-                    first_selected_ix.or_else(|| (!filtered_indices.is_empty()).then_some(0));
-                let initial_key = initial_ix.and_then(option_key_at);
+                let initial_item = first_selected_ix
+                    .or_else(|| (!filtered_indices.is_empty()).then_some(0))
+                    .and_then(option_item_at);
+                let initial_scroll = initial_item
+                    .as_ref()
+                    .and_then(PopoverActiveItem::option_row_ix);
                 runtime_state.update(cx, |state, _| {
                     state.needs_focus = false;
-                    state.active_ix = initial_ix;
-                    state.active_key = initial_key;
-                    state.pending_scroll_ix = initial_ix;
+                    state.active_item = initial_item.clone();
+                    state.pending_scroll_ix = initial_scroll;
                     state.last_query = query.clone();
                 });
-                active_ix = initial_ix;
+                active_item = initial_item;
                 let focus_target = search_state
                     .as_ref()
                     .map(|s| s.focus_handle(cx))
                     .unwrap_or_else(|| focus_handle.clone());
+                let popover_for_focus = popover_entity.clone();
                 window.defer(cx, move |window, cx| {
-                    focus_target.focus(window, cx);
+                    if popover_for_focus.read(cx).is_open() {
+                        focus_target.focus(window, cx);
+                    }
                 });
             } else if query_changed {
-                let next_ix = (!filtered_indices.is_empty()).then_some(0);
-                let next_key = next_ix.and_then(option_key_at);
+                let next_item = (!filtered_indices.is_empty())
+                    .then_some(0)
+                    .and_then(option_item_at);
                 runtime_state.update(cx, |state, _| {
-                    state.active_ix = next_ix;
-                    state.active_key = next_key;
+                    state.active_item = next_item.clone();
                     state.pending_scroll_ix = None;
                     state.last_query = query.clone();
                 });
-                active_ix = next_ix;
+                active_item = next_item;
                 scroll_handle.set_offset(point(px(0.), px(0.)));
             } else {
-                let matched_by_key = active_key.as_ref().and_then(|key| {
-                    filtered_indices.iter().position(|&orig_idx| {
-                        let opt = &options[orig_idx];
-                        opt.label == key.label && opt.detail == key.detail
-                    })
-                });
-                let resolved_ix = matched_by_key
-                    .or_else(|| {
-                        active_ix.and_then(|ix| {
-                            filtered_indices
-                                .len()
-                                .checked_sub(1)
-                                .map(|last| ix.min(last))
-                        })
-                    })
-                    .or_else(|| (!filtered_indices.is_empty()).then_some(0));
-                let resolved_key = resolved_ix.and_then(option_key_at);
-                if resolved_ix != active_ix || resolved_key != active_key {
-                    let reveal_ix = (resolved_ix != active_ix).then_some(resolved_ix).flatten();
+                let resolved_item = match &active_item {
+                    Some(PopoverActiveItem::AddCustom) if show_add => {
+                        Some(PopoverActiveItem::AddCustom)
+                    }
+                    Some(PopoverActiveItem::Option { row_ix, key }) => {
+                        let matched_by_key = filtered_indices.iter().position(|&orig_idx| {
+                            let opt = &options[orig_idx];
+                            opt.label == key.label && opt.detail == key.detail
+                        });
+                        matched_by_key
+                            .or_else(|| {
+                                filtered_indices
+                                    .len()
+                                    .checked_sub(1)
+                                    .map(|last| (*row_ix).min(last))
+                            })
+                            .and_then(option_item_at)
+                    }
+                    _ => (!filtered_indices.is_empty())
+                        .then_some(0)
+                        .and_then(option_item_at),
+                };
+                if resolved_item != active_item {
+                    let prev_ix = active_item
+                        .as_ref()
+                        .and_then(PopoverActiveItem::option_row_ix);
+                    let next_ix = resolved_item
+                        .as_ref()
+                        .and_then(PopoverActiveItem::option_row_ix);
+                    let reveal_ix = (next_ix != prev_ix).then_some(next_ix).flatten();
                     runtime_state.update(cx, |state, _| {
-                        state.active_ix = resolved_ix;
-                        state.active_key = resolved_key;
+                        state.active_item = resolved_item.clone();
                         state.pending_scroll_ix = reveal_ix;
                     });
-                    active_ix = resolved_ix;
+                    active_item = resolved_item;
                 }
             }
+            let active_ix = active_item
+                .as_ref()
+                .and_then(PopoverActiveItem::option_row_ix);
+            let is_add_active = matches!(active_item, Some(PopoverActiveItem::AddCustom))
+                || (filtered_indices.is_empty() && show_add);
             let pending_scroll_ix = runtime_state.read(cx).pending_scroll_ix;
             let needs_scroll = filtered_indices.len() > DEFAULT_SELECT_SEARCH_THRESHOLD;
+
+            let mut occurrences: HashMap<OptionIdentityKey<'_>, usize> =
+                HashMap::with_capacity(options.len());
+            let option_occurrences: Vec<usize> = options
+                .iter()
+                .map(|opt| {
+                    let slot = occurrences
+                        .entry(OptionIdentityKey {
+                            label: opt.label.as_ref(),
+                            detail: opt.detail.as_deref(),
+                        })
+                        .or_insert(0);
+                    let occ = *slot;
+                    *slot += 1;
+                    occ
+                })
+                .collect();
 
             let mut list_rows = v_flex()
                 .w_full()
@@ -1012,7 +1107,16 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                     let opt = &options[orig_idx];
                     let selected = opt.selected;
                     let is_active = active_ix == Some(row_pos);
-                    let row_id = match *row_id_mode {
+                    let detail_str = opt.detail.as_deref().unwrap_or("");
+                    let occurrence = option_occurrences[orig_idx];
+                    let row_elem_id = SharedString::from(format!(
+                        "{row_id_prefix}-key-{}:{}-{}:{}-{occurrence}",
+                        opt.label.len(),
+                        opt.label,
+                        detail_str.len(),
+                        detail_str
+                    ));
+                    let row_debug_id = match *row_id_mode {
                         PopoverRowIdMode::ByIndex => {
                             SharedString::from(format!("{row_id_prefix}-opt-{orig_idx}"))
                         }
@@ -1020,13 +1124,12 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                             SharedString::from(format!("{row_id_prefix}-opt-{}", opt.label))
                         }
                     };
-                    let row_debug_id = row_id.clone();
                     let row_popover = popover_entity.clone();
                     let row_search = search_state.clone();
                     let row_on_select = Rc::clone(&on_select);
                     list_rows = list_rows.child(
                         div()
-                            .id(row_id)
+                            .id(row_elem_id)
                             .debug_selector(move || row_debug_id.to_string())
                             .w_full()
                             .min_w_0()
@@ -1107,9 +1210,6 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                 }
             }
 
-            let show_add = on_submit_query.is_some()
-                && !raw_trimmed.is_empty()
-                && !options.iter().any(|opt| opt.label.as_ref() == raw_trimmed);
             let list_id_prefix = row_id_prefix.clone();
             let search_debug_prefix = row_id_prefix.clone();
             let footer_debug_prefix = row_id_prefix.clone();
@@ -1137,21 +1237,43 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                         "down" => {
                             if !key_filtered.is_empty() {
                                 let len = key_filtered.len();
-                                let next_ix = key_runtime
-                                    .read(cx)
-                                    .active_ix
-                                    .map_or(0, |ix| (ix + 1) % len);
-                                let opt = &key_options[key_filtered[next_ix]];
-                                let next_key = SelectOptionKey {
-                                    label: opt.label.clone(),
-                                    detail: opt.detail.clone(),
+                                let cur = key_runtime.read(cx).active_item.clone();
+                                let next_item = match cur {
+                                    Some(PopoverActiveItem::Option { row_ix, .. })
+                                        if row_ix + 1 < len =>
+                                    {
+                                        let next_ix = row_ix + 1;
+                                        let opt = &key_options[key_filtered[next_ix]];
+                                        PopoverActiveItem::Option {
+                                            row_ix: next_ix,
+                                            key: SelectOptionKey {
+                                                label: opt.label.clone(),
+                                                detail: opt.detail.clone(),
+                                            },
+                                        }
+                                    }
+                                    Some(PopoverActiveItem::Option { .. }) if show_add => {
+                                        PopoverActiveItem::AddCustom
+                                    }
+                                    _ => {
+                                        let opt = &key_options[key_filtered[0]];
+                                        PopoverActiveItem::Option {
+                                            row_ix: 0,
+                                            key: SelectOptionKey {
+                                                label: opt.label.clone(),
+                                                detail: opt.detail.clone(),
+                                            },
+                                        }
+                                    }
                                 };
+                                let scroll_ix = next_item.option_row_ix();
                                 key_runtime.update(cx, |state, _| {
-                                    state.active_ix = Some(next_ix);
-                                    state.active_key = Some(next_key);
+                                    state.active_item = Some(next_item);
                                     state.pending_scroll_ix = None;
                                 });
-                                scroll_select_menu_row_into_view(&key_scroll, next_ix);
+                                if let Some(ix) = scroll_ix {
+                                    scroll_select_menu_row_into_view(&key_scroll, ix);
+                                }
                                 window.refresh();
                             }
                             cx.stop_propagation();
@@ -1159,31 +1281,76 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                         "up" => {
                             if !key_filtered.is_empty() {
                                 let len = key_filtered.len();
-                                let next_ix = key_runtime
-                                    .read(cx)
-                                    .active_ix
-                                    .map_or(len - 1, |ix| if ix == 0 { len - 1 } else { ix - 1 });
-                                let opt = &key_options[key_filtered[next_ix]];
-                                let next_key = SelectOptionKey {
-                                    label: opt.label.clone(),
-                                    detail: opt.detail.clone(),
+                                let cur = key_runtime.read(cx).active_item.clone();
+                                let next_item = match cur {
+                                    Some(PopoverActiveItem::Option { row_ix: 0, .. })
+                                        if show_add =>
+                                    {
+                                        PopoverActiveItem::AddCustom
+                                    }
+                                    Some(PopoverActiveItem::Option { row_ix: 0, .. })
+                                    | Some(PopoverActiveItem::AddCustom) => {
+                                        let next_ix = len - 1;
+                                        let opt = &key_options[key_filtered[next_ix]];
+                                        PopoverActiveItem::Option {
+                                            row_ix: next_ix,
+                                            key: SelectOptionKey {
+                                                label: opt.label.clone(),
+                                                detail: opt.detail.clone(),
+                                            },
+                                        }
+                                    }
+                                    Some(PopoverActiveItem::Option { row_ix, .. }) => {
+                                        let next_ix = row_ix - 1;
+                                        let opt = &key_options[key_filtered[next_ix]];
+                                        PopoverActiveItem::Option {
+                                            row_ix: next_ix,
+                                            key: SelectOptionKey {
+                                                label: opt.label.clone(),
+                                                detail: opt.detail.clone(),
+                                            },
+                                        }
+                                    }
+                                    None if show_add => PopoverActiveItem::AddCustom,
+                                    None => {
+                                        let next_ix = len - 1;
+                                        let opt = &key_options[key_filtered[next_ix]];
+                                        PopoverActiveItem::Option {
+                                            row_ix: next_ix,
+                                            key: SelectOptionKey {
+                                                label: opt.label.clone(),
+                                                detail: opt.detail.clone(),
+                                            },
+                                        }
+                                    }
                                 };
+                                let scroll_ix = next_item.option_row_ix();
                                 key_runtime.update(cx, |state, _| {
-                                    state.active_ix = Some(next_ix);
-                                    state.active_key = Some(next_key);
+                                    state.active_item = Some(next_item);
                                     state.pending_scroll_ix = None;
                                 });
-                                scroll_select_menu_row_into_view(&key_scroll, next_ix);
+                                if let Some(ix) = scroll_ix {
+                                    scroll_select_menu_row_into_view(&key_scroll, ix);
+                                }
                                 window.refresh();
                             }
                             cx.stop_propagation();
                         }
                         "enter" => {
-                            let target = key_runtime
-                                .read(cx)
-                                .active_ix
-                                .and_then(|ix| key_filtered.get(ix).copied());
-                            if let Some(orig_idx) = target {
+                            let cur = key_runtime.read(cx).active_item.clone();
+                            let submit_custom = matches!(cur, Some(PopoverActiveItem::AddCustom))
+                                || (cur.is_none() && show_add);
+                            if submit_custom && let Some(on_submit) = &key_on_submit {
+                                if let Some(search) = &key_search {
+                                    search.update(cx, |state, cx| {
+                                        state.set_value("", window, cx);
+                                    });
+                                    search.focus_handle(cx).focus(window, cx);
+                                }
+                                on_submit(key_raw_trimmed.clone(), window, cx);
+                            } else if let Some(PopoverActiveItem::Option { row_ix, .. }) = cur
+                                && let Some(&orig_idx) = key_filtered.get(row_ix)
+                            {
                                 if dismiss_on_select {
                                     dismiss_select_menu(
                                         &key_popover,
@@ -1196,14 +1363,6 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                                 if !dismiss_on_select && let Some(search) = &key_search {
                                     search.focus_handle(cx).focus(window, cx);
                                 }
-                            } else if show_add && let Some(on_submit) = &key_on_submit {
-                                if let Some(search) = &key_search {
-                                    search.update(cx, |state, cx| {
-                                        state.set_value("", window, cx);
-                                    });
-                                    search.focus_handle(cx).focus(window, cx);
-                                }
-                                on_submit(key_raw_trimmed.clone(), window, cx);
                             }
                             cx.stop_propagation();
                         }
@@ -1294,6 +1453,7 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                             .text_size(px(Metrics::TYPE_DESC))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent)
+                            .when(is_add_active, |el| el.bg(palette.surface_3))
                             .hover(move |s| s.bg(palette.hover))
                             .on_click(move |_, window, cx| {
                                 if let Some(search) = &footer_search {
@@ -3608,6 +3768,202 @@ mod tests {
         assert!(
             visual_cx.debug_bounds("reused-copy-state-copy").is_some(),
             "second reset timer must clear copied indicator after 2s"
+        );
+    }
+
+    #[gpui::test]
+    async fn searchable_popover_shrink_preserves_focus_and_live_insert_keeps_mouse_press_target(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            AppContext as _, Context, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+            PlatformInput, Render, VisualTestContext,
+        };
+        use gpui_component::{Root, ThemeMode};
+
+        struct MenuHarness {
+            items: Vec<&'static str>,
+            picked: std::rc::Rc<std::cell::RefCell<Option<&'static str>>>,
+        }
+        impl Render for MenuHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                let picked = std::rc::Rc::clone(&self.picked);
+                let items = self.items.clone();
+                let options = items
+                    .iter()
+                    .map(|&label| SelectMenuOption::new(label, false))
+                    .collect();
+                div().size_full().child(select_menu(
+                    SelectMenuSpec {
+                        trigger: DropdownButtonSpec {
+                            id: "shrink-menu".into(),
+                            label: "Pick".into(),
+                            icon: None,
+                            size: ActionSize::Standard,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        options,
+                        anchor: Anchor::TopLeft,
+                        min_width: 140.0,
+                        max_width: 280.0,
+                        searchable_threshold: DEFAULT_SELECT_SEARCH_THRESHOLD,
+                        search_placeholder: None,
+                    },
+                    move |ix, _, _| {
+                        *picked.borrow_mut() = Some(items[ix]);
+                    },
+                ))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let picked = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<MenuHarness>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_copy = std::rc::Rc::clone(&slot);
+        let picked_copy = std::rc::Rc::clone(&picked);
+        let handle = cx.add_window(|window, cx| {
+            let v = cx.new(|_| MenuHarness {
+                items: vec!["i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8"],
+                picked: picked_copy,
+            });
+            *slot_copy.borrow_mut() = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = slot.borrow().clone().expect("menu harness");
+        let mut visual_cx = VisualTestContext::from_window(handle.into(), cx);
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // #944: Open with 9 items (searchable), type query, shrink to 8 (non-searchable) while open.
+        let trigger = visual_cx
+            .debug_bounds("shrink-menu")
+            .expect("trigger bounds");
+        visual_cx.simulate_click(trigger.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.simulate_keystrokes("i 8");
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.items = vec!["i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7"];
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        // Keyboard Down + Enter must still work after search input unmounts (at 8 items).
+        visual_cx.simulate_keystrokes("down enter");
+        visual_cx.run_until_parked();
+        assert_eq!(
+            *picked.borrow(),
+            Some("i1"),
+            "Down + Enter must select row 1 after searchable true->false transition"
+        );
+        // Reopen with 9 -> 8 -> 9 transition: stale "i 8" query must clear and search refocus.
+        *picked.borrow_mut() = None;
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.items = vec!["i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8"];
+                cx.notify();
+            });
+        });
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.simulate_click(trigger.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.simulate_keystrokes("i 8");
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.items = vec!["i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7"];
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        // Grow back to 9 items while open: stale "i 8" query must be cleared and search refocused.
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.items = vec!["i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8"];
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            visual_cx.debug_bounds("shrink-menu-opt-0").is_some(),
+            "stale query must clear across true->false->true transition"
+        );
+        visual_cx.simulate_keystrokes("i 7 enter");
+        visual_cx.run_until_parked();
+        assert_eq!(*picked.borrow(), Some("i7"));
+
+        // #964: MouseDown on row 1 ("beta"), live insert "alpha" above it while held, MouseUp at same point.
+        *picked.borrow_mut() = None;
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.items = vec!["top", "beta", "gamma"];
+                cx.notify();
+            });
+        });
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.simulate_click(trigger.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let beta_pos = visual_cx
+            .debug_bounds("shrink-menu-opt-1")
+            .expect("beta bounds")
+            .center();
+        visual_cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: beta_pos,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+        });
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.items = vec!["top", "alpha", "beta", "gamma"];
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: beta_pos,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        visual_cx.run_until_parked();
+        assert_eq!(
+            *picked.borrow(),
+            None,
+            "live option insertion during mouse press must not fire click on newly inserted or shifted row"
         );
     }
 }

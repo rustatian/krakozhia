@@ -548,5 +548,38 @@ mod tests {
         visual_cx.read_entity(&view, |h, _| {
             assert!(h.selected.is_empty());
         });
+
+        // #966: With a partial match present, Enter selects the match and arrow nav reaches Add.
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.options.push("qqq-live".to_string());
+                h.selected.clear();
+                h.added.clear();
+                cx.notify();
+            });
+        });
+        let trigger = visual_cx
+            .debug_bounds("proj-filter-trigger")
+            .expect("trigger bounds for #966");
+        visual_cx.simulate_click(trigger.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+        visual_cx.simulate_keystrokes("q q q enter");
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+        visual_cx.read_entity(&view, |h, _| {
+            assert!(h.selected.contains("qqq-live"));
+            assert!(h.added.is_empty());
+        });
+        visual_cx.simulate_keystrokes("down enter");
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
+        visual_cx.read_entity(&view, |h, _| {
+            assert_eq!(h.added, vec!["qqq"]);
+            assert!(h.selected.contains("qqq"));
+        });
+        visual_cx.simulate_keystrokes("escape");
+        visual_cx.run_until_parked();
+        draw_frames(&mut visual_cx, 2);
     }
 }

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState, ParentElement as _,
     SharedString, Styled as _, Subscription, Task, Window, div, list, px,
 };
@@ -146,6 +146,7 @@ pub struct ResourcesView {
     pub(crate) form_project: String,
     pub(crate) form_error: Option<String>,
     form_baseline: Option<ResourceFormSnapshot>,
+    form_focus_handle: FocusHandle,
     pub(crate) form_inputs: ResourceFormInputs,
     pub(crate) loading: bool,
     pub(crate) busy: bool,
@@ -238,6 +239,7 @@ impl ResourcesView {
             form_project: String::new(),
             form_error: None,
             form_baseline: None,
+            form_focus_handle: cx.focus_handle(),
             form_inputs,
             loading: false,
             busy: false,
@@ -382,18 +384,23 @@ impl ResourcesView {
 
     fn sync_list_rows_with_scroll(&mut self, force_scroll_top: bool) -> bool {
         let mut next_prefix = Vec::with_capacity(2);
+        let mut next_prefix_handles = Vec::with_capacity(2);
         if self.error.is_some() {
             next_prefix.push(ResourcesListRow::Error);
+            next_prefix_handles.push(None);
         }
         if self.form_open {
             next_prefix.push(ResourcesListRow::FormCard);
+            next_prefix_handles.push(Some(self.form_focus_handle.clone()));
         }
         self.list_sync.sync(
             &mut self.list_state,
             VirtualizedListSyncRequest {
                 next_prefix,
+                next_prefix_handles,
                 next_tail: &self.resources,
                 id_of: |r: &ResourceItem| r.id.as_str(),
+                tail_focus_handles: Vec::new(),
                 connected: self.connected,
                 force_scroll_top,
                 should_scroll_top: |prev: &[ResourcesListRow], next: &[ResourcesListRow]| {
@@ -1245,6 +1252,7 @@ impl ResourcesView {
 
         surface_card(palette)
             .id("resource-form-card")
+            .track_focus(&self.form_focus_handle)
             .border_color(palette.accent)
             .p(px(16.))
             .child(

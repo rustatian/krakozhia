@@ -944,6 +944,9 @@ impl Render for TutorialsInboxView {
                                 div()
                                     .id(SharedString::from(format!("tutorial-inbox-open-{id}")))
                                     .debug_selector(move || format!("tutorial-inbox-open-{id_dbg}"))
+                                    .tab_index(0)
+                                    .role(gpui::Role::Link)
+                                    .rounded(px(Metrics::RADIUS_XS))
                                     .flex_initial()
                                     .min_w(px(80.))
                                     .truncate()
@@ -952,6 +955,10 @@ impl Render for TutorialsInboxView {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(palette.fg)
                                     .hover(move |s| s.text_color(palette.accent))
+                                    .focus_visible(move |s| {
+                                        s.text_color(palette.accent).underline().bg(palette.hover)
+                                    })
+                                    .on_any_mouse_down(|_, window, _| window.prevent_default())
                                     .on_click({
                                         let open_id = id.clone();
                                         cx.listener(move |_, _, _, cx| {

@@ -678,7 +678,11 @@ impl JobsView {
 
         let target_el = match target_route {
             Some(route) => div()
-                .id(SharedString::from(format!("job-target-{idx}")))
+                .id(SharedString::from(format!("job-target-{job_id}")))
+                .debug_selector(move || format!("job-target-{job_id}"))
+                .tab_index(0)
+                .role(gpui::Role::Link)
+                .rounded(px(Metrics::RADIUS_XS))
                 .flex_1()
                 .min_w(px(80.))
                 .truncate()
@@ -687,6 +691,8 @@ impl JobsView {
                 .text_size(px(Metrics::TYPE_UI))
                 .text_color(palette.accent)
                 .hover(|s| s.underline())
+                .focus_visible(move |s| s.underline().bg(palette.hover))
+                .on_any_mouse_down(|_, window, _| window.prevent_default())
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(JobsViewEvent::Navigate(route.clone()));
                 }))

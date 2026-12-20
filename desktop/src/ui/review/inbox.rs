@@ -911,6 +911,9 @@ impl Render for ReviewsInboxView {
                                         let id = review_id.clone();
                                         move || format!("review-inbox-open-{id}")
                                     })
+                                    .tab_index(0)
+                                    .role(gpui::Role::Link)
+                                    .rounded(px(Metrics::RADIUS_XS))
                                     .flex_initial()
                                     .min_w(px(80.))
                                     .truncate()
@@ -919,6 +922,10 @@ impl Render for ReviewsInboxView {
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(palette.fg)
                                     .hover(move |s| s.text_color(palette.accent))
+                                    .focus_visible(move |s| {
+                                        s.text_color(palette.accent).underline().bg(palette.hover)
+                                    })
+                                    .on_any_mouse_down(|_, window, _| window.prevent_default())
                                     .on_click({
                                         let id = review_id.clone();
                                         cx.listener(move |_, _, _, cx| {

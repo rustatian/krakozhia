@@ -4127,3 +4127,60 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
         "Files divider must track cursor left by 40px (before={files_before}, after={files_after})"
     );
 }
+
+#[gpui::test]
+fn rev9_tutorial_inbox_title_supports_tab_and_enter(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Tutorials, window, cx);
+        });
+    });
+    pump_until(visual_cx, "tutorials loaded for #957", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            !shell.tutorials_inbox.read(cx).tutorials.is_empty()
+        })
+    });
+    visual_cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(720.)));
+    draw_frames(visual_cx, 3);
+    assert!(
+        visual_cx
+            .debug_bounds("tutorial-inbox-open-tut_1")
+            .is_some()
+    );
+
+    let enter = gpui::Keystroke::parse("enter").expect("enter keystroke");
+    let mut opened = false;
+    for _ in 0..40 {
+        visual_cx.simulate_keystrokes("tab");
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual_cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: enter.clone(),
+        });
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        let route = visual_cx.read_entity(&h.shell, |s, _| s.route().clone());
+        if matches!(route, AppRoute::TutorialDetail { .. }) {
+            opened = true;
+            break;
+        }
+        if !matches!(route, AppRoute::Tutorials) {
+            visual_cx.update(|window, cx| {
+                h.shell.update(cx, |shell, cx| {
+                    shell.navigate(AppRoute::Tutorials, window, cx);
+                });
+            });
+            draw_frames(visual_cx, 2);
+        }
+    }
+    assert!(
+        opened,
+        "Tab + Enter in Tutorials inbox must activate a tutorial title link"
+    );
+}

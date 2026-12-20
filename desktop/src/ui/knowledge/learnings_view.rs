@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle,
     InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState, ParentElement as _,
     SharedString, Styled as _, Subscription, Task, Window, div, list, px,
 };
@@ -327,6 +327,8 @@ pub struct LearningsView {
     pub(crate) editing_scope_project: String,
     pub(crate) scope_langs_input: Entity<InputState>,
     pub(crate) panel: ActiveLearningPanel,
+    panel_focus_handle: FocusHandle,
+    scope_edit_focus_handle: FocusHandle,
     pub(crate) form_inputs: LearningFormInputs,
     pub(crate) save_warning: Option<SaveWarningNotice>,
     pub(crate) form_error: Option<String>,
@@ -431,6 +433,8 @@ impl LearningsView {
             editing_scope_project: String::new(),
             scope_langs_input,
             panel: ActiveLearningPanel::None,
+            panel_focus_handle: cx.focus_handle(),
+            scope_edit_focus_handle: cx.focus_handle(),
             form_inputs,
             save_warning: None,
             form_error: None,
@@ -591,21 +595,37 @@ impl LearningsView {
 
     fn sync_list_rows_with_scroll(&mut self, force_scroll_top: bool) -> bool {
         let mut next_prefix = Vec::with_capacity(3);
+        let mut next_prefix_handles = Vec::with_capacity(3);
         if self.error.is_some() {
             next_prefix.push(LearningsListRow::Error);
+            next_prefix_handles.push(None);
         }
         if self.save_warning.is_some() {
             next_prefix.push(LearningsListRow::SaveWarning);
+            next_prefix_handles.push(None);
         }
         if !matches!(self.panel, ActiveLearningPanel::None) {
             next_prefix.push(LearningsListRow::ActivePanel);
+            next_prefix_handles.push(Some(self.panel_focus_handle.clone()));
         }
+        let tail_focus_handles = self
+            .editing_scope_id
+            .as_deref()
+            .map(|target_id| {
+                self.learnings
+                    .iter()
+                    .map(|l| (l.id == target_id).then(|| self.scope_edit_focus_handle.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         self.list_sync.sync(
             &mut self.list_state,
             VirtualizedListSyncRequest {
                 next_prefix,
+                next_prefix_handles,
                 next_tail: &self.learnings,
                 id_of: |l: &LearningItem| l.id.as_str(),
+                tail_focus_handles,
                 connected: self.connected,
                 force_scroll_top,
                 should_scroll_top: |prev: &[LearningsListRow], next: &[LearningsListRow]| {
@@ -2078,6 +2098,7 @@ impl LearningsView {
 
         surface_card(palette)
             .id("learning-active-panel")
+            .track_focus(&self.panel_focus_handle)
             .border_color(palette.border_strong)
             .p(px(16.))
             .child(
@@ -2489,6 +2510,9 @@ impl LearningsView {
         surface_card(palette)
             .id(SharedString::from(format!("learning-card-{idx}")))
             .debug_selector(move || format!("learning-card-{idx}"))
+            .when(is_editing_scope, |el| {
+                el.track_focus(&self.scope_edit_focus_handle)
+            })
             .border_color(if is_selected {
                 palette.accent
             } else {

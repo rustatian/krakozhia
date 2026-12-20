@@ -7854,3 +7854,56 @@ async fn rev7_review_badge_no_shrink_disconnect_scroll_reset_and_hunk_nav_clears
         assert_eq!(v.diff_state.read(cx).scroll_top().offset_in_item, px(14.));
     });
 }
+
+#[gpui::test]
+fn rev9_review_inbox_title_supports_tab_and_enter(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    pump_until(visual_cx, "reviews loaded for #957", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            !shell.reviews_inbox.read(cx).reviews.is_empty()
+        })
+    });
+    visual_cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(720.)));
+    draw_frames(visual_cx, 3);
+    assert!(visual_cx.debug_bounds("review-inbox-open-rev_1").is_some());
+
+    let enter = gpui::Keystroke::parse("enter").expect("enter keystroke");
+    let mut opened = false;
+    for _ in 0..40 {
+        visual_cx.simulate_keystrokes("tab");
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: enter.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        visual_cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: enter.clone(),
+        });
+        visual_cx.run_until_parked();
+        draw_frames(visual_cx, 1);
+        let route = visual_cx.read_entity(&h.shell, |s, _| s.route().clone());
+        if matches!(route, AppRoute::ReviewDetail { .. }) {
+            opened = true;
+            break;
+        }
+        if !matches!(route, AppRoute::Reviews) {
+            visual_cx.update(|window, cx| {
+                h.shell.update(cx, |shell, cx| {
+                    shell.navigate(AppRoute::Reviews, window, cx);
+                });
+            });
+            draw_frames(visual_cx, 2);
+        }
+    }
+    assert!(
+        opened,
+        "Tab + Enter in Reviews inbox must activate a review title link"
+    );
+}
