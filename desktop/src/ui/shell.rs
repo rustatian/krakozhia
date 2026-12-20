@@ -587,8 +587,9 @@ impl AppShell {
             return;
         }
         let connected = self.has_configured_client();
+        let rail_collapsed = self.settings.rail_collapsed;
         let id = review_id.to_string();
-        let detail = cx.new(|cx| ReviewDetailView::new(id, connected, window, cx));
+        let detail = cx.new(|cx| ReviewDetailView::new(id, connected, rail_collapsed, window, cx));
         let sub = cx.subscribe_in(
             &detail,
             window,
@@ -1178,7 +1179,14 @@ impl AppShell {
     pub fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut next = self.settings.clone();
         next.rail_collapsed = !next.rail_collapsed;
-        self.commit_settings(next, "Failed to save layout", window, cx);
+        if self.commit_settings(next, "Failed to save layout", window, cx) {
+            let collapsed = self.settings.rail_collapsed;
+            if let Some(detail) = &self.review_detail {
+                detail.update(cx, |view, cx| {
+                    view.set_sidebar_collapsed(collapsed, cx);
+                });
+            }
+        }
     }
 
     /// Opens the `Cmd+K` hybrid search overlay and focuses its query input.

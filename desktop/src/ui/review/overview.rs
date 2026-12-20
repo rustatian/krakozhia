@@ -21,9 +21,7 @@ use crate::ui::kit::{
     update_pane_resize_drag, vertical_resize_handle,
 };
 
-use super::detail::{
-    OVERVIEW_RAIL_DEFAULT_W, OVERVIEW_RAIL_MAX_W, OVERVIEW_RAIL_MIN_W, ReviewDetailView,
-};
+use super::detail::{OVERVIEW_RAIL_DEFAULT_W, OVERVIEW_RAIL_MIN_W, ReviewDetailView};
 use super::diagram::{
     DiagramJumpHandler, DiagramToggleCodeHandler, ReviewDiagramProps, render_review_diagram,
 };
@@ -302,11 +300,13 @@ impl ReviewDetailView {
         &self,
         detail: &ReviewDetail,
         palette: ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.compare_revision > 0 {
             return self.render_compare_overview(detail, palette);
         }
+        let overview_rail_w = self.effective_overview_rail_width(window);
 
         let rev = &detail.revision;
         let view = cx.entity();
@@ -760,19 +760,22 @@ impl ReviewDetailView {
             .items_start()
             .gap(px(16.))
             .p(px(Metrics::PAGE_EDGE))
-            .on_mouse_move(move |ev, _, cx| {
+            .on_mouse_move(move |ev, window, cx| {
                 if view_drag_move.read(cx).resizing_overview_rail.is_none() {
                     return;
                 }
                 view_drag_move.update(cx, |this, cx| {
+                    let max_w = this.effective_overview_rail_max_w(window);
+                    let mut width = this.effective_overview_rail_width(window);
                     if update_pane_resize_drag(
                         &mut this.resizing_overview_rail,
-                        &mut this.overview_rail_width,
+                        &mut width,
                         ev,
                         OVERVIEW_RAIL_MIN_W,
-                        OVERVIEW_RAIL_MAX_W,
+                        max_w,
                         true,
                     ) {
+                        this.overview_rail_width = width;
                         cx.notify();
                     }
                 });
@@ -797,7 +800,7 @@ impl ReviewDetailView {
             let mut rail = div()
                 .id("review-overview-rail")
                 .track_scroll(&self.overview_rail_scroll_handle)
-                .w(px(self.overview_rail_width))
+                .w(px(overview_rail_w))
                 .h_full()
                 .min_h_0()
                 .flex_shrink_0()
@@ -943,14 +946,14 @@ impl ReviewDetailView {
 
             outer = outer.child(rail).child(vertical_resize_handle(
                 "review-overview-rail-resize-handle",
-                ResizeHandleAnchor::Right(Metrics::PAGE_EDGE + self.overview_rail_width + 8.0),
+                ResizeHandleAnchor::Right(Metrics::PAGE_EDGE + overview_rail_w + 8.0),
                 rail_dragging,
                 palette,
-                move |start_x, _, cx| {
+                move |start_x, window, cx| {
                     view_drag_start.update(cx, |this, cx| {
                         this.resizing_overview_rail = Some(PaneResizeDrag {
                             start_x,
-                            start_width: this.overview_rail_width,
+                            start_width: this.effective_overview_rail_width(window),
                         });
                         cx.notify();
                     });

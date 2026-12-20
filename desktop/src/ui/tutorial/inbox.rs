@@ -32,9 +32,8 @@ use crate::ui::kit::{
 use crate::ui::push_toast;
 use crate::ui::review::badges::now_unix_secs;
 use crate::ui::tag_filter::{
-    ProjectComboboxState, collect_sorted_project_options, new_project_combobox,
-    render_project_combobox, render_selected_project_pills, selected_set_from_values,
-    sync_project_combobox_if_dirty,
+    ProjectComboboxState, new_project_combobox, render_project_combobox,
+    render_selected_project_pills, selected_set_from_values, sync_project_combobox_if_dirty,
 };
 
 use super::tutorial_status_style;
@@ -223,8 +222,7 @@ fn merge_tutorial_pages(
 pub struct TutorialsInboxView {
     pub(crate) selected_projects: BTreeSet<String>,
     project_combobox: Entity<ProjectComboboxState>,
-    items_dirty: bool,
-    selection_dirty: bool,
+    project_combobox_sync: crate::ui::tag_filter::ProjectComboboxSync,
     pub(super) status_filter: TutorialStatusFilter,
     pub(super) tutorials: Vec<TutorialSummaryItem>,
     known_projects: BTreeSet<String>,
@@ -266,8 +264,7 @@ impl TutorialsInboxView {
         let mut view = Self {
             selected_projects: BTreeSet::new(),
             project_combobox,
-            items_dirty: true,
-            selection_dirty: false,
+            project_combobox_sync: crate::ui::tag_filter::ProjectComboboxSync::Items,
             status_filter: TutorialStatusFilter::Active,
             tutorials: Vec::new(),
             known_projects: BTreeSet::new(),
@@ -322,7 +319,7 @@ impl TutorialsInboxView {
             }
         }
         if changed {
-            self.items_dirty = true;
+            self.project_combobox_sync.mark_items();
         }
         changed
     }
@@ -439,9 +436,10 @@ impl TutorialsInboxView {
         self.known_projects.clear();
         if clear_filters {
             self.selected_projects.clear();
-            self.selection_dirty = true;
+            self.project_combobox_sync.mark_full();
+        } else {
+            self.project_combobox_sync.mark_items();
         }
-        self.items_dirty = true;
         self.error = None;
         self.loading = false;
         if connected {
@@ -478,8 +476,7 @@ impl TutorialsInboxView {
     pub fn clear_project_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let had_any = !self.selected_projects.is_empty();
         self.selected_projects.clear();
-        self.items_dirty = true;
-        self.selection_dirty = true;
+        self.project_combobox_sync.mark_full();
         self.sync_combobox_if_dirty(window, cx);
         if had_any {
             self.refresh_active_view(cx);
@@ -499,8 +496,7 @@ impl TutorialsInboxView {
         if !added_known && !added_selected {
             return;
         }
-        self.items_dirty = true;
-        self.selection_dirty = true;
+        self.project_combobox_sync.mark_full();
         self.refresh_active_view(cx);
     }
 
@@ -509,7 +505,7 @@ impl TutorialsInboxView {
         if !self.selected_projects.remove(project.trim()) {
             return;
         }
-        self.selection_dirty = true;
+        self.project_combobox_sync.mark_full();
         self.refresh_active_view(cx);
     }
 
@@ -531,8 +527,7 @@ impl TutorialsInboxView {
             self.known_projects.insert(slug.clone());
         }
         self.selected_projects = next;
-        self.items_dirty = true;
-        self.selection_dirty = true;
+        self.project_combobox_sync.mark_full();
         self.sync_combobox_if_dirty(window, cx);
         if changed {
             self.refresh_active_view(cx);
@@ -548,13 +543,15 @@ impl TutorialsInboxView {
     }
 
     fn sync_combobox_if_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_combobox_sync == crate::ui::tag_filter::ProjectComboboxSync::Clean {
+            return;
+        }
         let options = self.project_options();
         sync_project_combobox_if_dirty(
             &self.project_combobox,
             &options,
             &self.selected_projects,
-            &mut self.items_dirty,
-            &mut self.selection_dirty,
+            &mut self.project_combobox_sync,
             window,
             cx,
         );
@@ -628,7 +625,7 @@ impl TutorialsInboxView {
                         for row in &merged {
                             let proj = row.tutorial.project.trim();
                             if !proj.is_empty() && this.known_projects.insert(proj.to_string()) {
-                                this.items_dirty = true;
+                                this.project_combobox_sync.mark_items();
                             }
                         }
                         this.tutorials = merged;
@@ -732,7 +729,17 @@ impl TutorialsInboxView {
     }
 
     fn project_options(&self) -> Vec<String> {
-        let mut projects = self.known_projects.clone();
+        let mut projects = BTreeSet::new();
+        for slug in self
+            .known_projects
+            .iter()
+            .chain(self.selected_projects.iter())
+        {
+            let trimmed = slug.trim();
+            if !trimmed.is_empty() {
+                projects.insert(trimmed.to_string());
+            }
+        }
         for row in &self.last_workspace_tutorials {
             let proj = row.project.trim();
             if !proj.is_empty() {
@@ -745,7 +752,7 @@ impl TutorialsInboxView {
                 projects.insert(proj.to_string());
             }
         }
-        collect_sorted_project_options(&projects, &self.selected_projects)
+        projects.into_iter().collect()
     }
 }
 
@@ -794,11 +801,27 @@ fn render_step_progress(completed: i32, total: i32, palette: ThemePalette) -> gp
 
 impl Render for TutorialsInboxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_combobox_if_dirty(window, cx);
+        let query_non_empty = !self.project_combobox.read(cx).query(cx).trim().is_empty();
+        let needs_sync =
+            self.project_combobox_sync != crate::ui::tag_filter::ProjectComboboxSync::Clean;
+        let project_options = if needs_sync || query_non_empty {
+            self.project_options()
+        } else {
+            Vec::new()
+        };
+        if needs_sync {
+            sync_project_combobox_if_dirty(
+                &self.project_combobox,
+                &project_options,
+                &self.selected_projects,
+                &mut self.project_combobox_sync,
+                window,
+                cx,
+            );
+        }
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let view = cx.entity();
-        let project_options = self.project_options();
         let active_status = self.status_filter;
 
         let status_tabs = segmented_control(

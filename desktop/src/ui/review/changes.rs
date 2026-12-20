@@ -32,7 +32,7 @@ use crate::ui::kit::{
 };
 
 use super::badges::{file_change_style, finding_severity_style, now_unix_secs};
-use super::detail::{FILES_PANE_DEFAULT_W, FILES_PANE_MAX_W, FILES_PANE_MIN_W, ReviewDetailView};
+use super::detail::{FILES_PANE_DEFAULT_W, FILES_PANE_MIN_W, ReviewDetailView};
 use super::discussion::comment_author_label;
 
 #[derive(Default)]
@@ -300,8 +300,10 @@ impl ReviewDetailView {
         &self,
         detail: &ReviewDetail,
         palette: ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let files_pane_w = self.effective_files_pane_width(window);
         let filtered = self.filtered_files(detail, cx);
         let compare_mode = self.compare_revision > 0;
         let active_files = self.active_files_meta(detail);
@@ -521,7 +523,7 @@ impl ReviewDetailView {
 
         let sidebar_panel = self.files_pane_open.then(|| {
             div()
-                .w(px(self.files_pane_width))
+                .w(px(files_pane_w))
                 .h_full()
                 .min_h_0()
                 .flex_shrink_0()
@@ -821,14 +823,14 @@ impl ReviewDetailView {
 
         let resize_handle = vertical_resize_handle(
             "review-changes-resize-handle",
-            ResizeHandleAnchor::Left(self.files_pane_width),
+            ResizeHandleAnchor::Left(files_pane_w),
             is_dragging,
             palette,
-            move |start_x, _, cx| {
+            move |start_x, window, cx| {
                 view_drag_down.update(cx, |this, cx| {
                     this.resizing_files_pane = Some(PaneResizeDrag {
                         start_x,
-                        start_width: this.files_pane_width,
+                        start_width: this.effective_files_pane_width(window),
                     });
                     cx.notify();
                 });
@@ -857,19 +859,22 @@ impl ReviewDetailView {
                     .min_h_0()
                     .size_full()
                     .overflow_hidden()
-                    .on_mouse_move(move |ev, _, cx| {
+                    .on_mouse_move(move |ev, window, cx| {
                         if view_drag_move.read(cx).resizing_files_pane.is_none() {
                             return;
                         }
                         view_drag_move.update(cx, |this, cx| {
+                            let max_w = this.effective_files_pane_max_w(window);
+                            let mut width = this.effective_files_pane_width(window);
                             if update_pane_resize_drag(
                                 &mut this.resizing_files_pane,
-                                &mut this.files_pane_width,
+                                &mut width,
                                 ev,
                                 FILES_PANE_MIN_W,
-                                FILES_PANE_MAX_W,
+                                max_w,
                                 false,
                             ) {
+                                this.files_pane_width = width;
                                 cx.notify();
                             }
                         });

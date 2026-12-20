@@ -64,28 +64,48 @@ pub fn sync_project_combobox(
     });
 }
 
-/// Synchronizes combobox items and selected values when either dirty flag is set.
+/// Tracks which portions of a project combobox need synchronization before render.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectComboboxSync {
+    Clean,
+    Items,
+    Full,
+}
+
+impl ProjectComboboxSync {
+    pub(crate) fn mark_items(&mut self) {
+        if *self == Self::Clean {
+            *self = Self::Items;
+        }
+    }
+
+    pub(crate) fn mark_full(&mut self) {
+        *self = Self::Full;
+    }
+}
+
+/// Synchronizes combobox items and selected values according to `sync`.
 pub(crate) fn sync_project_combobox_if_dirty(
     combobox: &Entity<ProjectComboboxState>,
     options: &[String],
     selected: &BTreeSet<String>,
-    items_dirty: &mut bool,
-    selection_dirty: &mut bool,
+    sync: &mut ProjectComboboxSync,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if !*items_dirty && !*selection_dirty {
-        return;
-    }
-    let was_items_dirty = std::mem::take(items_dirty);
-    let was_selection_dirty = std::mem::take(selection_dirty);
-    if was_selection_dirty {
-        sync_project_combobox(combobox, options, selected, window, cx);
-    } else if was_items_dirty {
-        let items: Vec<SharedString> = options.iter().cloned().map(SharedString::from).collect();
-        combobox.update(cx, |state, cx| {
-            state.set_items(SearchableVec::new(items), window, cx);
-        });
+    let mode = std::mem::replace(sync, ProjectComboboxSync::Clean);
+    match mode {
+        ProjectComboboxSync::Clean => {}
+        ProjectComboboxSync::Full => {
+            sync_project_combobox(combobox, options, selected, window, cx);
+        }
+        ProjectComboboxSync::Items => {
+            let items: Vec<SharedString> =
+                options.iter().cloned().map(SharedString::from).collect();
+            combobox.update(cx, |state, cx| {
+                state.set_items(SearchableVec::new(items), window, cx);
+            });
+        }
     }
 }
 

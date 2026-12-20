@@ -3809,7 +3809,7 @@ fn review_workbench_audit_draft_retry_and_stream_recovery_guards(cx: &mut TestAp
         assert!(
             view.failed_load_target
                 .as_ref()
-                .is_some_and(|f| f.target.revision == 1 && f.target.reset_view_state)
+                .is_some_and(|f| f.target.revision == 1 && f.target.is_switching())
         );
     });
     visual_cx.update(|window, cx| {
@@ -5757,9 +5757,9 @@ async fn inbox_and_list_columns_fit_worst_case_labels_without_overlap(cx: &mut T
     };
     use crate::ui::review::badges::now_unix_secs;
     use crate::ui::review::inbox::{
-        COL_AUDIT_COMPACT_W, COL_AUDIT_WIDE_W, COL_CONFIRMED_W, COL_DIFF_ADD_W, COL_DIFF_DEL_W,
-        COL_DIFF_FILES_W, COL_OPEN_COMMENTS_W, COL_REVIEWER_PROGRESS_W, COL_STATUS_COMPACT_W,
-        COL_STATUS_WIDE_W, COL_TIME_W,
+        COL_ACTION_BTN_W, COL_APPROVE_BTN_W, COL_AUDIT_COMPACT_W, COL_AUDIT_WIDE_W,
+        COL_CONFIRMED_W, COL_DIFF_ADD_W, COL_DIFF_DEL_W, COL_DIFF_FILES_W, COL_OPEN_COMMENTS_W,
+        COL_REVIEWER_PROGRESS_W, COL_STATUS_COMPACT_W, COL_STATUS_WIDE_W, COL_TIME_W,
     };
     use crate::ui::tutorial::inbox::{
         COL_OPEN_COMMENTS_W as TUT_COL_OPEN_COMMENTS_W, COL_STATUS_W as TUT_COL_STATUS_W,
@@ -5908,6 +5908,33 @@ async fn inbox_and_list_columns_fit_worst_case_labels_without_overlap(cx: &mut T
             weight: FontWeight::NORMAL,
             chrome_px: 0.0,
             col_width: COL_TIME_W,
+        },
+        ColumnWidthCase {
+            name: "review approve button",
+            text: "Approve",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: 23.0 + ICON_MICRO,
+            col_width: COL_APPROVE_BTN_W,
+        },
+        ColumnWidthCase {
+            name: "review archive button",
+            text: "Archive",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: 23.0 + ICON_MICRO,
+            col_width: COL_ACTION_BTN_W,
+        },
+        ColumnWidthCase {
+            name: "review reopen button",
+            text: "Reopen",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: 23.0 + ICON_MICRO,
+            col_width: COL_ACTION_BTN_W,
         },
         ColumnWidthCase {
             name: "tutorial status",
@@ -6292,48 +6319,100 @@ async fn reviews_inbox_keeps_actions_visible_at_900_and_1280(cx: &mut TestAppCon
     let now = now_unix_secs();
     visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |view, cx| {
-            view.reviews = vec![ReviewSummary {
-                review: ReviewInfo {
-                    id: "rev_wide".to_string(),
-                    project: "krakozhia".to_string(),
-                    title: "Wide review row with every optional badge visible".to_string(),
-                    branch: "fix/long-feature-branch-name".to_string(),
-                    base_ref: "main".to_string(),
-                    status: pb::ReviewStatus::ChangesRequested,
-                    current_revision: 4,
-                    updated_at: Some(now - 10 * 3600),
+            view.reviews = vec![
+                ReviewSummary {
+                    review: ReviewInfo {
+                        id: "rev_wide".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Wide review row with every optional badge visible".to_string(),
+                        branch: "fix/long-feature-branch-name".to_string(),
+                        base_ref: "main".to_string(),
+                        status: pb::ReviewStatus::ChangesRequested,
+                        current_revision: 4,
+                        updated_at: Some(now - 10 * 3600),
+                        ..Default::default()
+                    },
+                    open_comment_count: 12,
+                    added_lines: 42608,
+                    deleted_lines: 13456,
+                    file_count: 172,
+                    audit_summary: Some(ReviewAuditSummary {
+                        status: pb::AuditStatus::AwaitingTriage,
+                        done_reviewers: 2,
+                        total_reviewers: 2,
+                        confirmed_count: 14,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
-                open_comment_count: 12,
-                added_lines: 42608,
-                deleted_lines: 13456,
-                file_count: 172,
-                audit_summary: Some(ReviewAuditSummary {
-                    status: pb::AuditStatus::AwaitingTriage,
-                    done_reviewers: 2,
-                    total_reviewers: 2,
-                    confirmed_count: 14,
+                ReviewSummary {
+                    review: ReviewInfo {
+                        id: "rev_approvable".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Approvable review row with Approve button".to_string(),
+                        branch: "fix/approvable".to_string(),
+                        base_ref: "main".to_string(),
+                        status: pb::ReviewStatus::Open,
+                        current_revision: 2,
+                        updated_at: Some(now - 3600),
+                        ..Default::default()
+                    },
+                    open_comment_count: 0,
+                    added_lines: 120,
+                    deleted_lines: 45,
+                    file_count: 6,
+                    audit_summary: Some(ReviewAuditSummary {
+                        status: pb::AuditStatus::Completed,
+                        done_reviewers: 2,
+                        total_reviewers: 2,
+                        confirmed_count: 3,
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            }];
+                },
+            ];
             view.loading = false;
             cx.notify();
         });
     });
 
-    for width in [1280.0_f32, 900.0_f32] {
+    for width in [1600.0_f32, 1280.0_f32, 900.0_f32] {
         visual_cx.simulate_resize(size(px(width), px(720.)));
         draw_frames(visual_cx, 2);
-        let archive_bounds = visual_cx
+        let wide_archive = visual_cx
             .debug_bounds("inbox-archive-rev_wide")
-            .expect("archive button bounds must exist");
-        let max_right = width - 24.0;
+            .expect("wide archive button bounds must exist");
+        let approve_bounds = visual_cx
+            .debug_bounds("inbox-approve-rev_approvable")
+            .expect("approve button bounds must exist");
+        let approvable_archive = visual_cx
+            .debug_bounds("inbox-archive-rev_approvable")
+            .expect("approvable archive button bounds must exist");
+        let max_right = width - 50.0;
         assert!(
-            f32::from(archive_bounds.right()) <= max_right,
-            "width {width}: archive button right {:.2} exceeds {max_right:.2}",
-            f32::from(archive_bounds.right())
+            f32::from(wide_archive.right()) <= max_right,
+            "width {width}: wide archive button right {:.2} exceeds {max_right:.2}",
+            f32::from(wide_archive.right())
         );
+        assert!(
+            f32::from(approve_bounds.right()) <= max_right,
+            "width {width}: approve button right {:.2} exceeds {max_right:.2}",
+            f32::from(approve_bounds.right())
+        );
+        assert!(
+            f32::from(approvable_archive.right()) <= max_right,
+            "width {width}: approvable archive button right {:.2} exceeds {max_right:.2}",
+            f32::from(approvable_archive.right())
+        );
+        if width == 1600.0 {
+            assert!(
+                (f32::from(wide_archive.left()) - f32::from(approvable_archive.left())).abs()
+                    <= 1.0,
+                "single-line mode at 1600px must align Archive column across rows ({:?} vs {:?})",
+                wide_archive.left(),
+                approvable_archive.left()
+            );
+        }
     }
 }
 
@@ -6441,7 +6520,8 @@ async fn same_revision_history_step_keeps_metadata_reload_and_cancels_cross_revi
                 view.loading
                     && view
                         .pending_load_target
-                        .is_some_and(|t| !t.reset_view_state),
+                        .as_ref()
+                        .is_some_and(|t| !t.is_switching()),
                 "same-revision history step must keep in-flight same-revision metadata reload"
             );
         });
@@ -6456,13 +6536,259 @@ async fn same_revision_history_step_keeps_metadata_reload_and_cancels_cross_revi
             view.select_revision(1, window, cx);
             assert!(
                 view.pending_load_target
-                    .is_some_and(|t| t.reset_view_state && t.revision == 1),
+                    .as_ref()
+                    .is_some_and(|t| t.is_switching() && t.revision == 1),
                 "cross-revision load must be active"
             );
             assert!(view.go_back(window, cx));
             assert!(
                 !view.loading && view.pending_load_target.is_none(),
                 "same-revision history step must cancel in-flight cross-revision load"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+async fn history_restore_guards_draft_retry_preserves_reload_and_rolls_back_on_dismiss_or_cancel(
+    cx: &mut TestAppContext,
+) {
+    use crate::ui::review::detail::LoadKind;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 r2 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    // Switch to r1 so r2 is on nav_back.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "switched to r1", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+
+    // #727: Failed cross-revision history back rolls back nav_back/nav_forward on Dismiss.
+    h.server.state.lock().expect("lock").fail_next_get_review = true;
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.go_back(window, cx));
+        });
+    });
+    pump_until(visual_cx, "history back failed", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.error.is_some()
+        })
+    });
+
+    // #725/#763: Retrying failed history restore with an unsent inline draft opens confirmation and preserves failed_load_target.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.open_inline_composer(
+                &DiffLineRange::new("src/lib.rs", DiffSide::Modified, 3, 3),
+                window,
+                cx,
+            );
+            view.inline_composer
+                .as_ref()
+                .expect("inline composer")
+                .input
+                .update(cx, |ta, cx| ta.set_value("unsent draft", window, cx));
+            view.retry_load(window, cx);
+            assert!(
+                window.has_active_dialog(cx),
+                "retry with unsent inline draft must ask for confirmation"
+            );
+            assert!(
+                view.failed_load_target.is_some(),
+                "failed_load_target must stay set while confirmation is open"
+            );
+            assert_eq!(
+                view.nav_back.len(),
+                0,
+                "retry must not push duplicate history checkpoints"
+            );
+        });
+    });
+    visual_cx.update(|window, cx| {
+        window.close_dialog(cx);
+        detail_entity.update(cx, |view, cx| {
+            view.cancel_inline_composer(cx);
+            view.dismiss_load_error(cx);
+            assert!(
+                view.error.is_none() && view.failed_load_target.is_none(),
+                "dismiss must clear error and failed target"
+            );
+            assert!(
+                view.can_go_back() && !view.can_go_forward(),
+                "dismiss must roll back history stacks"
+            );
+        });
+    });
+
+    // #726: reload() while a cross-revision RestoreCheckpoint is in flight preserves the checkpoint.
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    h.server.state.lock().expect("lock").hold_get_review = Some(release_rx);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.go_back(window, cx));
+            view.reload(window, cx);
+            assert!(
+                matches!(
+                    view.pending_load_target.as_ref().map(|t| &t.kind),
+                    Some(LoadKind::RestoreCheckpoint(_))
+                ),
+                "reload during history restore must keep RestoreCheckpoint"
+            );
+        });
+    });
+    let _ = release_tx.send(());
+    pump_until(visual_cx, "history back completed after reload", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    // #765: Manual tab switch cancels an in-flight cross-revision restore and rolls back history.
+    let (release_tx2, release_rx2) = tokio::sync::oneshot::channel();
+    h.server.state.lock().expect("lock").hold_get_review = Some(release_rx2);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_revision(1, window, cx);
+        });
+    });
+    let _ = release_tx2.send(());
+    pump_until(visual_cx, "switched back to r1", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.go_back(window, cx));
+            assert!(view.loading && view.is_switching_view());
+            view.set_tab(ReviewTab::Overview, window, cx);
+            assert!(
+                !view.loading && view.pending_load_target.is_none(),
+                "manual tab switch must cancel in-flight cross-revision restore"
+            );
+            let back_revs: Vec<i32> = view.nav_back.iter().map(|c| c.viewed_revision).collect();
+            assert_eq!(
+                back_revs,
+                vec![2, 1],
+                "manual tab switch must roll back history to [r2] before pushing r1"
+            );
+            assert!(
+                view.nav_forward.is_empty(),
+                "manual tab switch must clear nav_forward after rollback"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+async fn rapid_history_steps_preserve_intermediate_checkpoint_and_narrow_viewport_clamps_panes(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{px, size};
+
+    use crate::ui::kit::Metrics;
+    use crate::ui::review::detail::{FILES_PANE_MAX_W, OVERVIEW_RAIL_MAX_W, REVIEW_MIN_CENTER_W};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("review detail mounted")
+    });
+    pump_until(visual_cx, "rev_1 r2 loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    // #766: Narrow viewport clamps stored max pane widths and expands when sidebar collapses.
+    visual_cx.simulate_resize(size(px(860.), px(720.)));
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.files_pane_width = FILES_PANE_MAX_W;
+            view.overview_rail_width = OVERVIEW_RAIL_MAX_W;
+            view.set_sidebar_collapsed(false, cx);
+            let files_w = view.effective_files_pane_width(window);
+            let rail_w = view.effective_overview_rail_width(window);
+            assert!(
+                files_w <= 860.0 - Metrics::SIDEBAR_W - Metrics::PANEL_INSET - 2.0 - REVIEW_MIN_CENTER_W,
+                "expanded sidebar must clamp files pane width, got {files_w}"
+            );
+            assert!(
+                rail_w <= 860.0 - Metrics::SIDEBAR_W - Metrics::PANEL_INSET - 2.0 - Metrics::PAGE_EDGE * 2.0 - 16.0 - REVIEW_MIN_CENTER_W,
+                "expanded sidebar must clamp overview rail width, got {rail_w}"
+            );
+            view.set_sidebar_collapsed(true, cx);
+            let collapsed_files_w = view.effective_files_pane_width(window);
+            assert!(
+                collapsed_files_w > files_w,
+                "collapsing sidebar must widen effective files pane ({collapsed_files_w} vs {files_w})"
+            );
+        });
+    });
+
+    // #762: Rapid Back+Back preserves the intermediate checkpoint on nav_forward.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Overview, window, cx);
+            view.select_revision(1, window, cx);
+        });
+    });
+    pump_until(visual_cx, "switched to r1", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            // Back #1 jumps to r2 (Overview); before it completes, Back #2 pops r2 (Changes).
+            assert!(view.go_back(window, cx));
+            assert!(view.go_back(window, cx));
+            let forward_steps: Vec<(i32, ReviewTab)> = view
+                .nav_forward
+                .iter()
+                .map(|c| (c.viewed_revision, c.active_tab))
+                .collect();
+            assert_eq!(
+                forward_steps,
+                vec![(1, ReviewTab::Overview), (2, ReviewTab::Overview)],
+                "rapid Back+Back must preserve intermediate r2 Overview checkpoint on nav_forward"
             );
         });
     });
