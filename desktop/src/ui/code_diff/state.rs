@@ -1,5 +1,6 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 
 use gpui::{
@@ -103,9 +104,32 @@ struct AnnotationTracking {
     annotated_rows: Vec<usize>,
 }
 
+#[derive(Default, Clone, Copy)]
+struct UnifiedMarkerCache {
+    valid: bool,
+    files_hash: u64,
+    marker_hash: u64,
+    max_markers: usize,
+}
+
+struct MatchedFold {
+    row_ix: usize,
+    key: FoldKey,
+}
+
+fn hash_file_doc_ids(files: &[DiffDocument]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    files.len().hash(&mut hasher);
+    for doc in files {
+        doc.doc_id().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Entity owning structured diff documents, virtualized row layout, folding, selection, and scrolling.
 pub struct DiffState {
     files: Vec<DiffDocument>,
+    files_doc_hash: u64,
     mode: DiffMode,
     context_lines: Option<usize>,
     collapsed_files: HashSet<SharedString>,
@@ -128,6 +152,7 @@ pub struct DiffState {
     right_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     annotation_tracking: RefCell<AnnotationTracking>,
+    unified_marker_cache: Cell<UnifiedMarkerCache>,
 }
 
 impl Focusable for DiffState {
@@ -139,8 +164,10 @@ impl Focusable for DiffState {
 impl DiffState {
     /// Creates a new `DiffState` in Unified mode with `Some(3)` default context lines.
     pub fn new(files: Vec<DiffDocument>, cx: &mut Context<Self>) -> Self {
+        let files_doc_hash = hash_file_doc_ids(&files);
         let mut state = Self {
             files,
+            files_doc_hash,
             mode: DiffMode::Unified,
             context_lines: Some(3),
             collapsed_files: HashSet::new(),
@@ -163,6 +190,7 @@ impl DiffState {
             right_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             annotation_tracking: RefCell::new(AnnotationTracking::default()),
+            unified_marker_cache: Cell::new(UnifiedMarkerCache::default()),
         };
         state.rebuild_rows(true);
         state.prefetch_initial_highlights(cx);
@@ -201,6 +229,8 @@ impl DiffState {
         self.collapsed_files.retain(|p| live_paths.contains(p));
         self.expanded_folds.retain(|k| live_ids.contains(&k.doc_id));
         self.files = files;
+        self.files_doc_hash = hash_file_doc_ids(&self.files);
+        self.unified_marker_cache.set(UnifiedMarkerCache::default());
         self.selected_lines = None;
         self.selection_anchor = None;
         self.active_change_row = None;
@@ -226,10 +256,31 @@ impl DiffState {
         self.left_scroll.set_offset(point(px(0.), px(0.)));
         self.right_scroll.set_offset(point(px(0.), px(0.)));
         self.rebuild_rows(true);
-        if let Some(a) = anchor {
+        if let Some(mut a) = anchor {
+            // Split pairs deleted/original annotations with modified lines, so reset row pixel offset on mode switch.
+            if matches!(a.anchor, DiffRowAnchor::Line(_)) {
+                a.offset_in_item = px(0.);
+            }
             self.apply_top_anchor(&a, false);
         }
         cx.notify();
+    }
+
+    pub(super) fn cached_unified_markers(&self, marker_hash: u64) -> Option<usize> {
+        let cached = self.unified_marker_cache.get();
+        (cached.valid
+            && cached.files_hash == self.files_doc_hash
+            && cached.marker_hash == marker_hash)
+            .then_some(cached.max_markers)
+    }
+
+    pub(super) fn store_cached_unified_markers(&self, marker_hash: u64, max_markers: usize) {
+        self.unified_marker_cache.set(UnifiedMarkerCache {
+            valid: true,
+            files_hash: self.files_doc_hash,
+            marker_hash,
+            max_markers,
+        });
     }
 
     pub fn set_context_lines(&mut self, context_lines: Option<usize>, cx: &mut Context<Self>) {
@@ -351,6 +402,13 @@ impl DiffState {
                 let Some(file_ix) = self.files.iter().position(|f| f.path() == path) else {
                     return false;
                 };
+                if !self.files[file_ix]
+                    .segments()
+                    .get(*segment_ix)
+                    .is_some_and(|s| s.header.is_some())
+                {
+                    return false;
+                }
                 if expand_if_hidden && self.collapsed_files.remove(path) {
                     self.splice_file_body(file_ix);
                 }
@@ -381,10 +439,16 @@ impl DiffState {
                 else {
                     return false;
                 };
+                if !self.has_line(first_line) {
+                    return false;
+                }
                 if expand_if_hidden && self.collapsed_files.remove(first_line.path()) {
                     self.splice_file_body(file_ix);
                 }
-                if let Some(row_ix) = self.find_fold_row_for_position(file_ix, first_line) {
+                if let Some(row_ix) = self
+                    .find_fold_containing(file_ix, first_line)
+                    .map(|m| m.row_ix)
+                {
                     self.list_state.scroll_to(ListOffset {
                         item_ix: row_ix,
                         offset_in_item: anchor.offset_in_item,
@@ -419,7 +483,7 @@ impl DiffState {
                     });
                     true
                 } else if !expand_if_hidden
-                    && let Some(row_ix) = self.find_fold_row_for_position(file_ix, pos)
+                    && let Some(row_ix) = self.find_fold_containing(file_ix, pos).map(|m| m.row_ix)
                 {
                     self.list_state.scroll_to(ListOffset {
                         item_ix: row_ix,
@@ -442,26 +506,10 @@ impl DiffState {
     ) -> bool {
         let applied = self.apply_top_anchor(anchor, expand_if_hidden);
         if applied {
+            self.active_change_row = None;
             cx.notify();
         }
         applied
-    }
-
-    fn find_fold_row_for_position(&self, file_ix: usize, pos: &DiffLinePosition) -> Option<usize> {
-        let fold_key = self.find_fold_containing(file_ix, pos)?;
-        self.rows.iter().position(|r| {
-            matches!(
-                r,
-                DisplayRow::Fold {
-                    file_ix: f_ix,
-                    segment_ix,
-                    start_line_ix,
-                    ..
-                } if *f_ix == file_ix
-                    && *segment_ix == fold_key.segment_ix
-                    && *start_line_ix == fold_key.start_line_ix
-            )
-        })
     }
 
     fn ensure_line_visible(&mut self, pos: &DiffLinePosition) -> Option<usize> {
@@ -469,8 +517,8 @@ impl DiffState {
         if self.collapsed_files.remove(pos.path()) {
             self.splice_file_body(file_ix);
         }
-        if let Some(fold_key) = self.find_fold_containing(file_ix, pos) {
-            self.expand_fold_internal(fold_key);
+        if let Some(matched) = self.find_fold_containing(file_ix, pos) {
+            self.expand_fold_internal(matched.key);
         }
         Some(file_ix)
     }
@@ -933,10 +981,10 @@ impl DiffState {
         }
     }
 
-    fn find_fold_containing(&self, file_ix: usize, pos: &DiffLinePosition) -> Option<FoldKey> {
+    fn find_fold_containing(&self, file_ix: usize, pos: &DiffLinePosition) -> Option<MatchedFold> {
         let doc = self.files.get(file_ix)?;
         let target = pos.line();
-        for row in &self.rows {
+        for (row_ix, row) in self.rows.iter().enumerate() {
             if let DisplayRow::Fold {
                 file_ix: f_ix,
                 segment_ix,
@@ -952,10 +1000,13 @@ impl DiffState {
                     DiffSide::Modified => l.new_line == Some(target),
                 });
                 if hit {
-                    return Some(FoldKey {
-                        doc_id: doc.doc_id(),
-                        segment_ix: *segment_ix,
-                        start_line_ix: *start_line_ix,
+                    return Some(MatchedFold {
+                        row_ix,
+                        key: FoldKey {
+                            doc_id: doc.doc_id(),
+                            segment_ix: *segment_ix,
+                            start_line_ix: *start_line_ix,
+                        },
                     });
                 }
             }
@@ -1495,9 +1546,11 @@ mod tests {
                 ))
             );
 
+            // #941: Start drag in Split mode and verify leaving Split ends the drag.
+            s.set_mode(DiffMode::Split, cx);
             s.begin_split_resize(px(400.), 800.0, 0.2, 0.8, cx);
             assert!(s.is_resizing_split());
-            s.set_mode(DiffMode::Split, cx);
+            s.set_mode(DiffMode::Unified, cx);
             assert!(!s.is_resizing_split());
         });
     }
@@ -1629,10 +1682,77 @@ mod tests {
 
             s.toggle_file_collapsed(0, cx);
             s.toggle_file_collapsed(1, cx);
+            // #910: Stale HunkHeader and Fold anchors must return false without uncollapsing.
+            let stale_hunk = DiffTopAnchor {
+                anchor: DiffRowAnchor::HunkHeader {
+                    path: "src/hunked.rs".into(),
+                    segment_ix: 99,
+                },
+                offset_in_item: px(0.),
+            };
+            let stale_fold = DiffTopAnchor {
+                anchor: DiffRowAnchor::Fold {
+                    first_line: DiffLinePosition::new("src/folded.rs", DiffSide::Modified, 9999),
+                },
+                offset_in_item: px(0.),
+            };
+            assert!(!s.restore_top_anchor(&stale_hunk, true, cx));
+            assert!(!s.restore_top_anchor(&stale_fold, true, cx));
+            assert!(s.collapsed_files.contains("src/folded.rs"));
+            assert!(s.collapsed_files.contains("src/hunked.rs"));
             assert!(s.restore_top_anchor(&fold_anchor, true, cx));
             assert_eq!(s.top_visible_anchor(), Some(fold_anchor));
             assert!(s.restore_top_anchor(&hunk_anchor, true, cx));
             assert_eq!(s.top_visible_anchor(), Some(hunk_anchor));
+        });
+    }
+
+    #[gpui::test]
+    async fn restore_anchor_resets_active_change_and_mode_switch_resets_line_offset(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let doc = DiffDocument::from_snapshots(
+            "src/multi.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\n",
+            "l1\nl2 changed\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12 changed\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\n",
+        );
+        let state = cx.new(|cx| DiffState::new(vec![doc], cx));
+        state.update(cx, |s, cx| {
+            // #920: Restoring to the file header clears active_change_row.
+            assert!(s.change_rows.len() >= 2);
+            s.next_change(cx);
+            assert_eq!(s.active_change_row, Some(s.change_rows[0]));
+            let header_anchor = DiffTopAnchor {
+                anchor: DiffRowAnchor::FileHeader {
+                    path: "src/multi.rs".into(),
+                },
+                offset_in_item: px(0.),
+            };
+            assert!(s.restore_top_anchor(&header_anchor, true, cx));
+            assert_eq!(s.active_change_row, None);
+
+            // #921: Switching Split -> Unified resets a line anchor's pixel offset to 0.
+            s.set_mode(DiffMode::Split, cx);
+            let split_line_row = s
+                .rows()
+                .iter()
+                .position(|r| matches!(r, DisplayRow::SplitLine { .. }))
+                .expect("split line row");
+            s.restore_scroll_top(
+                ListOffset {
+                    item_ix: split_line_row,
+                    offset_in_item: px(150.),
+                },
+                cx,
+            );
+            s.set_mode(DiffMode::Unified, cx);
+            assert_eq!(s.scroll_top().offset_in_item, px(0.));
         });
     }
 }

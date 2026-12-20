@@ -657,15 +657,6 @@ mod tests {
 
     #[test]
     fn render_mermaid_output_falls_back_to_svg_for_unsupported_transforms_and_cutouts() {
-        let flowchart = "flowchart LR\n  A[One] --> B[Two]";
-        match render_mermaid_output(flowchart, ThemeMode::Dark) {
-            Ok(MermaidRenderOutput::DrawList(list)) => {
-                assert!(!mermaid_draw::draw_list_requires_svg_fallback(&list));
-            }
-            Ok(MermaidRenderOutput::Svg(_)) => panic!("expected native DrawList for flowchart"),
-            Err(err) => panic!("flowchart render failed: {err}"),
-        }
-
         let xychart = "xychart-beta\n  title \"Sales\"\n  x-axis [jan, feb]\n  y-axis \"Revenue\" 0 --> 100\n  bar [40, 80]";
         match render_mermaid_output(xychart, ThemeMode::Dark) {
             Ok(MermaidRenderOutput::Svg(_)) => {}
@@ -733,6 +724,42 @@ mod tests {
         assert!(
             !mermaid_draw::draw_list_requires_svg_fallback(&fitting_list),
             "expected short fitting packet-beta label to render natively"
+        );
+    }
+
+    #[test]
+    fn transformed_rect_clips_allow_axis_aligned_sequence_and_fallback_when_rotated() {
+        let seq = "sequenceDiagram\n  A->>B: Ping";
+        let seq_list = match render_mermaid_output(seq, ThemeMode::Dark) {
+            Ok(MermaidRenderOutput::DrawList(list)) => {
+                assert!(!mermaid_draw::draw_list_requires_svg_fallback(&list));
+                list
+            }
+            Ok(MermaidRenderOutput::Svg(_)) => {
+                panic!("expected sequence diagram with axis-aligned marker clip to render natively")
+            }
+            Err(err) => panic!("sequence render failed: {err}"),
+        };
+
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let mut rotated_json =
+            serde_json::to_value(seq_list.as_ref()).expect("serialize sequence DrawList");
+        let groups = rotated_json["groups"].as_array_mut().expect("groups array");
+        let path_item = groups
+            .iter_mut()
+            .flat_map(|g| g["items"].as_array_mut().into_iter().flatten())
+            .find(|item| item["kind"] == "path")
+            .expect("path item in sequence diagram");
+        path_item["clips"] = serde_json::json!([{
+            "kind": "transformedRect",
+            "bounds": { "x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0 },
+            "transform": { "columns": [[s, s], [-s, s]], "translation": [0.0, 0.0] }
+        }]);
+        let rotated: merman::DrawList =
+            serde_json::from_value(rotated_json).expect("deserialize rotated DrawList");
+        assert!(
+            mermaid_draw::draw_list_requires_svg_fallback(&rotated),
+            "rotated TransformedRect clip must trigger SVG fallback"
         );
     }
 

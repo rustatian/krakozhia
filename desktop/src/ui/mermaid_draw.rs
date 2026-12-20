@@ -78,6 +78,47 @@ fn apply_transform(pt: [f64; 2], transform: Option<DrawGroupTransform>) -> [f64;
     }
 }
 
+fn compose_transform(
+    outer: Option<DrawGroupTransform>,
+    inner: DrawGroupTransform,
+) -> DrawGroupTransform {
+    match outer {
+        None => inner,
+        Some(o) => DrawGroupTransform {
+            columns: [
+                [
+                    o.columns[0][0] * inner.columns[0][0] + o.columns[1][0] * inner.columns[0][1],
+                    o.columns[0][1] * inner.columns[0][0] + o.columns[1][1] * inner.columns[0][1],
+                ],
+                [
+                    o.columns[0][0] * inner.columns[1][0] + o.columns[1][0] * inner.columns[1][1],
+                    o.columns[0][1] * inner.columns[1][0] + o.columns[1][1] * inner.columns[1][1],
+                ],
+            ],
+            translation: apply_transform(inner.translation, Some(o)),
+        },
+    }
+}
+
+fn is_axis_aligned_rect_transform(t: DrawGroupTransform) -> bool {
+    (t.columns[0][1].abs() < 1e-6 && t.columns[1][0].abs() < 1e-6)
+        || (t.columns[0][0].abs() < 1e-6 && t.columns[1][1].abs() < 1e-6)
+}
+
+fn path_clips_require_svg_fallback(
+    clips: &[DrawLocalClip],
+    group_transform: Option<DrawGroupTransform>,
+) -> bool {
+    clips.iter().any(|clip| match *clip {
+        DrawLocalClip::Rect { .. } => {
+            group_transform.is_some_and(|t| !is_axis_aligned_rect_transform(t))
+        }
+        DrawLocalClip::TransformedRect { transform, .. } => {
+            !is_axis_aligned_rect_transform(compose_transform(group_transform, transform))
+        }
+    })
+}
+
 fn is_axis_aligned_identity(transform: Option<DrawGroupTransform>) -> bool {
     match transform {
         None => true,
@@ -547,12 +588,20 @@ fn paint_draw_text_runs(
 /// Returns true when `draw_list` uses transforms or cutout windows that require SVG rendering.
 pub(super) fn draw_list_requires_svg_fallback(draw_list: &DrawList) -> bool {
     for group in draw_list.groups() {
-        let non_identity =
-            !is_axis_aligned_identity(group.effects.as_ref().and_then(|e| e.transform));
+        let group_transform = group.effects.as_ref().and_then(|e| e.transform);
+        if group.effects.as_ref().and_then(|e| e.clip).is_some()
+            && group_transform.is_some_and(|t| !is_axis_aligned_rect_transform(t))
+        {
+            return true;
+        }
+        let non_identity = !is_axis_aligned_identity(group_transform);
         for item in &group.items {
             match item {
                 DrawItem::WindowedPath { path, window } => {
                     if !window.cutouts.is_empty() || !window.circle_cutouts.is_empty() {
+                        return true;
+                    }
+                    if path_clips_require_svg_fallback(&path.clips, group_transform) {
                         return true;
                     }
                     if non_identity
@@ -575,15 +624,19 @@ pub(super) fn draw_list_requires_svg_fallback(draw_list: &DrawList) -> bool {
                 {
                     return true;
                 }
-                DrawItem::Path(path)
+                DrawItem::Path(path) => {
+                    if path_clips_require_svg_fallback(&path.clips, group_transform) {
+                        return true;
+                    }
                     if non_identity
                         && (path.paint.stroke.is_some()
                             || path
                                 .commands
                                 .iter()
-                                .any(|cmd| matches!(cmd, DrawPathCommand::ArcTo { .. }))) =>
-                {
-                    return true;
+                                .any(|cmd| matches!(cmd, DrawPathCommand::ArcTo { .. })))
+                    {
+                        return true;
+                    }
                 }
                 _ => {}
             }
@@ -601,29 +654,23 @@ fn paint_draw_path_with_clips(
 ) {
     let mut mask_bounds: Option<Bounds<Pixels>> = None;
     for clip in &draw_path.clips {
-        if let DrawLocalClip::Rect { bounds, .. } = *clip {
-            let mapped = ctx.map_box(bounds, transform);
-            mask_bounds = Some(match mask_bounds {
-                Some(acc) => acc.intersect(&mapped),
-                None => mapped,
-            });
-        }
-    }
-    if let Some(bounds) = mask_bounds {
-        if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
-            return;
-        }
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            paint_path_commands(
-                &draw_path.commands,
-                draw_path.paint,
-                opacity,
-                transform,
-                ctx,
-                window,
-            );
+        let mapped = match *clip {
+            DrawLocalClip::Rect { bounds, .. } => ctx.map_box(bounds, transform),
+            DrawLocalClip::TransformedRect {
+                bounds,
+                transform: clip_t,
+            } => ctx.map_box(bounds, Some(compose_transform(transform, clip_t))),
+        };
+        mask_bounds = Some(match mask_bounds {
+            Some(acc) => acc.intersect(&mapped),
+            None => mapped,
         });
-    } else {
+    }
+    if mask_bounds.is_some_and(|b| b.size.width <= px(0.) || b.size.height <= px(0.)) {
+        return;
+    }
+    let mask = mask_bounds.map(|bounds| ContentMask { bounds });
+    window.with_content_mask(mask, |window| {
         paint_path_commands(
             &draw_path.commands,
             draw_path.paint,
@@ -632,7 +679,7 @@ fn paint_draw_path_with_clips(
             ctx,
             window,
         );
-    }
+    });
 }
 
 fn paint_item(
@@ -721,17 +768,10 @@ pub(super) fn paint_draw_list(
         let group_mask = effects.and_then(|e| e.clip).map(|clip_box| ContentMask {
             bounds: ctx.map_box(clip_box, transform),
         });
-
-        if let Some(mask) = group_mask {
-            window.with_content_mask(Some(mask), |window| {
-                for item in &group.items {
-                    paint_item(item, opacity, transform, &ctx, window, cx);
-                }
-            });
-        } else {
+        window.with_content_mask(group_mask, |window| {
             for item in &group.items {
                 paint_item(item, opacity, transform, &ctx, window, cx);
             }
-        }
+        });
     }
 }

@@ -1745,7 +1745,8 @@ mod tests {
         };
 
         let diff_df = build_diff_from_tutorial(&modified).expect("tutorial diff");
-        assert!(diff_df.additions() > 0 || diff_df.deletions() > 0);
+        assert_eq!(diff_df.additions(), 1);
+        assert_eq!(diff_df.deletions(), 1);
         assert_eq!(diff_df.status(), DiffFileStatus::Modified);
         assert_eq!(diff_df.language().as_ref(), "rust");
 
