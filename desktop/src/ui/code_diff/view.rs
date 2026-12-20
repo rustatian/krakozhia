@@ -458,7 +458,23 @@ impl RenderOnce for Diff {
             el.w_full().min_w(snapshot.estimated_content_width)
         });
 
+        let reserve = f32::from(Scrollbar::width());
+        let unified_w = f32::from(horizontal.bounds().size.width);
+        let unified_overflow = if !is_split && !soft_wrap {
+            (f32::from(snapshot.estimated_content_width) - unified_w).max(0.0)
+        } else {
+            0.0
+        };
+        let horiz_for_prepaint = horizontal.clone();
         let tracked_strip = div()
+            .when(is_split, |el| {
+                el.on_children_prepainted(move |_, window, _| {
+                    let laid_out_w = f32::from(horiz_for_prepaint.bounds().size.width);
+                    if (laid_out_w - split_viewport_w).abs() > 0.5 {
+                        window.request_animation_frame();
+                    }
+                })
+            })
             .id(("code-diff-strip", entity_uid))
             .size_full()
             .overflow_x_hidden()
@@ -487,11 +503,17 @@ impl RenderOnce for Diff {
                 });
             })
             .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                if !state_for_up.read(cx).is_resizing_split() {
+                    return;
+                }
                 state_for_up.update(cx, |state, cx| {
                     state.end_split_resize(cx);
                 });
             })
             .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                if !state_for_out.read(cx).is_resizing_split() {
+                    return;
+                }
                 state_for_out.update(cx, |state, cx| {
                     state.end_split_resize(cx);
                 });
@@ -558,13 +580,28 @@ impl RenderOnce for Diff {
                                 ScrollableMask::new(Axis::Horizontal, &right_scroll)
                                     .id(("code-diff-split-right-hmask", entity_uid)),
                             )
-                            .child(
-                                div().absolute().inset_0().pr(px(12.)).child(
-                                    Scrollbar::horizontal(&right_scroll)
-                                        .viewport_from_layout()
-                                        .mode(ScrollbarMode::Always),
-                                ),
-                            ),
+                            .child({
+                                let reserve_right = right_overflow > 0.0 && right_w > reserve;
+                                let right_sb = Scrollbar::horizontal(&right_scroll)
+                                    .viewport_from_layout()
+                                    .mode(ScrollbarMode::Always);
+                                let right_sb = if reserve_right {
+                                    right_sb.scroll_size(size(
+                                        px(right_w - reserve + right_overflow),
+                                        px(0.0),
+                                    ))
+                                } else {
+                                    right_sb
+                                };
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .when(reserve_right, |el| el.right(px(reserve)))
+                                    .when(!reserve_right, |el| el.right_0())
+                                    .child(right_sb)
+                            }),
                     )
                 },
             )
@@ -575,12 +612,25 @@ impl RenderOnce for Diff {
                     .child(Scrollbar::vertical(&vertical_list).viewport_from_layout()),
             )
             .when(!soft_wrap && !is_split && snapshot.has_rows, |el| {
+                let reserve_right = unified_overflow > 0.0 && unified_w > reserve;
+                let unified_sb = Scrollbar::horizontal(&horizontal)
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always);
+                let unified_sb = if reserve_right {
+                    unified_sb
+                        .scroll_size(size(px(unified_w - reserve + unified_overflow), px(0.0)))
+                } else {
+                    unified_sb
+                };
                 el.child(
-                    div().absolute().inset_0().child(
-                        Scrollbar::horizontal(&horizontal)
-                            .viewport_from_layout()
-                            .mode(ScrollbarMode::Always),
-                    ),
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .when(reserve_right, |el| el.right(px(reserve)))
+                        .when(!reserve_right, |el| el.right_0())
+                        .child(unified_sb),
                 )
             })
             .when(
@@ -1712,6 +1762,17 @@ fn render_unified_line_row(
     line_row.into_any_element()
 }
 
+fn split_cell_size<E: Styled>(el: E, side: DiffSide, cfg: &RenderConfig) -> E {
+    if cfg.split_viewport_w > 1.0 && side == DiffSide::Original {
+        let left_w = ((cfg.split_viewport_w - 1.0) * cfg.split_ratio).round();
+        el.w(px(left_w)).flex_shrink_0()
+    } else if side == DiffSide::Original {
+        el.w(relative(cfg.split_ratio)).flex_shrink_0()
+    } else {
+        el.flex_1().min_w_0()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_split_side_cell(
     row_ix: usize,
@@ -1728,18 +1789,8 @@ fn render_split_side_cell(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let split_cell_size = |el: gpui::Div| {
-        if cfg.split_viewport_w > 1.0 && side == DiffSide::Original {
-            let left_w = ((cfg.split_viewport_w - 1.0) * cfg.split_ratio).round();
-            el.w(px(left_w)).flex_shrink_0()
-        } else if side == DiffSide::Original {
-            el.w(relative(cfg.split_ratio)).flex_shrink_0()
-        } else {
-            el.flex_1().min_w_0()
-        }
-    };
     let Some(line_ix) = line_ix else {
-        return split_cell_size(div())
+        return split_cell_size(div(), side, cfg)
             .min_h(px(LINE_HEIGHT_PX))
             .bg(palette.surface)
             .debug_selector(move || format!("{row_id_tag}-{row_ix}"))
@@ -1922,16 +1973,7 @@ fn render_split_side_cell(
             )
         })
         .child(code_slot);
-    if cfg.split_viewport_w > 1.0 && side == DiffSide::Original {
-        let left_w = ((cfg.split_viewport_w - 1.0) * cfg.split_ratio).round();
-        cell.w(px(left_w)).flex_shrink_0().into_any_element()
-    } else if side == DiffSide::Original {
-        cell.w(relative(cfg.split_ratio))
-            .flex_shrink_0()
-            .into_any_element()
-    } else {
-        cell.flex_1().min_w_0().into_any_element()
-    }
+    split_cell_size(cell, side, cfg).into_any_element()
 }
 
 struct SplitAnnotationEntry<'a> {
@@ -2296,10 +2338,23 @@ mod tests {
         });
         assert!(left_scroll.max_offset().x > px(0.));
         assert!(right_scroll.max_offset().x > px(0.));
-        left_scroll.set_offset(point(px(-120.), px(0.)));
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: left_bounds.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(-120.), px(0.))),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
         draw_frames(visual_cx, 2);
-        assert!(left_scroll.offset().x < px(0.));
-        assert_eq!(right_scroll.offset().x, px(0.));
+        assert!(
+            left_scroll.offset().x < px(0.),
+            "horizontal wheel scroll over left pane must scroll left_scroll, got {:?}",
+            left_scroll.offset().x
+        );
+        assert_eq!(
+            right_scroll.offset().x,
+            px(0.),
+            "horizontal wheel scroll over left pane must leave right_scroll untouched"
+        );
 
         visual_cx.update(|_, cx| {
             diff_state.update(cx, |s, cx| {
