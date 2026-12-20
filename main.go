@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -179,43 +180,18 @@ func runServe() error {
 		workers = n
 	}
 
-	grpcSrv := grpcserver.New(grpcserver.Config{
-		Server:         srv,
-		Token:          token,
-		TLSCredentials: grpcTLSCreds,
-	})
-	grpcLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcListen)
+	grpcPair, err := newGRPCListenerPair(ctx, srv, token, grpcListen, grpcInternalListen, grpcTLSCreds)
 	if err != nil {
-		return fmt.Errorf("listen grpc %s: %w", grpcListen, err)
+		return err
 	}
 
-	var (
-		grpcInternalSrv *grpcserver.Server
-		grpcInternalLis net.Listener
-	)
-	if grpcInternalListen != "" {
-		grpcInternalLis, err = (&net.ListenConfig{}).Listen(ctx, "tcp", grpcInternalListen)
-		if err != nil {
-			_ = grpcLis.Close()
-			return fmt.Errorf("listen internal grpc %s: %w", grpcInternalListen, err)
-		}
-		grpcInternalSrv = grpcserver.New(grpcserver.Config{
-			Server: srv,
-			Token:  token,
-		})
-	}
-
-	var (
-		wfWG sync.WaitGroup
-		wg   sync.WaitGroup
-	)
+	var wg sync.WaitGroup
 	defer func() {
 		stop()
-		wfWG.Wait()
 		wg.Wait()
 	}()
 	if workflowWorkerEnabled {
-		wfWG.Go(func() {
+		wg.Go(func() {
 			if runErr := reviewworker.RunWorkflowWorker(ctx, auditWF, serverWorkflowCallbacks{reviews: srv.Reviews()}, slog.Default()); runErr != nil {
 				slog.Error("temporal review workflow worker exited with error", "error", runErr)
 			}
@@ -255,24 +231,7 @@ func runServe() error {
 			errCh <- fmt.Errorf("http serve: %w", err)
 		}
 	})
-	wg.Go(func() {
-		if grpcTLSCreds != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve grpc (tls) listening on %s\n", grpcListen)
-		} else {
-			_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve grpc listening on %s\n", grpcListen)
-		}
-		if err := grpcSrv.Serve(grpcLis); err != nil {
-			errCh <- fmt.Errorf("grpc serve: %w", err)
-		}
-	})
-	if grpcInternalSrv != nil {
-		wg.Go(func() {
-			_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve internal grpc (plaintext) listening on %s\n", grpcInternalListen)
-			if err := grpcInternalSrv.Serve(grpcInternalLis); err != nil {
-				errCh <- fmt.Errorf("internal grpc serve: %w", err)
-			}
-		})
-	}
+	grpcPair.serve(&wg, errCh, os.Stderr)
 
 	shutdownAll := func() error {
 		stop()
@@ -285,17 +244,11 @@ func runServe() error {
 			httpErr = httpSrv.Shutdown(shutCtx)
 		})
 		shutWG.Go(func() {
-			grpcSrv.Shutdown(shutCtx)
+			grpcPair.shutdown(shutCtx)
 		})
-		if grpcInternalSrv != nil {
-			shutWG.Go(func() {
-				grpcInternalSrv.Shutdown(shutCtx)
-			})
-		}
-		shutWG.Go(wfWG.Wait)
 		shutWG.Wait()
-		srv.Close()
 		wg.Wait()
+		srv.Close()
 		return httpErr
 	}
 
@@ -306,6 +259,88 @@ func runServe() error {
 	case <-ctx.Done():
 		return shutdownAll()
 	}
+}
+
+type grpcListenerPair struct {
+	externalSrv    *grpcserver.Server
+	externalLis    net.Listener
+	externalListen string
+	externalTLS    bool
+	internalSrv    *grpcserver.Server
+	internalLis    net.Listener
+	internalListen string
+}
+
+func newGRPCListenerPair(
+	ctx context.Context,
+	srv *server.Server,
+	token string,
+	grpcListen string,
+	grpcInternalListen string,
+	tlsCreds credentials.TransportCredentials,
+) (*grpcListenerPair, error) {
+	extLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcListen)
+	if err != nil {
+		return nil, fmt.Errorf("listen grpc %s: %w", grpcListen, err)
+	}
+	pair := &grpcListenerPair{
+		externalSrv: grpcserver.New(grpcserver.Config{
+			Server:         srv,
+			Token:          token,
+			TLSCredentials: tlsCreds,
+		}),
+		externalLis:    extLis,
+		externalListen: grpcListen,
+		externalTLS:    tlsCreds != nil,
+	}
+	if grpcInternalListen != "" {
+		intLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcInternalListen)
+		if err != nil {
+			_ = extLis.Close()
+			return nil, fmt.Errorf("listen internal grpc %s: %w", grpcInternalListen, err)
+		}
+		pair.internalLis = intLis
+		pair.internalListen = grpcInternalListen
+		pair.internalSrv = grpcserver.New(grpcserver.Config{
+			Server: srv,
+			Token:  token,
+		})
+	}
+	return pair, nil
+}
+
+func (p *grpcListenerPair) serve(wg *sync.WaitGroup, errCh chan<- error, logOut io.Writer) {
+	wg.Go(func() {
+		if p.externalTLS {
+			_, _ = fmt.Fprintf(logOut, "krakozhia serve grpc (tls) listening on %s\n", p.externalListen)
+		} else {
+			_, _ = fmt.Fprintf(logOut, "krakozhia serve grpc listening on %s\n", p.externalListen)
+		}
+		if err := p.externalSrv.Serve(p.externalLis); err != nil {
+			errCh <- fmt.Errorf("grpc serve: %w", err)
+		}
+	})
+	if p.internalSrv != nil {
+		wg.Go(func() {
+			_, _ = fmt.Fprintf(logOut, "krakozhia serve internal grpc (plaintext) listening on %s\n", p.internalListen)
+			if err := p.internalSrv.Serve(p.internalLis); err != nil {
+				errCh <- fmt.Errorf("internal grpc serve: %w", err)
+			}
+		})
+	}
+}
+
+func (p *grpcListenerPair) shutdown(ctx context.Context) {
+	var shutWG sync.WaitGroup
+	shutWG.Go(func() {
+		p.externalSrv.Shutdown(ctx)
+	})
+	if p.internalSrv != nil {
+		shutWG.Go(func() {
+			p.internalSrv.Shutdown(ctx)
+		})
+	}
+	shutWG.Wait()
 }
 
 type serverWorkflowCallbacks struct {

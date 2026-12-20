@@ -9,10 +9,12 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,7 +28,6 @@ import (
 
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/githubsync"
-	"github.com/rustatian/krakozhia/internal/grpcserver"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 )
@@ -305,76 +306,95 @@ func TestDualGRPCListenersTLSAndInternalPlaintext(t *testing.T) {
 		t.Fatal("failed to append test certificate")
 	}
 
-	srv := server.New(server.Config{Token: token, Version: "test-v1"})
+	t.Run("enabled_tls_and_plaintext", func(t *testing.T) {
+		t.Parallel()
+		srv := server.New(server.Config{Token: token, Version: "test-v1"})
+		pair, err := newGRPCListenerPair(t.Context(), srv, token, "127.0.0.1:0", "127.0.0.1:0", tlsCreds)
+		if err != nil {
+			srv.Close()
+			t.Fatalf("newGRPCListenerPair: %v", err)
+		}
 
-	tlsSrv := grpcserver.New(grpcserver.Config{Server: srv, Token: token, TLSCredentials: tlsCreds})
-	plainSrv := grpcserver.New(grpcserver.Config{Server: srv, Token: token})
-
-	tlsLis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		srv.Close()
-		t.Fatalf("listen tls: %v", err)
-	}
-	plainLis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		_ = tlsLis.Close()
-		srv.Close()
-		t.Fatalf("listen plain: %v", err)
-	}
-
-	serveErr := make(chan error, 2)
-	go func() { serveErr <- tlsSrv.Serve(tlsLis) }()
-	go func() { serveErr <- plainSrv.Serve(plainLis) }()
-	t.Cleanup(func() {
-		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
-		defer cancel()
-		tlsSrv.Shutdown(shutCtx)
-		plainSrv.Shutdown(shutCtx)
-		srv.Close()
-		for range 2 {
-			if sErr := <-serveErr; sErr != nil {
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+		pair.serve(&wg, errCh, io.Discard)
+		t.Cleanup(func() {
+			shutCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+			defer cancel()
+			pair.shutdown(shutCtx)
+			wg.Wait()
+			srv.Close()
+			close(errCh)
+			for sErr := range errCh {
 				t.Errorf("grpc Serve error: %v", sErr)
 			}
+		})
+
+		plainConn, err := grpc.NewClient(pair.internalLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("dial plain: %v", err)
+		}
+		defer func() { _ = plainConn.Close() }()
+
+		healthResp, err := healthpb.NewHealthClient(plainConn).Check(t.Context(), &healthpb.HealthCheckRequest{})
+		if err != nil || healthResp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+			t.Fatalf("plain health check = %v, %v; want SERVING", healthResp, err)
+		}
+
+		plainOps := pb.NewOpsServiceClient(plainConn)
+		if _, err := plainOps.GetMeta(t.Context(), &pb.GetMetaRequest{}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("plain unauthenticated GetMeta code = %s (%v), want Unauthenticated", status.Code(err), err)
+		}
+		authedCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+token))
+		if _, err := plainOps.GetMeta(authedCtx, &pb.GetMetaRequest{}); err != nil {
+			t.Fatalf("plain authenticated GetMeta: %v", err)
+		}
+
+		tlsConn, err := grpc.NewClient(pair.externalLis.Addr().String(), grpc.WithTransportCredentials(credentials.NewClientTLSFromCert(pool, "localhost")))
+		if err != nil {
+			t.Fatalf("dial tls: %v", err)
+		}
+		defer func() { _ = tlsConn.Close() }()
+		if _, err := pb.NewOpsServiceClient(tlsConn).GetMeta(authedCtx, &pb.GetMetaRequest{}); err != nil {
+			t.Fatalf("tls authenticated GetMeta: %v", err)
+		}
+
+		badPlainConn, err := grpc.NewClient(pair.externalLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("dial tls with plaintext: %v", err)
+		}
+		defer func() { _ = badPlainConn.Close() }()
+		callCtx, cancel := context.WithTimeout(authedCtx, 2*time.Second)
+		defer cancel()
+		if _, err := pb.NewOpsServiceClient(badPlainConn).GetMeta(callCtx, &pb.GetMetaRequest{}); err == nil {
+			t.Fatal("expected plaintext call to TLS listener to fail")
 		}
 	})
 
-	plainConn, err := grpc.NewClient(plainLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("dial plain: %v", err)
-	}
-	defer func() { _ = plainConn.Close() }()
-
-	healthResp, err := healthpb.NewHealthClient(plainConn).Check(t.Context(), &healthpb.HealthCheckRequest{})
-	if err != nil || healthResp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
-		t.Fatalf("plain health check = %v, %v; want SERVING", healthResp, err)
-	}
-
-	plainOps := pb.NewOpsServiceClient(plainConn)
-	if _, err := plainOps.GetMeta(t.Context(), &pb.GetMetaRequest{}); status.Code(err) != codes.Unauthenticated {
-		t.Fatalf("plain unauthenticated GetMeta code = %s (%v), want Unauthenticated", status.Code(err), err)
-	}
-	authedCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+token))
-	if _, err := plainOps.GetMeta(authedCtx, &pb.GetMetaRequest{}); err != nil {
-		t.Fatalf("plain authenticated GetMeta: %v", err)
-	}
-
-	tlsConn, err := grpc.NewClient(tlsLis.Addr().String(), grpc.WithTransportCredentials(credentials.NewClientTLSFromCert(pool, "localhost")))
-	if err != nil {
-		t.Fatalf("dial tls: %v", err)
-	}
-	defer func() { _ = tlsConn.Close() }()
-	if _, err := pb.NewOpsServiceClient(tlsConn).GetMeta(authedCtx, &pb.GetMetaRequest{}); err != nil {
-		t.Fatalf("tls authenticated GetMeta: %v", err)
-	}
-
-	badPlainConn, err := grpc.NewClient(tlsLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("dial tls with plaintext: %v", err)
-	}
-	defer func() { _ = badPlainConn.Close() }()
-	callCtx, cancel := context.WithTimeout(authedCtx, 2*time.Second)
-	defer cancel()
-	if _, err := pb.NewOpsServiceClient(badPlainConn).GetMeta(callCtx, &pb.GetMetaRequest{}); err == nil {
-		t.Fatal("expected plaintext call to TLS listener to fail")
-	}
+	t.Run("disabled_internal_listener", func(t *testing.T) {
+		t.Parallel()
+		srv := server.New(server.Config{Token: token, Version: "test-v1"})
+		pair, err := newGRPCListenerPair(t.Context(), srv, token, "127.0.0.1:0", "", tlsCreds)
+		if err != nil {
+			srv.Close()
+			t.Fatalf("newGRPCListenerPair: %v", err)
+		}
+		if pair.internalSrv != nil || pair.internalLis != nil {
+			pair.shutdown(t.Context())
+			srv.Close()
+			t.Fatalf("expected nil internal server and listener when disabled, got %+v", pair)
+		}
+		var wg sync.WaitGroup
+		errCh := make(chan error, 1)
+		pair.serve(&wg, errCh, io.Discard)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		pair.shutdown(shutCtx)
+		wg.Wait()
+		srv.Close()
+		close(errCh)
+		for sErr := range errCh {
+			t.Errorf("grpc Serve error: %v", sErr)
+		}
+	})
 }

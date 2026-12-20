@@ -38,6 +38,10 @@ spec:
             - name: grpc
               containerPort: 9090
               protocol: TCP
+            # Optional: internal plaintext gRPC listener for in-cluster workers only.
+            # - name: grpc-internal
+            #   containerPort: 9091
+            #   protocol: TCP
           env:
             - name: KRAKOZHIA_LISTEN
               value: ":8080"

@@ -39,6 +39,13 @@ kubectl -n krakozhia port-forward svc/krakozhia 8080:8080 9090:9090 &
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-Port `9090` also exposes unauthenticated `grpc.health.v1.Health` alongside `krakozhia.v1.*` gRPC services. To avoid external TLS SAN mismatches and hairpin routing for in-cluster workers, set `KRAKOZHIA_GRPC_INTERNAL_LISTEN=:9091` to start an internal plaintext ClusterIP-only gRPC listener protected by the same Bearer token, and set `KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true` to run the pure-Go `krakozhia-review-workflow` worker in-process while activity pods run `krakozhia review worker --workflow-worker=false`.
+Port `9090` also exposes unauthenticated `grpc.health.v1.Health` alongside `krakozhia.v1.*` gRPC services.
+
+To avoid external TLS SAN mismatches and hairpin routing for in-cluster workers, enable the internal plaintext gRPC listener and the in-process review workflow worker:
+
+1. Set `KRAKOZHIA_GRPC_INTERNAL_LISTEN=:9091` in [krakozhia/deployment.yaml](krakozhia/deployment.yaml) and uncomment the `grpc-internal` container port (`9091`).
+2. Add port `9091` (`targetPort: 9091`, TCP) only to the internal `ClusterIP` Service in [krakozhia/service.yaml](krakozhia/service.yaml). Never expose port `9091` on `grpc-lb.example.yaml` because `:9091` binds plaintext HTTP/2 on all container interfaces and sends Bearer tokens unencrypted.
+3. Set `KRAKOZHIA_TEMPORAL_ADDRESS` and set `KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true` in [krakozhia/deployment.yaml](krakozhia/deployment.yaml) so `krakozhia serve` runs the pure-Go `krakozhia-review-workflow` worker in-process.
+4. Run `krakozhia review worker --workflow-worker=false --reviewers agy` on Agy worker pods and `krakozhia review worker --workflow-worker=false --reviewers codex` on Codex worker pods.
 
 After changing the embedding model, run `krakozhia admin reembed` to recompute stored vectors and reset the global rule cache.
