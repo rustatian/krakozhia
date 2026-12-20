@@ -1594,9 +1594,9 @@ fn review_workbench_inbox_filters_status_mutations_and_navigation(cx: &mut TestA
         })
     });
 
-    visual_cx.update(|window, cx| {
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox.set_project_filter_with_input("krakozhia".to_string(), window, cx);
+            inbox.set_project_filter("krakozhia".to_string(), cx);
         });
     });
     pump_until(visual_cx, "inbox filtered by project", || {
@@ -3542,9 +3542,9 @@ fn review_workbench_inbox_custom_project_input_and_concurrent_reload_mutation(
             .any(|r| r.project == "unlisted-proj")
     );
 
-    visual_cx.update(|window, cx| {
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox.clear_project_filter(window, cx);
+            inbox.clear_project_filter(cx);
         });
     });
     pump_until(visual_cx, "project filter cleared", || {
@@ -5203,9 +5203,9 @@ fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppC
         },
     );
 
-    visual_cx.update(|window, cx| {
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox.clear_project_filter(window, cx);
+            inbox.clear_project_filter(cx);
         });
     });
     visual_cx.update_entity(&ws_entity, |store, cx| {

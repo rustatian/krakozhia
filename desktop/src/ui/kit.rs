@@ -217,11 +217,11 @@ pub fn pane_resize_capture_layer(
     .into_any_element()
 }
 
-pub(super) fn compact_search_box(
+fn compact_search_box(
     input: &Entity<InputState>,
     icon_size: f32,
     clear_slot: Option<AnyElement>,
-    debug_selector: Option<String>,
+    debug_prefix: Option<SharedString>,
     palette: ThemePalette,
 ) -> AnyElement {
     let row = h_flex()
@@ -236,7 +236,9 @@ pub(super) fn compact_search_box(
         .border_1()
         .border_color(palette.border)
         .items_center()
-        .when_some(debug_selector, |el, sel| el.debug_selector(move || sel))
+        .when_some(debug_prefix, |el, prefix| {
+            el.debug_selector(move || format!("{prefix}-search"))
+        })
         .child(lucide_icon(
             IconName::Search,
             px(icon_size),
@@ -481,7 +483,7 @@ pub struct DropdownButtonSpec {
 }
 
 #[derive(IntoElement)]
-pub(super) struct DropdownTrigger {
+struct DropdownTrigger {
     base: Stateful<Div>,
     spec: DropdownButtonSpec,
     selected: bool,
@@ -511,18 +513,29 @@ impl Selectable for DropdownTrigger {
 }
 
 impl RenderOnce for DropdownTrigger {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = resolve_button_colors(ActionVariant::Secondary, self.spec.palette);
         let style = resolve_button_size(self.spec.size, true);
         let disabled = self.spec.disabled;
         let selected = self.selected;
         let debug_id = self.spec.id.clone();
+        let focus_handle = window
+            .use_keyed_state(
+                SharedString::from(format!("dropdown-trigger-focus:{}", self.spec.id)),
+                cx,
+                |_, cx| cx.focus_handle(),
+            )
+            .read(cx)
+            .clone();
+        let is_focused = !disabled && focus_handle.is_focused(window);
         let chevron_size = px(match self.spec.size {
             ActionSize::Standard => 13.0,
             ActionSize::Row => 12.0,
         });
         let bg = if selected { colors.hover_bg } else { colors.bg };
-        let border = if selected {
+        let border = if is_focused {
+            self.spec.palette.accent
+        } else if selected {
             colors.hover_border
         } else {
             colors.border
@@ -530,6 +543,9 @@ impl RenderOnce for DropdownTrigger {
 
         self.base
             .debug_selector(move || debug_id.to_string())
+            .when(!disabled || focus_handle.is_focused(window), |el| {
+                el.track_focus(&focus_handle.tab_index(0).tab_stop(!disabled))
+            })
             .h(px(style.height))
             .px(px(style.pad_x))
             .flex_shrink_0()
@@ -570,7 +586,7 @@ impl RenderOnce for DropdownTrigger {
     }
 }
 
-pub(super) fn dropdown_button(spec: DropdownButtonSpec) -> DropdownTrigger {
+fn dropdown_button(spec: DropdownButtonSpec) -> DropdownTrigger {
     let base = div().id(spec.id.clone());
     DropdownTrigger {
         base,
@@ -675,7 +691,7 @@ struct SelectMenuRuntimeState {
     _open_sub: Subscription,
 }
 
-pub(super) fn scroll_select_menu_row_into_view(scroll_handle: &ScrollHandle, row_ix: usize) {
+fn scroll_select_menu_row_into_view(scroll_handle: &ScrollHandle, row_ix: usize) {
     const ROW_HEIGHT: f32 = 32.0;
     const ROW_STRIDE: f32 = 34.0;
     const VIEWPORT_MAX_H: f32 = 300.0;
@@ -705,7 +721,7 @@ pub(super) fn scroll_select_menu_row_into_view(scroll_handle: &ScrollHandle, row
     }
 }
 
-pub(super) fn dismiss_select_menu(
+fn dismiss_select_menu(
     popover: &Entity<PopoverState>,
     search: Option<&Entity<InputState>>,
     window: &mut Window,
@@ -723,26 +739,57 @@ pub(super) fn dismiss_select_menu(
     });
 }
 
-/// Renders an elevated, scrollable, optionally searchable select menu popover matching Hex.
-pub fn select_menu(
-    spec: SelectMenuSpec,
-    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
-) -> AnyElement {
+pub(super) enum PopoverWidth {
+    MinMax { min: f32, max: f32 },
+    Fixed(f32),
+}
+
+pub(super) enum PopoverRowIdMode {
+    ByIndex,
+    ByLabel,
+}
+
+type PopoverSelectFn = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+type PopoverQueryFn = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+pub(super) struct SearchablePopoverSpec {
+    pub trigger: DropdownButtonSpec,
+    pub state_prefix: SharedString,
+    pub row_id_prefix: SharedString,
+    pub options: Vec<SelectMenuOption>,
+    pub anchor: Anchor,
+    pub width: PopoverWidth,
+    pub searchable: bool,
+    pub search_placeholder: SharedString,
+    pub empty_label: &'static str,
+    pub initial_select_first_checked: bool,
+    pub dismiss_on_select: bool,
+    pub row_id_mode: PopoverRowIdMode,
+    pub on_select: PopoverSelectFn,
+    pub on_submit_query: Option<PopoverQueryFn>,
+}
+
+/// Renders an elevated, scrollable, optionally searchable menu popover shared by `select_menu` and project filters.
+pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
     if spec.trigger.disabled {
         return dropdown_button(spec.trigger).into_any_element();
     }
     let trigger_id = spec.trigger.id.clone();
     let palette = spec.trigger.palette;
     let options = Rc::new(spec.options);
-    let searchable = options.len() > spec.searchable_threshold;
-    let search_placeholder = spec
-        .search_placeholder
-        .unwrap_or_else(|| "Filter options...".into());
-    let on_select = Rc::new(on_select);
-    let popover_id = SharedString::from(format!("{trigger_id}-popover"));
-    let menu_trigger_id = trigger_id;
+    let searchable = spec.searchable;
+    let search_placeholder = spec.search_placeholder;
+    let empty_label = spec.empty_label;
+    let state_prefix = spec.state_prefix;
+    let row_id_prefix = spec.row_id_prefix;
+    let initial_select_first_checked = spec.initial_select_first_checked;
+    let dismiss_on_select = spec.dismiss_on_select;
+    let row_id_mode = Rc::new(spec.row_id_mode);
+    let on_select = spec.on_select;
+    let on_submit_query = spec.on_submit_query;
+    let popover_id = SharedString::from(format!("{row_id_prefix}-popover"));
 
-    Popover::new(popover_id)
+    let mut popover = Popover::new(popover_id)
         .anchor(spec.anchor)
         .offset(px(6.))
         .p(px(5.))
@@ -750,26 +797,30 @@ pub fn select_menu(
         .bg(palette.surface_elevated)
         .border_1()
         .border_color(palette.border_strong)
-        .min_w(px(spec.min_width))
-        .max_w(px(spec.max_width))
-        .trigger(dropdown_button(spec.trigger))
+        .trigger(dropdown_button(spec.trigger));
+    popover = match spec.width {
+        PopoverWidth::MinMax { min, max } => popover.min_w(px(min)).max_w(px(max)),
+        PopoverWidth::Fixed(w) => popover.w(px(w)),
+    };
+
+    popover
         .content(move |_state, window, cx| {
             let popover_entity = cx.entity();
             let search_state = searchable.then(|| {
                 let placeholder = search_placeholder.clone();
                 window.use_keyed_state(
-                    SharedString::from(format!("select-menu-search:{menu_trigger_id}")),
+                    SharedString::from(format!("{state_prefix}-search:{trigger_id}")),
                     cx,
                     |window, cx| InputState::new(window, cx).placeholder(placeholder),
                 )
             });
             let scroll_state = window.use_keyed_state(
-                SharedString::from(format!("select-menu-scroll:{menu_trigger_id}")),
+                SharedString::from(format!("{state_prefix}-scroll:{trigger_id}")),
                 cx,
                 |_, _| ScrollHandle::new(),
             );
             let runtime_state = window.use_keyed_state(
-                SharedString::from(format!("select-menu-runtime:{menu_trigger_id}")),
+                SharedString::from(format!("{state_prefix}-runtime:{trigger_id}")),
                 cx,
                 {
                     let popover_obs = popover_entity.clone();
@@ -811,24 +862,35 @@ pub fn select_menu(
                     }
                 },
             );
-            if let Some(latest_search) = &search_state
-                && runtime_state
+            let focus_handle = runtime_state.read(cx).focus_handle.clone();
+            if let Some(latest_search) = &search_state {
+                let prev_search_id = runtime_state
                     .read(cx)
                     .search
                     .as_ref()
-                    .map(Entity::entity_id)
-                    != Some(latest_search.entity_id())
-            {
-                let latest_search = latest_search.clone();
-                runtime_state.update(cx, |state, _| {
-                    state.search = Some(latest_search);
-                });
+                    .map(Entity::entity_id);
+                if prev_search_id != Some(latest_search.entity_id()) {
+                    let should_focus = prev_search_id.is_none()
+                        && !runtime_state.read(cx).needs_focus
+                        && focus_handle.contains_focused(window, cx);
+                    let latest_search_clone = latest_search.clone();
+                    runtime_state.update(cx, |state, _| {
+                        state.search = Some(latest_search_clone);
+                    });
+                    if should_focus {
+                        let focus_target = latest_search.focus_handle(cx);
+                        window.defer(cx, move |window, cx| {
+                            focus_target.focus(window, cx);
+                        });
+                    }
+                }
             }
             let scroll_handle = scroll_state.read(cx).clone();
-            let query = search_state
+            let raw_trimmed = search_state
                 .as_ref()
-                .map(|s| s.read(cx).value().trim().to_ascii_lowercase())
+                .map(|s| s.read(cx).value().trim().to_string())
                 .unwrap_or_default();
+            let query = raw_trimmed.to_lowercase();
 
             let filtered_indices: Rc<Vec<usize>> = Rc::new(
                 options
@@ -838,11 +900,11 @@ pub fn select_menu(
                         if query.is_empty() {
                             return true;
                         }
-                        opt.label.to_ascii_lowercase().contains(&query)
+                        opt.label.to_lowercase().contains(&query)
                             || opt
                                 .detail
                                 .as_ref()
-                                .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
+                                .is_some_and(|d| d.to_lowercase().contains(&query))
                     })
                     .map(|(orig_idx, _)| orig_idx)
                     .collect(),
@@ -856,10 +918,13 @@ pub fn select_menu(
                         detail: opt.detail.clone(),
                     })
             };
-            let first_selected_ix = filtered_indices
-                .iter()
-                .position(|&orig_idx| options[orig_idx].selected);
-            let focus_handle = runtime_state.read(cx).focus_handle.clone();
+            let first_selected_ix = initial_select_first_checked
+                .then(|| {
+                    filtered_indices
+                        .iter()
+                        .position(|&orig_idx| options[orig_idx].selected)
+                })
+                .flatten();
             let mut active_ix = runtime_state.read(cx).active_ix;
             let active_key = runtime_state.read(cx).active_key.clone();
             let needs_focus = runtime_state.read(cx).needs_focus;
@@ -924,7 +989,6 @@ pub fn select_menu(
                 }
             }
             let pending_scroll_ix = runtime_state.read(cx).pending_scroll_ix;
-
             let needs_scroll = filtered_indices.len() > DEFAULT_SELECT_SEARCH_THRESHOLD;
 
             let mut list_rows = v_flex()
@@ -941,14 +1005,21 @@ pub fn select_menu(
                         .items_center()
                         .text_size(px(Metrics::TYPE_DESC))
                         .text_color(palette.fg_subtle)
-                        .child("No matching options"),
+                        .child(empty_label),
                 );
             } else {
                 for (row_pos, &orig_idx) in filtered_indices.iter().enumerate() {
                     let opt = &options[orig_idx];
                     let selected = opt.selected;
                     let is_active = active_ix == Some(row_pos);
-                    let row_id = SharedString::from(format!("{menu_trigger_id}-opt-{orig_idx}"));
+                    let row_id = match *row_id_mode {
+                        PopoverRowIdMode::ByIndex => {
+                            SharedString::from(format!("{row_id_prefix}-opt-{orig_idx}"))
+                        }
+                        PopoverRowIdMode::ByLabel => {
+                            SharedString::from(format!("{row_id_prefix}-opt-{}", opt.label))
+                        }
+                    };
                     let row_debug_id = row_id.clone();
                     let row_popover = popover_entity.clone();
                     let row_search = search_state.clone();
@@ -971,8 +1042,18 @@ pub fn select_menu(
                             .when(!is_active && selected, |el| el.bg(palette.hover))
                             .hover(move |s| s.bg(palette.surface_3))
                             .on_click(move |_, window, cx| {
-                                dismiss_select_menu(&row_popover, row_search.as_ref(), window, cx);
+                                if dismiss_on_select {
+                                    dismiss_select_menu(
+                                        &row_popover,
+                                        row_search.as_ref(),
+                                        window,
+                                        cx,
+                                    );
+                                }
                                 row_on_select(orig_idx, window, cx);
+                                if !dismiss_on_select && let Some(search) = &row_search {
+                                    search.focus_handle(cx).focus(window, cx);
+                                }
                             })
                             .child(
                                 div()
@@ -1026,8 +1107,12 @@ pub fn select_menu(
                 }
             }
 
-            let list_debug_id = format!("{menu_trigger_id}-list");
-            let search_debug_id = format!("{menu_trigger_id}-search");
+            let show_add = on_submit_query.is_some()
+                && !raw_trimmed.is_empty()
+                && !options.iter().any(|opt| opt.label.as_ref() == raw_trimmed);
+            let list_id_prefix = row_id_prefix.clone();
+            let search_debug_prefix = row_id_prefix.clone();
+            let footer_debug_prefix = row_id_prefix.clone();
             let key_options = Rc::clone(&options);
             let key_filtered = Rc::clone(&filtered_indices);
             let key_runtime = runtime_state.clone();
@@ -1035,6 +1120,10 @@ pub fn select_menu(
             let key_search = search_state.clone();
             let key_popover = popover_entity;
             let key_on_select = Rc::clone(&on_select);
+            let key_on_submit = on_submit_query.clone();
+            let key_raw_trimmed = raw_trimmed.clone();
+            let footer_search = search_state.clone();
+            let footer_on_submit = on_submit_query.clone();
             v_flex()
                 .w_full()
                 .min_w_0()
@@ -1095,8 +1184,26 @@ pub fn select_menu(
                                 .active_ix
                                 .and_then(|ix| key_filtered.get(ix).copied());
                             if let Some(orig_idx) = target {
-                                dismiss_select_menu(&key_popover, key_search.as_ref(), window, cx);
+                                if dismiss_on_select {
+                                    dismiss_select_menu(
+                                        &key_popover,
+                                        key_search.as_ref(),
+                                        window,
+                                        cx,
+                                    );
+                                }
                                 key_on_select(orig_idx, window, cx);
+                                if !dismiss_on_select && let Some(search) = &key_search {
+                                    search.focus_handle(cx).focus(window, cx);
+                                }
+                            } else if show_add && let Some(on_submit) = &key_on_submit {
+                                if let Some(search) = &key_search {
+                                    search.update(cx, |state, cx| {
+                                        state.set_value("", window, cx);
+                                    });
+                                    search.focus_handle(cx).focus(window, cx);
+                                }
+                                on_submit(key_raw_trimmed.clone(), window, cx);
                             }
                             cx.stop_propagation();
                         }
@@ -1120,7 +1227,7 @@ pub fn select_menu(
                                 &search,
                                 12.0,
                                 None,
-                                Some(search_debug_id),
+                                Some(search_debug_prefix),
                                 palette,
                             )),
                     )
@@ -1149,8 +1256,8 @@ pub fn select_menu(
                                         }
                                     })
                                 })
-                                .id(SharedString::from(list_debug_id.clone()))
-                                .debug_selector(move || list_debug_id)
+                                .id(SharedString::from(format!("{list_id_prefix}-list")))
+                                .debug_selector(move || format!("{list_id_prefix}-list"))
                                 .w_full()
                                 .min_w_0()
                                 .max_h(px(300.))
@@ -1164,13 +1271,83 @@ pub fn select_menu(
                             el.child(Scrollbar::vertical(&scroll_handle))
                         }),
                 )
+                .when(show_add, |el| {
+                    let footer_id = SharedString::from(format!("{footer_debug_prefix}-add-custom"));
+                    let footer_dbg = footer_id.clone();
+                    let query_for_click = raw_trimmed.clone();
+                    let label = format!("Add \"{raw_trimmed}\"");
+                    el.child(
+                        div()
+                            .id(footer_id)
+                            .debug_selector(move || footer_dbg.to_string())
+                            .w_full()
+                            .mt(px(4.))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .rounded(px(Metrics::RADIUS_SM))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.accent)
+                            .hover(move |s| s.bg(palette.hover))
+                            .on_click(move |_, window, cx| {
+                                if let Some(search) = &footer_search {
+                                    search.update(cx, |state, cx| {
+                                        state.set_value("", window, cx);
+                                    });
+                                    search.focus_handle(cx).focus(window, cx);
+                                }
+                                if let Some(on_submit) = &footer_on_submit {
+                                    on_submit(query_for_click.clone(), window, cx);
+                                }
+                            })
+                            .child(lucide_icon(IconName::Plus, px(ICON_MICRO), palette.accent))
+                            .child(div().min_w_0().truncate().child(label)),
+                    )
+                })
                 .with_animation(
-                    SharedString::from(format!("anim-select-menu-{menu_trigger_id}")),
+                    SharedString::from(format!("anim-{state_prefix}-{trigger_id}")),
                     Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
                     |el, delta| el.opacity(delta),
                 )
         })
         .into_any_element()
+}
+
+/// Renders an elevated, scrollable, optionally searchable select menu popover matching Hex.
+pub fn select_menu(
+    spec: SelectMenuSpec,
+    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let row_id_prefix = spec.trigger.id.clone();
+    let searchable = spec.options.len() > spec.searchable_threshold;
+    let search_placeholder = spec
+        .search_placeholder
+        .unwrap_or_else(|| "Filter options...".into());
+    searchable_popover(SearchablePopoverSpec {
+        trigger: spec.trigger,
+        state_prefix: "select-menu".into(),
+        row_id_prefix,
+        options: spec.options,
+        anchor: spec.anchor,
+        width: PopoverWidth::MinMax {
+            min: spec.min_width,
+            max: spec.max_width,
+        },
+        searchable,
+        search_placeholder,
+        empty_label: "No matching options",
+        initial_select_first_checked: true,
+        dismiss_on_select: true,
+        row_id_mode: PopoverRowIdMode::ByIndex,
+        on_select: Rc::new(on_select),
+        on_submit_query: None,
+    })
 }
 
 /// Renders a standardized `28px` live-status pill for pane headers (`Dashboard`, `Jobs`).
@@ -2766,12 +2943,9 @@ mod tests {
         }
 
         impl Render for DynamicMenuHarness {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let palette = ThemePalette::for_mode(gpui_component::ThemeMode::Dark);
+                let entity = cx.entity();
                 let options = (0..self.count)
                     .map(|ix| {
                         SelectMenuOption::new(format!("Option {ix}"), self.selected == Some(ix))
@@ -2790,7 +2964,12 @@ mod tests {
                         },
                         options,
                     ),
-                    |_, _, _| {},
+                    move |ix, _, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.selected = Some(ix);
+                            cx.notify();
+                        });
+                    },
                 );
                 h_flex()
                     .size_full()
@@ -2967,6 +3146,114 @@ mod tests {
             visual_cx.debug_bounds("dyn-menu-opt-14").is_some(),
             "clearing search on dismiss across searchable true->false->true must show Option 14"
         );
+
+        // #939: Highlight Option 14 in unfiltered list, shrink to 10, and press Enter -> selects index 9.
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.selected = None;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        for _ in 0..14 {
+            visual_cx.simulate_keystrokes("down");
+        }
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.count = 10;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.simulate_keystrokes("enter");
+        visual_cx.run_until_parked();
+        visual_cx.read_entity(&view, |h, _| {
+            assert_eq!(h.selected, Some(9));
+        });
+    }
+
+    #[gpui::test]
+    async fn select_menu_tab_focus_and_dynamic_threshold_focus_handoff(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{AppContext as _, Context, Modifiers, Render, VisualTestContext};
+        use gpui_component::{Root, ThemeMode};
+
+        struct TabMenuHarness {
+            count: usize,
+        }
+        impl Render for TabMenuHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                let options = (0..self.count)
+                    .map(|ix| SelectMenuOption::new(format!("Item {ix}"), false))
+                    .collect();
+                div().size_full().child(select_menu(
+                    SelectMenuSpec::new(
+                        DropdownButtonSpec {
+                            id: "tab-menu".into(),
+                            label: "Open".into(),
+                            icon: None,
+                            size: ActionSize::Standard,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        options,
+                    ),
+                    |_, _, _| {},
+                ))
+            }
+        }
+
+        cx.update(gpui_component::init);
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<TabMenuHarness>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot_copy = std::rc::Rc::clone(&slot);
+        let handle = cx.add_window(|window, cx| {
+            let v = cx.new(|_| TabMenuHarness { count: 8 });
+            *slot_copy.borrow_mut() = Some(v.clone());
+            Root::new(v, window, cx)
+        });
+        let view = slot.borrow().clone().expect("tab menu harness");
+        let mut visual_cx = VisualTestContext::from_window(handle.into(), cx);
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // #918: Tab focuses the dropdown trigger and Enter opens the popover.
+        visual_cx.update(|window, cx| window.focus_next(cx));
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.simulate_keystrokes("enter");
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual_cx.debug_bounds("tab-menu-list").is_some());
+        assert!(visual_cx.debug_bounds("tab-menu-search").is_none());
+
+        // #927: Growing past the search threshold while open hands focus to the new search input.
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.count = 9;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual_cx.debug_bounds("tab-menu-search").is_some());
+        visual_cx.simulate_keystrokes("8");
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(visual_cx.debug_bounds("tab-menu-opt-8").is_some());
+        assert!(visual_cx.debug_bounds("tab-menu-opt-0").is_none());
+        let _ = Modifiers::none();
     }
 
     #[gpui::test]

@@ -1571,9 +1571,9 @@ fn tutorial_workbench_inbox_live_projection_filters_fallback_and_open(cx: &mut T
     );
 
     // Project filter on Active projects locally from WorkspaceStore with zero extra RPCs.
-    visual_cx.update(|window, cx| {
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox.set_project_filter_with_input("krakozhia".to_string(), window, cx);
+            inbox.set_project_filter("krakozhia".to_string(), cx);
         });
     });
     assert_eq!(
@@ -1584,9 +1584,9 @@ fn tutorial_workbench_inbox_live_projection_filters_fallback_and_open(cx: &mut T
         h.server.state.lock().expect("lock").list_requests.len(),
         initial_list_calls
     );
-    visual_cx.update(|window, cx| {
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox.clear_project_filter(window, cx);
+            inbox.clear_project_filter(cx);
         });
     });
 
@@ -1641,9 +1641,9 @@ fn tutorial_workbench_inbox_live_projection_filters_fallback_and_open(cx: &mut T
         .expect("all request recorded");
     assert!(all_req.all_statuses);
 
-    visual_cx.update(|window, cx| {
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox.set_project_filter_with_input("infra".to_string(), window, cx);
+            inbox.set_project_filter("infra".to_string(), cx);
         });
     });
     pump_until(visual_cx, "project filter narrowed All view", || {

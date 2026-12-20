@@ -174,8 +174,8 @@ impl AppShell {
         let settings_view =
             cx.new(|cx| SettingsView::new(&settings, &settings_path, false, window, cx));
         let command_search = cx.new(|cx| CommandSearch::new(window, cx));
-        let reviews_inbox = cx.new(|cx| ReviewsInboxView::new(false, window, cx));
-        let tutorials_inbox = cx.new(|cx| TutorialsInboxView::new(false, window, cx));
+        let reviews_inbox = cx.new(|cx| ReviewsInboxView::new(false, cx));
+        let tutorials_inbox = cx.new(|cx| TutorialsInboxView::new(false, cx));
         let instructions_view = cx.new(|cx| InstructionsView::new(false, window, cx));
         let prompts_view = cx.new(|cx| PromptsView::new(false, window, cx));
         let jobs_view = cx.new(|cx| JobsView::new(false, cx));
@@ -773,13 +773,13 @@ impl AppShell {
             let route = match target {
                 ProjectFilterTarget::Reviews => {
                     this.reviews_inbox.update(cx, |inbox, cx| {
-                        inbox.set_project_filter_with_input(project_name, window, cx);
+                        inbox.set_project_filter(project_name, cx);
                     });
                     AppRoute::Reviews
                 }
                 ProjectFilterTarget::Tutorials => {
                     this.tutorials_inbox.update(cx, |inbox, cx| {
-                        inbox.set_project_filter_with_input(project_name, window, cx);
+                        inbox.set_project_filter(project_name, cx);
                     });
                     AppRoute::Tutorials
                 }

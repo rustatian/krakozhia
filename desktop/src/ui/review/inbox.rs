@@ -306,7 +306,7 @@ impl EventEmitter<ReviewsInboxEvent> for ReviewsInboxView {}
 
 impl ReviewsInboxView {
     /// Initializes the reviews inbox view, observes `WorkspaceStore`, and loads reviews when connected.
-    pub fn new(connected: bool, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(connected: bool, cx: &mut Context<Self>) -> Self {
         let workspace_store = cx.try_global::<WorkspaceStoreGlobal>().map(|g| g.0.clone());
         let mut subscriptions = Vec::new();
         if let Some(ws) = &workspace_store {
@@ -484,7 +484,7 @@ impl ReviewsInboxView {
     }
 
     /// Clears all selected project filters before switching to another server endpoint.
-    pub(crate) fn clear_project_filter(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn clear_project_filter(&mut self, cx: &mut Context<Self>) {
         let had_any = !self.selected_projects.is_empty();
         self.selected_projects.clear();
         if had_any {
@@ -561,12 +561,7 @@ impl ReviewsInboxView {
     }
 
     /// Programmatically sets a single project filter (or clears when empty).
-    pub fn set_project_filter_with_input(
-        &mut self,
-        project: String,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_project_filter(&mut self, project: String, cx: &mut Context<Self>) {
         let trimmed = project.trim().to_string();
         let next = if trimmed.is_empty() {
             BTreeSet::new()
@@ -752,7 +747,7 @@ impl Render for ReviewsInboxView {
         let right_controls = render_project_filter(
             ProjectFilterSpec {
                 id_prefix: "reviews-project-filter",
-                options: &project_options,
+                options: project_options,
                 selected: &self.selected_projects,
                 palette,
             },
@@ -771,8 +766,8 @@ impl Render for ReviewsInboxView {
                 }),
                 on_clear: Rc::new({
                     let view = view.clone();
-                    move |window, cx| {
-                        view.update(cx, |this, cx| this.clear_project_filter(window, cx));
+                    move |_, cx| {
+                        view.update(cx, |this, cx| this.clear_project_filter(cx));
                     }
                 }),
             },
@@ -790,8 +785,8 @@ impl Render for ReviewsInboxView {
             },
             {
                 let view = view.clone();
-                Rc::new(move |window, cx| {
-                    view.update(cx, |this, cx| this.clear_project_filter(window, cx));
+                Rc::new(move |_, cx| {
+                    view.update(cx, |this, cx| this.clear_project_filter(cx));
                 })
             },
         );

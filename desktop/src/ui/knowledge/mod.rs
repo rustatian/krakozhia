@@ -1350,6 +1350,55 @@ mod tests {
             assert!(!h.sync.keep_row_height_hint(&mut h.list_state));
         });
     }
+
+    #[test]
+    fn build_revision_picker_model_table() {
+        struct Case {
+            latest_rev: i32,
+            active_rev: i32,
+            want_labels: &'static [&'static str],
+            want_targets: &'static [i32],
+            want_selected: &'static [bool],
+            want_latest_detail: &'static [Option<&'static str>],
+        }
+        let cases = [
+            Case {
+                latest_rev: 1,
+                active_rev: 1,
+                want_labels: &["r1"],
+                want_targets: &[0],
+                want_selected: &[true],
+                want_latest_detail: &[Some("latest")],
+            },
+            Case {
+                latest_rev: 3,
+                active_rev: 3,
+                want_labels: &["r3", "r2", "r1"],
+                want_targets: &[0, 2, 1],
+                want_selected: &[true, false, false],
+                want_latest_detail: &[Some("latest"), None, None],
+            },
+            Case {
+                latest_rev: 3,
+                active_rev: 1,
+                want_labels: &["r3", "r2", "r1"],
+                want_targets: &[0, 2, 1],
+                want_selected: &[false, false, true],
+                want_latest_detail: &[Some("latest"), None, None],
+            },
+        ];
+        for case in cases {
+            let model = build_revision_picker_model(case.latest_rev, case.active_rev);
+            let labels: Vec<&str> = model.options.iter().map(|o| o.label.as_ref()).collect();
+            let selected: Vec<bool> = model.options.iter().map(|o| o.selected).collect();
+            let details: Vec<Option<&str>> =
+                model.options.iter().map(|o| o.detail.as_deref()).collect();
+            assert_eq!(labels, case.want_labels);
+            assert_eq!(model.target_revs, case.want_targets);
+            assert_eq!(selected, case.want_selected);
+            assert_eq!(details, case.want_latest_detail);
+        }
+    }
 }
 
 #[cfg(test)]
