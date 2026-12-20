@@ -358,11 +358,12 @@ fn compute_text_segment_bounds(
         DrawTextAnchor::Middle => anchor_pt[0] - width * 0.5,
         DrawTextAnchor::End => anchor_pt[0] - width,
     };
+    let pad = font_size * 0.5;
     let half_h = line_h * (seg_count * 0.5 + 1.0);
     Some(DiagramBounds {
-        min_x: x,
+        min_x: x - pad,
         min_y: anchor_pt[1] - half_h,
-        max_x: x + width,
+        max_x: x + width + pad,
         max_y: anchor_pt[1] + half_h,
     })
 }
@@ -1259,7 +1260,6 @@ pub(super) fn paint_draw_list(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::AppContext as _;
     use merman::draw_list::{DrawGroup, DrawGroupEffects, DrawRole, DrawTextRun};
 
     fn test_stroke(width: f64, line_join: DrawLineJoin) -> DrawStroke {
@@ -1594,8 +1594,11 @@ mod tests {
                 .is_empty()
         );
 
-        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
-            struct Probe(PreparedDrawList);
+        let (probe, visual_cx) = cx.add_window_view(move |_window, _cx| {
+            struct Probe {
+                prepared: PreparedDrawList,
+                cull_far: bool,
+            }
             impl gpui::Render for Probe {
                 fn render(
                     &mut self,
@@ -1603,12 +1606,19 @@ mod tests {
                     _cx: &mut gpui::Context<Self>,
                 ) -> impl gpui::IntoElement {
                     let bounds = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(500.)));
-                    let mask = ContentMask {
-                        bounds: Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.))),
+                    let mask = ContentMask { bounds };
+                    let near = self.prepared.group_bounds[0];
+                    let far = if self.cull_far {
+                        Some(DiagramBounds {
+                            min_x: 900.0,
+                            min_y: 900.0,
+                            max_x: 950.0,
+                            max_y: 950.0,
+                        })
+                    } else {
+                        self.prepared.group_bounds[1]
                     };
-                    let near = self.0.group_bounds[0];
-                    let far = self.0.group_bounds[1];
-                    let dl = self.0.draw_list.clone();
+                    let dl = self.prepared.draw_list.clone();
                     gpui::canvas(
                         |_, _, _| (),
                         move |_, (), window, cx| {
@@ -1624,10 +1634,72 @@ mod tests {
                     )
                 }
             }
-            gpui_component::Root::new(cx.new(|_| Probe(prepared)), window, cx)
+            Probe {
+                prepared,
+                cull_far: false,
+            }
         });
-        visual_cx.update(|window, cx| {
+        let (has_near_unculled, has_far_unculled) = visual_cx.update(|window, cx| {
             window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            (
+                quads
+                    .iter()
+                    .any(|q| q.bounds.origin.x < px(50.).scale(scale)),
+                quads
+                    .iter()
+                    .any(|q| q.bounds.origin.x >= px(250.).scale(scale)),
+            )
         });
+        assert!(has_near_unculled, "un-culled near rect must be painted");
+        assert!(has_far_unculled, "un-culled far rect must be painted");
+
+        visual_cx.update(|window, cx| {
+            probe.update(cx, |p, cx| {
+                p.cull_far = true;
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            let quads = window.painted_quads();
+            assert!(
+                quads
+                    .iter()
+                    .any(|q| q.bounds.origin.x < px(50.).scale(scale)),
+                "visible near rect must remain painted when far group is culled"
+            );
+            assert!(
+                quads
+                    .iter()
+                    .all(|q| q.bounds.origin.x < px(250.).scale(scale)),
+                "culled far group must not emit quads even inside GPUI content mask"
+            );
+        });
+    }
+
+    #[test]
+    fn text_segment_bounds_pad_start_and_end_anchors() {
+        let style = test_text_style(12.0);
+        let start = compute_text_segment_bounds(
+            "f",
+            [100.0, 50.0],
+            0.0,
+            DrawTextAnchor::Start,
+            &style,
+            None,
+        )
+        .expect("start bounds");
+        let end =
+            compute_text_segment_bounds("j", [100.0, 50.0], 0.0, DrawTextAnchor::End, &style, None)
+                .expect("end bounds");
+        assert!(
+            start.min_x < 100.0,
+            "Start-anchored text must pad min_x before anchor ({start:?})"
+        );
+        assert!(
+            end.max_x > 100.0,
+            "End-anchored text must pad max_x past anchor ({end:?})"
+        );
     }
 }

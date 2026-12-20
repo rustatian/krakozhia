@@ -51,9 +51,12 @@ impl ScrollbarHandle for DiffVerticalScrollbarHandle {
     }
 
     fn set_offset(&self, offset: Point<Pixels>) {
-        self.user_scroll_generation
-            .set(self.user_scroll_generation.get().wrapping_add(1));
+        let prev = self.list_state.logical_scroll_top();
         self.list_state.set_offset_from_scrollbar(offset);
+        if self.list_state.logical_scroll_top() != prev {
+            self.user_scroll_generation
+                .set(self.user_scroll_generation.get().wrapping_add(1));
+        }
     }
 
     fn content_size(&self) -> Size<Pixels> {
@@ -636,6 +639,31 @@ impl RenderOnce for Diff {
         let state_for_up = self.state.clone();
         let palette = ThemePalette::for_mode(cx.theme().mode);
 
+        let list_state_obs = snapshot.list_state.clone();
+        let scroll_gen_obs = self.state.read(cx).user_scroll_generation_cell();
+        let scroll_observer = gpui::canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                let before_scroll: Rc<Cell<Option<gpui::ListOffset>>> = Rc::new(Cell::new(None));
+                let list_state = list_state_obs.clone();
+                let scroll_gen = Rc::clone(&scroll_gen_obs);
+                window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, _| match phase {
+                    gpui::DispatchPhase::Capture => {
+                        before_scroll.set(Some(list_state.logical_scroll_top()));
+                    }
+                    gpui::DispatchPhase::Bubble => {
+                        if let Some(prev) = before_scroll.take()
+                            && list_state.logical_scroll_top() != prev
+                        {
+                            scroll_gen.set(scroll_gen.get().wrapping_add(1));
+                        }
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
+
         let list_el = list(snapshot.list_state, move |ix, window, cx| {
             render_list_row(ix, &state_for_rows, &cfg, window, cx)
         })
@@ -668,9 +696,11 @@ impl RenderOnce for Diff {
                 }
             })
             .id(("code-diff-strip", entity_uid))
+            .relative()
             .size_full()
             .overflow_x_hidden()
             .when(!soft_wrap || is_split, |el| el.track_scroll(&horizontal))
+            .child(scroll_observer)
             .child(list_el);
 
         let mut root = div()
@@ -3529,6 +3559,35 @@ mod tests {
                 s.user_scroll_generation(),
             )
         });
+        // #981: Horizontal-only and clamped zero-movement wheel events must not bump generation.
+        visual_cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                    position: point(px(200.), px(200.)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(-40.), px(0.))),
+                    modifiers: gpui::Modifiers::none(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: gpui::ScrollSource::default(),
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                    position: point(px(200.), px(200.)),
+                    delta: gpui::ScrollDelta::Pixels(point(px(0.), px(40.))),
+                    modifiers: gpui::Modifiers::none(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: gpui::ScrollSource::default(),
+                }),
+                cx,
+            );
+        });
+        assert_eq!(
+            visual_cx.read_entity(&diff_state, |s, _| s.user_scroll_generation()),
+            gen0,
+            "horizontal-only and zero-movement scroll events must not bump user_scroll_generation"
+        );
+
         visual_cx.update(|window, cx| {
             let _ = window.dispatch_event(
                 gpui::PlatformInput::Scroll(gpui::ScrollEvent {
@@ -3541,18 +3600,58 @@ mod tests {
                 cx,
             );
         });
-        let after_wheel = visual_cx.read_entity(&diff_state, |s, _| s.user_scroll_generation());
+        let (after_wheel, top_after_wheel) = visual_cx.read_entity(&diff_state, |s, _| {
+            (s.user_scroll_generation(), s.scroll_top())
+        });
+        assert_eq!(
+            after_wheel,
+            gen0 + 1,
+            "vertical wheel scroll must bump user_scroll_generation by 1"
+        );
         assert!(
-            after_wheel > gen0,
-            "vertical wheel scroll must bump user_scroll_generation (before={gen0}, after={after_wheel})"
+            top_after_wheel.item_ix > 0,
+            "vertical wheel scroll must move scroll_top off row 0, got {top_after_wheel:?}"
         );
 
         let handle = DiffVerticalScrollbarHandle {
             list_state,
             user_scroll_generation: gen_cell,
         };
-        handle.set_offset(point(px(0.), px(-160.)));
-        let after_sb = visual_cx.read_entity(&diff_state, |s, _| s.user_scroll_generation());
-        assert_eq!(after_sb, after_wheel + 1);
+        handle.set_offset(handle.offset());
+        assert_eq!(
+            visual_cx.read_entity(&diff_state, |s, _| s.user_scroll_generation()),
+            after_wheel,
+            "no-op scrollbar set_offset must not bump user_scroll_generation"
+        );
+
+        // #1000: Drag the displayed vertical scrollbar thumb and verify offset and generation update.
+        draw_frames(visual_cx, 2);
+        let vp = visual_cx.read_entity(&diff_state, |s, _| s.viewport_bounds());
+        let sb_start = point(vp.right() - px(6.), vp.top() + px(40.));
+        let sb_end = point(vp.right() - px(6.), vp.top() + px(220.));
+        visual_cx.simulate_mouse_move(sb_start, None, gpui::Modifiers::none());
+        draw_frames(visual_cx, 2);
+        let (gen_before_sb, top_before_sb) = visual_cx.read_entity(&diff_state, |s, _| {
+            (s.user_scroll_generation(), s.scroll_top())
+        });
+        visual_cx.simulate_mouse_down(sb_start, gpui::MouseButton::Left, gpui::Modifiers::none());
+        visual_cx.simulate_mouse_move(
+            sb_end,
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::none(),
+        );
+        visual_cx.simulate_mouse_up(sb_end, gpui::MouseButton::Left, gpui::Modifiers::none());
+        draw_frames(visual_cx, 2);
+        let (after_sb, top_after_sb) = visual_cx.read_entity(&diff_state, |s, _| {
+            (s.user_scroll_generation(), s.scroll_top())
+        });
+        assert!(
+            top_after_sb.item_ix > top_before_sb.item_ix,
+            "dragging displayed vertical scrollbar must advance scroll_top (before={top_before_sb:?}, after={top_after_sb:?})"
+        );
+        assert!(
+            after_sb > gen_before_sb,
+            "dragging displayed vertical scrollbar must bump user_scroll_generation (before={gen_before_sb}, after={after_sb})"
+        );
     }
 }

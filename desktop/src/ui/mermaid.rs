@@ -767,8 +767,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn zero_width_stroke_renders_natively_and_preserves_fill() {
+    #[gpui::test]
+    fn zero_width_stroke_renders_natively_and_preserves_fill(cx: &mut gpui::TestAppContext) {
         let zero_src = "flowchart LR\n  A[Box]\n  style A stroke-width:0px";
         let pos_src = "flowchart LR\n  A[Box]\n  style A stroke-width:2px";
         let zero_list = match render_mermaid_output(zero_src, ThemeMode::Dark) {
@@ -809,6 +809,117 @@ mod tests {
         });
         assert!(zero_has_zero_stroke_with_fill);
         assert!(pos_has_positive_stroke);
+
+        // #986 / #999: Transformed zero-width stroke stays native; positive stroke triggers fallback.
+        let attach_transform = |dl: &merman::DrawList, want_zero: bool| -> merman::DrawList {
+            let mut val = serde_json::to_value(dl).expect("serialize DrawList");
+            let groups = val["groups"].as_array_mut().expect("groups array");
+            let mut touched = false;
+            for g in groups {
+                let Some(items) = g["items"].as_array() else {
+                    continue;
+                };
+                let matching: Vec<serde_json::Value> = items
+                    .iter()
+                    .filter(|item| {
+                        let w = item["paint"]["stroke"]["width"].as_f64();
+                        if want_zero {
+                            w == Some(0.0)
+                        } else {
+                            w.is_some_and(|v| v > 0.0)
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                if !matching.is_empty() {
+                    // Isolate shape items so Text in the same node group does not trigger fallback.
+                    g["items"] = serde_json::Value::Array(matching);
+                    g["effects"] = serde_json::json!({
+                        "transform": { "columns": [[1.0, 0.2], [0.0, 1.0]], "translation": [0.0, 0.0] }
+                    });
+                    touched = true;
+                }
+            }
+            assert!(
+                touched,
+                "expected matching stroke group (want_zero={want_zero})"
+            );
+            serde_json::from_value(val).expect("deserialize transformed DrawList")
+        };
+        let transformed_zero = attach_transform(zero_list.draw_list(), true);
+        let transformed_pos = attach_transform(pos_list.draw_list(), false);
+        assert!(
+            !mermaid_draw::draw_list_requires_svg_fallback(&transformed_zero),
+            "transformed zero-width stroke must not trigger SVG fallback"
+        );
+        assert!(
+            mermaid_draw::draw_list_requires_svg_fallback(&transformed_pos),
+            "transformed positive-width stroke must trigger SVG fallback"
+        );
+
+        let mut paint_and_inspect = |prepared: std::sync::Arc<mermaid_draw::PreparedDrawList>| {
+            let (_root, visual_cx) = cx.add_window_view(move |_window, _cx| {
+                struct Probe(std::sync::Arc<mermaid_draw::PreparedDrawList>);
+                impl gpui::Render for Probe {
+                    fn render(
+                        &mut self,
+                        _window: &mut gpui::Window,
+                        _cx: &mut gpui::Context<Self>,
+                    ) -> impl gpui::IntoElement {
+                        let bounds = gpui::Bounds::new(
+                            gpui::point(gpui::px(0.), gpui::px(0.)),
+                            gpui::size(gpui::px(400.), gpui::px(400.)),
+                        );
+                        let mask = gpui::ContentMask { bounds };
+                        let p = std::sync::Arc::clone(&self.0);
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |_, (), window, cx| {
+                                window.with_content_mask(Some(mask), |window| {
+                                    mermaid_draw::paint_draw_list(bounds, &p, window, cx);
+                                });
+                            },
+                        )
+                    }
+                }
+                Probe(prepared)
+            });
+            visual_cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let scale = window.scale_factor();
+                let quads = window.painted_quads();
+                let zero_scaled = gpui::px(0.).scale(scale);
+                let max_scaled = gpui::px(399.).scale(scale);
+                let filled_node_quads = quads
+                    .iter()
+                    .filter(|q| {
+                        q.bounds.size.width > zero_scaled
+                            && q.bounds.size.width < max_scaled
+                            && q.background != gpui::transparent_black().into()
+                    })
+                    .count();
+                let bordered_quads = quads
+                    .iter()
+                    .filter(|q| q.border_widths != gpui::Edges::all(zero_scaled))
+                    .count();
+                (filled_node_quads, bordered_quads)
+            })
+        };
+
+        let (zero_filled, zero_bordered) = paint_and_inspect(zero_list);
+        let (_pos_filled, pos_bordered) = paint_and_inspect(pos_list);
+        assert!(
+            zero_filled >= 1,
+            "zero-width stroke node must preserve fill quad"
+        );
+        assert_eq!(
+            zero_bordered, 0,
+            "zero-width stroke node must not emit bordered quads"
+        );
+        assert!(
+            pos_bordered >= 1,
+            "positive-width stroke control must emit bordered quad (got {pos_bordered})"
+        );
     }
 
     #[gpui::test]

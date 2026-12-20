@@ -169,10 +169,6 @@ impl DiffState {
         let files_doc_hash = hash_file_doc_ids(&files);
         let user_scroll_generation: Rc<Cell<u64>> = Rc::new(Cell::new(0));
         let list_state = ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX));
-        let scroll_gen_for_handler = Rc::clone(&user_scroll_generation);
-        list_state.set_scroll_handler(move |_, _, _| {
-            scroll_gen_for_handler.set(scroll_gen_for_handler.get().wrapping_add(1));
-        });
         let mut state = Self {
             files,
             files_doc_hash,
