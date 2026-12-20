@@ -25,7 +25,10 @@ use crate::theme::{ThemePreference, apply_theme, register_bundled_fonts};
 use crate::ui::code_diff::{DiffLineRange, DiffSide};
 use crate::ui::{AppShell, NextTutorialStep, PrevTutorialStep, bind_keys};
 
-use super::detail::{ExplorerKey, StepFileCacheKey, TutorialResizeTarget, WatchStreamState};
+use super::detail::{
+    ExplorerKey, StepFileCacheKey, TutorialDiffCheckpointTarget, TutorialResizeTarget,
+    WatchStreamState,
+};
 use super::{
     TutorialCodeMode, TutorialSelection, TutorialStatusFilter, TutorialsInboxEvent,
     tutorial_notification_tag,
@@ -64,6 +67,11 @@ struct ArchiveCall {
     step_index: Option<i32>,
 }
 
+struct HeldStepFilesFetch {
+    step_index: i32,
+    gate: tokio::sync::oneshot::Receiver<()>,
+}
+
 struct MockState {
     workspace_snapshot: pb::WorkspaceSnapshot,
     workspace_subscribers: Vec<mpsc::UnboundedSender<Result<pb::WatchWorkspaceResponse, Status>>>,
@@ -82,6 +90,8 @@ struct MockState {
     cancel_calls: Vec<String>,
     archive_calls: Vec<ArchiveCall>,
     archive_chunks: Vec<Vec<u8>>,
+    hold_step_files: Option<HeldStepFilesFetch>,
+    in_flight_held_step_files: usize,
 }
 
 fn make_tut1_detail(now_ts: prost_types::Timestamp) -> pb::GetTutorialResponse {
@@ -810,6 +820,8 @@ impl MockState {
                 b"\x1f\x8b\x08\x00archive-part-1-".to_vec(),
                 b"archive-part-2-payload".to_vec(),
             ],
+            hold_step_files: None,
+            in_flight_held_step_files: 0,
         }
     }
 }
@@ -1033,16 +1045,34 @@ impl TutorialService for MockTutorial {
     ) -> Result<Response<pb::GetTutorialStepFilesResponse>, Status> {
         require_bearer(&request)?;
         let req = request.into_inner();
-        let mut guard = self.state.lock().expect("lock state");
-        guard.step_files_calls.push(StepFilesCall {
-            tutorial_id: req.tutorial_id.clone(),
-            step_index: req.step_index,
-        });
-        let key = StepFileCacheKey {
-            tutorial_id: req.tutorial_id.clone(),
-            step_index: req.step_index,
+        let (hold, files) = {
+            let mut guard = self.state.lock().expect("lock state");
+            guard.step_files_calls.push(StepFilesCall {
+                tutorial_id: req.tutorial_id.clone(),
+                step_index: req.step_index,
+            });
+            let key = StepFileCacheKey {
+                tutorial_id: req.tutorial_id.clone(),
+                step_index: req.step_index,
+            };
+            let files = guard.step_files.get(&key).cloned().unwrap_or_default();
+            let hold = if guard
+                .hold_step_files
+                .as_ref()
+                .is_some_and(|h| h.step_index == req.step_index)
+            {
+                guard.in_flight_held_step_files += 1;
+                guard.hold_step_files.take().map(|h| h.gate)
+            } else {
+                None
+            };
+            (hold, files)
         };
-        let files = guard.step_files.get(&key).cloned().unwrap_or_default();
+        if let Some(rx) = hold {
+            let _ = rx.await;
+            let mut guard = self.state.lock().expect("lock state");
+            guard.in_flight_held_step_files = guard.in_flight_held_step_files.saturating_sub(1);
+        }
         Ok(Response::new(pb::GetTutorialStepFilesResponse {
             tutorial_id: req.tutorial_id,
             step_index: req.step_index,
@@ -3135,6 +3165,7 @@ async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
                     start_x: px(400.),
                     start_width: 220.0,
                 },
+                locked_rail_width: None,
             });
             cx.notify();
         });
@@ -3231,10 +3262,12 @@ async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
             tut.selected_file_path = Some("src/tut.rs".to_string());
             tut.last_diff_signature = Some("sig".to_string());
             tut.last_tree_paths = Some(vec!["src/tut.rs".to_string()]);
-            tut.pending_diff_scroll_top = Some(gpui::ListOffset {
-                item_ix: 1,
-                offset_in_item: px(0.),
-            });
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::ScrollOffset(
+                gpui::ListOffset {
+                    item_ix: 1,
+                    offset_in_item: px(0.),
+                },
+            ));
             let mut reduced = tut.detail.clone().expect("detail");
             reduced.steps.retain(|s| s.step_index != 1);
             tut.apply_loaded_detail(reduced, window, cx);
@@ -3243,7 +3276,7 @@ async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
             assert!(tut.selected_file_path.is_none());
             assert!(tut.last_diff_signature.is_none());
             assert!(tut.last_tree_paths.is_none());
-            assert!(tut.pending_diff_scroll_top.is_none());
+            assert!(tut.pending_diff_target.is_none());
         });
     });
 }
@@ -3377,17 +3410,26 @@ async fn rev5_tutorial_pane_toggles_anchor_restore_disconnect_and_dialog_focus(
                 anchor: crate::ui::code_diff::DiffRowAnchor::Line(pos.clone()),
                 offset_in_item: px(0.),
             };
-            tut.pending_scroll_line = Some(pos.clone());
-            tut.pending_diff_restore_anchor = Some(anchor.clone());
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos));
             tut.disconnect_for_connection(cx);
-            assert!(tut.pending_scroll_line.is_none());
-            assert!(tut.pending_diff_restore_anchor.is_none());
+            assert!(tut.pending_diff_target.is_none());
 
-            tut.pending_scroll_line = Some(pos);
-            tut.pending_diff_restore_anchor = Some(anchor);
+            // #913: reset_for_connection resets overview and guided scroll handles.
+            tut.overview_scroll_handle
+                .set_offset(gpui::point(px(0.), px(-45.)));
+            tut.guided_scroll_handle
+                .set_offset(gpui::point(px(0.), px(-30.)));
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::TopAnchor(anchor));
             tut.reset_for_connection(false, false, window, cx);
-            assert!(tut.pending_scroll_line.is_none());
-            assert!(tut.pending_diff_restore_anchor.is_none());
+            assert!(tut.pending_diff_target.is_none());
+            assert_eq!(
+                tut.overview_scroll_handle.offset(),
+                gpui::point(px(0.), px(0.))
+            );
+            assert_eq!(
+                tut.guided_scroll_handle.offset(),
+                gpui::point(px(0.), px(0.))
+            );
         });
     });
 
@@ -3556,21 +3598,22 @@ async fn rev6_tutorial_inbox_badges_pending_clears_reset_priority_and_hidden_dra
                 offset_in_item: px(0.),
             };
 
-            tut.pending_scroll_line = Some(pos.clone());
-            tut.pending_diff_restore_anchor = Some(anchor.clone());
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos.clone()));
             tut.select_file_by_path("src/other.rs", window, cx);
-            assert!(tut.pending_scroll_line.is_none());
-            assert!(tut.pending_diff_restore_anchor.is_none());
+            assert!(tut.pending_diff_target.is_none());
 
-            tut.pending_scroll_line = Some(pos);
-            tut.pending_diff_restore_anchor = Some(anchor.clone());
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos));
             tut.open_section_in_mode(TutorialCodeMode::Diff, "src/tut.rs", 0, window, cx);
-            assert!(tut.pending_scroll_line.is_none());
-            assert!(tut.pending_diff_restore_anchor.is_none());
+            assert!(tut.pending_diff_target.is_none());
 
-            tut.pending_diff_restore_anchor = Some(anchor);
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::TopAnchor(anchor));
             tut.jump_to_file_and_line("src/step2.rs", 1, Some(2), None, window, cx);
-            assert!(tut.pending_diff_restore_anchor.is_none());
+            assert_eq!(
+                tut.pending_diff_target,
+                Some(TutorialDiffCheckpointTarget::PendingLine(
+                    DiffLinePosition::new("src/step2.rs", DiffSide::Modified, 1),
+                ))
+            );
         });
     });
 
@@ -3659,6 +3702,7 @@ async fn rev6_tutorial_inbox_badges_pending_clears_reset_priority_and_hidden_dra
                     start_x: px(300.),
                     start_width: 240.0,
                 },
+                locked_rail_width: None,
             });
             cx.notify();
         });
@@ -3778,7 +3822,24 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
         "language badge must not shrink (wide={wide_lang:?}, narrow={narrow_lang:?})"
     );
 
-    // Navigate to TutorialDetail for #878, #885, #887, #892.
+    // #917: Interactive TutorialsInboxView project filter trigger wiring.
+    let proj_trigger = visual_cx
+        .debug_bounds("tutorials-project-filter-trigger")
+        .expect("tutorials project filter trigger");
+    visual_cx.simulate_click(proj_trigger.center(), Modifiers::none());
+    visual_cx.run_until_parked();
+    draw_frames(visual_cx, 2);
+    let krak_opt = visual_cx
+        .debug_bounds("tutorials-project-filter-opt-krakozhia")
+        .expect("krakozhia option in tutorial filter");
+    visual_cx.simulate_click(krak_opt.center(), Modifiers::none());
+    visual_cx.run_until_parked();
+    draw_frames(visual_cx, 2);
+    visual_cx.simulate_keystrokes("escape");
+    visual_cx.run_until_parked();
+    draw_frames(visual_cx, 2);
+
+    // Navigate to TutorialDetail for #878, #885, #887, #892, #912, #922, #925, #942.
     visual_cx.update(|window, cx| {
         h.shell.update(cx, |shell, cx| {
             shell.navigate(
@@ -3802,26 +3863,94 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
         .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
         .expect("tutorial detail entity");
 
-    // #878: select_step and set_code_mode clear pending_scroll_line, and missing anchor skips ListOffset fallback.
+    // #878 / #912 / #925 / #942: Delayed step-2 fetch preserves pending jump across Back -> Forward
+    // and avoids capturing step 1's anchor against uncached step 2.
+    let (step2_tx, step2_rx) = tokio::sync::oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_step_files = Some(HeldStepFilesFetch {
+        step_index: 2,
+        gate: step2_rx,
+    });
     visual_cx.update(|window, cx| {
         tut_entity.update(cx, |tut, cx| {
             tut.select_step(1, window, cx);
             tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
-            let pos = DiffLinePosition::new("src/missing.rs", DiffSide::Modified, 9);
-            tut.pending_scroll_line = Some(pos.clone());
-            tut.set_code_mode(TutorialCodeMode::Full, window, cx);
-            assert!(tut.pending_scroll_line.is_none());
-
-            tut.pending_scroll_line = Some(pos);
-            tut.select_step(2, window, cx);
-            assert!(tut.pending_scroll_line.is_none());
         });
     });
-    pump_until(visual_cx, "step 2 files loaded for #878", || {
+    pump_until(visual_cx, "step 1 files loaded", || {
         visual_cx.read_entity(&tut_entity, |tut, cx| {
             !tut.diff_state.read(cx).files().is_empty()
         })
     });
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            let pos = DiffLinePosition::new("src/missing.rs", DiffSide::Modified, 9);
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos.clone()));
+            tut.set_code_mode(TutorialCodeMode::Full, window, cx);
+            assert!(tut.pending_diff_target.is_none());
+
+            // #925: Selecting uncached step 2 clears last_diff_signature so Back->Forward does not
+            // capture step 1's scrolled anchor against step 2.
+            tut.diff_state.update(cx, |s, cx| {
+                s.restore_scroll_top(
+                    gpui::ListOffset {
+                        item_ix: 1,
+                        offset_in_item: px(11.),
+                    },
+                    cx,
+                );
+            });
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos));
+            tut.select_step(2, window, cx);
+            assert!(tut.pending_diff_target.is_none());
+            assert!(tut.last_diff_signature.is_none());
+            tut.select_overview(window, cx);
+            assert!(tut.go_back(window, cx));
+            assert_eq!(
+                tut.pending_diff_target,
+                Some(TutorialDiffCheckpointTarget::ScrollOffset(
+                    gpui::ListOffset::default()
+                ))
+            );
+            assert!(tut.go_back(window, cx));
+
+            // #942: Real delayed jump to step 2 survives Back -> Forward until files arrive.
+            tut.jump_to_file_and_line("src/step2.rs", 4, Some(2), None, window, cx);
+            let want_pending = TutorialDiffCheckpointTarget::PendingLine(DiffLinePosition::new(
+                "src/step2.rs",
+                DiffSide::Modified,
+                4,
+            ));
+            assert_eq!(tut.pending_diff_target, Some(want_pending.clone()));
+            tut.resizing_pane = Some(super::detail::TutorialPaneResize {
+                target: TutorialResizeTarget::FilesPane,
+                drag: crate::ui::kit::PaneResizeDrag {
+                    start_x: px(300.),
+                    start_width: 240.0,
+                },
+                locked_rail_width: Some(260.0),
+            });
+            assert!(tut.go_back(window, cx));
+            assert!(tut.resizing_pane.is_none());
+            assert!(tut.pending_diff_target.is_none());
+            assert!(tut.go_forward(window, cx));
+            assert_eq!(tut.pending_diff_target, Some(want_pending));
+        });
+    });
+    let _ = step2_tx.send(());
+    pump_until(visual_cx, "step 2 files delivered for #942", || {
+        visual_cx.read_entity(&tut_entity, |tut, cx| {
+            tut.pending_diff_target.is_none()
+                && tut
+                    .diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/step2.rs")
+        })
+    });
+
+    // #878 / #912: Missing anchor skips ListOffset fallback, unresolved PendingLine clears,
+    // and hunk buttons clear pending_diff_target.
     visual_cx.update(|window, cx| {
         tut_entity.update(cx, |tut, cx| {
             let pos = DiffLinePosition::new("src/missing.rs", DiffSide::Modified, 9);
@@ -3834,35 +3963,43 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
                     cx,
                 );
             });
-            tut.pending_diff_restore_anchor = Some(DiffTopAnchor {
-                anchor: DiffRowAnchor::Line(pos),
-                offset_in_item: px(0.),
-            });
-            tut.pending_diff_scroll_top = Some(gpui::ListOffset {
-                item_ix: 2,
-                offset_in_item: px(10.),
-            });
+            tut.pending_diff_target =
+                Some(TutorialDiffCheckpointTarget::TopAnchor(DiffTopAnchor {
+                    anchor: DiffRowAnchor::Line(pos.clone()),
+                    offset_in_item: px(0.),
+                }));
             tut.sync_step_views(window, cx);
-            assert!(tut.pending_diff_restore_anchor.is_none());
-            assert!(tut.pending_diff_scroll_top.is_none());
+            assert!(tut.pending_diff_target.is_none());
             assert_eq!(tut.diff_state.read(cx).scroll_top().item_ix, 0);
+
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(pos));
+            tut.sync_step_views(window, cx);
+            assert!(tut.pending_diff_target.is_none());
         });
     });
-
-    // #885: Capturing history while pending_scroll_line is set preserves it across Back -> Forward.
     visual_cx.update(|window, cx| {
         tut_entity.update(cx, |tut, cx| {
-            let pending_pos = DiffLinePosition::new("src/uncached.rs", DiffSide::Modified, 4);
             tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
-            tut.pending_scroll_line = Some(pending_pos.clone());
-            tut.select_overview(window, cx);
-            assert!(tut.pending_scroll_line.is_none());
-            assert!(tut.go_back(window, cx));
-            assert_eq!(tut.pending_scroll_line, Some(pending_pos));
         });
     });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, _| {
+            tut.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(
+                DiffLinePosition::new("src/step2.rs", DiffSide::Modified, 2),
+            ));
+        });
+    });
+    let next_hunk = visual_cx
+        .debug_bounds("tut-diff-next-hunk")
+        .expect("tutorial next hunk button");
+    visual_cx.simulate_click(next_hunk.center(), Modifiers::none());
+    visual_cx.run_until_parked();
+    visual_cx.read_entity(&tut_entity, |tut, _| {
+        assert!(tut.pending_diff_target.is_none());
+    });
 
-    // #892: Opening curriculum rail at 1000px closes Checks drawer before hiding Files pane.
+    // #892 / #917: Opening curriculum rail closes Checks before Files at 1000px, and closes both at 860px.
     visual_cx.simulate_resize(size(px(1000.), px(720.)));
     visual_cx.update(|window, cx| {
         tut_entity.update(cx, |tut, cx| {
@@ -3878,8 +4015,20 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
             assert!(!tut.checks_drawer_open);
         });
     });
+    visual_cx.simulate_resize(size(px(860.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.curriculum_rail_open = false;
+            tut.files_pane_open = true;
+            tut.checks_drawer_open = true;
+            tut.toggle_curriculum_rail(window, cx);
+            assert!(tut.curriculum_rail_open);
+            assert!(!tut.checks_drawer_open);
+            assert!(!tut.files_pane_open);
+        });
+    });
 
-    // #887: Dragging Files divider left while CurriculumRail is clamped moves the Files divider left.
+    // #887 / #922: Dragging Files divider right -> back to start -> left while CurriculumRail is clamped.
     visual_cx.simulate_resize(size(px(1060.), px(720.)));
     visual_cx.update(|window, cx| {
         tut_entity.update(cx, |tut, cx| {
@@ -3908,6 +4057,44 @@ async fn rev7_tutorial_language_badge_cap_pending_checkpoint_constrained_drag_an
         point(files_handle_x, px(300.)),
         MouseButton::Left,
         Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_move(
+        point(files_handle_x + px(40.), px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 1);
+    let (rail_after_right, files_after_right) = visual_cx.update(|window, cx| {
+        let layout = tut_entity.read(cx).effective_pane_layout(window);
+        (
+            layout.curriculum_rail.expect("rail after right"),
+            layout.files_pane.expect("files after right"),
+        )
+    });
+    assert!(
+        (rail_after_right - rail_before).abs() <= 1.0,
+        "dragging Files right must not shrink clamped rail (before={rail_before}, after={rail_after_right})"
+    );
+    assert!(
+        (files_after_right - files_before).abs() <= 1.0,
+        "dragging Files right at max budget must keep Files width (before={files_before}, after={files_after_right})"
+    );
+    visual_cx.simulate_mouse_move(
+        point(files_handle_x, px(300.)),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 1);
+    let files_at_start = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .files_pane
+            .expect("files at start")
+    });
+    assert!(
+        (files_at_start - files_before).abs() <= 1.0,
+        "returning pointer to start must restore Files width (before={files_before}, after={files_at_start})"
     );
     visual_cx.simulate_mouse_move(
         point(files_handle_x - px(40.), px(300.)),

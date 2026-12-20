@@ -1830,6 +1830,7 @@ impl TutorialDetailView {
                             },
                             move |_, cx| {
                                 view_prev.update(cx, |this, cx| {
+                                    this.pending_diff_target = None;
                                     this.diff_state.update(cx, |s, cx| s.previous_change(cx));
                                 });
                             },
@@ -1847,6 +1848,7 @@ impl TutorialDetailView {
                             },
                             move |_, cx| {
                                 view_next.update(cx, |this, cx| {
+                                    this.pending_diff_target = None;
                                     this.diff_state.update(cx, |s, cx| s.next_change(cx));
                                 });
                             },
@@ -2159,6 +2161,7 @@ impl TutorialDetailView {
                                     start_x,
                                     start_width: effective_w,
                                 },
+                                locked_rail_width: layout.curriculum_rail,
                             });
                             cx.notify();
                         });

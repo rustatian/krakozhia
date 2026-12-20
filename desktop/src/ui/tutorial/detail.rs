@@ -78,6 +78,7 @@ pub(super) enum TutorialResizeTarget {
 pub(super) struct TutorialPaneResize {
     pub(super) target: TutorialResizeTarget,
     pub(super) drag: PaneResizeDrag,
+    pub(super) locked_rail_width: Option<f32>,
 }
 
 pub(super) fn min_required_pane_budget(rail: bool, files: bool, drawer: bool) -> f32 {
@@ -96,7 +97,7 @@ pub(super) fn min_required_pane_budget(rail: bool, files: bool, drawer: bool) ->
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum TutorialDiffCheckpointTarget {
+pub(super) enum TutorialDiffCheckpointTarget {
     PendingLine(DiffLinePosition),
     TopAnchor(DiffTopAnchor),
     ScrollOffset(ListOffset),
@@ -282,9 +283,7 @@ pub struct TutorialDetailView {
     pub(super) file_filter_input: Entity<InputState>,
     pub(super) last_tree_paths: Option<Vec<String>>,
     pub(super) last_diff_signature: Option<String>,
-    pub(super) pending_scroll_line: Option<DiffLinePosition>,
-    pub(super) pending_diff_scroll_top: Option<ListOffset>,
-    pub(super) pending_diff_restore_anchor: Option<DiffTopAnchor>,
+    pub(super) pending_diff_target: Option<TutorialDiffCheckpointTarget>,
     nav_back: VecDeque<TutorialJumpCheckpoint>,
     nav_forward: VecDeque<TutorialJumpCheckpoint>,
     pub(super) guided_diffs: HashMap<GuidedDiffKey, CachedGuidedDiff>,
@@ -441,9 +440,7 @@ impl TutorialDetailView {
             file_filter_input,
             last_tree_paths: None,
             last_diff_signature: None,
-            pending_scroll_line: None,
-            pending_diff_scroll_top: None,
-            pending_diff_restore_anchor: None,
+            pending_diff_target: None,
             nav_back: VecDeque::new(),
             nav_forward: VecDeque::new(),
             guided_diffs: HashMap::new(),
@@ -590,9 +587,9 @@ impl TutorialDetailView {
         self.nav_back.clear();
         self.nav_forward.clear();
         self.resizing_pane = None;
-        self.pending_scroll_line = None;
-        self.pending_diff_scroll_top = None;
-        self.pending_diff_restore_anchor = None;
+        self.pending_diff_target = None;
+        self.overview_scroll_handle.set_offset(Point::default());
+        self.guided_scroll_handle.set_offset(Point::default());
         if clear_drafts {
             self.step_drafts.clear();
             self.step_composer
@@ -634,9 +631,7 @@ impl TutorialDetailView {
         self.nav_back.clear();
         self.nav_forward.clear();
         self.resizing_pane = None;
-        self.pending_scroll_line = None;
-        self.pending_diff_scroll_top = None;
-        self.pending_diff_restore_anchor = None;
+        self.pending_diff_target = None;
         self.connected = false;
         self.loading = false;
         self.busy = false;
@@ -833,9 +828,7 @@ impl TutorialDetailView {
         {
             self.set_selection(TutorialSelection::Overview, window, cx);
             self.inline_composer = None;
-            self.pending_scroll_line = None;
-            self.pending_diff_scroll_top = None;
-            self.pending_diff_restore_anchor = None;
+            self.pending_diff_target = None;
             self.selected_file_path = None;
             self.last_diff_signature = None;
             self.last_tree_paths = None;
@@ -940,16 +933,17 @@ impl TutorialDetailView {
     }
 
     fn capture_nav_checkpoint(&self, cx: &App) -> TutorialJumpCheckpoint {
-        let diff_target = if let Some(pos) = self.pending_scroll_line.clone() {
-            TutorialDiffCheckpointTarget::PendingLine(pos)
-        } else if let Some(anchor) = self.pending_diff_restore_anchor.clone() {
-            TutorialDiffCheckpointTarget::TopAnchor(anchor)
-        } else if let Some(scroll_top) = self.pending_diff_scroll_top {
-            TutorialDiffCheckpointTarget::ScrollOffset(scroll_top)
-        } else if let Some(anchor) = self.diff_state.read(cx).top_visible_anchor() {
-            TutorialDiffCheckpointTarget::TopAnchor(anchor)
+        // #925: Capture live diff scroll only when diff_state holds the active step signature.
+        let diff_target = if let Some(pending) = self.pending_diff_target.clone() {
+            pending
+        } else if self.last_diff_signature.is_some() {
+            if let Some(anchor) = self.diff_state.read(cx).top_visible_anchor() {
+                TutorialDiffCheckpointTarget::TopAnchor(anchor)
+            } else {
+                TutorialDiffCheckpointTarget::ScrollOffset(self.diff_state.read(cx).scroll_top())
+            }
         } else {
-            TutorialDiffCheckpointTarget::ScrollOffset(self.diff_state.read(cx).scroll_top())
+            TutorialDiffCheckpointTarget::ScrollOffset(ListOffset::default())
         };
         TutorialJumpCheckpoint {
             selection: self.selection,
@@ -1009,24 +1003,9 @@ impl TutorialDetailView {
         self.inline_composer = None;
         self.last_diff_signature = None;
         self.last_tree_paths = None;
-        self.pending_scroll_line = None;
-        self.pending_diff_restore_anchor = None;
-        self.pending_diff_scroll_top = None;
         let restore_diff = matches!(self.selection, TutorialSelection::Step(_))
             && self.code_mode != TutorialCodeMode::Guided;
-        if restore_diff {
-            match cp.diff_target {
-                TutorialDiffCheckpointTarget::PendingLine(pos) => {
-                    self.pending_scroll_line = Some(pos);
-                }
-                TutorialDiffCheckpointTarget::TopAnchor(anchor) => {
-                    self.pending_diff_restore_anchor = Some(anchor);
-                }
-                TutorialDiffCheckpointTarget::ScrollOffset(offset) => {
-                    self.pending_diff_scroll_top = Some(offset);
-                }
-            }
-        }
+        self.pending_diff_target = restore_diff.then_some(cp.diff_target);
         self.overview_scroll_handle
             .set_offset(cp.overview_scroll_offset);
         self.guided_scroll_handle
@@ -1116,9 +1095,7 @@ impl TutorialDetailView {
         self.push_nav_checkpoint(cx);
         self.set_selection(TutorialSelection::Overview, window, cx);
         self.inline_composer = None;
-        self.pending_scroll_line = None;
-        self.pending_diff_scroll_top = None;
-        self.pending_diff_restore_anchor = None;
+        self.pending_diff_target = None;
         self.sync_step_views(window, cx);
         cx.notify();
     }
@@ -1144,9 +1121,7 @@ impl TutorialDetailView {
             self.selected_file_path = None;
             self.last_diff_signature = None;
             self.last_tree_paths = None;
-            self.pending_scroll_line = None;
-            self.pending_diff_scroll_top = None;
-            self.pending_diff_restore_anchor = None;
+            self.pending_diff_target = None;
         }
         self.ensure_step_files_loaded(step_index, window, cx);
         self.sync_step_views(window, cx);
@@ -1205,9 +1180,7 @@ impl TutorialDetailView {
         self.code_mode = mode;
         self.inline_composer = None;
         self.last_diff_signature = None;
-        self.pending_scroll_line = None;
-        self.pending_diff_scroll_top = None;
-        self.pending_diff_restore_anchor = None;
+        self.pending_diff_target = None;
         self.sync_step_views(window, cx);
         cx.notify();
     }
@@ -1379,12 +1352,28 @@ impl TutorialDetailView {
             return;
         }
         self.selected_file_path = Some(path.to_string());
-        self.pending_scroll_line = None;
-        self.pending_diff_scroll_top = None;
-        self.pending_diff_restore_anchor = None;
+        self.pending_diff_target = None;
         self.inline_composer = None;
         self.sync_step_views(window, cx);
         cx.notify();
+    }
+
+    fn reveal_file_in_filter(
+        &mut self,
+        file_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self
+            .file_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        if !query.is_empty() && !file_path.to_ascii_lowercase().contains(&query) {
+            self.file_filter_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
     }
 
     pub(super) fn open_section_in_mode(
@@ -1396,21 +1385,18 @@ impl TutorialDetailView {
         cx: &mut Context<Self>,
     ) {
         self.push_nav_checkpoint(cx);
+        self.reveal_file_in_filter(file_path, window, cx);
         self.code_mode = mode;
         self.selected_file_path = Some(file_path.to_string());
         self.inline_composer = None;
         self.last_diff_signature = None;
-        self.pending_diff_scroll_top = None;
-        self.pending_diff_restore_anchor = None;
-        if line > 0 {
-            self.pending_scroll_line = Some(DiffLinePosition::new(
+        self.pending_diff_target = (line > 0).then(|| {
+            TutorialDiffCheckpointTarget::PendingLine(DiffLinePosition::new(
                 SharedString::from(file_path.to_string()),
                 DiffSide::Modified,
                 line as usize,
-            ));
-        } else {
-            self.pending_scroll_line = None;
-        }
+            ))
+        });
         self.sync_step_views(window, cx);
         cx.notify();
     }
@@ -1529,17 +1515,18 @@ impl TutorialDetailView {
                 DiffSide::Modified
             };
             self.set_selection(TutorialSelection::Step(step_idx), window, cx);
+            self.reveal_file_in_filter(file_path, window, cx);
             self.code_mode = next_mode;
             self.inline_composer = None;
             self.selected_file_path = Some(file_path.to_string());
             self.last_diff_signature = None;
             self.last_tree_paths = None;
-            self.pending_diff_scroll_top = None;
-            self.pending_diff_restore_anchor = None;
-            self.pending_scroll_line = Some(DiffLinePosition::new(
-                SharedString::from(file_path.to_string()),
-                diff_side,
-                line.max(1) as usize,
+            self.pending_diff_target = Some(TutorialDiffCheckpointTarget::PendingLine(
+                DiffLinePosition::new(
+                    SharedString::from(file_path.to_string()),
+                    diff_side,
+                    line.max(1) as usize,
+                ),
             ));
             self.ensure_step_files_loaded(step_idx, window, cx);
             self.sync_step_views(window, cx);
@@ -1699,11 +1686,17 @@ impl TutorialDetailView {
         }
 
         let Some(selected_path) = self.selected_file_path.as_deref() else {
+            if step_files.is_some() {
+                self.pending_diff_target = None;
+            }
             return;
         };
         let Some(file) =
             step_files.and_then(|files| files.iter().find(|f| f.path == selected_path))
         else {
+            if step_files.is_some() {
+                self.pending_diff_target = None;
+            }
             return;
         };
 
@@ -1728,12 +1721,8 @@ impl TutorialDetailView {
             None
         };
 
-        let pending_line = self.pending_scroll_line.clone();
-        let pending_diff_scroll_top = self.pending_diff_scroll_top;
-        let pending_diff_restore_anchor = self.pending_diff_restore_anchor.clone();
-        let mut clear_pending_line = false;
-        let mut clear_pending_diff_scroll_top = false;
-        let mut clear_pending_diff_restore_anchor = false;
+        let pending_target = self.pending_diff_target.clone();
+        let mut clear_pending_target = false;
         let target_mode = match self.code_mode {
             TutorialCodeMode::Diff => self.diff_mode,
             TutorialCodeMode::Full | TutorialCodeMode::Guided => DiffMode::Unified,
@@ -1750,42 +1739,40 @@ impl TutorialDetailView {
             if state.context_lines() != context_lines {
                 state.set_context_lines(context_lines, cx);
             }
-            if let Some(pos) = pending_line.as_ref() {
-                if state.has_line(pos) {
-                    state.scroll_to_line(pos.clone(), cx);
-                    clear_pending_line = true;
-                } else if state.files().iter().any(|f| f.path() == pos.path()) {
-                    state.scroll_to_file(pos.path().as_ref(), cx);
-                    clear_pending_line = true;
+            match pending_target.as_ref() {
+                Some(TutorialDiffCheckpointTarget::PendingLine(pos)) => {
+                    if state.has_line(pos) {
+                        state.scroll_to_line(pos.clone(), cx);
+                    } else if state.files().iter().any(|f| f.path() == pos.path()) {
+                        state.scroll_to_file(pos.path().as_ref(), cx);
+                    }
+                    // Step files are loaded, so consume PendingLine even when the target is absent (#912).
+                    clear_pending_target = true;
                 }
-                if clear_pending_line {
-                    clear_pending_diff_restore_anchor = true;
-                    clear_pending_diff_scroll_top = true;
-                }
-            } else if let Some(anchor) = pending_diff_restore_anchor.as_ref() {
-                if !state.files().is_empty() {
+                Some(TutorialDiffCheckpointTarget::TopAnchor(anchor))
+                    if !state.files().is_empty() =>
+                {
                     let _ = state.restore_top_anchor(anchor, true, cx);
-                    clear_pending_diff_restore_anchor = true;
-                    clear_pending_diff_scroll_top = true;
+                    clear_pending_target = true;
                 }
-            } else if let Some(scroll_top) = pending_diff_scroll_top
-                && !state.files().is_empty()
-            {
-                state.restore_scroll_top(scroll_top, cx);
-                clear_pending_diff_scroll_top = true;
+                Some(TutorialDiffCheckpointTarget::ScrollOffset(scroll_top))
+                    if !state.files().is_empty() =>
+                {
+                    state.restore_scroll_top(*scroll_top, cx);
+                    clear_pending_target = true;
+                }
+                Some(
+                    TutorialDiffCheckpointTarget::TopAnchor(_)
+                    | TutorialDiffCheckpointTarget::ScrollOffset(_),
+                )
+                | None => {}
             }
         });
         if files_changed {
             self.last_diff_signature = Some(mode_sig);
         }
-        if clear_pending_line {
-            self.pending_scroll_line = None;
-        }
-        if clear_pending_diff_restore_anchor {
-            self.pending_diff_restore_anchor = None;
-        }
-        if clear_pending_diff_scroll_top {
-            self.pending_diff_scroll_top = None;
+        if clear_pending_target {
+            self.pending_diff_target = None;
         }
     }
 
@@ -2837,11 +2824,11 @@ impl Render for TutorialDetailView {
                                         cx.notify();
                                         return false;
                                     };
-                                    let peer_min = if layout.curriculum_rail.is_some() {
-                                        CURRICULUM_RAIL_MIN_W
-                                    } else {
-                                        0.0
-                                    };
+                                    // #922: Keep the effective rail width locked during a FilesPane drag.
+                                    let peer_min = resize
+                                        .locked_rail_width
+                                        .or(layout.curriculum_rail)
+                                        .unwrap_or(0.0);
                                     (
                                         current_w,
                                         TUTORIAL_FILES_PANE_MIN_W,
@@ -2875,9 +2862,11 @@ impl Render for TutorialDetailView {
                                             this.curriculum_rail_width = width;
                                         }
                                         TutorialResizeTarget::FilesPane => {
-                                            if let Some(effective_rail) = layout.curriculum_rail {
+                                            if let Some(locked_rail) =
+                                                resize.locked_rail_width.or(layout.curriculum_rail)
+                                            {
                                                 this.curriculum_rail_width =
-                                                    this.curriculum_rail_width.min(effective_rail);
+                                                    this.curriculum_rail_width.min(locked_rail);
                                             }
                                             this.files_pane_width = width;
                                         }
@@ -2886,6 +2875,7 @@ impl Render for TutorialDetailView {
                                     this.resizing_pane = drag_opt.map(|drag| TutorialPaneResize {
                                         target: resize.target,
                                         drag,
+                                        locked_rail_width: resize.locked_rail_width,
                                     });
                                     cx.notify();
                                 }
@@ -2964,6 +2954,7 @@ impl Render for TutorialDetailView {
                                                 start_x,
                                                 start_width: effective_w,
                                             },
+                                            locked_rail_width: None,
                                         });
                                         cx.notify();
                                     });
