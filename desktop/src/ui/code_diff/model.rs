@@ -1,7 +1,7 @@
 use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 
-use gpui::{ElementId, Hsla, SharedString};
+use gpui::{ElementId, Hsla, Pixels, SharedString};
 use imara_diff::sources::lines;
 use imara_diff::{Algorithm, Diff as ImaraDiff, InternedInput};
 
@@ -86,6 +86,30 @@ impl DiffLinePosition {
     pub fn line(&self) -> usize {
         self.line
     }
+}
+
+/// Identifies the exact row kind positioned at the top of the diff viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffRowAnchor {
+    FileHeader {
+        path: SharedString,
+    },
+    HunkHeader {
+        path: SharedString,
+        segment_ix: usize,
+    },
+    Fold {
+        path: SharedString,
+        first_line: DiffLinePosition,
+    },
+    Line(DiffLinePosition),
+}
+
+/// Pairs a topmost diff row identity with its own vertical pixel offset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiffTopAnchor {
+    pub anchor: DiffRowAnchor,
+    pub offset_in_item: Pixels,
 }
 
 /// Inclusive 1-based line range within a file (may span sides when created programmatically).

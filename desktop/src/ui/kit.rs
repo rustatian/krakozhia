@@ -188,15 +188,12 @@ pub fn pane_resize_capture_layer(
     on_move: impl Fn(&MouseMoveEvent, &mut Window, &mut App) -> bool + 'static,
     on_up: impl Fn(&mut Window, &mut App) -> bool + 'static,
 ) -> AnyElement {
-    let on_move = Rc::new(on_move);
-    let on_up = Rc::new(on_up);
     canvas(
         |_, _, _| (),
         move |_, (), window, _| {
             if active {
                 window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
             }
-            let on_move = Rc::clone(&on_move);
             window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture {
                     return;
@@ -205,7 +202,6 @@ pub fn pane_resize_capture_layer(
                     cx.stop_propagation();
                 }
             });
-            let on_up = Rc::clone(&on_up);
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
                     return;

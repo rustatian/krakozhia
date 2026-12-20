@@ -6,12 +6,11 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Axis, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Element, ElementId,
-    Entity, FocusHandle, Focusable as _, GlobalElementId, Hsla, InspectorElementId,
-    InteractiveElement as _, IntoElement, LayoutId, ListState, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Refineable as _, RenderOnce, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled, StyledText, Window,
-    canvas, div, fill, list, point, px, relative, size,
+    AnyElement, App, Axis, Bounds, ClipboardItem, Element, ElementId, Entity, FocusHandle,
+    Focusable as _, GlobalElementId, Hsla, InspectorElementId, InteractiveElement as _,
+    IntoElement, LayoutId, ListState, ParentElement as _, Pixels, Refineable as _, RenderOnce,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled,
+    StyledText, Window, div, fill, list, point, px, relative, size,
 };
 use gpui_component::input::Copy as CopyAction;
 use gpui_component::scroll::{ScrollableMask, Scrollbar, ScrollbarMode};
@@ -21,7 +20,9 @@ use gpui_kit_assets::IconName;
 
 use crate::assets::lucide_icon;
 use crate::theme::{MONO_FONT, ThemePalette};
-use crate::ui::kit::{Metrics, ResizeHandleAnchor, neutral_badge, vertical_resize_handle};
+use crate::ui::kit::{
+    Metrics, ResizeHandleAnchor, neutral_badge, pane_resize_capture_layer, vertical_resize_handle,
+};
 
 use super::highlight::HighlightedDocument;
 use super::model::{
@@ -59,11 +60,21 @@ struct OverlayIndex {
     line_annotations: HashMap<LineAnchorKey, Vec<DiffAnnotation>>,
     file_annotations: HashMap<SharedString, Vec<DiffAnnotation>>,
     gutter_markers: HashMap<LineAnchorKey, Vec<DiffGutterMarker>>,
+    max_markers_left: usize,
+    max_markers_right: usize,
     decorations: HashMap<SharedString, Vec<DiffDecoration>>,
     annotation_fingerprint: u64,
 }
 
 impl OverlayIndex {
+    fn max_markers_per_side(&self) -> usize {
+        self.max_markers_left.max(self.max_markers_right)
+    }
+
+    fn max_markers_unified(&self) -> usize {
+        self.max_markers_left + self.max_markers_right
+    }
+
     fn build(
         annotations: Vec<DiffAnnotation>,
         gutter_markers: Vec<DiffGutterMarker>,
@@ -95,14 +106,22 @@ impl OverlayIndex {
         }
 
         let mut marker_map: HashMap<LineAnchorKey, Vec<DiffGutterMarker>> = HashMap::new();
+        let mut max_markers_left = 0usize;
+        let mut max_markers_right = 0usize;
         for marker in gutter_markers {
             let pos = marker.position();
+            let side = pos.side();
             let key = LineAnchorKey {
                 path: pos.path().clone(),
-                side: pos.side(),
+                side,
                 line: pos.line(),
             };
-            marker_map.entry(key).or_default().push(marker);
+            let entry = marker_map.entry(key).or_default();
+            entry.push(marker);
+            match side {
+                DiffSide::Original => max_markers_left = max_markers_left.max(entry.len()),
+                DiffSide::Modified => max_markers_right = max_markers_right.max(entry.len()),
+            }
         }
 
         let mut dec_map: HashMap<SharedString, Vec<DiffDecoration>> = HashMap::new();
@@ -117,6 +136,8 @@ impl OverlayIndex {
             line_annotations,
             file_annotations,
             gutter_markers: marker_map,
+            max_markers_left,
+            max_markers_right,
             decorations: dec_map,
             annotation_fingerprint: hasher.finish(),
         }
@@ -370,21 +391,28 @@ struct RenderStateSnapshot {
     has_rows: bool,
 }
 
+const MARKER_GAP_PX: f32 = 2.0;
+
+fn marker_slot_width(marker_count: usize) -> f32 {
+    if marker_count == 0 {
+        0.0
+    } else {
+        marker_count as f32 * MARKER_SLOT_WIDTH_PX
+            + marker_count.saturating_sub(1) as f32 * MARKER_GAP_PX
+    }
+}
+
 fn split_side_gutter_width(
     show_line_numbers: bool,
     change_indicator: DiffChangeIndicator,
-    has_markers: bool,
+    marker_count: usize,
 ) -> f32 {
     let bar_w = if change_indicator == DiffChangeIndicator::Bars {
         3.0
     } else {
         0.0
     };
-    let marker_w = if has_markers {
-        MARKER_SLOT_WIDTH_PX
-    } else {
-        0.0
-    };
+    let marker_w = marker_slot_width(marker_count);
     let ln_w = if show_line_numbers {
         LINE_NUM_WIDTH_PX
     } else {
@@ -437,7 +465,7 @@ impl RenderOnce for Diff {
         let side_gutter = split_side_gutter_width(
             self.show_line_numbers,
             self.change_indicator,
-            !overlays.gutter_markers.is_empty(),
+            overlays.max_markers_per_side(),
         );
         let split_layout = if is_split && split_viewport_w > 1.0 {
             compute_split_pane_layout(split_viewport_w, snapshot.split_ratio, side_gutter)
@@ -660,42 +688,32 @@ impl RenderOnce for Diff {
                         .child(unified_sb),
                 )
             })
-            .when(snapshot.resizing_split, |el| {
-                let capture_layer = canvas(
-                    |_, _, _| (),
-                    move |_, (), window, _| {
-                        window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
-                        let state_move = state_for_move.clone();
-                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
-                            if phase != DispatchPhase::Capture
-                                || !state_move.read(cx).is_resizing_split()
-                            {
-                                return;
+            .when(
+                is_split && snapshot.has_rows && split_viewport_w > 1.0,
+                |el| {
+                    el.child(pane_resize_capture_layer(
+                        snapshot.resizing_split,
+                        move |ev, _, cx| {
+                            if !state_for_move.read(cx).is_resizing_split() {
+                                return false;
                             }
-                            state_move.update(cx, |state, cx| {
+                            state_for_move.update(cx, |state, cx| {
                                 state.update_split_resize(ev, cx);
                             });
-                            cx.stop_propagation();
-                        });
-                        let state_up = state_for_up;
-                        window.on_mouse_event(move |ev: &MouseUpEvent, phase, _window, cx| {
-                            if phase != DispatchPhase::Capture
-                                || ev.button != MouseButton::Left
-                                || !state_up.read(cx).is_resizing_split()
-                            {
-                                return;
+                            true
+                        },
+                        move |_, cx| {
+                            if !state_for_up.read(cx).is_resizing_split() {
+                                return false;
                             }
-                            state_up.update(cx, |state, cx| {
+                            state_for_up.update(cx, |state, cx| {
                                 state.end_split_resize(cx);
                             });
-                            cx.stop_propagation();
-                        });
-                    },
-                )
-                .absolute()
-                .inset_0();
-                el.child(capture_layer)
-            });
+                            true
+                        },
+                    ))
+                },
+            );
 
         root.style().refine(&self.style);
         root
@@ -952,11 +970,7 @@ fn unified_gutter_width(cfg: &RenderConfig, single_column: bool) -> f32 {
     } else {
         0.0
     };
-    let marker_w = if cfg.overlays.gutter_markers.is_empty() {
-        0.0
-    } else {
-        MARKER_SLOT_WIDTH_PX
-    };
+    let marker_w = marker_slot_width(cfg.overlays.max_markers_unified());
     let ln_w = if cfg.show_line_numbers {
         if single_column {
             LINE_NUM_WIDTH_PX
@@ -1536,17 +1550,18 @@ fn collect_annotations_for_line<'a>(
 
 fn render_marker_slot(
     markers: Vec<&DiffGutterMarker>,
+    marker_count: usize,
     cfg: &RenderConfig,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui::Div {
     let mut slot = h_flex()
-        .min_w(px(MARKER_SLOT_WIDTH_PX))
+        .w(px(marker_slot_width(marker_count)))
         .h(px(LINE_HEIGHT_PX))
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .gap(px(2.));
+        .gap(px(MARKER_GAP_PX));
     if let Some(render_fn) = &cfg.render_gutter_marker {
         for marker in markers {
             slot = slot.child(render_fn(marker, window, cx));
@@ -1641,7 +1656,8 @@ fn render_unified_line_row(
             markers.extend(found.iter());
         }
     }
-    let marker_slot = render_marker_slot(markers, cfg, window, cx);
+    let marker_slot =
+        render_marker_slot(markers, cfg.overlays.max_markers_unified(), cfg, window, cx);
 
     let hover_line = matches!(
         cfg.hover_highlight,
@@ -1893,7 +1909,13 @@ fn render_split_side_cell(
             .map(|v| v.iter().collect())
             .unwrap_or_default()
     };
-    let marker_slot = render_marker_slot(markers, cfg, window, cx);
+    let marker_slot = render_marker_slot(
+        markers,
+        cfg.overlays.max_markers_per_side(),
+        cfg,
+        window,
+        cx,
+    );
 
     let hover_line = matches!(
         cfg.hover_highlight,
@@ -2183,7 +2205,7 @@ fn render_split_line_row(
 mod tests {
     use std::cell::Cell;
 
-    use gpui::{AppContext as _, Context, Modifiers, Render, TestAppContext, point};
+    use gpui::{AppContext as _, Context, Modifiers, MouseButton, Render, TestAppContext, point};
     use gpui_component::Root;
 
     use super::*;
@@ -2905,8 +2927,8 @@ mod tests {
         let right_bounds = visual_cx
             .debug_bounds("code-diff-split-right-row-1")
             .expect("narrow right cell bounds");
-        let min_pane = split_side_gutter_width(true, DiffChangeIndicator::Bars, false)
-            + SPLIT_MIN_CODE_WIDTH_PX;
+        let min_pane =
+            split_side_gutter_width(true, DiffChangeIndicator::Bars, 0) + SPLIT_MIN_CODE_WIDTH_PX;
         assert!(
             f32::from(left_bounds.size.width) >= min_pane - 1.0,
             "left pane must stay >= {min_pane}px at 320px width, got {:?}",
@@ -3002,6 +3024,109 @@ mod tests {
             "drag moving outside diff root must keep updating ratio, got {ratio}"
         );
         assert!(!resizing, "mouse release outside diff root must end drag");
+
+        // Same-frame down -> move -> up without intervening draw_frames must still resize and release.
+        let left_bounds = visual_cx
+            .debug_bounds("code-diff-split-left-row-1")
+            .expect("left cell bounds before same-frame drag");
+        let seam = point(left_bounds.right(), left_bounds.center().y);
+        let target = point(left_bounds.right() - px(80.), left_bounds.center().y);
+        visual_cx.simulate_mouse_down(seam, MouseButton::Left, Modifiers::default());
+        visual_cx.simulate_mouse_move(target, Some(MouseButton::Left), Modifiers::default());
+        visual_cx.simulate_mouse_up(target, MouseButton::Left, Modifiers::default());
+        let (same_frame_ratio, same_frame_resizing) = visual_cx.update(|_, cx| {
+            let s = diff_state.read(cx);
+            (s.split_ratio(), s.is_resizing_split())
+        });
+        assert!(
+            same_frame_ratio < ratio - 0.05,
+            "same-frame drag must update ratio from {ratio}, got {same_frame_ratio}"
+        );
+        assert!(
+            !same_frame_resizing,
+            "same-frame mouse up must end split resize immediately"
+        );
+
+        // Non-dragging mouse move clears an active split resize.
+        visual_cx.update(|_, cx| {
+            diff_state.update(cx, |s, cx| {
+                s.begin_split_resize(seam.x, 500.0, 0.2, 0.8, cx);
+                assert!(s.is_resizing_split());
+            });
+        });
+        visual_cx.simulate_mouse_move(point(px(10.), px(10.)), None, Modifiers::default());
+        visual_cx.update(|_, cx| {
+            assert!(!diff_state.read(cx).is_resizing_split());
+        });
+    }
+
+    #[gpui::test]
+    async fn split_multi_marker_gutter_preserves_min_code_width(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let doc = DiffDocument::from_snapshots(
+            "src/marked.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            "old line 1\n",
+            "new line 1 with content\n",
+        );
+
+        struct MarkerProbeView {
+            diff_state: Entity<DiffState>,
+        }
+        impl Render for MarkerProbeView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let markers = vec![
+                    DiffGutterMarker::new(
+                        "m1",
+                        DiffLinePosition::new("src/marked.rs", DiffSide::Modified, 1),
+                    ),
+                    DiffGutterMarker::new(
+                        "m2",
+                        DiffLinePosition::new("src/marked.rs", DiffSide::Modified, 1),
+                    ),
+                ];
+                div().size_full().child(
+                    div().w(px(500.)).h(px(300.)).child(
+                        Diff::new(&self.diff_state)
+                            .size_full()
+                            .syntax_highlight(false)
+                            .gutter_markers(markers)
+                            .render_gutter_marker(|_, _, _| div().w(px(20.)).h(px(20.))),
+                    ),
+                )
+            }
+        }
+
+        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
+            let diff_state = cx.new(|cx| {
+                let mut s = DiffState::new(vec![doc], cx);
+                s.set_mode(DiffMode::Split, cx);
+                s
+            });
+            let probe = cx.new(|_| MarkerProbeView { diff_state });
+            Root::new(probe, window, cx)
+        });
+        visual_cx.simulate_resize(size(px(500.), px(300.)));
+        draw_frames(visual_cx, 3);
+        let right_code_w = visual_cx
+            .debug_bounds("code-diff-split-right-row-1")
+            .expect("split right cell bounds")
+            .size
+            .width;
+        let expected_min =
+            split_side_gutter_width(true, DiffChangeIndicator::Bars, 2) + SPLIT_MIN_CODE_WIDTH_PX;
+        assert!(
+            f32::from(right_code_w) >= expected_min - 1.0,
+            "multi-marker split cell must reserve code width >= {expected_min}, got {right_code_w:?}"
+        );
     }
 
     #[gpui::test]

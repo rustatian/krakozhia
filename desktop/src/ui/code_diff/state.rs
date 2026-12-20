@@ -15,7 +15,8 @@ use super::highlight::{
     highlight_document_sync, is_language_supported, lookup_or_claim_highlight,
 };
 use super::model::{
-    DiffDocument, DiffLine, DiffLineKind, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
+    DiffDocument, DiffLine, DiffLineKind, DiffLinePosition, DiffLineRange, DiffMode, DiffRowAnchor,
+    DiffSide, DiffTopAnchor,
 };
 
 pub(super) const LINE_HEIGHT_PX: f32 = 22.0;
@@ -29,6 +30,12 @@ const TEXT_PAD_ESTIMATE_PX: f32 = 28.0;
 pub(super) const SPLIT_RATIO_DEFAULT: f32 = 0.5;
 pub(super) const SPLIT_RATIO_MIN: f32 = 0.2;
 pub(super) const SPLIT_RATIO_MAX: f32 = 0.8;
+
+#[derive(Debug, Clone, Copy)]
+enum LineScrollPlacement {
+    WithLeadContext,
+    Exact(Pixels),
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SplitRatioDrag {
@@ -59,6 +66,7 @@ pub(super) enum DisplayRow {
     },
     HunkHeader {
         file_ix: usize,
+        segment_ix: usize,
         header: SharedString,
     },
     Fold {
@@ -194,16 +202,20 @@ impl DiffState {
     pub fn set_files(&mut self, files: Vec<DiffDocument>, cx: &mut Context<Self>) {
         let live_paths: HashSet<SharedString> = files.iter().map(|f| f.path().clone()).collect();
         let live_ids: HashSet<u64> = files.iter().map(DiffDocument::doc_id).collect();
+        let is_incremental =
+            !self.files.is_empty() && self.files.iter().all(|f| live_ids.contains(&f.doc_id()));
         self.collapsed_files.retain(|p| live_paths.contains(p));
         self.expanded_folds.retain(|k| live_ids.contains(&k.doc_id));
         self.files = files;
         self.selected_lines = None;
         self.selection_anchor = None;
         self.active_change_row = None;
-        self.resizing_split = None;
-        self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
-        self.left_scroll.set_offset(point(px(0.), px(0.)));
-        self.right_scroll.set_offset(point(px(0.), px(0.)));
+        if !is_incremental {
+            self.resizing_split = None;
+            self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
+            self.left_scroll.set_offset(point(px(0.), px(0.)));
+            self.right_scroll.set_offset(point(px(0.), px(0.)));
+        }
         self.rebuild_rows(true);
         self.prefetch_initial_highlights(cx);
         cx.notify();
@@ -213,21 +225,15 @@ impl DiffState {
         if self.mode == mode {
             return;
         }
-        let anchor = self.top_visible_any_line();
-        let anchor_offset = self.list_state.logical_scroll_top().offset_in_item;
+        let anchor = self.top_visible_anchor();
         self.mode = mode;
         self.resizing_split = None;
         self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
         self.left_scroll.set_offset(point(px(0.), px(0.)));
         self.right_scroll.set_offset(point(px(0.), px(0.)));
         self.rebuild_rows(true);
-        if let Some(pos) = anchor
-            && let Some(row_ix) = self.find_row_for_position(&pos)
-        {
-            self.list_state.scroll_to(ListOffset {
-                item_ix: row_ix,
-                offset_in_item: anchor_offset,
-            });
+        if let Some(a) = anchor {
+            self.apply_top_anchor(&a, false);
         }
         cx.notify();
     }
@@ -236,17 +242,11 @@ impl DiffState {
         if self.context_lines == context_lines {
             return;
         }
-        let anchor = self.top_visible_any_line();
-        let anchor_offset = self.list_state.logical_scroll_top().offset_in_item;
+        let anchor = self.top_visible_anchor();
         self.context_lines = context_lines;
         self.rebuild_rows(true);
-        if let Some(pos) = anchor
-            && let Some(row_ix) = self.find_row_for_position(&pos)
-        {
-            self.list_state.scroll_to(ListOffset {
-                item_ix: row_ix,
-                offset_in_item: anchor_offset,
-            });
+        if let Some(a) = anchor {
+            self.apply_top_anchor(&a, false);
         }
         cx.notify();
     }
@@ -254,6 +254,223 @@ impl DiffState {
     /// Returns whether `pos` exists anywhere in the active documents (even if currently folded).
     pub fn has_line(&self, pos: &DiffLinePosition) -> bool {
         self.files.iter().any(|doc| doc.has_line(pos))
+    }
+
+    /// Returns whether `anchor` maps to a document, segment, or line in the active documents.
+    pub fn has_anchor(&self, anchor: &DiffRowAnchor) -> bool {
+        match anchor {
+            DiffRowAnchor::FileHeader { path } => self.files.iter().any(|d| d.path() == path),
+            DiffRowAnchor::HunkHeader { path, segment_ix } => self
+                .files
+                .iter()
+                .find(|d| d.path() == path)
+                .is_some_and(|d| d.segments().get(*segment_ix).is_some()),
+            DiffRowAnchor::Fold { first_line, .. } | DiffRowAnchor::Line(first_line) => {
+                self.has_line(first_line)
+            }
+        }
+    }
+
+    /// Returns the topmost visible row identity paired with its own pixel offset.
+    pub fn top_visible_anchor(&self) -> Option<DiffTopAnchor> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let scroll_top = self.list_state.logical_scroll_top();
+        let row_ix = scroll_top.item_ix.min(self.rows.len() - 1);
+        let row = &self.rows[row_ix];
+        let anchor = match row {
+            DisplayRow::FileHeader { file_ix } => DiffRowAnchor::FileHeader {
+                path: self.files.get(*file_ix)?.path().clone(),
+            },
+            DisplayRow::HunkHeader {
+                file_ix,
+                segment_ix,
+                ..
+            } => DiffRowAnchor::HunkHeader {
+                path: self.files.get(*file_ix)?.path().clone(),
+                segment_ix: *segment_ix,
+            },
+            DisplayRow::Fold {
+                file_ix,
+                segment_ix,
+                start_line_ix,
+                ..
+            } => {
+                let doc = self.files.get(*file_ix)?;
+                let first = doc.segments().get(*segment_ix)?.lines.get(*start_line_ix);
+                let first_line = first.and_then(|line| {
+                    line.new_line
+                        .map(|n| DiffLinePosition::new(doc.path().clone(), DiffSide::Modified, n))
+                        .or_else(|| {
+                            line.old_line.map(|n| {
+                                DiffLinePosition::new(doc.path().clone(), DiffSide::Original, n)
+                            })
+                        })
+                });
+                match first_line {
+                    Some(first_line) => DiffRowAnchor::Fold {
+                        path: doc.path().clone(),
+                        first_line,
+                    },
+                    None => DiffRowAnchor::FileHeader {
+                        path: doc.path().clone(),
+                    },
+                }
+            }
+            DisplayRow::UnifiedLine { .. } | DisplayRow::SplitLine { .. } => {
+                let pos = self
+                    .row_position(row, DiffSide::Modified)
+                    .or_else(|| self.row_position(row, DiffSide::Original))?;
+                DiffRowAnchor::Line(pos)
+            }
+        };
+        Some(DiffTopAnchor {
+            anchor,
+            offset_in_item: scroll_top.offset_in_item,
+        })
+    }
+
+    fn apply_top_anchor(&mut self, anchor: &DiffTopAnchor, expand_if_hidden: bool) -> bool {
+        let scroll_to_header = |state: &mut Self, file_ix: usize| -> bool {
+            let Some(&hdr_ix) = state.file_header_rows.get(file_ix) else {
+                return false;
+            };
+            state.list_state.scroll_to(ListOffset {
+                item_ix: hdr_ix,
+                offset_in_item: px(0.),
+            });
+            true
+        };
+        match &anchor.anchor {
+            DiffRowAnchor::FileHeader { path } => {
+                let Some(file_ix) = self.files.iter().position(|f| f.path() == path) else {
+                    return false;
+                };
+                let Some(&hdr_ix) = self.file_header_rows.get(file_ix) else {
+                    return false;
+                };
+                self.list_state.scroll_to(ListOffset {
+                    item_ix: hdr_ix,
+                    offset_in_item: anchor.offset_in_item,
+                });
+                true
+            }
+            DiffRowAnchor::HunkHeader { path, segment_ix } => {
+                let Some(file_ix) = self.files.iter().position(|f| f.path() == path) else {
+                    return false;
+                };
+                if let Some(row_ix) = self.rows.iter().position(|r| {
+                    matches!(
+                        r,
+                        DisplayRow::HunkHeader {
+                            file_ix: f_ix,
+                            segment_ix: s_ix,
+                            ..
+                        } if *f_ix == file_ix && *s_ix == *segment_ix
+                    )
+                }) {
+                    self.list_state.scroll_to(ListOffset {
+                        item_ix: row_ix,
+                        offset_in_item: anchor.offset_in_item,
+                    });
+                    true
+                } else {
+                    scroll_to_header(self, file_ix)
+                }
+            }
+            DiffRowAnchor::Fold { path, first_line } => {
+                let Some(file_ix) = self.files.iter().position(|f| f.path() == path) else {
+                    return false;
+                };
+                if let Some(fold_key) = self.find_fold_containing(file_ix, first_line)
+                    && let Some(row_ix) = self.rows.iter().position(|r| {
+                        matches!(
+                            r,
+                            DisplayRow::Fold {
+                                file_ix: f_ix,
+                                segment_ix,
+                                start_line_ix,
+                                ..
+                            } if *f_ix == file_ix
+                                && *segment_ix == fold_key.segment_ix
+                                && *start_line_ix == fold_key.start_line_ix
+                        )
+                    })
+                {
+                    self.list_state.scroll_to(ListOffset {
+                        item_ix: row_ix,
+                        offset_in_item: anchor.offset_in_item,
+                    });
+                    true
+                } else if let Some(row_ix) = self.find_row_for_position(first_line) {
+                    self.list_state.scroll_to(ListOffset {
+                        item_ix: row_ix,
+                        offset_in_item: px(0.),
+                    });
+                    true
+                } else {
+                    scroll_to_header(self, file_ix)
+                }
+            }
+            DiffRowAnchor::Line(pos) => {
+                if !self.has_line(pos) {
+                    return false;
+                }
+                let file_ix = if expand_if_hidden {
+                    self.ensure_line_visible(pos)
+                } else {
+                    self.files.iter().position(|f| f.path() == pos.path())
+                };
+                let Some(file_ix) = file_ix else {
+                    return false;
+                };
+                if let Some(row_ix) = self.find_row_for_position(pos) {
+                    self.list_state.scroll_to(ListOffset {
+                        item_ix: row_ix,
+                        offset_in_item: anchor.offset_in_item,
+                    });
+                    true
+                } else if !expand_if_hidden
+                    && let Some(fold_key) = self.find_fold_containing(file_ix, pos)
+                    && let Some(row_ix) = self.rows.iter().position(|r| {
+                        matches!(
+                            r,
+                            DisplayRow::Fold {
+                                file_ix: f_ix,
+                                segment_ix,
+                                start_line_ix,
+                                ..
+                            } if *f_ix == file_ix
+                                && *segment_ix == fold_key.segment_ix
+                                && *start_line_ix == fold_key.start_line_ix
+                        )
+                    })
+                {
+                    self.list_state.scroll_to(ListOffset {
+                        item_ix: row_ix,
+                        offset_in_item: px(0.),
+                    });
+                    true
+                } else {
+                    scroll_to_header(self, file_ix)
+                }
+            }
+        }
+    }
+
+    /// Restores a previously captured row anchor, optionally expanding collapsed files or folds.
+    pub fn restore_top_anchor(
+        &mut self,
+        anchor: &DiffTopAnchor,
+        expand_if_hidden: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let applied = self.apply_top_anchor(anchor, expand_if_hidden);
+        if applied {
+            cx.notify();
+        }
+        applied
     }
 
     /// Returns the topmost visible code line across either side, preferring `Modified` over `Original` per row.
@@ -298,21 +515,7 @@ impl DiffState {
 
     /// Expands collapsed files or folds containing `pos` and scrolls `pos` into view with two lines of lead context.
     pub fn scroll_to_line(&mut self, pos: DiffLinePosition, cx: &mut Context<Self>) {
-        let Some(file_ix) = self.ensure_line_visible(&pos) else {
-            return;
-        };
-        if let Some(row_ix) = self.find_row_for_position(&pos) {
-            self.list_state.scroll_to(ListOffset {
-                item_ix: row_ix.saturating_sub(2),
-                offset_in_item: px(0.),
-            });
-        } else if let Some(&hdr_ix) = self.file_header_rows.get(file_ix) {
-            self.list_state.scroll_to(ListOffset {
-                item_ix: hdr_ix,
-                offset_in_item: px(0.),
-            });
-        }
-        cx.notify();
+        self.scroll_to_line_with_placement(pos, LineScrollPlacement::WithLeadContext, cx);
     }
 
     /// Expands collapsed files or folds containing `pos` and restores the exact row and vertical pixel offset.
@@ -322,14 +525,30 @@ impl DiffState {
         offset_in_item: Pixels,
         cx: &mut Context<Self>,
     ) {
+        self.scroll_to_line_with_placement(pos, LineScrollPlacement::Exact(offset_in_item), cx);
+    }
+
+    fn scroll_to_line_with_placement(
+        &mut self,
+        pos: DiffLinePosition,
+        placement: LineScrollPlacement,
+        cx: &mut Context<Self>,
+    ) {
         let Some(file_ix) = self.ensure_line_visible(&pos) else {
             return;
         };
         if let Some(row_ix) = self.find_row_for_position(&pos) {
-            self.list_state.scroll_to(ListOffset {
-                item_ix: row_ix,
-                offset_in_item,
-            });
+            let target = match placement {
+                LineScrollPlacement::WithLeadContext => ListOffset {
+                    item_ix: row_ix.saturating_sub(2),
+                    offset_in_item: px(0.),
+                },
+                LineScrollPlacement::Exact(offset_in_item) => ListOffset {
+                    item_ix: row_ix,
+                    offset_in_item,
+                },
+            };
+            self.list_state.scroll_to(target);
         } else if let Some(&hdr_ix) = self.file_header_rows.get(file_ix) {
             self.list_state.scroll_to(ListOffset {
                 item_ix: hdr_ix,
@@ -504,18 +723,14 @@ impl DiffState {
         cx.notify();
     }
 
-    pub(super) fn update_split_resize(
-        &mut self,
-        ev: &MouseMoveEvent,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(super) fn update_split_resize(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = self.resizing_split else {
-            return false;
+            return;
         };
         if !ev.dragging() {
             self.resizing_split = None;
             cx.notify();
-            return true;
+            return;
         }
         let denom = (drag.viewport_w - 1.0).max(1.0);
         let delta_ratio = f32::from(ev.position.x - drag.start_x) / denom;
@@ -523,9 +738,6 @@ impl DiffState {
         if (next - self.split_ratio).abs() > 0.001 {
             self.split_ratio = next;
             cx.notify();
-            true
-        } else {
-            false
         }
     }
 
@@ -926,7 +1138,6 @@ impl DiffState {
         );
         self.apply_row_index(index);
         if reset_scroll {
-            self.hinted_width = None;
             self.list_state
                 .reset_with_uniform_height(self.rows.len(), px(LINE_HEIGHT_PX));
         } else {
@@ -961,6 +1172,7 @@ fn build_row_index(
             if let Some(header) = &seg.header {
                 rows.push(DisplayRow::HunkHeader {
                     file_ix,
+                    segment_ix,
                     header: header.clone(),
                 });
             }
@@ -1338,6 +1550,75 @@ mod tests {
             s.begin_split_resize(px(400.), 800.0, 0.2, 0.8, cx);
             assert!(s.is_resizing_split());
             s.set_mode(DiffMode::Split, cx);
+            assert!(!s.is_resizing_split());
+        });
+    }
+
+    #[gpui::test]
+    async fn top_visible_anchor_and_incremental_set_files_preserve_state(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let doc_a = thirty_line_doc("src/a.rs");
+        let doc_b = thirty_line_doc("src/b.rs");
+        let doc_c = thirty_line_doc("src/c.rs");
+        let state = cx.new(|cx| DiffState::new(vec![doc_a.clone()], cx));
+        state.update(cx, |s, cx| {
+            s.restore_scroll_top(
+                ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(18.),
+                },
+                cx,
+            );
+            let hdr_anchor = s.top_visible_anchor().expect("file header anchor");
+            assert_eq!(
+                hdr_anchor.anchor,
+                DiffRowAnchor::FileHeader {
+                    path: "src/a.rs".into()
+                }
+            );
+            assert_eq!(hdr_anchor.offset_in_item, px(18.));
+            s.set_mode(DiffMode::Split, cx);
+            assert_eq!(s.scroll_top().item_ix, 0);
+            assert_eq!(s.scroll_top().offset_in_item, px(18.));
+            s.set_context_lines(None, cx);
+            assert_eq!(s.scroll_top().item_ix, 0);
+            assert_eq!(s.scroll_top().offset_in_item, px(18.));
+
+            s.scroll_to_line_exact(
+                DiffLinePosition::new("src/a.rs", DiffSide::Modified, 3),
+                px(12.),
+                cx,
+            );
+            let line_anchor = s.top_visible_anchor().expect("line anchor");
+            assert_eq!(
+                line_anchor.anchor,
+                DiffRowAnchor::Line(DiffLinePosition::new("src/a.rs", DiffSide::Modified, 3))
+            );
+            assert_eq!(line_anchor.offset_in_item, px(12.));
+
+            // Incremental append keeps split drag and horizontal scroll offsets.
+            s.begin_split_resize(px(400.), 800.0, 0.2, 0.8, cx);
+            s.horizontal_scroll().set_offset(point(px(-24.), px(0.)));
+            s.left_scroll().set_offset(point(px(-16.), px(0.)));
+            s.right_scroll().set_offset(point(px(-12.), px(0.)));
+            s.set_files(vec![doc_a, doc_b], cx);
+            assert!(s.is_resizing_split());
+            assert_eq!(s.horizontal_scroll().offset().x, px(-24.));
+            assert_eq!(s.left_scroll().offset().x, px(-16.));
+            assert_eq!(s.right_scroll().offset().x, px(-12.));
+
+            // Replacing with a new document resets split drag and horizontal scroll offsets.
+            s.set_files(vec![doc_c], cx);
+            assert!(!s.is_resizing_split());
+            assert_eq!(s.horizontal_scroll().offset().x, px(0.));
+            assert_eq!(s.left_scroll().offset().x, px(0.));
+            assert_eq!(s.right_scroll().offset().x, px(0.));
+
+            // Empty file list also clears active drag.
+            s.begin_split_resize(px(400.), 800.0, 0.2, 0.8, cx);
+            s.set_files(Vec::new(), cx);
             assert!(!s.is_resizing_split());
         });
     }
