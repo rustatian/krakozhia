@@ -217,6 +217,7 @@ Required environment variables:
 Optional server and Vertex AI inference environment variables:
   KRAKOZHIA_LISTEN                      HTTP listen address (default ":8080")
   KRAKOZHIA_GRPC_LISTEN                 gRPC listen address (default ":9090")
+  KRAKOZHIA_GRPC_INTERNAL_LISTEN        Optional plaintext ClusterIP-only gRPC listen address (for example ":9091", Bearer auth)
   KRAKOZHIA_GRPC_TLS_CERT               Optional PEM TLS certificate file for :9090 gRPC (hot-reloaded on renewal)
   KRAKOZHIA_GRPC_TLS_KEY                Optional PEM TLS private key file for :9090 gRPC (hot-reloaded on renewal)
   KRAKOZHIA_PUBLIC_URL                  Canonical base URL for review and tutorial links (default "krakozhia://"; also accepts http or https URLs)
@@ -241,6 +242,7 @@ Optional Temporal review audit environment variables:
   KRAKOZHIA_TEMPORAL_ADDRESS            Temporal frontend host:port (for example "temporal-frontend.temporal.svc.cluster.local:7233")
   KRAKOZHIA_TEMPORAL_NAMESPACE          Temporal namespace (default "default")
   KRAKOZHIA_TEMPORAL_TASK_QUEUE         Temporal workflow task queue (default "krakozhia-review-workflow")
+  KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER    Run the review workflow Temporal worker in-process ("true" or "false", default "false"; requires KRAKOZHIA_TEMPORAL_ADDRESS)
   KRAKOZHIA_TEMPORAL_UI_URL             Optional Temporal Web UI base URL for deep links`,
 		Example: `  KRAKOZHIA_DB_DSN="postgres://..." KRAKOZHIA_API_TOKEN="secret" krakozhia serve`,
 		Args:    clibase.NoArgsUsage,

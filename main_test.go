@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -15,7 +16,17 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/githubsync"
+	"github.com/rustatian/krakozhia/internal/grpcserver"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 )
@@ -100,7 +111,7 @@ func writeMainTestCertPair(t *testing.T, dir string) (certPath, keyPath string) 
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "localhost"},
 		NotBefore:             now,
-		NotAfter:              now.Add(time.Hour),
+		NotAfter:              now.Add(2 * time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:              []string{"localhost"},
@@ -211,5 +222,159 @@ func TestNormalizePublicAndHTTPURL(t *testing.T) {
 				t.Fatalf("normalizeHTTPURL(%q) = %q, want %q", tc.raw, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestParseOptionalBoolEnv(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		raw     string
+		want    bool
+		wantErr bool
+	}{
+		{name: "empty", raw: "", want: false},
+		{name: "whitespace", raw: " \t ", want: false},
+		{name: "true", raw: "true", want: true},
+		{name: "false", raw: "false", want: false},
+		{name: "one", raw: "1", want: true},
+		{name: "zero", raw: "0", want: false},
+		{name: "invalid", raw: "maybe", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseOptionalBoolEnv("KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER", tc.raw)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("parseOptionalBoolEnv(%q) err = %v, wantErr %v", tc.raw, err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Fatalf("parseOptionalBoolEnv(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateServeOptions(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		grpcListen     string
+		internalListen string
+		temporalAddr   string
+		workflowWorker bool
+		wantErr        bool
+	}{
+		{name: "matching_ports_rejected", grpcListen: ":9090", internalListen: ":9090", wantErr: true},
+		{name: "distinct_ports_allowed", grpcListen: ":9090", internalListen: ":9091"},
+		{name: "workflow_worker_without_temporal_rejected", grpcListen: ":9090", workflowWorker: true, wantErr: true},
+		{name: "workflow_worker_with_temporal_allowed", grpcListen: ":9090", temporalAddr: "127.0.0.1:7233", workflowWorker: true},
+		{name: "disabled_workflow_worker_without_temporal_allowed", grpcListen: ":9090", workflowWorker: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateServeOptions(tc.grpcListen, tc.internalListen, tc.temporalAddr, tc.workflowWorker)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateServeOptions err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestDualGRPCListenersTLSAndInternalPlaintext(t *testing.T) {
+	t.Parallel()
+
+	const token = "dual-listener-token"
+	dir := t.TempDir()
+	certPath, keyPath := writeMainTestCertPair(t, dir)
+	tlsCreds, err := loadGRPCTLSCredentials(certPath, keyPath, nil)
+	if err != nil {
+		t.Fatalf("loadGRPCTLSCredentials: %v", err)
+	}
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatalf("read cert: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(certPEM) {
+		t.Fatal("failed to append test certificate")
+	}
+
+	srv := server.New(server.Config{Token: token, Version: "test-v1"})
+
+	tlsSrv := grpcserver.New(grpcserver.Config{Server: srv, Token: token, TLSCredentials: tlsCreds})
+	plainSrv := grpcserver.New(grpcserver.Config{Server: srv, Token: token})
+
+	tlsLis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		srv.Close()
+		t.Fatalf("listen tls: %v", err)
+	}
+	plainLis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = tlsLis.Close()
+		srv.Close()
+		t.Fatalf("listen plain: %v", err)
+	}
+
+	serveErr := make(chan error, 2)
+	go func() { serveErr <- tlsSrv.Serve(tlsLis) }()
+	go func() { serveErr <- plainSrv.Serve(plainLis) }()
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		tlsSrv.Shutdown(shutCtx)
+		plainSrv.Shutdown(shutCtx)
+		srv.Close()
+		for range 2 {
+			if sErr := <-serveErr; sErr != nil {
+				t.Errorf("grpc Serve error: %v", sErr)
+			}
+		}
+	})
+
+	plainConn, err := grpc.NewClient(plainLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial plain: %v", err)
+	}
+	defer func() { _ = plainConn.Close() }()
+
+	healthResp, err := healthpb.NewHealthClient(plainConn).Check(t.Context(), &healthpb.HealthCheckRequest{})
+	if err != nil || healthResp.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("plain health check = %v, %v; want SERVING", healthResp, err)
+	}
+
+	plainOps := pb.NewOpsServiceClient(plainConn)
+	if _, err := plainOps.GetMeta(t.Context(), &pb.GetMetaRequest{}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("plain unauthenticated GetMeta code = %s (%v), want Unauthenticated", status.Code(err), err)
+	}
+	authedCtx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer "+token))
+	if _, err := plainOps.GetMeta(authedCtx, &pb.GetMetaRequest{}); err != nil {
+		t.Fatalf("plain authenticated GetMeta: %v", err)
+	}
+
+	tlsConn, err := grpc.NewClient(tlsLis.Addr().String(), grpc.WithTransportCredentials(credentials.NewClientTLSFromCert(pool, "localhost")))
+	if err != nil {
+		t.Fatalf("dial tls: %v", err)
+	}
+	defer func() { _ = tlsConn.Close() }()
+	if _, err := pb.NewOpsServiceClient(tlsConn).GetMeta(authedCtx, &pb.GetMetaRequest{}); err != nil {
+		t.Fatalf("tls authenticated GetMeta: %v", err)
+	}
+
+	badPlainConn, err := grpc.NewClient(tlsLis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("dial tls with plaintext: %v", err)
+	}
+	defer func() { _ = badPlainConn.Close() }()
+	callCtx, cancel := context.WithTimeout(authedCtx, 2*time.Second)
+	defer cancel()
+	if _, err := pb.NewOpsServiceClient(badPlainConn).GetMeta(callCtx, &pb.GetMetaRequest{}); err == nil {
+		t.Fatal("expected plaintext call to TLS listener to fail")
 	}
 }
