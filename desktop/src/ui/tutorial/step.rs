@@ -1397,10 +1397,13 @@ impl TutorialDetailView {
             tree_info.insert(m.path.clone(), m.change_type);
         }
         for n in step_notes {
-            counts_by_file.entry(n.file_path.clone()).or_default().notes += 1;
+            if tree_info.contains_key(&n.file_path) {
+                counts_by_file.entry(n.file_path.clone()).or_default().notes += 1;
+            }
         }
         for t in step_threads {
-            if t.root.status == pb::CommentStatus::Open && !t.root.file_path.is_empty() {
+            if t.root.status == pb::CommentStatus::Open && tree_info.contains_key(&t.root.file_path)
+            {
                 counts_by_file
                     .entry(t.root.file_path.clone())
                     .or_default()
@@ -1415,8 +1418,8 @@ impl TutorialDetailView {
         let view = cx.entity();
         let entity_tree = view.clone();
 
-        let files_pane_w = self.effective_files_pane_width(window);
-        let left_tree = self.files_pane_open.then(|| {
+        let pane_layout = self.effective_pane_layout(window);
+        let left_tree = pane_layout.files_pane.map(|files_pane_w| {
             let view_clear = view.clone();
             v_flex()
                 .w(px(files_pane_w))
@@ -2087,7 +2090,7 @@ impl TutorialDetailView {
             .child(diff_toolbar)
             .child(center_body);
 
-        let checks_drawer = self.checks_drawer_open.then(|| {
+        let checks_drawer = pane_layout.show_checks_drawer.then(|| {
             let mut col = v_flex().w_full().min_w_0().gap(px(12.));
             if let Some(checks) = render_verification_checks(step, palette) {
                 col = col.child(checks);
@@ -2129,7 +2132,7 @@ impl TutorialDetailView {
             .when_some(left_tree, |el, tree_pane| el.child(tree_pane))
             .child(center_pane)
             .when_some(checks_drawer, |el, drawer| el.child(drawer))
-            .when(self.files_pane_open, |el| {
+            .when_some(pane_layout.files_pane, |el, files_pane_w| {
                 el.child(vertical_resize_handle(
                     "tut-files-resize-handle",
                     ResizeHandleAnchor::Left(files_pane_w),
@@ -2137,13 +2140,22 @@ impl TutorialDetailView {
                     palette,
                     move |start_x, window, cx| {
                         view_files_start.update(cx, |this, cx| {
-                            let effective_w = this.effective_files_pane_width(window);
+                            let layout = this.effective_pane_layout(window);
+                            let effective_w = layout.files_pane.unwrap_or(this.files_pane_width);
+                            let peer_w =
+                                layout.curriculum_rail.unwrap_or(this.curriculum_rail_width);
+                            if layout.curriculum_rail.is_some()
+                                && this.curriculum_rail_width > peer_w
+                            {
+                                this.curriculum_rail_width = peer_w;
+                            }
                             this.resizing_pane = Some(TutorialPaneResize {
                                 target: TutorialResizeTarget::FilesPane,
                                 drag: PaneResizeDrag {
                                     start_x,
                                     start_width: effective_w,
                                 },
+                                peer_width_snapshot: peer_w,
                             });
                             cx.notify();
                         });

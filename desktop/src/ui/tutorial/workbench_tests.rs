@@ -2883,9 +2883,10 @@ async fn tutorial_narrow_viewport_clamps_side_panes_to_preserve_center_width(
     cx: &mut TestAppContext,
 ) {
     use super::detail::{
-        CURRICULUM_RAIL_MAX_W, CURRICULUM_RAIL_MIN_W, TUTORIAL_FILES_PANE_MAX_W,
-        TUTORIAL_FILES_PANE_MIN_W, TUTORIAL_MIN_CENTER_CODE_W,
+        CURRICULUM_RAIL_MAX_W, TUTORIAL_CHECKS_DRAWER_W, TUTORIAL_FILES_PANE_MAX_W,
+        TUTORIAL_MIN_CENTER_CODE_W,
     };
+    use crate::ui::kit::Metrics;
 
     let (h, visual_cx) = open_connected_shell(cx);
     visual_cx.update(|window, cx| {
@@ -2918,26 +2919,46 @@ async fn tutorial_narrow_viewport_clamps_side_panes_to_preserve_center_width(
             tut.curriculum_rail_width = CURRICULUM_RAIL_MAX_W;
             tut.files_pane_width = TUTORIAL_FILES_PANE_MAX_W;
             tut.checks_drawer_open = true;
+            tut.set_sidebar_collapsed(false, cx);
             cx.notify();
         });
     });
 
+    // At 1000px expanded sidebar (budget 790px), files and rail hide temporarily while Checks stays visible.
     visual_cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(720.)));
     draw_frames(visual_cx, 2);
     visual_cx.update(|window, cx| {
         let tut = tut_entity.read(cx);
-        assert_eq!(
-            tut.effective_curriculum_rail_width(window),
-            CURRICULUM_RAIL_MIN_W
+        let layout = tut.effective_pane_layout(window);
+        assert!(tut.files_pane_open && tut.curriculum_rail_open);
+        assert_eq!(layout.files_pane, None);
+        assert_eq!(layout.curriculum_rail, None);
+        assert!(layout.show_checks_drawer);
+        let center_w = tut.content_pane_budget(window) - TUTORIAL_CHECKS_DRAWER_W;
+        assert!(
+            center_w >= TUTORIAL_MIN_CENTER_CODE_W,
+            "center code width must stay >= 320px at 1000px, got {center_w}"
         );
-        assert_eq!(
-            tut.effective_files_pane_width(window),
-            TUTORIAL_FILES_PANE_MIN_W
-        );
+    });
+
+    // Collapsing the sidebar at 1000px expands budget to 938px so the curriculum rail reappears at 318px.
+    visual_cx.update(|_, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(true, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.update(|window, cx| {
+        let tut = tut_entity.read(cx);
+        let layout = tut.effective_pane_layout(window);
+        assert_eq!(layout.files_pane, None);
+        assert_eq!(layout.curriculum_rail, Some(318.0));
+        assert!(layout.show_checks_drawer);
     });
 
     visual_cx.update(|_, cx| {
         tut_entity.update(cx, |tut, cx| {
+            tut.set_sidebar_collapsed(false, cx);
             tut.checks_drawer_open = false;
             cx.notify();
         });
@@ -2946,10 +2967,191 @@ async fn tutorial_narrow_viewport_clamps_side_panes_to_preserve_center_width(
     draw_frames(visual_cx, 2);
     visual_cx.update(|window, cx| {
         let tut = tut_entity.read(cx);
-        let rail_w = tut.effective_curriculum_rail_width(window);
-        let files_w = tut.effective_files_pane_width(window);
-        assert!(rail_w + files_w <= 680.0);
+        let layout = tut.effective_pane_layout(window);
+        let rail_w = layout.curriculum_rail.expect("rail visible at 1200px");
+        let files_w = layout.files_pane.expect("files visible at 1200px");
+        let expected_budget = 1200.0 - Metrics::SIDEBAR_W - Metrics::PANEL_INSET - 2.0;
+        assert!(rail_w + files_w <= expected_budget - TUTORIAL_MIN_CENTER_CODE_W + 0.1);
         assert!(files_w < TUTORIAL_FILES_PANE_MAX_W);
-        assert!(1200.0 - 200.0 - rail_w - files_w >= TUTORIAL_MIN_CENTER_CODE_W);
+        assert!(expected_budget - rail_w - files_w >= TUTORIAL_MIN_CENTER_CODE_W);
+    });
+}
+
+#[gpui::test]
+async fn tutorial_drag_ratchet_empty_filter_drafts_and_deleted_step_cleanup(
+    cx: &mut TestAppContext,
+) {
+    use gpui::{Modifiers, MouseButton, point, px, size};
+
+    use super::detail::{CURRICULUM_RAIL_MIN_W, TUTORIAL_FILES_PANE_MAX_W};
+    use crate::ui::kit::Metrics;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail entity");
+
+    // #769: Narrowing and widening the curriculum rail while files pane was clamped has no ratchet.
+    visual_cx.simulate_resize(size(px(1200.), px(720.)));
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+            tut.set_sidebar_collapsed(false, cx);
+            tut.checks_drawer_open = false;
+            tut.curriculum_rail_width = 300.0;
+            tut.files_pane_width = TUTORIAL_FILES_PANE_MAX_W;
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+    let initial_rail = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("rail visible")
+    });
+    let start_x = px(Metrics::SIDEBAR_W + initial_rail);
+    let drag_y = px(300.);
+    visual_cx.simulate_mouse_down(point(start_x, drag_y), MouseButton::Left, Modifiers::none());
+    visual_cx.simulate_mouse_move(
+        point(px(Metrics::SIDEBAR_W + CURRICULUM_RAIL_MIN_W), drag_y),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_move(
+        point(start_x, drag_y),
+        Some(MouseButton::Left),
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(point(start_x, drag_y), MouseButton::Left, Modifiers::none());
+    draw_frames(visual_cx, 2);
+    let final_rail = visual_cx.update(|window, cx| {
+        tut_entity
+            .read(cx)
+            .effective_pane_layout(window)
+            .curriculum_rail
+            .expect("rail visible")
+    });
+    assert!(
+        (final_rail - initial_rail).abs() <= 1.5,
+        "rail must drag back to {initial_rail} without ratcheting, got {final_rail}"
+    );
+
+    // #731: After switching steps, empty filtered_paths must still update tree_state and last_tree_paths.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.file_filter_input.update(cx, |input, cx| {
+                input.set_value("nonexistent-file", window, cx)
+            });
+            tut.select_step(2, window, cx);
+            assert_eq!(tut.last_tree_paths.as_deref(), Some(&[][..]));
+        });
+    });
+
+    // #767: reset_for_connection preserves all 5 composers when clear_drafts=false, clears all 5 when true.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.file_filter_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            tut.select_step(1, window, cx);
+            tut.overview_composer
+                .update(cx, |i, cx| i.set_value("ov draft", window, cx));
+            tut.step_composer
+                .update(cx, |i, cx| i.set_value("step draft", window, cx));
+            tut.step_drafts.insert(2, "step 2 draft".to_string());
+            let range = DiffLineRange::new(
+                gpui::SharedString::from("src/tut.rs"),
+                DiffSide::Modified,
+                4,
+                4,
+            );
+            tut.open_inline_composer(1, &range, "step-1-sec-stream".to_string(), 2, 6, window, cx);
+            if let Some(inline) = &tut.inline_composer {
+                inline
+                    .input
+                    .update(cx, |i, cx| i.set_value("inline draft", window, cx));
+            }
+            tut.open_reply_composer(301, "tut-qa-step".to_string(), window, cx);
+            if let Some(entry) = tut.reply_composers.get(&301) {
+                entry
+                    .input
+                    .update(cx, |i, cx| i.set_value("reply draft", window, cx));
+            }
+            tut.reset_for_connection(false, false, window, cx);
+            assert_eq!(tut.overview_composer.read(cx).value(), "ov draft");
+            assert_eq!(tut.step_composer.read(cx).value(), "step draft");
+            assert_eq!(
+                tut.step_drafts.get(&2).map(String::as_str),
+                Some("step 2 draft")
+            );
+            assert!(tut.inline_composer.is_some());
+            assert!(tut.reply_composers.contains_key(&301));
+
+            tut.reset_for_connection(false, true, window, cx);
+            assert!(tut.overview_composer.read(cx).value().is_empty());
+            assert!(tut.step_composer.read(cx).value().is_empty());
+            assert!(tut.step_drafts.is_empty());
+            assert!(tut.inline_composer.is_none());
+            assert!(tut.reply_composers.is_empty());
+        });
+    });
+
+    // #770: Deleted-step fallback clears inline_composer and step diff/tree state.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.reset_for_connection(true, false, window, cx);
+        });
+    });
+    pump_until(visual_cx, "tut_1 reloaded", || {
+        visual_cx.read_entity(&tut_entity, |tut, _| tut.detail.is_some())
+    });
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            let range = DiffLineRange::new(
+                gpui::SharedString::from("src/tut.rs"),
+                DiffSide::Modified,
+                4,
+                4,
+            );
+            tut.open_inline_composer(1, &range, "step-1-sec-stream".to_string(), 2, 6, window, cx);
+            tut.selected_file_path = Some("src/tut.rs".to_string());
+            tut.last_diff_signature = Some("sig".to_string());
+            tut.last_tree_paths = Some(vec!["src/tut.rs".to_string()]);
+            tut.pending_diff_scroll_top = Some(gpui::ListOffset {
+                item_ix: 1,
+                offset_in_item: px(0.),
+            });
+            let mut reduced = tut.detail.clone().expect("detail");
+            reduced.steps.retain(|s| s.step_index != 1);
+            tut.apply_loaded_detail(reduced, window, cx);
+            assert_eq!(tut.selection, TutorialSelection::Overview);
+            assert!(tut.inline_composer.is_none());
+            assert!(tut.selected_file_path.is_none());
+            assert!(tut.last_diff_signature.is_none());
+            assert!(tut.last_tree_paths.is_none());
+            assert!(tut.pending_diff_scroll_top.is_none());
+        });
     });
 }

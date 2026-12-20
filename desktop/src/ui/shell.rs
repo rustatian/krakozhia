@@ -142,7 +142,7 @@ fn reset_window_bound_views(
     }
     if let Some(detail) = views.tutorial_detail {
         detail.update(cx, |view, cx| {
-            view.reset_for_connection(connected, window, cx)
+            view.reset_for_connection(connected, clear_filters, window, cx)
         });
     }
     views.instructions.update(cx, |view, cx| {
@@ -624,8 +624,10 @@ impl AppShell {
             return;
         }
         let connected = self.has_configured_client();
+        let rail_collapsed = self.settings.rail_collapsed;
         let id = tutorial_id.to_string();
-        let detail = cx.new(|cx| TutorialDetailView::new(id, connected, window, cx));
+        let detail =
+            cx.new(|cx| TutorialDetailView::new(id, connected, rail_collapsed, window, cx));
         let sub = cx.subscribe_in(
             &detail,
             window,
@@ -1182,6 +1184,11 @@ impl AppShell {
         if self.commit_settings(next, "Failed to save layout", window, cx) {
             let collapsed = self.settings.rail_collapsed;
             if let Some(detail) = &self.review_detail {
+                detail.update(cx, |view, cx| {
+                    view.set_sidebar_collapsed(collapsed, cx);
+                });
+            }
+            if let Some(detail) = &self.tutorial_detail {
                 detail.update(cx, |view, cx| {
                     view.set_sidebar_collapsed(collapsed, cx);
                 });
