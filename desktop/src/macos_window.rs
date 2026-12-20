@@ -56,6 +56,7 @@ pub struct WindowResizeDrag {
     pub start_frame: WindowFrameRect,
     pub min_w: f64,
     pub min_h: f64,
+    pub visible_frame: Option<WindowFrameRect>,
 }
 
 /// Computes the next AppKit window frame for a resize drag while clamping to minimum bounds.
@@ -83,6 +84,10 @@ pub fn compute_resized_frame(
     match drag.edge {
         WindowResizeEdge::Top | WindowResizeEdge::TopLeft | WindowResizeEdge::TopRight => {
             rect.h = (drag.start_frame.h + dy).max(drag.min_h);
+            if let Some(vf) = drag.visible_frame {
+                let max_h = (vf.y + vf.h - rect.y).max(drag.min_h);
+                rect.h = rect.h.min(max_h);
+            }
         }
         WindowResizeEdge::Bottom | WindowResizeEdge::BottomLeft | WindowResizeEdge::BottomRight => {
             let top = drag.start_frame.y + drag.start_frame.h;
@@ -140,6 +145,15 @@ pub fn begin_window_resize(window: &Window, edge: WindowResizeEdge) -> Option<Wi
         };
         let frame = ns_window.frame();
         let min = ns_window.minSize();
+        let visible_frame = ns_window.screen().map(|screen| {
+            let vf = screen.visibleFrame();
+            WindowFrameRect {
+                x: vf.origin.x,
+                y: vf.origin.y,
+                w: vf.size.width,
+                h: vf.size.height,
+            }
+        });
         let mouse = objc2_app_kit::NSEvent::mouseLocation();
         result = Some(WindowResizeDrag {
             edge,
@@ -153,14 +167,15 @@ pub fn begin_window_resize(window: &Window, edge: WindowResizeEdge) -> Option<Wi
             },
             min_w: min.width,
             min_h: min.height,
+            visible_frame,
         });
     });
     result
 }
 
-/// Updates the native AppKit window frame while dragging a custom window resize handle.
+/// Updates the native AppKit window frame asynchronously after GPUI finishes input dispatch.
 #[cfg(target_os = "macos")]
-pub fn update_window_resize(window: &Window, drag: WindowResizeDrag) {
+pub fn update_window_resize(window: &Window, drag: WindowResizeDrag, cx: &gpui::App) {
     use objc2_foundation::{NSPoint, NSRect, NSSize};
 
     with_appkit_view(window, |ns_view| {
@@ -175,10 +190,13 @@ pub fn update_window_resize(window: &Window, drag: WindowResizeDrag) {
             || (cur.size.width - next.w).abs() > 0.5
             || (cur.size.height - next.h).abs() > 0.5;
         if changed {
-            ns_window.setFrame_display(
-                NSRect::new(NSPoint::new(next.x, next.y), NSSize::new(next.w, next.h)),
-                true,
-            );
+            let next_rect = NSRect::new(NSPoint::new(next.x, next.y), NSSize::new(next.w, next.h));
+            // Defer outside dispatch_event so AppKit resize callbacks can re-enter GPUI safely.
+            cx.foreground_executor()
+                .spawn(async move {
+                    ns_window.setFrame_display(next_rect, true);
+                })
+                .detach();
         }
     });
 }
@@ -231,7 +249,7 @@ pub fn begin_window_resize(_window: &Window, _edge: WindowResizeEdge) -> Option<
 
 /// No-op on non-macOS targets.
 #[cfg(not(target_os = "macos"))]
-pub fn update_window_resize(_window: &Window, _drag: WindowResizeDrag) {}
+pub fn update_window_resize(_window: &Window, _drag: WindowResizeDrag, _cx: &gpui::App) {}
 
 #[cfg(test)]
 mod tests {
@@ -408,12 +426,41 @@ mod tests {
                 start_frame: start,
                 min_w: 900.0,
                 min_h: 620.0,
+                visible_frame: None,
             };
             assert_eq!(
                 compute_resized_frame(drag, case.mouse_x, case.mouse_y),
                 case.want,
                 "case {}",
                 case.name
+            );
+        }
+
+        let visible = WindowFrameRect {
+            x: 0.0,
+            y: 40.0,
+            w: 1920.0,
+            h: 960.0,
+        };
+        for edge in [
+            WindowResizeEdge::Top,
+            WindowResizeEdge::TopLeft,
+            WindowResizeEdge::TopRight,
+        ] {
+            let drag = WindowResizeDrag {
+                edge,
+                start_mouse_x: 1100.0,
+                start_mouse_y: 500.0,
+                start_frame: start,
+                min_w: 900.0,
+                min_h: 620.0,
+                visible_frame: Some(visible),
+            };
+            let resized = compute_resized_frame(drag, 1100.0, 900.0);
+            assert_eq!(resized.y, start.y, "edge {edge:?} must keep bottom edge");
+            assert_eq!(
+                resized.h, 800.0,
+                "edge {edge:?} must clamp top to visibleFrame"
             );
         }
     }

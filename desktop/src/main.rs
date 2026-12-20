@@ -75,7 +75,7 @@ fn main() -> anyhow::Result<()> {
             let shell =
                 cx.new(|cx| AppShell::new(settings, settings_path, Some(url_rx), window, cx));
             let palette = ThemePalette::for_mode(cx.theme().mode);
-            configure_resize_layer(window, palette.bg.into());
+            configure_resize_layer(window, palette.bg_deep.into());
             let root = cx.new(|cx| gpui_component::Root::new(shell, window, cx));
             if let Some(warning) = settings_warning {
                 window.defer(cx, move |window, cx| {

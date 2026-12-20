@@ -435,7 +435,7 @@ pub(crate) fn apply_prepared_theme(
     });
     if let Some(window) = window {
         let palette = ThemePalette::for_mode(prepared.mode);
-        crate::macos_window::sync_window_background(window, palette.bg.into());
+        crate::macos_window::sync_window_background(window, palette.bg_deep.into());
     }
     prepared.mode
 }

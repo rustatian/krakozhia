@@ -13,7 +13,7 @@
     "foreground": "#fafafa",
     "border": "#292929",
     "input.border": "#333333",
-    "ring": "#525252",
+    "ring": "#a2bcff",
     "selection.background": "#a2bcff40",
     "overlay": "#00000099",
     "sidebar.background": "#080808",

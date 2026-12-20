@@ -1905,7 +1905,7 @@ impl Render for AppShell {
                             return;
                         };
                         if event.dragging() {
-                            update_window_resize(window, drag);
+                            update_window_resize(window, drag, cx);
                             cx.stop_propagation();
                         } else {
                             shell_move.update(cx, |this, cx| {
