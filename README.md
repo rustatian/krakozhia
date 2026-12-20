@@ -54,12 +54,15 @@ Explore the retrieval pipeline step by step in [docs/notebooks/krakozhia_ai_memo
 
 `krakozhia` hosts interactive GitHub-style pre-push code reviews with durable multi-agent audits orchestrated on Temporal. In Step 1, `krakozhia review push` uploads the Git diff and full before/after file snapshots from the workspace as a draft revision over gRPC with gzip compression (with optional `--design-doc <doc_id>` to link a stored design document). In Step 2, the coding agent calls MCP `save_review_notes` to attach `design_doc_id` (rendered directly in the Overview tab across all revisions without duplicating Markdown), `summary_md` for the full `Base -> HEAD` diff, `step_summary_md` for `Rev N -> Rev N+1` changes on revision 2 and later, test results, file reading order, and an optional structured `diagram`. Promoting Revision 1 marks the revision ready, returns its `krakozhia://reviews/<id>` deep link, and automatically starts a durable Temporal `ReviewAuditWorkflow` when `KRAKOZHIA_TEMPORAL_ADDRESS` is configured. A local workstation worker (`krakozhia review worker`) fetches a unified audit context bundle (`ReviewService.GetReviewAuditContext` with snapshots, deterministic file bundles in `BUNDLES.md`, linked design document, global instructions, active learnings, and prior revision triage verdicts) and executes independent `agy` and `codex` reviewer sessions in parallel with full read-only `krakozhia` KB access, mandatory self-reflection and line-anchor verification, streaming progress heartbeats, and structured findings (including dedicated `simplification` and `dead_test` categories). The main implementing agent wakes over the gRPC event stream (`krakozhia review watch <id>`), reads findings with `get_review_findings`, challenges weak findings with up to 1 rebuttal round via `challenge_review_finding`, and submits a deduplicated triage shortlist via `triage_review_findings`. In the macOS desktop app, reviewers inspect full-width unified or split diffs, post inline questions on any line range, ask `agy` or `codex` follow-up questions, persist per-finding fix-queue decisions, inspect dismissed findings, and submit an approved fix list that wakes the main implementing agent to apply those fixes and record `mark_findings_fixed`.
 
+When `KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true` is set on `krakozhia serve`, the server runs the pure-Go `krakozhia-review-workflow` worker in-process using direct service callbacks. Reviewer pods then run `krakozhia review worker --workflow-worker=false` to poll only per-reviewer activity queues and can dial an optional ClusterIP-only plaintext gRPC listener (`KRAKOZHIA_GRPC_INTERNAL_LISTEN=:9091`). On `SIGTERM`, activity workers stop polling new tasks immediately and drain in-flight CLI turns for up to 30 minutes while keeping explicit Temporal cancellations immediate.
+
 ## Interfaces
 
 | Endpoint | Auth | Purpose |
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | gRPC `:9090` (`krakozhia.v1.*`) | Bearer token (`authorization` metadata) | HTTP/2 gRPC server for the macOS GPUI desktop client (`desktop/`), CLI binary, hooks, workers, `OpsService`, `WorkspaceService`, `KnowledgeService`, `ReviewService`, and `TutorialService`, generated from `proto/krakozhia/v1/` and canonical Buf image `proto/krakozhia.binpb` |
+| gRPC `:9091` (optional internal) | Bearer token (`authorization` metadata) | Optional plaintext ClusterIP-only gRPC listener (`KRAKOZHIA_GRPC_INTERNAL_LISTEN`) for in-cluster workers; exposes the same `krakozhia.v1.*` services and unauthenticated `grpc.health.v1.Health` |
 | gRPC `:9090` (`grpc.health.v1.Health`) | None | Unauthenticated standard gRPC health checks |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 
@@ -140,7 +143,7 @@ cargo test --manifest-path desktop/Cargo.toml
 | Command | Purpose |
 | :--- | :--- |
 | `krakozhia help [command...] [--all]` | Show grouped CLI help, command details, or the full command and flag reference (`--all`) without requiring config |
-| `krakozhia serve` | Run the gRPC server (`:9090`), HTTP MCP/health/metrics server (`:8080`), Vertex AI enrichment workers, and GitHub syncer |
+| `krakozhia serve` | Run the gRPC server (`:9090`, optional internal plaintext `:9091`), HTTP MCP/health/metrics server (`:8080`), optional in-process review workflow worker, Vertex AI enrichment workers, and GitHub syncer |
 | `krakozhia admin reembed [--target T] [--batch-size N] [--after ID]` | Recompute vector embeddings across all five vector tables and reset the global rule cache |
 | `krakozhia search [--project P] [--kind note\|doc\|github\|learning\|resource] [--type T] [--tag G] [--state S] [-k N] [--rerank] <query>` | Run hybrid search and print matching pointers with snippets |
 | `krakozhia related [--kind doc\|note\|github\|learning\|resource] [--depth N] [-k N] <id>` | Show multi-hop graph links and semantic nearest neighbors for a record |
@@ -151,7 +154,7 @@ cargo test --manifest-path desktop/Cargo.toml
 | `krakozhia learnings <list\|save\|approve\|reject\|project\|languages\|hook\|delete> [options]` | List, save, approve, reject, assign project or languages, inject SessionStart/PreInvocation learnings and curated reading resources, or delete collaboration learnings |
 | `krakozhia resources <list\|get\|save\|delete> [options]` | List, show, save, or delete curated reading resources scoped by project, languages, and topics |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
-| `krakozhia review <push\|list\|watch\|audit\|worker\|delete> [options]` | Push pre-push code snapshots, list reviews, wait for live gRPC events, trigger AI audits, run the local Temporal reviewer worker, or delete a review |
+| `krakozhia review <push\|list\|watch\|audit\|worker\|delete> [options]` | Push pre-push code snapshots, list reviews, wait for live gRPC events, trigger AI audits, run the Temporal reviewer worker (`--workflow-worker=false` for activity-only pods), or delete a review |
 | `krakozhia tutorial <push\|list\|watch\|delete\|worker> [options]` | Push commit tutorials, list or delete tutorials, wait for live tutorial gRPC events, or run the local tutorial worker |
 | `krakozhia project <merge\|aliases\|alias\|unalias> [args]` | Merge duplicate projects and manage canonical project aliases |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
@@ -169,6 +172,7 @@ cargo test --manifest-path desktop/Cargo.toml
 | `KRAKOZHIA_API_TOKEN` | required | Bearer token for `/mcp` and `krakozhia.v1.*` gRPC services |
 | `KRAKOZHIA_LISTEN` | `:8080` | HTTP listen address |
 | `KRAKOZHIA_GRPC_LISTEN` | `:9090` | gRPC listen address |
+| `KRAKOZHIA_GRPC_INTERNAL_LISTEN` | empty | Optional plaintext ClusterIP-only gRPC listen address (for example `:9091`, Bearer auth) |
 | `KRAKOZHIA_GRPC_TLS_CERT` | empty | Optional PEM TLS certificate file for `:9090` gRPC (hot-reloaded on renewal; requires `KRAKOZHIA_GRPC_TLS_KEY`) |
 | `KRAKOZHIA_GRPC_TLS_KEY` | empty | Optional PEM TLS private key file for `:9090` gRPC (hot-reloaded on renewal; requires `KRAKOZHIA_GRPC_TLS_CERT`) |
 | `KRAKOZHIA_PUBLIC_URL` | `krakozhia://` | Canonical base URL for review and tutorial links (defaults to `krakozhia://`; also accepts `http` or `https` URLs) |
@@ -189,6 +193,7 @@ cargo test --manifest-path desktop/Cargo.toml
 | `KRAKOZHIA_TEMPORAL_ADDRESS` | empty | Optional Temporal frontend `host:port` for durable multi-agent code review workflows |
 | `KRAKOZHIA_TEMPORAL_NAMESPACE` | `default` | Temporal namespace for review audit workflows |
 | `KRAKOZHIA_TEMPORAL_TASK_QUEUE` | `krakozhia-review-workflow` | Temporal workflow task queue name |
+| `KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER` | `false` | Run the pure-Go `krakozhia-review-workflow` worker in-process (`true` or `false`; requires `KRAKOZHIA_TEMPORAL_ADDRESS`) |
 | `KRAKOZHIA_TEMPORAL_UI_URL` | empty | Optional Temporal Web UI base URL for workflow deep links in the desktop review workbench |
 
 </details>

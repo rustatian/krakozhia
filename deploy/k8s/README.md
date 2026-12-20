@@ -39,6 +39,6 @@ kubectl -n krakozhia port-forward svc/krakozhia 8080:8080 9090:9090 &
 curl -fsS http://127.0.0.1:8080/healthz
 ```
 
-Port `9090` also exposes unauthenticated `grpc.health.v1.Health` alongside `krakozhia.v1.*` gRPC services.
+Port `9090` also exposes unauthenticated `grpc.health.v1.Health` alongside `krakozhia.v1.*` gRPC services. To avoid external TLS SAN mismatches and hairpin routing for in-cluster workers, set `KRAKOZHIA_GRPC_INTERNAL_LISTEN=:9091` to start an internal plaintext ClusterIP-only gRPC listener protected by the same Bearer token, and set `KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true` to run the pure-Go `krakozhia-review-workflow` worker in-process while activity pods run `krakozhia review worker --workflow-worker=false`.
 
 After changing the embedding model, run `krakozhia admin reembed` to recompute stored vectors and reset the global rule cache.
