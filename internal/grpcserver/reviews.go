@@ -319,6 +319,7 @@ func (s *reviewServer) GetReviewAuditContext(ctx context.Context, req *pb.GetRev
 		GlobalInstructions: globalInstructionsToProto(res.GlobalInstructions),
 		Learnings:          learnings,
 		PriorAudit:         reviewAuditDetailToProto(svc, res.PriorAudit, ""),
+		ReviewSkills:       reviewSkillsToProto(res.ReviewSkills),
 	}, nil
 }
 
@@ -621,6 +622,66 @@ func (s *reviewServer) SubmitReviewFixPlan(ctx context.Context, req *pb.SubmitRe
 	return &pb.SubmitReviewFixPlanResponse{
 		Audit: reviewAuditDetailToProto(svc, &detail, ""),
 	}, nil
+}
+
+func (s *reviewServer) ListReviewSkills(ctx context.Context, req *pb.ListReviewSkillsRequest) (*pb.ListReviewSkillsResponse, error) {
+	items, err := s.srv.Reviews().ListSkills(ctx, store.ReviewSkillFilter{
+		Project:                 req.GetProject(),
+		IncludeGeneral:          req.GetIncludeGeneral(),
+		Languages:               req.GetLanguages(),
+		IncludeLanguageAgnostic: req.GetIncludeLanguageAgnostic(),
+		LanguageAgnosticOnly:    req.GetLanguageAgnosticOnly(),
+		IncludeDisabled:         req.GetIncludeDisabled(),
+	})
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	return &pb.ListReviewSkillsResponse{Skills: reviewSkillsToProto(items)}, nil
+}
+
+func (s *reviewServer) GetReviewSkill(ctx context.Context, req *pb.GetReviewSkillRequest) (*pb.GetReviewSkillResponse, error) {
+	detail, err := s.srv.Reviews().GetSkill(ctx, req.GetName())
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	files := make([]*pb.ReviewSkillFile, 0, len(detail.Files))
+	for i := range detail.Files {
+		files = append(files, reviewSkillFileToProto(&detail.Files[i]))
+	}
+	return &pb.GetReviewSkillResponse{
+		Skill: reviewSkillToProto(&detail.Skill),
+		Files: files,
+	}, nil
+}
+
+func (s *reviewServer) UpsertReviewSkill(ctx context.Context, req *pb.UpsertReviewSkillRequest) (*pb.UpsertReviewSkillResponse, error) {
+	in := &store.UpsertReviewSkillInput{
+		Name:      req.GetName(),
+		Project:   req.Project,
+		OverlayMD: req.OverlayMd,
+		Enabled:   req.Enabled,
+		Files:     reviewSkillFileInputsFromProto(req.GetFiles()),
+	}
+	if req.GetLanguages() != nil {
+		vals := req.GetLanguages().GetValues()
+		if vals == nil {
+			vals = []string{}
+		}
+		in.Languages = &vals
+	}
+	skill, err := s.srv.Reviews().UpsertSkill(ctx, in)
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	return &pb.UpsertReviewSkillResponse{Skill: reviewSkillToProto(&skill)}, nil
+}
+
+func (s *reviewServer) DeleteReviewSkill(ctx context.Context, req *pb.DeleteReviewSkillRequest) (*pb.DeleteReviewSkillResponse, error) {
+	deleted, err := s.srv.Reviews().DeleteSkill(ctx, req.GetName())
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	return &pb.DeleteReviewSkillResponse{Deleted: deleted}, nil
 }
 
 func (s *reviewServer) WatchReviewEvents(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {

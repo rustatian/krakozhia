@@ -132,7 +132,7 @@
   <text x="906" y="90.5" text-anchor="middle" class="sans col-label" fill="#1c559c">STORAGE, TEMPORAL &amp; INFERENCE</text>
 
   <!-- Card 3A: PostgreSQL 18 + Extensions -->
-  <rect x="778" y="106" width="314" height="172" rx="10" fill="#ffffff" stroke="#1c559c" stroke-width="1.6"/>
+  <rect x="778" y="106" width="314" height="190" rx="10" fill="#ffffff" stroke="#1c559c" stroke-width="1.6"/>
   <path d="M 778 116 Q 778 106 788 106 L 1082 106 Q 1092 106 1092 116 L 1092 134 L 778 134 Z" fill="#e7f0fb"/>
   <text x="792" y="124" class="sans card-title" fill="#1c559c">PostgreSQL 18 + Extensions</text>
   <text x="1078" y="124" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">pgvector/trgm</text>
@@ -140,35 +140,36 @@
   <text x="792" y="170" class="mono code">notes, github_items, benchmarks, links</text>
   <text x="792" y="188" class="mono code">learnings, resources, global_instructions</text>
   <text x="792" y="206" class="mono code">reviews, review_audits, review_findings</text>
-  <text x="792" y="224" class="mono code">tutorials, enrichment_jobs, chat_sessions</text>
-  <text x="792" y="246" class="sans muted">HNSW (&lt;=&gt;), cov tsvector, selective pg_trgm</text>
-  <text x="792" y="262" class="sans muted">Row locks for CAS, triage, and finding decisions</text>
+  <text x="792" y="224" class="mono code">review_skills, review_skill_files</text>
+  <text x="792" y="242" class="mono code">tutorials, enrichment_jobs, chat_sessions</text>
+  <text x="792" y="264" class="sans muted">HNSW (&lt;=&gt;), cov tsvector, selective pg_trgm</text>
+  <text x="792" y="280" class="sans muted">Row locks for CAS, triage, and finding decisions</text>
 
   <!-- Card 3B: Temporal Server -->
-  <rect x="778" y="288" width="314" height="86" rx="10" fill="#ffffff" stroke="#5b3491" stroke-width="1.6"/>
-  <path d="M 778 298 Q 778 288 788 288 L 1082 288 Q 1092 288 1092 298 L 1092 316 L 778 316 Z" fill="#efe9f9"/>
-  <text x="792" y="306" class="sans card-title" fill="#5b3491">Temporal Server</text>
-  <text x="1078" y="306" text-anchor="end" class="mono" font-size="9.5" fill="#5b3491">gRPC</text>
-  <text x="792" y="336" class="mono code">ReviewAuditWorkflow + 3 task queues</text>
-  <text x="792" y="354" class="sans muted">Pass 1 parallel audits, rebuttals, follow-ups</text>
+  <rect x="778" y="306" width="314" height="86" rx="10" fill="#ffffff" stroke="#5b3491" stroke-width="1.6"/>
+  <path d="M 778 316 Q 778 306 788 306 L 1082 306 Q 1092 306 1092 316 L 1092 334 L 778 334 Z" fill="#efe9f9"/>
+  <text x="792" y="324" class="sans card-title" fill="#5b3491">Temporal Server</text>
+  <text x="1078" y="324" text-anchor="end" class="mono" font-size="9.5" fill="#5b3491">gRPC</text>
+  <text x="792" y="354" class="mono code">ReviewAuditWorkflow + 3 task queues</text>
+  <text x="792" y="372" class="sans muted">Pass 1 parallel audits, rebuttals, follow-ups</text>
 
   <!-- Card 3C: Vertex AI Inference -->
-  <rect x="778" y="384" width="314" height="100" rx="10" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.6"/>
-  <path d="M 778 394 Q 778 384 788 384 L 1082 384 Q 1092 384 1092 394 L 1092 412 L 778 412 Z" fill="#fcf3e3"/>
-  <text x="792" y="402" class="sans card-title" fill="#8f5a0d">Vertex AI (locations/global)</text>
-  <text x="1078" y="402" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">GCP</text>
-  <text x="792" y="430" class="mono code">gemini-embedding-2</text>
-  <text x="954" y="430" class="sans muted">1024-dim MRL embed</text>
-  <text x="792" y="450" class="mono code">gemini-helium</text>
-  <text x="954" y="450" class="sans muted">enrich &amp; judge (low)</text>
-  <text x="792" y="470" class="mono code">semantic-ranker-default-004</text>
-  <text x="974" y="470" class="sans muted">Discovery rank</text>
+  <rect x="778" y="402" width="314" height="100" rx="10" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.6"/>
+  <path d="M 778 412 Q 778 402 788 402 L 1082 402 Q 1092 402 1092 412 L 1092 430 L 778 430 Z" fill="#fcf3e3"/>
+  <text x="792" y="420" class="sans card-title" fill="#8f5a0d">Vertex AI (locations/global)</text>
+  <text x="1078" y="420" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">GCP</text>
+  <text x="792" y="448" class="mono code">gemini-embedding-2</text>
+  <text x="954" y="448" class="sans muted">1024-dim MRL embed</text>
+  <text x="792" y="468" class="mono code">gemini-helium</text>
+  <text x="954" y="468" class="sans muted">enrich &amp; judge (low)</text>
+  <text x="792" y="488" class="mono code">semantic-ranker-default-004</text>
+  <text x="974" y="488" class="sans muted">Discovery rank</text>
 
   <!-- Card 3D: GitHub GraphQL API -->
-  <rect x="778" y="494" width="314" height="58" rx="10" fill="#ffffff" stroke="#b8c3bc" stroke-width="1.4"/>
-  <path d="M 778 504 Q 778 494 788 494 L 1082 494 Q 1092 494 1092 504 L 1092 520 L 778 520 Z" fill="#edf0ec"/>
-  <text x="792" y="511" class="sans card-title" fill="#141918">GitHub GraphQL API</text>
-  <text x="792" y="538" class="sans muted">Read-only owner tokens, 90d closed lookback</text>
+  <rect x="778" y="512" width="314" height="58" rx="10" fill="#ffffff" stroke="#b8c3bc" stroke-width="1.4"/>
+  <path d="M 778 522 Q 778 512 788 512 L 1082 512 Q 1092 512 1092 522 L 1092 538 L 778 538 Z" fill="#edf0ec"/>
+  <text x="792" y="529" class="sans card-title" fill="#141918">GitHub GraphQL API</text>
+  <text x="792" y="556" class="sans muted">Read-only owner tokens, 90d closed lookback</text>
 
   <!-- Left Gutter Arrows (Clients -> Serve) -->
   <path d="M 342 162 L 406 162" fill="none" stroke="#185c56" stroke-width="1.6" marker-end="url(#arr-teal)"/>
@@ -181,14 +182,14 @@
 
   <path d="M 708 324 L 736 324 L 736 226 L 776 226" fill="none" stroke="#1c559c" stroke-width="1.4" marker-end="url(#arr-blue)"/>
 
-  <path d="M 708 242 L 748 242 L 748 332 L 776 332" fill="none" stroke="#5b3491" stroke-width="1.6" marker-end="url(#arr-purple)"/>
-  <text x="760" y="324" text-anchor="middle" class="sans edge-lbl">gRPC</text>
+  <path d="M 708 242 L 748 242 L 748 350 L 776 350" fill="none" stroke="#5b3491" stroke-width="1.6" marker-end="url(#arr-purple)"/>
+  <text x="760" y="342" text-anchor="middle" class="sans edge-lbl">gRPC</text>
 
-  <path d="M 708 398 L 742 398 L 742 434 L 776 434" fill="none" stroke="#8f5a0d" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+  <path d="M 708 398 L 742 398 L 742 452 L 776 452" fill="none" stroke="#8f5a0d" stroke-width="1.6" marker-end="url(#arr-amber)"/>
   <text x="742" y="391" text-anchor="middle" class="sans edge-lbl">HTTPS</text>
 
-  <path d="M 708 214 L 758 214 L 758 416 L 776 416" fill="none" stroke="#8f5a0d" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-amber)"/>
+  <path d="M 708 214 L 758 214 L 758 434 L 776 434" fill="none" stroke="#8f5a0d" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-amber)"/>
 
-  <path d="M 708 522 L 776 522" fill="none" stroke="#4a5552" stroke-width="1.5" marker-end="url(#arr-slate)"/>
-  <text x="742" y="515" text-anchor="middle" class="sans edge-lbl">GQL</text>
+  <path d="M 708 522 L 742 522 L 742 540 L 776 540" fill="none" stroke="#4a5552" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+  <text x="725" y="515" text-anchor="middle" class="sans edge-lbl">GQL</text>
 </svg>

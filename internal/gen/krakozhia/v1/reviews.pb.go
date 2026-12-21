@@ -4038,6 +4038,7 @@ type GetReviewAuditContextResponse struct {
 	GlobalInstructions *GlobalInstructions       `protobuf:"bytes,4,opt,name=global_instructions,json=globalInstructions,proto3" json:"global_instructions,omitempty"`
 	Learnings          []*Learning               `protobuf:"bytes,5,rep,name=learnings,proto3" json:"learnings,omitempty"`
 	PriorAudit         *ReviewAuditDetail        `protobuf:"bytes,6,opt,name=prior_audit,json=priorAudit,proto3" json:"prior_audit,omitempty"`
+	ReviewSkills       []*ReviewSkill            `protobuf:"bytes,7,rep,name=review_skills,json=reviewSkills,proto3" json:"review_skills,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -4110,6 +4111,13 @@ func (x *GetReviewAuditContextResponse) GetLearnings() []*Learning {
 func (x *GetReviewAuditContextResponse) GetPriorAudit() *ReviewAuditDetail {
 	if x != nil {
 		return x.PriorAudit
+	}
+	return nil
+}
+
+func (x *GetReviewAuditContextResponse) GetReviewSkills() []*ReviewSkill {
+	if x != nil {
+		return x.ReviewSkills
 	}
 	return nil
 }
@@ -6432,6 +6440,742 @@ func (*WatchReviewEventsResponse_InitialState) isWatchReviewEventsResponse_Paylo
 
 func (*WatchReviewEventsResponse_Event) isWatchReviewEventsResponse_Payload() {}
 
+type ReviewSkill struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Description   string                 `protobuf:"bytes,2,opt,name=description,proto3" json:"description,omitempty"`
+	Project       string                 `protobuf:"bytes,3,opt,name=project,proto3" json:"project,omitempty"`
+	Languages     []string               `protobuf:"bytes,4,rep,name=languages,proto3" json:"languages,omitempty"`
+	OverlayMd     string                 `protobuf:"bytes,5,opt,name=overlay_md,json=overlayMd,proto3" json:"overlay_md,omitempty"`
+	ContentHash   string                 `protobuf:"bytes,6,opt,name=content_hash,json=contentHash,proto3" json:"content_hash,omitempty"`
+	Enabled       bool                   `protobuf:"varint,7,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	FileCount     int32                  `protobuf:"varint,8,opt,name=file_count,json=fileCount,proto3" json:"file_count,omitempty"`
+	TotalBytes    int64                  `protobuf:"varint,9,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`
+	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	UpdatedAt     *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReviewSkill) Reset() {
+	*x = ReviewSkill{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[81]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReviewSkill) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReviewSkill) ProtoMessage() {}
+
+func (x *ReviewSkill) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[81]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReviewSkill.ProtoReflect.Descriptor instead.
+func (*ReviewSkill) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{81}
+}
+
+func (x *ReviewSkill) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ReviewSkill) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *ReviewSkill) GetProject() string {
+	if x != nil {
+		return x.Project
+	}
+	return ""
+}
+
+func (x *ReviewSkill) GetLanguages() []string {
+	if x != nil {
+		return x.Languages
+	}
+	return nil
+}
+
+func (x *ReviewSkill) GetOverlayMd() string {
+	if x != nil {
+		return x.OverlayMd
+	}
+	return ""
+}
+
+func (x *ReviewSkill) GetContentHash() string {
+	if x != nil {
+		return x.ContentHash
+	}
+	return ""
+}
+
+func (x *ReviewSkill) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *ReviewSkill) GetFileCount() int32 {
+	if x != nil {
+		return x.FileCount
+	}
+	return 0
+}
+
+func (x *ReviewSkill) GetTotalBytes() int64 {
+	if x != nil {
+		return x.TotalBytes
+	}
+	return 0
+}
+
+func (x *ReviewSkill) GetCreatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CreatedAt
+	}
+	return nil
+}
+
+func (x *ReviewSkill) GetUpdatedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.UpdatedAt
+	}
+	return nil
+}
+
+type ReviewSkillFile struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RelPath       string                 `protobuf:"bytes,1,opt,name=rel_path,json=relPath,proto3" json:"rel_path,omitempty"`
+	Content       []byte                 `protobuf:"bytes,2,opt,name=content,proto3" json:"content,omitempty"`
+	Executable    bool                   `protobuf:"varint,3,opt,name=executable,proto3" json:"executable,omitempty"`
+	Sha256        string                 `protobuf:"bytes,4,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReviewSkillFile) Reset() {
+	*x = ReviewSkillFile{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[82]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReviewSkillFile) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReviewSkillFile) ProtoMessage() {}
+
+func (x *ReviewSkillFile) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[82]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReviewSkillFile.ProtoReflect.Descriptor instead.
+func (*ReviewSkillFile) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{82}
+}
+
+func (x *ReviewSkillFile) GetRelPath() string {
+	if x != nil {
+		return x.RelPath
+	}
+	return ""
+}
+
+func (x *ReviewSkillFile) GetContent() []byte {
+	if x != nil {
+		return x.Content
+	}
+	return nil
+}
+
+func (x *ReviewSkillFile) GetExecutable() bool {
+	if x != nil {
+		return x.Executable
+	}
+	return false
+}
+
+func (x *ReviewSkillFile) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+type ReviewSkillFileInput struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	RelPath       string                 `protobuf:"bytes,1,opt,name=rel_path,json=relPath,proto3" json:"rel_path,omitempty"`
+	Content       []byte                 `protobuf:"bytes,2,opt,name=content,proto3" json:"content,omitempty"`
+	Executable    bool                   `protobuf:"varint,3,opt,name=executable,proto3" json:"executable,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReviewSkillFileInput) Reset() {
+	*x = ReviewSkillFileInput{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[83]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReviewSkillFileInput) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReviewSkillFileInput) ProtoMessage() {}
+
+func (x *ReviewSkillFileInput) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[83]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReviewSkillFileInput.ProtoReflect.Descriptor instead.
+func (*ReviewSkillFileInput) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{83}
+}
+
+func (x *ReviewSkillFileInput) GetRelPath() string {
+	if x != nil {
+		return x.RelPath
+	}
+	return ""
+}
+
+func (x *ReviewSkillFileInput) GetContent() []byte {
+	if x != nil {
+		return x.Content
+	}
+	return nil
+}
+
+func (x *ReviewSkillFileInput) GetExecutable() bool {
+	if x != nil {
+		return x.Executable
+	}
+	return false
+}
+
+type ListReviewSkillsRequest struct {
+	state                   protoimpl.MessageState `protogen:"open.v1"`
+	Project                 string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
+	IncludeGeneral          bool                   `protobuf:"varint,2,opt,name=include_general,json=includeGeneral,proto3" json:"include_general,omitempty"`
+	Languages               []string               `protobuf:"bytes,3,rep,name=languages,proto3" json:"languages,omitempty"`
+	IncludeLanguageAgnostic bool                   `protobuf:"varint,4,opt,name=include_language_agnostic,json=includeLanguageAgnostic,proto3" json:"include_language_agnostic,omitempty"`
+	LanguageAgnosticOnly    bool                   `protobuf:"varint,5,opt,name=language_agnostic_only,json=languageAgnosticOnly,proto3" json:"language_agnostic_only,omitempty"`
+	IncludeDisabled         bool                   `protobuf:"varint,6,opt,name=include_disabled,json=includeDisabled,proto3" json:"include_disabled,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
+}
+
+func (x *ListReviewSkillsRequest) Reset() {
+	*x = ListReviewSkillsRequest{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[84]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListReviewSkillsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListReviewSkillsRequest) ProtoMessage() {}
+
+func (x *ListReviewSkillsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[84]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListReviewSkillsRequest.ProtoReflect.Descriptor instead.
+func (*ListReviewSkillsRequest) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{84}
+}
+
+func (x *ListReviewSkillsRequest) GetProject() string {
+	if x != nil {
+		return x.Project
+	}
+	return ""
+}
+
+func (x *ListReviewSkillsRequest) GetIncludeGeneral() bool {
+	if x != nil {
+		return x.IncludeGeneral
+	}
+	return false
+}
+
+func (x *ListReviewSkillsRequest) GetLanguages() []string {
+	if x != nil {
+		return x.Languages
+	}
+	return nil
+}
+
+func (x *ListReviewSkillsRequest) GetIncludeLanguageAgnostic() bool {
+	if x != nil {
+		return x.IncludeLanguageAgnostic
+	}
+	return false
+}
+
+func (x *ListReviewSkillsRequest) GetLanguageAgnosticOnly() bool {
+	if x != nil {
+		return x.LanguageAgnosticOnly
+	}
+	return false
+}
+
+func (x *ListReviewSkillsRequest) GetIncludeDisabled() bool {
+	if x != nil {
+		return x.IncludeDisabled
+	}
+	return false
+}
+
+type ListReviewSkillsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Skills        []*ReviewSkill         `protobuf:"bytes,1,rep,name=skills,proto3" json:"skills,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListReviewSkillsResponse) Reset() {
+	*x = ListReviewSkillsResponse{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[85]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListReviewSkillsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListReviewSkillsResponse) ProtoMessage() {}
+
+func (x *ListReviewSkillsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[85]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListReviewSkillsResponse.ProtoReflect.Descriptor instead.
+func (*ListReviewSkillsResponse) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{85}
+}
+
+func (x *ListReviewSkillsResponse) GetSkills() []*ReviewSkill {
+	if x != nil {
+		return x.Skills
+	}
+	return nil
+}
+
+type GetReviewSkillRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetReviewSkillRequest) Reset() {
+	*x = GetReviewSkillRequest{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[86]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetReviewSkillRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetReviewSkillRequest) ProtoMessage() {}
+
+func (x *GetReviewSkillRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[86]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetReviewSkillRequest.ProtoReflect.Descriptor instead.
+func (*GetReviewSkillRequest) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{86}
+}
+
+func (x *GetReviewSkillRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+type GetReviewSkillResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Skill         *ReviewSkill           `protobuf:"bytes,1,opt,name=skill,proto3" json:"skill,omitempty"`
+	Files         []*ReviewSkillFile     `protobuf:"bytes,2,rep,name=files,proto3" json:"files,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetReviewSkillResponse) Reset() {
+	*x = GetReviewSkillResponse{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[87]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetReviewSkillResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetReviewSkillResponse) ProtoMessage() {}
+
+func (x *GetReviewSkillResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[87]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetReviewSkillResponse.ProtoReflect.Descriptor instead.
+func (*GetReviewSkillResponse) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{87}
+}
+
+func (x *GetReviewSkillResponse) GetSkill() *ReviewSkill {
+	if x != nil {
+		return x.Skill
+	}
+	return nil
+}
+
+func (x *GetReviewSkillResponse) GetFiles() []*ReviewSkillFile {
+	if x != nil {
+		return x.Files
+	}
+	return nil
+}
+
+type ReviewSkillLanguages struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Values        []string               `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReviewSkillLanguages) Reset() {
+	*x = ReviewSkillLanguages{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[88]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReviewSkillLanguages) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReviewSkillLanguages) ProtoMessage() {}
+
+func (x *ReviewSkillLanguages) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[88]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReviewSkillLanguages.ProtoReflect.Descriptor instead.
+func (*ReviewSkillLanguages) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{88}
+}
+
+func (x *ReviewSkillLanguages) GetValues() []string {
+	if x != nil {
+		return x.Values
+	}
+	return nil
+}
+
+type UpsertReviewSkillRequest struct {
+	state         protoimpl.MessageState  `protogen:"open.v1"`
+	Name          string                  `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Project       *string                 `protobuf:"bytes,2,opt,name=project,proto3,oneof" json:"project,omitempty"`
+	Languages     *ReviewSkillLanguages   `protobuf:"bytes,3,opt,name=languages,proto3" json:"languages,omitempty"`
+	OverlayMd     *string                 `protobuf:"bytes,4,opt,name=overlay_md,json=overlayMd,proto3,oneof" json:"overlay_md,omitempty"`
+	Enabled       *bool                   `protobuf:"varint,5,opt,name=enabled,proto3,oneof" json:"enabled,omitempty"`
+	Files         []*ReviewSkillFileInput `protobuf:"bytes,6,rep,name=files,proto3" json:"files,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpsertReviewSkillRequest) Reset() {
+	*x = UpsertReviewSkillRequest{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[89]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpsertReviewSkillRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpsertReviewSkillRequest) ProtoMessage() {}
+
+func (x *UpsertReviewSkillRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[89]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpsertReviewSkillRequest.ProtoReflect.Descriptor instead.
+func (*UpsertReviewSkillRequest) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{89}
+}
+
+func (x *UpsertReviewSkillRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *UpsertReviewSkillRequest) GetProject() string {
+	if x != nil && x.Project != nil {
+		return *x.Project
+	}
+	return ""
+}
+
+func (x *UpsertReviewSkillRequest) GetLanguages() *ReviewSkillLanguages {
+	if x != nil {
+		return x.Languages
+	}
+	return nil
+}
+
+func (x *UpsertReviewSkillRequest) GetOverlayMd() string {
+	if x != nil && x.OverlayMd != nil {
+		return *x.OverlayMd
+	}
+	return ""
+}
+
+func (x *UpsertReviewSkillRequest) GetEnabled() bool {
+	if x != nil && x.Enabled != nil {
+		return *x.Enabled
+	}
+	return false
+}
+
+func (x *UpsertReviewSkillRequest) GetFiles() []*ReviewSkillFileInput {
+	if x != nil {
+		return x.Files
+	}
+	return nil
+}
+
+type UpsertReviewSkillResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Skill         *ReviewSkill           `protobuf:"bytes,1,opt,name=skill,proto3" json:"skill,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpsertReviewSkillResponse) Reset() {
+	*x = UpsertReviewSkillResponse{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[90]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpsertReviewSkillResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpsertReviewSkillResponse) ProtoMessage() {}
+
+func (x *UpsertReviewSkillResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[90]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpsertReviewSkillResponse.ProtoReflect.Descriptor instead.
+func (*UpsertReviewSkillResponse) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{90}
+}
+
+func (x *UpsertReviewSkillResponse) GetSkill() *ReviewSkill {
+	if x != nil {
+		return x.Skill
+	}
+	return nil
+}
+
+type DeleteReviewSkillRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteReviewSkillRequest) Reset() {
+	*x = DeleteReviewSkillRequest{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[91]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteReviewSkillRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteReviewSkillRequest) ProtoMessage() {}
+
+func (x *DeleteReviewSkillRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[91]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteReviewSkillRequest.ProtoReflect.Descriptor instead.
+func (*DeleteReviewSkillRequest) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{91}
+}
+
+func (x *DeleteReviewSkillRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+type DeleteReviewSkillResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Deleted       bool                   `protobuf:"varint,1,opt,name=deleted,proto3" json:"deleted,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteReviewSkillResponse) Reset() {
+	*x = DeleteReviewSkillResponse{}
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[92]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteReviewSkillResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteReviewSkillResponse) ProtoMessage() {}
+
+func (x *DeleteReviewSkillResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_reviews_proto_msgTypes[92]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteReviewSkillResponse.ProtoReflect.Descriptor instead.
+func (*DeleteReviewSkillResponse) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_reviews_proto_rawDescGZIP(), []int{92}
+}
+
+func (x *DeleteReviewSkillResponse) GetDeleted() bool {
+	if x != nil {
+		return x.Deleted
+	}
+	return false
+}
+
 var File_krakozhia_v1_reviews_proto protoreflect.FileDescriptor
 
 const file_krakozhia_v1_reviews_proto_rawDesc = "" +
@@ -6860,7 +7604,7 @@ const file_krakozhia_v1_reviews_proto_rawDesc = "" +
 	"\x1cGetReviewAuditContextRequest\x12\x1b\n" +
 	"\treview_id\x18\x01 \x01(\tR\breviewId\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\x05R\brevision\x12#\n" +
-	"\rbase_revision\x18\x03 \x01(\x05R\fbaseRevision\"\xb7\x03\n" +
+	"\rbase_revision\x18\x03 \x01(\x05R\fbaseRevision\"\xf7\x03\n" +
 	"\x1dGetReviewAuditContextResponse\x12K\n" +
 	"\rreview_detail\x18\x01 \x01(\v2&.krakozhia.v1.ReviewAuditDetailPayloadR\freviewDetail\x12G\n" +
 	"\vbase_detail\x18\x02 \x01(\v2&.krakozhia.v1.ReviewAuditDetailPayloadR\n" +
@@ -6870,7 +7614,8 @@ const file_krakozhia_v1_reviews_proto_rawDesc = "" +
 	"\x13global_instructions\x18\x04 \x01(\v2 .krakozhia.v1.GlobalInstructionsR\x12globalInstructions\x124\n" +
 	"\tlearnings\x18\x05 \x03(\v2\x16.krakozhia.v1.LearningR\tlearnings\x12@\n" +
 	"\vprior_audit\x18\x06 \x01(\v2\x1f.krakozhia.v1.ReviewAuditDetailR\n" +
-	"priorAudit\"\xc2\x01\n" +
+	"priorAudit\x12>\n" +
+	"\rreview_skills\x18\a \x03(\v2\x19.krakozhia.v1.ReviewSkillR\freviewSkills\"\xc2\x01\n" +
 	"\x17StartReviewAuditRequest\x12\x1b\n" +
 	"\treview_id\x18\x01 \x01(\tR\breviewId\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\x05R\brevision\x12+\n" +
@@ -7053,7 +7798,73 @@ const file_krakozhia_v1_reviews_proto_rawDesc = "" +
 	"\x19WatchReviewEventsResponse\x12G\n" +
 	"\rinitial_state\x18\x01 \x01(\v2 .krakozhia.v1.ReviewInitialStateH\x00R\finitialState\x121\n" +
 	"\x05event\x18\x02 \x01(\v2\x19.krakozhia.v1.ReviewEventH\x00R\x05eventB\t\n" +
-	"\apayload2\xdb\x17\n" +
+	"\apayload\"\x8d\x03\n" +
+	"\vReviewSkill\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
+	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x18\n" +
+	"\aproject\x18\x03 \x01(\tR\aproject\x12\x1c\n" +
+	"\tlanguages\x18\x04 \x03(\tR\tlanguages\x12\x1d\n" +
+	"\n" +
+	"overlay_md\x18\x05 \x01(\tR\toverlayMd\x12!\n" +
+	"\fcontent_hash\x18\x06 \x01(\tR\vcontentHash\x12\x18\n" +
+	"\aenabled\x18\a \x01(\bR\aenabled\x12\x1d\n" +
+	"\n" +
+	"file_count\x18\b \x01(\x05R\tfileCount\x12\x1f\n" +
+	"\vtotal_bytes\x18\t \x01(\x03R\n" +
+	"totalBytes\x129\n" +
+	"\n" +
+	"created_at\x18\n" +
+	" \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
+	"\n" +
+	"updated_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"~\n" +
+	"\x0fReviewSkillFile\x12\x19\n" +
+	"\brel_path\x18\x01 \x01(\tR\arelPath\x12\x18\n" +
+	"\acontent\x18\x02 \x01(\fR\acontent\x12\x1e\n" +
+	"\n" +
+	"executable\x18\x03 \x01(\bR\n" +
+	"executable\x12\x16\n" +
+	"\x06sha256\x18\x04 \x01(\tR\x06sha256\"k\n" +
+	"\x14ReviewSkillFileInput\x12\x19\n" +
+	"\brel_path\x18\x01 \x01(\tR\arelPath\x12\x18\n" +
+	"\acontent\x18\x02 \x01(\fR\acontent\x12\x1e\n" +
+	"\n" +
+	"executable\x18\x03 \x01(\bR\n" +
+	"executable\"\x97\x02\n" +
+	"\x17ListReviewSkillsRequest\x12\x18\n" +
+	"\aproject\x18\x01 \x01(\tR\aproject\x12'\n" +
+	"\x0finclude_general\x18\x02 \x01(\bR\x0eincludeGeneral\x12\x1c\n" +
+	"\tlanguages\x18\x03 \x03(\tR\tlanguages\x12:\n" +
+	"\x19include_language_agnostic\x18\x04 \x01(\bR\x17includeLanguageAgnostic\x124\n" +
+	"\x16language_agnostic_only\x18\x05 \x01(\bR\x14languageAgnosticOnly\x12)\n" +
+	"\x10include_disabled\x18\x06 \x01(\bR\x0fincludeDisabled\"M\n" +
+	"\x18ListReviewSkillsResponse\x121\n" +
+	"\x06skills\x18\x01 \x03(\v2\x19.krakozhia.v1.ReviewSkillR\x06skills\"+\n" +
+	"\x15GetReviewSkillRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\"~\n" +
+	"\x16GetReviewSkillResponse\x12/\n" +
+	"\x05skill\x18\x01 \x01(\v2\x19.krakozhia.v1.ReviewSkillR\x05skill\x123\n" +
+	"\x05files\x18\x02 \x03(\v2\x1d.krakozhia.v1.ReviewSkillFileR\x05files\".\n" +
+	"\x14ReviewSkillLanguages\x12\x16\n" +
+	"\x06values\x18\x01 \x03(\tR\x06values\"\xb3\x02\n" +
+	"\x18UpsertReviewSkillRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1d\n" +
+	"\aproject\x18\x02 \x01(\tH\x00R\aproject\x88\x01\x01\x12@\n" +
+	"\tlanguages\x18\x03 \x01(\v2\".krakozhia.v1.ReviewSkillLanguagesR\tlanguages\x12\"\n" +
+	"\n" +
+	"overlay_md\x18\x04 \x01(\tH\x01R\toverlayMd\x88\x01\x01\x12\x1d\n" +
+	"\aenabled\x18\x05 \x01(\bH\x02R\aenabled\x88\x01\x01\x128\n" +
+	"\x05files\x18\x06 \x03(\v2\".krakozhia.v1.ReviewSkillFileInputR\x05filesB\n" +
+	"\n" +
+	"\b_projectB\r\n" +
+	"\v_overlay_mdB\n" +
+	"\n" +
+	"\b_enabled\"L\n" +
+	"\x19UpsertReviewSkillResponse\x12/\n" +
+	"\x05skill\x18\x01 \x01(\v2\x19.krakozhia.v1.ReviewSkillR\x05skill\".\n" +
+	"\x18DeleteReviewSkillRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\"5\n" +
+	"\x19DeleteReviewSkillResponse\x12\x18\n" +
+	"\adeleted\x18\x01 \x01(\bR\adeleted2\xe7\x1a\n" +
 	"\rReviewService\x12U\n" +
 	"\fCreateReview\x12!.krakozhia.v1.CreateReviewRequest\x1a\".krakozhia.v1.CreateReviewResponse\x12d\n" +
 	"\x11AddReviewRevision\x12&.krakozhia.v1.AddReviewRevisionRequest\x1a'.krakozhia.v1.AddReviewRevisionResponse\x12a\n" +
@@ -7082,7 +7893,11 @@ const file_krakozhia_v1_reviews_proto_rawDesc = "" +
 	"\x12ReplyReviewFinding\x12'.krakozhia.v1.ReplyReviewFindingRequest\x1a(.krakozhia.v1.ReplyReviewFindingResponse\x12y\n" +
 	"\x18SetReviewFindingDecision\x12-.krakozhia.v1.SetReviewFindingDecisionRequest\x1a..krakozhia.v1.SetReviewFindingDecisionResponse\x12s\n" +
 	"\x16StageConfirmedFindings\x12+.krakozhia.v1.StageConfirmedFindingsRequest\x1a,.krakozhia.v1.StageConfirmedFindingsResponse\x12j\n" +
-	"\x13SubmitReviewFixPlan\x12(.krakozhia.v1.SubmitReviewFixPlanRequest\x1a).krakozhia.v1.SubmitReviewFixPlanResponse\x12f\n" +
+	"\x13SubmitReviewFixPlan\x12(.krakozhia.v1.SubmitReviewFixPlanRequest\x1a).krakozhia.v1.SubmitReviewFixPlanResponse\x12a\n" +
+	"\x10ListReviewSkills\x12%.krakozhia.v1.ListReviewSkillsRequest\x1a&.krakozhia.v1.ListReviewSkillsResponse\x12[\n" +
+	"\x0eGetReviewSkill\x12#.krakozhia.v1.GetReviewSkillRequest\x1a$.krakozhia.v1.GetReviewSkillResponse\x12d\n" +
+	"\x11UpsertReviewSkill\x12&.krakozhia.v1.UpsertReviewSkillRequest\x1a'.krakozhia.v1.UpsertReviewSkillResponse\x12d\n" +
+	"\x11DeleteReviewSkill\x12&.krakozhia.v1.DeleteReviewSkillRequest\x1a'.krakozhia.v1.DeleteReviewSkillResponse\x12f\n" +
 	"\x11WatchReviewEvents\x12&.krakozhia.v1.WatchReviewEventsRequest\x1a'.krakozhia.v1.WatchReviewEventsResponse0\x01BFZDgithub.com/rustatian/krakozhia/internal/gen/krakozhia/v1;krakozhiav1b\x06proto3"
 
 var (
@@ -7097,7 +7912,7 @@ func file_krakozhia_v1_reviews_proto_rawDescGZIP() []byte {
 	return file_krakozhia_v1_reviews_proto_rawDescData
 }
 
-var file_krakozhia_v1_reviews_proto_msgTypes = make([]protoimpl.MessageInfo, 81)
+var file_krakozhia_v1_reviews_proto_msgTypes = make([]protoimpl.MessageInfo, 93)
 var file_krakozhia_v1_reviews_proto_goTypes = []any{
 	(*ReviewFileInput)(nil),                    // 0: krakozhia.v1.ReviewFileInput
 	(*DiffHunk)(nil),                           // 1: krakozhia.v1.DiffHunk
@@ -7180,104 +7995,116 @@ var file_krakozhia_v1_reviews_proto_goTypes = []any{
 	(*ReviewInitialState)(nil),                 // 78: krakozhia.v1.ReviewInitialState
 	(*ReviewEvent)(nil),                        // 79: krakozhia.v1.ReviewEvent
 	(*WatchReviewEventsResponse)(nil),          // 80: krakozhia.v1.WatchReviewEventsResponse
-	(FileChangeType)(0),                        // 81: krakozhia.v1.FileChangeType
-	(CommentSide)(0),                           // 82: krakozhia.v1.CommentSide
-	(RevisionStatus)(0),                        // 83: krakozhia.v1.RevisionStatus
-	(*timestamppb.Timestamp)(nil),              // 84: google.protobuf.Timestamp
-	(*ReviewDiagram)(nil),                      // 85: krakozhia.v1.ReviewDiagram
-	(SnapshotOrigin)(0),                        // 86: krakozhia.v1.SnapshotOrigin
-	(*CodeReference)(nil),                      // 87: krakozhia.v1.CodeReference
-	(CommentAuthor)(0),                         // 88: krakozhia.v1.CommentAuthor
-	(CommentStatus)(0),                         // 89: krakozhia.v1.CommentStatus
-	(AuditMode)(0),                             // 90: krakozhia.v1.AuditMode
-	(AuditStatus)(0),                           // 91: krakozhia.v1.AuditStatus
-	(AuditRunStatus)(0),                        // 92: krakozhia.v1.AuditRunStatus
-	(FindingMessageAuthor)(0),                  // 93: krakozhia.v1.FindingMessageAuthor
-	(FindingStance)(0),                         // 94: krakozhia.v1.FindingStance
-	(FindingSeverity)(0),                       // 95: krakozhia.v1.FindingSeverity
-	(FindingLikelihood)(0),                     // 96: krakozhia.v1.FindingLikelihood
-	(FindingCategory)(0),                       // 97: krakozhia.v1.FindingCategory
-	(FindingTriageStatus)(0),                   // 98: krakozhia.v1.FindingTriageStatus
-	(FindingFixDecision)(0),                    // 99: krakozhia.v1.FindingFixDecision
-	(ReviewStatus)(0),                          // 100: krakozhia.v1.ReviewStatus
-	(*ReviewSummary)(nil),                      // 101: krakozhia.v1.ReviewSummary
-	(FilesMode)(0),                             // 102: krakozhia.v1.FilesMode
-	(*Review)(nil),                             // 103: krakozhia.v1.Review
-	(*Document)(nil),                           // 104: krakozhia.v1.Document
-	(*GlobalInstructions)(nil),                 // 105: krakozhia.v1.GlobalInstructions
-	(*Learning)(nil),                           // 106: krakozhia.v1.Learning
-	(StreamRole)(0),                            // 107: krakozhia.v1.StreamRole
-	(AgentPresenceStatus)(0),                   // 108: krakozhia.v1.AgentPresenceStatus
+	(*ReviewSkill)(nil),                        // 81: krakozhia.v1.ReviewSkill
+	(*ReviewSkillFile)(nil),                    // 82: krakozhia.v1.ReviewSkillFile
+	(*ReviewSkillFileInput)(nil),               // 83: krakozhia.v1.ReviewSkillFileInput
+	(*ListReviewSkillsRequest)(nil),            // 84: krakozhia.v1.ListReviewSkillsRequest
+	(*ListReviewSkillsResponse)(nil),           // 85: krakozhia.v1.ListReviewSkillsResponse
+	(*GetReviewSkillRequest)(nil),              // 86: krakozhia.v1.GetReviewSkillRequest
+	(*GetReviewSkillResponse)(nil),             // 87: krakozhia.v1.GetReviewSkillResponse
+	(*ReviewSkillLanguages)(nil),               // 88: krakozhia.v1.ReviewSkillLanguages
+	(*UpsertReviewSkillRequest)(nil),           // 89: krakozhia.v1.UpsertReviewSkillRequest
+	(*UpsertReviewSkillResponse)(nil),          // 90: krakozhia.v1.UpsertReviewSkillResponse
+	(*DeleteReviewSkillRequest)(nil),           // 91: krakozhia.v1.DeleteReviewSkillRequest
+	(*DeleteReviewSkillResponse)(nil),          // 92: krakozhia.v1.DeleteReviewSkillResponse
+	(FileChangeType)(0),                        // 93: krakozhia.v1.FileChangeType
+	(CommentSide)(0),                           // 94: krakozhia.v1.CommentSide
+	(RevisionStatus)(0),                        // 95: krakozhia.v1.RevisionStatus
+	(*timestamppb.Timestamp)(nil),              // 96: google.protobuf.Timestamp
+	(*ReviewDiagram)(nil),                      // 97: krakozhia.v1.ReviewDiagram
+	(SnapshotOrigin)(0),                        // 98: krakozhia.v1.SnapshotOrigin
+	(*CodeReference)(nil),                      // 99: krakozhia.v1.CodeReference
+	(CommentAuthor)(0),                         // 100: krakozhia.v1.CommentAuthor
+	(CommentStatus)(0),                         // 101: krakozhia.v1.CommentStatus
+	(AuditMode)(0),                             // 102: krakozhia.v1.AuditMode
+	(AuditStatus)(0),                           // 103: krakozhia.v1.AuditStatus
+	(AuditRunStatus)(0),                        // 104: krakozhia.v1.AuditRunStatus
+	(FindingMessageAuthor)(0),                  // 105: krakozhia.v1.FindingMessageAuthor
+	(FindingStance)(0),                         // 106: krakozhia.v1.FindingStance
+	(FindingSeverity)(0),                       // 107: krakozhia.v1.FindingSeverity
+	(FindingLikelihood)(0),                     // 108: krakozhia.v1.FindingLikelihood
+	(FindingCategory)(0),                       // 109: krakozhia.v1.FindingCategory
+	(FindingTriageStatus)(0),                   // 110: krakozhia.v1.FindingTriageStatus
+	(FindingFixDecision)(0),                    // 111: krakozhia.v1.FindingFixDecision
+	(ReviewStatus)(0),                          // 112: krakozhia.v1.ReviewStatus
+	(*ReviewSummary)(nil),                      // 113: krakozhia.v1.ReviewSummary
+	(FilesMode)(0),                             // 114: krakozhia.v1.FilesMode
+	(*Review)(nil),                             // 115: krakozhia.v1.Review
+	(*Document)(nil),                           // 116: krakozhia.v1.Document
+	(*GlobalInstructions)(nil),                 // 117: krakozhia.v1.GlobalInstructions
+	(*Learning)(nil),                           // 118: krakozhia.v1.Learning
+	(StreamRole)(0),                            // 119: krakozhia.v1.StreamRole
+	(AgentPresenceStatus)(0),                   // 120: krakozhia.v1.AgentPresenceStatus
 }
 var file_krakozhia_v1_reviews_proto_depIdxs = []int32{
-	81,  // 0: krakozhia.v1.ReviewFileInput.change_type:type_name -> krakozhia.v1.FileChangeType
-	82,  // 1: krakozhia.v1.DiffHunk.side:type_name -> krakozhia.v1.CommentSide
-	81,  // 2: krakozhia.v1.ReviewFileManifest.change_type:type_name -> krakozhia.v1.FileChangeType
+	93,  // 0: krakozhia.v1.ReviewFileInput.change_type:type_name -> krakozhia.v1.FileChangeType
+	94,  // 1: krakozhia.v1.DiffHunk.side:type_name -> krakozhia.v1.CommentSide
+	93,  // 2: krakozhia.v1.ReviewFileManifest.change_type:type_name -> krakozhia.v1.FileChangeType
 	1,   // 3: krakozhia.v1.ReviewFileManifest.hunks:type_name -> krakozhia.v1.DiffHunk
-	83,  // 4: krakozhia.v1.ReviewRevisionInfo.status:type_name -> krakozhia.v1.RevisionStatus
-	84,  // 5: krakozhia.v1.ReviewRevisionInfo.created_at:type_name -> google.protobuf.Timestamp
+	95,  // 4: krakozhia.v1.ReviewRevisionInfo.status:type_name -> krakozhia.v1.RevisionStatus
+	96,  // 5: krakozhia.v1.ReviewRevisionInfo.created_at:type_name -> google.protobuf.Timestamp
 	4,   // 6: krakozhia.v1.ReviewRevision.tests:type_name -> krakozhia.v1.ReviewTestEntry
-	85,  // 7: krakozhia.v1.ReviewRevision.diagram:type_name -> krakozhia.v1.ReviewDiagram
-	86,  // 8: krakozhia.v1.ReviewRevision.snapshot_origin:type_name -> krakozhia.v1.SnapshotOrigin
-	83,  // 9: krakozhia.v1.ReviewRevision.status:type_name -> krakozhia.v1.RevisionStatus
-	84,  // 10: krakozhia.v1.ReviewRevision.created_at:type_name -> google.protobuf.Timestamp
-	81,  // 11: krakozhia.v1.ReviewFile.change_type:type_name -> krakozhia.v1.FileChangeType
-	81,  // 12: krakozhia.v1.ReviewFileMeta.change_type:type_name -> krakozhia.v1.FileChangeType
-	82,  // 13: krakozhia.v1.ReviewWhyNote.side:type_name -> krakozhia.v1.CommentSide
-	87,  // 14: krakozhia.v1.ReviewWhyNote.references:type_name -> krakozhia.v1.CodeReference
-	84,  // 15: krakozhia.v1.ReviewWhyNote.created_at:type_name -> google.protobuf.Timestamp
-	82,  // 16: krakozhia.v1.ReviewComment.side:type_name -> krakozhia.v1.CommentSide
-	88,  // 17: krakozhia.v1.ReviewComment.author:type_name -> krakozhia.v1.CommentAuthor
-	89,  // 18: krakozhia.v1.ReviewComment.status:type_name -> krakozhia.v1.CommentStatus
-	87,  // 19: krakozhia.v1.ReviewComment.references:type_name -> krakozhia.v1.CodeReference
-	84,  // 20: krakozhia.v1.ReviewComment.created_at:type_name -> google.protobuf.Timestamp
-	84,  // 21: krakozhia.v1.ReviewComment.updated_at:type_name -> google.protobuf.Timestamp
+	97,  // 7: krakozhia.v1.ReviewRevision.diagram:type_name -> krakozhia.v1.ReviewDiagram
+	98,  // 8: krakozhia.v1.ReviewRevision.snapshot_origin:type_name -> krakozhia.v1.SnapshotOrigin
+	95,  // 9: krakozhia.v1.ReviewRevision.status:type_name -> krakozhia.v1.RevisionStatus
+	96,  // 10: krakozhia.v1.ReviewRevision.created_at:type_name -> google.protobuf.Timestamp
+	93,  // 11: krakozhia.v1.ReviewFile.change_type:type_name -> krakozhia.v1.FileChangeType
+	93,  // 12: krakozhia.v1.ReviewFileMeta.change_type:type_name -> krakozhia.v1.FileChangeType
+	94,  // 13: krakozhia.v1.ReviewWhyNote.side:type_name -> krakozhia.v1.CommentSide
+	99,  // 14: krakozhia.v1.ReviewWhyNote.references:type_name -> krakozhia.v1.CodeReference
+	96,  // 15: krakozhia.v1.ReviewWhyNote.created_at:type_name -> google.protobuf.Timestamp
+	94,  // 16: krakozhia.v1.ReviewComment.side:type_name -> krakozhia.v1.CommentSide
+	100, // 17: krakozhia.v1.ReviewComment.author:type_name -> krakozhia.v1.CommentAuthor
+	101, // 18: krakozhia.v1.ReviewComment.status:type_name -> krakozhia.v1.CommentStatus
+	99,  // 19: krakozhia.v1.ReviewComment.references:type_name -> krakozhia.v1.CodeReference
+	96,  // 20: krakozhia.v1.ReviewComment.created_at:type_name -> google.protobuf.Timestamp
+	96,  // 21: krakozhia.v1.ReviewComment.updated_at:type_name -> google.protobuf.Timestamp
 	9,   // 22: krakozhia.v1.ReviewCommentThread.root:type_name -> krakozhia.v1.ReviewComment
 	9,   // 23: krakozhia.v1.ReviewCommentThread.replies:type_name -> krakozhia.v1.ReviewComment
 	8,   // 24: krakozhia.v1.ReviewCommentThread.nearby_why_notes:type_name -> krakozhia.v1.ReviewWhyNote
-	90,  // 25: krakozhia.v1.ReviewAudit.mode:type_name -> krakozhia.v1.AuditMode
-	91,  // 26: krakozhia.v1.ReviewAudit.status:type_name -> krakozhia.v1.AuditStatus
-	84,  // 27: krakozhia.v1.ReviewAudit.created_at:type_name -> google.protobuf.Timestamp
-	84,  // 28: krakozhia.v1.ReviewAudit.updated_at:type_name -> google.protobuf.Timestamp
-	92,  // 29: krakozhia.v1.ReviewAuditRun.status:type_name -> krakozhia.v1.AuditRunStatus
-	84,  // 30: krakozhia.v1.ReviewAuditRun.started_at:type_name -> google.protobuf.Timestamp
-	84,  // 31: krakozhia.v1.ReviewAuditRun.finished_at:type_name -> google.protobuf.Timestamp
-	84,  // 32: krakozhia.v1.ReviewAuditRun.updated_at:type_name -> google.protobuf.Timestamp
-	93,  // 33: krakozhia.v1.ReviewFindingMessage.author:type_name -> krakozhia.v1.FindingMessageAuthor
-	94,  // 34: krakozhia.v1.ReviewFindingMessage.stance:type_name -> krakozhia.v1.FindingStance
-	87,  // 35: krakozhia.v1.ReviewFindingMessage.references:type_name -> krakozhia.v1.CodeReference
-	84,  // 36: krakozhia.v1.ReviewFindingMessage.created_at:type_name -> google.protobuf.Timestamp
-	95,  // 37: krakozhia.v1.ReviewFinding.severity:type_name -> krakozhia.v1.FindingSeverity
-	96,  // 38: krakozhia.v1.ReviewFinding.likelihood:type_name -> krakozhia.v1.FindingLikelihood
-	97,  // 39: krakozhia.v1.ReviewFinding.category:type_name -> krakozhia.v1.FindingCategory
-	82,  // 40: krakozhia.v1.ReviewFinding.side:type_name -> krakozhia.v1.CommentSide
-	87,  // 41: krakozhia.v1.ReviewFinding.references:type_name -> krakozhia.v1.CodeReference
-	98,  // 42: krakozhia.v1.ReviewFinding.triage_status:type_name -> krakozhia.v1.FindingTriageStatus
-	99,  // 43: krakozhia.v1.ReviewFinding.human_decision:type_name -> krakozhia.v1.FindingFixDecision
+	102, // 25: krakozhia.v1.ReviewAudit.mode:type_name -> krakozhia.v1.AuditMode
+	103, // 26: krakozhia.v1.ReviewAudit.status:type_name -> krakozhia.v1.AuditStatus
+	96,  // 27: krakozhia.v1.ReviewAudit.created_at:type_name -> google.protobuf.Timestamp
+	96,  // 28: krakozhia.v1.ReviewAudit.updated_at:type_name -> google.protobuf.Timestamp
+	104, // 29: krakozhia.v1.ReviewAuditRun.status:type_name -> krakozhia.v1.AuditRunStatus
+	96,  // 30: krakozhia.v1.ReviewAuditRun.started_at:type_name -> google.protobuf.Timestamp
+	96,  // 31: krakozhia.v1.ReviewAuditRun.finished_at:type_name -> google.protobuf.Timestamp
+	96,  // 32: krakozhia.v1.ReviewAuditRun.updated_at:type_name -> google.protobuf.Timestamp
+	105, // 33: krakozhia.v1.ReviewFindingMessage.author:type_name -> krakozhia.v1.FindingMessageAuthor
+	106, // 34: krakozhia.v1.ReviewFindingMessage.stance:type_name -> krakozhia.v1.FindingStance
+	99,  // 35: krakozhia.v1.ReviewFindingMessage.references:type_name -> krakozhia.v1.CodeReference
+	96,  // 36: krakozhia.v1.ReviewFindingMessage.created_at:type_name -> google.protobuf.Timestamp
+	107, // 37: krakozhia.v1.ReviewFinding.severity:type_name -> krakozhia.v1.FindingSeverity
+	108, // 38: krakozhia.v1.ReviewFinding.likelihood:type_name -> krakozhia.v1.FindingLikelihood
+	109, // 39: krakozhia.v1.ReviewFinding.category:type_name -> krakozhia.v1.FindingCategory
+	94,  // 40: krakozhia.v1.ReviewFinding.side:type_name -> krakozhia.v1.CommentSide
+	99,  // 41: krakozhia.v1.ReviewFinding.references:type_name -> krakozhia.v1.CodeReference
+	110, // 42: krakozhia.v1.ReviewFinding.triage_status:type_name -> krakozhia.v1.FindingTriageStatus
+	111, // 43: krakozhia.v1.ReviewFinding.human_decision:type_name -> krakozhia.v1.FindingFixDecision
 	13,  // 44: krakozhia.v1.ReviewFinding.messages:type_name -> krakozhia.v1.ReviewFindingMessage
-	84,  // 45: krakozhia.v1.ReviewFinding.created_at:type_name -> google.protobuf.Timestamp
-	84,  // 46: krakozhia.v1.ReviewFinding.updated_at:type_name -> google.protobuf.Timestamp
+	96,  // 45: krakozhia.v1.ReviewFinding.created_at:type_name -> google.protobuf.Timestamp
+	96,  // 46: krakozhia.v1.ReviewFinding.updated_at:type_name -> google.protobuf.Timestamp
 	11,  // 47: krakozhia.v1.ReviewAuditDetail.audit:type_name -> krakozhia.v1.ReviewAudit
 	12,  // 48: krakozhia.v1.ReviewAuditDetail.runs:type_name -> krakozhia.v1.ReviewAuditRun
 	14,  // 49: krakozhia.v1.ReviewAuditDetail.findings:type_name -> krakozhia.v1.ReviewFinding
-	92,  // 50: krakozhia.v1.ReviewAuditRunPrompt.status:type_name -> krakozhia.v1.AuditRunStatus
+	104, // 50: krakozhia.v1.ReviewAuditRunPrompt.status:type_name -> krakozhia.v1.AuditRunStatus
 	16,  // 51: krakozhia.v1.ReviewAuditRunPrompt.injected_context:type_name -> krakozhia.v1.InjectedContextItem
-	84,  // 52: krakozhia.v1.ReviewAuditRunPrompt.started_at:type_name -> google.protobuf.Timestamp
-	84,  // 53: krakozhia.v1.ReviewAuditRunPrompt.finished_at:type_name -> google.protobuf.Timestamp
-	86,  // 54: krakozhia.v1.CreateReviewRequest.snapshot_origin:type_name -> krakozhia.v1.SnapshotOrigin
+	96,  // 52: krakozhia.v1.ReviewAuditRunPrompt.started_at:type_name -> google.protobuf.Timestamp
+	96,  // 53: krakozhia.v1.ReviewAuditRunPrompt.finished_at:type_name -> google.protobuf.Timestamp
+	98,  // 54: krakozhia.v1.CreateReviewRequest.snapshot_origin:type_name -> krakozhia.v1.SnapshotOrigin
 	0,   // 55: krakozhia.v1.CreateReviewRequest.files:type_name -> krakozhia.v1.ReviewFileInput
-	100, // 56: krakozhia.v1.CreateReviewResponse.status:type_name -> krakozhia.v1.ReviewStatus
+	112, // 56: krakozhia.v1.CreateReviewResponse.status:type_name -> krakozhia.v1.ReviewStatus
 	2,   // 57: krakozhia.v1.CreateReviewResponse.files:type_name -> krakozhia.v1.ReviewFileManifest
-	86,  // 58: krakozhia.v1.AddReviewRevisionRequest.snapshot_origin:type_name -> krakozhia.v1.SnapshotOrigin
+	98,  // 58: krakozhia.v1.AddReviewRevisionRequest.snapshot_origin:type_name -> krakozhia.v1.SnapshotOrigin
 	0,   // 59: krakozhia.v1.AddReviewRevisionRequest.files:type_name -> krakozhia.v1.ReviewFileInput
-	100, // 60: krakozhia.v1.AddReviewRevisionResponse.status:type_name -> krakozhia.v1.ReviewStatus
+	112, // 60: krakozhia.v1.AddReviewRevisionResponse.status:type_name -> krakozhia.v1.ReviewStatus
 	2,   // 61: krakozhia.v1.AddReviewRevisionResponse.files:type_name -> krakozhia.v1.ReviewFileManifest
-	100, // 62: krakozhia.v1.SyncReviewBranchResponse.status:type_name -> krakozhia.v1.ReviewStatus
-	100, // 63: krakozhia.v1.ListReviewsRequest.status:type_name -> krakozhia.v1.ReviewStatus
-	101, // 64: krakozhia.v1.ListReviewsResponse.reviews:type_name -> krakozhia.v1.ReviewSummary
-	102, // 65: krakozhia.v1.GetReviewRequest.files_mode:type_name -> krakozhia.v1.FilesMode
-	103, // 66: krakozhia.v1.GetReviewResponse.review:type_name -> krakozhia.v1.Review
-	104, // 67: krakozhia.v1.GetReviewResponse.design_doc:type_name -> krakozhia.v1.Document
+	112, // 62: krakozhia.v1.SyncReviewBranchResponse.status:type_name -> krakozhia.v1.ReviewStatus
+	112, // 63: krakozhia.v1.ListReviewsRequest.status:type_name -> krakozhia.v1.ReviewStatus
+	113, // 64: krakozhia.v1.ListReviewsResponse.reviews:type_name -> krakozhia.v1.ReviewSummary
+	114, // 65: krakozhia.v1.GetReviewRequest.files_mode:type_name -> krakozhia.v1.FilesMode
+	115, // 66: krakozhia.v1.GetReviewResponse.review:type_name -> krakozhia.v1.Review
+	116, // 67: krakozhia.v1.GetReviewResponse.design_doc:type_name -> krakozhia.v1.Document
 	3,   // 68: krakozhia.v1.GetReviewResponse.revisions:type_name -> krakozhia.v1.ReviewRevisionInfo
 	5,   // 69: krakozhia.v1.GetReviewResponse.revision:type_name -> krakozhia.v1.ReviewRevision
 	6,   // 70: krakozhia.v1.GetReviewResponse.files:type_name -> krakozhia.v1.ReviewFile
@@ -7287,15 +8114,15 @@ var file_krakozhia_v1_reviews_proto_depIdxs = []int32{
 	10,  // 74: krakozhia.v1.GetReviewResponse.comments:type_name -> krakozhia.v1.ReviewCommentThread
 	15,  // 75: krakozhia.v1.GetReviewResponse.latest_audit:type_name -> krakozhia.v1.ReviewAuditDetail
 	6,   // 76: krakozhia.v1.GetReviewFileResponse.file:type_name -> krakozhia.v1.ReviewFile
-	81,  // 77: krakozhia.v1.CompareReviewFileResponse.change_type:type_name -> krakozhia.v1.FileChangeType
-	100, // 78: krakozhia.v1.UpdateReviewStatusRequest.status:type_name -> krakozhia.v1.ReviewStatus
-	103, // 79: krakozhia.v1.UpdateReviewStatusResponse.review:type_name -> krakozhia.v1.Review
-	82,  // 80: krakozhia.v1.CreateReviewCommentRequest.side:type_name -> krakozhia.v1.CommentSide
-	87,  // 81: krakozhia.v1.CreateReviewCommentRequest.references:type_name -> krakozhia.v1.CodeReference
+	93,  // 77: krakozhia.v1.CompareReviewFileResponse.change_type:type_name -> krakozhia.v1.FileChangeType
+	112, // 78: krakozhia.v1.UpdateReviewStatusRequest.status:type_name -> krakozhia.v1.ReviewStatus
+	115, // 79: krakozhia.v1.UpdateReviewStatusResponse.review:type_name -> krakozhia.v1.Review
+	94,  // 80: krakozhia.v1.CreateReviewCommentRequest.side:type_name -> krakozhia.v1.CommentSide
+	99,  // 81: krakozhia.v1.CreateReviewCommentRequest.references:type_name -> krakozhia.v1.CodeReference
 	9,   // 82: krakozhia.v1.CreateReviewCommentResponse.comment:type_name -> krakozhia.v1.ReviewComment
-	89,  // 83: krakozhia.v1.UpdateReviewCommentStatusRequest.status:type_name -> krakozhia.v1.CommentStatus
+	101, // 83: krakozhia.v1.UpdateReviewCommentStatusRequest.status:type_name -> krakozhia.v1.CommentStatus
 	9,   // 84: krakozhia.v1.UpdateReviewCommentStatusResponse.comment:type_name -> krakozhia.v1.ReviewComment
-	103, // 85: krakozhia.v1.ReviewAuditDetailPayload.review:type_name -> krakozhia.v1.Review
+	115, // 85: krakozhia.v1.ReviewAuditDetailPayload.review:type_name -> krakozhia.v1.Review
 	3,   // 86: krakozhia.v1.ReviewAuditDetailPayload.revisions:type_name -> krakozhia.v1.ReviewRevisionInfo
 	5,   // 87: krakozhia.v1.ReviewAuditDetailPayload.revision:type_name -> krakozhia.v1.ReviewRevision
 	6,   // 88: krakozhia.v1.ReviewAuditDetailPayload.files:type_name -> krakozhia.v1.ReviewFile
@@ -7304,113 +8131,130 @@ var file_krakozhia_v1_reviews_proto_depIdxs = []int32{
 	15,  // 91: krakozhia.v1.ReviewAuditDetailPayload.latest_audit:type_name -> krakozhia.v1.ReviewAuditDetail
 	42,  // 92: krakozhia.v1.GetReviewAuditContextResponse.review_detail:type_name -> krakozhia.v1.ReviewAuditDetailPayload
 	42,  // 93: krakozhia.v1.GetReviewAuditContextResponse.base_detail:type_name -> krakozhia.v1.ReviewAuditDetailPayload
-	104, // 94: krakozhia.v1.GetReviewAuditContextResponse.design_doc:type_name -> krakozhia.v1.Document
-	105, // 95: krakozhia.v1.GetReviewAuditContextResponse.global_instructions:type_name -> krakozhia.v1.GlobalInstructions
-	106, // 96: krakozhia.v1.GetReviewAuditContextResponse.learnings:type_name -> krakozhia.v1.Learning
+	116, // 94: krakozhia.v1.GetReviewAuditContextResponse.design_doc:type_name -> krakozhia.v1.Document
+	117, // 95: krakozhia.v1.GetReviewAuditContextResponse.global_instructions:type_name -> krakozhia.v1.GlobalInstructions
+	118, // 96: krakozhia.v1.GetReviewAuditContextResponse.learnings:type_name -> krakozhia.v1.Learning
 	15,  // 97: krakozhia.v1.GetReviewAuditContextResponse.prior_audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	90,  // 98: krakozhia.v1.StartReviewAuditRequest.mode:type_name -> krakozhia.v1.AuditMode
-	15,  // 99: krakozhia.v1.StartReviewAuditResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	11,  // 100: krakozhia.v1.ListReviewAuditsResponse.audits:type_name -> krakozhia.v1.ReviewAudit
-	15,  // 101: krakozhia.v1.ListReviewAuditsResponse.latest_audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	15,  // 102: krakozhia.v1.GetReviewAuditResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	15,  // 103: krakozhia.v1.CancelReviewAuditResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	17,  // 104: krakozhia.v1.GetReviewAuditPromptsResponse.prompts:type_name -> krakozhia.v1.ReviewAuditRunPrompt
-	92,  // 105: krakozhia.v1.UpdateReviewAuditRunStatusRequest.status:type_name -> krakozhia.v1.AuditRunStatus
-	16,  // 106: krakozhia.v1.UpdateReviewAuditRunStatusRequest.injected_context:type_name -> krakozhia.v1.InjectedContextItem
-	12,  // 107: krakozhia.v1.UpdateReviewAuditRunStatusResponse.run:type_name -> krakozhia.v1.ReviewAuditRun
-	95,  // 108: krakozhia.v1.ReviewFindingInput.severity:type_name -> krakozhia.v1.FindingSeverity
-	96,  // 109: krakozhia.v1.ReviewFindingInput.likelihood:type_name -> krakozhia.v1.FindingLikelihood
-	97,  // 110: krakozhia.v1.ReviewFindingInput.category:type_name -> krakozhia.v1.FindingCategory
-	82,  // 111: krakozhia.v1.ReviewFindingInput.side:type_name -> krakozhia.v1.CommentSide
-	87,  // 112: krakozhia.v1.ReviewFindingInput.references:type_name -> krakozhia.v1.CodeReference
-	57,  // 113: krakozhia.v1.CompleteReviewAuditRunRequest.findings:type_name -> krakozhia.v1.ReviewFindingInput
-	15,  // 114: krakozhia.v1.CompleteReviewAuditRunResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	15,  // 115: krakozhia.v1.FailReviewAuditRunResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	15,  // 116: krakozhia.v1.RetryReviewAuditRunResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	64,  // 117: krakozhia.v1.FinalizeReviewAuditRequest.failed_reviewers:type_name -> krakozhia.v1.FailedReviewerRun
-	15,  // 118: krakozhia.v1.FinalizeReviewAuditResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	15,  // 119: krakozhia.v1.AskReviewFindingResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	94,  // 120: krakozhia.v1.ReplyReviewFindingRequest.stance:type_name -> krakozhia.v1.FindingStance
-	95,  // 121: krakozhia.v1.ReplyReviewFindingRequest.updated_severity:type_name -> krakozhia.v1.FindingSeverity
-	96,  // 122: krakozhia.v1.ReplyReviewFindingRequest.updated_likelihood:type_name -> krakozhia.v1.FindingLikelihood
-	87,  // 123: krakozhia.v1.ReplyReviewFindingRequest.references:type_name -> krakozhia.v1.CodeReference
-	15,  // 124: krakozhia.v1.ReplyReviewFindingResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	99,  // 125: krakozhia.v1.SetReviewFindingDecisionRequest.decision:type_name -> krakozhia.v1.FindingFixDecision
-	15,  // 126: krakozhia.v1.SetReviewFindingDecisionResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	15,  // 127: krakozhia.v1.StageConfirmedFindingsResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	15,  // 128: krakozhia.v1.SubmitReviewFixPlanResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
-	107, // 129: krakozhia.v1.WatchReviewEventsRequest.role:type_name -> krakozhia.v1.StreamRole
-	100, // 130: krakozhia.v1.ReviewInitialState.review_status:type_name -> krakozhia.v1.ReviewStatus
-	108, // 131: krakozhia.v1.ReviewInitialState.agent_status:type_name -> krakozhia.v1.AgentPresenceStatus
-	9,   // 132: krakozhia.v1.ReviewEvent.comment:type_name -> krakozhia.v1.ReviewComment
-	108, // 133: krakozhia.v1.ReviewEvent.agent_status:type_name -> krakozhia.v1.AgentPresenceStatus
-	15,  // 134: krakozhia.v1.ReviewEvent.audit_detail:type_name -> krakozhia.v1.ReviewAuditDetail
-	101, // 135: krakozhia.v1.ReviewEvent.review_summary:type_name -> krakozhia.v1.ReviewSummary
-	78,  // 136: krakozhia.v1.WatchReviewEventsResponse.initial_state:type_name -> krakozhia.v1.ReviewInitialState
-	79,  // 137: krakozhia.v1.WatchReviewEventsResponse.event:type_name -> krakozhia.v1.ReviewEvent
-	18,  // 138: krakozhia.v1.ReviewService.CreateReview:input_type -> krakozhia.v1.CreateReviewRequest
-	20,  // 139: krakozhia.v1.ReviewService.AddReviewRevision:input_type -> krakozhia.v1.AddReviewRevisionRequest
-	22,  // 140: krakozhia.v1.ReviewService.SyncReviewBranch:input_type -> krakozhia.v1.SyncReviewBranchRequest
-	24,  // 141: krakozhia.v1.ReviewService.ListReviews:input_type -> krakozhia.v1.ListReviewsRequest
-	26,  // 142: krakozhia.v1.ReviewService.GetReview:input_type -> krakozhia.v1.GetReviewRequest
-	28,  // 143: krakozhia.v1.ReviewService.GetReviewFile:input_type -> krakozhia.v1.GetReviewFileRequest
-	30,  // 144: krakozhia.v1.ReviewService.CompareReviewFile:input_type -> krakozhia.v1.CompareReviewFileRequest
-	32,  // 145: krakozhia.v1.ReviewService.SetReviewFileViewed:input_type -> krakozhia.v1.SetReviewFileViewedRequest
-	34,  // 146: krakozhia.v1.ReviewService.UpdateReviewStatus:input_type -> krakozhia.v1.UpdateReviewStatusRequest
-	36,  // 147: krakozhia.v1.ReviewService.DeleteReview:input_type -> krakozhia.v1.DeleteReviewRequest
-	38,  // 148: krakozhia.v1.ReviewService.CreateReviewComment:input_type -> krakozhia.v1.CreateReviewCommentRequest
-	40,  // 149: krakozhia.v1.ReviewService.UpdateReviewCommentStatus:input_type -> krakozhia.v1.UpdateReviewCommentStatusRequest
-	43,  // 150: krakozhia.v1.ReviewService.GetReviewAuditContext:input_type -> krakozhia.v1.GetReviewAuditContextRequest
-	45,  // 151: krakozhia.v1.ReviewService.StartReviewAudit:input_type -> krakozhia.v1.StartReviewAuditRequest
-	47,  // 152: krakozhia.v1.ReviewService.ListReviewAudits:input_type -> krakozhia.v1.ListReviewAuditsRequest
-	49,  // 153: krakozhia.v1.ReviewService.GetReviewAudit:input_type -> krakozhia.v1.GetReviewAuditRequest
-	51,  // 154: krakozhia.v1.ReviewService.CancelReviewAudit:input_type -> krakozhia.v1.CancelReviewAuditRequest
-	53,  // 155: krakozhia.v1.ReviewService.GetReviewAuditPrompts:input_type -> krakozhia.v1.GetReviewAuditPromptsRequest
-	55,  // 156: krakozhia.v1.ReviewService.UpdateReviewAuditRunStatus:input_type -> krakozhia.v1.UpdateReviewAuditRunStatusRequest
-	58,  // 157: krakozhia.v1.ReviewService.CompleteReviewAuditRun:input_type -> krakozhia.v1.CompleteReviewAuditRunRequest
-	60,  // 158: krakozhia.v1.ReviewService.FailReviewAuditRun:input_type -> krakozhia.v1.FailReviewAuditRunRequest
-	62,  // 159: krakozhia.v1.ReviewService.RetryReviewAuditRun:input_type -> krakozhia.v1.RetryReviewAuditRunRequest
-	65,  // 160: krakozhia.v1.ReviewService.FinalizeReviewAudit:input_type -> krakozhia.v1.FinalizeReviewAuditRequest
-	67,  // 161: krakozhia.v1.ReviewService.AskReviewFinding:input_type -> krakozhia.v1.AskReviewFindingRequest
-	69,  // 162: krakozhia.v1.ReviewService.ReplyReviewFinding:input_type -> krakozhia.v1.ReplyReviewFindingRequest
-	71,  // 163: krakozhia.v1.ReviewService.SetReviewFindingDecision:input_type -> krakozhia.v1.SetReviewFindingDecisionRequest
-	73,  // 164: krakozhia.v1.ReviewService.StageConfirmedFindings:input_type -> krakozhia.v1.StageConfirmedFindingsRequest
-	75,  // 165: krakozhia.v1.ReviewService.SubmitReviewFixPlan:input_type -> krakozhia.v1.SubmitReviewFixPlanRequest
-	77,  // 166: krakozhia.v1.ReviewService.WatchReviewEvents:input_type -> krakozhia.v1.WatchReviewEventsRequest
-	19,  // 167: krakozhia.v1.ReviewService.CreateReview:output_type -> krakozhia.v1.CreateReviewResponse
-	21,  // 168: krakozhia.v1.ReviewService.AddReviewRevision:output_type -> krakozhia.v1.AddReviewRevisionResponse
-	23,  // 169: krakozhia.v1.ReviewService.SyncReviewBranch:output_type -> krakozhia.v1.SyncReviewBranchResponse
-	25,  // 170: krakozhia.v1.ReviewService.ListReviews:output_type -> krakozhia.v1.ListReviewsResponse
-	27,  // 171: krakozhia.v1.ReviewService.GetReview:output_type -> krakozhia.v1.GetReviewResponse
-	29,  // 172: krakozhia.v1.ReviewService.GetReviewFile:output_type -> krakozhia.v1.GetReviewFileResponse
-	31,  // 173: krakozhia.v1.ReviewService.CompareReviewFile:output_type -> krakozhia.v1.CompareReviewFileResponse
-	33,  // 174: krakozhia.v1.ReviewService.SetReviewFileViewed:output_type -> krakozhia.v1.SetReviewFileViewedResponse
-	35,  // 175: krakozhia.v1.ReviewService.UpdateReviewStatus:output_type -> krakozhia.v1.UpdateReviewStatusResponse
-	37,  // 176: krakozhia.v1.ReviewService.DeleteReview:output_type -> krakozhia.v1.DeleteReviewResponse
-	39,  // 177: krakozhia.v1.ReviewService.CreateReviewComment:output_type -> krakozhia.v1.CreateReviewCommentResponse
-	41,  // 178: krakozhia.v1.ReviewService.UpdateReviewCommentStatus:output_type -> krakozhia.v1.UpdateReviewCommentStatusResponse
-	44,  // 179: krakozhia.v1.ReviewService.GetReviewAuditContext:output_type -> krakozhia.v1.GetReviewAuditContextResponse
-	46,  // 180: krakozhia.v1.ReviewService.StartReviewAudit:output_type -> krakozhia.v1.StartReviewAuditResponse
-	48,  // 181: krakozhia.v1.ReviewService.ListReviewAudits:output_type -> krakozhia.v1.ListReviewAuditsResponse
-	50,  // 182: krakozhia.v1.ReviewService.GetReviewAudit:output_type -> krakozhia.v1.GetReviewAuditResponse
-	52,  // 183: krakozhia.v1.ReviewService.CancelReviewAudit:output_type -> krakozhia.v1.CancelReviewAuditResponse
-	54,  // 184: krakozhia.v1.ReviewService.GetReviewAuditPrompts:output_type -> krakozhia.v1.GetReviewAuditPromptsResponse
-	56,  // 185: krakozhia.v1.ReviewService.UpdateReviewAuditRunStatus:output_type -> krakozhia.v1.UpdateReviewAuditRunStatusResponse
-	59,  // 186: krakozhia.v1.ReviewService.CompleteReviewAuditRun:output_type -> krakozhia.v1.CompleteReviewAuditRunResponse
-	61,  // 187: krakozhia.v1.ReviewService.FailReviewAuditRun:output_type -> krakozhia.v1.FailReviewAuditRunResponse
-	63,  // 188: krakozhia.v1.ReviewService.RetryReviewAuditRun:output_type -> krakozhia.v1.RetryReviewAuditRunResponse
-	66,  // 189: krakozhia.v1.ReviewService.FinalizeReviewAudit:output_type -> krakozhia.v1.FinalizeReviewAuditResponse
-	68,  // 190: krakozhia.v1.ReviewService.AskReviewFinding:output_type -> krakozhia.v1.AskReviewFindingResponse
-	70,  // 191: krakozhia.v1.ReviewService.ReplyReviewFinding:output_type -> krakozhia.v1.ReplyReviewFindingResponse
-	72,  // 192: krakozhia.v1.ReviewService.SetReviewFindingDecision:output_type -> krakozhia.v1.SetReviewFindingDecisionResponse
-	74,  // 193: krakozhia.v1.ReviewService.StageConfirmedFindings:output_type -> krakozhia.v1.StageConfirmedFindingsResponse
-	76,  // 194: krakozhia.v1.ReviewService.SubmitReviewFixPlan:output_type -> krakozhia.v1.SubmitReviewFixPlanResponse
-	80,  // 195: krakozhia.v1.ReviewService.WatchReviewEvents:output_type -> krakozhia.v1.WatchReviewEventsResponse
-	167, // [167:196] is the sub-list for method output_type
-	138, // [138:167] is the sub-list for method input_type
-	138, // [138:138] is the sub-list for extension type_name
-	138, // [138:138] is the sub-list for extension extendee
-	0,   // [0:138] is the sub-list for field type_name
+	81,  // 98: krakozhia.v1.GetReviewAuditContextResponse.review_skills:type_name -> krakozhia.v1.ReviewSkill
+	102, // 99: krakozhia.v1.StartReviewAuditRequest.mode:type_name -> krakozhia.v1.AuditMode
+	15,  // 100: krakozhia.v1.StartReviewAuditResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	11,  // 101: krakozhia.v1.ListReviewAuditsResponse.audits:type_name -> krakozhia.v1.ReviewAudit
+	15,  // 102: krakozhia.v1.ListReviewAuditsResponse.latest_audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	15,  // 103: krakozhia.v1.GetReviewAuditResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	15,  // 104: krakozhia.v1.CancelReviewAuditResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	17,  // 105: krakozhia.v1.GetReviewAuditPromptsResponse.prompts:type_name -> krakozhia.v1.ReviewAuditRunPrompt
+	104, // 106: krakozhia.v1.UpdateReviewAuditRunStatusRequest.status:type_name -> krakozhia.v1.AuditRunStatus
+	16,  // 107: krakozhia.v1.UpdateReviewAuditRunStatusRequest.injected_context:type_name -> krakozhia.v1.InjectedContextItem
+	12,  // 108: krakozhia.v1.UpdateReviewAuditRunStatusResponse.run:type_name -> krakozhia.v1.ReviewAuditRun
+	107, // 109: krakozhia.v1.ReviewFindingInput.severity:type_name -> krakozhia.v1.FindingSeverity
+	108, // 110: krakozhia.v1.ReviewFindingInput.likelihood:type_name -> krakozhia.v1.FindingLikelihood
+	109, // 111: krakozhia.v1.ReviewFindingInput.category:type_name -> krakozhia.v1.FindingCategory
+	94,  // 112: krakozhia.v1.ReviewFindingInput.side:type_name -> krakozhia.v1.CommentSide
+	99,  // 113: krakozhia.v1.ReviewFindingInput.references:type_name -> krakozhia.v1.CodeReference
+	57,  // 114: krakozhia.v1.CompleteReviewAuditRunRequest.findings:type_name -> krakozhia.v1.ReviewFindingInput
+	15,  // 115: krakozhia.v1.CompleteReviewAuditRunResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	15,  // 116: krakozhia.v1.FailReviewAuditRunResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	15,  // 117: krakozhia.v1.RetryReviewAuditRunResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	64,  // 118: krakozhia.v1.FinalizeReviewAuditRequest.failed_reviewers:type_name -> krakozhia.v1.FailedReviewerRun
+	15,  // 119: krakozhia.v1.FinalizeReviewAuditResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	15,  // 120: krakozhia.v1.AskReviewFindingResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	106, // 121: krakozhia.v1.ReplyReviewFindingRequest.stance:type_name -> krakozhia.v1.FindingStance
+	107, // 122: krakozhia.v1.ReplyReviewFindingRequest.updated_severity:type_name -> krakozhia.v1.FindingSeverity
+	108, // 123: krakozhia.v1.ReplyReviewFindingRequest.updated_likelihood:type_name -> krakozhia.v1.FindingLikelihood
+	99,  // 124: krakozhia.v1.ReplyReviewFindingRequest.references:type_name -> krakozhia.v1.CodeReference
+	15,  // 125: krakozhia.v1.ReplyReviewFindingResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	111, // 126: krakozhia.v1.SetReviewFindingDecisionRequest.decision:type_name -> krakozhia.v1.FindingFixDecision
+	15,  // 127: krakozhia.v1.SetReviewFindingDecisionResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	15,  // 128: krakozhia.v1.StageConfirmedFindingsResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	15,  // 129: krakozhia.v1.SubmitReviewFixPlanResponse.audit:type_name -> krakozhia.v1.ReviewAuditDetail
+	119, // 130: krakozhia.v1.WatchReviewEventsRequest.role:type_name -> krakozhia.v1.StreamRole
+	112, // 131: krakozhia.v1.ReviewInitialState.review_status:type_name -> krakozhia.v1.ReviewStatus
+	120, // 132: krakozhia.v1.ReviewInitialState.agent_status:type_name -> krakozhia.v1.AgentPresenceStatus
+	9,   // 133: krakozhia.v1.ReviewEvent.comment:type_name -> krakozhia.v1.ReviewComment
+	120, // 134: krakozhia.v1.ReviewEvent.agent_status:type_name -> krakozhia.v1.AgentPresenceStatus
+	15,  // 135: krakozhia.v1.ReviewEvent.audit_detail:type_name -> krakozhia.v1.ReviewAuditDetail
+	113, // 136: krakozhia.v1.ReviewEvent.review_summary:type_name -> krakozhia.v1.ReviewSummary
+	78,  // 137: krakozhia.v1.WatchReviewEventsResponse.initial_state:type_name -> krakozhia.v1.ReviewInitialState
+	79,  // 138: krakozhia.v1.WatchReviewEventsResponse.event:type_name -> krakozhia.v1.ReviewEvent
+	96,  // 139: krakozhia.v1.ReviewSkill.created_at:type_name -> google.protobuf.Timestamp
+	96,  // 140: krakozhia.v1.ReviewSkill.updated_at:type_name -> google.protobuf.Timestamp
+	81,  // 141: krakozhia.v1.ListReviewSkillsResponse.skills:type_name -> krakozhia.v1.ReviewSkill
+	81,  // 142: krakozhia.v1.GetReviewSkillResponse.skill:type_name -> krakozhia.v1.ReviewSkill
+	82,  // 143: krakozhia.v1.GetReviewSkillResponse.files:type_name -> krakozhia.v1.ReviewSkillFile
+	88,  // 144: krakozhia.v1.UpsertReviewSkillRequest.languages:type_name -> krakozhia.v1.ReviewSkillLanguages
+	83,  // 145: krakozhia.v1.UpsertReviewSkillRequest.files:type_name -> krakozhia.v1.ReviewSkillFileInput
+	81,  // 146: krakozhia.v1.UpsertReviewSkillResponse.skill:type_name -> krakozhia.v1.ReviewSkill
+	18,  // 147: krakozhia.v1.ReviewService.CreateReview:input_type -> krakozhia.v1.CreateReviewRequest
+	20,  // 148: krakozhia.v1.ReviewService.AddReviewRevision:input_type -> krakozhia.v1.AddReviewRevisionRequest
+	22,  // 149: krakozhia.v1.ReviewService.SyncReviewBranch:input_type -> krakozhia.v1.SyncReviewBranchRequest
+	24,  // 150: krakozhia.v1.ReviewService.ListReviews:input_type -> krakozhia.v1.ListReviewsRequest
+	26,  // 151: krakozhia.v1.ReviewService.GetReview:input_type -> krakozhia.v1.GetReviewRequest
+	28,  // 152: krakozhia.v1.ReviewService.GetReviewFile:input_type -> krakozhia.v1.GetReviewFileRequest
+	30,  // 153: krakozhia.v1.ReviewService.CompareReviewFile:input_type -> krakozhia.v1.CompareReviewFileRequest
+	32,  // 154: krakozhia.v1.ReviewService.SetReviewFileViewed:input_type -> krakozhia.v1.SetReviewFileViewedRequest
+	34,  // 155: krakozhia.v1.ReviewService.UpdateReviewStatus:input_type -> krakozhia.v1.UpdateReviewStatusRequest
+	36,  // 156: krakozhia.v1.ReviewService.DeleteReview:input_type -> krakozhia.v1.DeleteReviewRequest
+	38,  // 157: krakozhia.v1.ReviewService.CreateReviewComment:input_type -> krakozhia.v1.CreateReviewCommentRequest
+	40,  // 158: krakozhia.v1.ReviewService.UpdateReviewCommentStatus:input_type -> krakozhia.v1.UpdateReviewCommentStatusRequest
+	43,  // 159: krakozhia.v1.ReviewService.GetReviewAuditContext:input_type -> krakozhia.v1.GetReviewAuditContextRequest
+	45,  // 160: krakozhia.v1.ReviewService.StartReviewAudit:input_type -> krakozhia.v1.StartReviewAuditRequest
+	47,  // 161: krakozhia.v1.ReviewService.ListReviewAudits:input_type -> krakozhia.v1.ListReviewAuditsRequest
+	49,  // 162: krakozhia.v1.ReviewService.GetReviewAudit:input_type -> krakozhia.v1.GetReviewAuditRequest
+	51,  // 163: krakozhia.v1.ReviewService.CancelReviewAudit:input_type -> krakozhia.v1.CancelReviewAuditRequest
+	53,  // 164: krakozhia.v1.ReviewService.GetReviewAuditPrompts:input_type -> krakozhia.v1.GetReviewAuditPromptsRequest
+	55,  // 165: krakozhia.v1.ReviewService.UpdateReviewAuditRunStatus:input_type -> krakozhia.v1.UpdateReviewAuditRunStatusRequest
+	58,  // 166: krakozhia.v1.ReviewService.CompleteReviewAuditRun:input_type -> krakozhia.v1.CompleteReviewAuditRunRequest
+	60,  // 167: krakozhia.v1.ReviewService.FailReviewAuditRun:input_type -> krakozhia.v1.FailReviewAuditRunRequest
+	62,  // 168: krakozhia.v1.ReviewService.RetryReviewAuditRun:input_type -> krakozhia.v1.RetryReviewAuditRunRequest
+	65,  // 169: krakozhia.v1.ReviewService.FinalizeReviewAudit:input_type -> krakozhia.v1.FinalizeReviewAuditRequest
+	67,  // 170: krakozhia.v1.ReviewService.AskReviewFinding:input_type -> krakozhia.v1.AskReviewFindingRequest
+	69,  // 171: krakozhia.v1.ReviewService.ReplyReviewFinding:input_type -> krakozhia.v1.ReplyReviewFindingRequest
+	71,  // 172: krakozhia.v1.ReviewService.SetReviewFindingDecision:input_type -> krakozhia.v1.SetReviewFindingDecisionRequest
+	73,  // 173: krakozhia.v1.ReviewService.StageConfirmedFindings:input_type -> krakozhia.v1.StageConfirmedFindingsRequest
+	75,  // 174: krakozhia.v1.ReviewService.SubmitReviewFixPlan:input_type -> krakozhia.v1.SubmitReviewFixPlanRequest
+	84,  // 175: krakozhia.v1.ReviewService.ListReviewSkills:input_type -> krakozhia.v1.ListReviewSkillsRequest
+	86,  // 176: krakozhia.v1.ReviewService.GetReviewSkill:input_type -> krakozhia.v1.GetReviewSkillRequest
+	89,  // 177: krakozhia.v1.ReviewService.UpsertReviewSkill:input_type -> krakozhia.v1.UpsertReviewSkillRequest
+	91,  // 178: krakozhia.v1.ReviewService.DeleteReviewSkill:input_type -> krakozhia.v1.DeleteReviewSkillRequest
+	77,  // 179: krakozhia.v1.ReviewService.WatchReviewEvents:input_type -> krakozhia.v1.WatchReviewEventsRequest
+	19,  // 180: krakozhia.v1.ReviewService.CreateReview:output_type -> krakozhia.v1.CreateReviewResponse
+	21,  // 181: krakozhia.v1.ReviewService.AddReviewRevision:output_type -> krakozhia.v1.AddReviewRevisionResponse
+	23,  // 182: krakozhia.v1.ReviewService.SyncReviewBranch:output_type -> krakozhia.v1.SyncReviewBranchResponse
+	25,  // 183: krakozhia.v1.ReviewService.ListReviews:output_type -> krakozhia.v1.ListReviewsResponse
+	27,  // 184: krakozhia.v1.ReviewService.GetReview:output_type -> krakozhia.v1.GetReviewResponse
+	29,  // 185: krakozhia.v1.ReviewService.GetReviewFile:output_type -> krakozhia.v1.GetReviewFileResponse
+	31,  // 186: krakozhia.v1.ReviewService.CompareReviewFile:output_type -> krakozhia.v1.CompareReviewFileResponse
+	33,  // 187: krakozhia.v1.ReviewService.SetReviewFileViewed:output_type -> krakozhia.v1.SetReviewFileViewedResponse
+	35,  // 188: krakozhia.v1.ReviewService.UpdateReviewStatus:output_type -> krakozhia.v1.UpdateReviewStatusResponse
+	37,  // 189: krakozhia.v1.ReviewService.DeleteReview:output_type -> krakozhia.v1.DeleteReviewResponse
+	39,  // 190: krakozhia.v1.ReviewService.CreateReviewComment:output_type -> krakozhia.v1.CreateReviewCommentResponse
+	41,  // 191: krakozhia.v1.ReviewService.UpdateReviewCommentStatus:output_type -> krakozhia.v1.UpdateReviewCommentStatusResponse
+	44,  // 192: krakozhia.v1.ReviewService.GetReviewAuditContext:output_type -> krakozhia.v1.GetReviewAuditContextResponse
+	46,  // 193: krakozhia.v1.ReviewService.StartReviewAudit:output_type -> krakozhia.v1.StartReviewAuditResponse
+	48,  // 194: krakozhia.v1.ReviewService.ListReviewAudits:output_type -> krakozhia.v1.ListReviewAuditsResponse
+	50,  // 195: krakozhia.v1.ReviewService.GetReviewAudit:output_type -> krakozhia.v1.GetReviewAuditResponse
+	52,  // 196: krakozhia.v1.ReviewService.CancelReviewAudit:output_type -> krakozhia.v1.CancelReviewAuditResponse
+	54,  // 197: krakozhia.v1.ReviewService.GetReviewAuditPrompts:output_type -> krakozhia.v1.GetReviewAuditPromptsResponse
+	56,  // 198: krakozhia.v1.ReviewService.UpdateReviewAuditRunStatus:output_type -> krakozhia.v1.UpdateReviewAuditRunStatusResponse
+	59,  // 199: krakozhia.v1.ReviewService.CompleteReviewAuditRun:output_type -> krakozhia.v1.CompleteReviewAuditRunResponse
+	61,  // 200: krakozhia.v1.ReviewService.FailReviewAuditRun:output_type -> krakozhia.v1.FailReviewAuditRunResponse
+	63,  // 201: krakozhia.v1.ReviewService.RetryReviewAuditRun:output_type -> krakozhia.v1.RetryReviewAuditRunResponse
+	66,  // 202: krakozhia.v1.ReviewService.FinalizeReviewAudit:output_type -> krakozhia.v1.FinalizeReviewAuditResponse
+	68,  // 203: krakozhia.v1.ReviewService.AskReviewFinding:output_type -> krakozhia.v1.AskReviewFindingResponse
+	70,  // 204: krakozhia.v1.ReviewService.ReplyReviewFinding:output_type -> krakozhia.v1.ReplyReviewFindingResponse
+	72,  // 205: krakozhia.v1.ReviewService.SetReviewFindingDecision:output_type -> krakozhia.v1.SetReviewFindingDecisionResponse
+	74,  // 206: krakozhia.v1.ReviewService.StageConfirmedFindings:output_type -> krakozhia.v1.StageConfirmedFindingsResponse
+	76,  // 207: krakozhia.v1.ReviewService.SubmitReviewFixPlan:output_type -> krakozhia.v1.SubmitReviewFixPlanResponse
+	85,  // 208: krakozhia.v1.ReviewService.ListReviewSkills:output_type -> krakozhia.v1.ListReviewSkillsResponse
+	87,  // 209: krakozhia.v1.ReviewService.GetReviewSkill:output_type -> krakozhia.v1.GetReviewSkillResponse
+	90,  // 210: krakozhia.v1.ReviewService.UpsertReviewSkill:output_type -> krakozhia.v1.UpsertReviewSkillResponse
+	92,  // 211: krakozhia.v1.ReviewService.DeleteReviewSkill:output_type -> krakozhia.v1.DeleteReviewSkillResponse
+	80,  // 212: krakozhia.v1.ReviewService.WatchReviewEvents:output_type -> krakozhia.v1.WatchReviewEventsResponse
+	180, // [180:213] is the sub-list for method output_type
+	147, // [147:180] is the sub-list for method input_type
+	147, // [147:147] is the sub-list for extension type_name
+	147, // [147:147] is the sub-list for extension extendee
+	0,   // [0:147] is the sub-list for field type_name
 }
 
 func init() { file_krakozhia_v1_reviews_proto_init() }
@@ -7427,13 +8271,14 @@ func file_krakozhia_v1_reviews_proto_init() {
 		(*WatchReviewEventsResponse_InitialState)(nil),
 		(*WatchReviewEventsResponse_Event)(nil),
 	}
+	file_krakozhia_v1_reviews_proto_msgTypes[89].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_krakozhia_v1_reviews_proto_rawDesc), len(file_krakozhia_v1_reviews_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   81,
+			NumMessages:   93,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

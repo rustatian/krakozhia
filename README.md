@@ -56,6 +56,8 @@ Explore the retrieval pipeline step by step in [docs/notebooks/krakozhia_ai_memo
 
 When `KRAKOZHIA_TEMPORAL_ADDRESS` and `KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true` are set on `krakozhia serve`, the server runs the pure-Go `krakozhia-review-workflow` worker in-process using direct service callbacks. Single-reviewer pods then run `krakozhia review worker --workflow-worker=false --reviewers agy` or `krakozhia review worker --workflow-worker=false --reviewers codex` to poll only their assigned activity queue, and can dial an optional internal plaintext gRPC listener (`KRAKOZHIA_GRPC_INTERNAL_LISTEN=:9091`, exposed only on a ClusterIP Service). On `SIGTERM`, activity workers stop polling new tasks immediately and drain in-flight CLI turns for up to 30 minutes while keeping explicit Temporal cancellations immediate.
 
+Database-backed multi-file review skills are stored in PostgreSQL (`review_skills` and `review_skill_files`). Use `krakozhia skills sync` to validate `SKILL.md` frontmatter, upload skill directories with optional per-skill `overlay_md`, and scope skills by project and language. `ReviewService.GetReviewAuditContext` returns only enabled skills that match the review project and detected languages (or general and language-agnostic skills). Audit workers cache those skills on disk by SHA-256 content hash, release stale hash directories only after active workspaces close, and give database skills precedence over local host skills.
+
 ## Interfaces
 
 | Endpoint | Auth | Purpose |
@@ -153,6 +155,7 @@ cargo test --manifest-path desktop/Cargo.toml
 | `krakozhia instructions <push\|pull\|get> [options]` | Upload, pull to `~/.gemini/AGENTS.md`, or print versioned global instructions |
 | `krakozhia learnings <list\|save\|approve\|reject\|project\|languages\|hook\|delete> [options]` | List, save, approve, reject, assign project or languages, inject SessionStart/PreInvocation learnings and curated reading resources, or delete collaboration learnings |
 | `krakozhia resources <list\|get\|save\|delete> [options]` | List, show, save, or delete curated reading resources scoped by project, languages, and topics |
+| `krakozhia skills <sync\|list\|show\|delete> [options]` | Validate and sync multi-file review skills to PostgreSQL with per-skill overlays and scope metadata, or list, inspect, and delete stored skills |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
 | `krakozhia review <push\|list\|watch\|audit\|worker\|delete> [options]` | Push pre-push code snapshots, list reviews, wait for live gRPC events, trigger AI audits, run the Temporal reviewer worker (`--workflow-worker=false` for activity-only pods), or delete a review |
 | `krakozhia tutorial <push\|list\|watch\|delete\|worker> [options]` | Push commit tutorials, list or delete tutorials, wait for live tutorial gRPC events, or run the local tutorial worker |

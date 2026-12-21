@@ -47,7 +47,92 @@ func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, rev
 		GlobalInstructions: globalInstructionsFromProto(resp.GetGlobalInstructions()),
 		Learnings:          learnings,
 		PriorAudit:         reviewAuditDetailFromProto(resp.GetPriorAudit()),
+		ReviewSkills:       reviewSkillsFromProto(resp.GetReviewSkills()),
 	}, nil
+}
+
+// ListReviewSkills lists database-backed review skills matching filter.
+func (c *Client) ListReviewSkills(ctx context.Context, filter store.ReviewSkillFilter) ([]store.ReviewSkill, error) {
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.ListReviewSkills(callCtx, &pb.ListReviewSkillsRequest{
+		Project:                 filter.Project,
+		IncludeGeneral:          filter.IncludeGeneral,
+		Languages:               filter.Languages,
+		IncludeLanguageAgnostic: filter.IncludeLanguageAgnostic,
+		LanguageAgnosticOnly:    filter.LanguageAgnosticOnly,
+		IncludeDisabled:         filter.IncludeDisabled,
+	})
+	if err != nil {
+		return nil, wrapGRPCError(callCtx, err)
+	}
+	return reviewSkillsFromProto(resp.GetSkills()), nil
+}
+
+// GetReviewSkill fetches one database-backed review skill and all of its file payloads.
+func (c *Client) GetReviewSkill(ctx context.Context, name string) (store.ReviewSkillDetail, error) {
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		return store.ReviewSkillDetail{}, invalidArgError("skill name is required")
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.GetReviewSkill(callCtx, &pb.GetReviewSkillRequest{Name: cleanName})
+	if err != nil {
+		return store.ReviewSkillDetail{}, wrapGRPCError(callCtx, err)
+	}
+	sk := reviewSkillFromProto(resp.GetSkill())
+	files := make([]store.ReviewSkillFile, 0, len(resp.GetFiles()))
+	for _, f := range resp.GetFiles() {
+		if f == nil {
+			continue
+		}
+		files = append(files, reviewSkillFileFromProto(sk.Name, f))
+	}
+	return store.ReviewSkillDetail{Skill: sk, Files: files}, nil
+}
+
+// UpsertReviewSkill creates or updates a database-backed review skill and returns its stored metadata.
+func (c *Client) UpsertReviewSkill(ctx context.Context, in *store.UpsertReviewSkillInput) (store.ReviewSkill, error) {
+	if in == nil {
+		return store.ReviewSkill{}, invalidArgError("review skill input is required")
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	pbReq := &pb.UpsertReviewSkillRequest{
+		Name:      in.Name,
+		Project:   in.Project,
+		OverlayMd: in.OverlayMD,
+		Enabled:   in.Enabled,
+		Files:     reviewSkillFileInputsToProto(in.Files),
+	}
+	if in.Languages != nil {
+		pbReq.Languages = &pb.ReviewSkillLanguages{Values: *in.Languages}
+	}
+	resp, err := c.reviews.UpsertReviewSkill(callCtx, pbReq)
+	if err != nil {
+		return store.ReviewSkill{}, wrapGRPCError(callCtx, err)
+	}
+	return reviewSkillFromProto(resp.GetSkill()), nil
+}
+
+// DeleteReviewSkill deletes one database-backed review skill.
+func (c *Client) DeleteReviewSkill(ctx context.Context, name string) (bool, error) {
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		return false, invalidArgError("skill name is required")
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.DeleteReviewSkill(callCtx, &pb.DeleteReviewSkillRequest{Name: cleanName})
+	if err != nil {
+		return false, wrapGRPCError(callCtx, err)
+	}
+	return resp.GetDeleted(), nil
 }
 
 // StartReviewAudit starts a multi-agent audit workflow on a review revision.

@@ -47,6 +47,10 @@ const (
 	ReviewService_SetReviewFindingDecision_FullMethodName   = "/krakozhia.v1.ReviewService/SetReviewFindingDecision"
 	ReviewService_StageConfirmedFindings_FullMethodName     = "/krakozhia.v1.ReviewService/StageConfirmedFindings"
 	ReviewService_SubmitReviewFixPlan_FullMethodName        = "/krakozhia.v1.ReviewService/SubmitReviewFixPlan"
+	ReviewService_ListReviewSkills_FullMethodName           = "/krakozhia.v1.ReviewService/ListReviewSkills"
+	ReviewService_GetReviewSkill_FullMethodName             = "/krakozhia.v1.ReviewService/GetReviewSkill"
+	ReviewService_UpsertReviewSkill_FullMethodName          = "/krakozhia.v1.ReviewService/UpsertReviewSkill"
+	ReviewService_DeleteReviewSkill_FullMethodName          = "/krakozhia.v1.ReviewService/DeleteReviewSkill"
 	ReviewService_WatchReviewEvents_FullMethodName          = "/krakozhia.v1.ReviewService/WatchReviewEvents"
 )
 
@@ -82,6 +86,10 @@ type ReviewServiceClient interface {
 	SetReviewFindingDecision(ctx context.Context, in *SetReviewFindingDecisionRequest, opts ...grpc.CallOption) (*SetReviewFindingDecisionResponse, error)
 	StageConfirmedFindings(ctx context.Context, in *StageConfirmedFindingsRequest, opts ...grpc.CallOption) (*StageConfirmedFindingsResponse, error)
 	SubmitReviewFixPlan(ctx context.Context, in *SubmitReviewFixPlanRequest, opts ...grpc.CallOption) (*SubmitReviewFixPlanResponse, error)
+	ListReviewSkills(ctx context.Context, in *ListReviewSkillsRequest, opts ...grpc.CallOption) (*ListReviewSkillsResponse, error)
+	GetReviewSkill(ctx context.Context, in *GetReviewSkillRequest, opts ...grpc.CallOption) (*GetReviewSkillResponse, error)
+	UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillRequest, opts ...grpc.CallOption) (*UpsertReviewSkillResponse, error)
+	DeleteReviewSkill(ctx context.Context, in *DeleteReviewSkillRequest, opts ...grpc.CallOption) (*DeleteReviewSkillResponse, error)
 	WatchReviewEvents(ctx context.Context, in *WatchReviewEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WatchReviewEventsResponse], error)
 }
 
@@ -373,6 +381,46 @@ func (c *reviewServiceClient) SubmitReviewFixPlan(ctx context.Context, in *Submi
 	return out, nil
 }
 
+func (c *reviewServiceClient) ListReviewSkills(ctx context.Context, in *ListReviewSkillsRequest, opts ...grpc.CallOption) (*ListReviewSkillsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListReviewSkillsResponse)
+	err := c.cc.Invoke(ctx, ReviewService_ListReviewSkills_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *reviewServiceClient) GetReviewSkill(ctx context.Context, in *GetReviewSkillRequest, opts ...grpc.CallOption) (*GetReviewSkillResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetReviewSkillResponse)
+	err := c.cc.Invoke(ctx, ReviewService_GetReviewSkill_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *reviewServiceClient) UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillRequest, opts ...grpc.CallOption) (*UpsertReviewSkillResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UpsertReviewSkillResponse)
+	err := c.cc.Invoke(ctx, ReviewService_UpsertReviewSkill_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *reviewServiceClient) DeleteReviewSkill(ctx context.Context, in *DeleteReviewSkillRequest, opts ...grpc.CallOption) (*DeleteReviewSkillResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteReviewSkillResponse)
+	err := c.cc.Invoke(ctx, ReviewService_DeleteReviewSkill_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *reviewServiceClient) WatchReviewEvents(ctx context.Context, in *WatchReviewEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WatchReviewEventsResponse], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	stream, err := c.cc.NewStream(ctx, &ReviewService_ServiceDesc.Streams[0], ReviewService_WatchReviewEvents_FullMethodName, cOpts...)
@@ -424,6 +472,10 @@ type ReviewServiceServer interface {
 	SetReviewFindingDecision(context.Context, *SetReviewFindingDecisionRequest) (*SetReviewFindingDecisionResponse, error)
 	StageConfirmedFindings(context.Context, *StageConfirmedFindingsRequest) (*StageConfirmedFindingsResponse, error)
 	SubmitReviewFixPlan(context.Context, *SubmitReviewFixPlanRequest) (*SubmitReviewFixPlanResponse, error)
+	ListReviewSkills(context.Context, *ListReviewSkillsRequest) (*ListReviewSkillsResponse, error)
+	GetReviewSkill(context.Context, *GetReviewSkillRequest) (*GetReviewSkillResponse, error)
+	UpsertReviewSkill(context.Context, *UpsertReviewSkillRequest) (*UpsertReviewSkillResponse, error)
+	DeleteReviewSkill(context.Context, *DeleteReviewSkillRequest) (*DeleteReviewSkillResponse, error)
 	WatchReviewEvents(*WatchReviewEventsRequest, grpc.ServerStreamingServer[WatchReviewEventsResponse]) error
 	mustEmbedUnimplementedReviewServiceServer()
 }
@@ -518,6 +570,18 @@ func (UnimplementedReviewServiceServer) StageConfirmedFindings(context.Context, 
 }
 func (UnimplementedReviewServiceServer) SubmitReviewFixPlan(context.Context, *SubmitReviewFixPlanRequest) (*SubmitReviewFixPlanResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SubmitReviewFixPlan not implemented")
+}
+func (UnimplementedReviewServiceServer) ListReviewSkills(context.Context, *ListReviewSkillsRequest) (*ListReviewSkillsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListReviewSkills not implemented")
+}
+func (UnimplementedReviewServiceServer) GetReviewSkill(context.Context, *GetReviewSkillRequest) (*GetReviewSkillResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetReviewSkill not implemented")
+}
+func (UnimplementedReviewServiceServer) UpsertReviewSkill(context.Context, *UpsertReviewSkillRequest) (*UpsertReviewSkillResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpsertReviewSkill not implemented")
+}
+func (UnimplementedReviewServiceServer) DeleteReviewSkill(context.Context, *DeleteReviewSkillRequest) (*DeleteReviewSkillResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteReviewSkill not implemented")
 }
 func (UnimplementedReviewServiceServer) WatchReviewEvents(*WatchReviewEventsRequest, grpc.ServerStreamingServer[WatchReviewEventsResponse]) error {
 	return status.Error(codes.Unimplemented, "method WatchReviewEvents not implemented")
@@ -1047,6 +1111,78 @@ func _ReviewService_SubmitReviewFixPlan_Handler(srv interface{}, ctx context.Con
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ReviewService_ListReviewSkills_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListReviewSkillsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReviewServiceServer).ListReviewSkills(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReviewService_ListReviewSkills_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReviewServiceServer).ListReviewSkills(ctx, req.(*ListReviewSkillsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ReviewService_GetReviewSkill_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetReviewSkillRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReviewServiceServer).GetReviewSkill(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReviewService_GetReviewSkill_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReviewServiceServer).GetReviewSkill(ctx, req.(*GetReviewSkillRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ReviewService_UpsertReviewSkill_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpsertReviewSkillRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReviewServiceServer).UpsertReviewSkill(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReviewService_UpsertReviewSkill_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReviewServiceServer).UpsertReviewSkill(ctx, req.(*UpsertReviewSkillRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ReviewService_DeleteReviewSkill_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteReviewSkillRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReviewServiceServer).DeleteReviewSkill(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReviewService_DeleteReviewSkill_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReviewServiceServer).DeleteReviewSkill(ctx, req.(*DeleteReviewSkillRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ReviewService_WatchReviewEvents_Handler(srv interface{}, stream grpc.ServerStream) error {
 	m := new(WatchReviewEventsRequest)
 	if err := stream.RecvMsg(m); err != nil {
@@ -1176,6 +1312,22 @@ var ReviewService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SubmitReviewFixPlan",
 			Handler:    _ReviewService_SubmitReviewFixPlan_Handler,
+		},
+		{
+			MethodName: "ListReviewSkills",
+			Handler:    _ReviewService_ListReviewSkills_Handler,
+		},
+		{
+			MethodName: "GetReviewSkill",
+			Handler:    _ReviewService_GetReviewSkill_Handler,
+		},
+		{
+			MethodName: "UpsertReviewSkill",
+			Handler:    _ReviewService_UpsertReviewSkill_Handler,
+		},
+		{
+			MethodName: "DeleteReviewSkill",
+			Handler:    _ReviewService_DeleteReviewSkill_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

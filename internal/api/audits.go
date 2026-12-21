@@ -60,6 +60,7 @@ type ReviewAuditContextResponse struct {
 	GlobalInstructions *store.GlobalInstructions `json:"global_instructions,omitzero"`
 	Learnings          []store.Learning          `json:"learnings"`
 	PriorAudit         *store.ReviewAuditDetail  `json:"prior_audit,omitzero"`
+	ReviewSkills       []store.ReviewSkill       `json:"review_skills"`
 }
 
 // ReviewAuditDetailResponse wraps a stored audit detail with an optional Temporal Web UI link.

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -927,4 +928,175 @@ func TestReviewServiceIntegration(t *testing.T) {
 			break
 		}
 	}
+}
+
+func TestReviewSkillsGRPCAuthAndRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	t.Run("auth_and_store_unavailable", func(t *testing.T) {
+		t.Parallel()
+		env := newGRPCTestEnv(t, server.Config{}, testGRPCToken)
+		if _, err := env.reviews.ListReviewSkills(t.Context(), &pb.ListReviewSkillsRequest{}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("unauthenticated ListReviewSkills code = %s (%v), want Unauthenticated", status.Code(err), err)
+		}
+		ctx := authedCtx(t.Context(), testGRPCToken)
+		if _, err := env.reviews.ListReviewSkills(ctx, &pb.ListReviewSkillsRequest{}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("storeless ListReviewSkills code = %s (%v), want Unavailable", status.Code(err), err)
+		}
+		if _, err := env.reviews.GetReviewSkill(ctx, &pb.GetReviewSkillRequest{Name: "rust-review"}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("storeless GetReviewSkill code = %s (%v), want Unavailable", status.Code(err), err)
+		}
+		if _, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{Name: "rust-review"}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("storeless UpsertReviewSkill code = %s (%v), want Unavailable", status.Code(err), err)
+		}
+		if _, err := env.reviews.DeleteReviewSkill(ctx, &pb.DeleteReviewSkillRequest{Name: "rust-review"}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("storeless DeleteReviewSkill code = %s (%v), want Unavailable", status.Code(err), err)
+		}
+	})
+
+	t.Run("round_trip_and_audit_context_scoping", func(t *testing.T) {
+		t.Parallel()
+		st := openGRPCTestStore(t)
+		env := newGRPCTestEnv(t, server.Config{Store: st}, testGRPCToken)
+		ctx := authedCtx(t.Context(), testGRPCToken)
+
+		if _, err := env.reviews.GetReviewSkill(ctx, &pb.GetReviewSkillRequest{Name: "missing-skill"}); status.Code(err) != codes.NotFound {
+			t.Fatalf("missing GetReviewSkill code = %s (%v), want NotFound", status.Code(err), err)
+		}
+		if _, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
+			Name:  "bad-skill",
+			Files: []*pb.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("no frontmatter")}},
+		}); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("invalid UpsertReviewSkill code = %s (%v), want InvalidArgument", status.Code(err), err)
+		}
+
+		skillMD := []byte("---\nname: go-audit\ndescription: \"Audit Go code.\"\n---\n# Go\n")
+		runSH := []byte("#!/bin/sh\n")
+		upserted, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
+			Name:      "go-audit",
+			Project:   new("krakozhia"),
+			Languages: &pb.ReviewSkillLanguages{Values: []string{"go"}},
+			OverlayMd: new("Check error wrapping."),
+			Files: []*pb.ReviewSkillFileInput{
+				{RelPath: "SKILL.md", Content: skillMD},
+				{RelPath: "scripts/__init__.py", Content: nil},
+				{RelPath: "scripts/run.sh", Content: runSH, Executable: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("UpsertReviewSkill: %v", err)
+		}
+		sk := upserted.GetSkill()
+		if sk.GetFileCount() != 3 || sk.GetOverlayMd() != "Check error wrapping." || !sk.GetEnabled() {
+			t.Fatalf("unexpected upserted skill: %+v", sk)
+		}
+
+		// Save a non-matching Rust skill to verify GetReviewAuditContext language scoping.
+		if _, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
+			Name:      "rust-only",
+			Languages: &pb.ReviewSkillLanguages{Values: []string{"rust"}},
+			Files:     []*pb.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: rust-only\ndescription: \"Rust only.\"\n---\n")}},
+		}); err != nil {
+			t.Fatalf("UpsertReviewSkill(rust-only): %v", err)
+		}
+
+		got, err := env.reviews.GetReviewSkill(ctx, &pb.GetReviewSkillRequest{Name: "go-audit"})
+		if err != nil {
+			t.Fatalf("GetReviewSkill: %v", err)
+		}
+		files := got.GetFiles()
+		if len(files) != 3 {
+			t.Fatalf("GetReviewSkill file count = %d, want 3: %+v", len(files), files)
+		}
+		wantOrder := []string{"SKILL.md", "scripts/__init__.py", "scripts/run.sh"}
+		for i, wantPath := range wantOrder {
+			if files[i].GetRelPath() != wantPath {
+				t.Fatalf("GetReviewSkill files[%d].RelPath = %q, want COLLATE C %q (full: %+v)", i, files[i].GetRelPath(), wantPath, files)
+			}
+		}
+		if len(files[1].GetContent()) != 0 {
+			t.Fatalf("expected 0-byte __init__.py content, got %q", files[1].GetContent())
+		}
+		if !files[2].GetExecutable() {
+			t.Fatalf("expected scripts/run.sh executable=true, got %+v", files[2])
+		}
+
+		listResp, err := env.reviews.ListReviewSkills(ctx, &pb.ListReviewSkillsRequest{
+			Project:   "krakozhia",
+			Languages: []string{"go"},
+		})
+		if err != nil {
+			t.Fatalf("ListReviewSkills: %v", err)
+		}
+		if len(listResp.GetSkills()) != 1 {
+			t.Fatalf("ListReviewSkills count = %d, want 1: %+v", len(listResp.GetSkills()), listResp.GetSkills())
+		}
+		listed := listResp.GetSkills()[0]
+		wantTotal := int64(len(skillMD) + len(runSH))
+		if listed.GetName() != "go-audit" || listed.GetDescription() != "Audit Go code." ||
+			listed.GetProject() != "krakozhia" || strings.Join(listed.GetLanguages(), ",") != "go" ||
+			listed.GetOverlayMd() != "Check error wrapping." || listed.GetContentHash() != sk.GetContentHash() ||
+			!listed.GetEnabled() || listed.GetFileCount() != 3 || listed.GetTotalBytes() != wantTotal {
+			t.Fatalf("unexpected ListReviewSkills item: %+v", listed)
+		}
+
+		created, err := env.reviews.CreateReview(ctx, &pb.CreateReviewRequest{
+			Project: "krakozhia",
+			Title:   "Skill context test",
+			Branch:  "feat/skills",
+			BaseRef: "main",
+			Files: []*pb.ReviewFileInput{
+				{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "go", AfterContent: "package main\n"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateReview: %v", err)
+		}
+		auditCtx, err := env.reviews.GetReviewAuditContext(ctx, &pb.GetReviewAuditContextRequest{ReviewId: created.GetReviewId()})
+		if err != nil {
+			t.Fatalf("GetReviewAuditContext: %v", err)
+		}
+		if len(auditCtx.GetReviewSkills()) != 1 || auditCtx.GetReviewSkills()[0].GetName() != "go-audit" {
+			t.Fatalf("unexpected scoped review_skills in audit context: %+v", auditCtx.GetReviewSkills())
+		}
+
+		// Omitted optional fields preserve project, languages, overlay_md, and enabled.
+		preserved, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
+			Name:  "go-audit",
+			Files: []*pb.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: skillMD}},
+		})
+		if err != nil {
+			t.Fatalf("UpsertReviewSkill(preserve): %v", err)
+		}
+		if preserved.GetSkill().GetProject() != "krakozhia" || strings.Join(preserved.GetSkill().GetLanguages(), ",") != "go" ||
+			preserved.GetSkill().GetOverlayMd() != "Check error wrapping." || !preserved.GetSkill().GetEnabled() {
+			t.Fatalf("omitted optional fields did not preserve metadata: %+v", preserved.GetSkill())
+		}
+
+		// Explicit empty optional fields clear project, languages, overlay_md, and disable skill.
+		cleared, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
+			Name:      "go-audit",
+			Project:   new(""),
+			Languages: &pb.ReviewSkillLanguages{},
+			OverlayMd: new(""),
+			Enabled:   new(false),
+			Files:     []*pb.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: skillMD}},
+		})
+		if err != nil {
+			t.Fatalf("UpsertReviewSkill(clear): %v", err)
+		}
+		if cleared.GetSkill().GetProject() != "" || len(cleared.GetSkill().GetLanguages()) != 0 ||
+			cleared.GetSkill().GetOverlayMd() != "" || cleared.GetSkill().GetEnabled() {
+			t.Fatalf("explicit empty optional fields did not clear metadata: %+v", cleared.GetSkill())
+		}
+
+		delResp, err := env.reviews.DeleteReviewSkill(ctx, &pb.DeleteReviewSkillRequest{Name: "go-audit"})
+		if err != nil || !delResp.GetDeleted() {
+			t.Fatalf("DeleteReviewSkill = (%+v, %v), want deleted=true", delResp, err)
+		}
+		delAgain, err := env.reviews.DeleteReviewSkill(ctx, &pb.DeleteReviewSkillRequest{Name: "go-audit"})
+		if err != nil || delAgain.GetDeleted() {
+			t.Fatalf("DeleteReviewSkill(missing) = (%+v, %v), want deleted=false", delAgain, err)
+		}
+	})
 }
