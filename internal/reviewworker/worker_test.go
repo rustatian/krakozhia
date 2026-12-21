@@ -1375,14 +1375,14 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 	if err := val.Get(&finRes); err != nil {
 		t.Fatalf("decode FinalizeAuditResult: %v", err)
 	}
-	if finRes.CompletedSessions[reviewwf.ReviewerAgy] != "agy-s1" {
-		t.Fatalf("agy completed session = %q, want agy-s1", finRes.CompletedSessions[reviewwf.ReviewerAgy])
+	if finRes.CompletedNodeSessions[store.ReviewerAgy] != "agy-s1" {
+		t.Fatalf("agy completed session = %q, want agy-s1", finRes.CompletedNodeSessions[store.ReviewerAgy])
 	}
-	if sid, ok := finRes.CompletedSessions[reviewwf.Reviewer("claude")]; !ok || sid != "" {
+	if sid, ok := finRes.CompletedNodeSessions["claude"]; !ok || sid != "" {
 		t.Fatalf("expected completed reviewer claude with empty session key, got ok=%v sid=%q", ok, sid)
 	}
-	if _, ok := finRes.CompletedSessions[reviewwf.ReviewerCodex]; ok {
-		t.Fatalf("did not expect failed reviewer codex in CompletedSessions: %+v", finRes.CompletedSessions)
+	if _, ok := finRes.CompletedNodeSessions[store.ReviewerCodex]; ok {
+		t.Fatalf("did not expect failed reviewer codex in CompletedNodeSessions: %+v", finRes.CompletedNodeSessions)
 	}
 
 	if _, err := env.ExecuteActivity(reviewwf.ActivityFailFollowup, reviewwf.FailFollowupInput{

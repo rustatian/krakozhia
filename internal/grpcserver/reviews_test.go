@@ -51,15 +51,11 @@ func (s *stubAuditWorkflow) RequestFollowup(_ context.Context, _, _ string, req 
 	return nil
 }
 
-func (s *stubAuditWorkflow) RequestRetryReviewer(_ context.Context, _, _ string, reviewer reviewwf.Reviewer) error {
+func (s *stubAuditWorkflow) RequestRetryNode(_ context.Context, _, _, _ string, reviewer reviewwf.Reviewer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.retried = append(s.retried, reviewer)
 	return nil
-}
-
-func (s *stubAuditWorkflow) RequestRetryNode(ctx context.Context, _, _, _ string, reviewer reviewwf.Reviewer) error {
-	return s.RequestRetryReviewer(ctx, "", "", reviewer)
 }
 
 func (s *stubAuditWorkflow) SignalComplete(_ context.Context, workflowID, _, _ string) error {

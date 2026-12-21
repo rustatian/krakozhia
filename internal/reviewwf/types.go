@@ -85,8 +85,10 @@ const (
 	DefaultAuditIdleTimeout        = 7 * 24 * time.Hour
 	DefaultReviewerRunTimeout      = 30 * time.Minute
 	DefaultReviewerHeartbeat       = 45 * time.Second
-	DefaultPlannerRunTimeout       = 5 * time.Minute
-	DefaultSynthesizerRunTimeout   = 5 * time.Minute
+	DefaultPlannerRunTimeout        = 5 * time.Minute
+	DefaultPlannerScheduleTimeout   = 12 * time.Minute
+	DefaultSynthesizerRunTimeout    = 5 * time.Minute
+	DefaultSynthesizerScheduleTimeout = 12 * time.Minute
 	DefaultFollowupRunTimeout      = 15 * time.Minute
 	DefaultFollowupScheduleTimeout = 45 * time.Minute
 	DefaultGateScheduleTimeout     = 2 * time.Minute
@@ -124,13 +126,11 @@ type ReviewAuditInput struct {
 	ReviewerQueuePrefix string              `json:"reviewer_queue_prefix,omitempty"`
 	IdleTimeout         time.Duration       `json:"idle_timeout,omitzero"`
 	// Continued indicates a Continue-As-New handoff that skips Pass 1 fan-out and resumes the interactive loop.
-	Continued        bool                        `json:"continued,omitzero"`
-	ReviewerStatus   map[Reviewer]ReviewerStatus `json:"reviewer_status,omitempty"`
-	FailedErrors     map[Reviewer]string         `json:"failed_errors,omitempty"`
-	NodeSpecs        []NodeSpec                  `json:"node_specs,omitempty"`
-	NodeSessions     map[string]string           `json:"node_sessions,omitempty"`
-	NodeStatus       map[string]ReviewerStatus   `json:"node_status,omitempty"`
-	NodeFailedErrors map[string]string           `json:"node_failed_errors,omitempty"`
+	Continued        bool                      `json:"continued,omitzero"`
+	NodeSpecs        []NodeSpec                `json:"node_specs,omitempty"`
+	NodeSessions     map[string]string         `json:"node_sessions,omitempty"`
+	NodeStatus       map[string]ReviewerStatus `json:"node_status,omitempty"`
+	NodeFailedErrors map[string]string         `json:"node_failed_errors,omitempty"`
 }
 
 // PlanAuditGateInput invokes Stage 0 deterministic diff gating on the workflow worker.
@@ -294,8 +294,7 @@ type FinalizeAuditInput struct {
 // FinalizeAuditResult returns reconciled completed reviewer sessions from Krakozhia so workflow
 // state stays aligned if a reviewer committed results before a Temporal activity timeout.
 type FinalizeAuditResult struct {
-	CompletedSessions     map[Reviewer]string `json:"completed_sessions,omitempty"`
-	CompletedNodeSessions map[string]string   `json:"completed_node_sessions,omitempty"`
+	CompletedNodeSessions map[string]string `json:"completed_node_sessions,omitempty"`
 }
 
 // FailFollowupInput records a terminal human follow-up activity failure in Krakozhia.
@@ -324,14 +323,12 @@ type ReviewerHeartbeat struct {
 
 // AuditWorkflowState is returned by the read-only get_state Query and on workflow completion.
 type AuditWorkflowState struct {
-	AuditID          string                      `json:"audit_id"`
-	ReviewID         string                      `json:"review_id"`
-	Revision         int                         `json:"revision"`
-	Phase            WorkflowPhase               `json:"phase"`
-	Sessions         map[Reviewer]string         `json:"sessions"`
-	ReviewerStatus   map[Reviewer]ReviewerStatus `json:"reviewer_status"`
-	NodeSessions     map[string]string           `json:"node_sessions,omitempty"`
-	NodeStatus       map[string]ReviewerStatus   `json:"node_status,omitempty"`
-	PendingFollowups int                         `json:"pending_followups,omitzero"`
-	CompletedReason  string                      `json:"completed_reason,omitempty"`
+	AuditID          string                    `json:"audit_id"`
+	ReviewID         string                    `json:"review_id"`
+	Revision         int                       `json:"revision"`
+	Phase            WorkflowPhase             `json:"phase"`
+	NodeSessions     map[string]string         `json:"node_sessions,omitempty"`
+	NodeStatus       map[string]ReviewerStatus `json:"node_status,omitempty"`
+	PendingFollowups int                       `json:"pending_followups,omitzero"`
+	CompletedReason  string                    `json:"completed_reason,omitempty"`
 }

@@ -1097,27 +1097,26 @@ func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.Fina
 	if err != nil {
 		return reviewwf.FinalizeAuditResult{}, classifyAPIError(ctx, err)
 	}
-	var (
-		completedSessions     map[reviewwf.Reviewer]string
-		completedNodeSessions map[string]string
-	)
+	var completedNodeSessions map[string]string
 	for i := range runs {
 		run := &runs[i]
 		if run.Status != store.AuditRunStatusCompleted {
 			continue
 		}
-		if completedSessions == nil {
-			completedSessions = make(map[reviewwf.Reviewer]string, len(runs))
+		switch run.NodeKind {
+		case store.AuditNodeKindReviewer, store.AuditNodeKindSpecialist, "":
+		default:
+			continue
+		}
+		if completedNodeSessions == nil {
 			completedNodeSessions = make(map[string]string, len(runs))
 		}
 		sid := strings.TrimSpace(run.SessionID)
-		completedSessions[reviewwf.Reviewer(run.Reviewer)] = sid
 		if nk := cmp.Or(strings.TrimSpace(run.NodeKey), run.Reviewer); nk != "" {
 			completedNodeSessions[nk] = sid
 		}
 	}
 	return reviewwf.FinalizeAuditResult{
-		CompletedSessions:     completedSessions,
 		CompletedNodeSessions: completedNodeSessions,
 	}, nil
 }

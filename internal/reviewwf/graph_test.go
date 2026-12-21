@@ -3,13 +3,21 @@ package reviewwf
 import (
 	"context"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/worker"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 )
 
 func TestValidateAuditPlanAndDeterministicFallback(t *testing.T) {
@@ -570,7 +578,7 @@ func TestReviewAuditWorkflowSpecialistAndSynthesizerRetry(t *testing.T) {
 		synthAttempts++
 		attempt := synthAttempts
 		mu.Unlock()
-		if attempt == 1 {
+		if attempt <= 2 {
 			return SynthesizeAuditResult{}, temporal.NewNonRetryableApplicationError("synth boom", ErrTypeInvalidInput, nil)
 		}
 		return SynthesizeAuditResult{SessionID: "synth-ok", SummaryMD: "OK"}, nil
@@ -621,5 +629,430 @@ func TestReviewAuditWorkflowSpecialistAndSynthesizerRetry(t *testing.T) {
 	defer mu.Unlock()
 	if secAttempts != 2 || synthAttempts != 3 || !slices.Equal(retryModels, []string{ModelGeminiHeliumHigh, ModelGeminiHeliumHigh}) {
 		t.Fatalf("secAttempts=%d synthAttempts=%d retryModels=%v", secAttempts, synthAttempts, retryModels)
+	}
+}
+
+func TestTinyDiffPlanAndCodexOnlyWithFindingsAndTimeouts(t *testing.T) {
+	t.Parallel()
+
+	gate := &AuditGateResult{TinyDiff: true, NonDocFiles: 1, ChangedLines: 10}
+	plan := BuildDeterministicFallbackPlan(gate, "Tiny-diff fast path")
+	if plan.PlannerUsedFallback {
+		t.Fatalf("expected PlannerUsedFallback=false for tiny-diff fast path, got %+v", plan)
+	}
+	edges := BuildGraphEdges(false, true, false, nil, nil)
+	for _, e := range edges {
+		if e.ToNode == NodeKeySynthesizer {
+			t.Fatalf("codex-only edges must not route to synthesizer: %+v", edges)
+		}
+	}
+
+	r := &auditWorkflowRunner{queuePrefix: ReviewerTaskQueuePrefix}
+	if opts := r.plannerActivityOptions(); opts.ScheduleToCloseTimeout <= 0 {
+		t.Fatalf("planner ScheduleToCloseTimeout = %v, want > 0", opts.ScheduleToCloseTimeout)
+	}
+	if opts := r.synthesizerActivityOptions(); opts.ScheduleToCloseTimeout <= 0 {
+		t.Fatalf("synthesizer ScheduleToCloseTimeout = %v, want > 0", opts.ScheduleToCloseTimeout)
+	}
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	var (
+		mu         sync.Mutex
+		skipReason string
+		synthRan   bool
+	)
+	env.RegisterActivityWithOptions(func(_ context.Context, _ PlanAuditGateInput) (AuditGateResult, error) {
+		return AuditGateResult{NonDocFiles: 3, ChangedLines: 80, TouchedPaths: []string{"main.go"}}, nil
+	}, activity.RegisterOptions{Name: ActivityPlanAuditGate})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ ApplyAuditPlanInput) error { return nil }, activity.RegisterOptions{Name: ActivityApplyAuditPlan})
+	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
+		return ReviewerTaskResult{Reviewer: in.Reviewer, NodeKey: in.NodeKey, SessionID: "codex-s1"}, nil
+	}, activity.RegisterOptions{Name: ActivityRunReviewer})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ ValidateAnchorsInput) (AnchorValidationResult, error) {
+		return AnchorValidationResult{TotalFindings: 2, VerifiedCount: 2}, nil
+	}, activity.RegisterOptions{Name: ActivityValidateAnchors})
+	env.RegisterActivityWithOptions(func(_ context.Context, in SkipSynthesizerInput) error {
+		mu.Lock()
+		skipReason = in.Reason
+		mu.Unlock()
+		return nil
+	}, activity.RegisterOptions{Name: ActivitySkipSynthesizer})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ SynthesizeAuditTaskInput) (SynthesizeAuditResult, error) {
+		mu.Lock()
+		synthRan = true
+		mu.Unlock()
+		return SynthesizeAuditResult{}, nil
+	}, activity.RegisterOptions{Name: ActivitySynthesizeAudit})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
+		return FinalizeAuditResult{}, nil
+	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "done"})
+	}, time.Second)
+
+	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
+		AuditID:     "aud_cx_findings",
+		ReviewID:    "rev_cx_findings",
+		Revision:    1,
+		Mode:        AuditModeFull,
+		Reviewers:   []Reviewer{ReviewerCodex},
+		IdleTimeout: time.Hour,
+	})
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if synthRan || skipReason != "codex-only audit" {
+		t.Fatalf("synthRan=%v skipReason=%q, want false / codex-only audit", synthRan, skipReason)
+	}
+}
+
+func TestConcurrentNodeRetriesSerializeSynthesis(t *testing.T) {
+	t.Parallel()
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	var (
+		mu          sync.Mutex
+		attempts    = map[string]int{}
+		synthCalls  int
+		finalFailed []FailedReviewerError
+	)
+	env.RegisterActivityWithOptions(func(_ context.Context, _ PlanAuditGateInput) (AuditGateResult, error) {
+		return AuditGateResult{NonDocFiles: 4, ChangedLines: 100, TouchedPaths: []string{"main.go"}}, nil
+	}, activity.RegisterOptions{Name: ActivityPlanAuditGate})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ PlanAuditTaskInput) (PlanAuditTaskResult, error) {
+		return PlanAuditTaskResult{
+			Plan: AuditPlan{
+				Selected: []PlannedLens{
+					{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumHigh},
+					{Lens: LensStandardsSimplification, Model: ModelGeminiHeliumMedium},
+				},
+			},
+		}, nil
+	}, activity.RegisterOptions{Name: ActivityPlanAudit})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ ApplyAuditPlanInput) error { return nil }, activity.RegisterOptions{Name: ActivityApplyAuditPlan})
+	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
+		mu.Lock()
+		attempts[in.NodeKey]++
+		n := attempts[in.NodeKey]
+		mu.Unlock()
+		if n == 1 && strings.HasPrefix(in.NodeKey, "agy:") {
+			return ReviewerTaskResult{}, temporal.NewNonRetryableApplicationError("fail once", ErrTypeAuthExpired, nil)
+		}
+		return ReviewerTaskResult{Reviewer: in.Reviewer, NodeKey: in.NodeKey, SessionID: in.NodeKey + "-s"}, nil
+	}, activity.RegisterOptions{Name: ActivityRunReviewer})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ ValidateAnchorsInput) (AnchorValidationResult, error) {
+		return AnchorValidationResult{TotalFindings: 1, VerifiedCount: 1}, nil
+	}, activity.RegisterOptions{Name: ActivityValidateAnchors})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ SynthesizeAuditTaskInput) (SynthesizeAuditResult, error) {
+		mu.Lock()
+		synthCalls++
+		mu.Unlock()
+		return SynthesizeAuditResult{SessionID: "synth-s", SummaryMD: "OK"}, nil
+	}, activity.RegisterOptions{Name: ActivitySynthesizeAudit})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ ApplyAuditSynthesisInput) error { return nil }, activity.RegisterOptions{Name: ActivityApplyAuditSynthesis})
+	env.RegisterActivityWithOptions(func(_ context.Context, in FinalizeAuditInput) (FinalizeAuditResult, error) {
+		mu.Lock()
+		finalFailed = slices.Clone(in.FailedReviewers)
+		mu.Unlock()
+		return FinalizeAuditResult{}, nil
+	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
+
+	retrySec := &testUpdateCallbacks{}
+	retryStd := &testUpdateCallbacks{}
+	rejectCompleted := &testUpdateCallbacks{}
+	env.RegisterDelayedCallback(func() {
+		env.UpdateWorkflow(UpdateRetryReviewer, "retry-sec", retrySec, RetryReviewerRequest{NodeKey: "agy:correctness-security"})
+		env.UpdateWorkflow(UpdateRetryReviewer, "retry-std", retryStd, RetryReviewerRequest{NodeKey: "agy:standards-simplification"})
+		env.UpdateWorkflow(UpdateRetryReviewer, "retry-codex-done", rejectCompleted, RetryReviewerRequest{NodeKey: NodeKeyCodexFull})
+	}, time.Second)
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "done"})
+	}, 2*time.Second)
+
+	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
+		AuditID:     "aud_conc_retry",
+		ReviewID:    "rev_conc_retry",
+		Revision:    1,
+		Mode:        AuditModeFull,
+		IdleTimeout: time.Hour,
+	})
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if acc, rejErr, _, _ := rejectCompleted.snapshot(); acc || rejErr == nil {
+		t.Fatalf("expected completed node retry rejected, accepted=%v err=%v", acc, rejErr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if synthCalls != 2 {
+		t.Fatalf("synthCalls = %d, want 2 (1 initial + 1 serialized after both retries)", synthCalls)
+	}
+	if len(finalFailed) != 0 {
+		t.Fatalf("expected zero failed reviewers after concurrent retries, got %+v", finalFailed)
+	}
+}
+
+func TestReviewAuditWorkflowReplayStandardGraphSkippedSynthesizer(t *testing.T) {
+	t.Parallel()
+
+	dc := converter.GetDefaultDataConverter()
+	mustPayloads := func(vals ...any) *commonpb.Payloads {
+		p, err := dc.ToPayloads(vals...)
+		if err != nil {
+			t.Fatalf("ToPayloads: %v", err)
+		}
+		return p
+	}
+	wfQueue := &taskqueuepb.TaskQueue{Name: DefaultWorkflowTaskQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	agyQueue := &taskqueuepb.TaskQueue{Name: ReviewerTaskQueue(ReviewerTaskQueuePrefix, ReviewerAgy), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	codexQueue := &taskqueuepb.TaskQueue{Name: ReviewerTaskQueue(ReviewerTaskQueuePrefix, ReviewerCodex), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+
+	var events []*historypb.HistoryEvent
+	nextID := int64(1)
+	add := func(ev *historypb.HistoryEvent) int64 {
+		id := nextID
+		nextID++
+		ev.EventId = id
+		events = append(events, ev)
+		return id
+	}
+	addTask := func(commands func(wtcID int64)) {
+		sched := add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
+			Attributes: &historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes{
+				WorkflowTaskScheduledEventAttributes: &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: wfQueue},
+			},
+		})
+		start := add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,
+			Attributes: &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
+				WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{ScheduledEventId: sched},
+			},
+		})
+		comp := add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
+			Attributes: &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
+				WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: sched, StartedEventId: start},
+			},
+		})
+		commands(comp)
+	}
+	addActivityResult := func(actType string, q *taskqueuepb.TaskQueue, wtCompletedID int64, input any, result any) {
+		schedID := nextID
+		sched := add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+			Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+				ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
+					ActivityId:                   strconv.FormatInt(schedID, 10),
+					ActivityType:                 &commonpb.ActivityType{Name: actType},
+					TaskQueue:                    q,
+					Input:                        mustPayloads(input),
+					WorkflowTaskCompletedEventId: wtCompletedID,
+				},
+			},
+		})
+		start := add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
+			Attributes: &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{
+				ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: sched},
+			},
+		})
+		add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+			Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
+				ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{
+					ScheduledEventId: sched,
+					StartedEventId:   start,
+					Result:           mustPayloads(result),
+				},
+			},
+		})
+	}
+	scheduleActivity := func(actType string, q *taskqueuepb.TaskQueue, wtCompletedID int64, input any) int64 {
+		schedID := nextID
+		return add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+			Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+				ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
+					ActivityId:                   strconv.FormatInt(schedID, 10),
+					ActivityType:                 &commonpb.ActivityType{Name: actType},
+					TaskQueue:                    q,
+					Input:                        mustPayloads(input),
+					WorkflowTaskCompletedEventId: wtCompletedID,
+				},
+			},
+		})
+	}
+	completeActivity := func(sched int64, result any) {
+		start := add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
+			Attributes: &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{
+				ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: sched},
+			},
+		})
+		add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+			Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
+				ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{
+					ScheduledEventId: sched,
+					StartedEventId:   start,
+					Result:           mustPayloads(result),
+				},
+			},
+		})
+	}
+
+	in := ReviewAuditInput{
+		AuditID:     "aud_replay_graph",
+		ReviewID:    "rev_replay_graph",
+		Revision:    1,
+		Mode:        AuditModeFull,
+		IdleTimeout: time.Hour,
+	}
+	gateRes := AuditGateResult{NonDocFiles: 4, ChangedLines: 100, TouchedPaths: []string{"main.go"}}
+	planRes := PlanAuditTaskResult{
+		SessionID: "planner-1",
+		Plan: AuditPlan{
+			Selected: []PlannedLens{{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumHigh}},
+		},
+	}
+
+	add(&historypb.HistoryEvent{
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
+			WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
+				WorkflowType: &commonpb.WorkflowType{Name: "ReviewAuditWorkflow"},
+				TaskQueue:    wfQueue,
+				Input:        mustPayloads(in),
+			},
+		},
+	})
+	addTask(func(wtc int64) {
+		addActivityResult(ActivityPlanAuditGate, wfQueue, wtc, PlanAuditGateInput{ReviewID: in.ReviewID, AuditID: in.AuditID, Revision: 1, Mode: AuditModeFull}, gateRes)
+	})
+	addTask(func(wtc int64) {
+		codexSched := scheduleActivity(ActivityRunReviewer, codexQueue, wtc, ReviewerTaskInput{AuditID: in.AuditID, ReviewID: in.ReviewID, Revision: 1, Mode: AuditModeFull, Reviewer: ReviewerCodex, NodeKey: NodeKeyCodexFull})
+		planSched := scheduleActivity(ActivityPlanAudit, agyQueue, wtc, PlanAuditTaskInput{ReviewID: in.ReviewID, AuditID: in.AuditID, Revision: 1, Mode: AuditModeFull, Model: ModelGeminiNeonHigh, ReasoningEffort: EffortHigh, Gate: gateRes})
+		completeActivity(codexSched, ReviewerTaskResult{Reviewer: ReviewerCodex, NodeKey: NodeKeyCodexFull, SessionID: "cx-1"})
+		completeActivity(planSched, planRes)
+	})
+	addTask(func(wtc int64) {
+		addActivityResult(ActivityApplyAuditPlan, wfQueue, wtc, ApplyAuditPlanInput{}, struct{}{})
+	})
+	addTask(func(wtc int64) {
+		addActivityResult(ActivityRunReviewer, agyQueue, wtc, ReviewerTaskInput{}, ReviewerTaskResult{Reviewer: ReviewerAgy, NodeKey: "agy:correctness-security", SessionID: "sec-1"})
+	})
+	addTask(func(wtc int64) {
+		addActivityResult(ActivityValidateAnchors, wfQueue, wtc, ValidateAnchorsInput{}, AnchorValidationResult{TotalFindings: 0})
+	})
+	addTask(func(wtc int64) {
+		addActivityResult(ActivitySkipSynthesizer, wfQueue, wtc, SkipSynthesizerInput{}, struct{}{})
+	})
+	addTask(func(wtc int64) {
+		addActivityResult(ActivityFinalizeAudit, wfQueue, wtc, FinalizeAuditInput{}, FinalizeAuditResult{})
+	})
+	var timerID string
+	addTask(func(wtc int64) {
+		timerID = strconv.FormatInt(nextID, 10)
+		add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_TIMER_STARTED,
+			Attributes: &historypb.HistoryEvent_TimerStartedEventAttributes{
+				TimerStartedEventAttributes: &historypb.TimerStartedEventAttributes{
+					TimerId:                      timerID,
+					WorkflowTaskCompletedEventId: wtc,
+				},
+			},
+		})
+	})
+	add(&historypb.HistoryEvent{
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{
+			WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{
+				SignalName: SignalCompleteAudit,
+				Input:      mustPayloads(CompleteAuditSignal{Reason: "done"}),
+			},
+		},
+	})
+	addTask(func(wtc int64) {
+		add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_TIMER_CANCELED,
+			Attributes: &historypb.HistoryEvent_TimerCanceledEventAttributes{
+				TimerCanceledEventAttributes: &historypb.TimerCanceledEventAttributes{
+					TimerId:                      timerID,
+					WorkflowTaskCompletedEventId: wtc,
+				},
+			},
+		})
+		add(&historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
+			Attributes: &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{
+				WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{
+					WorkflowTaskCompletedEventId: wtc,
+				},
+			},
+		})
+	})
+
+	replayer := worker.NewWorkflowReplayer()
+	replayer.RegisterWorkflow(ReviewAuditWorkflow)
+	if err := replayer.ReplayWorkflowHistory(nil, &historypb.History{Events: events}); err != nil {
+		t.Fatalf("ReplayWorkflowHistory failed: %v", err)
+	}
+}
+
+func TestFailedAgyGeneralStaysFailedWithoutCompletedNodeSession(t *testing.T) {
+	t.Parallel()
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterActivityWithOptions(func(_ context.Context, _ PlanAuditGateInput) (AuditGateResult, error) {
+		return AuditGateResult{TinyDiff: true, NonDocFiles: 1, ChangedLines: 10}, nil
+	}, activity.RegisterOptions{Name: ActivityPlanAuditGate})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ ApplyAuditPlanInput) error { return nil }, activity.RegisterOptions{Name: ActivityApplyAuditPlan})
+	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
+		if in.NodeKey == NodeKeyAgyGeneral {
+			return ReviewerTaskResult{}, temporal.NewNonRetryableApplicationError("agy boom", ErrTypeAuthExpired, nil)
+		}
+		return ReviewerTaskResult{Reviewer: in.Reviewer, NodeKey: in.NodeKey, SessionID: "cx-s1"}, nil
+	}, activity.RegisterOptions{Name: ActivityRunReviewer})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ ValidateAnchorsInput) (AnchorValidationResult, error) {
+		return AnchorValidationResult{TotalFindings: 0}, nil
+	}, activity.RegisterOptions{Name: ActivityValidateAnchors})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ SkipSynthesizerInput) error { return nil }, activity.RegisterOptions{Name: ActivitySkipSynthesizer})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
+		return FinalizeAuditResult{
+			CompletedNodeSessions: map[string]string{
+				NodeKeyCodexFull: "cx-s1",
+				NodeKeyGate:      "",
+			},
+		}, nil
+	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "done"})
+	}, time.Second)
+
+	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
+		AuditID:     "aud_tiny_fail",
+		ReviewID:    "rev_tiny_fail",
+		Revision:    1,
+		Mode:        AuditModeFull,
+		IdleTimeout: time.Hour,
+	})
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var out AuditWorkflowState
+	if err := env.GetWorkflowResult(&out); err != nil {
+		t.Fatalf("GetWorkflowResult: %v", err)
+	}
+	if out.NodeStatus[NodeKeyAgyGeneral] != ReviewerStatusFailed {
+		t.Fatalf("agy:general status = %q, want failed", out.NodeStatus[NodeKeyAgyGeneral])
+	}
+	if out.NodeSessions[NodeKeyAgyGeneral] != "" {
+		t.Fatalf("agy:general session = %q, want empty", out.NodeSessions[NodeKeyAgyGeneral])
 	}
 }

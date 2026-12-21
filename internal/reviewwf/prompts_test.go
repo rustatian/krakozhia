@@ -72,3 +72,30 @@ func TestBasePromptTemplatesUseSharedBuildersAndRules(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildSynthesizerPromptPlacesRawFindingsBeforeGlobalInstructions(t *testing.T) {
+	t.Parallel()
+
+	prompt := BuildSynthesizerPrompt(&SynthesizerPromptInput{
+		Audit: AuditPromptInput{
+			ReviewID:                 "rev_1",
+			Title:                    "Test",
+			Revision:                 1,
+			Project:                  "krakozhia",
+			Branch:                   "feat/a",
+			BaseRef:                  "main",
+			SnapshotDir:              "/tmp/snap",
+			KrakozhiaSkillPath:       "/tmp/skill.md",
+			HostSkillsPath:           "/tmp/HOST_SKILLS.md",
+			HostSkillCountLabel:      "1",
+			InlineGlobalInstructions: "RULE_ONE",
+		},
+		RawFindingCount: 3,
+		RawFindingsPath: "/tmp/RAW_FINDINGS.json",
+	})
+	rawIdx := strings.Index(prompt, "- Raw findings JSON (read-only): /tmp/RAW_FINDINGS.json")
+	giIdx := strings.Index(prompt, "## Global Instructions (from krakozhia)")
+	if rawIdx < 0 || giIdx < 0 || rawIdx > giIdx {
+		t.Fatalf("expected raw findings path before global instructions (rawIdx=%d giIdx=%d):\n%s", rawIdx, giIdx, prompt)
+	}
+}

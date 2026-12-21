@@ -159,11 +159,6 @@ func (c *Client) RequestFollowup(ctx context.Context, workflowID, firstExecution
 	return checkAcceptedUpdateHandle(ctx, handle)
 }
 
-// RequestRetryReviewer delivers a validated retry Update for one failed reviewer to the active run of an audit workflow chain.
-func (c *Client) RequestRetryReviewer(ctx context.Context, workflowID, firstExecutionRunID string, reviewer Reviewer) error {
-	return c.RequestRetryNode(ctx, workflowID, firstExecutionRunID, "", reviewer)
-}
-
 // RequestRetryNode delivers a validated retry Update for one failed graph node to the active run of an audit workflow chain.
 func (c *Client) RequestRetryNode(ctx context.Context, workflowID, firstExecutionRunID, nodeKey string, reviewer Reviewer) error {
 	if c == nil || c.tc == nil {

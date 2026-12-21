@@ -137,8 +137,8 @@ func TestReviewAuditWorkflowFanoutFollowupAndComplete(t *testing.T) {
 			t.Errorf("decode AuditWorkflowState: %v", err)
 			return
 		}
-		if st.Sessions[ReviewerCodex] != "codex-sess-1" || st.Sessions[ReviewerAgy] != "agy-sess-1" {
-			t.Errorf("unexpected sessions in query: %+v", st.Sessions)
+		if st.NodeSessions[NodeKeyCodexFull] != "codex-sess-1" || st.NodeSessions[NodeKeyAgyGeneral] != "agy-sess-1" {
+			t.Errorf("unexpected node sessions in query: %+v", st.NodeSessions)
 		}
 		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "approved"})
 	}, 2*time.Second)
@@ -255,8 +255,8 @@ func TestReviewAuditWorkflowPartialFailureAndSingleReviewerRetry(t *testing.T) {
 	if err := env.GetWorkflowResult(&out); err != nil {
 		t.Fatalf("GetWorkflowResult: %v", err)
 	}
-	if out.ReviewerStatus[ReviewerAgy] != ReviewerStatusCompleted || out.ReviewerStatus[ReviewerCodex] != ReviewerStatusCompleted {
-		t.Fatalf("expected both completed after retry, got %+v", out.ReviewerStatus)
+	if out.NodeStatus[NodeKeyAgyGeneral] != ReviewerStatusCompleted || out.NodeStatus[NodeKeyCodexFull] != ReviewerStatusCompleted {
+		t.Fatalf("expected both completed after retry, got %+v", out.NodeStatus)
 	}
 	if acc, rejErr, _, _ := unknownCB.snapshot(); acc || rejErr == nil {
 		t.Fatalf("expected unknown reviewer retry Update rejected, accepted=%v err=%v", acc, rejErr)
@@ -337,8 +337,14 @@ func TestReviewAuditWorkflowContinueAsNewCarriesStateAndResumes(t *testing.T) {
 	if err := converter.GetDefaultDataConverter().FromPayloads(canErr.Input, &nextIn); err != nil {
 		t.Fatalf("decode ContinueAsNew input: %v", err)
 	}
-	if !nextIn.Continued || nextIn.PriorSessions[ReviewerAgy] != "agy-sess-2" || nextIn.ReviewerStatus[ReviewerCodex] != ReviewerStatusFailed || nextIn.NodeFailedErrors[NodeKeyCodexFull] == "" || nextIn.NodeSessions[NodeKeyAgyGeneral] != "agy-sess-2" {
+	if !nextIn.Continued || nextIn.PriorSessions != nil || nextIn.NodeStatus[NodeKeyCodexFull] != ReviewerStatusFailed || nextIn.NodeFailedErrors[NodeKeyCodexFull] == "" || nextIn.NodeSessions[NodeKeyAgyGeneral] != "agy-sess-2" {
 		t.Fatalf("unexpected ContinueAsNew handoff input: %+v", nextIn)
+	}
+	if _, hasBareCodex := nextIn.NodeStatus[string(ReviewerCodex)]; hasBareCodex {
+		t.Fatalf("phantom bare codex key in ContinueAsNew NodeStatus: %+v", nextIn.NodeStatus)
+	}
+	if _, hasBareAgy := nextIn.NodeStatus[string(ReviewerAgy)]; hasBareAgy {
+		t.Fatalf("phantom bare agy key in ContinueAsNew NodeStatus: %+v", nextIn.NodeStatus)
 	}
 
 	// Execute the continued run and verify Pass 1 is skipped and interactive Updates work immediately.
@@ -373,7 +379,7 @@ func TestReviewAuditWorkflowContinueAsNewCarriesStateAndResumes(t *testing.T) {
 	if err := env2.GetWorkflowResult(&out2); err != nil {
 		t.Fatalf("GetWorkflowResult(continued): %v", err)
 	}
-	if out2.Phase != WorkflowPhaseCompleted || out2.CompletedReason != "done_after_can" || out2.Sessions[ReviewerAgy] != "agy-sess-2" {
+	if out2.Phase != WorkflowPhaseCompleted || out2.CompletedReason != "done_after_can" || out2.NodeSessions[NodeKeyAgyGeneral] != "agy-sess-2" {
 		t.Fatalf("unexpected continued final state: %+v", out2)
 	}
 }
@@ -489,7 +495,7 @@ func TestReviewAuditWorkflowActivityCanceledDoesNotCancelWorkflow(t *testing.T) 
 	if err := env.GetWorkflowResult(&out); err != nil {
 		t.Fatalf("GetWorkflowResult: %v", err)
 	}
-	if out.Phase != WorkflowPhaseCompleted || out.ReviewerStatus[ReviewerCodex] != ReviewerStatusFailed || out.ReviewerStatus[ReviewerAgy] != ReviewerStatusCompleted {
+	if out.Phase != WorkflowPhaseCompleted || out.NodeStatus[NodeKeyCodexFull] != ReviewerStatusFailed || out.NodeStatus[NodeKeyAgyGeneral] != ReviewerStatusCompleted {
 		t.Fatalf("unexpected final state: %+v", out)
 	}
 	mu.Lock()
@@ -667,9 +673,9 @@ func TestClientUpdateMethodsDetectValidatorRejection(t *testing.T) {
 				Author:    FollowupAuthorHuman,
 				MessageID: 1,
 			})
-			gotRetry := c.RequestRetryReviewer(t.Context(), "wf-1", "run-1", ReviewerCodex)
+			gotRetry := c.RequestRetryNode(t.Context(), "wf-1", "run-1", NodeKeyCodexFull, ReviewerCodex)
 
-			for label, got := range map[string]error{"RequestFollowup": gotFollow, "RequestRetryReviewer": gotRetry} {
+			for label, got := range map[string]error{"RequestFollowup": gotFollow, "RequestRetryNode": gotRetry} {
 				if tc.wantErr == nil {
 					if got != nil {
 						t.Fatalf("%s() unexpected error: %v", label, got)
@@ -944,9 +950,9 @@ func TestReviewAuditWorkflowFinalizeReconcilesCompletedReviewer(t *testing.T) {
 
 	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
 		return FinalizeAuditResult{
-			CompletedSessions: map[Reviewer]string{
-				ReviewerAgy:   "agy-s1",
-				ReviewerCodex: "codex-db-sess",
+			CompletedNodeSessions: map[string]string{
+				NodeKeyAgyGeneral: "agy-s1",
+				NodeKeyCodexFull:  "codex-db-sess",
 			},
 		}, nil
 	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
@@ -985,8 +991,8 @@ func TestReviewAuditWorkflowFinalizeReconcilesCompletedReviewer(t *testing.T) {
 	if err := env.GetWorkflowResult(&out); err != nil {
 		t.Fatalf("GetWorkflowResult: %v", err)
 	}
-	if out.ReviewerStatus[ReviewerCodex] != ReviewerStatusCompleted || out.Sessions[ReviewerCodex] != "codex-db-sess" {
-		t.Fatalf("expected codex reconciled to completed with codex-db-sess, got status=%q session=%q", out.ReviewerStatus[ReviewerCodex], out.Sessions[ReviewerCodex])
+	if out.NodeStatus[NodeKeyCodexFull] != ReviewerStatusCompleted || out.NodeSessions[NodeKeyCodexFull] != "codex-db-sess" {
+		t.Fatalf("expected codex reconciled to completed with codex-db-sess, got status=%q session=%q", out.NodeStatus[NodeKeyCodexFull], out.NodeSessions[NodeKeyCodexFull])
 	}
 	if acc, rejErr, comp, compErr := codexCB.snapshot(); !acc || rejErr != nil || !comp || compErr != nil {
 		t.Fatalf("expected codex followup accepted after reconcile, accepted=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
@@ -1163,9 +1169,9 @@ func TestReviewAuditWorkflowDelayedFinalizeDoesNotOverwriteNewerFollowupSession(
 		tok := slices.Clone(finTaskToken)
 		mu.Unlock()
 		if err := env.CompleteActivity(tok, FinalizeAuditResult{
-			CompletedSessions: map[Reviewer]string{
-				ReviewerAgy:   "agy-sess-1",
-				ReviewerCodex: "codex-sess-A",
+			CompletedNodeSessions: map[string]string{
+				NodeKeyAgyGeneral: "agy-sess-1",
+				NodeKeyCodexFull:  "codex-sess-A",
 			},
 		}, nil); err != nil {
 			t.Errorf("CompleteActivity(finalize): %v", err)
@@ -1201,8 +1207,8 @@ func TestReviewAuditWorkflowDelayedFinalizeDoesNotOverwriteNewerFollowupSession(
 	if err := env.GetWorkflowResult(&out); err != nil {
 		t.Fatalf("GetWorkflowResult: %v", err)
 	}
-	if out.Sessions[ReviewerCodex] != "codex-sess-B" {
-		t.Fatalf("Sessions[codex] = %q, want codex-sess-B (stale finalize overwrote newer session)", out.Sessions[ReviewerCodex])
+	if out.NodeSessions[NodeKeyCodexFull] != "codex-sess-B" {
+		t.Fatalf("NodeSessions[codex:full] = %q, want codex-sess-B (stale finalize overwrote newer session)", out.NodeSessions[NodeKeyCodexFull])
 	}
 	mu.Lock()
 	defer mu.Unlock()

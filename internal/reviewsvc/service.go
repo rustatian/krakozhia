@@ -22,7 +22,6 @@ type BranchFetcher interface {
 type AuditWorkflowClient interface {
 	StartAudit(ctx context.Context, workflowID string, in reviewwf.ReviewAuditInput) (string, string, error)
 	RequestFollowup(ctx context.Context, workflowID, firstExecutionRunID string, req reviewwf.FollowupRequest) error
-	RequestRetryReviewer(ctx context.Context, workflowID, firstExecutionRunID string, reviewer reviewwf.Reviewer) error
 	RequestRetryNode(ctx context.Context, workflowID, firstExecutionRunID, nodeKey string, reviewer reviewwf.Reviewer) error
 	SignalComplete(ctx context.Context, workflowID, runID, reason string) error
 	CancelAudit(ctx context.Context, workflowID, firstExecutionRunID string) error

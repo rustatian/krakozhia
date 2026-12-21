@@ -78,16 +78,6 @@ func (f *fakeAuditWorkflowClient) RequestFollowup(_ context.Context, _, _ string
 	return nil
 }
 
-func (f *fakeAuditWorkflowClient) RequestRetryReviewer(_ context.Context, _, _ string, reviewer reviewwf.Reviewer) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.retryErr != nil {
-		return f.retryErr
-	}
-	f.retries = append(f.retries, string(reviewer))
-	return nil
-}
-
 func (f *fakeAuditWorkflowClient) RequestRetryNode(_ context.Context, _, _, nodeKey string, reviewer reviewwf.Reviewer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

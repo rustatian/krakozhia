@@ -106,11 +106,6 @@ var specialistLensCatalog = []SpecialistLensSpec{
 	},
 }
 
-// SpecialistLensCatalog returns a copy of the fixed specialist lens catalog.
-func SpecialistLensCatalog() []SpecialistLensSpec {
-	return slices.Clone(specialistLensCatalog)
-}
-
 // LookupSpecialistLens resolves a specialist lens specification by lens slug or node key.
 func LookupSpecialistLens(raw string) (SpecialistLensSpec, bool) {
 	clean := strings.ToLower(strings.TrimSpace(raw))
@@ -393,7 +388,7 @@ func BuildDeterministicFallbackPlan(gate *AuditGateResult, reason string) AuditP
 	if tinyDiff {
 		return AuditPlan{
 			TinyDiff:            true,
-			PlannerUsedFallback: reason != "",
+			PlannerUsedFallback: false,
 			Summary:             cmp.Or(strings.TrimSpace(reason), "Tiny-diff fast path"),
 		}
 	}
@@ -502,10 +497,10 @@ func BuildGraphEdges(tinyDiff, includeCodex, includeAgy bool, selected []Planned
 	if tinyDiff {
 		var edges []GraphEdge
 		if includeCodex {
-			edges = append(edges,
-				GraphEdge{FromNode: NodeKeyGate, ToNode: NodeKeyCodexFull, Label: "full"},
-				GraphEdge{FromNode: NodeKeyCodexFull, ToNode: NodeKeySynthesizer, Label: "raw"},
-			)
+			edges = append(edges, GraphEdge{FromNode: NodeKeyGate, ToNode: NodeKeyCodexFull, Label: "full"})
+			if includeAgy {
+				edges = append(edges, GraphEdge{FromNode: NodeKeyCodexFull, ToNode: NodeKeySynthesizer, Label: "raw"})
+			}
 		}
 		if includeAgy {
 			edges = append(edges,
@@ -538,9 +533,9 @@ func BuildGraphEdges(tinyDiff, includeCodex, includeAgy bool, selected []Planned
 				Style:    "dashed",
 			})
 		}
-	}
-	if includeCodex {
-		edges = append(edges, GraphEdge{FromNode: NodeKeyCodexFull, ToNode: NodeKeySynthesizer, Label: "raw"})
+		if includeCodex {
+			edges = append(edges, GraphEdge{FromNode: NodeKeyCodexFull, ToNode: NodeKeySynthesizer, Label: "raw"})
+		}
 	}
 	return edges
 }
