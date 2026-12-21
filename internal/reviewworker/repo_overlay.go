@@ -172,7 +172,7 @@ func runGitCommand(ctx context.Context, gitBin, workDir string, env []string, ar
 	cmd := exec.CommandContext(ctx, gitBin, args...)
 	cmd.Dir = workDir
 	cmd.Env = env
-	configureAgentProcessGroup(cmd)
+	workerenv.ConfigureAgentProcessGroup(cmd)
 	var stderr limitedBuffer
 	stderr.limit = maxReviewerStderrBytes
 	cmd.Stderr = &stderr

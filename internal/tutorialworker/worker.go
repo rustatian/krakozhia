@@ -52,6 +52,7 @@ type Config struct {
 	JobTimeout      time.Duration
 	AfterComment    int64
 	Once            bool
+	KeepWorkspaces  bool
 	OnceQuietWindow time.Duration
 	Stdout          io.Writer
 }
@@ -126,6 +127,7 @@ type tutorialWorker struct {
 	cfg    *Config
 
 	mu               sync.Mutex
+	logMu            sync.Mutex
 	queue            []workerJob
 	queuedGen        map[string]struct{}
 	queuedQA         map[int64]struct{}
@@ -153,8 +155,21 @@ func Run(ctx context.Context, client *apiclient.Client, cfg *Config) error {
 		return err
 	}
 	w := newTutorialWorker(client, cfg)
+	shutdownLogDone := make(chan struct{})
+	stopShutdown := context.AfterFunc(ctx, func() {
+		defer close(shutdownLogDone)
+		w.closeQueue()
+		w.logf("worker: shutting down; draining active job (job_timeout=%s)", cfg.JobTimeout)
+	})
+	defer func() {
+		if !stopShutdown() {
+			<-shutdownLogDone
+		}
+	}()
 
-	streamCtx, streamCancel := context.WithCancel(ctx)
+	// Keep the event stream alive until the active job finishes so tutorial.cancelled
+	// and tutorial.deleted still interrupt draining Q&A jobs.
+	streamCtx, streamCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer streamCancel()
 
 	var (
@@ -174,7 +189,7 @@ func Run(ctx context.Context, client *apiclient.Client, cfg *Config) error {
 				case <-w.onceReset:
 					timer.Reset(quiet)
 				case <-timer.C:
-					streamCancel()
+					w.closeQueue()
 					return
 				}
 			}
@@ -297,6 +312,9 @@ func (w *tutorialWorker) enqueue(job workerJob) {
 
 func (w *tutorialWorker) nextJob(ctx context.Context) (workerJob, bool) {
 	for {
+		if ctx.Err() != nil {
+			return workerJob{}, false
+		}
 		w.mu.Lock()
 		if len(w.queue) > 0 {
 			job := w.queue[0]
@@ -340,6 +358,8 @@ func (w *tutorialWorker) processLoop(ctx context.Context) {
 }
 
 func (w *tutorialWorker) logf(format string, args ...any) {
+	w.logMu.Lock()
+	defer w.logMu.Unlock()
 	_, _ = fmt.Fprintf(w.cfg.Stdout, format+"\n", args...)
 }
 
@@ -356,24 +376,25 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 		return
 	}
 	claimToken := strings.TrimSpace(claimResp.Tutorial.ClaimToken)
+	drainCtx := context.WithoutCancel(ctx)
 
-	detail, err := w.client.GetTutorial(ctx, tutorialID)
+	detail, err := w.client.GetTutorial(drainCtx, tutorialID)
 	if err != nil {
-		w.reportFailure(ctx, tutorialID, claimToken, "", fmt.Sprintf("load tutorial: %v", err))
+		w.reportFailure(drainCtx, tutorialID, claimToken, "", fmt.Sprintf("load tutorial: %v", err))
 		return
 	}
 	if detail.Tutorial.Status == store.TutorialStatusCancelled {
 		return
 	}
 
-	ws, err := w.materializeGenerationWorkspace(ctx, &detail.Tutorial)
+	ws, err := w.materializeGenerationWorkspace(drainCtx, &detail.Tutorial)
 	if err != nil {
-		w.reportFailure(ctx, tutorialID, claimToken, "", fmt.Sprintf("materialize context: %v", err))
+		w.reportFailure(drainCtx, tutorialID, claimToken, "", fmt.Sprintf("materialize context: %v", err))
 		return
 	}
 	defer func() { _ = ws.Close() }()
 
-	jobCtx, jobCancel := context.WithCancel(ctx)
+	jobCtx, jobCancel := context.WithCancel(drainCtx)
 	w.setActiveJob(tutorialID, jobCancel)
 	defer func() {
 		w.clearActiveJob(tutorialID)
@@ -417,10 +438,10 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 		return
 	}
 
-	after, getErr := w.client.GetTutorial(ctx, tutorialID)
+	after, getErr := w.client.GetTutorial(drainCtx, tutorialID)
 	if getErr != nil {
 		if runErr != nil {
-			w.reportFailure(ctx, tutorialID, claimToken, result.conversationID, secrets.FormatRedactedError(runErr, result.output, secrets.DefaultErrorExcerptRunes))
+			w.reportFailure(drainCtx, tutorialID, claimToken, result.conversationID, secrets.FormatRedactedError(runErr, result.output, secrets.DefaultErrorExcerptRunes))
 			return
 		}
 		w.logf("worker: reload tutorial %s after agent run: %v", tutorialID, getErr)
@@ -435,15 +456,15 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 	}
 
 	if runErr != nil {
-		w.reportFailure(ctx, tutorialID, claimToken, result.conversationID, secrets.FormatRedactedError(runErr, result.output, secrets.DefaultErrorExcerptRunes))
+		w.reportFailure(drainCtx, tutorialID, claimToken, result.conversationID, secrets.FormatRedactedError(runErr, result.output, secrets.DefaultErrorExcerptRunes))
 		return
 	}
 	if after.Tutorial.Status != store.TutorialStatusReady {
-		w.reportFailure(ctx, tutorialID, claimToken, result.conversationID, "agent completed without calling save_tutorial_notes to mark tutorial ready")
+		w.reportFailure(drainCtx, tutorialID, claimToken, result.conversationID, "agent completed without calling save_tutorial_notes to mark tutorial ready")
 		return
 	}
 	if result.conversationID != "" && after.Tutorial.SourceConversationID != result.conversationID {
-		_, err := w.client.UpdateTutorialStatus(ctx, &api.UpdateTutorialStatusRequest{
+		_, err := w.client.UpdateTutorialStatus(drainCtx, &api.UpdateTutorialStatusRequest{
 			TutorialID:           tutorialID,
 			Status:               store.TutorialStatusReady,
 			SourceConversationID: result.conversationID,
@@ -467,14 +488,15 @@ func (w *tutorialWorker) processQAJob(ctx context.Context, tutorialID string, co
 		return
 	}
 
-	ws, err := w.materializeQAWorkspace(ctx, &detail.TutorialDetail)
+	drainCtx := context.WithoutCancel(ctx)
+	ws, err := w.materializeQAWorkspace(drainCtx, &detail.TutorialDetail)
 	if err != nil {
 		w.logf("worker: materialize Q&A workspace for %s: %v", tutorialID, err)
 		return
 	}
 	defer func() { _ = ws.Close() }()
 
-	jobCtx, jobCancel := context.WithCancel(ctx)
+	jobCtx, jobCancel := context.WithCancel(drainCtx)
 	w.setActiveJob(tutorialID, jobCancel)
 	defer func() {
 		w.clearActiveJob(tutorialID)
@@ -507,7 +529,7 @@ afterQA:
 	if result.conversationID != "" &&
 		detail.Tutorial.Status == store.TutorialStatusReady &&
 		detail.Tutorial.SourceConversationID != result.conversationID {
-		_, _ = w.client.UpdateTutorialStatus(ctx, &api.UpdateTutorialStatusRequest{
+		_, _ = w.client.UpdateTutorialStatus(drainCtx, &api.UpdateTutorialStatusRequest{
 			TutorialID:           tutorialID,
 			Status:               store.TutorialStatusReady,
 			SourceConversationID: result.conversationID,
@@ -517,9 +539,6 @@ afterQA:
 }
 
 func (w *tutorialWorker) reportFailure(ctx context.Context, tutorialID, claimToken, convID, errMsg string) {
-	if ctx.Err() != nil {
-		return
-	}
 	_, err := w.client.UpdateTutorialStatus(ctx, &api.UpdateTutorialStatusRequest{
 		TutorialID:           tutorialID,
 		Status:               store.TutorialStatusFailed,
@@ -549,17 +568,14 @@ func (ws *tutorialWorkspace) Close() error {
 }
 
 func (w *tutorialWorker) openWorkspace(name, project string) (*tutorialWorkspace, error) {
-	var (
-		jobDir        string
-		removeOnClose bool
-	)
+	removeOnClose := !w.cfg.KeepWorkspaces
+	var jobDir string
 	if w.cfg.WorkRoot == "" {
 		dir, err := os.MkdirTemp("", "krakozhia-tutorial-*")
 		if err != nil {
 			return nil, err
 		}
 		jobDir = dir
-		removeOnClose = true
 	} else {
 		safeName := strings.Map(func(r rune) rune {
 			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
@@ -762,7 +778,7 @@ func buildAgentArgs(agentBin, prompt, workDir, refDir, repoMapDir, resumeConvID 
 		}
 		return append(args, prompt)
 	default:
-		args := []string{"-p", prompt, "--output-format", "json", "--mode", "auto", "--add-dir", refDir}
+		args := []string{"--no-server", "-p", prompt, "--output-format", "json", "--mode", "auto", "--dangerously-skip-permissions", "--add-dir", refDir}
 		if repoMapDir != "" {
 			args = append(args, "--add-dir", repoMapDir)
 		}
@@ -786,6 +802,7 @@ func runExternalAgent(
 	args := buildAgentArgs(agentBin, prompt, workDir, refDir, repoMapDir, resumeConvID)
 	cmd := exec.CommandContext(ctx, agentBin, args...)
 	cmd.Dir = workDir
+	workerenv.ConfigureAgentProcessGroup(cmd)
 	var extraEnv []string
 	if claimToken != "" {
 		extraEnv = append(extraEnv, "KRAKOZHIA_TUTORIAL_CLAIM_TOKEN="+claimToken)

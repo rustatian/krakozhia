@@ -235,7 +235,7 @@ func runReviewerCLI(
 	cmd := exec.CommandContext(ctx, opts.Binary, args...) //nolint:gosec // opts.Binary is resolved via exec.LookPath from operator flags or defaults at worker startup.
 	cmd.Dir = opts.WorkDir
 	cmd.Env = workerenv.Filter(os.Environ(), workerenv.Options{})
-	configureAgentProcessGroup(cmd)
+	workerenv.ConfigureAgentProcessGroup(cmd)
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
