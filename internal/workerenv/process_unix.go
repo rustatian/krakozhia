@@ -1,6 +1,6 @@
 //go:build unix
 
-package reviewworker
+package workerenv
 
 import (
 	"os/exec"
@@ -8,9 +8,9 @@ import (
 	"time"
 )
 
-// configureAgentProcessGroup places the child agent in its own process group so context cancellation
+// ConfigureAgentProcessGroup places the child process in its own process group so context cancellation
 // terminates any spawned subagents or child commands cleanly before SIGKILL fallback.
-func configureAgentProcessGroup(cmd *exec.Cmd) {
+func ConfigureAgentProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {

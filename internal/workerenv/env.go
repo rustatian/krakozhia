@@ -68,8 +68,9 @@ var baseAllowedEnvKeys = map[string]struct{}{
 	"KRAKOZHIA_URL":               {},
 	"KRAKOZHIA_API_TOKEN":         {},
 	"KRAKOZHIA_STATE_DIR":         {},
-	"AGY_CLI_DISABLE_AUTO_UPDATE": {},
-	"ANTIGRAVITY_HOME":            {},
+	"AGY_CLI_DISABLE_AUTO_UPDATE":                 {},
+	"AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX": {},
+	"ANTIGRAVITY_HOME":                            {},
 	"CLAUDE_CONFIG_DIR":           {},
 	"CODEX_HOME":                  {},
 }
@@ -87,7 +88,11 @@ var buildToolchainAllowedEnvKeys = map[string]struct{}{
 	"CXX":             {},
 	"PKG_CONFIG_PATH": {},
 	"SDKROOT":         {},
-	"DEVELOPER_DIR":   {},
+	"DEVELOPER_DIR":       {},
+	"GIT_AUTHOR_NAME":     {},
+	"GIT_AUTHOR_EMAIL":    {},
+	"GIT_COMMITTER_NAME":  {},
+	"GIT_COMMITTER_EMAIL": {},
 }
 
 var gitAllowedEnvKeys = map[string]struct{}{
