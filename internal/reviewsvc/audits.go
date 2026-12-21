@@ -318,6 +318,31 @@ func (s *Service) GetAuditPrompts(ctx context.Context, reviewID, auditID string)
 	return s.store.ListReviewAuditRunPrompts(ctx, reviewID, auditID)
 }
 
+// RecordAuditPrompt appends one immutable prompt attempt to review_audit_prompt_history.
+func (s *Service) RecordAuditPrompt(ctx context.Context, in *store.RecordReviewAuditPromptInput) (store.RecordReviewAuditPromptResult, error) {
+	return s.store.RecordReviewAuditPrompt(ctx, in)
+}
+
+// ListAuditPromptHistory returns all immutable prompt attempts recorded for an audit.
+func (s *Service) ListAuditPromptHistory(ctx context.Context, reviewID, auditID string) ([]store.ReviewAuditPromptHistoryEntry, error) {
+	return s.store.ListReviewAuditPromptHistory(ctx, reviewID, auditID)
+}
+
+func collectReviewFilePaths(files []store.ReviewFile) []string {
+	out := make([]string, 0, len(files))
+	for i := range files {
+		f := &files[i]
+		if f.ChangeType == store.FileChangeContext || strings.TrimSpace(f.OmittedReason) != "" || store.IsReviewLockfile(f.Path) {
+			continue
+		}
+		if p := strings.TrimSpace(f.Path); p != "" {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 func collectReviewLanguages(files []store.ReviewFile) []string {
 	var langs []string
 	addToken := func(raw string) {
@@ -373,7 +398,7 @@ func (s *Service) buildReviewDetailResponse(reviewID string, detail store.Review
 }
 
 // GetAuditContext bundles review snapshots, instructions, learnings, and prior triage for audit workers.
-func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision, baseRevision int) (api.ReviewAuditContextResponse, error) {
+func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string) (api.ReviewAuditContextResponse, error) {
 	if s.store == nil {
 		return api.ReviewAuditContextResponse{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
@@ -443,14 +468,20 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 		resp.Learnings = learnings
 	}
 
+	filePaths := collectReviewFilePaths(detail.Files)
 	skillFilter := store.ReviewSkillFilter{
 		Project:        detail.Review.Project,
 		IncludeGeneral: true,
+		FilePaths:      filePaths,
+		Lens:           strings.TrimSpace(lens),
 	}
-	if len(langs) > 0 {
+	switch {
+	case len(filePaths) == 0:
+		skillFilter.LanguageAgnosticOnly = true
+	case len(langs) > 0:
 		skillFilter.Languages = langs
 		skillFilter.IncludeLanguageAgnostic = true
-	} else {
+	default:
 		skillFilter.LanguageAgnosticOnly = true
 	}
 	skills, err := s.store.ListReviewSkills(ctx, skillFilter)

@@ -37,6 +37,7 @@ const (
 	ReviewService_GetReviewAudit_FullMethodName             = "/krakozhia.v1.ReviewService/GetReviewAudit"
 	ReviewService_CancelReviewAudit_FullMethodName          = "/krakozhia.v1.ReviewService/CancelReviewAudit"
 	ReviewService_GetReviewAuditPrompts_FullMethodName      = "/krakozhia.v1.ReviewService/GetReviewAuditPrompts"
+	ReviewService_RecordReviewAuditPrompt_FullMethodName    = "/krakozhia.v1.ReviewService/RecordReviewAuditPrompt"
 	ReviewService_UpdateReviewAuditRunStatus_FullMethodName = "/krakozhia.v1.ReviewService/UpdateReviewAuditRunStatus"
 	ReviewService_CompleteReviewAuditRun_FullMethodName     = "/krakozhia.v1.ReviewService/CompleteReviewAuditRun"
 	ReviewService_FailReviewAuditRun_FullMethodName         = "/krakozhia.v1.ReviewService/FailReviewAuditRun"
@@ -76,6 +77,7 @@ type ReviewServiceClient interface {
 	GetReviewAudit(ctx context.Context, in *GetReviewAuditRequest, opts ...grpc.CallOption) (*GetReviewAuditResponse, error)
 	CancelReviewAudit(ctx context.Context, in *CancelReviewAuditRequest, opts ...grpc.CallOption) (*CancelReviewAuditResponse, error)
 	GetReviewAuditPrompts(ctx context.Context, in *GetReviewAuditPromptsRequest, opts ...grpc.CallOption) (*GetReviewAuditPromptsResponse, error)
+	RecordReviewAuditPrompt(ctx context.Context, in *RecordReviewAuditPromptRequest, opts ...grpc.CallOption) (*RecordReviewAuditPromptResponse, error)
 	UpdateReviewAuditRunStatus(ctx context.Context, in *UpdateReviewAuditRunStatusRequest, opts ...grpc.CallOption) (*UpdateReviewAuditRunStatusResponse, error)
 	CompleteReviewAuditRun(ctx context.Context, in *CompleteReviewAuditRunRequest, opts ...grpc.CallOption) (*CompleteReviewAuditRunResponse, error)
 	FailReviewAuditRun(ctx context.Context, in *FailReviewAuditRunRequest, opts ...grpc.CallOption) (*FailReviewAuditRunResponse, error)
@@ -281,6 +283,16 @@ func (c *reviewServiceClient) GetReviewAuditPrompts(ctx context.Context, in *Get
 	return out, nil
 }
 
+func (c *reviewServiceClient) RecordReviewAuditPrompt(ctx context.Context, in *RecordReviewAuditPromptRequest, opts ...grpc.CallOption) (*RecordReviewAuditPromptResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RecordReviewAuditPromptResponse)
+	err := c.cc.Invoke(ctx, ReviewService_RecordReviewAuditPrompt_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *reviewServiceClient) UpdateReviewAuditRunStatus(ctx context.Context, in *UpdateReviewAuditRunStatusRequest, opts ...grpc.CallOption) (*UpdateReviewAuditRunStatusResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(UpdateReviewAuditRunStatusResponse)
@@ -462,6 +474,7 @@ type ReviewServiceServer interface {
 	GetReviewAudit(context.Context, *GetReviewAuditRequest) (*GetReviewAuditResponse, error)
 	CancelReviewAudit(context.Context, *CancelReviewAuditRequest) (*CancelReviewAuditResponse, error)
 	GetReviewAuditPrompts(context.Context, *GetReviewAuditPromptsRequest) (*GetReviewAuditPromptsResponse, error)
+	RecordReviewAuditPrompt(context.Context, *RecordReviewAuditPromptRequest) (*RecordReviewAuditPromptResponse, error)
 	UpdateReviewAuditRunStatus(context.Context, *UpdateReviewAuditRunStatusRequest) (*UpdateReviewAuditRunStatusResponse, error)
 	CompleteReviewAuditRun(context.Context, *CompleteReviewAuditRunRequest) (*CompleteReviewAuditRunResponse, error)
 	FailReviewAuditRun(context.Context, *FailReviewAuditRunRequest) (*FailReviewAuditRunResponse, error)
@@ -540,6 +553,9 @@ func (UnimplementedReviewServiceServer) CancelReviewAudit(context.Context, *Canc
 }
 func (UnimplementedReviewServiceServer) GetReviewAuditPrompts(context.Context, *GetReviewAuditPromptsRequest) (*GetReviewAuditPromptsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetReviewAuditPrompts not implemented")
+}
+func (UnimplementedReviewServiceServer) RecordReviewAuditPrompt(context.Context, *RecordReviewAuditPromptRequest) (*RecordReviewAuditPromptResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RecordReviewAuditPrompt not implemented")
 }
 func (UnimplementedReviewServiceServer) UpdateReviewAuditRunStatus(context.Context, *UpdateReviewAuditRunStatusRequest) (*UpdateReviewAuditRunStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UpdateReviewAuditRunStatus not implemented")
@@ -931,6 +947,24 @@ func _ReviewService_GetReviewAuditPrompts_Handler(srv interface{}, ctx context.C
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ReviewService_RecordReviewAuditPrompt_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RecordReviewAuditPromptRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ReviewServiceServer).RecordReviewAuditPrompt(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ReviewService_RecordReviewAuditPrompt_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ReviewServiceServer).RecordReviewAuditPrompt(ctx, req.(*RecordReviewAuditPromptRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ReviewService_UpdateReviewAuditRunStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(UpdateReviewAuditRunStatusRequest)
 	if err := dec(in); err != nil {
@@ -1272,6 +1306,10 @@ var ReviewService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetReviewAuditPrompts",
 			Handler:    _ReviewService_GetReviewAuditPrompts_Handler,
+		},
+		{
+			MethodName: "RecordReviewAuditPrompt",
+			Handler:    _ReviewService_RecordReviewAuditPrompt_Handler,
 		},
 		{
 			MethodName: "UpdateReviewAuditRunStatus",

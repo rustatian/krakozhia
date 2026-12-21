@@ -813,6 +813,40 @@ func TestReviewServiceIntegration(t *testing.T) {
 	msgs := asked.GetAudit().GetFindings()[0].GetMessages()
 	questionMsgID := msgs[len(msgs)-1].GetId()
 
+	if _, err := env.reviews.RecordReviewAuditPrompt(ctx, &pb.RecordReviewAuditPromptRequest{
+		ReviewId: reviewID, AuditId: auditID, NodeKey: "agy",
+		Phase: pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_UNSPECIFIED, PromptMd: "bad",
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for unspecified phase, got %v", err)
+	}
+	if _, err := env.reviews.RecordReviewAuditPrompt(ctx, &pb.RecordReviewAuditPromptRequest{
+		ReviewId: reviewID, AuditId: auditID, NodeKey: "agy",
+		Phase:     pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP,
+		FindingId: new(int64(999999)), PromptMd: "bad",
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for missing finding_id, got %v", err)
+	}
+	recorded, err := env.reviews.RecordReviewAuditPrompt(ctx, &pb.RecordReviewAuditPromptRequest{
+		ReviewId: reviewID, AuditId: auditID, NodeKey: "agy",
+		Phase:           pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP,
+		FindingId:       new(findingID),
+		MessageId:       new(questionMsgID),
+		PromptMd:        "Followup revision 3",
+		InjectedContext: []*pb.InjectedContextItem{{Name: "HOST_SKILLS.md", Kind: "skills_catalog", ContentMd: "# Skills"}},
+	})
+	if err != nil || recorded.GetId() <= 0 || recorded.GetAttempt() != 1 {
+		t.Fatalf("RecordReviewAuditPrompt = (%+v, %v)", recorded, err)
+	}
+	if promptsResp, err := env.reviews.GetReviewAuditPrompts(ctx, &pb.GetReviewAuditPromptsRequest{ReviewId: reviewID, AuditId: auditID}); err != nil ||
+		len(promptsResp.GetPrompts()) == 0 || promptsResp.GetPrompts()[0].GetPromptMd() != "Followup revision 3" ||
+		len(promptsResp.GetHistory()) != 2 ||
+		promptsResp.GetHistory()[0].GetPromptMd() != "Audit revision 3" ||
+		promptsResp.GetHistory()[1].GetId() != recorded.GetId() ||
+		promptsResp.GetHistory()[1].GetFindingId() != findingID ||
+		promptsResp.GetHistory()[1].GetMessageId() != questionMsgID {
+		t.Fatalf("GetReviewAuditPrompts after followup = (%+v, %v)", promptsResp, err)
+	}
+
 	replied, err := env.reviews.ReplyReviewFinding(ctx, &pb.ReplyReviewFindingRequest{
 		ReviewId:          reviewID,
 		AuditId:           auditID,
@@ -974,10 +1008,12 @@ func TestReviewSkillsGRPCAuthAndRoundTrip(t *testing.T) {
 		skillMD := []byte("---\nname: go-audit\ndescription: \"Audit Go code.\"\n---\n# Go\n")
 		runSH := []byte("#!/bin/sh\n")
 		upserted, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
-			Name:      "go-audit",
-			Project:   new("krakozhia"),
-			Languages: &pb.ReviewSkillLanguages{Values: []string{"go"}},
-			OverlayMd: new("Check error wrapping."),
+			Name:         "go-audit",
+			Project:      new("krakozhia"),
+			Languages:    &pb.ReviewSkillLanguages{Values: []string{"go"}},
+			PathPatterns: &pb.ReviewSkillStringList{Values: []string{"**/*.go"}},
+			Lenses:       &pb.ReviewSkillStringList{Values: []string{"codex"}},
+			OverlayMd:    new("Check error wrapping."),
 			Files: []*pb.ReviewSkillFileInput{
 				{RelPath: "SKILL.md", Content: skillMD},
 				{RelPath: "scripts/__init__.py", Content: nil},
@@ -988,17 +1024,26 @@ func TestReviewSkillsGRPCAuthAndRoundTrip(t *testing.T) {
 			t.Fatalf("UpsertReviewSkill: %v", err)
 		}
 		sk := upserted.GetSkill()
-		if sk.GetFileCount() != 3 || sk.GetOverlayMd() != "Check error wrapping." || !sk.GetEnabled() {
+		if sk.GetFileCount() != 3 || sk.GetOverlayMd() != "Check error wrapping." || !sk.GetEnabled() ||
+			strings.Join(sk.GetPathPatterns(), ",") != "**/*.go" || strings.Join(sk.GetLenses(), ",") != "codex" {
 			t.Fatalf("unexpected upserted skill: %+v", sk)
 		}
 
-		// Save a non-matching Rust skill to verify GetReviewAuditContext language scoping.
+		// Save a non-matching Rust skill and a tutorial-worker-only Go skill to verify language and lens scoping.
 		if _, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
 			Name:      "rust-only",
 			Languages: &pb.ReviewSkillLanguages{Values: []string{"rust"}},
 			Files:     []*pb.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: rust-only\ndescription: \"Rust only.\"\n---\n")}},
 		}); err != nil {
 			t.Fatalf("UpsertReviewSkill(rust-only): %v", err)
+		}
+		if _, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
+			Name:      "tutorial-go",
+			Languages: &pb.ReviewSkillLanguages{Values: []string{"go"}},
+			Lenses:    &pb.ReviewSkillStringList{Values: []string{"tutorial-worker"}},
+			Files:     []*pb.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: tutorial-go\ndescription: \"Tutorial Go.\"\n---\n")}},
+		}); err != nil {
+			t.Fatalf("UpsertReviewSkill(tutorial-go): %v", err)
 		}
 
 		got, err := env.reviews.GetReviewSkill(ctx, &pb.GetReviewSkillRequest{Name: "go-audit"})
@@ -1025,6 +1070,8 @@ func TestReviewSkillsGRPCAuthAndRoundTrip(t *testing.T) {
 		listResp, err := env.reviews.ListReviewSkills(ctx, &pb.ListReviewSkillsRequest{
 			Project:   "krakozhia",
 			Languages: []string{"go"},
+			FilePaths: []string{"main.go"},
+			Lens:      "codex",
 		})
 		if err != nil {
 			t.Fatalf("ListReviewSkills: %v", err)
@@ -1036,6 +1083,7 @@ func TestReviewSkillsGRPCAuthAndRoundTrip(t *testing.T) {
 		wantTotal := int64(len(skillMD) + len(runSH))
 		if listed.GetName() != "go-audit" || listed.GetDescription() != "Audit Go code." ||
 			listed.GetProject() != "krakozhia" || strings.Join(listed.GetLanguages(), ",") != "go" ||
+			strings.Join(listed.GetPathPatterns(), ",") != "**/*.go" || strings.Join(listed.GetLenses(), ",") != "codex" ||
 			listed.GetOverlayMd() != "Check error wrapping." || listed.GetContentHash() != sk.GetContentHash() ||
 			!listed.GetEnabled() || listed.GetFileCount() != 3 || listed.GetTotalBytes() != wantTotal {
 			t.Fatalf("unexpected ListReviewSkills item: %+v", listed)
@@ -1053,15 +1101,35 @@ func TestReviewSkillsGRPCAuthAndRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CreateReview: %v", err)
 		}
-		auditCtx, err := env.reviews.GetReviewAuditContext(ctx, &pb.GetReviewAuditContextRequest{ReviewId: created.GetReviewId()})
+		auditCtx, err := env.reviews.GetReviewAuditContext(ctx, &pb.GetReviewAuditContextRequest{ReviewId: created.GetReviewId(), Lens: "codex"})
 		if err != nil {
 			t.Fatalf("GetReviewAuditContext: %v", err)
 		}
 		if len(auditCtx.GetReviewSkills()) != 1 || auditCtx.GetReviewSkills()[0].GetName() != "go-audit" {
-			t.Fatalf("unexpected scoped review_skills in audit context: %+v", auditCtx.GetReviewSkills())
+			t.Fatalf("unexpected scoped review_skills in audit context (lens=codex): %+v", auditCtx.GetReviewSkills())
 		}
 
-		// Omitted optional fields preserve project, languages, overlay_md, and enabled.
+		skippedOnly, err := env.reviews.CreateReview(ctx, &pb.CreateReviewRequest{
+			Project: "krakozhia",
+			Title:   "Skipped files only",
+			Branch:  "feat/skipped-only",
+			BaseRef: "main",
+			Files: []*pb.ReviewFileInput{
+				{Path: "go.sum", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, Language: "go", OmittedReason: "lockfile"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateReview(skippedOnly): %v", err)
+		}
+		skippedCtx, err := env.reviews.GetReviewAuditContext(ctx, &pb.GetReviewAuditContextRequest{ReviewId: skippedOnly.GetReviewId(), Lens: "codex"})
+		if err != nil {
+			t.Fatalf("GetReviewAuditContext(skippedOnly): %v", err)
+		}
+		if len(skippedCtx.GetReviewSkills()) != 0 {
+			t.Fatalf("expected skipped-files-only review to exclude language-scoped skills, got %+v", skippedCtx.GetReviewSkills())
+		}
+
+		// Omitted optional fields preserve project, languages, path_patterns, lenses, overlay_md, and enabled.
 		preserved, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
 			Name:  "go-audit",
 			Files: []*pb.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: skillMD}},
@@ -1070,23 +1138,27 @@ func TestReviewSkillsGRPCAuthAndRoundTrip(t *testing.T) {
 			t.Fatalf("UpsertReviewSkill(preserve): %v", err)
 		}
 		if preserved.GetSkill().GetProject() != "krakozhia" || strings.Join(preserved.GetSkill().GetLanguages(), ",") != "go" ||
+			strings.Join(preserved.GetSkill().GetPathPatterns(), ",") != "**/*.go" || strings.Join(preserved.GetSkill().GetLenses(), ",") != "codex" ||
 			preserved.GetSkill().GetOverlayMd() != "Check error wrapping." || !preserved.GetSkill().GetEnabled() {
 			t.Fatalf("omitted optional fields did not preserve metadata: %+v", preserved.GetSkill())
 		}
 
-		// Explicit empty optional fields clear project, languages, overlay_md, and disable skill.
+		// Explicit empty optional fields clear project, languages, path_patterns, lenses, overlay_md, and disable skill.
 		cleared, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
-			Name:      "go-audit",
-			Project:   new(""),
-			Languages: &pb.ReviewSkillLanguages{},
-			OverlayMd: new(""),
-			Enabled:   new(false),
-			Files:     []*pb.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: skillMD}},
+			Name:         "go-audit",
+			Project:      new(""),
+			Languages:    &pb.ReviewSkillLanguages{},
+			PathPatterns: &pb.ReviewSkillStringList{},
+			Lenses:       &pb.ReviewSkillStringList{},
+			OverlayMd:    new(""),
+			Enabled:      new(false),
+			Files:        []*pb.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: skillMD}},
 		})
 		if err != nil {
 			t.Fatalf("UpsertReviewSkill(clear): %v", err)
 		}
 		if cleared.GetSkill().GetProject() != "" || len(cleared.GetSkill().GetLanguages()) != 0 ||
+			len(cleared.GetSkill().GetPathPatterns()) != 0 || len(cleared.GetSkill().GetLenses()) != 0 ||
 			cleared.GetSkill().GetOverlayMd() != "" || cleared.GetSkill().GetEnabled() {
 			t.Fatalf("explicit empty optional fields did not clear metadata: %+v", cleared.GetSkill())
 		}

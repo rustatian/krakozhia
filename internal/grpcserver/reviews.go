@@ -305,7 +305,7 @@ func (s *reviewServer) GetReviewAuditContext(ctx context.Context, req *pb.GetRev
 		return nil, status.Error(codes.InvalidArgument, "revision and base_revision must be non-negative")
 	}
 	svc := s.srv.Reviews()
-	res, err := svc.GetAuditContext(ctx, req.GetReviewId(), int(req.GetRevision()), int(req.GetBaseRevision()))
+	res, err := svc.GetAuditContext(ctx, req.GetReviewId(), int(req.GetRevision()), int(req.GetBaseRevision()), req.GetLens())
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -394,6 +394,10 @@ func (s *reviewServer) GetReviewAuditPrompts(ctx context.Context, req *pb.GetRev
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
+	history, err := s.srv.Reviews().ListAuditPromptHistory(ctx, req.GetReviewId(), req.GetAuditId())
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
 	out := make([]*pb.ReviewAuditRunPrompt, 0, len(prompts))
 	for i := range prompts {
 		p := &prompts[i]
@@ -406,7 +410,32 @@ func (s *reviewServer) GetReviewAuditPrompts(ctx context.Context, req *pb.GetRev
 			FinishedAt:      toTimestampPtr(p.FinishedAt),
 		})
 	}
-	return &pb.GetReviewAuditPromptsResponse{Prompts: out}, nil
+	histOut := make([]*pb.ReviewAuditPromptHistoryEntry, 0, len(history))
+	for i := range history {
+		histOut = append(histOut, reviewAuditPromptHistoryEntryToProto(&history[i]))
+	}
+	return &pb.GetReviewAuditPromptsResponse{Prompts: out, History: histOut}, nil
+}
+
+func (s *reviewServer) RecordReviewAuditPrompt(ctx context.Context, req *pb.RecordReviewAuditPromptRequest) (*pb.RecordReviewAuditPromptResponse, error) {
+	phase, err := reviewAuditPromptPhaseFromProto(req.GetPhase())
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	res, err := s.srv.Reviews().RecordAuditPrompt(ctx, &store.RecordReviewAuditPromptInput{
+		ReviewID:        req.GetReviewId(),
+		AuditID:         req.GetAuditId(),
+		NodeKey:         req.GetNodeKey(),
+		Phase:           phase,
+		FindingID:       req.FindingId,
+		MessageID:       req.MessageId,
+		PromptMD:        req.GetPromptMd(),
+		InjectedContext: injectedContextItemsFromProto(req.GetInjectedContext()),
+	})
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	return &pb.RecordReviewAuditPromptResponse{Id: res.ID, Attempt: clampInt32(res.Attempt)}, nil
 }
 
 func (s *reviewServer) UpdateReviewAuditRunStatus(ctx context.Context, req *pb.UpdateReviewAuditRunStatusRequest) (*pb.UpdateReviewAuditRunStatusResponse, error) {
@@ -632,6 +661,8 @@ func (s *reviewServer) ListReviewSkills(ctx context.Context, req *pb.ListReviewS
 		Languages:               req.GetLanguages(),
 		IncludeLanguageAgnostic: req.GetIncludeLanguageAgnostic(),
 		LanguageAgnosticOnly:    req.GetLanguageAgnosticOnly(),
+		FilePaths:               req.GetFilePaths(),
+		Lens:                    req.GetLens(),
 		IncludeDisabled:         req.GetIncludeDisabled(),
 	})
 	if err != nil {
@@ -669,6 +700,20 @@ func (s *reviewServer) UpsertReviewSkill(ctx context.Context, req *pb.UpsertRevi
 			vals = []string{}
 		}
 		in.Languages = &vals
+	}
+	if req.GetPathPatterns() != nil {
+		vals := req.GetPathPatterns().GetValues()
+		if vals == nil {
+			vals = []string{}
+		}
+		in.PathPatterns = &vals
+	}
+	if req.GetLenses() != nil {
+		vals := req.GetLenses().GetValues()
+		if vals == nil {
+			vals = []string{}
+		}
+		in.Lenses = &vals
 	}
 	skill, err := s.srv.Reviews().UpsertSkill(ctx, in)
 	if err != nil {

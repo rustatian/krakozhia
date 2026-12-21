@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1302,6 +1303,9 @@ type fakeAuditServiceServer struct {
 	lastCtxReq      atomic.Pointer[pb.GetReviewAuditContextRequest]
 	lastStartReq    atomic.Pointer[pb.StartReviewAuditRequest]
 	lastGetReq      atomic.Pointer[pb.GetReviewAuditRequest]
+	lastPromptReq   atomic.Pointer[pb.RecordReviewAuditPromptRequest]
+	lastListSkReq   atomic.Pointer[pb.ListReviewSkillsRequest]
+	lastUpsertSkReq atomic.Pointer[pb.UpsertReviewSkillRequest]
 	lastStatusReq   atomic.Pointer[pb.UpdateReviewAuditRunStatusRequest]
 	lastCompleteReq atomic.Pointer[pb.CompleteReviewAuditRunRequest]
 	lastFailReq     atomic.Pointer[pb.FailReviewAuditRunRequest]
@@ -1332,6 +1336,36 @@ func (f *fakeAuditServiceServer) sampleDetail() *pb.ReviewAuditDetail {
 			Title:         "Bug", CreatedAt: now, UpdatedAt: now,
 		}},
 	}
+}
+
+func (f *fakeAuditServiceServer) RecordReviewAuditPrompt(_ context.Context, req *pb.RecordReviewAuditPromptRequest) (*pb.RecordReviewAuditPromptResponse, error) {
+	f.calls.Add(1)
+	f.lastPromptReq.Store(req)
+	return &pb.RecordReviewAuditPromptResponse{Id: 42, Attempt: 2}, nil
+}
+
+func (f *fakeAuditServiceServer) ListReviewSkills(_ context.Context, req *pb.ListReviewSkillsRequest) (*pb.ListReviewSkillsResponse, error) {
+	f.calls.Add(1)
+	f.lastListSkReq.Store(req)
+	now := timestamppb.New(time.Date(2026, time.December, 18, 15, 0, 0, 0, time.UTC))
+	return &pb.ListReviewSkillsResponse{
+		Skills: []*pb.ReviewSkill{{
+			Name: "go-audit", Languages: []string{"go"}, PathPatterns: []string{"**/*.go"}, Lenses: []string{"codex"},
+			Enabled: true, CreatedAt: now, UpdatedAt: now,
+		}},
+	}, nil
+}
+
+func (f *fakeAuditServiceServer) UpsertReviewSkill(_ context.Context, req *pb.UpsertReviewSkillRequest) (*pb.UpsertReviewSkillResponse, error) {
+	f.calls.Add(1)
+	f.lastUpsertSkReq.Store(req)
+	now := timestamppb.New(time.Date(2026, time.December, 18, 15, 0, 0, 0, time.UTC))
+	return &pb.UpsertReviewSkillResponse{
+		Skill: &pb.ReviewSkill{
+			Name: req.GetName(), PathPatterns: req.GetPathPatterns().GetValues(), Lenses: req.GetLenses().GetValues(),
+			Enabled: true, CreatedAt: now, UpdatedAt: now,
+		},
+	}, nil
 }
 
 func (f *fakeAuditServiceServer) GetReviewAuditContext(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
@@ -1462,14 +1496,49 @@ func TestAuditRPCsAndValidation(t *testing.T) {
 
 	ctx := t.Context()
 
-	auditCtx, err := c.GetReviewAuditContext(ctx, " rev_1 ", 2, 1)
+	auditCtx, err := c.GetReviewAuditContext(ctx, " rev_1 ", 2, 1, " codex ")
 	if err != nil {
 		t.Fatalf("GetReviewAuditContext: %v", err)
 	}
 	if auditCtx.ReviewDetail.URL != "https://kb.example/reviews/rev_1" || auditCtx.BaseDetail == nil ||
 		auditCtx.DesignDoc == nil || auditCtx.GlobalInstructions == nil || len(auditCtx.Learnings) != 1 || auditCtx.PriorAudit == nil ||
-		srv.lastCtxReq.Load().GetReviewId() != "rev_1" || srv.lastCtxReq.Load().GetRevision() != 2 || srv.lastCtxReq.Load().GetBaseRevision() != 1 {
+		srv.lastCtxReq.Load().GetReviewId() != "rev_1" || srv.lastCtxReq.Load().GetRevision() != 2 || srv.lastCtxReq.Load().GetBaseRevision() != 1 ||
+		srv.lastCtxReq.Load().GetLens() != "codex" {
 		t.Fatalf("GetReviewAuditContext mismatch: resp=%+v req=%+v", auditCtx, srv.lastCtxReq.Load())
+	}
+
+	promptRes, err := c.RecordReviewAuditPrompt(ctx, &store.RecordReviewAuditPromptInput{
+		ReviewID: " rev_1 ", AuditID: " aud_1 ", NodeKey: " codex ", Phase: store.ReviewAuditPromptPhaseFollowup,
+		FindingID: new(int64(12)), MessageID: new(int64(5)), PromptMD: "followup prompt",
+		InjectedContext: []store.InjectedContextItem{{Name: "HOST_SKILLS.md", Kind: "skills_catalog", ContentMD: "# Skills"}},
+	})
+	if err != nil || promptRes.ID != 42 || promptRes.Attempt != 2 ||
+		srv.lastPromptReq.Load().GetPhase() != pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP ||
+		srv.lastPromptReq.Load().GetFindingId() != 12 || srv.lastPromptReq.Load().GetMessageId() != 5 ||
+		len(srv.lastPromptReq.Load().GetInjectedContext()) != 1 {
+		t.Fatalf("RecordReviewAuditPrompt = (%+v, %v), req=%+v", promptRes, err, srv.lastPromptReq.Load())
+	}
+
+	skills, err := c.ListReviewSkills(ctx, store.ReviewSkillFilter{FilePaths: []string{"main.go"}, Lens: "codex"})
+	if err != nil || len(skills) != 1 || !slices.Equal(skills[0].PathPatterns, []string{"**/*.go"}) || !slices.Equal(skills[0].Lenses, []string{"codex"}) ||
+		!slices.Equal(srv.lastListSkReq.Load().GetFilePaths(), []string{"main.go"}) || srv.lastListSkReq.Load().GetLens() != "codex" {
+		t.Fatalf("ListReviewSkills = (%+v, %v), req=%+v", skills, err, srv.lastListSkReq.Load())
+	}
+
+	upsertedSkill, err := c.UpsertReviewSkill(ctx, &store.UpsertReviewSkillInput{
+		Name: "go-audit", PathPatterns: new([]string{"**/*.go"}), Lenses: new([]string{"codex"}),
+		Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("# Skill")}},
+	})
+	if err != nil || !slices.Equal(upsertedSkill.PathPatterns, []string{"**/*.go"}) || !slices.Equal(upsertedSkill.Lenses, []string{"codex"}) ||
+		srv.lastUpsertSkReq.Load().GetPathPatterns() == nil || srv.lastUpsertSkReq.Load().GetLenses() == nil {
+		t.Fatalf("UpsertReviewSkill = (%+v, %v), req=%+v", upsertedSkill, err, srv.lastUpsertSkReq.Load())
+	}
+	if _, err := c.UpsertReviewSkill(ctx, &store.UpsertReviewSkillInput{
+		Name: "go-audit", PathPatterns: new([]string{}), Lenses: new([]string{}),
+		Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("# Skill")}},
+	}); err != nil || srv.lastUpsertSkReq.Load().GetPathPatterns() == nil || len(srv.lastUpsertSkReq.Load().GetPathPatterns().GetValues()) != 0 ||
+		srv.lastUpsertSkReq.Load().GetLenses() == nil || len(srv.lastUpsertSkReq.Load().GetLenses().GetValues()) != 0 {
+		t.Fatalf("UpsertReviewSkill(clear) err=%v req=%+v", err, srv.lastUpsertSkReq.Load())
 	}
 
 	startResp, err := c.StartReviewAudit(ctx, " rev_1 ", &api.StartReviewAuditRequest{
@@ -1544,7 +1613,12 @@ func TestAuditRPCsAndValidation(t *testing.T) {
 		wantSubstr string
 		call       func() error
 	}{
-		{name: "context_blank_review", wantSubstr: "review id is required", call: func() error { _, err := c.GetReviewAuditContext(ctx, "  ", 1, 0); return err }},
+		{name: "context_blank_review", wantSubstr: "review id is required", call: func() error { _, err := c.GetReviewAuditContext(ctx, "  ", 1, 0, ""); return err }},
+		{name: "prompt_nil_input", wantSubstr: "prompt input is required", call: func() error { _, err := c.RecordReviewAuditPrompt(ctx, nil); return err }},
+		{name: "prompt_bad_phase", wantSubstr: "unsupported prompt phase", call: func() error {
+			_, err := c.RecordReviewAuditPrompt(ctx, &store.RecordReviewAuditPromptInput{ReviewID: "rev_1", AuditID: "aud_1", NodeKey: "codex", Phase: "unknown", PromptMD: "p"})
+			return err
+		}},
 		{name: "start_blank_review", wantSubstr: "review id is required", call: func() error { _, err := c.StartReviewAudit(ctx, "", &api.StartReviewAuditRequest{}); return err }},
 		{name: "start_bad_mode", wantSubstr: "invalid audit mode", call: func() error {
 			_, err := c.StartReviewAudit(ctx, "rev_1", &api.StartReviewAuditRequest{Mode: "quick"})

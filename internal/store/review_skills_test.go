@@ -177,12 +177,13 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 	png := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
 	skillMD := []byte("---\nname: rust-audit\ndescription: \"Audit Rust crates.\"\n---\n# Rust Audit\n")
 
-	rsGoLangs := []string{"rs", "go"}
 	created, err := st.UpsertReviewSkill(ctx, &store.UpsertReviewSkillInput{
-		Name:      "rust-audit",
-		Project:   new("old-proj"),
-		Languages: &rsGoLangs,
-		OverlayMD: new(overlay),
+		Name:         "rust-audit",
+		Project:      new("old-proj"),
+		Languages:    new([]string{"rs", "go"}),
+		PathPatterns: new([]string{"**/*.rs", "crates/**"}),
+		Lenses:       new([]string{"codex", "correctness-security"}),
+		OverlayMD:    new(overlay),
 		Files: []store.ReviewSkillFileInput{
 			{RelPath: "SKILL.md", Content: skillMD},
 			{RelPath: "scripts/check.sh", Content: []byte("#!/bin/sh\necho ok\n"), Executable: true},
@@ -194,11 +195,15 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertReviewSkill(create): %v", err)
 	}
-	if created.Project != "old-proj" || !slices.Equal(created.Languages, []string{"go", "rust"}) || created.OverlayMD != overlay || created.FileCount != 5 || !created.Enabled {
+	if created.Project != "old-proj" ||
+		!slices.Equal(created.Languages, []string{"go", "rust"}) ||
+		!slices.Equal(created.PathPatterns, []string{"**/*.rs", "crates/**"}) ||
+		!slices.Equal(created.Lenses, []string{"codex", "correctness-security"}) ||
+		created.OverlayMD != overlay || created.FileCount != 5 || !created.Enabled {
 		t.Fatalf("unexpected created skill: %+v", created)
 	}
 
-	// Re-syncing files without metadata flags preserves project, languages, overlay_md, and enabled.
+	// Re-syncing files without metadata flags preserves project, languages, path_patterns, lenses, overlay_md, and enabled.
 	resynced, err := st.UpsertReviewSkill(ctx, &store.UpsertReviewSkillInput{
 		Name: "rust-audit",
 		Files: []store.ReviewSkillFileInput{
@@ -212,7 +217,12 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertReviewSkill(resync): %v", err)
 	}
-	if resynced.ContentHash != created.ContentHash || resynced.OverlayMD != overlay || resynced.Project != "old-proj" || !slices.Equal(resynced.Languages, []string{"go", "rust"}) {
+	if resynced.ContentHash != created.ContentHash ||
+		resynced.OverlayMD != overlay ||
+		resynced.Project != "old-proj" ||
+		!slices.Equal(resynced.Languages, []string{"go", "rust"}) ||
+		!slices.Equal(resynced.PathPatterns, []string{"**/*.rs", "crates/**"}) ||
+		!slices.Equal(resynced.Lenses, []string{"codex", "correctness-security"}) {
 		t.Fatalf("resync did not preserve metadata/hash: got %+v want %+v", resynced, created)
 	}
 
@@ -242,27 +252,29 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 		t.Fatalf("file order = %v, want COLLATE C order %v", gotOrder, wantOrder)
 	}
 
-	// Verify clearing project, languages, and overlay_md works via explicit empty pointers.
-	emptyLangs := []string{}
+	// Verify clearing project, languages, path_patterns, lenses, and overlay_md works via explicit empty pointers.
 	cleared, err := st.UpsertReviewSkill(ctx, &store.UpsertReviewSkillInput{
-		Name:      "rust-audit",
-		Project:   new(""),
-		Languages: &emptyLangs,
-		OverlayMD: new(""),
-		Files:     []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: skillMD}},
+		Name:         "rust-audit",
+		Project:      new(""),
+		Languages:    new([]string{}),
+		PathPatterns: new([]string{}),
+		Lenses:       new([]string{}),
+		OverlayMD:    new(""),
+		Files:        []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: skillMD}},
 	})
 	if err != nil {
 		t.Fatalf("UpsertReviewSkill(clear): %v", err)
 	}
-	if cleared.Project != "" || len(cleared.Languages) != 0 || cleared.OverlayMD != "" || cleared.ContentHash == created.ContentHash || cleared.FileCount != 1 {
+	if cleared.Project != "" || len(cleared.Languages) != 0 || len(cleared.PathPatterns) != 0 || len(cleared.Lenses) != 0 || cleared.OverlayMD != "" || cleared.ContentHash == created.ContentHash || cleared.FileCount != 1 {
 		t.Fatalf("expected cleared metadata and updated hash, got %+v", cleared)
 	}
 
-	// Seed enabled/disabled skills across projects and languages for flat filter matrix.
+	// Seed enabled/disabled skills across projects, languages, path patterns, and lenses for flat filter matrix.
 	seedSkills := []store.UpsertReviewSkillInput{
-		{Name: "proj-rust", Project: new("new-proj"), Languages: new([]string{"rust"}), Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: proj-rust\ndescription: Proj Rust.\n---\n")}}},
+		{Name: "proj-rust", Project: new("new-proj"), Languages: new([]string{"rust"}), PathPatterns: new([]string{"crates/**"}), Lenses: new([]string{"correctness-security"}), Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: proj-rust\ndescription: Proj Rust.\n---\n")}}},
 		{Name: "proj-any", Project: new("new-proj"), Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: proj-any\ndescription: Proj Any.\n---\n")}}},
-		{Name: "gen-go", Languages: new([]string{"go"}), Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: gen-go\ndescription: Gen Go.\n---\n")}}},
+		{Name: "gen-go", Languages: new([]string{"go"}), Lenses: new([]string{"tutorial-worker"}), Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: gen-go\ndescription: Gen Go.\n---\n")}}},
+		{Name: "gen-ci", Languages: new([]string{"yaml"}), PathPatterns: new([]string{".github/workflows/**"}), Lenses: new([]string{"infra-ops"}), Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: gen-ci\ndescription: Gen CI.\n---\n")}}},
 		{Name: "gen-disabled", Enabled: new(false), Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: gen-disabled\ndescription: Disabled.\n---\n")}}},
 	}
 	for i := range seedSkills {
@@ -279,13 +291,20 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 		filter store.ReviewSkillFilter
 		want   []string
 	}{
-		{name: "enabled_all", filter: store.ReviewSkillFilter{}, want: []string{"gen-go", "proj-any", "proj-rust", "rust-audit"}},
-		{name: "general_only", filter: store.ReviewSkillFilter{Project: "general"}, want: []string{"gen-go", "rust-audit"}},
+		{name: "enabled_all", filter: store.ReviewSkillFilter{}, want: []string{"gen-ci", "gen-go", "proj-any", "proj-rust", "rust-audit"}},
+		{name: "general_only", filter: store.ReviewSkillFilter{Project: "general"}, want: []string{"gen-ci", "gen-go", "rust-audit"}},
 		{name: "project_only_via_alias", filter: store.ReviewSkillFilter{Project: "alias-proj"}, want: []string{"proj-any", "proj-rust"}},
 		{name: "project_and_general_rust_or_agnostic", filter: store.ReviewSkillFilter{Project: "new-proj", IncludeGeneral: true, Languages: []string{"rust"}, IncludeLanguageAgnostic: true}, want: []string{"proj-any", "proj-rust", "rust-audit"}},
 		{name: "language_go_only", filter: store.ReviewSkillFilter{Languages: []string{"go"}}, want: []string{"gen-go"}},
 		{name: "language_agnostic_only", filter: store.ReviewSkillFilter{LanguageAgnosticOnly: true}, want: []string{"proj-any", "rust-audit"}},
-		{name: "include_disabled", filter: store.ReviewSkillFilter{IncludeDisabled: true}, want: []string{"gen-disabled", "gen-go", "proj-any", "proj-rust", "rust-audit"}},
+		{name: "path_beats_lang_miss_for_ci", filter: store.ReviewSkillFilter{Languages: []string{"markdown"}, FilePaths: []string{".github/workflows/ci.yaml"}}, want: []string{"gen-ci"}},
+		{name: "path_miss_excludes_yaml_ci", filter: store.ReviewSkillFilter{Languages: []string{"yaml"}, FilePaths: []string{"k8s/app.yaml"}}, want: []string{}},
+		{name: "empty_paths_matching_lang_includes_ci", filter: store.ReviewSkillFilter{Languages: []string{"yaml"}, IncludeLanguageAgnostic: true}, want: []string{"gen-ci", "proj-any", "rust-audit"}},
+		{name: "empty_paths_nonmatching_lang_excludes_ci", filter: store.ReviewSkillFilter{Languages: []string{"go"}, IncludeLanguageAgnostic: true}, want: []string{"gen-go", "proj-any", "rust-audit"}},
+		{name: "path_and_matching_lens", filter: store.ReviewSkillFilter{Languages: []string{"markdown"}, FilePaths: []string{".github/workflows/ci.yaml"}, Lens: "infra-ops"}, want: []string{"gen-ci"}},
+		{name: "path_and_mismatching_lens", filter: store.ReviewSkillFilter{Languages: []string{"markdown"}, FilePaths: []string{".github/workflows/ci.yaml"}, Lens: "codex"}, want: []string{}},
+		{name: "lens_filters_matching_or_unrestricted", filter: store.ReviewSkillFilter{Lens: "tutorial-worker"}, want: []string{"gen-go", "proj-any", "rust-audit"}},
+		{name: "include_disabled", filter: store.ReviewSkillFilter{IncludeDisabled: true}, want: []string{"gen-ci", "gen-disabled", "gen-go", "proj-any", "proj-rust", "rust-audit"}},
 	}
 	for _, tc := range filterCases {
 		t.Run(tc.name, func(t *testing.T) {

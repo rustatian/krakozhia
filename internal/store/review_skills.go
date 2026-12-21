@@ -35,17 +35,19 @@ type SkillFrontmatter struct {
 
 // ReviewSkill represents metadata for one database-backed multi-file code review skill.
 type ReviewSkill struct {
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	Project     string    `json:"project,omitempty"`
-	Languages   []string  `json:"languages"`
-	OverlayMD   string    `json:"overlay_md,omitempty"`
-	ContentHash string    `json:"content_hash"`
-	Enabled     bool      `json:"enabled"`
-	FileCount   int       `json:"file_count"`
-	TotalBytes  int64     `json:"total_bytes"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	Name         string    `json:"name"`
+	Description  string    `json:"description"`
+	Project      string    `json:"project,omitempty"`
+	Languages    []string  `json:"languages"`
+	PathPatterns []string  `json:"path_patterns"`
+	Lenses       []string  `json:"lenses"`
+	OverlayMD    string    `json:"overlay_md,omitempty"`
+	ContentHash  string    `json:"content_hash"`
+	Enabled      bool      `json:"enabled"`
+	FileCount    int       `json:"file_count"`
+	TotalBytes   int64     `json:"total_bytes"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // ReviewSkillFile stores one file belonging to a review skill.
@@ -72,21 +74,25 @@ type ReviewSkillFileInput struct {
 
 // UpsertReviewSkillInput configures creating or replacing a review skill's files and optional metadata fields.
 type UpsertReviewSkillInput struct {
-	Name      string
-	Project   *string
-	Languages *[]string
-	OverlayMD *string
-	Enabled   *bool
-	Files     []ReviewSkillFileInput
+	Name         string
+	Project      *string
+	Languages    *[]string
+	PathPatterns *[]string
+	Lenses       *[]string
+	OverlayMD    *string
+	Enabled      *bool
+	Files        []ReviewSkillFileInput
 }
 
-// ReviewSkillFilter filters listed review skills by project, languages, and enabled status.
+// ReviewSkillFilter filters listed review skills by project, languages, file paths, lens, and enabled status.
 type ReviewSkillFilter struct {
 	Project                 string
 	IncludeGeneral          bool
 	Languages               []string
 	IncludeLanguageAgnostic bool
 	LanguageAgnosticOnly    bool
+	FilePaths               []string
+	Lens                    string
 	IncludeDisabled         bool
 }
 
@@ -345,25 +351,35 @@ func (s *Store) UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillInpu
 
 	project := ""
 	languages := []string{}
+	pathPatterns := []string{}
+	lenses := []string{}
 	overlayMD := ""
 	enabled := true
 
 	var (
-		existingProject   string
-		existingLanguages []string
-		existingOverlay   string
-		existingEnabled   bool
+		existingProject      string
+		existingLanguages    []string
+		existingPathPatterns []string
+		existingLenses       []string
+		existingOverlay      string
+		existingEnabled      bool
 	)
 	scanErr := tx.QueryRow(ctx, `
-		SELECT project, languages, overlay_md, enabled
+		SELECT project, languages, path_patterns, lenses, overlay_md, enabled
 		FROM review_skills
 		WHERE name = $1
-		FOR UPDATE`, name).Scan(&existingProject, &existingLanguages, &existingOverlay, &existingEnabled)
+		FOR UPDATE`, name).Scan(&existingProject, &existingLanguages, &existingPathPatterns, &existingLenses, &existingOverlay, &existingEnabled)
 	switch {
 	case scanErr == nil:
 		project = existingProject
 		if existingLanguages != nil {
 			languages = existingLanguages
+		}
+		if existingPathPatterns != nil {
+			pathPatterns = existingPathPatterns
+		}
+		if existingLenses != nil {
+			lenses = existingLenses
 		}
 		overlayMD = existingOverlay
 		enabled = existingEnabled
@@ -382,6 +398,20 @@ func (s *Store) UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillInpu
 		}
 		languages = normLangs
 	}
+	if in.PathPatterns != nil {
+		normPatterns, err := NormalizeReviewSkillPathPatterns(*in.PathPatterns)
+		if err != nil {
+			return ReviewSkill{}, err
+		}
+		pathPatterns = normPatterns
+	}
+	if in.Lenses != nil {
+		normLenses, err := NormalizeReviewSkillLenses(*in.Lenses)
+		if err != nil {
+			return ReviewSkill{}, err
+		}
+		lenses = normLenses
+	}
 	if in.OverlayMD != nil {
 		overlayMD = strings.TrimSpace(*in.OverlayMD)
 	}
@@ -395,23 +425,27 @@ func (s *Store) UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillInpu
 	contentHash := ComputeReviewSkillContentHash(files, overlayMD)
 	var skill ReviewSkill
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO review_skills (name, description, project, languages, overlay_md, content_hash, enabled)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO review_skills (name, description, project, languages, path_patterns, lenses, overlay_md, content_hash, enabled)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (name) DO UPDATE SET
 			description = EXCLUDED.description,
 			project = EXCLUDED.project,
 			languages = EXCLUDED.languages,
+			path_patterns = EXCLUDED.path_patterns,
+			lenses = EXCLUDED.lenses,
 			overlay_md = EXCLUDED.overlay_md,
 			content_hash = EXCLUDED.content_hash,
 			enabled = EXCLUDED.enabled,
 			updated_at = NOW()
-		RETURNING name, description, project, languages, overlay_md, content_hash, enabled, created_at, updated_at`,
-		name, description, project, languages, overlayMD, contentHash, enabled,
+		RETURNING name, description, project, languages, path_patterns, lenses, overlay_md, content_hash, enabled, created_at, updated_at`,
+		name, description, project, languages, pathPatterns, lenses, overlayMD, contentHash, enabled,
 	).Scan(
 		&skill.Name,
 		&skill.Description,
 		&skill.Project,
 		&skill.Languages,
+		&skill.PathPatterns,
+		&skill.Lenses,
 		&skill.OverlayMD,
 		&skill.ContentHash,
 		&skill.Enabled,
@@ -422,6 +456,12 @@ func (s *Store) UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillInpu
 	}
 	if skill.Languages == nil {
 		skill.Languages = []string{}
+	}
+	if skill.PathPatterns == nil {
+		skill.PathPatterns = []string{}
+	}
+	if skill.Lenses == nil {
+		skill.Lenses = []string{}
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM review_skill_files WHERE skill_name = $1`, name); err != nil {
@@ -495,12 +535,24 @@ func (s *Store) ListReviewSkills(ctx context.Context, filter ReviewSkillFilter) 
 		}
 	}
 
+	lensFilter := ""
+	if trimmedLens := strings.TrimSpace(filter.Lens); trimmedLens != "" {
+		normLenses, err := NormalizeReviewSkillLenses([]string{trimmedLens})
+		if err != nil {
+			return nil, err
+		}
+		lensFilter = normLenses[0]
+	}
+	hasFilePaths := len(filter.FilePaths) > 0
+
 	rows, err := s.pool.Query(ctx, `
 		SELECT
 			s.name,
 			s.description,
 			s.project,
 			s.languages,
+			s.path_patterns,
+			s.lenses,
 			s.overlay_md,
 			s.content_hash,
 			s.enabled,
@@ -525,17 +577,21 @@ func (s *Store) ListReviewSkills(ctx context.Context, filter ReviewSkillFilter) 
 			OR ($2 = 'project_or_general' AND s.project IN ('', $3))
 		  )
 		  AND (
-			$4 = 'all'
+			($7::boolean AND cardinality(s.path_patterns) > 0)
+			OR $4 = 'all'
 			OR ($4 = 'none' AND cardinality(s.languages) = 0)
 			OR ($4 = 'langs' AND s.languages && $5::text[])
 			OR ($4 = 'langs_or_none' AND (cardinality(s.languages) = 0 OR s.languages && $5::text[]))
 		  )
+		  AND ($6 = '' OR cardinality(s.lenses) = 0 OR $6 = ANY(s.lenses))
 		ORDER BY s.name ASC`,
 		filter.IncludeDisabled,
 		projectMode,
 		projectVal,
 		languageMode,
 		filterLangs,
+		lensFilter,
+		hasFilePaths,
 	)
 	if err != nil {
 		return nil, err
@@ -550,6 +606,8 @@ func (s *Store) ListReviewSkills(ctx context.Context, filter ReviewSkillFilter) 
 			&sk.Description,
 			&sk.Project,
 			&sk.Languages,
+			&sk.PathPatterns,
+			&sk.Lenses,
 			&sk.OverlayMD,
 			&sk.ContentHash,
 			&sk.Enabled,
@@ -562,6 +620,15 @@ func (s *Store) ListReviewSkills(ctx context.Context, filter ReviewSkillFilter) 
 		}
 		if sk.Languages == nil {
 			sk.Languages = []string{}
+		}
+		if sk.PathPatterns == nil {
+			sk.PathPatterns = []string{}
+		}
+		if sk.Lenses == nil {
+			sk.Lenses = []string{}
+		}
+		if hasFilePaths && len(sk.PathPatterns) > 0 && !SkillMatchesAnyFilePath(sk.PathPatterns, filter.FilePaths) {
+			continue
 		}
 		out = append(out, sk)
 	}
@@ -585,13 +652,15 @@ func (s *Store) GetReviewSkill(ctx context.Context, rawName string) (ReviewSkill
 
 	var sk ReviewSkill
 	err = tx.QueryRow(ctx, `
-		SELECT name, description, project, languages, overlay_md, content_hash, enabled, created_at, updated_at
+		SELECT name, description, project, languages, path_patterns, lenses, overlay_md, content_hash, enabled, created_at, updated_at
 		FROM review_skills
 		WHERE name = $1`, name).Scan(
 		&sk.Name,
 		&sk.Description,
 		&sk.Project,
 		&sk.Languages,
+		&sk.PathPatterns,
+		&sk.Lenses,
 		&sk.OverlayMD,
 		&sk.ContentHash,
 		&sk.Enabled,
@@ -606,6 +675,12 @@ func (s *Store) GetReviewSkill(ctx context.Context, rawName string) (ReviewSkill
 	}
 	if sk.Languages == nil {
 		sk.Languages = []string{}
+	}
+	if sk.PathPatterns == nil {
+		sk.PathPatterns = []string{}
+	}
+	if sk.Lenses == nil {
+		sk.Lenses = []string{}
 	}
 
 	rows, err := tx.Query(ctx, `

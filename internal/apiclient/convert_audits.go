@@ -490,26 +490,55 @@ func injectedContextItemsToProto(items []store.InjectedContextItem) []*pb.Inject
 	return out
 }
 
+func reviewAuditPromptPhaseToProto(phase string) (pb.ReviewAuditPromptPhase, error) {
+	switch phase {
+	case store.ReviewAuditPromptPhasePass1:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PASS1, nil
+	case store.ReviewAuditPromptPhaseFollowup:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP, nil
+	case store.ReviewAuditPromptPhasePlanner:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PLANNER, nil
+	case store.ReviewAuditPromptPhaseSynthesizer:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER, nil
+	default:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_UNSPECIFIED, invalidArgError("unsupported prompt phase " + phase)
+	}
+}
+
 func reviewSkillFromProto(sk *pb.ReviewSkill) store.ReviewSkill {
 	if sk == nil {
-		return store.ReviewSkill{Languages: []string{}}
+		return store.ReviewSkill{
+			Languages:    []string{},
+			PathPatterns: []string{},
+			Lenses:       []string{},
+		}
 	}
 	langs := sk.GetLanguages()
 	if langs == nil {
 		langs = []string{}
 	}
+	paths := sk.GetPathPatterns()
+	if paths == nil {
+		paths = []string{}
+	}
+	lenses := sk.GetLenses()
+	if lenses == nil {
+		lenses = []string{}
+	}
 	return store.ReviewSkill{
-		Name:        sk.GetName(),
-		Description: sk.GetDescription(),
-		Project:     sk.GetProject(),
-		Languages:   langs,
-		OverlayMD:   sk.GetOverlayMd(),
-		ContentHash: sk.GetContentHash(),
-		Enabled:     sk.GetEnabled(),
-		FileCount:   int(sk.GetFileCount()),
-		TotalBytes:  sk.GetTotalBytes(),
-		CreatedAt:   fromTimestamp(sk.GetCreatedAt()),
-		UpdatedAt:   fromTimestamp(sk.GetUpdatedAt()),
+		Name:         sk.GetName(),
+		Description:  sk.GetDescription(),
+		Project:      sk.GetProject(),
+		Languages:    langs,
+		PathPatterns: paths,
+		Lenses:       lenses,
+		OverlayMD:    sk.GetOverlayMd(),
+		ContentHash:  sk.GetContentHash(),
+		Enabled:      sk.GetEnabled(),
+		FileCount:    int(sk.GetFileCount()),
+		TotalBytes:   sk.GetTotalBytes(),
+		CreatedAt:    fromTimestamp(sk.GetCreatedAt()),
+		UpdatedAt:    fromTimestamp(sk.GetUpdatedAt()),
 	}
 }
 

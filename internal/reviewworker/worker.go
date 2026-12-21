@@ -39,6 +39,7 @@ const (
 	reviewHeartbeatInterval         = 15 * time.Second
 	reviewStatusPushMinGap          = 5 * time.Second
 	reviewStatusPushTimeout         = 3 * time.Second
+	reviewPromptPushTimeout         = 15 * time.Second
 	reviewWorkflowWorkerStopTimeout = 15 * time.Second
 	reviewActivityWorkerStopTimeout = reviewwf.DefaultReviewerRunTimeout
 	workflowWorkerInitialBackoff    = 2 * time.Second
@@ -406,7 +407,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	defer hb.Close()
 	hb.PushStatus(ctx, resumeSession, "Fetching review snapshot")
 
-	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, in.ReviewID, in.Revision, string(in.Mode), in.BaseRevision)
+	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, reviewer, in.ReviewID, in.Revision, string(in.Mode), in.BaseRevision)
 	if err != nil {
 		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, resumeSession, err, reviewerErrorHints{})
 	}
@@ -421,8 +422,8 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	prompt := buildReviewerAuditPrompt(reviewer, &detail, string(in.Mode), in.BaseRevision, ws)
 	hb.Update(ctx, resumeSession, "Running "+reviewer)
 	{
-		snapCtx, snapCancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
-		_, _ = a.client.UpdateReviewAuditRunStatus(snapCtx, in.ReviewID, in.AuditID, reviewer, &api.UpdateReviewAuditRunRequest{
+		snapCtx, snapCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
+		_, snapErr := a.client.UpdateReviewAuditRunStatus(snapCtx, in.ReviewID, in.AuditID, reviewer, &api.UpdateReviewAuditRunRequest{
 			Status:          store.AuditRunStatusRunning,
 			StageMessage:    "Running " + reviewer,
 			SessionID:       resumeSession,
@@ -430,6 +431,15 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 			InjectedContext: ws.injectedContext,
 		})
 		snapCancel()
+		if snapErr != nil {
+			slog.Warn("failed to record Pass 1 audit prompt snapshot",
+				"review_id", in.ReviewID,
+				"audit_id", in.AuditID,
+				"reviewer", reviewer,
+				"error", snapErr,
+			)
+			return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, resumeSession, snapErr, reviewerErrorHints{})
+		}
 	}
 	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
 		Reviewer:        reviewer,
@@ -577,7 +587,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		)
 	}
 
-	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, in.ReviewID, in.Revision, auditDetail.Audit.Mode, auditDetail.Audit.BaseRevision)
+	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, reviewer, in.ReviewID, in.Revision, auditDetail.Audit.Mode, auditDetail.Audit.BaseRevision)
 	if err != nil {
 		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, err)
 	}
@@ -590,6 +600,29 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	outFile := filepath.Join(ws.jobDir, "followup_output.json")
 
 	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws)
+	promptCtx, promptCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
+	_, promptErr := a.client.RecordReviewAuditPrompt(promptCtx, &store.RecordReviewAuditPromptInput{
+		ReviewID:        in.ReviewID,
+		AuditID:         in.AuditID,
+		NodeKey:         reviewer,
+		Phase:           store.ReviewAuditPromptPhaseFollowup,
+		FindingID:       new(in.FindingID),
+		MessageID:       new(in.MessageID),
+		PromptMD:        prompt,
+		InjectedContext: ws.injectedContext,
+	})
+	promptCancel()
+	if promptErr != nil {
+		slog.Warn("failed to record follow-up prompt history",
+			"review_id", in.ReviewID,
+			"audit_id", in.AuditID,
+			"node_key", reviewer,
+			"finding_id", in.FindingID,
+			"message_id", in.MessageID,
+			"error", promptErr,
+		)
+		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
+	}
 	hb.Update(ctx, resumeSession, "Running follow-up on "+reviewer)
 	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
 		Reviewer:        reviewer,
@@ -1046,6 +1079,7 @@ type auditWorkspace struct {
 	maxRetainedRepoOverlays int
 	dbSkillPins             []pinnedSkillDir
 	skillDirs               []string
+	hostSkillsPath          string
 	hostSkillCount          int
 	globalInstructions      string
 	designDocID             string
@@ -1073,6 +1107,13 @@ func (ws *auditWorkspace) Close() error {
 // sharing the same stable per-review workspace directory.
 var reviewWorkspaceMu sync.Mutex
 
+func reviewerSkillLens(reviewer string) string {
+	if normalizeAgentKind(reviewer, "") == store.ReviewerCodex {
+		return "codex"
+	}
+	return ""
+}
+
 func materializeReviewAuditWorkspace(
 	ctx context.Context,
 	apiClient *apiclient.Client,
@@ -1080,6 +1121,7 @@ func materializeReviewAuditWorkspace(
 	repoMap map[string]string,
 	extraSkillDirs []string,
 	repoFetchCfg repoFetchConfig,
+	reviewer string,
 	reviewID string,
 	revision int,
 	mode string,
@@ -1089,7 +1131,8 @@ func materializeReviewAuditWorkspace(
 	if mode == store.AuditModeDelta && baseRevision > 0 {
 		reqBaseRev = baseRevision
 	}
-	// Keep a stable per-review root so resumed Codex threads keep a valid working directory across turns.
+	lens := reviewerSkillLens(reviewer)
+	// Keep a stable per-review root for shared snapshots/overlays and a per-reviewer subdir so concurrent agents keep isolated skill catalogs and Codex cwd.
 	baseRoot := cmp.Or(strings.TrimSpace(workRoot), filepath.Join(os.TempDir(), "krakozhia-review-work"))
 	var (
 		bundle      api.ReviewAuditContextResponse
@@ -1098,7 +1141,7 @@ func materializeReviewAuditWorkspace(
 		err         error
 	)
 	for attempt := range 2 {
-		bundle, err = apiClient.GetReviewAuditContext(ctx, reviewID, revision, reqBaseRev)
+		bundle, err = apiClient.GetReviewAuditContext(ctx, reviewID, revision, reqBaseRev, lens)
 		if err != nil {
 			return nil, api.ReviewDetailResponse{}, err
 		}
@@ -1113,13 +1156,15 @@ func materializeReviewAuditWorkspace(
 	}
 	detail := bundle.ReviewDetail
 
-	stableReviewDir := filepath.Join(baseRoot, sanitizePathToken(reviewID))
-	if err := os.MkdirAll(stableReviewDir, 0o700); err != nil {
+	sharedReviewDir := filepath.Join(baseRoot, sanitizePathToken(reviewID))
+	reviewerDirName := "agent-" + cmp.Or(sanitizePathToken(reviewer), "default")
+	reviewerWorkDir := filepath.Join(sharedReviewDir, reviewerDirName)
+	if err := os.MkdirAll(reviewerWorkDir, 0o700); err != nil {
 		releaseDBSkillPins(dbSkillPins)
 		return nil, api.ReviewDetailResponse{}, err
 	}
 
-	jobDir, err := os.MkdirTemp(stableReviewDir, "job-*")
+	jobDir, err := os.MkdirTemp(reviewerWorkDir, "job-*")
 	if err != nil {
 		releaseDBSkillPins(dbSkillPins)
 		return nil, api.ReviewDetailResponse{}, err
@@ -1132,11 +1177,11 @@ func materializeReviewAuditWorkspace(
 		}
 	}
 
-	refDir := filepath.Join(stableReviewDir, fmt.Sprintf("rev-%d", detail.Revision.Revision))
+	refDir := filepath.Join(sharedReviewDir, fmt.Sprintf("rev-%d", detail.Revision.Revision))
 	reviewSnapshotDir := filepath.Join(refDir, "review")
 	var repoOverlayPin pinnedRepoOverlay
 	if repoMapDir == "" {
-		repoOverlayPin = materializeGitHubRepoOverlay(ctx, repoFetchCfg, baseRoot, stableReviewDir, refDir, &detail.ReviewDetail)
+		repoOverlayPin = materializeGitHubRepoOverlay(ctx, repoFetchCfg, baseRoot, sharedReviewDir, refDir, &detail.ReviewDetail)
 	}
 	globalInstructions := ""
 	if bundle.GlobalInstructions != nil {
@@ -1224,7 +1269,7 @@ func materializeReviewAuditWorkspace(
 	ws := &auditWorkspace{
 		jobDir:                  jobDir,
 		workRoot:                baseRoot,
-		workDir:                 stableReviewDir,
+		workDir:                 reviewerWorkDir,
 		refDir:                  refDir,
 		repoMapDir:              repoMapDir,
 		repoOverlayDir:          repoOverlayPin.dir,
@@ -1232,6 +1277,7 @@ func materializeReviewAuditWorkspace(
 		maxRetainedRepoOverlays: repoFetchCfg.retentionLimit(),
 		dbSkillPins:             dbSkillPins,
 		skillDirs:               skillDirs,
+		hostSkillsPath:          filepath.Join(reviewerWorkDir, "HOST_SKILLS.md"),
 		hostSkillCount:          len(hostSkills) + 1,
 		globalInstructions:      globalInstructions,
 		designDocID:             designDocID,
@@ -1242,9 +1288,10 @@ func materializeReviewAuditWorkspace(
 	}
 
 	reviewWorkspaceMu.Lock()
+	var catalogMD string
 	writeErr := gitdiff.WriteReviewSnapshotDir(reviewSnapshotDir, &detail.ReviewDetail, 0o400, false)
 	if writeErr == nil {
-		writeErr = materializeInstructionsAndSkills(stableReviewDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
+		catalogMD, writeErr = materializeInstructionsAndSkills(reviewerWorkDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
 	}
 	if writeErr == nil {
 		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, designDocMD, bundlesMD, bundle.Learnings, bundle.PriorAudit)
@@ -1257,8 +1304,48 @@ func materializeReviewAuditWorkspace(
 		_ = ws.Close()
 		return nil, api.ReviewDetailResponse{}, writeErr
 	}
+	ws.injectedContext = append(ws.injectedContext, deliveredSkillContextItems(catalogMD, hostSkills)...)
 
 	return ws, detail, nil
+}
+
+func deliveredSkillContextItems(catalogMD string, entries []hostSkillEntry) []store.InjectedContextItem {
+	out := make([]store.InjectedContextItem, 0, len(entries)+1)
+	if catalogMD != "" {
+		out = append(out, store.InjectedContextItem{
+			Name:        "HOST_SKILLS.md",
+			Kind:        "skills_catalog",
+			Description: fmt.Sprintf("%d skill(s) available", len(entries)+1),
+			ContentMD:   catalogMD,
+		})
+	}
+	for i := range entries {
+		e := &entries[i]
+		src := cmp.Or(e.Source, "host")
+		hasOverlay := strings.TrimSpace(e.OverlayMD) != ""
+		var b strings.Builder
+		b.WriteString(strings.TrimSpace(e.Description))
+		if len(e.PathPatterns) > 0 {
+			fmt.Fprintf(&b, "\n\npath_patterns: %s", strings.Join(e.PathPatterns, ", "))
+		}
+		if len(e.Lenses) > 0 {
+			fmt.Fprintf(&b, "\n\nlenses: %s", strings.Join(e.Lenses, ", "))
+		}
+		if hasOverlay {
+			fmt.Fprintf(&b, "\n\n## Overlay\n%s", strings.TrimSpace(e.OverlayMD))
+		}
+		desc := fmt.Sprintf("source=%s overlay=%t", src, hasOverlay)
+		if h := strings.TrimSpace(e.ContentHash); h != "" {
+			desc = fmt.Sprintf("source=%s hash=%s overlay=%t", src, h[:min(12, len(h))], hasOverlay)
+		}
+		out = append(out, store.InjectedContextItem{
+			Name:        e.Name,
+			Kind:        "skill",
+			Description: desc,
+			ContentMD:   strings.TrimSpace(b.String()),
+		})
+	}
+	return out
 }
 
 func sanitizePathToken(raw string) string {

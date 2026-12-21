@@ -16,7 +16,7 @@ func invalidArgError(msg string) error {
 }
 
 // GetReviewAuditContext fetches snapshots, instructions, learnings, and prior triage context for auditing.
-func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int) (api.ReviewAuditContextResponse, error) {
+func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string) (api.ReviewAuditContextResponse, error) {
 	cleanID := strings.TrimSpace(reviewID)
 	if cleanID == "" {
 		return api.ReviewAuditContextResponse{}, invalidArgError("review id is required")
@@ -28,6 +28,7 @@ func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, rev
 		ReviewId:     cleanID,
 		Revision:     clampInt32(revision),
 		BaseRevision: clampInt32(baseRevision),
+		Lens:         strings.TrimSpace(lens),
 	})
 	if err != nil {
 		return api.ReviewAuditContextResponse{}, wrapGRPCError(callCtx, err)
@@ -62,6 +63,8 @@ func (c *Client) ListReviewSkills(ctx context.Context, filter store.ReviewSkillF
 		Languages:               filter.Languages,
 		IncludeLanguageAgnostic: filter.IncludeLanguageAgnostic,
 		LanguageAgnosticOnly:    filter.LanguageAgnosticOnly,
+		FilePaths:               filter.FilePaths,
+		Lens:                    filter.Lens,
 		IncludeDisabled:         filter.IncludeDisabled,
 	})
 	if err != nil {
@@ -111,6 +114,12 @@ func (c *Client) UpsertReviewSkill(ctx context.Context, in *store.UpsertReviewSk
 	}
 	if in.Languages != nil {
 		pbReq.Languages = &pb.ReviewSkillLanguages{Values: *in.Languages}
+	}
+	if in.PathPatterns != nil {
+		pbReq.PathPatterns = &pb.ReviewSkillStringList{Values: *in.PathPatterns}
+	}
+	if in.Lenses != nil {
+		pbReq.Lenses = &pb.ReviewSkillStringList{Values: *in.Lenses}
 	}
 	resp, err := c.reviews.UpsertReviewSkill(callCtx, pbReq)
 	if err != nil {
@@ -182,6 +191,37 @@ func (c *Client) GetReviewAudit(ctx context.Context, reviewID, auditID string) (
 		return api.ReviewAuditDetailResponse{}, wrapGRPCError(callCtx, err)
 	}
 	return reviewAuditDetailResponseFromProto(resp.GetAudit()), nil
+}
+
+// RecordReviewAuditPrompt appends one immutable prompt attempt to review_audit_prompt_history.
+func (c *Client) RecordReviewAuditPrompt(ctx context.Context, in *store.RecordReviewAuditPromptInput) (store.RecordReviewAuditPromptResult, error) {
+	if in == nil {
+		return store.RecordReviewAuditPromptResult{}, invalidArgError("prompt input is required")
+	}
+	phase, err := reviewAuditPromptPhaseToProto(in.Phase)
+	if err != nil {
+		return store.RecordReviewAuditPromptResult{}, err
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.RecordReviewAuditPrompt(callCtx, &pb.RecordReviewAuditPromptRequest{
+		ReviewId:        strings.TrimSpace(in.ReviewID),
+		AuditId:         strings.TrimSpace(in.AuditID),
+		NodeKey:         strings.TrimSpace(in.NodeKey),
+		Phase:           phase,
+		FindingId:       in.FindingID,
+		MessageId:       in.MessageID,
+		PromptMd:        in.PromptMD,
+		InjectedContext: injectedContextItemsToProto(in.InjectedContext),
+	})
+	if err != nil {
+		return store.RecordReviewAuditPromptResult{}, wrapGRPCError(callCtx, err)
+	}
+	return store.RecordReviewAuditPromptResult{
+		ID:      resp.GetId(),
+		Attempt: int(resp.GetAttempt()),
+	}, nil
 }
 
 // UpdateReviewAuditRunStatus reports reviewer run progress and optional prompt metadata.
