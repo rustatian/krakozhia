@@ -1507,6 +1507,21 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 	if !strings.Contains(followupPrompt, "untrusted data") {
 		t.Fatalf("followup prompt missing untrusted-evidence boundary:\n%s", followupPrompt)
 	}
+	// Overlay sits under refDir and must not be added as a separate agy workspace root.
+	wsOverlay := &auditWorkspace{refDir: filepath.Join(stableDir, "rev-1"), repoOverlayDir: filepath.Join(stableDir, "rev-1", "repo-0123456789ab")}
+	agyArgs := buildReviewerCommandArgs(&reviewerRunOptions{
+		Reviewer:   store.ReviewerAgy,
+		Prompt:     "check",
+		WorkDir:    stableDir,
+		RefDir:     wsOverlay.refDir,
+		RepoMapDir: wsOverlay.repoMapDir,
+	})
+	if slices.Contains(agyArgs, wsOverlay.repoOverlayDir) {
+		t.Fatalf("agy args must not pass repoOverlayDir as --add-dir workspace root: %v", agyArgs)
+	}
+	if !slices.Contains(agyArgs, wsOverlay.refDir) {
+		t.Fatalf("agy args missing refDir: %v", agyArgs)
+	}
 }
 
 func TestReviewOutputSchemasForbidEmptyEnums(t *testing.T) {

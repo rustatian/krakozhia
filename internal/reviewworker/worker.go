@@ -103,7 +103,6 @@ type Config struct {
 	GitHubToken           string
 	GitHubOwnerTokens     map[string]string
 	GitBin                string
-	gitRepoBaseURL        string
 	Stdout                io.Writer
 }
 
@@ -315,7 +314,6 @@ func Run(ctx context.Context, apiClient *apiclient.Client, cfg *Config) error {
 			gitBin:      cfg.GitBin,
 			token:       cfg.GitHubToken,
 			ownerTokens: cfg.GitHubOwnerTokens,
-			repoBaseURL: cfg.gitRepoBaseURL,
 		},
 	}
 
@@ -440,7 +438,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		Prompt:          prompt,
 		WorkDir:         ws.workDir,
 		RefDir:          ws.refDir,
-		RepoMapDir:      ws.effectiveRepoDir(),
+		RepoMapDir:      ws.repoMapDir,
 		SkillDirs:       ws.skillDirs,
 		SchemaPath:      schemaPath,
 		OutFile:         outFile,
@@ -467,7 +465,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 			Prompt:     prompt,
 			WorkDir:    ws.workDir,
 			RefDir:     ws.refDir,
-			RepoMapDir: ws.effectiveRepoDir(),
+			RepoMapDir: ws.repoMapDir,
 			SkillDirs:  ws.skillDirs,
 			SchemaPath: schemaPath,
 			OutFile:    outFile,
@@ -600,7 +598,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		Prompt:          prompt,
 		WorkDir:         ws.workDir,
 		RefDir:          ws.refDir,
-		RepoMapDir:      ws.effectiveRepoDir(),
+		RepoMapDir:      ws.repoMapDir,
 		SkillDirs:       ws.skillDirs,
 		SchemaPath:      schemaPath,
 		OutFile:         outFile,
@@ -624,7 +622,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 			Prompt:     prompt,
 			WorkDir:    ws.workDir,
 			RefDir:     ws.refDir,
-			RepoMapDir: ws.effectiveRepoDir(),
+			RepoMapDir: ws.repoMapDir,
 			SkillDirs:  ws.skillDirs,
 			SchemaPath: schemaPath,
 			OutFile:    outFile,
@@ -1038,33 +1036,31 @@ func (a *reviewWorkerActivities) handleReviewerError(
 }
 
 type auditWorkspace struct {
-	jobDir             string
-	workDir            string
-	refDir             string
-	repoMapDir         string
-	repoOverlayDir     string
-	dbSkillPins        []pinnedSkillDir
-	skillDirs          []string
-	hostSkillCount     int
-	globalInstructions string
-	designDocID        string
-	bundleCount        int
-	learningCount      int
-	hasPriorTriage     bool
-	injectedContext    []store.InjectedContextItem
-}
-
-func (ws *auditWorkspace) effectiveRepoDir() string {
-	if ws == nil {
-		return ""
-	}
-	return cmp.Or(ws.repoMapDir, ws.repoOverlayDir)
+	jobDir                  string
+	workRoot                string
+	workDir                 string
+	refDir                  string
+	repoMapDir              string
+	repoOverlayDir          string
+	repoOverlayPin          pinnedRepoOverlay
+	maxRetainedRepoOverlays int
+	dbSkillPins             []pinnedSkillDir
+	skillDirs               []string
+	hostSkillCount          int
+	globalInstructions      string
+	designDocID             string
+	bundleCount             int
+	learningCount           int
+	hasPriorTriage          bool
+	injectedContext         []store.InjectedContextItem
 }
 
 func (ws *auditWorkspace) Close() error {
 	if ws == nil {
 		return nil
 	}
+	releaseRepoOverlayPin(ws.workRoot, ws.repoOverlayPin, ws.maxRetainedRepoOverlays)
+	ws.repoOverlayPin = pinnedRepoOverlay{}
 	releaseDBSkillPins(ws.dbSkillPins)
 	ws.dbSkillPins = nil
 	if ws.jobDir != "" {
@@ -1138,9 +1134,9 @@ func materializeReviewAuditWorkspace(
 
 	refDir := filepath.Join(stableReviewDir, fmt.Sprintf("rev-%d", detail.Revision.Revision))
 	reviewSnapshotDir := filepath.Join(refDir, "review")
-	repoOverlayDir := ""
+	var repoOverlayPin pinnedRepoOverlay
 	if repoMapDir == "" {
-		repoOverlayDir = materializeGitHubRepoOverlay(ctx, repoFetchCfg, stableReviewDir, refDir, &detail.ReviewDetail)
+		repoOverlayPin = materializeGitHubRepoOverlay(ctx, repoFetchCfg, baseRoot, stableReviewDir, refDir, &detail.ReviewDetail)
 	}
 	globalInstructions := ""
 	if bundle.GlobalInstructions != nil {
@@ -1226,20 +1222,23 @@ func materializeReviewAuditWorkspace(
 	}
 
 	ws := &auditWorkspace{
-		jobDir:             jobDir,
-		workDir:            stableReviewDir,
-		refDir:             refDir,
-		repoMapDir:         repoMapDir,
-		repoOverlayDir:     repoOverlayDir,
-		dbSkillPins:        dbSkillPins,
-		skillDirs:          skillDirs,
-		hostSkillCount:     len(hostSkills) + 1,
-		globalInstructions: globalInstructions,
-		designDocID:        designDocID,
-		bundleCount:        len(bundles),
-		learningCount:      len(bundle.Learnings),
-		hasPriorTriage:     bundle.PriorAudit != nil,
-		injectedContext:    injected,
+		jobDir:                  jobDir,
+		workRoot:                baseRoot,
+		workDir:                 stableReviewDir,
+		refDir:                  refDir,
+		repoMapDir:              repoMapDir,
+		repoOverlayDir:          repoOverlayPin.dir,
+		repoOverlayPin:          repoOverlayPin,
+		maxRetainedRepoOverlays: repoFetchCfg.retentionLimit(),
+		dbSkillPins:             dbSkillPins,
+		skillDirs:               skillDirs,
+		hostSkillCount:          len(hostSkills) + 1,
+		globalInstructions:      globalInstructions,
+		designDocID:             designDocID,
+		bundleCount:             len(bundles),
+		learningCount:           len(bundle.Learnings),
+		hasPriorTriage:          bundle.PriorAudit != nil,
+		injectedContext:         injected,
 	}
 
 	reviewWorkspaceMu.Lock()

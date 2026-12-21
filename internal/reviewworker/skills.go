@@ -133,10 +133,7 @@ func discoverHostSkills(roots []hostSkillRoot) ([]string, []hostSkillEntry) {
 				slog.Warn("skipping invalid host skill", "dir", entryDir, "name", entryName, "error", validErr)
 				continue
 			}
-			key := strings.ToLower(strings.TrimSpace(name))
-			if key == "" || key == "krakozhia" {
-				continue
-			}
+			key := name
 			if existing, exists := byName[key]; exists {
 				if root.FromUserAgents && !existing.FromUserAgents {
 					existingReal, errA := filepath.EvalSymlinks(existing.SkillDir)

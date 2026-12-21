@@ -2,6 +2,7 @@ package reviewworker
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"log/slog"
 	"net/http"
@@ -15,8 +16,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/workerenv"
 )
 
 func TestParseGitHubRepoAndSHAAndTokenPrecedence(t *testing.T) {
@@ -77,7 +80,8 @@ func runTestGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
+	cmd.Env = workerenv.FilterGitEnv(
+		os.Environ(),
 		"GIT_AUTHOR_NAME=Test",
 		"GIT_AUTHOR_EMAIL=test@example.com",
 		"GIT_COMMITTER_NAME=Test",
@@ -119,6 +123,7 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 		}
 	}
 	write("keep.txt", "unchanged base\n")
+	write("nested/info.txt", "nested base\n")
 	write("mod.txt", "old mod\n")
 	write("del.txt", "remove me\n")
 	write("old.txt", "rename source\n")
@@ -126,6 +131,12 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 	runTestGit(t, workRepo, "add", ".")
 	runTestGit(t, workRepo, "commit", "-m", "base")
 	baseSHA := runTestGit(t, workRepo, "rev-parse", "HEAD")
+
+	write("keep.txt", "second base\n")
+	runTestGit(t, workRepo, "add", ".")
+	runTestGit(t, workRepo, "commit", "-m", "base2")
+	baseSHA2 := runTestGit(t, workRepo, "rev-parse", "HEAD")
+
 	runTestGit(t, tmpDir, "clone", "--bare", workRepo, bareRepo)
 
 	// Configure uploadpack so shallow fetch by exact commit SHA works over file://.
@@ -142,7 +153,9 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 		allowFileProtocol: true,
 	}
 
-	stableDir := filepath.Join(tmpDir, "work", "rev_overlay")
+	workRoot := filepath.Join(tmpDir, "work")
+	t.Cleanup(func() { removeReadOnlyTree(workRoot) })
+	stableDir := filepath.Join(workRoot, "rev_overlay")
 	refDir := filepath.Join(stableDir, "rev-1")
 	if err := os.MkdirAll(stableDir, 0o700); err != nil {
 		t.Fatalf("mkdir stableDir: %v", err)
@@ -164,7 +177,8 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 		},
 	}
 
-	gotDir := materializeGitHubRepoOverlay(t.Context(), cfg, stableDir, refDir, detail)
+	pin1 := materializeGitHubRepoOverlay(t.Context(), cfg, workRoot, stableDir, refDir, detail)
+	gotDir := pin1.dir
 	if gotDir == "" {
 		t.Fatal("expected overlay directory path, got empty string")
 	}
@@ -172,10 +186,11 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 		t.Fatalf("expected .git removed from overlay, err=%v", err)
 	}
 	for rel, want := range map[string]string{
-		"keep.txt": "unchanged base\n",
-		"add.txt":  "brand new\n",
-		"mod.txt":  "new mod\n",
-		"new.txt":  "renamed body\n",
+		"keep.txt":        "unchanged base\n",
+		"nested/info.txt": "nested base\n",
+		"add.txt":         "brand new\n",
+		"mod.txt":         "new mod\n",
+		"new.txt":         "renamed body\n",
 	} {
 		raw, readErr := os.ReadFile(filepath.Join(gotDir, rel))
 		if readErr != nil || string(raw) != want {
@@ -188,6 +203,17 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 			}
 		}
 	}
+	if runtime.GOOS != "windows" {
+		for _, dirRel := range []string{".", "nested"} {
+			info, statErr := os.Stat(filepath.Join(gotDir, dirRel))
+			if statErr != nil || info.Mode().Perm() != 0o500 {
+				t.Fatalf("dir %s mode = %v err=%v, want 0500", dirRel, info.Mode().Perm(), statErr)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(gotDir, "escape.txt"), []byte("x"), 0o600); err == nil {
+			t.Fatal("expected write into locked overlay root directory to fail")
+		}
+	}
 	for _, removed := range []string{"del.txt", "old.txt", "big.bin"} {
 		if _, statErr := os.Stat(filepath.Join(gotDir, removed)); !os.IsNotExist(statErr) {
 			t.Fatalf("expected %s removed from overlay, err=%v", removed, statErr)
@@ -195,16 +221,18 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 	}
 
 	// Cache hit works without repoBaseURL or GitHub tokens.
-	cachedDir := materializeGitHubRepoOverlay(t.Context(), repoFetchConfig{gitBin: gitBin}, stableDir, refDir, detail)
-	if cachedDir != gotDir {
-		t.Fatalf("cache hit returned %q, want %q", cachedDir, gotDir)
+	cachedPin := materializeGitHubRepoOverlay(t.Context(), repoFetchConfig{gitBin: gitBin}, workRoot, stableDir, refDir, detail)
+	if cachedPin.dir != gotDir {
+		t.Fatalf("cache hit returned %q, want %q", cachedPin.dir, gotDir)
 	}
+	releaseRepoOverlayPin(workRoot, cachedPin, cfg.retentionLimit())
 
-	// A different signature under the same refDir uses a distinct directory and keeps the prior overlay intact.
+	// A different signature under the same refDir uses a distinct directory and keeps the prior leased overlay intact.
 	altDetail := *detail
 	altDetail.Files = slices.Clone(detail.Files)
 	altDetail.Files[1].AfterContent = "alternate mod\n"
-	gotDir2 := materializeGitHubRepoOverlay(t.Context(), cfg, stableDir, refDir, &altDetail)
+	pin2 := materializeGitHubRepoOverlay(t.Context(), cfg, workRoot, stableDir, refDir, &altDetail)
+	gotDir2 := pin2.dir
 	if gotDir2 == "" || gotDir2 == gotDir {
 		t.Fatalf("second signature returned %q, want distinct non-empty path from %q", gotDir2, gotDir)
 	}
@@ -214,26 +242,210 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 	if raw, readErr := os.ReadFile(filepath.Join(gotDir2, "mod.txt")); readErr != nil || string(raw) != "alternate mod\n" {
 		t.Fatalf("second overlay mod.txt = %q err=%v, want %q", string(raw), readErr, "alternate mod\\n")
 	}
+	releaseRepoOverlayPin(workRoot, pin1, cfg.retentionLimit())
+	releaseRepoOverlayPin(workRoot, pin2, cfg.retentionLimit())
+
+	// Two revisions with distinct Revision.BaseSHA fetch their own base commits even when Review.BaseSHA differs.
+	rev2Detail := *detail
+	rev2Detail.Revision.Revision = 2
+	rev2Detail.Revision.BaseSHA = baseSHA2
+	pinRev2 := materializeGitHubRepoOverlay(t.Context(), cfg, workRoot, stableDir, filepath.Join(stableDir, "rev-2"), &rev2Detail)
+	if pinRev2.dir == "" {
+		t.Fatal("expected rev-2 overlay with distinct baseSHA2")
+	}
+	if raw, readErr := os.ReadFile(filepath.Join(pinRev2.dir, "keep.txt")); readErr != nil || string(raw) != "second base\n" {
+		t.Fatalf("rev-2 keep.txt = %q err=%v, want %q", string(raw), readErr, "second base\\n")
+	}
+	releaseRepoOverlayPin(workRoot, pinRev2, cfg.retentionLimit())
 
 	// Invalid revision SHA falls back cleanly to snapshot-only mode.
 	badDetail := *detail
-	badDetail.Revision.Revision = 2
+	badDetail.Revision.Revision = 3
 	badDetail.Revision.BaseSHA = strings.Repeat("f", 40)
-	if fallback := materializeGitHubRepoOverlay(t.Context(), cfg, stableDir, filepath.Join(stableDir, "rev-2"), &badDetail); fallback != "" {
-		t.Fatalf("expected empty fallback for missing SHA, got %q", fallback)
+	if fallback := materializeGitHubRepoOverlay(t.Context(), cfg, workRoot, stableDir, filepath.Join(stableDir, "rev-3"), &badDetail); fallback.dir != "" {
+		t.Fatalf("expected empty fallback for missing SHA, got %q", fallback.dir)
 	}
 
 	// Empty revision SHA must not fall back to Review.BaseSHA.
 	emptyRevBase := *detail
 	emptyRevBase.Revision.Revision = 4
 	emptyRevBase.Revision.BaseSHA = ""
-	if fallback := materializeGitHubRepoOverlay(t.Context(), cfg, stableDir, filepath.Join(stableDir, "rev-4"), &emptyRevBase); fallback != "" {
-		t.Fatalf("expected empty fallback when Revision.BaseSHA is empty, got %q", fallback)
+	if fallback := materializeGitHubRepoOverlay(t.Context(), cfg, workRoot, stableDir, filepath.Join(stableDir, "rev-4"), &emptyRevBase); fallback.dir != "" {
+		t.Fatalf("expected empty fallback when Revision.BaseSHA is empty, got %q", fallback.dir)
 	}
 
 	// Missing git falls back cleanly.
-	if fallback := materializeGitHubRepoOverlay(t.Context(), repoFetchConfig{}, stableDir, filepath.Join(stableDir, "rev-3"), detail); fallback != "" {
-		t.Fatalf("expected empty fallback without git, got %q", fallback)
+	if fallback := materializeGitHubRepoOverlay(t.Context(), repoFetchConfig{}, workRoot, stableDir, filepath.Join(stableDir, "rev-5"), detail); fallback.dir != "" {
+		t.Fatalf("expected empty fallback without git, got %q", fallback.dir)
+	}
+}
+
+func TestApplyReviewOverlayTwoPass(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		initial  map[string]string
+		files    []store.ReviewFile
+		want     map[string]string
+		wantGone []string
+	}{
+		{
+			name:    "rename_plus_replace",
+			initial: map[string]string{"foo.go": "old foo\n"},
+			files: []store.ReviewFile{
+				{Path: "foo.go", ChangeType: store.FileChangeAdded, AfterContent: "new foo\n"},
+				{Path: "foo_helpers.go", OldPath: "foo.go", ChangeType: store.FileChangeRenamed, AfterContent: "old foo\n"},
+			},
+			want: map[string]string{"foo.go": "new foo\n", "foo_helpers.go": "old foo\n"},
+		},
+		{
+			name:    "swap_paths",
+			initial: map[string]string{"a.go": "A\n", "b.go": "B\n"},
+			files: []store.ReviewFile{
+				{Path: "a.go", OldPath: "b.go", ChangeType: store.FileChangeRenamed, AfterContent: "B\n"},
+				{Path: "b.go", OldPath: "a.go", ChangeType: store.FileChangeRenamed, AfterContent: "A\n"},
+			},
+			want: map[string]string{"a.go": "B\n", "b.go": "A\n"},
+		},
+		{
+			name:    "chain_rename",
+			initial: map[string]string{"a.go": "A\n", "b.go": "B\n"},
+			files: []store.ReviewFile{
+				{Path: "b.go", OldPath: "a.go", ChangeType: store.FileChangeRenamed, AfterContent: "A\n"},
+				{Path: "c.go", OldPath: "b.go", ChangeType: store.FileChangeRenamed, AfterContent: "B\n"},
+			},
+			want:     map[string]string{"b.go": "A\n", "c.go": "B\n"},
+			wantGone: []string{"a.go"},
+		},
+		{
+			name:    "dir_to_file",
+			initial: map[string]string{"config/old/settings": "nested\n"},
+			files: []store.ReviewFile{
+				{Path: "config", ChangeType: store.FileChangeAdded, AfterContent: "flat\n"},
+				{Path: "config/old/settings", ChangeType: store.FileChangeDeleted},
+			},
+			want: map[string]string{"config": "flat\n"},
+		},
+		{
+			name:    "file_to_dir",
+			initial: map[string]string{"item": "file\n"},
+			files: []store.ReviewFile{
+				{Path: "item", ChangeType: store.FileChangeDeleted},
+				{Path: "item/child.txt", ChangeType: store.FileChangeAdded, AfterContent: "child\n"},
+			},
+			want: map[string]string{"item/child.txt": "child\n"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repoDir := t.TempDir()
+			for rel, body := range tc.initial {
+				p := filepath.Join(repoDir, filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+					t.Fatalf("mkdir %s: %v", p, err)
+				}
+				if err := os.WriteFile(p, []byte(body), 0o400); err != nil {
+					t.Fatalf("write %s: %v", p, err)
+				}
+			}
+			if err := applyReviewOverlay(repoDir, tc.files); err != nil {
+				t.Fatalf("applyReviewOverlay: %v", err)
+			}
+			for rel, want := range tc.want {
+				got, err := os.ReadFile(filepath.Join(repoDir, filepath.FromSlash(rel)))
+				if err != nil || string(got) != want {
+					t.Fatalf("%s = %q err=%v, want %q", rel, string(got), err, want)
+				}
+			}
+			for _, rel := range tc.wantGone {
+				if _, err := os.Stat(filepath.Join(repoDir, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+					t.Fatalf("expected %s removed, err=%v", rel, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRepoOverlayRetentionAndLeases(t *testing.T) {
+	workRoot := t.TempDir()
+	t.Cleanup(func() { removeReadOnlyTree(workRoot) })
+
+	mkOverlay := func(review, rev, name string, mod time.Time) string {
+		t.Helper()
+		dir := filepath.Join(workRoot, review, rev, name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir overlay: %v", err)
+		}
+		marker := filepath.Join(dir, repoOverlayCompleteMarker)
+		if err := os.WriteFile(marker, []byte("sig\n"), 0o400); err != nil {
+			t.Fatalf("write marker: %v", err)
+		}
+		if err := os.Chtimes(marker, mod, mod); err != nil {
+			t.Fatalf("chtimes marker: %v", err)
+		}
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Fatalf("chmod overlay: %v", err)
+			}
+		}
+		return dir
+	}
+
+	t0 := time.Now().Add(-10 * time.Minute)
+	dirA := mkOverlay("rev_1", "rev-1", "repo-aaaaaaaaaaaa", t0)
+	dirB := mkOverlay("rev_2", "rev-1", "repo-bbbbbbbbbbbb", t0.Add(time.Minute))
+	dirC := mkOverlay("rev_3", "rev-1", "repo-cccccccccccc", t0.Add(2*time.Minute))
+
+	leaseA, err := createRepoOverlayLease(filepath.Dir(dirA), filepath.Base(dirA))
+	if err != nil {
+		t.Fatalf("create leaseA: %v", err)
+	}
+	pinA := pinnedRepoOverlay{dir: dirA, leaseFile: leaseA}
+
+	// With maxRetained=1 and dirA leased, both unleased overlays (dirB and dirC) are pruned while dirA stays.
+	releaseRepoOverlayPin(workRoot, pinnedRepoOverlay{}, 1)
+	if _, statErr := os.Stat(dirA); statErr != nil {
+		t.Fatalf("expected leased dirA preserved, err=%v", statErr)
+	}
+	for _, gone := range []string{dirB, dirC} {
+		if _, statErr := os.Stat(gone); !os.IsNotExist(statErr) {
+			t.Fatalf("expected excess unleased %s pruned, err=%v", gone, statErr)
+		}
+	}
+
+	// Releasing pinA when a newer overlay dirD exists lets pruning remove dirA.
+	dirD := mkOverlay("rev_4", "rev-1", "repo-dddddddddddd", t0.Add(3*time.Minute))
+	releaseRepoOverlayPin(workRoot, pinA, 1)
+	if _, statErr := os.Stat(dirA); !os.IsNotExist(statErr) {
+		t.Fatalf("expected released dirA pruned, err=%v", statErr)
+	}
+	if _, statErr := os.Stat(dirD); statErr != nil {
+		t.Fatalf("expected newest dirD retained, err=%v", statErr)
+	}
+}
+
+func TestRunGitCommandCancelsChildProcessGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group test runs on unix")
+	}
+	script := filepath.Join(t.TempDir(), "hang-git.sh")
+	body := "#!/bin/sh\nsleep 30 >&2 &\nsleep 30\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatalf("write hang-git.sh: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := runGitCommand(ctx, script, t.TempDir(), workerenv.FilterGitEnv(os.Environ()))
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected runGitCommand error after context timeout")
+	}
+	if elapsed > 8*time.Second {
+		t.Fatalf("runGitCommand waited %v for child holding stderr open", elapsed)
 	}
 }
 

@@ -27,50 +27,50 @@ import (
 )
 
 const (
-	repoOverlayDirName        = "repo"
-	repoOverlayCompleteMarker = ".krakozhia-overlay-complete"
-	repoFetchTimeout          = 2 * time.Minute
-	repoTmpPrefix             = ".repo-tmp-"
-	repoTrashPrefix           = ".repo-trash-"
-	repoTmpOrphanAge          = 5 * time.Minute
-	defaultGitHubBaseURL      = "https://github.com"
+	repoOverlayDirName             = "repo"
+	repoOverlayCompleteMarker      = ".krakozhia-overlay-complete"
+	repoOverlayLeasePrefix         = ".repo-inuse-"
+	repoOverlayLeaseMaxAge         = 2 * time.Hour
+	defaultMaxRetainedRepoOverlays = 4
+	repoFetchTimeout               = 2 * time.Minute
+	repoTmpPrefix                  = ".repo-tmp-"
+	repoTrashPrefix                = ".repo-trash-"
+	repoTmpOrphanAge               = 5 * time.Minute
+	defaultGitHubBaseURL           = "https://github.com"
 )
 
+type pinnedRepoOverlay struct {
+	dir       string
+	leaseFile string
+}
+
 type repoFetchConfig struct {
-	gitBin            string
-	token             string
-	ownerTokens       map[string]string
-	repoBaseURL       string
-	allowFileProtocol bool
+	gitBin              string
+	token               string
+	ownerTokens         map[string]string
+	repoBaseURL         string
+	allowFileProtocol   bool
+	maxRetainedOverlays int
+}
+
+func (c repoFetchConfig) retentionLimit() int {
+	if c.maxRetainedOverlays > 0 {
+		return c.maxRetainedOverlays
+	}
+	return defaultMaxRetainedRepoOverlays
 }
 
 func (c repoFetchConfig) tokenForOwner(owner string) string {
 	return cmp.Or(c.ownerTokens[strings.ToLower(strings.TrimSpace(owner))], c.token)
 }
 
-func isValidRepoSegment(seg string) bool {
-	if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, "-") {
-		return false
-	}
-	for i := range len(seg) {
-		ch := seg[i]
-		isValid := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-			(ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-'
-		if !isValid {
-			return false
-		}
-	}
-	return true
-}
-
 func parseGitHubRepoFullName(raw string) (owner, repo string, ok bool) {
-	trimmed := strings.TrimSpace(raw)
-	trimmed = strings.TrimSuffix(trimmed, ".git")
-	o, r, found := strings.Cut(trimmed, "/")
-	if !found || strings.Contains(r, "/") {
+	norm := store.NormalizeRepoFullName(raw)
+	if norm == "" {
 		return "", "", false
 	}
-	if !isValidRepoSegment(o) || !isValidRepoSegment(r) {
+	o, r, found := strings.Cut(norm, "/")
+	if !found || strings.HasPrefix(o, "-") || strings.HasPrefix(r, "-") {
 		return "", "", false
 	}
 	return o, r, true
@@ -172,6 +172,7 @@ func runGitCommand(ctx context.Context, gitBin, workDir string, env []string, ar
 	cmd := exec.CommandContext(ctx, gitBin, args...)
 	cmd.Dir = workDir
 	cmd.Env = env
+	configureAgentProcessGroup(cmd)
 	var stderr limitedBuffer
 	stderr.limit = maxReviewerStderrBytes
 	cmd.Stderr = &stderr
@@ -241,6 +242,18 @@ func fetchBaseCommitToDir(ctx context.Context, cfg repoFetchConfig, dstDir, owne
 	return nil
 }
 
+func pruneEmptyParentDirs(root *os.Root, slashRel string) {
+	dir := path.Dir(slashRel)
+	for dir != "." && dir != "/" && dir != "" {
+		osDir := filepath.FromSlash(dir)
+		_ = root.Chmod(osDir, 0o700)
+		if err := root.Remove(osDir); err != nil {
+			return
+		}
+		dir = path.Dir(dir)
+	}
+}
+
 func applyReviewOverlay(repoDir string, files []store.ReviewFile) error {
 	root, err := os.OpenRoot(repoDir)
 	if err != nil {
@@ -249,11 +262,7 @@ func applyReviewOverlay(repoDir string, files []store.ReviewFile) error {
 	defer func() { _ = root.Close() }()
 
 	removeIfPresent := func(relPath string) error {
-		clean, cleanErr := store.ValidateRelativePath(relPath)
-		if cleanErr != nil {
-			return cleanErr
-		}
-		osRel := filepath.FromSlash(clean)
+		osRel := filepath.FromSlash(relPath)
 		_ = root.Chmod(osRel, 0o600)
 		if err := root.Remove(osRel); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -261,68 +270,284 @@ func applyReviewOverlay(repoDir string, files []store.ReviewFile) error {
 		return nil
 	}
 
+	type validatedOverlayFile struct {
+		cleanPath string
+		oldPath   string
+		skipWrite bool
+		content   string
+	}
+	validated := make([]validatedOverlayFile, len(files))
 	for i := range files {
 		f := &files[i]
 		cleanPath, cleanErr := store.ValidateRelativePath(f.Path)
 		if cleanErr != nil {
 			return cleanErr
 		}
+		oldPath := ""
 		if f.ChangeType == store.FileChangeRenamed && strings.TrimSpace(f.OldPath) != "" {
-			if err := removeIfPresent(f.OldPath); err != nil {
-				return fmt.Errorf("remove renamed old path %q: %w", f.OldPath, err)
+			oldPath, cleanErr = store.ValidateRelativePath(f.OldPath)
+			if cleanErr != nil {
+				return cleanErr
 			}
 		}
-		if f.ChangeType == store.FileChangeDeleted || strings.TrimSpace(f.OmittedReason) != "" {
-			if err := removeIfPresent(cleanPath); err != nil {
-				return fmt.Errorf("remove overlaid path %q: %w", cleanPath, err)
-			}
-			continue
-		}
-		// Ensure existing read-only files from base checkout can be replaced atomically on all platforms.
-		if err := removeIfPresent(cleanPath); err != nil {
-			return fmt.Errorf("prepare overlay path %q: %w", cleanPath, err)
-		}
-		if err := safefs.WriteUnderRoot(repoDir, cleanPath, []byte(f.AfterContent), 0o400); err != nil {
-			return fmt.Errorf("write overlay file %q: %w", cleanPath, err)
+		validated[i] = validatedOverlayFile{
+			cleanPath: cleanPath,
+			oldPath:   oldPath,
+			skipWrite: f.ChangeType == store.FileChangeDeleted || strings.TrimSpace(f.OmittedReason) != "",
+			content:   f.AfterContent,
 		}
 	}
 
-	setRepoFilesReadOnly(root, ".")
+	// Pass 1 removes renamed old paths, deleted paths, and omitted files before any write so swaps,
+	// chained renames, rename-plus-add, and directory-to-file replacements never delete new files.
+	for i := range validated {
+		vf := &validated[i]
+		if vf.oldPath != "" {
+			if err := removeIfPresent(vf.oldPath); err != nil {
+				return fmt.Errorf("remove renamed old path %q: %w", vf.oldPath, err)
+			}
+			pruneEmptyParentDirs(root, vf.oldPath)
+		}
+		if vf.skipWrite {
+			if err := removeIfPresent(vf.cleanPath); err != nil {
+				return fmt.Errorf("remove overlaid path %q: %w", vf.cleanPath, err)
+			}
+			pruneEmptyParentDirs(root, vf.cleanPath)
+		}
+	}
+
+	// Pass 2 removes any remaining base file at the destination path and writes the overlaid content.
+	for i := range validated {
+		vf := &validated[i]
+		if vf.skipWrite {
+			continue
+		}
+		if err := removeIfPresent(vf.cleanPath); err != nil {
+			return fmt.Errorf("prepare overlay path %q: %w", vf.cleanPath, err)
+		}
+		if err := safefs.WriteUnderRoot(repoDir, vf.cleanPath, []byte(vf.content), 0o400); err != nil {
+			return fmt.Errorf("write overlay file %q: %w", vf.cleanPath, err)
+		}
+	}
 	return nil
 }
 
-func setRepoFilesReadOnly(root *os.Root, rel string) {
+func lockRepoTreeReadOnly(repoDir string, lockRoot bool) error {
+	root, err := os.OpenRoot(repoDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	if err := lockRepoDirReadOnly(root, "."); err != nil {
+		return err
+	}
+	if lockRoot && runtime.GOOS != "windows" {
+		if err := root.Chmod(".", 0o500); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func lockRepoDirReadOnly(root *os.Root, rel string) error {
 	entries, err := fs.ReadDir(root.FS(), rel)
 	if err != nil {
-		return
+		return err
 	}
 	for _, d := range entries {
 		if d.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		childSlash := path.Join(rel, d.Name())
+		childOS := filepath.FromSlash(childSlash)
 		if d.IsDir() {
-			setRepoFilesReadOnly(root, childSlash)
+			if err := lockRepoDirReadOnly(root, childSlash); err != nil {
+				return err
+			}
+			if runtime.GOOS != "windows" {
+				if err := root.Chmod(childOS, 0o500); err != nil {
+					return err
+				}
+			}
 			continue
 		}
-		_ = root.Chmod(filepath.FromSlash(childSlash), 0o400)
+		if err := root.Chmod(childOS, 0o400); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func createRepoOverlayLease(refDir, overlayName string) (string, error) {
+	leasePath := filepath.Join(refDir, repoOverlayLeasePrefix+overlayName+"-"+rand.Text())
+	f, err := os.OpenFile(leasePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	_ = f.Close()
+	return leasePath, nil
+}
+
+func parseRepoOverlayLeaseName(entryName string) (string, bool) {
+	if !strings.HasPrefix(entryName, repoOverlayLeasePrefix) {
+		return "", false
+	}
+	rest := strings.TrimPrefix(entryName, repoOverlayLeasePrefix)
+	idx := strings.LastIndexByte(rest, '-')
+	if idx <= 0 {
+		return "", false
+	}
+	overlayName := rest[:idx]
+	if !strings.HasPrefix(overlayName, repoOverlayDirName+"-") {
+		return "", false
+	}
+	return overlayName, true
+}
+
+func tryPinCachedRepoOverlay(refDir, overlayName, wantSig string) (pinnedRepoOverlay, bool) {
+	targetDir := filepath.Join(refDir, overlayName)
+	markerPath := filepath.Join(targetDir, repoOverlayCompleteMarker)
+	reviewWorkspaceMu.Lock()
+	defer reviewWorkspaceMu.Unlock()
+	raw, err := os.ReadFile(markerPath)
+	if err != nil || strings.TrimSpace(string(raw)) != wantSig {
+		return pinnedRepoOverlay{}, false
+	}
+	leasePath, err := createRepoOverlayLease(refDir, overlayName)
+	if err != nil {
+		return pinnedRepoOverlay{}, false
+	}
+	return pinnedRepoOverlay{dir: targetDir, leaseFile: leasePath}, true
+}
+
+func releaseRepoOverlayPin(workRoot string, pin pinnedRepoOverlay, maxRetained int) {
+	if pin.leaseFile != "" {
+		_ = os.Remove(pin.leaseFile)
+	}
+	if workRoot == "" {
+		return
+	}
+	reviewWorkspaceMu.Lock()
+	trashDirs := stageRepoOverlayTrashLocked(workRoot, "", "", maxRetained)
+	reviewWorkspaceMu.Unlock()
+	for _, trashPath := range trashDirs {
+		removeReadOnlyTree(trashPath)
 	}
 }
 
-func stageOldRepoTempDirsLocked(stableReviewDir string) []string {
-	items, err := os.ReadDir(stableReviewDir)
+type completedOverlayCandidate struct {
+	path      string
+	parentDir string
+	modTime   time.Time
+}
+
+func stageRepoOverlayTrashLocked(workRoot, activeRefDir, activeOverlayName string, maxRetained int) []string {
+	if workRoot == "" {
+		return nil
+	}
+	reviewEntries, err := os.ReadDir(workRoot)
 	if err != nil {
 		return nil
 	}
 	now := time.Now()
-	var toRemove []string
-	for _, it := range items {
-		name := it.Name()
-		if !strings.HasPrefix(name, repoTmpPrefix) && !strings.HasPrefix(name, repoTrashPrefix) {
+	cleanActiveRef := ""
+	if activeRefDir != "" {
+		cleanActiveRef = filepath.Clean(activeRefDir)
+	}
+	var (
+		toRemove       []string
+		candidates     []completedOverlayCandidate
+		protectedCount int
+	)
+
+	for _, revEntry := range reviewEntries {
+		if !revEntry.IsDir() {
 			continue
 		}
-		if info, statErr := it.Info(); statErr == nil && now.Sub(info.ModTime()) > repoTmpOrphanAge {
-			toRemove = append(toRemove, filepath.Join(stableReviewDir, name))
+		reviewDir := filepath.Join(workRoot, revEntry.Name())
+		items, readErr := os.ReadDir(reviewDir)
+		if readErr != nil {
+			continue
+		}
+		for _, it := range items {
+			name := it.Name()
+			entryPath := filepath.Join(reviewDir, name)
+			if strings.HasPrefix(name, repoTmpPrefix) || strings.HasPrefix(name, repoTrashPrefix) {
+				if info, statErr := it.Info(); statErr == nil && now.Sub(info.ModTime()) > repoTmpOrphanAge {
+					toRemove = append(toRemove, entryPath)
+				}
+				continue
+			}
+			if !it.IsDir() || !strings.HasPrefix(name, "rev-") {
+				continue
+			}
+			revItems, revErr := os.ReadDir(entryPath)
+			if revErr != nil {
+				continue
+			}
+			leased := make(map[string]struct{})
+			for _, ri := range revItems {
+				overlayName, ok := parseRepoOverlayLeaseName(ri.Name())
+				if !ok {
+					continue
+				}
+				leasePath := filepath.Join(entryPath, ri.Name())
+				if info, statErr := ri.Info(); statErr == nil && now.Sub(info.ModTime()) > repoOverlayLeaseMaxAge {
+					_ = os.Remove(leasePath)
+					continue
+				}
+				leased[overlayName] = struct{}{}
+			}
+			isActiveRef := cleanActiveRef != "" && filepath.Clean(entryPath) == cleanActiveRef
+			for _, ri := range revItems {
+				name := ri.Name()
+				if strings.HasPrefix(name, repoTrashPrefix) {
+					if info, statErr := ri.Info(); statErr == nil && now.Sub(info.ModTime()) > repoTmpOrphanAge {
+						toRemove = append(toRemove, filepath.Join(entryPath, name))
+					}
+					continue
+				}
+				if !ri.IsDir() || !strings.HasPrefix(name, repoOverlayDirName+"-") {
+					continue
+				}
+				overlayPath := filepath.Join(entryPath, name)
+				if isActiveRef && name == activeOverlayName {
+					protectedCount++
+					continue
+				}
+				if _, isLeased := leased[name]; isLeased {
+					protectedCount++
+					continue
+				}
+				if isActiveRef {
+					// Rename inside the same rev-* directory so moving a 0500 overlay never updates "..".
+					trashPath := filepath.Join(entryPath, repoTrashPrefix+rand.Text())
+					if mvErr := os.Rename(overlayPath, trashPath); mvErr == nil {
+						toRemove = append(toRemove, trashPath)
+					}
+					continue
+				}
+				markerInfo, statErr := os.Stat(filepath.Join(overlayPath, repoOverlayCompleteMarker))
+				if statErr != nil {
+					continue
+				}
+				candidates = append(candidates, completedOverlayCandidate{
+					path:      overlayPath,
+					parentDir: entryPath,
+					modTime:   markerInfo.ModTime(),
+				})
+			}
+		}
+	}
+
+	slices.SortFunc(candidates, func(a, b completedOverlayCandidate) int {
+		return b.modTime.Compare(a.modTime)
+	})
+	allowUnleased := max(0, maxRetained-protectedCount)
+	for i := allowUnleased; i < len(candidates); i++ {
+		trashPath := filepath.Join(candidates[i].parentDir, repoTrashPrefix+rand.Text())
+		if mvErr := os.Rename(candidates[i].path, trashPath); mvErr == nil {
+			toRemove = append(toRemove, trashPath)
 		}
 	}
 	return toRemove
@@ -331,31 +556,33 @@ func stageOldRepoTempDirsLocked(stableReviewDir string) []string {
 func materializeGitHubRepoOverlay(
 	ctx context.Context,
 	cfg repoFetchConfig,
+	workRoot string,
 	stableReviewDir string,
 	refDir string,
 	detail *store.ReviewDetail,
-) string {
+) pinnedRepoOverlay {
 	if detail == nil || cfg.gitBin == "" {
-		return ""
+		return pinnedRepoOverlay{}
 	}
 	owner, repo, ok := parseGitHubRepoFullName(detail.Review.RepoFullName)
 	baseSHA := strings.ToLower(strings.TrimSpace(detail.Revision.BaseSHA))
 	if !ok || !isValidGitCommitSHA(baseSHA) {
-		return ""
+		return pinnedRepoOverlay{}
 	}
 
 	wantSig := computeRepoOverlaySignature(detail.Review.RepoFullName, baseSHA, detail.Revision.Revision, detail.Files)
-	targetDir := filepath.Join(refDir, repoOverlayDirName+"-"+wantSig[:12])
+	overlayName := repoOverlayDirName + "-" + wantSig[:12]
+	targetDir := filepath.Join(refDir, overlayName)
 	markerPath := filepath.Join(targetDir, repoOverlayCompleteMarker)
-	if raw, err := os.ReadFile(markerPath); err == nil && strings.TrimSpace(string(raw)) == wantSig {
-		return targetDir
+	if pin, hit := tryPinCachedRepoOverlay(refDir, overlayName, wantSig); hit {
+		return pin
 	}
 
 	tmpDir, err := os.MkdirTemp(stableReviewDir, repoTmpPrefix+"*")
 	if err != nil {
 		slog.Warn("github base_sha overlay temp dir failed; falling back to snapshot-only mode",
 			"review_id", detail.Review.ID, "repo_full_name", detail.Review.RepoFullName, "error", err)
-		return ""
+		return pinnedRepoOverlay{}
 	}
 	cleanupTmp := true
 	defer func() {
@@ -368,52 +595,95 @@ func materializeGitHubRepoOverlay(
 		slog.Warn("github base_sha overlay unavailable; falling back to snapshot-only mode",
 			"review_id", detail.Review.ID, "repo_full_name", detail.Review.RepoFullName, "base_sha", baseSHA,
 			"error", secrets.FormatRedactedError(err, "", secrets.DefaultErrorExcerptRunes))
-		return ""
+		return pinnedRepoOverlay{}
 	}
 	if err := applyReviewOverlay(tmpDir, detail.Files); err != nil {
 		slog.Warn("github base_sha overlay apply failed; falling back to snapshot-only mode",
 			"review_id", detail.Review.ID, "repo_full_name", detail.Review.RepoFullName, "base_sha", baseSHA, "error", err)
-		return ""
+		return pinnedRepoOverlay{}
 	}
 	if err := safefs.WriteUnderRoot(tmpDir, repoOverlayCompleteMarker, []byte(wantSig+"\n"), 0o400); err != nil {
 		slog.Warn("github base_sha overlay marker failed; falling back to snapshot-only mode",
 			"review_id", detail.Review.ID, "repo_full_name", detail.Review.RepoFullName, "error", err)
-		return ""
+		return pinnedRepoOverlay{}
+	}
+	// Lock files (0400) and nested directories (0500) before rename; keep the staging root writable until
+	// after os.Rename because macOS rejects moving a 0500 directory across parent directories.
+	if err := lockRepoTreeReadOnly(tmpDir, false); err != nil {
+		slog.Warn("github base_sha overlay permission lock failed; falling back to snapshot-only mode",
+			"review_id", detail.Review.ID, "repo_full_name", detail.Review.RepoFullName, "error", err)
+		return pinnedRepoOverlay{}
 	}
 
-	var trashDirs []string
+	var (
+		leasePath string
+		commitErr error
+		trashDirs []string
+	)
 	reviewWorkspaceMu.Lock()
-	if err := os.MkdirAll(refDir, 0o700); err == nil {
+	if err := os.MkdirAll(refDir, 0o700); err != nil {
+		commitErr = err
+	} else if lp, leaseErr := createRepoOverlayLease(refDir, overlayName); leaseErr != nil {
+		commitErr = leaseErr
+	} else {
 		if raw, readErr := os.ReadFile(markerPath); readErr == nil && strings.TrimSpace(string(raw)) == wantSig {
 			reviewWorkspaceMu.Unlock()
-			return targetDir
+			return pinnedRepoOverlay{dir: targetDir, leaseFile: lp}
 		}
 		var movedExisting string
 		if _, statErr := os.Stat(targetDir); statErr == nil {
-			trashPath := filepath.Join(stableReviewDir, repoTrashPrefix+rand.Text())
+			trashPath := filepath.Join(refDir, repoTrashPrefix+rand.Text())
 			if mvErr := os.Rename(targetDir, trashPath); mvErr == nil {
 				movedExisting = trashPath
 			}
 		}
-		if mvErr := os.Rename(tmpDir, targetDir); mvErr == nil {
-			cleanupTmp = false
+		if mvErr := os.Rename(tmpDir, targetDir); mvErr != nil {
+			commitErr = mvErr
+			_ = os.Remove(lp)
 			if movedExisting != "" {
-				trashDirs = append(trashDirs, movedExisting)
+				_ = os.Rename(movedExisting, targetDir)
 			}
-		} else if movedExisting != "" {
-			_ = os.Rename(movedExisting, targetDir)
+		} else {
+			cleanupTmp = false
+			if runtime.GOOS != "windows" {
+				if chmodErr := os.Chmod(targetDir, 0o500); chmodErr != nil { //nolint:gosec // read-only directory requires 0500 (traverse bit, no write bit).
+					commitErr = chmodErr
+					_ = os.Remove(lp)
+					failedPath := filepath.Join(refDir, repoTrashPrefix+rand.Text())
+					if mvErr := os.Rename(targetDir, failedPath); mvErr == nil {
+						trashDirs = append(trashDirs, failedPath)
+					}
+					if movedExisting != "" {
+						_ = os.Rename(movedExisting, targetDir)
+					}
+				} else {
+					leasePath = lp
+					if movedExisting != "" {
+						trashDirs = append(trashDirs, movedExisting)
+					}
+				}
+			} else {
+				leasePath = lp
+				if movedExisting != "" {
+					trashDirs = append(trashDirs, movedExisting)
+				}
+			}
 		}
 	}
-	trashDirs = append(trashDirs, stageOldRepoTempDirsLocked(stableReviewDir)...)
+	if leasePath != "" {
+		trashDirs = append(trashDirs, stageRepoOverlayTrashLocked(workRoot, refDir, overlayName, cfg.retentionLimit())...)
+	} else {
+		trashDirs = append(trashDirs, stageRepoOverlayTrashLocked(workRoot, "", "", cfg.retentionLimit())...)
+	}
 	reviewWorkspaceMu.Unlock()
 
 	for _, trashPath := range trashDirs {
 		removeReadOnlyTree(trashPath)
 	}
-	if cleanupTmp {
+	if leasePath == "" {
 		slog.Warn("github base_sha overlay commit failed; falling back to snapshot-only mode",
-			"review_id", detail.Review.ID, "repo_full_name", detail.Review.RepoFullName)
-		return ""
+			"review_id", detail.Review.ID, "repo_full_name", detail.Review.RepoFullName, "error", commitErr)
+		return pinnedRepoOverlay{}
 	}
-	return targetDir
+	return pinnedRepoOverlay{dir: targetDir, leaseFile: leasePath}
 }
