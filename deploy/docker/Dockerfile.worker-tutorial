@@ -2,17 +2,19 @@ FROM docker.io/library/golang:1.27-bookworm AS go-build
 ARG GO_MODERN_GUIDELINES_VERSION=v0.1.1
 WORKDIR /src
 
+RUN mkdir -p /out/go-modern-guidelines \
+ && GOFLAGS= GOWORK=off CGO_ENABLED=0 GOBIN=/out/go-modern-guidelines go install "github.com/JetBrains/go-modern-guidelines@${GO_MODERN_GUIDELINES_VERSION}" \
+ && /out/go-modern-guidelines/go-modern-guidelines --version
+
 COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/krakozhia . \
- && mkdir -p /out/go-modern-guidelines \
- && GOFLAGS= GOWORK=off CGO_ENABLED=0 GOBIN=/out/go-modern-guidelines go install "github.com/JetBrains/go-modern-guidelines@${GO_MODERN_GUIDELINES_VERSION}" \
- && /out/go-modern-guidelines/go-modern-guidelines --version
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/krakozhia .
 
 FROM docker.io/library/rust:1.100.1-bookworm AS rust-toolchain
-RUN rustup component add rustfmt clippy
+RUN rustup component add rustfmt clippy \
+ && chmod -R go-w /usr/local/rustup /usr/local/cargo/bin
 
 FROM docker.io/library/debian:bookworm-slim AS cli-fetch
 ARG AGY_VERSION=1.6.1-5833254750781440
@@ -40,10 +42,10 @@ RUN apt-get update \
 COPY --from=go-build /usr/local/go /usr/local/go
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 COPY --from=rust-toolchain /usr/local/cargo/bin /usr/local/rust-bin
-COPY --from=go-build /out/krakozhia /usr/local/bin/krakozhia
 COPY --from=go-build /out/go-modern-guidelines/go-modern-guidelines /usr/local/bin/go-modern-guidelines
 RUN ln -s /usr/local/bin/go-modern-guidelines "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines"
 COPY --from=cli-fetch /out/agy /usr/local/bin/agy
+COPY --from=go-build /out/krakozhia /usr/local/bin/krakozhia
 
 ENV HOME=/home/worker \
     TMPDIR=/tmp \
