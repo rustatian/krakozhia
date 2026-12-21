@@ -41,6 +41,44 @@ func TestFilterAllowlistAndOverrides(t *testing.T) {
 		"HTTP_PROXY=http://old-upper-proxy:8080",
 	}
 
+	reviewWantHas := []string{
+		"PATH=/usr/local/bin:/usr/bin",
+		"HOME=/home/worker",
+		"CODEX_HOME=/home/worker/.codex",
+		"CLAUDE_CONFIG_DIR=/home/worker/.claude",
+		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+		"KRAKOZHIA_API_TOKEN=krk-tok",
+		"KRAKOZHIA_GRPC_URL=grpc://krakozhia:9091",
+		"all_proxy=socks5://proxy-lower:1080",
+		"HTTP_PROXY=http://new-proxy:8080",
+	}
+	reviewWantLack := []string{
+		"KRAKOZHIA_WORKER_GITHUB_TOKEN=ghp_worker",
+		"KRAKOZHIA_WORKER_GITHUB_TOKENS=org=ghp_org",
+		"KRAKOZHIA_GITHUB_TOKEN=ghp_srv",
+		"KRAKOZHIA_GITHUB_TOKENS=org=ghp_srv_org",
+		"KRAKOZHIA_DB_DSN=postgres://secret",
+		"KRAKOZHIA_TUTORIAL_CLAIM_TOKEN=claim-parent",
+		"GITHUB_TOKEN=ghp_host",
+		"GH_TOKEN=ghp_cli",
+		"AWS_SECRET_ACCESS_KEY=aws-secret",
+		"GOOGLE_APPLICATION_CREDENTIALS=/creds.json",
+		"OPENAI_API_KEY=sk-openai",
+		"ANTHROPIC_API_KEY=sk-ant",
+		"GEMINI_API_KEY=AIza-secret",
+		"SLACK_BOT_TOKEN=xoxb-secret",
+		"TEMPORAL_ADDRESS=temporal:7233",
+		"GOPATH=/go",
+		"CARGO_HOME=/cargo",
+		"http_proxy=http://old-proxy:8080",
+		"HTTP_PROXY=http://old-upper-proxy:8080",
+	}
+	if runtime.GOOS != "windows" {
+		reviewWantHas = append(reviewWantHas, "ALL_PROXY=socks5://proxy:1080")
+	} else {
+		reviewWantLack = append(reviewWantLack, "ALL_PROXY=socks5://proxy:1080")
+	}
+
 	cases := []struct {
 		name     string
 		opts     Options
@@ -52,38 +90,8 @@ func TestFilterAllowlistAndOverrides(t *testing.T) {
 			opts: Options{
 				Extra: []string{"HTTP_PROXY=http://new-proxy:8080"},
 			},
-			wantHas: []string{
-				"PATH=/usr/local/bin:/usr/bin",
-				"HOME=/home/worker",
-				"CODEX_HOME=/home/worker/.codex",
-				"CLAUDE_CONFIG_DIR=/home/worker/.claude",
-				"AGY_CLI_DISABLE_AUTO_UPDATE=true",
-				"KRAKOZHIA_API_TOKEN=krk-tok",
-				"KRAKOZHIA_GRPC_URL=grpc://krakozhia:9091",
-				"ALL_PROXY=socks5://proxy:1080",
-				"HTTP_PROXY=http://new-proxy:8080",
-			},
-			wantLack: []string{
-				"KRAKOZHIA_WORKER_GITHUB_TOKEN=ghp_worker",
-				"KRAKOZHIA_WORKER_GITHUB_TOKENS=org=ghp_org",
-				"KRAKOZHIA_GITHUB_TOKEN=ghp_srv",
-				"KRAKOZHIA_GITHUB_TOKENS=org=ghp_srv_org",
-				"KRAKOZHIA_DB_DSN=postgres://secret",
-				"KRAKOZHIA_TUTORIAL_CLAIM_TOKEN=claim-parent",
-				"GITHUB_TOKEN=ghp_host",
-				"GH_TOKEN=ghp_cli",
-				"AWS_SECRET_ACCESS_KEY=aws-secret",
-				"GOOGLE_APPLICATION_CREDENTIALS=/creds.json",
-				"OPENAI_API_KEY=sk-openai",
-				"ANTHROPIC_API_KEY=sk-ant",
-				"GEMINI_API_KEY=AIza-secret",
-				"SLACK_BOT_TOKEN=xoxb-secret",
-				"TEMPORAL_ADDRESS=temporal:7233",
-				"GOPATH=/go",
-				"CARGO_HOME=/cargo",
-				"http_proxy=http://old-proxy:8080",
-				"HTTP_PROXY=http://old-upper-proxy:8080",
-			},
+			wantHas:  reviewWantHas,
+			wantLack: reviewWantLack,
 		},
 		{
 			name: "tutorial_worker_allows_build_toolchains_and_claim_token_override",
