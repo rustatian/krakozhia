@@ -9601,7 +9601,7 @@ fn review_graph_elapsed_ticker_starts_dedups_ticks_and_cancels(cx: &mut TestAppC
         seconds: 1_796_000_000,
         nanos: 0,
     };
-    let make_audit = |status: pb::AuditRunStatus| {
+    let make_audit = |status: pb::AuditRunStatus, stage_message: &str| {
         let audit_status = if status == pb::AuditRunStatus::Running {
             pb::AuditStatus::Reviewing
         } else {
@@ -9646,6 +9646,7 @@ fn review_graph_elapsed_ticker_starts_dedups_ticks_and_cancels(cx: &mut TestAppC
                     node_kind: "specialist".to_string(),
                     label: "Correctness & Security".to_string(),
                     status: status as i32,
+                    stage_message: stage_message.to_string(),
                     started_at: Some(now_ts),
                     finished_at: (status != pb::AuditRunStatus::Running).then_some(now_ts),
                     updated_at: Some(now_ts),
@@ -9659,7 +9660,7 @@ fn review_graph_elapsed_ticker_starts_dedups_ticks_and_cancels(cx: &mut TestAppC
     {
         let mut guard = h.server.state.lock().expect("lock state");
         let detail = guard.detail_by_id.get_mut("rev_1").expect("rev_1");
-        detail.latest_audit = Some(make_audit(pb::AuditRunStatus::Running));
+        detail.latest_audit = Some(make_audit(pb::AuditRunStatus::Running, "Initial stage"));
     }
 
     visual_cx.update(|window, cx| {
@@ -9673,12 +9674,12 @@ fn review_graph_elapsed_ticker_starts_dedups_ticks_and_cancels(cx: &mut TestAppC
             );
         });
     });
-    pump_until(visual_cx, "ticker rev_1 loaded", || {
+    pump_until(visual_cx, "ticker rev_1 loaded with stream", || {
         visual_cx.read_entity(&h.shell, |shell, cx| {
-            shell
-                .review_detail
-                .as_ref()
-                .is_some_and(|d| d.read(cx).detail.is_some())
+            shell.review_detail.as_ref().is_some_and(|d| {
+                let v = d.read(cx);
+                v.detail.is_some() && v.stream_had_initial_state
+            })
         })
     });
     let detail_entity = visual_cx
@@ -9706,8 +9707,13 @@ fn review_graph_elapsed_ticker_starts_dedups_ticks_and_cancels(cx: &mut TestAppC
     });
     visual_cx.run_until_parked();
 
-    // Repeated audit.updated keeping the node Running must keep one active ticker without resetting it.
-    let updated_running = make_audit(pb::AuditRunStatus::Running);
+    // Advance halfway through the 1s deadline, deliver a distinct running audit.updated,
+    // wait until it lands, and verify the original timer still fires after the remaining 500ms.
+    visual_cx
+        .executor()
+        .advance_clock(Duration::from_millis(500));
+    visual_cx.run_until_parked();
+    let updated_running = make_audit(pb::AuditRunStatus::Running, "Halfway stage");
     h.server.emit_event(pb::ReviewEvent {
         event: "audit.updated".to_string(),
         review_id: "rev_1".to_string(),
@@ -9717,17 +9723,31 @@ fn review_graph_elapsed_ticker_starts_dedups_ticks_and_cancels(cx: &mut TestAppC
         audit_detail: Some(updated_running),
         ..Default::default()
     });
-    visual_cx.run_until_parked();
+    pump_until(visual_cx, "halfway stage update applied", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.detail
+                .as_ref()
+                .and_then(|d| view.revision_audit(d))
+                .is_some_and(|a| {
+                    a.runs.iter().any(|r| {
+                        r.node_key == "agy:correctness-security"
+                            && r.stage_message == "Halfway stage"
+                    })
+                })
+        })
+    });
     visual_cx.read_entity(&detail_entity, |view, _| {
         assert!(view.graph_elapsed_tick_task.is_some());
     });
 
     let count_before_tick = notify_count.get();
-    visual_cx.executor().advance_clock(Duration::from_secs(1));
+    visual_cx
+        .executor()
+        .advance_clock(Duration::from_millis(500));
     visual_cx.run_until_parked();
     assert!(
         notify_count.get() > count_before_tick,
-        "expected elapsed ticker to notify after 1s"
+        "expected original elapsed ticker deadline to notify 500ms after mid-interval update"
     );
 
     // Leaving Graph via set_tab cancels immediately.
@@ -9758,7 +9778,7 @@ fn review_graph_elapsed_ticker_starts_dedups_ticks_and_cancels(cx: &mut TestAppC
         revision: 2,
         audit_id: "aud_1".to_string(),
         audit_status: "awaiting_triage".to_string(),
-        audit_detail: Some(make_audit(pb::AuditRunStatus::Completed)),
+        audit_detail: Some(make_audit(pb::AuditRunStatus::Completed, "Done")),
         ..Default::default()
     });
     pump_until(visual_cx, "running node completed", || {

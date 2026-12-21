@@ -1395,6 +1395,32 @@ func TestServerReviewAuditGraphEndToEnd(t *testing.T) {
 	if len(deltaGate.TouchedPaths) != 1 || deltaGate.TouchedPaths[0] != "internal/store/a.go" {
 		t.Fatalf("expected delta TouchedPaths=[internal/store/a.go], got %+v", deltaGate.TouchedPaths)
 	}
+	assertAgyGeneralSpec := func(stage string) {
+		t.Helper()
+		aud, err := h.srv.Reviews().GetAudit(ctx, created.ReviewID, deltaAud.Audit.ID)
+		if err != nil {
+			t.Fatalf("GetAudit(%s): %v", stage, err)
+		}
+		for _, r := range aud.Runs {
+			if r.NodeKey == reviewwf.NodeKeyAgyGeneral {
+				if r.Model != reviewwf.ModelGeminiHeliumXHigh || r.ReasoningEffort != reviewwf.EffortXHigh {
+					t.Fatalf("%s agy:general model=%q effort=%q, want %q/%q", stage, r.Model, r.ReasoningEffort, reviewwf.ModelGeminiHeliumXHigh, reviewwf.EffortXHigh)
+				}
+				return
+			}
+		}
+		t.Fatalf("%s missing %s run in %+v", stage, reviewwf.NodeKeyAgyGeneral, aud.Runs)
+	}
+	assertAgyGeneralSpec("PlanAuditGate")
+	if err := h.srv.Reviews().ApplyAuditPlan(ctx, reviewwf.ApplyAuditPlanInput{
+		ReviewID: created.ReviewID,
+		AuditID:  deltaAud.Audit.ID,
+		Gate:     deltaGate,
+		Plan:     reviewwf.BuildDeterministicFallbackPlan(&deltaGate, "tiny-diff fast path"),
+	}); err != nil {
+		t.Fatalf("ApplyAuditPlan(delta tiny): %v", err)
+	}
+	assertAgyGeneralSpec("ApplyAuditPlan")
 	if err := h.srv.Reviews().SkipAuditSynthesizer(ctx, reviewwf.SkipSynthesizerInput{
 		ReviewID: created.ReviewID,
 		AuditID:  deltaAud.Audit.ID,

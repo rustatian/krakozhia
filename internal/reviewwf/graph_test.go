@@ -317,6 +317,7 @@ func TestReviewAuditWorkflowTinyDiffSkipsPlannerAndEmptySynthesizer(t *testing.T
 		synthCalled   bool
 		skipReason    string
 		ranNodes      []string
+		agyInput      ReviewerTaskInput
 	)
 
 	env.RegisterActivityWithOptions(func(_ context.Context, _ PlanAuditGateInput) (AuditGateResult, error) {
@@ -337,6 +338,9 @@ func TestReviewAuditWorkflowTinyDiffSkipsPlannerAndEmptySynthesizer(t *testing.T
 	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
 		mu.Lock()
 		ranNodes = append(ranNodes, in.NodeKey)
+		if in.NodeKey == NodeKeyAgyGeneral {
+			agyInput = in
+		}
 		mu.Unlock()
 		return ReviewerTaskResult{Reviewer: in.Reviewer, NodeKey: in.NodeKey, SessionID: in.NodeKey + "-s"}, nil
 	}, activity.RegisterOptions{Name: ActivityRunReviewer})
@@ -385,6 +389,9 @@ func TestReviewAuditWorkflowTinyDiffSkipsPlannerAndEmptySynthesizer(t *testing.T
 	slices.Sort(ranNodes)
 	if !slices.Equal(ranNodes, []string{NodeKeyAgyGeneral, NodeKeyCodexFull}) {
 		t.Fatalf("ranNodes = %v, want [agy:general codex:full]", ranNodes)
+	}
+	if agyInput.Model != ModelGeminiHeliumXHigh || agyInput.ReasoningEffort != EffortXHigh {
+		t.Fatalf("agy:general input model=%q effort=%q, want %q/%q", agyInput.Model, agyInput.ReasoningEffort, ModelGeminiHeliumXHigh, EffortXHigh)
 	}
 }
 

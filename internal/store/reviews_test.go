@@ -1815,14 +1815,59 @@ func TestStoreResolveReviewRepo(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
 
-	// ResolveReviewRepo must reject ambiguous multi-owner mappings with identical repo names.
-	for _, fullName := range []string{"alice/ambigproj", "bob/ambigproj"} {
-		if err := s.UpsertProjectRepo(ctx, "ambigproj", fullName); err != nil {
-			t.Fatalf("UpsertProjectRepo(%s): %v", fullName, err)
-		}
+	cases := []struct {
+		name    string
+		project string
+		repos   []string
+		want    string
+		wantErr error
+	}{
+		{
+			name:    "missing mapping returns ErrInvalidInput",
+			project: "unmappedproj",
+			wantErr: store.ErrInvalidInput,
+		},
+		{
+			name:    "single mapping returns normalized owner/repo",
+			project: "singleproj",
+			repos:   []string{" Rustatian/SingleRepo.git "},
+			want:    "Rustatian/SingleRepo",
+		},
+		{
+			name:    "multiple candidates disambiguate case-insensitively by project name",
+			project: "matchproj",
+			repos:   []string{"alice/other-repo", "bob/MatchProj"},
+			want:    "bob/MatchProj",
+		},
+		{
+			name:    "ambiguous multi-owner mappings with identical repo names return ErrInvalidInput",
+			project: "ambigproj",
+			repos:   []string{"alice/ambigproj", "bob/ambigproj"},
+			wantErr: store.ErrInvalidInput,
+		},
 	}
-	if _, err := s.ResolveReviewRepo(ctx, "ambigproj"); !errors.Is(err, store.ErrInvalidInput) {
-		t.Fatalf("ResolveReviewRepo ambiguous err = %v, want ErrInvalidInput", err)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, fullName := range tc.repos {
+				if err := s.UpsertProjectRepo(ctx, tc.project, fullName); err != nil {
+					t.Fatalf("UpsertProjectRepo(%s): %v", fullName, err)
+				}
+			}
+			got, err := s.ResolveReviewRepo(ctx, tc.project)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ResolveReviewRepo(%q) err = %v, want %v", tc.project, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolveReviewRepo(%q) unexpected err = %v", tc.project, err)
+			}
+			if got != tc.want {
+				t.Fatalf("ResolveReviewRepo(%q) = %q, want %q", tc.project, got, tc.want)
+			}
+		})
 	}
 }
 

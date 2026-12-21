@@ -151,22 +151,6 @@ func NodeQueueReviewer(nodeKey string, fallback Reviewer) Reviewer {
 	}
 }
 
-// EffortForModel returns the canonical reasoning effort label for a known model ID.
-func EffortForModel(model string) string {
-	switch strings.ToLower(strings.TrimSpace(model)) {
-	case ModelCodexAstra:
-		return EffortUltra
-	case ModelGeminiHeliumXHigh:
-		return EffortXHigh
-	case ModelGeminiNeonHigh:
-		return EffortHigh
-	case ModelGeminiHeliumMedium:
-		return EffortMedium
-	default:
-		return ""
-	}
-}
-
 // AuditBundleSummary carries compact deterministic bundle metadata for the Planner and Temporal history.
 type AuditBundleSummary struct {
 	ID           string   `json:"id"`
@@ -557,14 +541,13 @@ func AgyGeneralNodeSpec() NodeSpec {
 // SpecialistNodeSpec converts one validated PlannedLens into an executable NodeSpec.
 func SpecialistNodeSpec(pl *PlannedLens) NodeSpec {
 	spec, _ := LookupSpecialistLens(pl.Lens)
-	model := cmp.Or(pl.Model, spec.DefaultModel, ModelGeminiHeliumXHigh)
 	return NodeSpec{
 		NodeKey:         cmp.Or(pl.NodeKey, spec.NodeKey, "agy:"+pl.Lens),
 		Reviewer:        ReviewerAgy,
 		Lens:            pl.Lens,
 		Label:           cmp.Or(spec.Label, pl.Lens),
-		Model:           model,
-		ReasoningEffort: cmp.Or(pl.ReasoningEffort, EffortForModel(model)),
+		Model:           pl.Model,
+		ReasoningEffort: pl.ReasoningEffort,
 		FocusMD:         FormatFocusMD(pl.FocusBullets),
 		TargetBundles:   slices.Clone(pl.TargetBundles),
 		AssignedSkills:  slices.Clone(pl.AssignedSkills),
