@@ -88,29 +88,6 @@ func (s *reviewServer) AddReviewRevision(ctx context.Context, req *pb.AddReviewR
 	}, nil
 }
 
-func (s *reviewServer) SyncReviewBranch(ctx context.Context, req *pb.SyncReviewBranchRequest) (*pb.SyncReviewBranchResponse, error) {
-	reviewID := strings.TrimSpace(req.GetReviewId())
-	if reviewID == "" {
-		return nil, status.Error(codes.InvalidArgument, "review_id is required")
-	}
-	res, err := s.srv.Reviews().SyncBranch(ctx, reviewID)
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	return &pb.SyncReviewBranchResponse{
-		ReviewId:    res.ID,
-		Revision:    clampInt32(res.Revision),
-		HeadSha:     res.HeadSHA,
-		BaseSha:     res.BaseSHA,
-		Status:      reviewStatusToProto(res.Status),
-		Synced:      res.Synced,
-		UpToDate:    !res.Synced,
-		CommitCount: clampInt32(res.CommitCount),
-		Message:     res.Message,
-		Url:         s.srv.Reviews().ReviewURL(reviewID),
-	}, nil
-}
-
 func (s *reviewServer) ListReviews(ctx context.Context, req *pb.ListReviewsRequest) (*pb.ListReviewsResponse, error) {
 	var stFilter string
 	if req.GetAllStatuses() {

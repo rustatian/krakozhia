@@ -129,10 +129,10 @@ fn meta_response(version: &str, stats: Option<StoreStats>) -> GetMetaResponse {
         inference_enabled: true,
         github_sync_enabled: true,
         temporal_enabled: true,
-        branch_sync_enabled: true,
         database_status: "ok".to_string(),
         inference_status: "ok".to_string(),
         stats,
+        ..Default::default()
     }
 }
 
@@ -471,12 +471,12 @@ fn default_workspace_snapshot(config: &MockServerConfig) -> WorkspaceSnapshot {
             inference_enabled: true,
             github_sync_enabled: true,
             temporal_enabled: true,
-            branch_sync_enabled: true,
             database_status: "ok".to_string(),
             inference_status: "ok".to_string(),
             active_review_agents: 1,
             online_tutorial_workers: 1,
             sampled_at: None,
+            ..Default::default()
         }),
         stats,
         reviews: Vec::new(),

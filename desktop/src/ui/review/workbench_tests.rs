@@ -124,7 +124,6 @@ struct MockReviewState {
     finding_decision_calls: Vec<FindingDecisionCall>,
     stage_confirmed_calls: usize,
     submit_fix_plan_requests: Vec<pb::SubmitReviewFixPlanRequest>,
-    sync_branch_calls: usize,
     deleted_reviews: Vec<String>,
     learn_pr_requests: Vec<pb::RequestTutorialFromReviewRequest>,
 }
@@ -705,7 +704,6 @@ impl MockReviewState {
             finding_decision_calls: Vec::new(),
             stage_confirmed_calls: 0,
             submit_fix_plan_requests: Vec::new(),
-            sync_branch_calls: 0,
             deleted_reviews: Vec::new(),
             learn_pr_requests: Vec::new(),
         }
@@ -730,10 +728,10 @@ impl OpsService for MockOps {
             inference_enabled: true,
             github_sync_enabled: true,
             temporal_enabled: true,
-            branch_sync_enabled: true,
             database_status: "ok".to_string(),
             inference_status: "ok".to_string(),
             stats: None,
+            ..Default::default()
         }))
     }
 
@@ -1077,24 +1075,9 @@ impl ReviewService for MockReviewSvc {
 
     async fn sync_review_branch(
         &self,
-        request: Request<pb::SyncReviewBranchRequest>,
+        _request: Request<pb::SyncReviewBranchRequest>,
     ) -> Result<Response<pb::SyncReviewBranchResponse>, Status> {
-        require_bearer(&request)?;
-        let req = request.into_inner();
-        let mut guard = self.state.lock().expect("lock state");
-        guard.sync_branch_calls += 1;
-        Ok(Response::new(pb::SyncReviewBranchResponse {
-            review_id: req.review_id,
-            revision: 2,
-            head_sha: "2222222abcdef".to_string(),
-            base_sha: "aaa1111".to_string(),
-            status: pb::ReviewStatus::Open as i32,
-            synced: true,
-            up_to_date: true,
-            commit_count: 0,
-            message: "Already up to date.".to_string(),
-            url: "https://kb.example/reviews/rev_1".to_string(),
-        }))
+        Err(Status::unimplemented("removed"))
     }
 
     async fn create_review_comment(
@@ -2767,18 +2750,10 @@ fn review_workbench_live_stream_drafts_notifications_and_header_mutations(cx: &m
         })
     });
 
-    // Header Sync branch and Learn PR mutations.
+    // Header Learn PR mutation.
     let active_detail = visual_cx
         .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
         .expect("reopened detail");
-    visual_cx.update(|window, cx| {
-        active_detail.update(cx, |view, cx| view.sync_branch(window, cx));
-    });
-    pump_until(visual_cx, "sync branch finished", || {
-        visual_cx.read_entity(&active_detail, |view, _| !view.busy)
-            && h.server.state.lock().expect("lock").sync_branch_calls == 1
-    });
-
     visual_cx.update(|window, cx| {
         active_detail.update(cx, |view, cx| {
             view.submit_learn_pr("focus on gRPC".to_string(), window, cx);
@@ -3474,8 +3449,6 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
     visual_cx.update(|window, cx| {
         rev2_entity.update(cx, |view, cx| {
             assert!(view.is_archived());
-            view.sync_branch(window, cx);
-            assert!(!view.busy && view.action_task.is_none());
             view.start_audit(pb::AuditMode::Full, window, cx);
             assert!(!view.busy && view.action_task.is_none());
             view.cancel_audit("aud_x".to_string(), window, cx);
@@ -3494,7 +3467,6 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
     draw_frames(visual_cx, 1);
     {
         let guard = h.server.state.lock().expect("lock");
-        assert_eq!(guard.sync_branch_calls, 0);
         assert!(guard.start_audit_requests.is_empty());
         assert!(guard.cancel_audit_calls.is_empty());
         assert!(guard.retry_run_calls.is_empty());

@@ -60,7 +60,6 @@ impl OpsService for MockOpsService {
             inference_enabled: true,
             github_sync_enabled: true,
             temporal_enabled: true,
-            branch_sync_enabled: true,
             database_status: "ok".to_string(),
             inference_status: "ok".to_string(),
             stats: Some(StoreStats {
@@ -76,6 +75,7 @@ impl OpsService for MockOpsService {
                 reviews: 3,
                 jobs_by_status: HashMap::new(),
             }),
+            ..Default::default()
         }))
     }
 

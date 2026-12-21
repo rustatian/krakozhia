@@ -8631,11 +8631,11 @@ const file_krakozhia_v1_reviews_proto_rawDesc = "" +
 	"\x1fREVIEW_AUDIT_PROMPT_PHASE_PASS1\x10\x01\x12&\n" +
 	"\"REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP\x10\x02\x12%\n" +
 	"!REVIEW_AUDIT_PROMPT_PHASE_PLANNER\x10\x03\x12)\n" +
-	"%REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER\x10\x042\xdf\x1b\n" +
+	"%REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER\x10\x042\xe4\x1b\n" +
 	"\rReviewService\x12U\n" +
 	"\fCreateReview\x12!.krakozhia.v1.CreateReviewRequest\x1a\".krakozhia.v1.CreateReviewResponse\x12d\n" +
-	"\x11AddReviewRevision\x12&.krakozhia.v1.AddReviewRevisionRequest\x1a'.krakozhia.v1.AddReviewRevisionResponse\x12a\n" +
-	"\x10SyncReviewBranch\x12%.krakozhia.v1.SyncReviewBranchRequest\x1a&.krakozhia.v1.SyncReviewBranchResponse\x12R\n" +
+	"\x11AddReviewRevision\x12&.krakozhia.v1.AddReviewRevisionRequest\x1a'.krakozhia.v1.AddReviewRevisionResponse\x12f\n" +
+	"\x10SyncReviewBranch\x12%.krakozhia.v1.SyncReviewBranchRequest\x1a&.krakozhia.v1.SyncReviewBranchResponse\"\x03\x88\x02\x01\x12R\n" +
 	"\vListReviews\x12 .krakozhia.v1.ListReviewsRequest\x1a!.krakozhia.v1.ListReviewsResponse\x12L\n" +
 	"\tGetReview\x12\x1e.krakozhia.v1.GetReviewRequest\x1a\x1f.krakozhia.v1.GetReviewResponse\x12X\n" +
 	"\rGetReviewFile\x12\".krakozhia.v1.GetReviewFileRequest\x1a#.krakozhia.v1.GetReviewFileResponse\x12d\n" +

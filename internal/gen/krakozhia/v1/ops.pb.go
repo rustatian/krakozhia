@@ -66,10 +66,11 @@ type GetMetaResponse struct {
 	InferenceEnabled  bool                   `protobuf:"varint,4,opt,name=inference_enabled,json=inferenceEnabled,proto3" json:"inference_enabled,omitempty"`
 	GithubSyncEnabled bool                   `protobuf:"varint,5,opt,name=github_sync_enabled,json=githubSyncEnabled,proto3" json:"github_sync_enabled,omitempty"`
 	TemporalEnabled   bool                   `protobuf:"varint,6,opt,name=temporal_enabled,json=temporalEnabled,proto3" json:"temporal_enabled,omitempty"`
-	BranchSyncEnabled bool                   `protobuf:"varint,7,opt,name=branch_sync_enabled,json=branchSyncEnabled,proto3" json:"branch_sync_enabled,omitempty"`
-	DatabaseStatus    string                 `protobuf:"bytes,8,opt,name=database_status,json=databaseStatus,proto3" json:"database_status,omitempty"`
-	InferenceStatus   string                 `protobuf:"bytes,9,opt,name=inference_status,json=inferenceStatus,proto3" json:"inference_status,omitempty"`
-	Stats             *StoreStats            `protobuf:"bytes,10,opt,name=stats,proto3" json:"stats,omitempty"`
+	// Deprecated: Marked as deprecated in krakozhia/v1/ops.proto.
+	BranchSyncEnabled bool        `protobuf:"varint,7,opt,name=branch_sync_enabled,json=branchSyncEnabled,proto3" json:"branch_sync_enabled,omitempty"`
+	DatabaseStatus    string      `protobuf:"bytes,8,opt,name=database_status,json=databaseStatus,proto3" json:"database_status,omitempty"`
+	InferenceStatus   string      `protobuf:"bytes,9,opt,name=inference_status,json=inferenceStatus,proto3" json:"inference_status,omitempty"`
+	Stats             *StoreStats `protobuf:"bytes,10,opt,name=stats,proto3" json:"stats,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -146,6 +147,7 @@ func (x *GetMetaResponse) GetTemporalEnabled() bool {
 	return false
 }
 
+// Deprecated: Marked as deprecated in krakozhia/v1/ops.proto.
 func (x *GetMetaResponse) GetBranchSyncEnabled() bool {
 	if x != nil {
 		return x.BranchSyncEnabled
@@ -767,7 +769,7 @@ var File_krakozhia_v1_ops_proto protoreflect.FileDescriptor
 const file_krakozhia_v1_ops_proto_rawDesc = "" +
 	"\n" +
 	"\x16krakozhia/v1/ops.proto\x12\fkrakozhia.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x19krakozhia/v1/common.proto\"\x10\n" +
-	"\x0eGetMetaRequest\"\xae\x03\n" +
+	"\x0eGetMetaRequest\"\xb2\x03\n" +
 	"\x0fGetMetaResponse\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x1d\n" +
 	"\n" +
@@ -775,8 +777,8 @@ const file_krakozhia_v1_ops_proto_rawDesc = "" +
 	"\x0ftemporal_ui_url\x18\x03 \x01(\tR\rtemporalUiUrl\x12+\n" +
 	"\x11inference_enabled\x18\x04 \x01(\bR\x10inferenceEnabled\x12.\n" +
 	"\x13github_sync_enabled\x18\x05 \x01(\bR\x11githubSyncEnabled\x12)\n" +
-	"\x10temporal_enabled\x18\x06 \x01(\bR\x0ftemporalEnabled\x12.\n" +
-	"\x13branch_sync_enabled\x18\a \x01(\bR\x11branchSyncEnabled\x12'\n" +
+	"\x10temporal_enabled\x18\x06 \x01(\bR\x0ftemporalEnabled\x122\n" +
+	"\x13branch_sync_enabled\x18\a \x01(\bB\x02\x18\x01R\x11branchSyncEnabled\x12'\n" +
 	"\x0fdatabase_status\x18\b \x01(\tR\x0edatabaseStatus\x12)\n" +
 	"\x10inference_status\x18\t \x01(\tR\x0finferenceStatus\x12.\n" +
 	"\x05stats\x18\n" +

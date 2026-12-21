@@ -10,7 +10,9 @@ option go_package = "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1;kr
 service ReviewService {
   rpc CreateReview(CreateReviewRequest) returns (CreateReviewResponse);
   rpc AddReviewRevision(AddReviewRevisionRequest) returns (AddReviewRevisionResponse);
-  rpc SyncReviewBranch(SyncReviewBranchRequest) returns (SyncReviewBranchResponse);
+  rpc SyncReviewBranch(SyncReviewBranchRequest) returns (SyncReviewBranchResponse) {
+    option deprecated = true;
+  }
   rpc ListReviews(ListReviewsRequest) returns (ListReviewsResponse);
   rpc GetReview(GetReviewRequest) returns (GetReviewResponse);
   rpc GetReviewFile(GetReviewFileRequest) returns (GetReviewFileResponse);

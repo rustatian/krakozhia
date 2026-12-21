@@ -15,7 +15,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
-	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -70,20 +69,6 @@ func (s *stubAuditWorkflow) CancelAudit(_ context.Context, workflowID, _ string)
 	defer s.mu.Unlock()
 	s.cancelled = append(s.cancelled, workflowID)
 	return nil
-}
-
-type stubBranchFetcher struct {
-	mu        sync.Mutex
-	snapshots []*githubsync.BranchSnapshot
-	calls     int
-}
-
-func (s *stubBranchFetcher) FetchBranchSnapshot(_ context.Context, _ *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	idx := min(s.calls, len(s.snapshots)-1)
-	s.calls++
-	return s.snapshots[idx], nil
 }
 
 func TestReviewServiceValidation(t *testing.T) {
@@ -326,43 +311,11 @@ func TestReviewServiceValidation(t *testing.T) {
 func TestReviewServiceIntegration(t *testing.T) {
 	st := openGRPCTestStore(t)
 	wf := &stubAuditWorkflow{uiURL: "https://temporal.example.com"}
-	fetcher := &stubBranchFetcher{
-		snapshots: []*githubsync.BranchSnapshot{
-			{
-				RepoFullName:  "rustatian/krakozhia",
-				BaseSHA:       "base-sha-1",
-				HeadSHA:       "head-sha-3",
-				CommitCount:   2,
-				StepSummaryMD: "Synced revision 3 from GitHub branch.",
-				Files: []store.ReviewFileInput{
-					{
-						Path:          "main.go",
-						ChangeType:    store.FileChangeModified,
-						Language:      "go",
-						AddedLines:    4,
-						DeletedLines:  1,
-						BeforeContent: "package main\nfunc old() {}\n",
-						AfterContent:  "package main\nfunc grpcMain() {}\nfunc serve() {}\nfunc closeAll() {}\nfunc syncBranch() {}\n",
-						BeforeSHA:     "sha-before-1",
-						AfterSHA:      "sha-after-3",
-						UnifiedDiff:   "@@ -2 +2,4 @@\n-func old() {}\n+func grpcMain() {}\n+func serve() {}\n+func closeAll() {}\n+func syncBranch() {}\n",
-					},
-				},
-			},
-			{
-				RepoFullName: "rustatian/krakozhia",
-				BaseSHA:      "base-sha-1",
-				HeadSHA:      "head-sha-3",
-				UpToDate:     true,
-			},
-		},
-	}
 	env := newGRPCTestEnv(t, server.Config{
-		Store:              st,
-		Inference:          &stubInference{},
-		ReviewBranchSyncer: fetcher,
-		AuditWorkflow:      wf,
-		PublicURL:          "https://kb.example.com",
+		Store:         st,
+		Inference:     &stubInference{},
+		AuditWorkflow: wf,
+		PublicURL:     "https://kb.example.com",
 	}, testGRPCToken)
 	ctx := authedCtx(t.Context(), testGRPCToken)
 
@@ -505,15 +458,8 @@ func TestReviewServiceIntegration(t *testing.T) {
 	}); err != nil || auditCtx.GetReviewDetail() == nil || auditCtx.GetBaseDetail() == nil || auditCtx.GetDesignDoc() == nil || auditCtx.GetReviewDetail().GetRevision().GetBaseSha() != "base-sha-2" {
 		t.Fatalf("GetReviewAuditContext = (%+v, %v)", auditCtx, err)
 	}
-
-	// SyncReviewBranch: first call advances revision, second returns UpToDate=true.
-	syncRev, err := env.reviews.SyncReviewBranch(ctx, &pb.SyncReviewBranchRequest{ReviewId: reviewID})
-	if err != nil || !syncRev.GetSynced() || syncRev.GetUpToDate() || syncRev.GetRevision() != 3 || syncRev.GetCommitCount() != 2 {
-		t.Fatalf("SyncReviewBranch first = (%+v, %v)", syncRev, err)
-	}
-	syncAgain, err := env.reviews.SyncReviewBranch(ctx, &pb.SyncReviewBranchRequest{ReviewId: reviewID})
-	if err != nil || syncAgain.GetSynced() || !syncAgain.GetUpToDate() || syncAgain.GetRevision() != 3 {
-		t.Fatalf("SyncReviewBranch second = (%+v, %v)", syncAgain, err)
+	if _, err := env.reviews.SyncReviewBranch(ctx, &pb.SyncReviewBranchRequest{ReviewId: reviewID}); status.Code(err) != codes.Unimplemented { //nolint:staticcheck // SA1019: verify the deprecated RPC returns Unimplemented.
+		t.Fatalf("SyncReviewBranch code = %s (%v), want Unimplemented", status.Code(err), err)
 	}
 
 	// Stream test: viewer observes InitialState + live presence + comment.created + review.deleted; agent observes comments, audits, and review.deleted.
@@ -532,7 +478,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 		t.Fatalf("viewer InitialState Recv: %v", err)
 	}
 	vInit := vInitMsg.GetInitialState()
-	if vInit == nil || vInit.GetReviewId() != reviewID || vInit.GetCurrentRevision() != 3 || vInit.GetAgentStatus() != pb.AgentPresenceStatus_AGENT_PRESENCE_STATUS_OFFLINE {
+	if vInit == nil || vInit.GetReviewId() != reviewID || vInit.GetCurrentRevision() != 2 || vInit.GetAgentStatus() != pb.AgentPresenceStatus_AGENT_PRESENCE_STATUS_OFFLINE {
 		t.Fatalf("unexpected viewer InitialState: %+v", vInitMsg)
 	}
 
@@ -564,7 +510,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 	// Empty Side defaults: empty FilePath -> GENERAL, non-empty FilePath -> AFTER.
 	generalComment, err := env.reviews.CreateReviewComment(ctx, &pb.CreateReviewCommentRequest{
 		ReviewId: reviewID,
-		Revision: 3,
+		Revision: 2,
 		Body:     "General design question?",
 	})
 	if err != nil || generalComment.GetComment().GetId() <= 0 || generalComment.GetComment().GetSide() != pb.CommentSide_COMMENT_SIDE_GENERAL {
@@ -579,7 +525,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 
 	commentResp, err := env.reviews.CreateReviewComment(ctx, &pb.CreateReviewCommentRequest{
 		ReviewId:  reviewID,
-		Revision:  3,
+		Revision:  2,
 		FilePath:  "main.go",
 		StartLine: 2,
 		EndLine:   2,
@@ -634,7 +580,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 	if approvedRev, err := env.reviews.UpdateReviewStatus(ctx, &pb.UpdateReviewStatusRequest{
 		ReviewId:         reviewID,
 		Status:           pb.ReviewStatus_REVIEW_STATUS_APPROVED,
-		ExpectedRevision: 3,
+		ExpectedRevision: 2,
 	}); err != nil || approvedRev.GetReview().GetStatus() != pb.ReviewStatus_REVIEW_STATUS_APPROVED {
 		t.Fatalf("UpdateReviewStatus(APPROVED) = (%+v, %v)", approvedRev, err)
 	}
@@ -668,7 +614,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 		Role:                   pb.StreamRole_STREAM_ROLE_AGENT,
 		AfterComment:           commentResp.GetComment().GetId(),
 		IgnoreApproved:         true,
-		IgnoreApprovedRevision: 3,
+		IgnoreApprovedRevision: 2,
 	})
 	if err != nil {
 		t.Fatalf("WatchReviewEvents(ignore approved): %v", err)
@@ -679,7 +625,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 	if reopened, err := env.reviews.UpdateReviewStatus(ctx, &pb.UpdateReviewStatusRequest{
 		ReviewId:         reviewID,
 		Status:           pb.ReviewStatus_REVIEW_STATUS_OPEN,
-		ExpectedRevision: 3,
+		ExpectedRevision: 2,
 	}); err != nil || reopened.GetReview().GetStatus() != pb.ReviewStatus_REVIEW_STATUS_OPEN {
 		t.Fatalf("UpdateReviewStatus(OPEN) = (%+v, %v)", reopened, err)
 	}
@@ -692,7 +638,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 	// Exercise all audit & finding RPCs, including ReplyReviewFinding enum updates and GetReview Temporal fields.
 	startedAudit, err := env.reviews.StartReviewAudit(ctx, &pb.StartReviewAuditRequest{
 		ReviewId:  reviewID,
-		Revision:  3,
+		Revision:  2,
 		Mode:      pb.AuditMode_AUDIT_MODE_FULL,
 		Reviewers: []string{"agy", "codex"},
 	})
@@ -728,7 +674,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 		Status:       pb.AuditRunStatus_AUDIT_RUN_STATUS_RUNNING,
 		StageMessage: "Analyzing diff",
 		SessionId:    "sess-agy-1",
-		PromptMd:     "Audit revision 3",
+		PromptMd:     "Audit revision 2",
 		InjectedContext: []*pb.InjectedContextItem{
 			{Name: "review-design", Kind: "doc", ContentMd: "# Design"},
 		},
@@ -737,7 +683,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 	}
 	if promptsResp, err := env.reviews.GetReviewAuditPrompts(ctx, &pb.GetReviewAuditPromptsRequest{ReviewId: reviewID, AuditId: auditID}); err != nil ||
 		!slices.ContainsFunc(promptsResp.GetPrompts(), func(p *pb.ReviewAuditRunPrompt) bool {
-			return p.GetPromptMd() == "Audit revision 3"
+			return p.GetPromptMd() == "Audit revision 2"
 		}) ||
 		len(promptsResp.GetHistory()) != 1 || promptsResp.GetHistory()[0].GetNodeKey() != reviewwf.NodeKeyAgyGeneral {
 		t.Fatalf("GetReviewAuditPrompts = (%+v, %v)", promptsResp, err)
@@ -853,7 +799,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 		Phase:           pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP,
 		FindingId:       new(findingID),
 		MessageId:       new(questionMsgID),
-		PromptMd:        "Followup revision 3",
+		PromptMd:        "Followup revision 2",
 		InjectedContext: []*pb.InjectedContextItem{{Name: "HOST_SKILLS.md", Kind: "skills_catalog", ContentMd: "# Skills"}},
 	})
 	if err != nil || recorded.GetId() <= 0 || recorded.GetAttempt() != 1 {
@@ -861,10 +807,10 @@ func TestReviewServiceIntegration(t *testing.T) {
 	}
 	if promptsResp, err := env.reviews.GetReviewAuditPrompts(ctx, &pb.GetReviewAuditPromptsRequest{ReviewId: reviewID, AuditId: auditID}); err != nil ||
 		!slices.ContainsFunc(promptsResp.GetPrompts(), func(p *pb.ReviewAuditRunPrompt) bool {
-			return p.GetPromptMd() == "Followup revision 3"
+			return p.GetPromptMd() == "Followup revision 2"
 		}) ||
 		len(promptsResp.GetHistory()) != 2 ||
-		promptsResp.GetHistory()[0].GetPromptMd() != "Audit revision 3" ||
+		promptsResp.GetHistory()[0].GetPromptMd() != "Audit revision 2" ||
 		promptsResp.GetHistory()[1].GetId() != recorded.GetId() ||
 		promptsResp.GetHistory()[1].GetFindingId() != findingID ||
 		promptsResp.GetHistory()[1].GetMessageId() != questionMsgID {
@@ -911,10 +857,10 @@ func TestReviewServiceIntegration(t *testing.T) {
 		t.Fatalf("SubmitReviewFixPlan = (%+v, %v)", planResp, err)
 	}
 
-	// Start and cancel a second audit on revision 3.
+	// Start and cancel a second audit on revision 2.
 	secondAudit, err := env.reviews.StartReviewAudit(ctx, &pb.StartReviewAuditRequest{
 		ReviewId:  reviewID,
-		Revision:  3,
+		Revision:  2,
 		Mode:      pb.AuditMode_AUDIT_MODE_FULL,
 		Reviewers: []string{"agy"},
 	})

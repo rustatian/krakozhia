@@ -4,9 +4,8 @@ use crate::pb;
 use crate::pb::watch_review_events_response::Payload as WatchPayload;
 
 use super::client::{
-    DEFAULT_INITIAL_BACKOFF, GrpcClient, STREAM_HEALTHY_RESET_AFTER, SYNC_BRANCH_RPC_TIMEOUT,
-    StreamFrame, StreamSubscription, review_client, rpc_request, rpc_request_with_timeout,
-    tutorial_client,
+    DEFAULT_INITIAL_BACKOFF, GrpcClient, STREAM_HEALTHY_RESET_AFTER, StreamFrame,
+    StreamSubscription, review_client, rpc_request, tutorial_client,
 };
 
 pub(crate) fn proto_enum<E: TryFrom<i32> + Default>(raw: i32) -> E {
@@ -1064,38 +1063,6 @@ pub struct SubmitFixPlanParams {
     pub use_queued: bool,
 }
 
-/// Result returned by `ReviewService.SyncReviewBranch`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SyncBranchResult {
-    pub review_id: String,
-    pub revision: i32,
-    pub head_sha: String,
-    pub base_sha: String,
-    pub status: pb::ReviewStatus,
-    pub synced: bool,
-    pub up_to_date: bool,
-    pub commit_count: i32,
-    pub message: String,
-    pub url: String,
-}
-
-impl From<pb::SyncReviewBranchResponse> for SyncBranchResult {
-    fn from(r: pb::SyncReviewBranchResponse) -> Self {
-        Self {
-            review_id: r.review_id,
-            revision: r.revision,
-            head_sha: r.head_sha,
-            base_sha: r.base_sha,
-            status: proto_enum(r.status),
-            synced: r.synced,
-            up_to_date: r.up_to_date,
-            commit_count: r.commit_count,
-            message: r.message,
-            url: r.url,
-        }
-    }
-}
-
 /// Result returned by `TutorialService.RequestTutorialFromReview`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CreatedTutorial {
@@ -1324,24 +1291,6 @@ impl GrpcClient {
                 .await?
                 .into_inner();
             Ok(resp.deleted)
-        })
-    }
-
-    /// Syncs a GitHub branch review to latest upstream commits.
-    pub fn sync_review_branch(
-        &self,
-        review_id: String,
-    ) -> super::client::RpcCall<SyncBranchResult> {
-        self.spawn_unary(move |conn| async move {
-            let mut client = review_client(&conn);
-            let resp = client
-                .sync_review_branch(rpc_request_with_timeout(
-                    pb::SyncReviewBranchRequest { review_id },
-                    SYNC_BRANCH_RPC_TIMEOUT,
-                ))
-                .await?
-                .into_inner();
-            Ok(SyncBranchResult::from(resp))
         })
     }
 
@@ -1953,7 +1902,6 @@ mod tests {
     struct ScriptedReviewSvc {
         attempts: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedAttempt>>>,
         connects: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        sync_branch_timeouts: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     }
 
@@ -1961,24 +1909,9 @@ mod tests {
     impl pb::review_service_server::ReviewService for ScriptedReviewSvc {
         async fn sync_review_branch(
             &self,
-            request: tonic::Request<pb::SyncReviewBranchRequest>,
+            _request: tonic::Request<pb::SyncReviewBranchRequest>,
         ) -> Result<tonic::Response<pb::SyncReviewBranchResponse>, tonic::Status> {
-            let header = request
-                .metadata()
-                .get("grpc-timeout")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-            self.sync_branch_timeouts
-                .lock()
-                .expect("lock timeouts")
-                .push(header);
-            Ok(tonic::Response::new(pb::SyncReviewBranchResponse {
-                review_id: request.into_inner().review_id,
-                revision: 2,
-                synced: true,
-                up_to_date: true,
-                ..Default::default()
-            }))
+            Err(tonic::Status::unimplemented("removed"))
         }
 
         async fn watch_review_events(
@@ -2038,7 +1971,6 @@ mod tests {
     struct ScriptedReviewServer {
         addr: std::net::SocketAddr,
         connects: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-        sync_branch_timeouts: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
         shutdown_tx: tokio::sync::watch::Sender<bool>,
         join: Option<std::thread::JoinHandle<()>>,
     }
@@ -2049,8 +1981,6 @@ mod tests {
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let connects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let connects_bg = std::sync::Arc::clone(&connects);
-            let sync_branch_timeouts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            let timeouts_bg = std::sync::Arc::clone(&sync_branch_timeouts);
             let queue = std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::VecDeque::from(attempts),
             ));
@@ -2071,7 +2001,6 @@ mod tests {
                     let svc = ScriptedReviewSvc {
                         attempts: queue,
                         connects: connects_bg,
-                        sync_branch_timeouts: timeouts_bg,
                         shutdown: shutdown_rx.clone(),
                     };
                     let mut shutdown_srv = shutdown_rx;
@@ -2091,7 +2020,6 @@ mod tests {
             Self {
                 addr,
                 connects,
-                sync_branch_timeouts,
                 shutdown_tx,
                 join: Some(join),
             }
@@ -2406,57 +2334,6 @@ mod tests {
             assert!(matches!(&events[0], StreamEvent::Failed(err) if err.is_unauthenticated()));
             assert_eq!(server.connects.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
-    }
-
-    fn parse_grpc_timeout_ms(raw: &str) -> u64 {
-        let len = raw.len();
-        assert!(len >= 2, "invalid grpc-timeout header: {raw}");
-        let unit = raw.as_bytes()[len - 1] as char;
-        let value: u64 = raw[..len - 1]
-            .parse()
-            .unwrap_or_else(|e| panic!("invalid grpc-timeout digits in {raw}: {e}"));
-        match unit {
-            'H' => value.saturating_mul(3_600_000),
-            'M' => value.saturating_mul(60_000),
-            'S' => value.saturating_mul(1_000),
-            'm' => value,
-            'u' => value / 1_000,
-            'n' => value / 1_000_000,
-            _ => panic!("unknown grpc-timeout unit in {raw}"),
-        }
-    }
-
-    #[gpui::test]
-    async fn sync_review_branch_sets_extended_grpc_timeout_header(cx: &mut gpui::TestAppContext) {
-        use crate::api::ConnectionConfig;
-
-        cx.executor().allow_parking();
-        let server = ScriptedReviewServer::start(Vec::new());
-        let client = GrpcClient::new().expect("create GrpcClient");
-        client
-            .configure(&ConnectionConfig {
-                grpc_url: server.grpc_url(),
-                token: "test-token".to_string(),
-            })
-            .expect("configure client");
-
-        let call = client.sync_review_branch("rev_1".to_string());
-        let res = cx
-            .spawn(async move |_| call.recv().await)
-            .await
-            .expect("sync_review_branch succeeds");
-        assert!(res.synced);
-
-        let recorded = server.sync_branch_timeouts.lock().expect("lock timeouts");
-        assert_eq!(recorded.len(), 1);
-        let timeout_hdr = recorded[0]
-            .as_deref()
-            .expect("sync_review_branch must send grpc-timeout metadata");
-        let ms = parse_grpc_timeout_ms(timeout_hdr);
-        assert!(
-            ms >= 599_000,
-            "expected sync_review_branch timeout near 600s, got {ms}ms ({timeout_hdr})"
-        );
     }
 
     #[test]

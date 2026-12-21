@@ -23,7 +23,7 @@ message GetMetaResponse {
   bool inference_enabled = 4;
   bool github_sync_enabled = 5;
   bool temporal_enabled = 6;
-  bool branch_sync_enabled = 7;
+  bool branch_sync_enabled = 7 [deprecated = true];
   string database_status = 8;
   string inference_status = 9;
   StoreStats stats = 10;

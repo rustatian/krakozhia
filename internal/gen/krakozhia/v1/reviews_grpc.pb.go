@@ -61,6 +61,7 @@ const (
 type ReviewServiceClient interface {
 	CreateReview(ctx context.Context, in *CreateReviewRequest, opts ...grpc.CallOption) (*CreateReviewResponse, error)
 	AddReviewRevision(ctx context.Context, in *AddReviewRevisionRequest, opts ...grpc.CallOption) (*AddReviewRevisionResponse, error)
+	// Deprecated: Do not use.
 	SyncReviewBranch(ctx context.Context, in *SyncReviewBranchRequest, opts ...grpc.CallOption) (*SyncReviewBranchResponse, error)
 	ListReviews(ctx context.Context, in *ListReviewsRequest, opts ...grpc.CallOption) (*ListReviewsResponse, error)
 	GetReview(ctx context.Context, in *GetReviewRequest, opts ...grpc.CallOption) (*GetReviewResponse, error)
@@ -123,6 +124,7 @@ func (c *reviewServiceClient) AddReviewRevision(ctx context.Context, in *AddRevi
 	return out, nil
 }
 
+// Deprecated: Do not use.
 func (c *reviewServiceClient) SyncReviewBranch(ctx context.Context, in *SyncReviewBranchRequest, opts ...grpc.CallOption) (*SyncReviewBranchResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SyncReviewBranchResponse)
@@ -458,6 +460,7 @@ type ReviewService_WatchReviewEventsClient = grpc.ServerStreamingClient[WatchRev
 type ReviewServiceServer interface {
 	CreateReview(context.Context, *CreateReviewRequest) (*CreateReviewResponse, error)
 	AddReviewRevision(context.Context, *AddReviewRevisionRequest) (*AddReviewRevisionResponse, error)
+	// Deprecated: Do not use.
 	SyncReviewBranch(context.Context, *SyncReviewBranchRequest) (*SyncReviewBranchResponse, error)
 	ListReviews(context.Context, *ListReviewsRequest) (*ListReviewsResponse, error)
 	GetReview(context.Context, *GetReviewRequest) (*GetReviewResponse, error)

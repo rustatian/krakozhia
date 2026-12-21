@@ -325,11 +325,6 @@ pub fn render_sidebar_health_footer(
                             "Temporal",
                             health.temporal_enabled,
                             palette,
-                        ))
-                        .child(capability_chip(
-                            "Branch Sync",
-                            health.branch_sync_enabled,
-                            palette,
                         )),
                 );
             }

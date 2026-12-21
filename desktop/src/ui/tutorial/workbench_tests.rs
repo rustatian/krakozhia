@@ -749,12 +749,12 @@ impl MockState {
                 inference_enabled: true,
                 github_sync_enabled: true,
                 temporal_enabled: true,
-                branch_sync_enabled: true,
                 database_status: "ok".to_string(),
                 inference_status: "ok".to_string(),
                 active_review_agents: 0,
                 online_tutorial_workers: 1,
                 sampled_at: Some(now_ts),
+                ..Default::default()
             }),
             stats: Some(pb::StoreStats {
                 documents: 12,
@@ -845,10 +845,10 @@ impl OpsService for MockOps {
             inference_enabled: true,
             github_sync_enabled: true,
             temporal_enabled: true,
-            branch_sync_enabled: true,
             database_status: "ok".to_string(),
             inference_status: "ok".to_string(),
             stats: None,
+            ..Default::default()
         }))
     }
 

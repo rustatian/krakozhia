@@ -26,7 +26,6 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/api"
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
-	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/inference"
 	"github.com/rustatian/krakozhia/internal/secrets"
@@ -495,56 +494,6 @@ func TestGRPCErrorMapping(t *testing.T) {
 			name:     "learning conflict maps to AlreadyExists",
 			err:      &store.LearningConflictError{Reason: "protected_status", Existing: store.Learning{ID: "rule-1", Status: store.LearningStatusRejected}},
 			wantCode: codes.AlreadyExists,
-		},
-		{
-			name:     "branch sync 400 maps to InvalidArgument",
-			err:      &githubsync.BranchSyncError{StatusCode: 400, Message: "bad ref"},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name:     "branch sync 422 maps to InvalidArgument",
-			err:      &githubsync.BranchSyncError{StatusCode: 422, Message: "unprocess"},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name:     "branch sync 401 maps to Unauthenticated",
-			err:      &githubsync.BranchSyncError{StatusCode: 401, Message: "unauth"},
-			wantCode: codes.Unauthenticated,
-		},
-		{
-			name:     "branch sync 403 maps to PermissionDenied",
-			err:      &githubsync.BranchSyncError{StatusCode: 403, Message: "forbidden"},
-			wantCode: codes.PermissionDenied,
-		},
-		{
-			name:     "branch sync 404 maps to NotFound",
-			err:      &githubsync.BranchSyncError{StatusCode: 404, Message: "missing"},
-			wantCode: codes.NotFound,
-		},
-		{
-			name:     "branch sync 409 maps to FailedPrecondition",
-			err:      &githubsync.BranchSyncError{StatusCode: 409, Message: "conflict"},
-			wantCode: codes.FailedPrecondition,
-		},
-		{
-			name:     "branch sync 413 maps to ResourceExhausted",
-			err:      &githubsync.BranchSyncError{StatusCode: 413, Message: "too big"},
-			wantCode: codes.ResourceExhausted,
-		},
-		{
-			name:     "branch sync 502 maps to Unavailable",
-			err:      &githubsync.BranchSyncError{StatusCode: 502, Message: "bad gateway"},
-			wantCode: codes.Unavailable,
-		},
-		{
-			name:     "branch sync 503 maps to Unavailable",
-			err:      &githubsync.BranchSyncError{StatusCode: 503, Message: "down"},
-			wantCode: codes.Unavailable,
-		},
-		{
-			name:     "branch sync 500 falls back to Internal",
-			err:      &githubsync.BranchSyncError{StatusCode: 500, Message: "boom"},
-			wantCode: codes.Internal,
 		},
 		{
 			name:     "httpx BadRequestError maps to InvalidArgument",

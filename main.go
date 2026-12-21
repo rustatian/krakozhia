@@ -141,10 +141,6 @@ func runServe() error {
 	if err != nil {
 		return err
 	}
-	ghBranchClient := githubsync.NewBranchClient(githubsync.BranchClientConfig{
-		DefaultToken: os.Getenv("KRAKOZHIA_GITHUB_TOKEN"),
-		OwnerTokens:  githubsync.ParseOwnerTokens(os.Getenv("KRAKOZHIA_GITHUB_TOKENS")),
-	})
 
 	globalRules := store.NewGlobalRuleCache()
 
@@ -165,7 +161,7 @@ func runServe() error {
 		PublicURL:    publicURL,
 		EventBus:     bus,
 	}
-	setOptionalReviewDeps(&srvCfg, ghBranchClient, auditWF)
+	setOptionalReviewDeps(&srvCfg, auditWF)
 	if inf != nil {
 		srvCfg.Inference = inf
 	}
@@ -408,10 +404,7 @@ func validateServeOptions(grpcListen, grpcInternalListen, temporalAddr string, w
 	return nil
 }
 
-func setOptionalReviewDeps(cfg *server.Config, branchClient *githubsync.BranchClient, auditWF *reviewwf.Client) {
-	if branchClient != nil {
-		cfg.ReviewBranchSyncer = branchClient
-	}
+func setOptionalReviewDeps(cfg *server.Config, auditWF *reviewwf.Client) {
 	if auditWF != nil {
 		cfg.AuditWorkflow = auditWF
 	}

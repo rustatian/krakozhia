@@ -333,26 +333,6 @@ impl ReviewDetailView {
                     .when_some(compare_picker, |el, btn| el.child(btn))
                     .child(action_button(
                         ActionButtonSpec {
-                            id: "review-sync-branch".into(),
-                            label: Some("Sync branch".into()),
-                            icon: Some(IconName::RefreshCw),
-                            variant: ActionVariant::Secondary,
-                            size: ActionSize::Standard,
-                            disabled: self.busy || is_archived,
-                            tooltip: is_archived.then_some(
-                                "Reopen this archived review to sync the branch.".into(),
-                            ),
-                            palette,
-                        },
-                        {
-                            let view = view.clone();
-                            move |window, cx| {
-                                view.update(cx, |this, cx| this.sync_branch(window, cx));
-                            }
-                        },
-                    ))
-                    .child(action_button(
-                        ActionButtonSpec {
                             id: "review-learn-pr".into(),
                             label: Some("Learn PR".into()),
                             icon: Some(IconName::BookOpen),

@@ -3359,32 +3359,6 @@ impl ReviewDetailView {
         );
     }
 
-    pub fn sync_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.is_archived() {
-            return;
-        }
-        let call = cx
-            .global::<GrpcClient>()
-            .sync_review_branch(self.review_id.clone());
-        self.run_action(
-            call,
-            "Branch sync failed",
-            window,
-            cx,
-            |this, res, window, cx| {
-                let msg = if !res.message.trim().is_empty() {
-                    res.message
-                } else if res.up_to_date {
-                    "Branch already up to date.".to_string()
-                } else {
-                    format!("Synced revision r{}.", res.revision)
-                };
-                push_toast(window, NotificationType::Success, msg, cx);
-                this.reload(window, cx);
-            },
-        );
-    }
-
     pub fn delete_review_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
