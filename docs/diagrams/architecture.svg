@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, Temporal review and tutorial workers, and the macOS GPUI desktop client in desktop/ talking over gRPC on port 9090 (or optional internal plaintext port 9091) and MCP on port 8080 to krakozhia serve (with an optional in-process review workflow worker), backed by PostgreSQL 18 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, Vertex AI inference and Discovery Engine reranking, and GitHub GraphQL.</desc>
+  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, Temporal review and tutorial workers, and the macOS GPUI desktop client in desktop/ talking over gRPC on port 9090 (or optional internal plaintext port 9091) and MCP on port 8080 to krakozhia serve (with an optional in-process review workflow worker), backed by PostgreSQL 19 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, Vertex AI inference and Discovery Engine reranking, and GitHub GraphQL.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -36,7 +36,7 @@
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">System Architecture</text>
-  <text x="28" y="53" class="sans subtitle">MCP clients, CLI hooks, Temporal workers, and the macOS GPUI desktop client connect to krakozhia serve backed by PostgreSQL 18, Temporal, and Vertex AI.</text>
+  <text x="28" y="53" class="sans subtitle">MCP clients, CLI hooks, Temporal workers, and the macOS GPUI desktop client connect to krakozhia serve backed by PostgreSQL 19, Temporal, and Vertex AI.</text>
   <line x1="28" y1="66" x2="1092" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column 1 Header -->
@@ -131,10 +131,10 @@
   <rect x="778" y="76" width="256" height="22" rx="11" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="1"/>
   <text x="906" y="90.5" text-anchor="middle" class="sans col-label" fill="#1c559c">STORAGE, TEMPORAL &amp; INFERENCE</text>
 
-  <!-- Card 3A: PostgreSQL 18 + Extensions -->
+  <!-- Card 3A: PostgreSQL 19 + Extensions -->
   <rect x="778" y="106" width="314" height="190" rx="10" fill="#ffffff" stroke="#1c559c" stroke-width="1.6"/>
   <path d="M 778 116 Q 778 106 788 106 L 1082 106 Q 1092 106 1092 116 L 1092 134 L 778 134 Z" fill="#e7f0fb"/>
-  <text x="792" y="124" class="sans card-title" fill="#1c559c">PostgreSQL 18 + Extensions</text>
+  <text x="792" y="124" class="sans card-title" fill="#1c559c">PostgreSQL 19 + Extensions</text>
   <text x="1078" y="124" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">pgvector/trgm</text>
   <text x="792" y="152" class="mono code">documents, chunks (vec + fts + trgm)</text>
   <text x="792" y="170" class="mono code">notes, github_items, benchmarks, links</text>
