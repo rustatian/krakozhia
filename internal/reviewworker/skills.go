@@ -64,6 +64,11 @@ type hostSkillEntry struct {
 	SkillDir       string
 	DirName        string
 	FromUserAgents bool
+	Source         string
+	ContentHash    string
+	OverlayMD      string
+	PathPatterns   []string
+	Lenses         []string
 }
 
 func defaultHostSkillRoots(extraDirs []string) []hostSkillRoot {
@@ -152,6 +157,7 @@ func discoverHostSkills(roots []hostSkillRoot) ([]string, []hostSkillEntry) {
 				SkillDir:       entryDir,
 				DirName:        entryName,
 				FromUserAgents: root.FromUserAgents,
+				Source:         "host",
 			}
 			// If a skill symlink points outside the scanned root dirs, expose only the resolved skill directory itself
 			// (never its parent directory) so sandboxed CLIs can read references/ without widening access to $HOME.
@@ -288,6 +294,11 @@ func materializeDBSkills(
 			SkillDir:       pin.dir,
 			DirName:        name,
 			FromUserAgents: false,
+			Source:         "db",
+			ContentHash:    hash,
+			OverlayMD:      sk.OverlayMD,
+			PathPatterns:   slices.Clone(sk.PathPatterns),
+			Lenses:         slices.Clone(sk.Lenses),
 		})
 	}
 	succeeded = true
@@ -729,17 +740,17 @@ func materializeInstructionsAndSkills(
 	globalInstructions string,
 	skillDirs []string,
 	entries []hostSkillEntry,
-) error {
+) (string, error) {
 	if globalInstructions != "" {
 		content := []byte(globalInstructions + "\n")
 		if len(content) > MaxAlwaysOnContextBytes {
 			slog.Warn("global AGENTS.md exceeds always-on context budget", "bytes", len(content), "limit_bytes", MaxAlwaysOnContextBytes)
 		}
 		if err := safefs.WriteUnderRoot(stableReviewDir, "AGENTS.md", content, 0o400); err != nil {
-			return err
+			return "", err
 		}
 		if err := safefs.WriteUnderRoot(reviewSnapshotDir, "GLOBAL_AGENTS.md", content, 0o400); err != nil {
-			return err
+			return "", err
 		}
 	} else {
 		removeReadOnlyFile(filepath.Join(stableReviewDir, "AGENTS.md"))
@@ -748,19 +759,19 @@ func materializeInstructionsAndSkills(
 
 	krakozhiaSkill := []byte(strings.TrimSpace(skills.KrakozhiaSkillMD) + "\n")
 	if err := safefs.WriteUnderRoot(stableReviewDir, ".agents/skills/krakozhia/SKILL.md", krakozhiaSkill, 0o400); err != nil {
-		return err
+		return "", err
 	}
 	if err := safefs.WriteUnderRoot(reviewSnapshotDir, "KRAKOZHIA_SKILL.md", krakozhiaSkill, 0o400); err != nil {
-		return err
+		return "", err
 	}
 
 	catalog := renderHostSkillsCatalog(filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"), skillDirs, entries)
 	if err := safefs.WriteUnderRoot(reviewSnapshotDir, "HOST_SKILLS.md", []byte(catalog), 0o400); err != nil {
-		return err
+		return "", err
 	}
 
 	syncCodexExtraHostSkills(stableReviewDir, entries)
-	return nil
+	return strings.TrimSpace(catalog), nil
 }
 
 // syncCodexExtraHostSkills symlinks cached DB skills and host skills located outside ~/.agents/skills

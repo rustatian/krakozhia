@@ -590,6 +590,20 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	outFile := filepath.Join(ws.jobDir, "followup_output.json")
 
 	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws)
+	if a.client != nil {
+		promptCtx, promptCancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
+		_, _ = a.client.RecordReviewAuditPrompt(promptCtx, &store.RecordReviewAuditPromptInput{
+			ReviewID:        in.ReviewID,
+			AuditID:         in.AuditID,
+			NodeKey:         reviewer,
+			Phase:           store.ReviewAuditPromptPhaseFollowup,
+			FindingID:       new(in.FindingID),
+			MessageID:       new(in.MessageID),
+			PromptMD:        prompt,
+			InjectedContext: ws.injectedContext,
+		})
+		promptCancel()
+	}
 	hb.Update(ctx, resumeSession, "Running follow-up on "+reviewer)
 	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
 		Reviewer:        reviewer,
@@ -1242,9 +1256,10 @@ func materializeReviewAuditWorkspace(
 	}
 
 	reviewWorkspaceMu.Lock()
+	var catalogMD string
 	writeErr := gitdiff.WriteReviewSnapshotDir(reviewSnapshotDir, &detail.ReviewDetail, 0o400, false)
 	if writeErr == nil {
-		writeErr = materializeInstructionsAndSkills(stableReviewDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
+		catalogMD, writeErr = materializeInstructionsAndSkills(stableReviewDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
 	}
 	if writeErr == nil {
 		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, designDocMD, bundlesMD, bundle.Learnings, bundle.PriorAudit)
@@ -1257,8 +1272,48 @@ func materializeReviewAuditWorkspace(
 		_ = ws.Close()
 		return nil, api.ReviewDetailResponse{}, writeErr
 	}
+	ws.injectedContext = append(ws.injectedContext, deliveredSkillContextItems(catalogMD, hostSkills)...)
 
 	return ws, detail, nil
+}
+
+func deliveredSkillContextItems(catalogMD string, entries []hostSkillEntry) []store.InjectedContextItem {
+	out := make([]store.InjectedContextItem, 0, len(entries)+1)
+	if catalogMD != "" {
+		out = append(out, store.InjectedContextItem{
+			Name:        "HOST_SKILLS.md",
+			Kind:        "skills_catalog",
+			Description: fmt.Sprintf("%d skill(s) available", len(entries)+1),
+			ContentMD:   catalogMD,
+		})
+	}
+	for i := range entries {
+		e := &entries[i]
+		src := cmp.Or(e.Source, "host")
+		hashTag := src
+		if h := strings.TrimSpace(e.ContentHash); h != "" {
+			hashTag = h[:min(12, len(h))]
+		}
+		hasOverlay := strings.TrimSpace(e.OverlayMD) != ""
+		var b strings.Builder
+		b.WriteString(strings.TrimSpace(e.Description))
+		if len(e.PathPatterns) > 0 {
+			fmt.Fprintf(&b, "\n\npath_patterns: %s", strings.Join(e.PathPatterns, ", "))
+		}
+		if len(e.Lenses) > 0 {
+			fmt.Fprintf(&b, "\n\nlenses: %s", strings.Join(e.Lenses, ", "))
+		}
+		if hasOverlay {
+			fmt.Fprintf(&b, "\n\n## Overlay\n%s", strings.TrimSpace(e.OverlayMD))
+		}
+		out = append(out, store.InjectedContextItem{
+			Name:        e.Name,
+			Kind:        "skill",
+			Description: fmt.Sprintf("source=%s hash=%s overlay=%t", src, hashTag, hasOverlay),
+			ContentMD:   strings.TrimSpace(b.String()),
+		})
+	}
+	return out
 }
 
 func sanitizePathToken(raw string) string {

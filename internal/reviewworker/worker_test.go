@@ -1432,10 +1432,16 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 	globalInst := "## Core rules\nWrite ASD-STE100 Simplified Technical English."
 
 	// Call twice to prove atomic re-materialization over existing 0o400 read-only files succeeds.
+	var catalogText string
 	for attempt := range 2 {
-		if err := materializeInstructionsAndSkills(stableDir, snapshotDir, globalInst, dirs, entries); err != nil {
+		var err error
+		catalogText, err = materializeInstructionsAndSkills(stableDir, snapshotDir, globalInst, dirs, entries)
+		if err != nil {
 			t.Fatalf("materializeInstructionsAndSkills attempt %d: %v", attempt+1, err)
 		}
+	}
+	if entries[0].Source != "host" || entries[1].Source != "host" {
+		t.Fatalf("expected source=host on discovered skills, got %+v", entries)
 	}
 
 	gotAgents, err := os.ReadFile(filepath.Join(stableDir, "AGENTS.md"))
@@ -1450,7 +1456,26 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read HOST_SKILLS.md: %v", err)
 	}
-	catalogText := string(gotCatalog)
+	if strings.TrimSpace(string(gotCatalog)) != catalogText {
+		t.Fatalf("returned catalog does not match HOST_SKILLS.md")
+	}
+	items := deliveredSkillContextItems(catalogText, []hostSkillEntry{
+		{
+			Name:         "postgres-best-practices",
+			Description:  "Postgres engineering rules.",
+			Source:       "db",
+			ContentHash:  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			OverlayMD:    "Check indexes.",
+			PathPatterns: []string{"**/*.sql"},
+			Lenses:       []string{"codex"},
+		},
+	})
+	if len(items) != 2 || items[0].Name != "HOST_SKILLS.md" || items[0].Kind != "skills_catalog" {
+		t.Fatalf("unexpected deliveredSkillContextItems header: %+v", items)
+	}
+	if items[1].Name != "postgres-best-practices" || !strings.Contains(items[1].Description, "source=db hash=0123456789ab overlay=true") || !strings.Contains(items[1].ContentMD, "Check indexes.") {
+		t.Fatalf("unexpected deliveredSkillContextItems skill entry: %+v", items[1])
+	}
 	for _, want := range []string{"`krakozhia`", "`custom-security`", "`temporal-developer`", "KRAKOZHIA_SKILL.md"} {
 		if !strings.Contains(catalogText, want) {
 			t.Fatalf("HOST_SKILLS.md missing %s:\n%s", want, catalogText)

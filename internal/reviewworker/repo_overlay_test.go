@@ -502,7 +502,7 @@ func TestMaterializeInstructionsAndSkillsWarnsAtExactBudgetBoundary(t *testing.T
 	stableDir := filepath.Join(t.TempDir(), "stable")
 	snapshotDir := filepath.Join(stableDir, "rev-1", "review")
 	global := strings.Repeat("a", MaxAlwaysOnContextBytes)
-	if err := materializeInstructionsAndSkills(stableDir, snapshotDir, global, nil, nil); err != nil {
+	if _, err := materializeInstructionsAndSkills(stableDir, snapshotDir, global, nil, nil); err != nil {
 		t.Fatalf("materializeInstructionsAndSkills: %v", err)
 	}
 	out := logBuf.String()
