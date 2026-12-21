@@ -35,6 +35,7 @@ const (
 	AuditRunStatusCompleted = "completed"
 	AuditRunStatusFailed    = "failed"
 	AuditRunStatusCancelled = "cancelled"
+	AuditRunStatusSkipped   = "skipped"
 
 	FindingSeverityCritical = "critical"
 	FindingSeverityHigh     = "high"
@@ -83,9 +84,9 @@ const (
 	MaxMainAgentRebuttalsPerFinding = 1
 	maxAuditErrorExcerpt            = 800
 
-	reviewAuditColumns = `id, review_id, revision, mode, base_revision, workflow_id, workflow_run_id, status, triage_summary_md, error_message, created_at, updated_at`
-	reviewRunColumns   = `id, audit_id, reviewer, status, stage_message, session_id, summary_md, error_message, (prompt_md <> ''), started_at, finished_at, updated_at`
-	reviewFindColumns  = `id, audit_id, review_id, revision, reviewer, duplicate_of_id, severity, likelihood, category, file_path, side, start_line, end_line, code_snippet, title, body_md, trigger_md, suggested_fix_md, references_json, triage_status, main_agent_note, main_agent_rebuttals, human_decision, fixed_in_revision, created_at, updated_at`
+	reviewAuditColumns = `id, review_id, revision, mode, base_revision, workflow_id, workflow_run_id, status, triage_summary_md, error_message, graph_edges_json, plan_json, created_at, updated_at`
+	reviewRunColumns   = `id, audit_id, reviewer, node_key, node_kind, label, status, stage_message, session_id, summary_md, error_message, model, reasoning_effort, focus_md, target_bundles, assigned_skills, raw_finding_count, skip_reason, (prompt_md <> ''), started_at, finished_at, updated_at`
+	reviewFindColumns  = `id, audit_id, review_id, revision, reviewer, node_key, duplicate_of_id, severity, likelihood, category, file_path, side, start_line, end_line, code_snippet, title, body_md, trigger_md, suggested_fix_md, references_json, triage_status, main_agent_note, main_agent_rebuttals, human_decision, fixed_in_revision, found_by_nodes, anchor_verified, created_at, updated_at`
 	reviewMsgColumns   = `id, finding_id, COALESCE(reply_to_message_id, 0), author, reviewer, stance, body_md, references_json, created_at`
 )
 
@@ -94,18 +95,20 @@ var DefaultReviewers = []string{ReviewerAgy, ReviewerCodex}
 
 // ReviewAudit holds top-level metadata for one multi-agent review workflow execution.
 type ReviewAudit struct {
-	ID              string    `json:"id"`
-	ReviewID        string    `json:"review_id"`
-	Revision        int       `json:"revision"`
-	Mode            string    `json:"mode"`
-	BaseRevision    int       `json:"base_revision,omitzero"`
-	WorkflowID      string    `json:"workflow_id"`
-	WorkflowRunID   string    `json:"workflow_run_id,omitempty"`
-	Status          string    `json:"status"`
-	TriageSummaryMD string    `json:"triage_summary_md,omitempty"`
-	ErrorMessage    string    `json:"error_message,omitempty"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID              string            `json:"id"`
+	ReviewID        string            `json:"review_id"`
+	Revision        int               `json:"revision"`
+	Mode            string            `json:"mode"`
+	BaseRevision    int               `json:"base_revision,omitzero"`
+	WorkflowID      string            `json:"workflow_id"`
+	WorkflowRunID   string            `json:"workflow_run_id,omitempty"`
+	Status          string            `json:"status"`
+	TriageSummaryMD string            `json:"triage_summary_md,omitempty"`
+	ErrorMessage    string            `json:"error_message,omitempty"`
+	GraphEdges      []ReviewGraphEdge `json:"graph_edges,omitempty"`
+	PlanJSON        json.RawMessage   `json:"plan_json,omitempty"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at"`
 }
 
 // ReviewAuditSummary carries compact audit status counts for review list rows.
@@ -181,20 +184,30 @@ type ReviewAuditRunPrompt struct {
 	FinishedAt      *time.Time            `json:"finished_at,omitempty"`
 }
 
-// ReviewAuditRun tracks one independent reviewer execution (for example agy or codex) within an audit.
+// ReviewAuditRun tracks one node execution (gate, planner, reviewer, specialist, or synthesizer) within an audit.
 type ReviewAuditRun struct {
-	ID           int64      `json:"id"`
-	AuditID      string     `json:"audit_id"`
-	Reviewer     string     `json:"reviewer"`
-	Status       string     `json:"status"`
-	StageMessage string     `json:"stage_message,omitempty"`
-	SessionID    string     `json:"session_id,omitempty"`
-	SummaryMD    string     `json:"summary_md,omitempty"`
-	ErrorMessage string     `json:"error_message,omitempty"`
-	HasPrompt    bool       `json:"has_prompt,omitzero"`
-	StartedAt    *time.Time `json:"started_at,omitempty"`
-	FinishedAt   *time.Time `json:"finished_at,omitempty"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	ID              int64      `json:"id"`
+	AuditID         string     `json:"audit_id"`
+	Reviewer        string     `json:"reviewer"`
+	NodeKey         string     `json:"node_key"`
+	NodeKind        string     `json:"node_kind"`
+	Label           string     `json:"label"`
+	Status          string     `json:"status"`
+	StageMessage    string     `json:"stage_message,omitempty"`
+	SessionID       string     `json:"session_id,omitempty"`
+	SummaryMD       string     `json:"summary_md,omitempty"`
+	ErrorMessage    string     `json:"error_message,omitempty"`
+	Model           string     `json:"model,omitempty"`
+	ReasoningEffort string     `json:"reasoning_effort,omitempty"`
+	FocusMD         string     `json:"focus_md,omitempty"`
+	TargetBundles   []string   `json:"target_bundles,omitempty"`
+	AssignedSkills  []string   `json:"assigned_skills,omitempty"`
+	RawFindingCount int        `json:"raw_finding_count,omitzero"`
+	SkipReason      string     `json:"skip_reason,omitempty"`
+	HasPrompt       bool       `json:"has_prompt,omitzero"`
+	StartedAt       *time.Time `json:"started_at,omitempty"`
+	FinishedAt      *time.Time `json:"finished_at,omitempty"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 // ReviewFindingMessage stores one rebuttal challenge, human question, or reviewer response on a finding.
@@ -217,6 +230,7 @@ type ReviewFinding struct {
 	ReviewID           string                 `json:"review_id"`
 	Revision           int                    `json:"revision"`
 	Reviewer           string                 `json:"reviewer"`
+	NodeKey            string                 `json:"node_key,omitempty"`
 	DuplicateOfID      *int64                 `json:"duplicate_of_id,omitempty"`
 	Severity           string                 `json:"severity"`
 	Likelihood         string                 `json:"likelihood"`
@@ -236,6 +250,8 @@ type ReviewFinding struct {
 	MainAgentRebuttals int                    `json:"main_agent_rebuttals,omitzero"`
 	HumanDecision      string                 `json:"human_decision"`
 	FixedInRevision    int                    `json:"fixed_in_revision,omitzero"`
+	FoundByNodes       []string               `json:"found_by_nodes,omitempty"`
+	AnchorVerified     *bool                  `json:"anchor_verified,omitempty"`
 	Messages           []ReviewFindingMessage `json:"messages"`
 	CreatedAt          time.Time              `json:"created_at"`
 	UpdatedAt          time.Time              `json:"updated_at"`
@@ -255,6 +271,8 @@ type CreateReviewAuditInput struct {
 	Mode                   string
 	BaseRevision           int
 	Reviewers              []string
+	InitialRuns            []AuditGraphRunSeed
+	GraphEdges             []ReviewGraphEdge
 	OnlyIfFirstForRevision bool
 }
 
@@ -265,11 +283,12 @@ type CreateReviewAuditResult struct {
 	PriorSessions map[string]string
 }
 
-// UpdateReviewAuditRunInput updates live progress metadata for one reviewer run.
+// UpdateReviewAuditRunInput updates live progress metadata for one reviewer or graph node run.
 type UpdateReviewAuditRunInput struct {
 	ReviewID        string
 	AuditID         string
 	Reviewer        string
+	NodeKey         string
 	Status          string
 	StageMessage    string
 	SessionID       string
@@ -294,11 +313,12 @@ type ReviewFindingInput struct {
 	References     []ReviewCodeReference `json:"references,omitempty"`
 }
 
-// CompleteReviewAuditRunInput persists one reviewer's completed summary and structured findings.
+// CompleteReviewAuditRunInput persists one reviewer or specialist node's completed summary and structured findings.
 type CompleteReviewAuditRunInput struct {
 	ReviewID  string
 	AuditID   string
 	Reviewer  string
+	NodeKey   string
 	SessionID string
 	SummaryMD string
 	Findings  []ReviewFindingInput
@@ -523,26 +543,40 @@ func (s *Store) CreateReviewAudit(ctx context.Context, in *CreateReviewAuditInpu
 	}
 	workflowID := fmt.Sprintf("review-audit-%s-r%d-%s", reviewID, targetRev, auditID)
 
+	edgesJSON, err := marshalGraphEdges(in.GraphEdges)
+	if err != nil {
+		return CreateReviewAuditResult{}, fmt.Errorf("marshal graph_edges_json: %w", err)
+	}
 	audit, err := scanReviewAudit(tx.QueryRow(ctx, `
-		INSERT INTO review_audits (id, review_id, revision, mode, base_revision, workflow_id, status)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		INSERT INTO review_audits (id, review_id, revision, mode, base_revision, workflow_id, status, graph_edges_json)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
 		RETURNING `+reviewAuditColumns,
-		auditID, reviewID, targetRev, mode, baseRev, workflowID, AuditStatusQueued))
+		auditID, reviewID, targetRev, mode, baseRev, workflowID, AuditStatusQueued, edgesJSON))
 	if err != nil {
 		return CreateReviewAuditResult{}, err
 	}
 
-	runs := make([]ReviewAuditRun, 0, len(reviewers))
-	for _, reviewer := range reviewers {
-		run, err := scanReviewAuditRun(tx.QueryRow(ctx, `
-			INSERT INTO review_audit_runs (audit_id, reviewer, status)
-			VALUES ($1, $2, $3)
-			RETURNING `+reviewRunColumns,
-			auditID, reviewer, AuditRunStatusQueued))
-		if err != nil {
+	seeds := in.InitialRuns
+	if len(seeds) == 0 {
+		seeds = make([]AuditGraphRunSeed, 0, len(reviewers))
+		for _, reviewer := range reviewers {
+			seeds = append(seeds, AuditGraphRunSeed{
+				NodeKey:  reviewer,
+				Reviewer: reviewer,
+				NodeKind: AuditNodeKindReviewer,
+				Label:    reviewer,
+				Status:   AuditRunStatusQueued,
+			})
+		}
+	}
+	for i := range seeds {
+		if err := upsertAuditRunSeedTx(ctx, tx, auditID, &seeds[i]); err != nil {
 			return CreateReviewAuditResult{}, err
 		}
-		runs = append(runs, run)
+	}
+	runs, err := listReviewAuditRunsTx(ctx, tx, auditID)
+	if err != nil {
+		return CreateReviewAuditResult{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -588,7 +622,7 @@ func (s *Store) UpdateReviewAuditRunStatus(ctx context.Context, in *UpdateReview
 	}
 	reviewID := strings.TrimSpace(in.ReviewID)
 	auditID := strings.TrimSpace(in.AuditID)
-	reviewer, err := NormalizeReviewerName(in.Reviewer)
+	nodeKey, _, err := resolveNodeKeyAndReviewer(in.NodeKey, in.Reviewer)
 	if err != nil {
 		return ReviewAuditRun{}, err
 	}
@@ -596,10 +630,10 @@ func (s *Store) UpdateReviewAuditRunStatus(ctx context.Context, in *UpdateReview
 		return ReviewAuditRun{}, fmt.Errorf("%w: review_id and audit_id are required", ErrInvalidInput)
 	}
 	cleanStatus := strings.TrimSpace(in.Status)
-	switch cleanStatus {
-	case "", AuditRunStatusQueued, AuditRunStatusRunning, AuditRunStatusCompleted, AuditRunStatusFailed, AuditRunStatusCancelled:
-	default:
-		return ReviewAuditRun{}, fmt.Errorf("%w: invalid run status %q", ErrInvalidInput, in.Status)
+	if cleanStatus != "" {
+		if cleanStatus, err = normalizeAuditRunStatus(cleanStatus); err != nil {
+			return ReviewAuditRun{}, err
+		}
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -643,11 +677,11 @@ func (s *Store) UpdateReviewAuditRunStatus(ctx context.Context, in *UpdateReview
 		    prompt_md = CASE WHEN $7 <> '' THEN $7 ELSE prompt_md END,
 		    injected_context_json = CASE WHEN $8::jsonb IS NOT NULL THEN $8::jsonb ELSE injected_context_json END,
 		    started_at = CASE WHEN $3 = 'running' AND started_at IS NULL THEN NOW() ELSE started_at END,
-		    finished_at = CASE WHEN $3 IN ('completed', 'failed', 'cancelled') THEN NOW() ELSE finished_at END,
+		    finished_at = CASE WHEN $3 IN ('completed', 'failed', 'cancelled', 'skipped') THEN NOW() ELSE finished_at END,
 		    updated_at = NOW()
-		WHERE audit_id = $1 AND reviewer = $2
+		WHERE audit_id = $1 AND node_key = $2
 		RETURNING `+reviewRunColumns,
-		auditID, reviewer, cleanStatus, stage, sessionID, errMsg, promptMD, injectedJSON))
+		auditID, nodeKey, cleanStatus, stage, sessionID, errMsg, promptMD, injectedJSON))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ReviewAuditRun{}, ErrNotFound
 	}
@@ -665,7 +699,7 @@ func (s *Store) UpdateReviewAuditRunStatus(ctx context.Context, in *UpdateReview
 			SELECT $1, $2, COALESCE(MAX(attempt), 0) + 1, $3, $4, $5::jsonb
 			FROM review_audit_prompt_history
 			WHERE audit_id = $1 AND node_key = $2 AND phase = $3`,
-			auditID, reviewer, ReviewAuditPromptPhasePass1, promptMD, historyJSON,
+			auditID, nodeKey, ReviewAuditPromptPhasePass1, promptMD, historyJSON,
 		); err != nil {
 			return ReviewAuditRun{}, err
 		}
@@ -692,7 +726,7 @@ func (s *Store) CompleteReviewAuditRun(ctx context.Context, in *CompleteReviewAu
 	}
 	reviewID := strings.TrimSpace(in.ReviewID)
 	auditID := strings.TrimSpace(in.AuditID)
-	reviewer, err := NormalizeReviewerName(in.Reviewer)
+	nodeKey, reviewer, err := resolveNodeKeyAndReviewer(in.NodeKey, in.Reviewer)
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
@@ -737,11 +771,12 @@ func (s *Store) CompleteReviewAuditRun(ctx context.Context, in *CompleteReviewAu
 	}
 
 	if _, err := tx.Exec(ctx, `
-		DELETE FROM review_findings WHERE audit_id = $1 AND reviewer = $2`,
-		auditID, reviewer); err != nil {
+		DELETE FROM review_findings WHERE audit_id = $1 AND node_key = $2`,
+		auditID, nodeKey); err != nil {
 		return ReviewAuditDetail{}, err
 	}
 
+	rawCount := 0
 	for i := range in.Findings {
 		f := &in.Findings[i]
 		title := strings.TrimSpace(normalizeEscapedNamespaces(f.Title))
@@ -766,19 +801,20 @@ func (s *Store) CompleteReviewAuditRun(ctx context.Context, in *CompleteReviewAu
 		anchor := anchorFindingLocation(f, fileByPath)
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO review_findings (
-				audit_id, review_id, revision, reviewer, severity, likelihood, category,
+				audit_id, review_id, revision, reviewer, node_key, severity, likelihood, category,
 				file_path, side, start_line, end_line, code_snippet,
-				title, body_md, trigger_md, suggested_fix_md, references_json
+				title, body_md, trigger_md, suggested_fix_md, references_json, found_by_nodes
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb)`,
-			auditID, reviewID, revision, reviewer,
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19)`,
+			auditID, reviewID, revision, reviewer, nodeKey,
 			normalizeFindingSeverity(f.Severity),
 			normalizeFindingLikelihood(f.Likelihood),
 			normalizeFindingCategory(f.Category),
 			anchor.filePath, anchor.side, anchor.startLine, anchor.endLine, anchor.snippet,
-			title, body, trigger, fix, refsJSON); err != nil {
+			title, body, trigger, fix, refsJSON, []string{nodeKey}); err != nil {
 			return ReviewAuditDetail{}, err
 		}
+		rawCount++
 	}
 
 	tag, err := tx.Exec(ctx, `
@@ -787,12 +823,13 @@ func (s *Store) CompleteReviewAuditRun(ctx context.Context, in *CompleteReviewAu
 		    stage_message = 'Completed',
 		    session_id = CASE WHEN $4 <> '' THEN $4 ELSE session_id END,
 		    summary_md = $5,
+		    raw_finding_count = $6,
 		    error_message = '',
 		    started_at = COALESCE(started_at, NOW()),
 		    finished_at = NOW(),
 		    updated_at = NOW()
-		WHERE audit_id = $1 AND reviewer = $2`,
-		auditID, reviewer, AuditRunStatusCompleted, strings.TrimSpace(in.SessionID), summaryMD)
+		WHERE audit_id = $1 AND node_key = $2`,
+		auditID, nodeKey, AuditRunStatusCompleted, strings.TrimSpace(in.SessionID), summaryMD, rawCount)
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
@@ -814,11 +851,16 @@ func (s *Store) CompleteReviewAuditRun(ctx context.Context, in *CompleteReviewAu
 	return detail, nil
 }
 
-// FailReviewAuditRun marks one reviewer run failed without aborting sibling reviewers.
+// FailReviewAuditRun marks one reviewer or graph node run failed without aborting sibling runs.
 func (s *Store) FailReviewAuditRun(ctx context.Context, reviewID, auditID, reviewer, sessionID, errMsg string) (ReviewAuditDetail, error) {
+	return s.FailReviewAuditNode(ctx, reviewID, auditID, "", reviewer, sessionID, errMsg)
+}
+
+// FailReviewAuditNode marks one graph node failed keyed by nodeKey (falling back to reviewer).
+func (s *Store) FailReviewAuditNode(ctx context.Context, reviewID, auditID, nodeKey, reviewer, sessionID, errMsg string) (ReviewAuditDetail, error) {
 	cleanReview := strings.TrimSpace(reviewID)
 	cleanAudit := strings.TrimSpace(auditID)
-	cleanReviewer, err := NormalizeReviewerName(reviewer)
+	cleanNode, _, err := resolveNodeKeyAndReviewer(nodeKey, reviewer)
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
@@ -860,8 +902,8 @@ func (s *Store) FailReviewAuditRun(ctx context.Context, reviewID, auditID, revie
 		    started_at = COALESCE(started_at, NOW()),
 		    finished_at = NOW(),
 		    updated_at = NOW()
-		WHERE audit_id = $1 AND reviewer = $2`,
-		cleanAudit, cleanReviewer, AuditRunStatusFailed, strings.TrimSpace(sessionID), cleanErr)
+		WHERE audit_id = $1 AND node_key = $2`,
+		cleanAudit, cleanNode, AuditRunStatusFailed, strings.TrimSpace(sessionID), cleanErr)
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
@@ -883,9 +925,10 @@ func (s *Store) FailReviewAuditRun(ctx context.Context, reviewID, auditID, revie
 	return detail, nil
 }
 
-// FailedReviewerRun records a reviewer that failed or timed out before reporting back to the server.
+// FailedReviewerRun records a reviewer or graph node that failed or timed out before reporting back to the server.
 type FailedReviewerRun struct {
 	Reviewer string `json:"reviewer"`
+	NodeKey  string `json:"node_key,omitempty"`
 	Error    string `json:"error,omitempty"`
 }
 
@@ -966,7 +1009,7 @@ func (s *Store) FinalizeReviewAuditPassWithFailures(ctx context.Context, in *Fin
 	}
 
 	for _, fr := range in.FailedReviewers {
-		revName, normErr := NormalizeReviewerName(fr.Reviewer)
+		nodeKey, _, normErr := resolveNodeKeyAndReviewer(fr.NodeKey, fr.Reviewer)
 		if normErr != nil {
 			continue
 		}
@@ -978,8 +1021,8 @@ func (s *Store) FinalizeReviewAuditPassWithFailures(ctx context.Context, in *Fin
 			    error_message = CASE WHEN error_message <> '' THEN error_message ELSE $4 END,
 			    finished_at = COALESCE(finished_at, NOW()),
 			    updated_at = NOW()
-			WHERE audit_id = $1 AND reviewer = $2 AND status IN ('queued', 'running')`,
-			cleanAudit, revName, AuditRunStatusFailed, errMsg); err != nil {
+			WHERE audit_id = $1 AND node_key = $2 AND status IN ('queued', 'running')`,
+			cleanAudit, nodeKey, AuditRunStatusFailed, errMsg); err != nil {
 			return ReviewAuditDetail{}, err
 		}
 	}
@@ -990,6 +1033,9 @@ func (s *Store) FinalizeReviewAuditPassWithFailures(ctx context.Context, in *Fin
 	}
 	var completedCount, failedCount int
 	for i := range runs {
+		if !isReviewExecutionNodeKind(runs[i].NodeKind) {
+			continue
+		}
 		switch runs[i].Status {
 		case AuditRunStatusCompleted:
 			completedCount++
@@ -1045,11 +1091,16 @@ type ResetReviewAuditRunResult struct {
 	PreviousRunError    string
 }
 
-// ResetReviewAuditRunForRetry re-queues a failed reviewer run on an existing audit.
+// ResetReviewAuditRunForRetry re-queues a failed reviewer or graph node run on an existing audit.
 func (s *Store) ResetReviewAuditRunForRetry(ctx context.Context, reviewID, auditID, reviewer string) (ResetReviewAuditRunResult, error) {
+	return s.ResetReviewAuditNodeForRetry(ctx, reviewID, auditID, "", reviewer)
+}
+
+// ResetReviewAuditNodeForRetry re-queues a failed node run keyed by nodeKey (falling back to reviewer).
+func (s *Store) ResetReviewAuditNodeForRetry(ctx context.Context, reviewID, auditID, nodeKey, reviewer string) (ResetReviewAuditRunResult, error) {
 	cleanReview := strings.TrimSpace(reviewID)
 	cleanAudit := strings.TrimSpace(auditID)
-	cleanReviewer, err := NormalizeReviewerName(reviewer)
+	cleanNode, _, err := resolveNodeKeyAndReviewer(nodeKey, reviewer)
 	if err != nil {
 		return ResetReviewAuditRunResult{}, err
 	}
@@ -1079,8 +1130,8 @@ func (s *Store) ResetReviewAuditRunForRetry(ctx context.Context, reviewID, audit
 
 	var runStatus, runError string
 	err = tx.QueryRow(ctx, `
-		SELECT status, error_message FROM review_audit_runs WHERE audit_id = $1 AND reviewer = $2 FOR UPDATE`,
-		cleanAudit, cleanReviewer).Scan(&runStatus, &runError)
+		SELECT status, error_message FROM review_audit_runs WHERE audit_id = $1 AND node_key = $2 FOR UPDATE`,
+		cleanAudit, cleanNode).Scan(&runStatus, &runError)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ResetReviewAuditRunResult{}, ErrNotFound
 	}
@@ -1088,14 +1139,14 @@ func (s *Store) ResetReviewAuditRunForRetry(ctx context.Context, reviewID, audit
 		return ResetReviewAuditRunResult{}, err
 	}
 	if runStatus != AuditRunStatusFailed {
-		return ResetReviewAuditRunResult{}, fmt.Errorf("%w: reviewer %q is %s, only failed runs can be retried", ErrConflict, cleanReviewer, runStatus)
+		return ResetReviewAuditRunResult{}, fmt.Errorf("%w: node %q is %s, only failed runs can be retried", ErrConflict, cleanNode, runStatus)
 	}
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE review_audit_runs
 		SET status = $3, stage_message = 'Retrying', error_message = '', finished_at = NULL, updated_at = NOW()
-		WHERE audit_id = $1 AND reviewer = $2`,
-		cleanAudit, cleanReviewer, AuditRunStatusQueued); err != nil {
+		WHERE audit_id = $1 AND node_key = $2`,
+		cleanAudit, cleanNode, AuditRunStatusQueued); err != nil {
 		return ResetReviewAuditRunResult{}, err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -1122,9 +1173,14 @@ func (s *Store) ResetReviewAuditRunForRetry(ctx context.Context, reviewID, audit
 
 // RevertReviewAuditRunRetry restores run and audit status when dispatching a retry Update to Temporal fails.
 func (s *Store) RevertReviewAuditRunRetry(ctx context.Context, reviewID, auditID, reviewer, prevAuditStatus, prevRunError string) error {
+	return s.RevertReviewAuditNodeRetry(ctx, reviewID, auditID, "", reviewer, prevAuditStatus, prevRunError)
+}
+
+// RevertReviewAuditNodeRetry restores a failed node run keyed by nodeKey (falling back to reviewer).
+func (s *Store) RevertReviewAuditNodeRetry(ctx context.Context, reviewID, auditID, nodeKey, reviewer, prevAuditStatus, prevRunError string) error {
 	cleanReview := strings.TrimSpace(reviewID)
 	cleanAudit := strings.TrimSpace(auditID)
-	cleanReviewer, err := NormalizeReviewerName(reviewer)
+	cleanNode, _, err := resolveNodeKeyAndReviewer(nodeKey, reviewer)
 	if err != nil {
 		return err
 	}
@@ -1146,8 +1202,8 @@ func (s *Store) RevertReviewAuditRunRetry(ctx context.Context, reviewID, auditID
 	tag, err := tx.Exec(ctx, `
 		UPDATE review_audit_runs
 		SET status = $3, stage_message = 'Failed', error_message = $4, finished_at = COALESCE(finished_at, NOW()), updated_at = NOW()
-		WHERE audit_id = $1 AND reviewer = $2 AND status = $5`,
-		cleanAudit, cleanReviewer, AuditRunStatusFailed, cleanErr, AuditRunStatusQueued)
+		WHERE audit_id = $1 AND node_key = $2 AND status = $5`,
+		cleanAudit, cleanNode, AuditRunStatusFailed, cleanErr, AuditRunStatusQueued)
 	if err != nil {
 		return err
 	}
@@ -1527,13 +1583,14 @@ func checkFindingSecrets(title, body, trigger, fix string) error {
 
 func loadPriorReviewerSessionsTx(ctx context.Context, q rowsQuerier, reviewID string, beforeRevision int) (map[string]string, error) {
 	rows, err := q.Query(ctx, `
-		SELECT DISTINCT ON (r.reviewer) r.reviewer, r.session_id
+		SELECT DISTINCT ON (r.node_key) r.node_key, r.session_id
 		FROM review_audit_runs r
 		JOIN review_audits a ON a.id = r.audit_id
 		WHERE a.review_id = $1
 		  AND ($2 <= 0 OR a.revision <= $2)
 		  AND r.session_id <> ''
-		ORDER BY r.reviewer, a.revision DESC, r.updated_at DESC, r.id DESC`,
+		  AND r.node_kind IN ('reviewer', 'specialist')
+		ORDER BY r.node_key, a.revision DESC, r.updated_at DESC, r.id DESC`,
 		reviewID, beforeRevision)
 	if err != nil {
 		return nil, err
@@ -1542,11 +1599,11 @@ func loadPriorReviewerSessionsTx(ctx context.Context, q rowsQuerier, reviewID st
 
 	sessions := map[string]string{}
 	for rows.Next() {
-		var reviewer, sessionID string
-		if err := rows.Scan(&reviewer, &sessionID); err != nil {
+		var nodeKey, sessionID string
+		if err := rows.Scan(&nodeKey, &sessionID); err != nil {
 			return nil, err
 		}
-		sessions[reviewer] = sessionID
+		sessions[nodeKey] = sessionID
 	}
 	return sessions, rows.Err()
 }
@@ -1672,9 +1729,9 @@ func loadReviewAuditSummaries(ctx context.Context, q rowsQuerier, reviewIDs []st
 		FROM latest l
 		LEFT JOIN (
 			SELECT audit_id,
-			       count(*) AS total_reviewers,
-			       count(*) FILTER (WHERE status = 'completed') AS done_reviewers,
-			       count(*) FILTER (WHERE status = 'failed') AS failed_reviewers
+			       count(*) FILTER (WHERE status <> 'skipped' AND node_kind IN ('reviewer', 'specialist')) AS total_reviewers,
+			       count(*) FILTER (WHERE status = 'completed' AND node_kind IN ('reviewer', 'specialist')) AS done_reviewers,
+			       count(*) FILTER (WHERE status = 'failed' AND node_kind IN ('reviewer', 'specialist')) AS failed_reviewers
 			FROM review_audit_runs
 			GROUP BY audit_id
 		) r ON r.audit_id = l.id
@@ -1712,12 +1769,24 @@ func loadReviewAuditSummaries(ctx context.Context, q rowsQuerier, reviewIDs []st
 
 func scanReviewAudit(row pgx.Row) (ReviewAudit, error) {
 	var a ReviewAudit
+	var edgesRaw, planRaw []byte
 	err := row.Scan(
 		&a.ID, &a.ReviewID, &a.Revision, &a.Mode, &a.BaseRevision,
 		&a.WorkflowID, &a.WorkflowRunID, &a.Status,
-		&a.TriageSummaryMD, &a.ErrorMessage, &a.CreatedAt, &a.UpdatedAt,
+		&a.TriageSummaryMD, &a.ErrorMessage, &edgesRaw, &planRaw, &a.CreatedAt, &a.UpdatedAt,
 	)
-	return a, err
+	if err != nil {
+		return ReviewAudit{}, err
+	}
+	edges, err := decodeGraphEdges(edgesRaw)
+	if err != nil {
+		return ReviewAudit{}, err
+	}
+	a.GraphEdges = edges
+	if len(planRaw) > 0 {
+		a.PlanJSON = json.RawMessage(planRaw)
+	}
+	return a, nil
 }
 
 // RecordReviewAuditPrompt appends one immutable prompt history entry for an audit node and updates the matching run snapshot.
@@ -1821,7 +1890,7 @@ func (s *Store) RecordReviewAuditPrompt(ctx context.Context, in *RecordReviewAud
 		SET prompt_md = $3,
 		    injected_context_json = $4::jsonb,
 		    updated_at = NOW()
-		WHERE audit_id = $1 AND reviewer = $2`,
+		WHERE audit_id = $1 AND node_key = $2`,
 		auditID, nodeKey, promptMD, injectedJSON,
 	); err != nil {
 		return RecordReviewAuditPromptResult{}, err
@@ -1925,8 +1994,10 @@ func (s *Store) ListReviewAuditRunPrompts(ctx context.Context, reviewID, auditID
 func scanReviewAuditRun(row pgx.Row) (ReviewAuditRun, error) {
 	var r ReviewAuditRun
 	err := row.Scan(
-		&r.ID, &r.AuditID, &r.Reviewer, &r.Status, &r.StageMessage,
-		&r.SessionID, &r.SummaryMD, &r.ErrorMessage, &r.HasPrompt,
+		&r.ID, &r.AuditID, &r.Reviewer, &r.NodeKey, &r.NodeKind, &r.Label, &r.Status, &r.StageMessage,
+		&r.SessionID, &r.SummaryMD, &r.ErrorMessage,
+		&r.Model, &r.ReasoningEffort, &r.FocusMD, &r.TargetBundles, &r.AssignedSkills,
+		&r.RawFindingCount, &r.SkipReason, &r.HasPrompt,
 		&r.StartedAt, &r.FinishedAt, &r.UpdatedAt,
 	)
 	return r, err
@@ -1936,12 +2007,12 @@ func scanReviewFinding(row pgx.Row) (ReviewFinding, error) {
 	var f ReviewFinding
 	var refsRaw []byte
 	err := row.Scan(
-		&f.ID, &f.AuditID, &f.ReviewID, &f.Revision, &f.Reviewer, &f.DuplicateOfID,
+		&f.ID, &f.AuditID, &f.ReviewID, &f.Revision, &f.Reviewer, &f.NodeKey, &f.DuplicateOfID,
 		&f.Severity, &f.Likelihood, &f.Category,
 		&f.FilePath, &f.Side, &f.StartLine, &f.EndLine, &f.CodeSnippet,
 		&f.Title, &f.BodyMD, &f.TriggerMD, &f.SuggestedFixMD, &refsRaw,
 		&f.TriageStatus, &f.MainAgentNote, &f.MainAgentRebuttals,
-		&f.HumanDecision, &f.FixedInRevision, &f.CreatedAt, &f.UpdatedAt,
+		&f.HumanDecision, &f.FixedInRevision, &f.FoundByNodes, &f.AnchorVerified, &f.CreatedAt, &f.UpdatedAt,
 	)
 	if err != nil {
 		return ReviewFinding{}, err

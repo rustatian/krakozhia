@@ -141,6 +141,8 @@ func auditRunStatusToProto(raw string) pb.AuditRunStatus {
 		return pb.AuditRunStatus_AUDIT_RUN_STATUS_FAILED
 	case store.AuditRunStatusCancelled:
 		return pb.AuditRunStatus_AUDIT_RUN_STATUS_CANCELLED
+	case store.AuditRunStatusSkipped:
+		return pb.AuditRunStatus_AUDIT_RUN_STATUS_SKIPPED
 	default:
 		return pb.AuditRunStatus_AUDIT_RUN_STATUS_UNSPECIFIED
 	}
@@ -160,6 +162,8 @@ func auditRunStatusFromProto(st pb.AuditRunStatus) (string, error) {
 		return store.AuditRunStatusFailed, nil
 	case pb.AuditRunStatus_AUDIT_RUN_STATUS_CANCELLED:
 		return store.AuditRunStatusCancelled, nil
+	case pb.AuditRunStatus_AUDIT_RUN_STATUS_SKIPPED:
+		return store.AuditRunStatusSkipped, nil
 	default:
 		return "", fmt.Errorf("%w: invalid audit run status %d", store.ErrInvalidInput, st)
 	}
@@ -671,6 +675,23 @@ func reviewCommentThreadsToProto(threads []store.ReviewCommentThread) []*pb.Revi
 	return out
 }
 
+func reviewGraphEdgesToProto(edges []store.ReviewGraphEdge) []*pb.ReviewGraphEdge {
+	if len(edges) == 0 {
+		return nil
+	}
+	out := make([]*pb.ReviewGraphEdge, 0, len(edges))
+	for i := range edges {
+		e := &edges[i]
+		out = append(out, &pb.ReviewGraphEdge{
+			FromNode: e.FromNode,
+			ToNode:   e.ToNode,
+			Label:    e.Label,
+			Style:    e.Style,
+		})
+	}
+	return out
+}
+
 func reviewAuditToProto(a *store.ReviewAudit) *pb.ReviewAudit {
 	if a == nil {
 		return nil
@@ -686,6 +707,7 @@ func reviewAuditToProto(a *store.ReviewAudit) *pb.ReviewAudit {
 		Status:          auditStatusToProto(a.Status),
 		TriageSummaryMd: a.TriageSummaryMD,
 		ErrorMessage:    a.ErrorMessage,
+		GraphEdges:      reviewGraphEdgesToProto(a.GraphEdges),
 		CreatedAt:       toTimestamp(a.CreatedAt),
 		UpdatedAt:       toTimestamp(a.UpdatedAt),
 	}
@@ -696,18 +718,28 @@ func reviewAuditRunToProto(r *store.ReviewAuditRun) *pb.ReviewAuditRun {
 		return nil
 	}
 	return &pb.ReviewAuditRun{
-		Id:           r.ID,
-		AuditId:      r.AuditID,
-		Reviewer:     r.Reviewer,
-		Status:       auditRunStatusToProto(r.Status),
-		StageMessage: r.StageMessage,
-		SessionId:    r.SessionID,
-		SummaryMd:    r.SummaryMD,
-		ErrorMessage: r.ErrorMessage,
-		HasPrompt:    r.HasPrompt,
-		StartedAt:    toTimestampPtr(r.StartedAt),
-		FinishedAt:   toTimestampPtr(r.FinishedAt),
-		UpdatedAt:    toTimestamp(r.UpdatedAt),
+		Id:              r.ID,
+		AuditId:         r.AuditID,
+		Reviewer:        r.Reviewer,
+		NodeKey:         r.NodeKey,
+		NodeKind:        r.NodeKind,
+		Label:           r.Label,
+		Status:          auditRunStatusToProto(r.Status),
+		StageMessage:    r.StageMessage,
+		SessionId:       r.SessionID,
+		SummaryMd:       r.SummaryMD,
+		ErrorMessage:    r.ErrorMessage,
+		Model:           r.Model,
+		ReasoningEffort: r.ReasoningEffort,
+		FocusMd:         r.FocusMD,
+		TargetBundles:   r.TargetBundles,
+		AssignedSkills:  r.AssignedSkills,
+		RawFindingCount: clampInt32(r.RawFindingCount),
+		SkipReason:      r.SkipReason,
+		HasPrompt:       r.HasPrompt,
+		StartedAt:       toTimestampPtr(r.StartedAt),
+		FinishedAt:      toTimestampPtr(r.FinishedAt),
+		UpdatedAt:       toTimestamp(r.UpdatedAt),
 	}
 }
 
@@ -733,6 +765,7 @@ func reviewFindingToProto(f *store.ReviewFinding) *pb.ReviewFinding {
 		ReviewId:           f.ReviewID,
 		Revision:           clampInt32(f.Revision),
 		Reviewer:           f.Reviewer,
+		NodeKey:            f.NodeKey,
 		DuplicateOfId:      f.DuplicateOfID,
 		Severity:           findingSeverityToProto(f.Severity),
 		Likelihood:         findingLikelihoodToProto(f.Likelihood),
@@ -752,6 +785,8 @@ func reviewFindingToProto(f *store.ReviewFinding) *pb.ReviewFinding {
 		MainAgentRebuttals: clampInt32(f.MainAgentRebuttals),
 		HumanDecision:      findingFixDecisionToProto(f.HumanDecision),
 		FixedInRevision:    clampInt32(f.FixedInRevision),
+		FoundByNodes:       f.FoundByNodes,
+		AnchorVerified:     f.AnchorVerified,
 		Messages:           msgs,
 		CreatedAt:          toTimestamp(f.CreatedAt),
 		UpdatedAt:          toTimestamp(f.UpdatedAt),

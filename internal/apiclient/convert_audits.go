@@ -75,6 +75,8 @@ func auditRunStatusFromProto(st pb.AuditRunStatus) string {
 		return store.AuditRunStatusFailed
 	case pb.AuditRunStatus_AUDIT_RUN_STATUS_CANCELLED:
 		return store.AuditRunStatusCancelled
+	case pb.AuditRunStatus_AUDIT_RUN_STATUS_SKIPPED:
+		return store.AuditRunStatusSkipped
 	default:
 		return ""
 	}
@@ -94,6 +96,8 @@ func auditRunStatusToProto(raw string) (pb.AuditRunStatus, error) {
 		return pb.AuditRunStatus_AUDIT_RUN_STATUS_FAILED, nil
 	case store.AuditRunStatusCancelled:
 		return pb.AuditRunStatus_AUDIT_RUN_STATUS_CANCELLED, nil
+	case store.AuditRunStatusSkipped:
+		return pb.AuditRunStatus_AUDIT_RUN_STATUS_SKIPPED, nil
 	default:
 		return pb.AuditRunStatus_AUDIT_RUN_STATUS_UNSPECIFIED, &APIError{
 			Code:    codes.InvalidArgument,
@@ -334,6 +338,25 @@ func reviewAuditSummaryFromProto(s *pb.ReviewAuditSummary) *store.ReviewAuditSum
 	}
 }
 
+func reviewGraphEdgesFromProto(edges []*pb.ReviewGraphEdge) []store.ReviewGraphEdge {
+	if len(edges) == 0 {
+		return nil
+	}
+	out := make([]store.ReviewGraphEdge, 0, len(edges))
+	for _, e := range edges {
+		if e == nil {
+			continue
+		}
+		out = append(out, store.ReviewGraphEdge{
+			FromNode: e.GetFromNode(),
+			ToNode:   e.GetToNode(),
+			Label:    e.GetLabel(),
+			Style:    e.GetStyle(),
+		})
+	}
+	return out
+}
+
 func reviewAuditFromProto(a *pb.ReviewAudit) store.ReviewAudit {
 	if a == nil {
 		return store.ReviewAudit{}
@@ -349,6 +372,7 @@ func reviewAuditFromProto(a *pb.ReviewAudit) store.ReviewAudit {
 		Status:          auditStatusFromProto(a.GetStatus()),
 		TriageSummaryMD: a.GetTriageSummaryMd(),
 		ErrorMessage:    a.GetErrorMessage(),
+		GraphEdges:      reviewGraphEdgesFromProto(a.GetGraphEdges()),
 		CreatedAt:       fromTimestamp(a.GetCreatedAt()),
 		UpdatedAt:       fromTimestamp(a.GetUpdatedAt()),
 	}
@@ -359,18 +383,28 @@ func reviewAuditRunFromProto(r *pb.ReviewAuditRun) store.ReviewAuditRun {
 		return store.ReviewAuditRun{}
 	}
 	return store.ReviewAuditRun{
-		ID:           r.GetId(),
-		AuditID:      r.GetAuditId(),
-		Reviewer:     r.GetReviewer(),
-		Status:       auditRunStatusFromProto(r.GetStatus()),
-		StageMessage: r.GetStageMessage(),
-		SessionID:    r.GetSessionId(),
-		SummaryMD:    r.GetSummaryMd(),
-		ErrorMessage: r.GetErrorMessage(),
-		HasPrompt:    r.GetHasPrompt(),
-		StartedAt:    fromTimestampPtr(r.GetStartedAt()),
-		FinishedAt:   fromTimestampPtr(r.GetFinishedAt()),
-		UpdatedAt:    fromTimestamp(r.GetUpdatedAt()),
+		ID:              r.GetId(),
+		AuditID:         r.GetAuditId(),
+		Reviewer:        r.GetReviewer(),
+		NodeKey:         r.GetNodeKey(),
+		NodeKind:        r.GetNodeKind(),
+		Label:           r.GetLabel(),
+		Status:          auditRunStatusFromProto(r.GetStatus()),
+		StageMessage:    r.GetStageMessage(),
+		SessionID:       r.GetSessionId(),
+		SummaryMD:       r.GetSummaryMd(),
+		ErrorMessage:    r.GetErrorMessage(),
+		Model:           r.GetModel(),
+		ReasoningEffort: r.GetReasoningEffort(),
+		FocusMD:         r.GetFocusMd(),
+		TargetBundles:   r.GetTargetBundles(),
+		AssignedSkills:  r.GetAssignedSkills(),
+		RawFindingCount: int(r.GetRawFindingCount()),
+		SkipReason:      r.GetSkipReason(),
+		HasPrompt:       r.GetHasPrompt(),
+		StartedAt:       fromTimestampPtr(r.GetStartedAt()),
+		FinishedAt:      fromTimestampPtr(r.GetFinishedAt()),
+		UpdatedAt:       fromTimestamp(r.GetUpdatedAt()),
 	}
 }
 
@@ -401,6 +435,7 @@ func reviewFindingFromProto(f *pb.ReviewFinding) store.ReviewFinding {
 		ReviewID:           f.GetReviewId(),
 		Revision:           int(f.GetRevision()),
 		Reviewer:           f.GetReviewer(),
+		NodeKey:            f.GetNodeKey(),
 		DuplicateOfID:      f.DuplicateOfId,
 		Severity:           findingSeverityFromProto(f.GetSeverity()),
 		Likelihood:         findingLikelihoodFromProto(f.GetLikelihood()),
@@ -420,6 +455,8 @@ func reviewFindingFromProto(f *pb.ReviewFinding) store.ReviewFinding {
 		MainAgentRebuttals: int(f.GetMainAgentRebuttals()),
 		HumanDecision:      findingFixDecisionFromProto(f.GetHumanDecision()),
 		FixedInRevision:    int(f.GetFixedInRevision()),
+		FoundByNodes:       f.GetFoundByNodes(),
+		AnchorVerified:     f.AnchorVerified,
 		Messages:           msgs,
 		CreatedAt:          fromTimestamp(f.GetCreatedAt()),
 		UpdatedAt:          fromTimestamp(f.GetUpdatedAt()),

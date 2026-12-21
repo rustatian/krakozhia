@@ -27,6 +27,9 @@ type ChallengeReviewFindingResult struct {
 	Audit              ReviewAudit
 	Finding            ReviewFinding
 	Message            ReviewFindingMessage
+	NodeKey            string
+	Model              string
+	ReasoningEffort    string
 	SessionID          string
 	PreviousAuditError string
 }
@@ -168,20 +171,23 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 		return ChallengeReviewFindingResult{}, err
 	}
 
-	var runStatus, sessionID string
+	lookupNode := cmp.Or(strings.TrimSpace(finding.NodeKey), finding.Reviewer)
+	var runStatus, sessionID, model, reasoningEffort string
 	err = tx.QueryRow(ctx, `
-		SELECT status, session_id FROM review_audit_runs WHERE audit_id = $1 AND reviewer = $2`,
-		audit.ID, finding.Reviewer).Scan(&runStatus, &sessionID)
+		SELECT status, session_id, model, reasoning_effort
+		FROM review_audit_runs
+		WHERE audit_id = $1 AND node_key = $2`,
+		audit.ID, lookupNode).Scan(&runStatus, &sessionID, &model, &reasoningEffort)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ChallengeReviewFindingResult{}, fmt.Errorf("%w: reviewer %s has no run for audit %s", ErrConflict, finding.Reviewer, audit.ID)
+		return ChallengeReviewFindingResult{}, fmt.Errorf("%w: node %s has no run for audit %s", ErrConflict, lookupNode, audit.ID)
 	}
 	if err != nil {
 		return ChallengeReviewFindingResult{}, err
 	}
 	if runStatus != AuditRunStatusCompleted {
 		return ChallengeReviewFindingResult{}, fmt.Errorf(
-			"%w: reviewer %s has not completed review yet (status=%s)",
-			ErrConflict, finding.Reviewer, runStatus,
+			"%w: node %s has not completed review yet (status=%s)",
+			ErrConflict, lookupNode, runStatus,
 		)
 	}
 
@@ -231,6 +237,9 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 		Audit:              audit,
 		Finding:            finding,
 		Message:            msg,
+		NodeKey:            lookupNode,
+		Model:              model,
+		ReasoningEffort:    reasoningEffort,
 		SessionID:          sessionID,
 		PreviousAuditError: prevAuditError,
 	}, nil

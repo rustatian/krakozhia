@@ -1539,3 +1539,282 @@ func TestReviewAuditPromptHistoryPreservesRetriesAndFollowups(t *testing.T) {
 		t.Fatalf("expected finding_id set null after retry deleted finding, got %+v", historyAfterFindingDelete[2])
 	}
 }
+
+func TestNormalizeAuditNodeKey(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{name: "specialist_node", input: " AGY:Correctness-Security ", want: "agy:correctness-security"},
+		{name: "underscore_and_digits", input: "codex:full_2", want: "codex:full_2"},
+		{name: "empty", input: "   ", wantErr: true},
+		{name: "slash_rejected", input: "agy/security", wantErr: true},
+		{name: "space_rejected", input: "agy security", wantErr: true},
+		{name: "too_long", input: strings.Repeat("a", 65), wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := store.NormalizeAuditNodeKey(tc.input)
+			if tc.wantErr {
+				if !errors.Is(err, store.ErrInvalidInput) {
+					t.Fatalf("NormalizeAuditNodeKey(%q) err = %v, want ErrInvalidInput", tc.input, err)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("NormalizeAuditNodeKey(%q) = (%q, %v), want (%q, nil)", tc.input, got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestStoreReviewAuditGraphLifecycle(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Graph lifecycle test",
+		Branch:  "feat/graph",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   4,
+				AfterContent: "package main\n\nfunc run() error {\n\treturn nil\n}\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1,5 @@\n+package main\n+\n+func run() error {\n+\treturn nil\n+}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:  rev.ID,
+		SummaryMD: "Ready for graph audit.",
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+
+	edges := []store.ReviewGraphEdge{
+		{FromNode: "gate", ToNode: "planner", Label: "plan"},
+		{FromNode: "gate", ToNode: "codex:full", Label: "full"},
+		{FromNode: "planner", ToNode: "agy:correctness-security", Label: "lens"},
+		{FromNode: "agy:correctness-security", ToNode: "synthesizer", Label: "raw"},
+	}
+	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID:   rev.ID,
+		Revision:   1,
+		Mode:       store.AuditModeFull,
+		GraphEdges: edges,
+		InitialRuns: []store.AuditGraphRunSeed{
+			{NodeKey: "gate", Reviewer: store.ReviewerAgy, NodeKind: store.AuditNodeKindGate, Label: "Gate", Status: store.AuditRunStatusCompleted},
+			{NodeKey: "planner", Reviewer: store.ReviewerAgy, NodeKind: store.AuditNodeKindPlanner, Label: "Planner", Status: store.AuditRunStatusQueued, Model: "gemini-4-neon-high"},
+			{NodeKey: "codex:full", Reviewer: store.ReviewerCodex, NodeKind: store.AuditNodeKindReviewer, Label: "Codex Full", Status: store.AuditRunStatusQueued, Model: "gpt-6.3-astra", ReasoningEffort: "ultra"},
+			{NodeKey: "synthesizer", Reviewer: store.ReviewerAgy, NodeKind: store.AuditNodeKindSynthesizer, Label: "Synthesizer", Status: store.AuditRunStatusQueued, Model: "gemini-helium-medium"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit(graph): %v", err)
+	}
+	auditID := created.Detail.Audit.ID
+	if len(created.Detail.Audit.GraphEdges) != 4 {
+		t.Fatalf("expected 4 graph edges, got %+v", created.Detail.Audit.GraphEdges)
+	}
+
+	// Upsert specialist nodes and skip one unused lens without clobbering running codex node.
+	if _, err := s.UpdateReviewAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		NodeKey:   "codex:full",
+		Reviewer:  store.ReviewerCodex,
+		Status:    store.AuditRunStatusRunning,
+		SessionID: "codex-full-1",
+	}); err != nil {
+		t.Fatalf("UpdateReviewAuditRunStatus(codex:full): %v", err)
+	}
+	detail, err := s.UpsertReviewAuditGraphState(ctx, rev.ID, auditID, []store.AuditGraphRunSeed{
+		{NodeKey: "codex:full", Reviewer: store.ReviewerCodex, NodeKind: store.AuditNodeKindReviewer, Status: store.AuditRunStatusQueued},
+		{
+			NodeKey:         "agy:correctness-security",
+			Reviewer:        store.ReviewerAgy,
+			NodeKind:        store.AuditNodeKindSpecialist,
+			Label:           "Correctness & Security",
+			Status:          store.AuditRunStatusQueued,
+			Model:           "gemini-helium-high",
+			ReasoningEffort: "high",
+			FocusMD:         "Check auth and error paths.",
+			TargetBundles:   []string{"B1"},
+			AssignedSkills:  []string{"code-security"},
+		},
+		{
+			NodeKey:  "agy:infra-ops",
+			Reviewer: store.ReviewerAgy,
+			NodeKind: store.AuditNodeKindSpecialist,
+			Label:    "Infra & Ops",
+			Status:   store.AuditRunStatusQueued,
+		},
+	}, edges, []byte(`{"selected":["correctness-security"]}`))
+	if err != nil {
+		t.Fatalf("UpsertReviewAuditGraphState: %v", err)
+	}
+	if string(detail.Audit.PlanJSON) != `{"selected": ["correctness-security"]}` && !strings.Contains(string(detail.Audit.PlanJSON), "correctness-security") {
+		t.Fatalf("unexpected plan_json: %s", detail.Audit.PlanJSON)
+	}
+	for _, r := range detail.Runs {
+		if r.NodeKey == "codex:full" && r.Status != store.AuditRunStatusRunning {
+			t.Fatalf("UpsertReviewAuditGraphState clobbered running codex:full status: %q", r.Status)
+		}
+	}
+
+	detail, err = s.SkipReviewAuditRun(ctx, rev.ID, auditID, "agy:infra-ops", "no infra files changed")
+	if err != nil {
+		t.Fatalf("SkipReviewAuditRun: %v", err)
+	}
+	foundSkipped := false
+	for _, r := range detail.Runs {
+		if r.NodeKey == "agy:infra-ops" && r.Status == store.AuditRunStatusSkipped && r.SkipReason == "no infra files changed" {
+			foundSkipped = true
+		}
+	}
+	if !foundSkipped {
+		t.Fatalf("expected skipped agy:infra-ops run, got %+v", detail.Runs)
+	}
+
+	// Complete codex:full and agy:correctness-security with overlapping findings plus one noisy finding.
+	detail, err = s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		NodeKey:   "codex:full",
+		Reviewer:  store.ReviewerCodex,
+		SessionID: "codex-full-1",
+		SummaryMD: "Codex found error handling gap.",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityHigh, FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 4, Title: "Silent error", BodyMD: "Returns nil."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompleteReviewAuditRun(codex:full): %v", err)
+	}
+	detail, err = s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		NodeKey:   "agy:correctness-security",
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "agy-sec-1",
+		SummaryMD: "Specialist found matching bug and one noise item.",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityHigh, FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, Title: "Swallowed error", BodyMD: "Duplicate of codex finding."},
+			{Severity: store.FindingSeverityLow, FilePath: "missing.go", Side: store.SideAfter, StartLine: 10, EndLine: 10, Title: "Noise", BodyMD: "Unanchored."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompleteReviewAuditRun(agy:correctness-security): %v", err)
+	}
+	if len(detail.Findings) != 3 {
+		t.Fatalf("expected 3 raw findings, got %d", len(detail.Findings))
+	}
+	codexID := detail.Findings[0].ID
+	agyDupID := detail.Findings[1].ID
+	noiseID := detail.Findings[2].ID
+	if detail.Findings[0].NodeKey != "codex:full" || detail.Findings[1].NodeKey != "agy:correctness-security" {
+		t.Fatalf("unexpected finding node_keys: %+v", detail.Findings)
+	}
+	for _, r := range detail.Runs {
+		if r.NodeKey == "agy:correctness-security" && r.RawFindingCount != 2 {
+			t.Fatalf("expected raw_finding_count=2 on specialist, got %+v", r)
+		}
+	}
+
+	// Verify anchor verification flags persist.
+	if err := s.SetReviewFindingAnchorVerifications(ctx, rev.ID, auditID, map[int64]bool{
+		codexID:  true,
+		agyDupID: true,
+		noiseID:  false,
+	}); err != nil {
+		t.Fatalf("SetReviewFindingAnchorVerifications: %v", err)
+	}
+
+	// Reject foreign finding ID in synthesis.
+	if _, err := s.ApplyReviewAuditSynthesis(ctx, &store.ApplyReviewAuditSynthesisInput{
+		ReviewID: rev.ID,
+		AuditID:  auditID,
+		Clusters: []store.SynthesisClusterInput{{CanonicalFindingID: 999999}},
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for foreign finding ID, got %v", err)
+	}
+
+	// Apply valid synthesis cluster and auto-dismissal while preserving all 3 rows.
+	detail, err = s.ApplyReviewAuditSynthesis(ctx, &store.ApplyReviewAuditSynthesisInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		SessionID: "synth-1",
+		SummaryMD: "Merged 1 duplicate and dismissed 1 unanchored finding.",
+		Clusters: []store.SynthesisClusterInput{
+			{CanonicalFindingID: codexID, DuplicateIDs: []int64{agyDupID}},
+		},
+		Dismissals: []store.SynthesisDismissalInput{
+			{FindingID: noiseID, Reason: "file missing from snapshot"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyReviewAuditSynthesis: %v", err)
+	}
+	byID := make(map[int64]store.ReviewFinding, len(detail.Findings))
+	for _, f := range detail.Findings {
+		byID[f.ID] = f
+	}
+	if byID[codexID].AnchorVerified == nil || !*byID[codexID].AnchorVerified {
+		t.Fatalf("expected codex finding anchor_verified=true, got %+v", byID[codexID].AnchorVerified)
+	}
+	if byID[noiseID].AnchorVerified == nil || *byID[noiseID].AnchorVerified || byID[noiseID].TriageStatus != store.FindingTriageDismissed {
+		t.Fatalf("expected noise finding anchor_verified=false and dismissed, got %+v", byID[noiseID])
+	}
+	if byID[agyDupID].DuplicateOfID == nil || *byID[agyDupID].DuplicateOfID != codexID {
+		t.Fatalf("expected agyDupID duplicate_of_id=%d, got %+v", codexID, byID[agyDupID].DuplicateOfID)
+	}
+	if got := strings.Join(byID[codexID].FoundByNodes, ","); got != "agy:correctness-security,codex:full" {
+		t.Fatalf("found_by_nodes = %q, want agy:correctness-security,codex:full", got)
+	}
+	for _, r := range detail.Runs {
+		if r.NodeKey == "synthesizer" && r.Status != store.AuditRunStatusCompleted {
+			t.Fatalf("expected synthesizer completed, got %+v", r)
+		}
+	}
+
+	// Verify ListReviews summary counts only non-skipped execution nodes (codex:full + agy:correctness-security).
+	list, err := s.ListReviews(ctx, &store.ReviewFilter{Project: "krakozhia"})
+	if err != nil || len(list) != 1 || list[0].AuditSummary == nil {
+		t.Fatalf("ListReviews = (%+v, %v)", list, err)
+	}
+	if list[0].AuditSummary.TotalReviewers != 2 || list[0].AuditSummary.DoneReviewers != 2 {
+		t.Fatalf("unexpected execution node summary counts: %+v", list[0].AuditSummary)
+	}
+
+	// Finalize and challenge the specialist finding -> returns specialist node_key, model, effort, and session.
+	fin, err := s.FinalizeReviewAuditPass(ctx, rev.ID, auditID)
+	if err != nil || fin.Audit.Status != store.AuditStatusAwaitingTriage {
+		t.Fatalf("FinalizeReviewAuditPass = (%+v, %v)", fin, err)
+	}
+	ch, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: agyDupID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Confirm duplicate root cause.",
+	})
+	if err != nil {
+		t.Fatalf("ChallengeReviewFinding(specialist): %v", err)
+	}
+	if ch.NodeKey != "agy:correctness-security" || ch.Model != "gemini-helium-high" || ch.ReasoningEffort != "high" || ch.SessionID != "agy-sec-1" {
+		t.Fatalf("unexpected specialist challenge metadata: %+v", ch)
+	}
+}

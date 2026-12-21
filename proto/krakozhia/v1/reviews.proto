@@ -193,6 +193,13 @@ message ReviewCommentThread {
   repeated ReviewWhyNote nearby_why_notes = 3;
 }
 
+message ReviewGraphEdge {
+  string from_node = 1;
+  string to_node = 2;
+  string label = 3;
+  string style = 4;
+}
+
 message ReviewAudit {
   string id = 1;
   string review_id = 2;
@@ -206,6 +213,7 @@ message ReviewAudit {
   string error_message = 10;
   google.protobuf.Timestamp created_at = 11;
   google.protobuf.Timestamp updated_at = 12;
+  repeated ReviewGraphEdge graph_edges = 13;
 }
 
 message ReviewAuditRun {
@@ -221,6 +229,16 @@ message ReviewAuditRun {
   google.protobuf.Timestamp started_at = 10;
   google.protobuf.Timestamp finished_at = 11;
   google.protobuf.Timestamp updated_at = 12;
+  string node_key = 13;
+  string node_kind = 14;
+  string label = 15;
+  string model = 16;
+  string reasoning_effort = 17;
+  string focus_md = 18;
+  repeated string target_bundles = 19;
+  repeated string assigned_skills = 20;
+  int32 raw_finding_count = 21;
+  string skip_reason = 22;
 }
 
 message ReviewFindingMessage {
@@ -263,6 +281,9 @@ message ReviewFinding {
   repeated ReviewFindingMessage messages = 25;
   google.protobuf.Timestamp created_at = 26;
   google.protobuf.Timestamp updated_at = 27;
+  string node_key = 28;
+  repeated string found_by_nodes = 29;
+  optional bool anchor_verified = 30;
 }
 
 message ReviewAuditDetail {
@@ -484,6 +505,7 @@ message GetReviewAuditContextRequest {
   int32 revision = 2;
   int32 base_revision = 3;
   string lens = 4;
+  repeated string skill_names = 5;
 }
 
 message GetReviewAuditContextResponse {
@@ -593,6 +615,7 @@ message UpdateReviewAuditRunStatusRequest {
   string error_message = 7;
   string prompt_md = 8;
   repeated InjectedContextItem injected_context = 9;
+  string node_key = 10;
 }
 
 message UpdateReviewAuditRunStatusResponse {
@@ -621,6 +644,7 @@ message CompleteReviewAuditRunRequest {
   string session_id = 4;
   string summary_md = 5;
   repeated ReviewFindingInput findings = 6;
+  string node_key = 7;
 }
 
 message CompleteReviewAuditRunResponse {
@@ -633,6 +657,7 @@ message FailReviewAuditRunRequest {
   string reviewer = 3;
   string session_id = 4;
   string error_message = 5;
+  string node_key = 6;
 }
 
 message FailReviewAuditRunResponse {
@@ -643,6 +668,7 @@ message RetryReviewAuditRunRequest {
   string review_id = 1;
   string audit_id = 2;
   string reviewer = 3;
+  string node_key = 4;
 }
 
 message RetryReviewAuditRunResponse {

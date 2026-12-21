@@ -207,6 +207,12 @@ pub fn audit_run_status_style(status: pb::AuditRunStatus, palette: ThemePalette)
             border: palette.danger_border,
             fg: palette.danger,
         },
+        pb::AuditRunStatus::Skipped => BadgeColors {
+            label: "skipped",
+            bg: palette.surface_2,
+            border: palette.border,
+            fg: palette.fg_muted,
+        },
         pb::AuditRunStatus::Cancelled | pb::AuditRunStatus::Unspecified => BadgeColors {
             label: "cancelled",
             bg: palette.surface_2,

@@ -1334,6 +1334,7 @@ impl GrpcClient {
                     review_id,
                     audit_id,
                     reviewer,
+                    node_key: String::new(),
                 }))
                 .await?
                 .into_inner();

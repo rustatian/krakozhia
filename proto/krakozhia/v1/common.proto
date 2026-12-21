@@ -83,6 +83,7 @@ enum AuditRunStatus {
   AUDIT_RUN_STATUS_COMPLETED = 3;
   AUDIT_RUN_STATUS_FAILED = 4;
   AUDIT_RUN_STATUS_CANCELLED = 5;
+  AUDIT_RUN_STATUS_SKIPPED = 6;
 }
 
 enum FindingSeverity {

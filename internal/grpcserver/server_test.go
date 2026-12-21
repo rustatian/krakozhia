@@ -1162,6 +1162,7 @@ func TestEnumConversionsAndInvalidRejections(t *testing.T) {
 			{name: "completed", protoVal: pb.AuditRunStatus_AUDIT_RUN_STATUS_COMPLETED, domainVal: store.AuditRunStatusCompleted},
 			{name: "failed", protoVal: pb.AuditRunStatus_AUDIT_RUN_STATUS_FAILED, domainVal: store.AuditRunStatusFailed},
 			{name: "cancelled", protoVal: pb.AuditRunStatus_AUDIT_RUN_STATUS_CANCELLED, domainVal: store.AuditRunStatusCancelled},
+			{name: "skipped", protoVal: pb.AuditRunStatus_AUDIT_RUN_STATUS_SKIPPED, domainVal: store.AuditRunStatusSkipped},
 			{name: "invalid", protoVal: pb.AuditRunStatus(99), wantErr: true},
 		}
 		for _, tc := range cases {

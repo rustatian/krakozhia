@@ -12,6 +12,7 @@ type StartReviewAuditRequest struct {
 
 // UpdateReviewAuditRunRequest reports live heartbeat stage, session ID, and optional prompt snapshot updates from the worker.
 type UpdateReviewAuditRunRequest struct {
+	NodeKey         string                      `json:"node_key,omitempty"`
 	Status          string                      `json:"status,omitempty"`
 	StageMessage    string                      `json:"stage_message,omitempty"`
 	SessionID       string                      `json:"session_id,omitempty"`
@@ -22,6 +23,7 @@ type UpdateReviewAuditRunRequest struct {
 
 // CompleteReviewAuditRunRequest submits one reviewer's finished summary and structured findings.
 type CompleteReviewAuditRunRequest struct {
+	NodeKey   string                     `json:"node_key,omitempty"`
 	SessionID string                     `json:"session_id,omitempty"`
 	SummaryMD string                     `json:"summary_md"`
 	Findings  []store.ReviewFindingInput `json:"findings"`
@@ -29,6 +31,7 @@ type CompleteReviewAuditRunRequest struct {
 
 // FailReviewAuditRunRequest records a reviewer failure without aborting sibling reviewers.
 type FailReviewAuditRunRequest struct {
+	NodeKey      string `json:"node_key,omitempty"`
 	SessionID    string `json:"session_id,omitempty"`
 	ErrorMessage string `json:"error_message"`
 }

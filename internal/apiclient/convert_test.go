@@ -518,6 +518,7 @@ func TestConvertAuditEnums(t *testing.T) {
 		{raw: store.AuditRunStatusCompleted, proto: pb.AuditRunStatus_AUDIT_RUN_STATUS_COMPLETED, str: store.AuditRunStatusCompleted},
 		{raw: store.AuditRunStatusFailed, proto: pb.AuditRunStatus_AUDIT_RUN_STATUS_FAILED, str: store.AuditRunStatusFailed},
 		{raw: store.AuditRunStatusCancelled, proto: pb.AuditRunStatus_AUDIT_RUN_STATUS_CANCELLED, str: store.AuditRunStatusCancelled},
+		{raw: store.AuditRunStatusSkipped, proto: pb.AuditRunStatus_AUDIT_RUN_STATUS_SKIPPED, str: store.AuditRunStatusSkipped},
 		{raw: "paused", wantErr: true},
 	}
 	for _, tc := range auditRunCases {
