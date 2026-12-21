@@ -928,3 +928,90 @@ func TestReviewServiceIntegration(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewSkillsGRPCAuthAndRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	t.Run("auth_and_store_unavailable", func(t *testing.T) {
+		t.Parallel()
+		env := newGRPCTestEnv(t, server.Config{}, testGRPCToken)
+		if _, err := env.reviews.ListReviewSkills(t.Context(), &pb.ListReviewSkillsRequest{}); status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("unauthenticated ListReviewSkills code = %s (%v), want Unauthenticated", status.Code(err), err)
+		}
+		ctx := authedCtx(t.Context(), testGRPCToken)
+		if _, err := env.reviews.ListReviewSkills(ctx, &pb.ListReviewSkillsRequest{}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("storeless ListReviewSkills code = %s (%v), want Unavailable", status.Code(err), err)
+		}
+		if _, err := env.reviews.GetReviewSkill(ctx, &pb.GetReviewSkillRequest{Name: "rust-review"}); status.Code(err) != codes.Unavailable {
+			t.Fatalf("storeless GetReviewSkill code = %s (%v), want Unavailable", status.Code(err), err)
+		}
+	})
+
+	t.Run("round_trip_and_audit_context_scoping", func(t *testing.T) {
+		t.Parallel()
+		st := openGRPCTestStore(t)
+		env := newGRPCTestEnv(t, server.Config{Store: st}, testGRPCToken)
+		ctx := authedCtx(t.Context(), testGRPCToken)
+
+		upserted, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
+			Name:            "go-audit",
+			Project:         new("krakozhia"),
+			Languages:       []string{"go"},
+			UpdateLanguages: true,
+			OverlayMd:       new("Check error wrapping."),
+			Files: []*pb.ReviewSkillFileInput{
+				{RelPath: "SKILL.md", Content: []byte("---\nname: go-audit\ndescription: \"Audit Go code.\"\n---\n# Go\n")},
+				{RelPath: "scripts/run.sh", Content: []byte("#!/bin/sh\n"), Executable: true},
+			},
+		})
+		if err != nil {
+			t.Fatalf("UpsertReviewSkill: %v", err)
+		}
+		if upserted.GetSkill().GetFileCount() != 2 || upserted.GetSkill().GetOverlayMd() != "Check error wrapping." {
+			t.Fatalf("unexpected upserted skill: %+v", upserted.GetSkill())
+		}
+
+		// Save a non-matching Rust skill to verify GetReviewAuditContext language scoping.
+		if _, err := env.reviews.UpsertReviewSkill(ctx, &pb.UpsertReviewSkillRequest{
+			Name:            "rust-only",
+			Languages:       []string{"rust"},
+			UpdateLanguages: true,
+			Files:           []*pb.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: rust-only\ndescription: \"Rust only.\"\n---\n")}},
+		}); err != nil {
+			t.Fatalf("UpsertReviewSkill(rust-only): %v", err)
+		}
+
+		got, err := env.reviews.GetReviewSkill(ctx, &pb.GetReviewSkillRequest{Name: "go-audit"})
+		if err != nil {
+			t.Fatalf("GetReviewSkill: %v", err)
+		}
+		if len(got.GetFiles()) != 2 || !got.GetFiles()[1].GetExecutable() {
+			t.Fatalf("unexpected GetReviewSkill files: %+v", got.GetFiles())
+		}
+
+		created, err := env.reviews.CreateReview(ctx, &pb.CreateReviewRequest{
+			Project: "krakozhia",
+			Title:   "Skill context test",
+			Branch:  "feat/skills",
+			BaseRef: "main",
+			Files: []*pb.ReviewFileInput{
+				{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "go", AfterContent: "package main\n"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateReview: %v", err)
+		}
+		auditCtx, err := env.reviews.GetReviewAuditContext(ctx, &pb.GetReviewAuditContextRequest{ReviewId: created.GetReviewId()})
+		if err != nil {
+			t.Fatalf("GetReviewAuditContext: %v", err)
+		}
+		if len(auditCtx.GetReviewSkills()) != 1 || auditCtx.GetReviewSkills()[0].GetName() != "go-audit" {
+			t.Fatalf("unexpected scoped review_skills in audit context: %+v", auditCtx.GetReviewSkills())
+		}
+
+		delResp, err := env.reviews.DeleteReviewSkill(ctx, &pb.DeleteReviewSkillRequest{Name: "go-audit"})
+		if err != nil || !delResp.GetDeleted() {
+			t.Fatalf("DeleteReviewSkill = (%+v, %v), want deleted=true", delResp, err)
+		}
+	})
+}

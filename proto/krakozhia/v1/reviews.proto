@@ -39,6 +39,11 @@ service ReviewService {
   rpc StageConfirmedFindings(StageConfirmedFindingsRequest) returns (StageConfirmedFindingsResponse);
   rpc SubmitReviewFixPlan(SubmitReviewFixPlanRequest) returns (SubmitReviewFixPlanResponse);
 
+  rpc ListReviewSkills(ListReviewSkillsRequest) returns (ListReviewSkillsResponse);
+  rpc GetReviewSkill(GetReviewSkillRequest) returns (GetReviewSkillResponse);
+  rpc UpsertReviewSkill(UpsertReviewSkillRequest) returns (UpsertReviewSkillResponse);
+  rpc DeleteReviewSkill(DeleteReviewSkillRequest) returns (DeleteReviewSkillResponse);
+
   rpc WatchReviewEvents(WatchReviewEventsRequest) returns (stream WatchReviewEventsResponse);
 }
 
@@ -484,6 +489,7 @@ message GetReviewAuditContextResponse {
   GlobalInstructions global_instructions = 4;
   repeated Learning learnings = 5;
   ReviewAuditDetail prior_audit = 6;
+  repeated ReviewSkill review_skills = 7;
 }
 
 message StartReviewAuditRequest {
@@ -718,4 +724,75 @@ message WatchReviewEventsResponse {
     ReviewInitialState initial_state = 1;
     ReviewEvent event = 2;
   }
+}
+
+message ReviewSkill {
+  string name = 1;
+  string description = 2;
+  string project = 3;
+  repeated string languages = 4;
+  string overlay_md = 5;
+  string content_hash = 6;
+  bool enabled = 7;
+  int32 file_count = 8;
+  int64 total_bytes = 9;
+  google.protobuf.Timestamp created_at = 10;
+  google.protobuf.Timestamp updated_at = 11;
+}
+
+message ReviewSkillFile {
+  string rel_path = 1;
+  bytes content = 2;
+  bool executable = 3;
+  string sha256 = 4;
+}
+
+message ReviewSkillFileInput {
+  string rel_path = 1;
+  bytes content = 2;
+  bool executable = 3;
+}
+
+message ListReviewSkillsRequest {
+  string project = 1;
+  bool include_general = 2;
+  repeated string languages = 3;
+  bool include_language_agnostic = 4;
+  bool language_agnostic_only = 5;
+  bool include_disabled = 6;
+}
+
+message ListReviewSkillsResponse {
+  repeated ReviewSkill skills = 1;
+}
+
+message GetReviewSkillRequest {
+  string name = 1;
+}
+
+message GetReviewSkillResponse {
+  ReviewSkill skill = 1;
+  repeated ReviewSkillFile files = 2;
+}
+
+message UpsertReviewSkillRequest {
+  string name = 1;
+  optional string project = 2;
+  repeated string languages = 3;
+  bool update_languages = 4;
+  optional string overlay_md = 5;
+  optional bool enabled = 6;
+  repeated ReviewSkillFileInput files = 7;
+}
+
+message UpsertReviewSkillResponse {
+  ReviewSkill skill = 1;
+}
+
+message DeleteReviewSkillRequest {
+  string name = 1;
+}
+
+message DeleteReviewSkillResponse {
+  bool deleted = 1;
 }

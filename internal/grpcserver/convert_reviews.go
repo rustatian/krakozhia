@@ -830,6 +830,57 @@ func injectedContextItemsFromProto(items []*pb.InjectedContextItem) []store.Inje
 	return out
 }
 
+func reviewSkillToProto(sk *store.ReviewSkill) *pb.ReviewSkill {
+	if sk == nil {
+		return nil
+	}
+	return &pb.ReviewSkill{
+		Name:        sk.Name,
+		Description: sk.Description,
+		Project:     sk.Project,
+		Languages:   sk.Languages,
+		OverlayMd:   sk.OverlayMD,
+		ContentHash: sk.ContentHash,
+		Enabled:     sk.Enabled,
+		FileCount:   clampInt32(sk.FileCount),
+		TotalBytes:  sk.TotalBytes,
+		CreatedAt:   toTimestamp(sk.CreatedAt),
+		UpdatedAt:   toTimestamp(sk.UpdatedAt),
+	}
+}
+
+func reviewSkillsToProto(items []store.ReviewSkill) []*pb.ReviewSkill {
+	out := make([]*pb.ReviewSkill, 0, len(items))
+	for i := range items {
+		out = append(out, reviewSkillToProto(&items[i]))
+	}
+	return out
+}
+
+func reviewSkillFileToProto(f *store.ReviewSkillFile) *pb.ReviewSkillFile {
+	return &pb.ReviewSkillFile{
+		RelPath:    f.RelPath,
+		Content:    f.Content,
+		Executable: f.Executable,
+		Sha256:     f.SHA256,
+	}
+}
+
+func reviewSkillFileInputsFromProto(items []*pb.ReviewSkillFileInput) []store.ReviewSkillFileInput {
+	out := make([]store.ReviewSkillFileInput, 0, len(items))
+	for _, f := range items {
+		if f == nil {
+			continue
+		}
+		out = append(out, store.ReviewSkillFileInput{
+			RelPath:    f.GetRelPath(),
+			Content:    f.GetContent(),
+			Executable: f.GetExecutable(),
+		})
+	}
+	return out
+}
+
 func reviewEventToProto(svc *reviewsvc.Service, ev *api.ReviewEvent) *pb.ReviewEvent {
 	var summary *pb.ReviewSummary
 	if ev.ReviewSummary != nil {

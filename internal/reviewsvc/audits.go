@@ -388,6 +388,7 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 	resp := api.ReviewAuditContextResponse{
 		ReviewDetail: s.buildReviewDetailResponse(detail.Review.ID, detail),
 		Learnings:    []store.Learning{},
+		ReviewSkills: []store.ReviewSkill{},
 	}
 
 	if baseRevision > 0 && baseRevision != detail.Revision.Revision {
@@ -435,6 +436,24 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 	}
 	if learnings != nil {
 		resp.Learnings = learnings
+	}
+
+	skillFilter := store.ReviewSkillFilter{
+		Project:        detail.Review.Project,
+		IncludeGeneral: true,
+	}
+	if len(langs) > 0 {
+		skillFilter.Languages = langs
+		skillFilter.IncludeLanguageAgnostic = true
+	} else {
+		skillFilter.LanguageAgnosticOnly = true
+	}
+	skills, err := s.store.ListReviewSkills(ctx, skillFilter)
+	if err != nil {
+		return api.ReviewAuditContextResponse{}, err
+	}
+	if skills != nil {
+		resp.ReviewSkills = skills
 	}
 
 	return resp, nil
