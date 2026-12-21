@@ -1338,3 +1338,90 @@ func TestStoreClearAuditErrorMessageOnAdvance(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewAuditPromptHistoryPreservesRetriesAndFollowups(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Prompt history test",
+		Branch:  "feat/prompt-history",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc main() {}\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID:  rev.ID,
+		Revision:  1,
+		Mode:      store.AuditModeFull,
+		Reviewers: []string{store.ReviewerAgy},
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit: %v", err)
+	}
+	auditID := created.Detail.Audit.ID
+
+	if _, err := s.UpdateReviewAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
+		ReviewID:        rev.ID,
+		AuditID:         auditID,
+		Reviewer:        store.ReviewerAgy,
+		Status:          store.AuditRunStatusRunning,
+		PromptMD:        "pass1 attempt 1",
+		InjectedContext: []store.InjectedContextItem{{Name: "use-modern-go", Kind: "skill", Description: "source=db", ContentMD: "Modern Go"}},
+	}); err != nil {
+		t.Fatalf("UpdateReviewAuditRunStatus(1): %v", err)
+	}
+	if _, err := s.UpdateReviewAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
+		ReviewID: rev.ID,
+		AuditID:  auditID,
+		Reviewer: store.ReviewerAgy,
+		Status:   store.AuditRunStatusRunning,
+		PromptMD: "pass1 attempt 2",
+	}); err != nil {
+		t.Fatalf("UpdateReviewAuditRunStatus(2): %v", err)
+	}
+	if _, err := s.UpdateReviewAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
+		ReviewID: rev.ID,
+		AuditID:  auditID,
+		Reviewer: store.ReviewerAgy,
+		Status:   store.AuditRunStatusCompleted,
+	}); err != nil {
+		t.Fatalf("UpdateReviewAuditRunStatus(completed): %v", err)
+	}
+	followupEntry, err := s.RecordReviewAuditPrompt(ctx, &store.RecordReviewAuditPromptInput{
+		ReviewID:        rev.ID,
+		AuditID:         auditID,
+		NodeKey:         store.ReviewerAgy,
+		Phase:           store.ReviewAuditPromptPhaseFollowup,
+		PromptMD:        "followup prompt 1",
+		InjectedContext: []store.InjectedContextItem{{Name: "HOST_SKILLS.md", Kind: "skills_catalog", ContentMD: "# Skills"}},
+	})
+	if err != nil {
+		t.Fatalf("RecordReviewAuditPrompt: %v", err)
+	}
+	if followupEntry.Attempt != 1 || followupEntry.Phase != store.ReviewAuditPromptPhaseFollowup {
+		t.Fatalf("unexpected followup entry: %+v", followupEntry)
+	}
+
+	history, err := s.ListReviewAuditPromptHistory(ctx, rev.ID, auditID)
+	if err != nil {
+		t.Fatalf("ListReviewAuditPromptHistory: %v", err)
+	}
+	if len(history) != 3 {
+		t.Fatalf("len(history) = %d, want 3: %+v", len(history), history)
+	}
+	if history[0].PromptMD != "pass1 attempt 1" || history[0].Attempt != 1 || len(history[0].InjectedContext) != 1 {
+		t.Fatalf("history[0] = %+v", history[0])
+	}
+	if history[1].PromptMD != "pass1 attempt 2" || history[1].Attempt != 2 {
+		t.Fatalf("history[1] = %+v", history[1])
+	}
+	if history[2].PromptMD != "followup prompt 1" || history[2].Phase != store.ReviewAuditPromptPhaseFollowup || len(history[2].InjectedContext) != 1 {
+		t.Fatalf("history[2] = %+v", history[2])
+	}
+}

@@ -131,6 +131,40 @@ type InjectedContextItem struct {
 	ContentMD   string `json:"content_md"`
 }
 
+// Review audit prompt history phase values.
+const (
+	ReviewAuditPromptPhasePass1       = "pass1"
+	ReviewAuditPromptPhaseFollowup    = "followup"
+	ReviewAuditPromptPhasePlanner     = "planner"
+	ReviewAuditPromptPhaseSynthesizer = "synthesizer"
+)
+
+// ReviewAuditPromptHistoryEntry records one immutable prompt attempt for an audit node.
+type ReviewAuditPromptHistoryEntry struct {
+	ID              int64                 `json:"id"`
+	AuditID         string                `json:"audit_id"`
+	NodeKey         string                `json:"node_key"`
+	Attempt         int                   `json:"attempt"`
+	Phase           string                `json:"phase"`
+	FindingID       *int64                `json:"finding_id,omitempty"`
+	MessageID       *int64                `json:"message_id,omitempty"`
+	PromptMD        string                `json:"prompt_md"`
+	InjectedContext []InjectedContextItem `json:"injected_context"`
+	CreatedAt       time.Time             `json:"created_at"`
+}
+
+// RecordReviewAuditPromptInput records one prompt and context snapshot in review_audit_prompt_history.
+type RecordReviewAuditPromptInput struct {
+	ReviewID        string
+	AuditID         string
+	NodeKey         string
+	Phase           string
+	FindingID       *int64
+	MessageID       *int64
+	PromptMD        string
+	InjectedContext []InjectedContextItem
+}
+
 // ReviewAuditRunPrompt carries the read-only prompt and injected krakozhia context snapshot recorded for one reviewer run.
 type ReviewAuditRunPrompt struct {
 	Reviewer        string                `json:"reviewer"`
@@ -613,6 +647,22 @@ func (s *Store) UpdateReviewAuditRunStatus(ctx context.Context, in *UpdateReview
 	}
 	if err != nil {
 		return ReviewAuditRun{}, err
+	}
+
+	if promptMD != "" || len(injectedJSON) > 0 {
+		historyJSON := injectedJSON
+		if len(historyJSON) == 0 {
+			historyJSON = []byte("[]")
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO review_audit_prompt_history (audit_id, node_key, attempt, phase, prompt_md, injected_context_json)
+			SELECT $1, $2, COALESCE(MAX(attempt), 0) + 1, $3, $4, $5::jsonb
+			FROM review_audit_prompt_history
+			WHERE audit_id = $1 AND node_key = $2 AND phase = $3`,
+			auditID, reviewer, ReviewAuditPromptPhasePass1, promptMD, historyJSON,
+		); err != nil {
+			return ReviewAuditRun{}, err
+		}
 	}
 
 	if cleanStatus == AuditRunStatusRunning && auditStatus == AuditStatusQueued {
@@ -1625,6 +1675,123 @@ func scanReviewAudit(row pgx.Row) (ReviewAudit, error) {
 		&a.TriageSummaryMD, &a.ErrorMessage, &a.CreatedAt, &a.UpdatedAt,
 	)
 	return a, err
+}
+
+// RecordReviewAuditPrompt appends one immutable prompt history entry for an audit node.
+func (s *Store) RecordReviewAuditPrompt(ctx context.Context, in *RecordReviewAuditPromptInput) (ReviewAuditPromptHistoryEntry, error) {
+	if in == nil {
+		return ReviewAuditPromptHistoryEntry{}, fmt.Errorf("%w: prompt input is required", ErrInvalidInput)
+	}
+	reviewID := strings.TrimSpace(in.ReviewID)
+	auditID := strings.TrimSpace(in.AuditID)
+	nodeKey := strings.TrimSpace(in.NodeKey)
+	phase := strings.TrimSpace(in.Phase)
+	promptMD := strings.TrimSpace(in.PromptMD)
+	if reviewID == "" || auditID == "" || nodeKey == "" || promptMD == "" {
+		return ReviewAuditPromptHistoryEntry{}, fmt.Errorf("%w: review_id, audit_id, node_key, and prompt_md are required", ErrInvalidInput)
+	}
+	switch phase {
+	case ReviewAuditPromptPhasePass1, ReviewAuditPromptPhaseFollowup, ReviewAuditPromptPhasePlanner, ReviewAuditPromptPhaseSynthesizer:
+	default:
+		return ReviewAuditPromptHistoryEntry{}, fmt.Errorf("%w: invalid prompt phase %q", ErrInvalidInput, in.Phase)
+	}
+	injectedJSON := []byte("[]")
+	var err error
+	if len(in.InjectedContext) > 0 {
+		injectedJSON, err = json.Marshal(in.InjectedContext)
+		if err != nil {
+			return ReviewAuditPromptHistoryEntry{}, fmt.Errorf("marshal injected context: %w", err)
+		}
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReviewAuditPromptHistoryEntry{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM review_audits WHERE id = $1 AND review_id = $2 FOR UPDATE)`,
+		auditID, reviewID).Scan(&exists); err != nil {
+		return ReviewAuditPromptHistoryEntry{}, err
+	}
+	if !exists {
+		return ReviewAuditPromptHistoryEntry{}, ErrNotFound
+	}
+
+	var entry ReviewAuditPromptHistoryEntry
+	var rawInjected []byte
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO review_audit_prompt_history (audit_id, node_key, attempt, phase, finding_id, message_id, prompt_md, injected_context_json)
+		SELECT $1, $2, COALESCE(MAX(attempt), 0) + 1, $3, $4, $5, $6, $7::jsonb
+		FROM review_audit_prompt_history
+		WHERE audit_id = $1 AND node_key = $2 AND phase = $3
+		RETURNING id, audit_id, node_key, attempt, phase, finding_id, message_id, prompt_md, injected_context_json, created_at`,
+		auditID, nodeKey, phase, in.FindingID, in.MessageID, promptMD, injectedJSON,
+	).Scan(
+		&entry.ID, &entry.AuditID, &entry.NodeKey, &entry.Attempt, &entry.Phase,
+		&entry.FindingID, &entry.MessageID, &entry.PromptMD, &rawInjected, &entry.CreatedAt,
+	); err != nil {
+		return ReviewAuditPromptHistoryEntry{}, err
+	}
+	entry.InjectedContext = []InjectedContextItem{}
+	if len(rawInjected) > 0 {
+		if err := json.Unmarshal(rawInjected, &entry.InjectedContext); err != nil {
+			return ReviewAuditPromptHistoryEntry{}, fmt.Errorf("unmarshal injected_context_json: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReviewAuditPromptHistoryEntry{}, err
+	}
+	return entry, nil
+}
+
+// ListReviewAuditPromptHistory returns all immutable prompt attempts recorded for an audit ordered by creation.
+func (s *Store) ListReviewAuditPromptHistory(ctx context.Context, reviewID, auditID string) ([]ReviewAuditPromptHistoryEntry, error) {
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	if cleanReview == "" || cleanAudit == "" {
+		return nil, fmt.Errorf("%w: review_id and audit_id are required", ErrInvalidInput)
+	}
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM review_audits WHERE id = $1 AND review_id = $2)`,
+		cleanAudit, cleanReview).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, ErrNotFound
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, audit_id, node_key, attempt, phase, finding_id, message_id, prompt_md, injected_context_json, created_at
+		FROM review_audit_prompt_history
+		WHERE audit_id = $1
+		ORDER BY id ASC`, cleanAudit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []ReviewAuditPromptHistoryEntry{}
+	for rows.Next() {
+		var e ReviewAuditPromptHistoryEntry
+		var rawInjected []byte
+		if err := rows.Scan(
+			&e.ID, &e.AuditID, &e.NodeKey, &e.Attempt, &e.Phase,
+			&e.FindingID, &e.MessageID, &e.PromptMD, &rawInjected, &e.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		e.InjectedContext = []InjectedContextItem{}
+		if len(rawInjected) > 0 {
+			if err := json.Unmarshal(rawInjected, &e.InjectedContext); err != nil {
+				return nil, fmt.Errorf("unmarshal injected_context_json for %s: %w", e.NodeKey, err)
+			}
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // ListReviewAuditRunPrompts returns the stored prompt and injected context snapshots for every reviewer run of an audit.
