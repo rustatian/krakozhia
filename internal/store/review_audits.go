@@ -767,6 +767,9 @@ func (s *Store) CompleteReviewAuditRun(ctx context.Context, in *CompleteReviewAu
 	}
 	fileByPath := make(map[string]*ReviewFile, len(files))
 	for i := range files {
+		if norm, nErr := normalizeReviewPath(files[i].Path); nErr == nil {
+			fileByPath[norm] = &files[i]
+		}
 		fileByPath[files[i].Path] = &files[i]
 	}
 
@@ -798,20 +801,21 @@ func (s *Store) CompleteReviewAuditRun(ctx context.Context, in *CompleteReviewAu
 			return ReviewAuditDetail{}, err
 		}
 
+		rawVerified := verifyRawFindingAnchor(f, fileByPath)
 		anchor := anchorFindingLocation(f, fileByPath)
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO review_findings (
 				audit_id, review_id, revision, reviewer, node_key, severity, likelihood, category,
 				file_path, side, start_line, end_line, code_snippet,
-				title, body_md, trigger_md, suggested_fix_md, references_json, found_by_nodes
+				title, body_md, trigger_md, suggested_fix_md, references_json, found_by_nodes, anchor_verified
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19)`,
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19, $20)`,
 			auditID, reviewID, revision, reviewer, nodeKey,
 			normalizeFindingSeverity(f.Severity),
 			normalizeFindingLikelihood(f.Likelihood),
 			normalizeFindingCategory(f.Category),
 			anchor.filePath, anchor.side, anchor.startLine, anchor.endLine, anchor.snippet,
-			title, body, trigger, fix, refsJSON, []string{nodeKey}); err != nil {
+			title, body, trigger, fix, refsJSON, []string{nodeKey}, rawVerified); err != nil {
 			return ReviewAuditDetail{}, err
 		}
 		rawCount++
@@ -849,11 +853,6 @@ func (s *Store) CompleteReviewAuditRun(ctx context.Context, in *CompleteReviewAu
 		return ReviewAuditDetail{}, err
 	}
 	return detail, nil
-}
-
-// FailReviewAuditRun marks one reviewer or graph node run failed without aborting sibling runs.
-func (s *Store) FailReviewAuditRun(ctx context.Context, reviewID, auditID, reviewer, sessionID, errMsg string) (ReviewAuditDetail, error) {
-	return s.FailReviewAuditNode(ctx, reviewID, auditID, "", reviewer, sessionID, errMsg)
 }
 
 // FailReviewAuditNode marks one graph node failed keyed by nodeKey (falling back to reviewer).
@@ -1031,7 +1030,7 @@ func (s *Store) FinalizeReviewAuditPassWithFailures(ctx context.Context, in *Fin
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
-	var completedCount, failedCount int
+	var completedCount, failedCount, activeCount int
 	for i := range runs {
 		if !isReviewExecutionNodeKind(runs[i].NodeKind) {
 			continue
@@ -1041,6 +1040,8 @@ func (s *Store) FinalizeReviewAuditPassWithFailures(ctx context.Context, in *Fin
 			completedCount++
 		case AuditRunStatusFailed:
 			failedCount++
+		case AuditRunStatusQueued, AuditRunStatusRunning:
+			activeCount++
 		}
 	}
 
@@ -1052,6 +1053,8 @@ func (s *Store) FinalizeReviewAuditPassWithFailures(ctx context.Context, in *Fin
 	nextStatus := AuditStatusAwaitingTriage
 	var errMsg, triageSummary string
 	switch {
+	case activeCount > 0:
+		nextStatus = AuditStatusReviewing
 	case completedCount == 0:
 		nextStatus = AuditStatusFailed
 		errMsg = "all reviewers failed"
@@ -1089,11 +1092,6 @@ type ResetReviewAuditRunResult struct {
 	Detail              ReviewAuditDetail
 	PreviousAuditStatus string
 	PreviousRunError    string
-}
-
-// ResetReviewAuditRunForRetry re-queues a failed reviewer or graph node run on an existing audit.
-func (s *Store) ResetReviewAuditRunForRetry(ctx context.Context, reviewID, auditID, reviewer string) (ResetReviewAuditRunResult, error) {
-	return s.ResetReviewAuditNodeForRetry(ctx, reviewID, auditID, "", reviewer)
 }
 
 // ResetReviewAuditNodeForRetry re-queues a failed node run keyed by nodeKey (falling back to reviewer).
@@ -1169,11 +1167,6 @@ func (s *Store) ResetReviewAuditNodeForRetry(ctx context.Context, reviewID, audi
 		PreviousAuditStatus: auditStatus,
 		PreviousRunError:    runError,
 	}, nil
-}
-
-// RevertReviewAuditRunRetry restores run and audit status when dispatching a retry Update to Temporal fails.
-func (s *Store) RevertReviewAuditRunRetry(ctx context.Context, reviewID, auditID, reviewer, prevAuditStatus, prevRunError string) error {
-	return s.RevertReviewAuditNodeRetry(ctx, reviewID, auditID, "", reviewer, prevAuditStatus, prevRunError)
 }
 
 // RevertReviewAuditNodeRetry restores a failed node run keyed by nodeKey (falling back to reviewer).
@@ -1420,7 +1413,9 @@ func (s *Store) GetLatestAuditedRevisionBefore(ctx context.Context, reviewID str
 		      a.status IN ($3, $4, $5, $6, $7)
 		      OR EXISTS (
 		          SELECT 1 FROM review_audit_runs r
-		          WHERE r.audit_id = a.id AND r.status = $8
+		          WHERE r.audit_id = a.id
+		            AND r.status = $8
+		            AND r.node_kind IN ('reviewer', 'specialist')
 		      )
 		  )`,
 		cleanReview, beforeRevision,
@@ -1504,6 +1499,41 @@ type findingAnchor struct {
 	startLine int
 	endLine   int
 	snippet   string
+}
+
+func verifyRawFindingAnchor(in *ReviewFindingInput, fileByPath map[string]*ReviewFile) bool {
+	rawPath := strings.TrimSpace(in.FilePath)
+	rawSide := strings.ToLower(strings.TrimSpace(in.Side))
+	switch rawSide {
+	case "", SideAfter, SideBefore, SideGeneral:
+	default:
+		return false
+	}
+	if rawPath == "" {
+		return rawSide == "" || rawSide == SideGeneral
+	}
+	cleanPath, err := normalizeReviewPath(rawPath)
+	if err != nil {
+		return false
+	}
+	f, ok := fileByPath[cleanPath]
+	if !ok || f.OmittedReason != "" {
+		return false
+	}
+	if rawSide == SideGeneral {
+		return true
+	}
+	content := f.AfterContent
+	if rawSide == SideBefore {
+		content = f.BeforeContent
+	}
+	maxLines := CountLines(content)
+	if maxLines == 0 {
+		return false
+	}
+	startLine := in.StartLine
+	endLine := cmp.Or(in.EndLine, startLine)
+	return startLine >= 1 && endLine >= startLine && endLine <= maxLines
 }
 
 func anchorFindingLocation(in *ReviewFindingInput, fileByPath map[string]*ReviewFile) findingAnchor {

@@ -805,7 +805,7 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		t.Fatalf("CompareFile err=%v resp=%+v", err, comparedFile)
 	}
 
-	bundle, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 2, 1, "")
+	bundle, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 2, 1, "", false)
 	if err != nil {
 		t.Fatalf("GetAuditContext: %v", err)
 	}
@@ -1218,7 +1218,7 @@ func TestServerReviewAuditGraphEndToEnd(t *testing.T) {
 	}
 
 	// Verify skillNames filtering on GetAuditContext.
-	filteredCtx, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 1, 0, "", "skill-beta")
+	filteredCtx, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 1, 0, "", true, "skill-beta")
 	if err != nil {
 		t.Fatalf("GetAuditContext(skillNames): %v", err)
 	}

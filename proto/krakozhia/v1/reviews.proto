@@ -506,6 +506,7 @@ message GetReviewAuditContextRequest {
   int32 base_revision = 3;
   string lens = 4;
   repeated string skill_names = 5;
+  bool filter_skills = 6;
 }
 
 message GetReviewAuditContextResponse {
@@ -678,6 +679,7 @@ message RetryReviewAuditRunResponse {
 message FailedReviewerRun {
   string reviewer = 1;
   string error = 2;
+  string node_key = 3;
 }
 
 message FinalizeReviewAuditRequest {

@@ -440,7 +440,7 @@ func (s *Service) buildReviewDetailResponse(reviewID string, detail store.Review
 }
 
 // GetAuditContext bundles review snapshots, instructions, learnings, and prior triage for audit workers.
-func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string, skillNames ...string) (api.ReviewAuditContextResponse, error) {
+func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string, filterSkills bool, skillNames ...string) (api.ReviewAuditContextResponse, error) {
 	if s.store == nil {
 		return api.ReviewAuditContextResponse{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
@@ -530,22 +530,20 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 	if err != nil {
 		return api.ReviewAuditContextResponse{}, err
 	}
-	if len(skillNames) > 0 {
+	if filterSkills || len(skillNames) > 0 {
 		allowed := make(map[string]struct{}, len(skillNames))
 		for _, name := range skillNames {
 			if clean := strings.TrimSpace(name); clean != "" {
 				allowed[clean] = struct{}{}
 			}
 		}
-		if len(allowed) > 0 {
-			filtered := make([]store.ReviewSkill, 0, len(allowed))
-			for i := range skills {
-				if _, ok := allowed[skills[i].Name]; ok {
-					filtered = append(filtered, skills[i])
-				}
+		filtered := make([]store.ReviewSkill, 0, len(allowed))
+		for i := range skills {
+			if _, ok := allowed[skills[i].Name]; ok {
+				filtered = append(filtered, skills[i])
 			}
-			skills = filtered
 		}
+		skills = filtered
 	}
 	if skills != nil {
 		resp.ReviewSkills = skills

@@ -305,7 +305,7 @@ func (s *reviewServer) GetReviewAuditContext(ctx context.Context, req *pb.GetRev
 		return nil, status.Error(codes.InvalidArgument, "revision and base_revision must be non-negative")
 	}
 	svc := s.srv.Reviews()
-	res, err := svc.GetAuditContext(ctx, req.GetReviewId(), int(req.GetRevision()), int(req.GetBaseRevision()), req.GetLens(), req.GetSkillNames()...)
+	res, err := svc.GetAuditContext(ctx, req.GetReviewId(), int(req.GetRevision()), int(req.GetBaseRevision()), req.GetLens(), req.GetFilterSkills(), req.GetSkillNames()...)
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -546,6 +546,7 @@ func (s *reviewServer) FinalizeReviewAudit(ctx context.Context, req *pb.Finalize
 		}
 		failed = append(failed, store.FailedReviewerRun{
 			Reviewer: fr.GetReviewer(),
+			NodeKey:  fr.GetNodeKey(),
 			Error:    fr.GetError(),
 		})
 	}

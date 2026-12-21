@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -528,20 +529,20 @@ func TestStoreReviewAuditDeltaRetryAndCompleteOnApprove(t *testing.T) {
 	if deltaDetail.Audit.Status != store.AuditStatusAwaitingHuman {
 		t.Fatalf("partial failure with 0 findings status = %q, want awaiting_human", deltaDetail.Audit.Status)
 	}
-	resetRes, err := s.ResetReviewAuditRunForRetry(ctx, rev.ID, delta.Detail.Audit.ID, store.ReviewerCodex)
+	resetRes, err := s.ResetReviewAuditNodeForRetry(ctx, rev.ID, delta.Detail.Audit.ID, "", store.ReviewerCodex)
 	if err != nil || resetRes.Detail.Audit.Status != store.AuditStatusReviewing || resetRes.PreviousAuditStatus != store.AuditStatusAwaitingHuman {
-		t.Fatalf("ResetReviewAuditRunForRetry = %+v err=%v", resetRes, err)
+		t.Fatalf("ResetReviewAuditNodeForRetry = %+v err=%v", resetRes, err)
 	}
-	if err := s.RevertReviewAuditRunRetry(ctx, rev.ID, delta.Detail.Audit.ID, store.ReviewerCodex, resetRes.PreviousAuditStatus, resetRes.PreviousRunError); err != nil {
-		t.Fatalf("RevertReviewAuditRunRetry: %v", err)
+	if err := s.RevertReviewAuditNodeRetry(ctx, rev.ID, delta.Detail.Audit.ID, "", store.ReviewerCodex, resetRes.PreviousAuditStatus, resetRes.PreviousRunError); err != nil {
+		t.Fatalf("RevertReviewAuditNodeRetry: %v", err)
 	}
 	reverted, err := s.GetReviewAudit(ctx, rev.ID, delta.Detail.Audit.ID)
 	if err != nil || reverted.Audit.Status != store.AuditStatusAwaitingHuman {
-		t.Fatalf("after RevertReviewAuditRunRetry status = %q err=%v, want awaiting_human", reverted.Audit.Status, err)
+		t.Fatalf("after RevertReviewAuditNodeRetry status = %q err=%v, want awaiting_human", reverted.Audit.Status, err)
 	}
-	resetRes, err = s.ResetReviewAuditRunForRetry(ctx, rev.ID, delta.Detail.Audit.ID, store.ReviewerCodex)
+	resetRes, err = s.ResetReviewAuditNodeForRetry(ctx, rev.ID, delta.Detail.Audit.ID, "", store.ReviewerCodex)
 	if err != nil || resetRes.Detail.Audit.Status != store.AuditStatusReviewing {
-		t.Fatalf("second ResetReviewAuditRunForRetry = %+v err=%v", resetRes.Detail.Audit, err)
+		t.Fatalf("second ResetReviewAuditNodeForRetry = %+v err=%v", resetRes.Detail.Audit, err)
 	}
 	completed, err := s.CompleteActiveReviewAudits(ctx, rev.ID)
 	if err != nil || len(completed) != 1 || completed[0].Status != store.AuditStatusCompleted {
@@ -1816,5 +1817,349 @@ func TestStoreReviewAuditGraphLifecycle(t *testing.T) {
 	}
 	if ch.NodeKey != "agy:correctness-security" || ch.Model != "gemini-helium-high" || ch.ReasoningEffort != "high" || ch.SessionID != "agy-sec-1" {
 		t.Fatalf("unexpected specialist challenge metadata: %+v", ch)
+	}
+}
+
+func TestRecordReviewFindingReplyUpdatesOnlyFindingNodeKey(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Node reply session isolation",
+		Branch:  "feat/reply-node",
+		BaseRef: "main",
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.CreateReviewRevision(ctx, &store.CreateReviewRevisionInput{
+		ReviewID: rev.ID,
+		Files:    []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc main() {}\n"}},
+	}); err != nil {
+		t.Fatalf("CreateReviewRevision: %v", err)
+	}
+	if _, err := s.PromoteReviewRevision(ctx, rev.ID, 1, "sum", nil, nil, nil, nil); err != nil {
+		t.Fatalf("PromoteReviewRevision: %v", err)
+	}
+	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID: rev.ID,
+		Revision: 1,
+		Mode:     store.AuditModeFull,
+		InitialRuns: []store.AuditGraphRunSeed{
+			{NodeKey: "agy:correctness-security", Reviewer: store.ReviewerAgy, NodeKind: store.AuditNodeKindSpecialist, Status: store.AuditRunStatusQueued},
+			{NodeKey: "agy:standards-simplification", Reviewer: store.ReviewerAgy, NodeKind: store.AuditNodeKindSpecialist, Status: store.AuditRunStatusQueued},
+			{NodeKey: "synthesizer", Reviewer: store.ReviewerAgy, NodeKind: store.AuditNodeKindSynthesizer, Status: store.AuditRunStatusCompleted},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit: %v", err)
+	}
+	auditID := created.Detail.Audit.ID
+	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		NodeKey:   "agy:correctness-security",
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "sec-s1",
+		SummaryMD: "done",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityHigh, FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, Title: "Bug", BodyMD: "Details"},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteReviewAuditRun(sec): %v", err)
+	}
+	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		NodeKey:   "agy:standards-simplification",
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "std-s1",
+		SummaryMD: "clean",
+	}); err != nil {
+		t.Fatalf("CompleteReviewAuditRun(std): %v", err)
+	}
+	detail, err := s.FinalizeReviewAuditPass(ctx, rev.ID, auditID)
+	if err != nil {
+		t.Fatalf("FinalizeReviewAuditPass: %v", err)
+	}
+	findingID := detail.Findings[0].ID
+	ch, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID: rev.ID, AuditID: auditID, FindingID: findingID, Author: store.FindingMessageAuthorHuman, BodyMD: "Check again?",
+	})
+	if err != nil {
+		t.Fatalf("ChallengeReviewFinding: %v", err)
+	}
+	after, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID: rev.ID, AuditID: auditID, FindingID: findingID, ReplyToMessageID: ch.Message.ID,
+		Reviewer: store.ReviewerAgy, SessionID: "sec-s2", Stance: store.FindingStanceMaintained, BodyMD: "Still valid.",
+	})
+	if err != nil {
+		t.Fatalf("RecordReviewFindingReply: %v", err)
+	}
+	sessByNode := make(map[string]string, len(after.Runs))
+	for _, r := range after.Runs {
+		sessByNode[r.NodeKey] = r.SessionID
+	}
+	if sessByNode["agy:correctness-security"] != "sec-s2" || sessByNode["agy:standards-simplification"] != "std-s1" || sessByNode["synthesizer"] != "" {
+		t.Fatalf("sibling agy sessions overwritten: %+v", sessByNode)
+	}
+}
+
+func TestApplyReviewAuditSynthesisResynthesisFailureAndAgreement(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{Project: "krakozhia", Title: "Synthesis integrity", Branch: "feat/synth", BaseRef: "main"})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.CreateReviewRevision(ctx, &store.CreateReviewRevisionInput{
+		ReviewID: rev.ID,
+		Files:    []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc main() {}\n"}},
+	}); err != nil {
+		t.Fatalf("CreateReviewRevision: %v", err)
+	}
+	if _, err := s.PromoteReviewRevision(ctx, rev.ID, 1, "sum", nil, nil, nil, nil); err != nil {
+		t.Fatalf("PromoteReviewRevision: %v", err)
+	}
+	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID: rev.ID,
+		Revision: 1,
+		Mode:     store.AuditModeFull,
+		InitialRuns: []store.AuditGraphRunSeed{
+			{NodeKey: "codex:full", Reviewer: store.ReviewerCodex, NodeKind: store.AuditNodeKindReviewer, Status: store.AuditRunStatusQueued},
+			{NodeKey: "agy:correctness-security", Reviewer: store.ReviewerAgy, NodeKind: store.AuditNodeKindSpecialist, Status: store.AuditRunStatusQueued},
+			{NodeKey: "synthesizer", Reviewer: store.ReviewerAgy, NodeKind: store.AuditNodeKindSynthesizer, Status: store.AuditRunStatusQueued},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit: %v", err)
+	}
+	auditID := created.Detail.Audit.ID
+	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID: rev.ID, AuditID: auditID, NodeKey: "codex:full", Reviewer: store.ReviewerCodex, SummaryMD: "done",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityHigh, FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, Title: "Issue A", BodyMD: "A"},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteReviewAuditRun(codex): %v", err)
+	}
+	d1, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID: rev.ID, AuditID: auditID, NodeKey: "agy:correctness-security", Reviewer: store.ReviewerAgy, SummaryMD: "done",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityHigh, FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, Title: "Issue B", BodyMD: "B"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompleteReviewAuditRun(agy): %v", err)
+	}
+	var idA, idB int64
+	for _, f := range d1.Findings {
+		if f.NodeKey == "codex:full" {
+			idA = f.ID
+		} else {
+			idB = f.ID
+		}
+	}
+
+	// Pass 1 synthesis assigns B -> A and passes bogus extra FoundByNodes entry that must be ignored.
+	res1, err := s.ApplyReviewAuditSynthesis(ctx, &store.ApplyReviewAuditSynthesisInput{
+		ReviewID: rev.ID, AuditID: auditID, NodeKey: "synthesizer", SessionID: "s1",
+		Clusters: []store.SynthesisClusterInput{
+			{CanonicalFindingID: idA, DuplicateIDs: []int64{idB}, FoundByNodes: []string{"agy:infra-ops"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyReviewAuditSynthesis(1): %v", err)
+	}
+	byID := map[int64]store.ReviewFinding{}
+	for _, f := range res1.Findings {
+		byID[f.ID] = f
+	}
+	if !slices.Equal(byID[idA].FoundByNodes, []string{"agy:correctness-security", "codex:full"}) {
+		t.Fatalf("found_by_nodes trusted model entry: %v", byID[idA].FoundByNodes)
+	}
+
+	// Failed synthesis must leave found_by_nodes and duplicate_of_id untouched.
+	resFail, err := s.ApplyReviewAuditSynthesis(ctx, &store.ApplyReviewAuditSynthesisInput{
+		ReviewID: rev.ID, AuditID: auditID, NodeKey: "synthesizer", FailedMessage: "synth timeout",
+	})
+	if err != nil {
+		t.Fatalf("ApplyReviewAuditSynthesis(fail): %v", err)
+	}
+	byID = map[int64]store.ReviewFinding{}
+	for _, f := range resFail.Findings {
+		byID[f.ID] = f
+	}
+	if byID[idB].DuplicateOfID == nil || *byID[idB].DuplicateOfID != idA {
+		t.Fatalf("failed synthesis wiped duplicate_of_id: %+v", byID[idB].DuplicateOfID)
+	}
+	if !slices.Equal(byID[idA].FoundByNodes, []string{"agy:correctness-security", "codex:full"}) {
+		t.Fatalf("failed synthesis wiped found_by_nodes: %v", byID[idA].FoundByNodes)
+	}
+
+	// Pass 2 synthesis reverses A -> B; old B -> A link must be cleared (no 2-cycle).
+	res2, err := s.ApplyReviewAuditSynthesis(ctx, &store.ApplyReviewAuditSynthesisInput{
+		ReviewID: rev.ID, AuditID: auditID, NodeKey: "synthesizer", SessionID: "s2",
+		Clusters: []store.SynthesisClusterInput{
+			{CanonicalFindingID: idB, DuplicateIDs: []int64{idA}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ApplyReviewAuditSynthesis(reverse): %v", err)
+	}
+	byID = map[int64]store.ReviewFinding{}
+	for _, f := range res2.Findings {
+		byID[f.ID] = f
+	}
+	if byID[idB].DuplicateOfID != nil {
+		t.Fatalf("stale duplicate_of_id left cycle on idB: %+v", byID[idB].DuplicateOfID)
+	}
+	if byID[idA].DuplicateOfID == nil || *byID[idA].DuplicateOfID != idB {
+		t.Fatalf("expected idA duplicate_of_id=%d, got %+v", idB, byID[idA].DuplicateOfID)
+	}
+
+	// Repeated canonical entries merge instead of overwriting; empty clusters clear prior duplicate link.
+	res3, err := s.ApplyReviewAuditSynthesis(ctx, &store.ApplyReviewAuditSynthesisInput{
+		ReviewID: rev.ID, AuditID: auditID, NodeKey: "synthesizer", SessionID: "s3",
+	})
+	if err != nil {
+		t.Fatalf("ApplyReviewAuditSynthesis(clear): %v", err)
+	}
+	for _, f := range res3.Findings {
+		if f.DuplicateOfID != nil {
+			t.Fatalf("expected duplicate_of_id cleared on disappearing cluster, got %+v", f)
+		}
+	}
+}
+
+func TestGetLatestAuditedRevisionBeforeIgnoresControlNodes(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{Project: "krakozhia", Title: "Gate base lookup", Branch: "feat/gate", BaseRef: "main"})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	for range 2 {
+		if _, err := s.CreateReviewRevision(ctx, &store.CreateReviewRevisionInput{
+			ReviewID: rev.ID,
+			Files:    []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+		}); err != nil {
+			t.Fatalf("CreateReviewRevision: %v", err)
+		}
+	}
+	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID: rev.ID,
+		Revision: 1,
+		Mode:     store.AuditModeFull,
+		InitialRuns: []store.AuditGraphRunSeed{
+			{NodeKey: "gate", Reviewer: store.ReviewerAgy, NodeKind: store.AuditNodeKindGate, Status: store.AuditRunStatusCompleted},
+			{NodeKey: "codex:full", Reviewer: store.ReviewerCodex, NodeKind: store.AuditNodeKindReviewer, Status: store.AuditRunStatusQueued},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit: %v", err)
+	}
+	if _, err := s.CancelReviewAudit(ctx, rev.ID, created.Detail.Audit.ID, "superseded"); err != nil {
+		t.Fatalf("CancelReviewAudit: %v", err)
+	}
+	baseRev, err := s.GetLatestAuditedRevisionBefore(ctx, rev.ID, 2)
+	if err != nil {
+		t.Fatalf("GetLatestAuditedRevisionBefore: %v", err)
+	}
+	if baseRev != 0 {
+		t.Fatalf("baseRev = %d, want 0 when only gate completed before cancellation", baseRev)
+	}
+}
+
+func TestCompleteReviewAuditRunRawAnchorVerification(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{Project: "krakozhia", Title: "Raw anchors", Branch: "feat/anchors", BaseRef: "main"})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.CreateReviewRevision(ctx, &store.CreateReviewRevisionInput{
+		ReviewID: rev.ID,
+		Files: []store.ReviewFileInput{
+			{Path: "added.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc a() {}\n"},
+			{Path: "omitted.go", ChangeType: store.FileChangeModified, OmittedReason: "too_large"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateReviewRevision: %v", err)
+	}
+	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID: rev.ID,
+		Revision: 1,
+		Mode:     store.AuditModeFull,
+		InitialRuns: []store.AuditGraphRunSeed{
+			{NodeKey: "codex:full", Reviewer: store.ReviewerCodex, NodeKind: store.AuditNodeKindReviewer, Status: store.AuditRunStatusRunning},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit: %v", err)
+	}
+	detail, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID: rev.ID, AuditID: created.Detail.Audit.ID, NodeKey: "codex:full", Reviewer: store.ReviewerCodex, SummaryMD: "done",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityHigh, FilePath: "added.go", Side: store.SideAfter, StartLine: 1, EndLine: 2, Title: "valid", BodyMD: "ok"},
+			{Severity: store.FindingSeverityHigh, FilePath: "added.go", Side: store.SideAfter, StartLine: 1, EndLine: 99, Title: "oob", BodyMD: "bad"},
+			{Severity: store.FindingSeverityHigh, FilePath: "added.go", Side: store.SideBefore, StartLine: 1, EndLine: 1, Title: "flipped_side", BodyMD: "bad"},
+			{Severity: store.FindingSeverityHigh, FilePath: "../escape.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, Title: "bad_path", BodyMD: "bad"},
+			{Severity: store.FindingSeverityHigh, FilePath: "omitted.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, Title: "omitted", BodyMD: "bad"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompleteReviewAuditRun: %v", err)
+	}
+	want := map[string]bool{
+		"valid":        true,
+		"oob":          false,
+		"flipped_side": false,
+		"bad_path":     false,
+		"omitted":      false,
+	}
+	for _, f := range detail.Findings {
+		if f.AnchorVerified == nil || *f.AnchorVerified != want[f.Title] {
+			t.Fatalf("finding %q anchor_verified=%v, want %v", f.Title, f.AnchorVerified, want[f.Title])
+		}
+	}
+}
+
+func TestFinalizeReviewAuditPassKeepsReviewingWhileExecutionNodeActive(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{Project: "krakozhia", Title: "Active retry guard", Branch: "feat/retry", BaseRef: "main"})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.CreateReviewRevision(ctx, &store.CreateReviewRevisionInput{
+		ReviewID: rev.ID,
+		Files:    []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+	}); err != nil {
+		t.Fatalf("CreateReviewRevision: %v", err)
+	}
+	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID: rev.ID,
+		Revision: 1,
+		Mode:     store.AuditModeFull,
+		InitialRuns: []store.AuditGraphRunSeed{
+			{NodeKey: "codex:full", Reviewer: store.ReviewerCodex, NodeKind: store.AuditNodeKindReviewer, Status: store.AuditRunStatusCompleted},
+			{NodeKey: "agy:correctness-security", Reviewer: store.ReviewerAgy, NodeKind: store.AuditNodeKindSpecialist, Status: store.AuditRunStatusRunning},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit: %v", err)
+	}
+	fin, err := s.FinalizeReviewAuditPass(ctx, rev.ID, created.Detail.Audit.ID)
+	if err != nil {
+		t.Fatalf("FinalizeReviewAuditPass: %v", err)
+	}
+	if fin.Audit.Status != store.AuditStatusReviewing {
+		t.Fatalf("status = %q, want reviewing while specialist is running", fin.Audit.Status)
 	}
 }

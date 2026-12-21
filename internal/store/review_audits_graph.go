@@ -3,7 +3,7 @@ package store
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"slices"
@@ -420,85 +420,190 @@ func (s *Store) ApplyReviewAuditSynthesis(ctx context.Context, in *ApplyReviewAu
 		return loadReviewAuditDetailTx(ctx, tx, cleanAudit)
 	}
 
+	if strings.TrimSpace(in.FailedMessage) != "" {
+		errMsg := sanitizeAuditError(in.FailedMessage)
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_audit_runs
+			SET status = $3,
+			    stage_message = 'Failed',
+			    session_id = CASE WHEN $4 <> '' THEN $4 ELSE session_id END,
+			    summary_md = CASE WHEN $5 <> '' THEN $5 ELSE summary_md END,
+			    error_message = $6,
+			    started_at = COALESCE(started_at, NOW()),
+			    finished_at = NOW(),
+			    updated_at = NOW()
+			WHERE audit_id = $1 AND node_key = $2`,
+			cleanAudit, cleanNode, AuditRunStatusFailed,
+			strings.TrimSpace(in.SessionID), strings.TrimSpace(normalizeEscapedNamespaces(in.SummaryMD)), errMsg); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		detail, err := loadReviewAuditDetailTx(ctx, tx, cleanAudit)
+		if err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		return detail, nil
+	}
+
 	findings, err := listReviewFindingsTx(ctx, tx, cleanAudit)
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
 	findingNode := make(map[int64]string, len(findings))
+	findingProtected := make(map[int64]bool, len(findings))
+	findingDecision := make(map[int64]string, len(findings))
+	sortedIDs := make([]int64, 0, len(findings))
 	for i := range findings {
-		nk := cmp.Or(findings[i].NodeKey, findings[i].Reviewer)
-		findingNode[findings[i].ID] = nk
+		f := &findings[i]
+		sortedIDs = append(sortedIDs, f.ID)
+		findingNode[f.ID] = cmp.Or(f.NodeKey, f.Reviewer)
+		findingDecision[f.ID] = f.HumanDecision
+		if f.HumanDecision != FindingHumanPending || f.TriageStatus == FindingTriageConfirmed || f.TriageStatus == FindingTriageDisputed {
+			findingProtected[f.ID] = true
+		}
+	}
+	slices.Sort(sortedIDs)
+
+	// Validate all cluster and dismissal IDs up front before mutating any row.
+	for _, cl := range in.Clusters {
+		if _, ok := findingNode[cl.CanonicalFindingID]; !ok {
+			return ReviewAuditDetail{}, fmt.Errorf("%w: canonical finding %d does not belong to audit %s", ErrInvalidInput, cl.CanonicalFindingID, cleanAudit)
+		}
+		for _, dupID := range cl.DuplicateIDs {
+			if _, ok := findingNode[dupID]; !ok {
+				return ReviewAuditDetail{}, fmt.Errorf("%w: duplicate finding %d does not belong to audit %s", ErrInvalidInput, dupID, cleanAudit)
+			}
+		}
+	}
+	for _, dis := range in.Dismissals {
+		if _, ok := findingNode[dis.FindingID]; !ok {
+			return ReviewAuditDetail{}, fmt.Errorf("%w: dismissed finding %d does not belong to audit %s", ErrInvalidInput, dis.FindingID, cleanAudit)
+		}
 	}
 
-	// Default found_by_nodes to each finding's originating node before applying synthesis clusters.
-	dupOf := make(map[int64]int64)
-	foundBy := make(map[int64][]string, len(findings))
-	for id, nk := range findingNode {
-		if nk != "" {
+	// Replace prior automatic duplicate links atomically while preserving manual triage and human decisions.
+	if _, err := tx.Exec(ctx, `
+		UPDATE review_findings
+		SET duplicate_of_id = NULL, updated_at = NOW()
+		WHERE audit_id = $1
+		  AND duplicate_of_id IS NOT NULL
+		  AND human_decision = 'pending'
+		  AND triage_status IN ('pending', 'dismissed')`, cleanAudit); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+
+	// Collect raw duplicate edges without clobbering earlier cluster assignments or protected findings.
+	rawDupOf := make(map[int64]int64)
+	clusterCanonicals := make(map[int64]struct{}, len(in.Clusters))
+	for _, cl := range in.Clusters {
+		clusterCanonicals[cl.CanonicalFindingID] = struct{}{}
+		for _, dupID := range cl.DuplicateIDs {
+			if dupID == cl.CanonicalFindingID || findingProtected[dupID] {
+				continue
+			}
+			if _, assigned := rawDupOf[dupID]; assigned {
+				continue
+			}
+			rawDupOf[dupID] = cl.CanonicalFindingID
+		}
+	}
+
+	// Flatten chains and break any cycle deterministically into a fresh map (never mutating while ranging).
+	dupOf := make(map[int64]int64, len(rawDupOf))
+	for _, id := range sortedIDs {
+		if _, isDup := rawDupOf[id]; !isDup {
+			continue
+		}
+		var chain []int64
+		seen := make(map[int64]int)
+		cur := id
+		root := id
+		for {
+			if idx, hit := seen[cur]; hit {
+				// Cycle detected: elect the smallest finding ID in the cycle as the canonical root.
+				cycleRoot := cur
+				for _, cid := range chain[idx:] {
+					if cid < cycleRoot {
+						cycleRoot = cid
+					}
+				}
+				root = cycleRoot
+				break
+			}
+			seen[cur] = len(chain)
+			chain = append(chain, cur)
+			next, ok := rawDupOf[cur]
+			if !ok {
+				root = cur
+				break
+			}
+			cur = next
+		}
+		if id != root && !findingProtected[id] {
+			dupOf[id] = root
+		}
+	}
+
+	// Derive found_by_nodes strictly from stored canonical and accepted duplicate finding nodes.
+	foundBy := make(map[int64][]string, len(sortedIDs))
+	for _, id := range sortedIDs {
+		if nk := findingNode[id]; nk != "" {
 			foundBy[id] = []string{nk}
 		} else {
 			foundBy[id] = []string{}
 		}
 	}
-
-	for _, cl := range in.Clusters {
-		if _, ok := findingNode[cl.CanonicalFindingID]; !ok {
-			return ReviewAuditDetail{}, fmt.Errorf("%w: canonical finding %d does not belong to audit %s", ErrInvalidInput, cl.CanonicalFindingID, cleanAudit)
+	canonRoots := make(map[int64]struct{}, len(clusterCanonicals))
+	for canonID := range clusterCanonicals {
+		if _, isDup := dupOf[canonID]; !isDup {
+			canonRoots[canonID] = struct{}{}
 		}
-		if _, isDup := dupOf[cl.CanonicalFindingID]; isDup {
+	}
+	for _, dupID := range sortedIDs {
+		canonID, isDup := dupOf[dupID]
+		if !isDup {
 			continue
 		}
-		var nodes []string
-		if canonNode := findingNode[cl.CanonicalFindingID]; canonNode != "" {
-			nodes = append(nodes, canonNode)
+		canonRoots[canonID] = struct{}{}
+		if dupNode := findingNode[dupID]; dupNode != "" {
+			foundBy[canonID] = append(foundBy[canonID], dupNode)
 		}
-		for _, dupID := range cl.DuplicateIDs {
-			if dupID == cl.CanonicalFindingID {
-				continue
-			}
-			dupNode, ok := findingNode[dupID]
-			if !ok {
-				return ReviewAuditDetail{}, fmt.Errorf("%w: duplicate finding %d does not belong to audit %s", ErrInvalidInput, dupID, cleanAudit)
-			}
-			dupOf[dupID] = cl.CanonicalFindingID
-			if dupNode != "" {
-				nodes = append(nodes, dupNode)
-			}
-		}
-		for _, rawNode := range cl.FoundByNodes {
-			if norm, nErr := NormalizeAuditNodeKey(rawNode); nErr == nil {
-				nodes = append(nodes, norm)
-			}
-		}
-		slices.Sort(nodes)
-		foundBy[cl.CanonicalFindingID] = slices.Compact(nodes)
 	}
-
-	// Break any accidental canonical -> duplicate chain (keep canonical roots non-duplicate).
-	for dupID, canonID := range dupOf {
-		if _, canonIsDup := dupOf[canonID]; canonIsDup {
-			delete(dupOf, dupID)
+	for _, id := range sortedIDs {
+		nodes := foundBy[id]
+		if len(nodes) > 1 {
+			slices.Sort(nodes)
+			foundBy[id] = slices.Compact(nodes)
 		}
 	}
 
-	for id, nodes := range foundBy {
+	for _, id := range sortedIDs {
 		if _, err := tx.Exec(ctx, `
 			UPDATE review_findings SET found_by_nodes = $3, updated_at = NOW()
-			WHERE id = $1 AND audit_id = $2`, id, cleanAudit, nodes); err != nil {
+			WHERE id = $1 AND audit_id = $2`, id, cleanAudit, foundBy[id]); err != nil {
 			return ReviewAuditDetail{}, err
 		}
 	}
-	for dupID, canonID := range dupOf {
+	for _, dupID := range sortedIDs {
+		canonID, isDup := dupOf[dupID]
+		if !isDup {
+			continue
+		}
 		if _, err := tx.Exec(ctx, `
 			UPDATE review_findings SET duplicate_of_id = $3, updated_at = NOW()
-			WHERE id = $1 AND audit_id = $2`, dupID, cleanAudit, canonID); err != nil {
+			WHERE id = $1 AND audit_id = $2 AND human_decision = 'pending'`, dupID, cleanAudit, canonID); err != nil {
 			return ReviewAuditDetail{}, err
 		}
 	}
 
 	for _, dis := range in.Dismissals {
-		if _, ok := findingNode[dis.FindingID]; !ok {
-			return ReviewAuditDetail{}, fmt.Errorf("%w: dismissed finding %d does not belong to audit %s", ErrInvalidInput, dis.FindingID, cleanAudit)
+		if _, isCanon := canonRoots[dis.FindingID]; isCanon {
+			continue
+		}
+		if findingDecision[dis.FindingID] != FindingHumanPending {
+			continue
 		}
 		reason := sanitizeAuditError(cmp.Or(strings.TrimSpace(dis.Reason), "auto-dismissed during synthesis"))
 		if _, err := tx.Exec(ctx, `
@@ -512,27 +617,19 @@ func (s *Store) ApplyReviewAuditSynthesis(ctx context.Context, in *ApplyReviewAu
 		}
 	}
 
-	runStatus := AuditRunStatusCompleted
-	stage := "Completed"
-	errMsg := ""
-	if strings.TrimSpace(in.FailedMessage) != "" {
-		runStatus = AuditRunStatusFailed
-		stage = "Failed"
-		errMsg = sanitizeAuditError(in.FailedMessage)
-	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE review_audit_runs
 		SET status = $3,
-		    stage_message = $4,
-		    session_id = CASE WHEN $5 <> '' THEN $5 ELSE session_id END,
-		    summary_md = CASE WHEN $6 <> '' THEN $6 ELSE summary_md END,
-		    error_message = $7,
+		    stage_message = 'Completed',
+		    session_id = CASE WHEN $4 <> '' THEN $4 ELSE session_id END,
+		    summary_md = CASE WHEN $5 <> '' THEN $5 ELSE summary_md END,
+		    error_message = '',
 		    started_at = COALESCE(started_at, NOW()),
 		    finished_at = NOW(),
 		    updated_at = NOW()
 		WHERE audit_id = $1 AND node_key = $2`,
-		cleanAudit, cleanNode, runStatus, stage,
-		strings.TrimSpace(in.SessionID), strings.TrimSpace(normalizeEscapedNamespaces(in.SummaryMD)), errMsg); err != nil {
+		cleanAudit, cleanNode, AuditRunStatusCompleted,
+		strings.TrimSpace(in.SessionID), strings.TrimSpace(normalizeEscapedNamespaces(in.SummaryMD))); err != nil {
 		return ReviewAuditDetail{}, err
 	}
 

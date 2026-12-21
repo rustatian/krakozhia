@@ -19,6 +19,7 @@ UPDATE review_audit_runs SET label = reviewer WHERE label = '';
 
 ALTER TABLE review_audit_runs
     DROP CONSTRAINT IF EXISTS review_audit_runs_audit_id_reviewer_key,
+    DROP CONSTRAINT IF EXISTS review_audit_runs_audit_id_node_key_key,
     DROP CONSTRAINT IF EXISTS review_audit_runs_status_check,
     DROP CONSTRAINT IF EXISTS review_audit_runs_node_key_check,
     DROP CONSTRAINT IF EXISTS review_audit_runs_node_kind_check,

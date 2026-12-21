@@ -16,7 +16,7 @@ func invalidArgError(msg string) error {
 }
 
 // GetReviewAuditContext fetches snapshots, instructions, learnings, and prior triage context for auditing.
-func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string, skillNames ...string) (api.ReviewAuditContextResponse, error) {
+func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string, filterSkills bool, skillNames ...string) (api.ReviewAuditContextResponse, error) {
 	cleanID := strings.TrimSpace(reviewID)
 	if cleanID == "" {
 		return api.ReviewAuditContextResponse{}, invalidArgError("review id is required")
@@ -30,6 +30,7 @@ func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, rev
 		BaseRevision: clampInt32(baseRevision),
 		Lens:         strings.TrimSpace(lens),
 		SkillNames:   skillNames,
+		FilterSkills: filterSkills,
 	})
 	if err != nil {
 		return api.ReviewAuditContextResponse{}, wrapGRPCError(callCtx, err)
@@ -367,6 +368,7 @@ func (c *Client) FinalizeReviewAudit(ctx context.Context, reviewID, auditID stri
 		fr := &req.FailedReviewers[i]
 		failed = append(failed, &pb.FailedReviewerRun{
 			Reviewer: fr.Reviewer,
+			NodeKey:  fr.NodeKey,
 			Error:    fr.Error,
 		})
 	}

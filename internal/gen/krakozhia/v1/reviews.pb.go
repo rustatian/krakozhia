@@ -4228,6 +4228,7 @@ type GetReviewAuditContextRequest struct {
 	BaseRevision  int32                  `protobuf:"varint,3,opt,name=base_revision,json=baseRevision,proto3" json:"base_revision,omitempty"`
 	Lens          string                 `protobuf:"bytes,4,opt,name=lens,proto3" json:"lens,omitempty"`
 	SkillNames    []string               `protobuf:"bytes,5,rep,name=skill_names,json=skillNames,proto3" json:"skill_names,omitempty"`
+	FilterSkills  bool                   `protobuf:"varint,6,opt,name=filter_skills,json=filterSkills,proto3" json:"filter_skills,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4295,6 +4296,13 @@ func (x *GetReviewAuditContextRequest) GetSkillNames() []string {
 		return x.SkillNames
 	}
 	return nil
+}
+
+func (x *GetReviewAuditContextRequest) GetFilterSkills() bool {
+	if x != nil {
+		return x.FilterSkills
+	}
+	return false
 }
 
 type GetReviewAuditContextResponse struct {
@@ -5849,6 +5857,7 @@ type FailedReviewerRun struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Reviewer      string                 `protobuf:"bytes,1,opt,name=reviewer,proto3" json:"reviewer,omitempty"`
 	Error         string                 `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	NodeKey       string                 `protobuf:"bytes,3,opt,name=node_key,json=nodeKey,proto3" json:"node_key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5893,6 +5902,13 @@ func (x *FailedReviewerRun) GetReviewer() string {
 func (x *FailedReviewerRun) GetError() string {
 	if x != nil {
 		return x.Error
+	}
+	return ""
+}
+
+func (x *FailedReviewerRun) GetNodeKey() string {
+	if x != nil {
+		return x.NodeKey
 	}
 	return ""
 }
@@ -8292,14 +8308,15 @@ const file_krakozhia_v1_reviews_proto_rawDesc = "" +
 	"\x05files\x18\x06 \x03(\v2\x18.krakozhia.v1.ReviewFileR\x05files\x128\n" +
 	"\twhy_notes\x18\a \x03(\v2\x1b.krakozhia.v1.ReviewWhyNoteR\bwhyNotes\x12=\n" +
 	"\bcomments\x18\b \x03(\v2!.krakozhia.v1.ReviewCommentThreadR\bcomments\x12B\n" +
-	"\flatest_audit\x18\t \x01(\v2\x1f.krakozhia.v1.ReviewAuditDetailR\vlatestAudit\"\xb1\x01\n" +
+	"\flatest_audit\x18\t \x01(\v2\x1f.krakozhia.v1.ReviewAuditDetailR\vlatestAudit\"\xd6\x01\n" +
 	"\x1cGetReviewAuditContextRequest\x12\x1b\n" +
 	"\treview_id\x18\x01 \x01(\tR\breviewId\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\x05R\brevision\x12#\n" +
 	"\rbase_revision\x18\x03 \x01(\x05R\fbaseRevision\x12\x12\n" +
 	"\x04lens\x18\x04 \x01(\tR\x04lens\x12\x1f\n" +
 	"\vskill_names\x18\x05 \x03(\tR\n" +
-	"skillNames\"\xf7\x03\n" +
+	"skillNames\x12#\n" +
+	"\rfilter_skills\x18\x06 \x01(\bR\ffilterSkills\"\xf7\x03\n" +
 	"\x1dGetReviewAuditContextResponse\x12K\n" +
 	"\rreview_detail\x18\x01 \x01(\v2&.krakozhia.v1.ReviewAuditDetailPayloadR\freviewDetail\x12G\n" +
 	"\vbase_detail\x18\x02 \x01(\v2&.krakozhia.v1.ReviewAuditDetailPayloadR\n" +
@@ -8437,10 +8454,11 @@ const file_krakozhia_v1_reviews_proto_rawDesc = "" +
 	"\breviewer\x18\x03 \x01(\tR\breviewer\x12\x19\n" +
 	"\bnode_key\x18\x04 \x01(\tR\anodeKey\"T\n" +
 	"\x1bRetryReviewAuditRunResponse\x125\n" +
-	"\x05audit\x18\x01 \x01(\v2\x1f.krakozhia.v1.ReviewAuditDetailR\x05audit\"E\n" +
+	"\x05audit\x18\x01 \x01(\v2\x1f.krakozhia.v1.ReviewAuditDetailR\x05audit\"`\n" +
 	"\x11FailedReviewerRun\x12\x1a\n" +
 	"\breviewer\x18\x01 \x01(\tR\breviewer\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\"\xcb\x01\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\x12\x19\n" +
+	"\bnode_key\x18\x03 \x01(\tR\anodeKey\"\xcb\x01\n" +
 	"\x1aFinalizeReviewAuditRequest\x12\x1b\n" +
 	"\treview_id\x18\x01 \x01(\tR\breviewId\x12\x19\n" +
 	"\baudit_id\x18\x02 \x01(\tR\aauditId\x12J\n" +

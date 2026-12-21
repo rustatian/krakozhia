@@ -1574,7 +1574,7 @@ func materializeReviewAuditNodeWorkspace(
 		err         error
 	)
 	for attempt := range 2 {
-		bundle, err = apiClient.GetReviewAuditContext(ctx, req.reviewID, req.revision, reqBaseRev, lens, req.skillNames...)
+		bundle, err = apiClient.GetReviewAuditContext(ctx, req.reviewID, req.revision, reqBaseRev, lens, false, req.skillNames...)
 		if err != nil {
 			return nil, api.ReviewDetailResponse{}, err
 		}
