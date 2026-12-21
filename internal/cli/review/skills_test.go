@@ -402,8 +402,10 @@ func TestSkillsSyncSelectionAndPruneGuards(t *testing.T) {
 		{name: "prune_with_positional_arg", args: []string{"--from", root, "--prune", "go-review"}, wantErrSub: "--prune requires an unscoped full root sync"},
 		{name: "prune_with_project", args: []string{"--from", root, "--project", "rapira", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
 		{name: "prune_with_languages", args: []string{"--from", root, "--languages", "go", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
-		{name: "prune_with_path_patterns", args: []string{"--from", root, "--path-patterns", "**/*.go", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
-		{name: "prune_with_lenses", args: []string{"--from", root, "--lenses", "codex", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
+		{name: "prune_with_path_pattern", args: []string{"--from", root, "--path-pattern", "**/*.go", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
+		{name: "prune_with_lens", args: []string{"--from", root, "--lens", "codex", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
+		{name: "mixed_empty_path_pattern_rejected", args: []string{"--from", root, "--path-pattern", "**/*.go", "--path-pattern", ""}, wantErrSub: "cannot mix empty values"},
+		{name: "mixed_empty_lens_rejected", args: []string{"--from", root, "--lens", "codex", "--lens", " "}, wantErrSub: "cannot mix empty values"},
 		{name: "prune_with_overlay", args: []string{"--from", root, "--overlay", "", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
 		{name: "prune_with_enabled", args: []string{"--from", root, "--enabled=false", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
 		{name: "prune_with_single_skill_dir", args: []string{"--from", skillDir, "--prune"}, wantErrSub: "at least 1 local skill"},
@@ -433,6 +435,7 @@ func TestLoadLocalSkillPackageSkipsRepoNoiseAndImages(t *testing.T) {
 	writeTestSkillFile(t, root, "k8s/CHANGELOG.md", "# Changelog\n", 0o600)
 	writeTestSkillFile(t, root, "k8s/nested/CHANGELOG.md", "# Keep nested changelog\n", 0o600)
 	writeTestSkillFile(t, root, "k8s/.github/workflows/test.yaml", "name: test\n", 0o600)
+	writeTestSkillFile(t, root, "k8s/examples/.github/workflows/sample.yaml", "name: sample\n", 0o600)
 	writeTestSkillFile(t, root, "k8s/assets/banner.PNG", "png-bytes", 0o600)
 	writeTestSkillFile(t, root, "k8s/assets/logo.webp", "webp-bytes", 0o600)
 	writeTestSkillFile(t, root, "k8s/assets/template.yaml", "kind: ConfigMap\n", 0o600)
@@ -446,8 +449,40 @@ func TestLoadLocalSkillPackageSkipsRepoNoiseAndImages(t *testing.T) {
 		gotPaths[i] = pkg.files[i].RelPath
 	}
 	slices.Sort(gotPaths)
-	wantPaths := []string{"SKILL.md", "assets/template.yaml", "nested/CHANGELOG.md", "references/pods.md"}
+	wantPaths := []string{"SKILL.md", "assets/template.yaml", "examples/.github/workflows/sample.yaml", "nested/CHANGELOG.md", "references/pods.md"}
 	if !slices.Equal(gotPaths, wantPaths) {
 		t.Fatalf("got files %v, want %v", gotPaths, wantPaths)
+	}
+}
+
+func TestParseSkillScopeFlag(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		raw        []string
+		want       []string
+		wantErrSub string
+	}{
+		{name: "single_empty_clears", raw: []string{""}, want: []string{}},
+		{name: "single_whitespace_clears", raw: []string{"  "}, want: []string{}},
+		{name: "repeated_values", raw: []string{"**/*.go", "internal/store/**"}, want: []string{"**/*.go", "internal/store/**"}},
+		{name: "comma_and_repeated_values", raw: []string{"**/*.go, **/*.sql", "k8s/**"}, want: []string{"**/*.go", "**/*.sql", "k8s/**"}},
+		{name: "mixed_empty_rejected", raw: []string{"**/*.go", ""}, wantErrSub: "cannot mix empty values"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := parseSkillScopeFlag(tc.raw, "--path-pattern")
+			if tc.wantErrSub != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("parseSkillScopeFlag(%v) err=%v, want %q", tc.raw, err, tc.wantErrSub)
+				}
+				return
+			}
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("parseSkillScopeFlag(%v) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.want)
+			}
+		})
 	}
 }

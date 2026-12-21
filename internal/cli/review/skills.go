@@ -72,8 +72,8 @@ func newSkillsSyncCmd(env *clibase.Env) *cobra.Command {
 		onlyRaw         string
 		project         string
 		languagesRaw    string
-		pathPatternsRaw string
-		lensesRaw       string
+		pathPatternsRaw []string
+		lensesRaw       []string
 		overlayPath     string
 		enabled         bool
 		prune           bool
@@ -97,12 +97,12 @@ Existing project, languages, path_patterns, lenses, overlay_md, and enabled valu
 
 			projectSet := c.Flags().Changed("project")
 			langsSet := c.Flags().Changed("languages")
-			pathsSet := c.Flags().Changed("path-patterns")
-			lensesSet := c.Flags().Changed("lenses")
+			pathsSet := c.Flags().Changed("path-pattern")
+			lensesSet := c.Flags().Changed("lens")
 			overlaySet := c.Flags().Changed("overlay")
 			enabledSet := c.Flags().Changed("enabled")
 			if prune && (explicitSelection || projectSet || langsSet || pathsSet || lensesSet || overlaySet || enabledSet) {
-				return errors.New("--prune requires an unscoped full root sync and cannot be combined with skill names, --only, --project, --languages, --path-patterns, --lenses, --overlay, or --enabled")
+				return errors.New("--prune requires an unscoped full root sync and cannot be combined with skill names, --only, --project, --languages, --path-pattern, --lens, --overlay, or --enabled")
 			}
 
 			srcDir := strings.TrimSpace(fromDir)
@@ -136,16 +136,24 @@ Existing project, languages, path_patterns, lenses, overlay_md, and enabled valu
 				meta.Languages = &normLangs
 			}
 			if pathsSet {
-				normPaths, parseErr := store.NormalizeReviewSkillPathPatterns(store.ParseReviewSkillStringList(pathPatternsRaw))
+				parsedPaths, parseErr := parseSkillScopeFlag(pathPatternsRaw, "--path-pattern")
 				if parseErr != nil {
 					return parseErr
+				}
+				normPaths, normErr := store.NormalizeReviewSkillPathPatterns(parsedPaths)
+				if normErr != nil {
+					return normErr
 				}
 				meta.PathPatterns = &normPaths
 			}
 			if lensesSet {
-				normLenses, parseErr := store.NormalizeReviewSkillLenses(store.ParseReviewSkillStringList(lensesRaw))
+				parsedLenses, parseErr := parseSkillScopeFlag(lensesRaw, "--lens")
 				if parseErr != nil {
 					return parseErr
+				}
+				normLenses, normErr := store.NormalizeReviewSkillLenses(parsedLenses)
+				if normErr != nil {
+					return normErr
 				}
 				meta.Lenses = &normLenses
 			}
@@ -201,14 +209,29 @@ Existing project, languages, path_patterns, lenses, overlay_md, and enabled valu
 	cmd.Flags().StringVar(&onlyRaw, "only", "", "Comma-separated subset of skill names to sync")
 	cmd.Flags().StringVar(&project, "project", "", "Optional project scope (empty or general means all projects)")
 	cmd.Flags().StringVar(&languagesRaw, "languages", "", "Optional comma-separated language scopes (empty clears languages when set)")
-	cmd.Flags().StringVar(&pathPatternsRaw, "path-patterns", "", "Optional comma-separated **-aware glob patterns (empty clears path_patterns when set)")
-	cmd.Flags().StringVar(&lensesRaw, "lenses", "", "Optional comma-separated specialist lens names (empty clears lenses when set)")
+	cmd.Flags().StringArrayVar(&pathPatternsRaw, "path-pattern", nil, "Optional repeatable **-aware glob pattern or comma-separated list (single empty value clears path_patterns)")
+	cmd.Flags().StringArrayVar(&lensesRaw, "lens", nil, "Optional repeatable specialist lens name or comma-separated list (single empty value clears lenses)")
 	cmd.Flags().StringVar(&overlayPath, "overlay", "", "Optional Markdown file stored as overlay_md (empty clears overlay_md; allowed only when syncing 1 skill)")
 	cmd.Flags().BoolVar(&enabled, "enabled", true, "Set whether synced skills are enabled")
 	cmd.Flags().BoolVar(&prune, "prune", false, "Delete remote skills absent from --from (full root sync only)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Validate and report planned changes without writing to the server")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print sync summary as JSON")
 	return cmd
+}
+
+func parseSkillScopeFlag(raw []string, flagName string) ([]string, error) {
+	if len(raw) == 1 && strings.TrimSpace(raw[0]) == "" {
+		return []string{}, nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		parts := store.ParseReviewSkillStringList(entry)
+		if len(parts) == 0 {
+			return nil, fmt.Errorf("%s cannot mix empty values with scope entries", flagName)
+		}
+		out = append(out, parts...)
+	}
+	return out, nil
 }
 
 type skillsSyncClient interface {
@@ -486,7 +509,7 @@ func loadLocalSkillPackage(name, skillDir string) (localSkillPackage, error) {
 		relSlash := filepath.ToSlash(relFS)
 		base := d.Name()
 		if d.IsDir() {
-			if base == ".git" || base == ".github" {
+			if base == ".git" || relSlash == ".github" {
 				return filepath.SkipDir
 			}
 			return nil
