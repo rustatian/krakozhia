@@ -12,15 +12,15 @@ import (
 )
 
 type auditWorkflowRunner struct {
-	in           ReviewAuditInput
-	queuePrefix  string
-	idleTimeout  time.Duration
-	includeCodex bool
-	includeAgy   bool
-	nodeOrder    []string
-	nodeSpecs    map[string]NodeSpec
-	state        AuditWorkflowState
-	failedErrors map[string]string
+	in             ReviewAuditInput
+	queuePrefix    string
+	idleTimeout    time.Duration
+	includeCodex   bool
+	includeAgy     bool
+	nodeOrder      []string
+	nodeSpecs      map[string]NodeSpec
+	state          AuditWorkflowState
+	failedErrors   map[string]string
 	wakeCh         workflow.Channel
 	inFlight       int
 	activeRetries  int

@@ -523,10 +523,12 @@ func (s *Store) ApplyReviewAuditSynthesis(ctx context.Context, in *ApplyReviewAu
 		if _, isDup := rawDupOf[id]; !isDup {
 			continue
 		}
-		var chain []int64
+		var (
+			chain []int64
+			root  int64
+		)
 		seen := make(map[int64]int)
 		cur := id
-		root := id
 		for {
 			if idx, hit := seen[cur]; hit {
 				// Cycle detected: elect the smallest finding ID in the cycle as the canonical root.

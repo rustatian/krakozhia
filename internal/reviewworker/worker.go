@@ -992,12 +992,12 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 			Model:        in.Model,
 			CodexProfile: freshProfile,
 			Prompt:       freshPrompt,
-			WorkDir:         ws.workDir,
-			RefDir:          ws.refDir,
-			RepoMapDir:      ws.repoMapDir,
-			SkillDirs:       ws.skillDirs,
-			SchemaPath:      schemaPath,
-			OutFile:         outFile,
+			WorkDir:      ws.workDir,
+			RefDir:       ws.refDir,
+			RepoMapDir:   ws.repoMapDir,
+			SkillDirs:    ws.skillDirs,
+			SchemaPath:   schemaPath,
+			OutFile:      outFile,
 		}, func(sessionID, stage string) {
 			hb.Update(ctx, sessionID, stage)
 		})

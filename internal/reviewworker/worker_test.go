@@ -1840,7 +1840,6 @@ func TestValidateConfig(t *testing.T) {
 		cfg       *Config
 		wantErr   bool
 		wantErrIs error
-		wantQueue string
 		wantRevs  []string
 	}{
 		{
@@ -1931,9 +1930,6 @@ func TestValidateConfig(t *testing.T) {
 					t.Fatalf("validateConfig err = %v, want errors.Is(%v)", err, tc.wantErrIs)
 				}
 				return
-			}
-			if tc.cfg.WorkflowTaskQueue != tc.wantQueue {
-				t.Fatalf("WorkflowTaskQueue = %q, want %q", tc.cfg.WorkflowTaskQueue, tc.wantQueue)
 			}
 			if !slices.Equal(tc.cfg.Reviewers, tc.wantRevs) {
 				t.Fatalf("Reviewers = %v, want %v", tc.cfg.Reviewers, tc.wantRevs)

@@ -82,19 +82,19 @@ const (
 	ActivityCancelAudit         = "CancelAudit"
 	ActivityFailFollowup        = "FailFollowup"
 
-	DefaultAuditIdleTimeout        = 7 * 24 * time.Hour
-	DefaultReviewerRunTimeout      = 30 * time.Minute
-	DefaultReviewerHeartbeat       = 45 * time.Second
-	DefaultPlannerRunTimeout        = 5 * time.Minute
-	DefaultPlannerScheduleTimeout   = 12 * time.Minute
-	DefaultSynthesizerRunTimeout    = 5 * time.Minute
+	DefaultAuditIdleTimeout           = 7 * 24 * time.Hour
+	DefaultReviewerRunTimeout         = 30 * time.Minute
+	DefaultReviewerHeartbeat          = 45 * time.Second
+	DefaultPlannerRunTimeout          = 5 * time.Minute
+	DefaultPlannerScheduleTimeout     = 12 * time.Minute
+	DefaultSynthesizerRunTimeout      = 5 * time.Minute
 	DefaultSynthesizerScheduleTimeout = 12 * time.Minute
-	DefaultFollowupRunTimeout      = 15 * time.Minute
-	DefaultFollowupScheduleTimeout = 45 * time.Minute
-	DefaultGateScheduleTimeout     = 2 * time.Minute
-	DefaultFinalizeHTTPTimeout     = time.Minute
-	DefaultFinalizeScheduleTimeout = 30 * time.Minute
-	DefaultCancelScheduleTimeout   = 5 * time.Minute
+	DefaultFollowupRunTimeout         = 15 * time.Minute
+	DefaultFollowupScheduleTimeout    = 45 * time.Minute
+	DefaultGateScheduleTimeout        = 2 * time.Minute
+	DefaultFinalizeHTTPTimeout        = time.Minute
+	DefaultFinalizeScheduleTimeout    = 30 * time.Minute
+	DefaultCancelScheduleTimeout      = 5 * time.Minute
 
 	ErrTypeAuthExpired    = "AuthExpired"
 	ErrTypeInvalidInput   = "InvalidInput"

@@ -1829,18 +1829,13 @@ func TestRecordReviewFindingReplyUpdatesOnlyFindingNodeKey(t *testing.T) {
 		Title:   "Node reply session isolation",
 		Branch:  "feat/reply-node",
 		BaseRef: "main",
+		Files:   []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc main() {}\n"}},
 	})
 	if err != nil {
 		t.Fatalf("CreateReview: %v", err)
 	}
-	if _, err := s.CreateReviewRevision(ctx, &store.CreateReviewRevisionInput{
-		ReviewID: rev.ID,
-		Files:    []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc main() {}\n"}},
-	}); err != nil {
-		t.Fatalf("CreateReviewRevision: %v", err)
-	}
-	if _, err := s.PromoteReviewRevision(ctx, rev.ID, 1, "sum", nil, nil, nil, nil); err != nil {
-		t.Fatalf("PromoteReviewRevision: %v", err)
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, SummaryMD: "sum"}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
 	}
 	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
 		ReviewID: rev.ID,
@@ -1910,18 +1905,15 @@ func TestApplyReviewAuditSynthesisResynthesisFailureAndAgreement(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
 
-	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{Project: "krakozhia", Title: "Synthesis integrity", Branch: "feat/synth", BaseRef: "main"})
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia", Title: "Synthesis integrity", Branch: "feat/synth", BaseRef: "main",
+		Files: []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc main() {}\n"}},
+	})
 	if err != nil {
 		t.Fatalf("CreateReview: %v", err)
 	}
-	if _, err := s.CreateReviewRevision(ctx, &store.CreateReviewRevisionInput{
-		ReviewID: rev.ID,
-		Files:    []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc main() {}\n"}},
-	}); err != nil {
-		t.Fatalf("CreateReviewRevision: %v", err)
-	}
-	if _, err := s.PromoteReviewRevision(ctx, rev.ID, 1, "sum", nil, nil, nil, nil); err != nil {
-		t.Fatalf("PromoteReviewRevision: %v", err)
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, SummaryMD: "sum"}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
 	}
 	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
 		ReviewID: rev.ID,
@@ -2038,17 +2030,21 @@ func TestGetLatestAuditedRevisionBeforeIgnoresControlNodes(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
 
-	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{Project: "krakozhia", Title: "Gate base lookup", Branch: "feat/gate", BaseRef: "main"})
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia", Title: "Gate base lookup", Branch: "feat/gate", BaseRef: "main",
+		Files: []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+	})
 	if err != nil {
 		t.Fatalf("CreateReview: %v", err)
 	}
-	for range 2 {
-		if _, err := s.CreateReviewRevision(ctx, &store.CreateReviewRevisionInput{
-			ReviewID: rev.ID,
-			Files:    []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
-		}); err != nil {
-			t.Fatalf("CreateReviewRevision: %v", err)
-		}
+	if _, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: rev.ID,
+		Files:    []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+	}); err != nil {
+		t.Fatalf("AddReviewRevision: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, Revision: 1, SummaryMD: "ready"}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
 	}
 	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
 		ReviewID: rev.ID,
@@ -2078,18 +2074,18 @@ func TestCompleteReviewAuditRunRawAnchorVerification(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
 
-	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{Project: "krakozhia", Title: "Raw anchors", Branch: "feat/anchors", BaseRef: "main"})
-	if err != nil {
-		t.Fatalf("CreateReview: %v", err)
-	}
-	if _, err := s.CreateReviewRevision(ctx, &store.CreateReviewRevisionInput{
-		ReviewID: rev.ID,
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia", Title: "Raw anchors", Branch: "feat/anchors", BaseRef: "main",
 		Files: []store.ReviewFileInput{
 			{Path: "added.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc a() {}\n"},
 			{Path: "omitted.go", ChangeType: store.FileChangeModified, OmittedReason: "too_large"},
 		},
-	}); err != nil {
-		t.Fatalf("CreateReviewRevision: %v", err)
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, SummaryMD: "ready"}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
 	}
 	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
 		ReviewID: rev.ID,
@@ -2133,15 +2129,15 @@ func TestFinalizeReviewAuditPassKeepsReviewingWhileExecutionNodeActive(t *testin
 	s := openTestStore(t)
 	ctx := t.Context()
 
-	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{Project: "krakozhia", Title: "Active retry guard", Branch: "feat/retry", BaseRef: "main"})
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia", Title: "Active retry guard", Branch: "feat/retry", BaseRef: "main",
+		Files: []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+	})
 	if err != nil {
 		t.Fatalf("CreateReview: %v", err)
 	}
-	if _, err := s.CreateReviewRevision(ctx, &store.CreateReviewRevisionInput{
-		ReviewID: rev.ID,
-		Files:    []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
-	}); err != nil {
-		t.Fatalf("CreateReviewRevision: %v", err)
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, SummaryMD: "ready"}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
 	}
 	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
 		ReviewID: rev.ID,
