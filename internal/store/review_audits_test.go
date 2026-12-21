@@ -1355,6 +1355,12 @@ func TestReviewAuditPromptHistoryPreservesRetriesAndFollowups(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateReview: %v", err)
 	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:  rev.ID,
+		SummaryMD: "Ready for prompt history test.",
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
 	created, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
 		ReviewID:  rev.ID,
 		Revision:  1,

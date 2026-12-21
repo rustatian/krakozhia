@@ -1237,6 +1237,7 @@ impl ReviewService for MockReviewSvc {
         let guard = self.state.lock().expect("lock state");
         Ok(Response::new(pb::GetReviewAuditPromptsResponse {
             prompts: guard.prompts.clone(),
+            history: Vec::new(),
         }))
     }
 

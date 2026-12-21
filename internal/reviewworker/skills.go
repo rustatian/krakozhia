@@ -552,15 +552,17 @@ func mergeSkillEntries(
 	}
 
 	byName := make(map[string]hostSkillEntry, len(dbEntries)+len(hostEntries))
-	for _, e := range dbEntries {
-		byName[strings.ToLower(strings.TrimSpace(e.Name))] = e
+	for i := range dbEntries {
+		e := &dbEntries[i]
+		byName[strings.ToLower(strings.TrimSpace(e.Name))] = *e
 	}
-	for _, e := range hostEntries {
+	for i := range hostEntries {
+		e := &hostEntries[i]
 		key := strings.ToLower(strings.TrimSpace(e.Name))
 		if _, exists := byName[key]; exists {
 			continue
 		}
-		byName[key] = e
+		byName[key] = *e
 	}
 	merged := slices.Collect(maps.Values(byName))
 	slices.SortFunc(merged, func(a, b hostSkillEntry) int {
@@ -584,7 +586,8 @@ func renderHostSkillsCatalog(krakozhiaSkillPath string, skillDirs []string, entr
 		b.WriteString("\n\n")
 	}
 	fmt.Fprintf(&b, "- `krakozhia` (`%s`): Query and update the krakozhia knowledge base, reviews, learnings, and specs via MCP tools or CLI.\n", krakozhiaSkillPath)
-	for _, entry := range entries {
+	for i := range entries {
+		entry := &entries[i]
 		if entry.Description != "" {
 			fmt.Fprintf(&b, "- `%s` (`%s`): %s\n", entry.Name, entry.SkillFile, entry.Description)
 		} else {
@@ -782,7 +785,8 @@ func syncCodexExtraHostSkills(stableReviewDir string, entries []hostSkillEntry) 
 		return
 	}
 	desired := make(map[string]struct{}, len(entries))
-	for _, entry := range entries {
+	for i := range entries {
+		entry := &entries[i]
 		if entry.FromUserAgents || entry.DirName == "" || entry.DirName == "krakozhia" {
 			continue
 		}

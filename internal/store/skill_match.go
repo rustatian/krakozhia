@@ -36,8 +36,7 @@ func NormalizeReviewSkillPathPatterns(raw []string) ([]string, error) {
 		if strings.HasPrefix(p, "/") {
 			return nil, fmt.Errorf("%w: skill path pattern %q must be relative", ErrInvalidInput, entry)
 		}
-		segs := strings.Split(p, "/")
-		for _, seg := range segs {
+		for seg := range strings.SplitSeq(p, "/") {
 			if seg == "" || seg == "." || seg == ".." {
 				return nil, fmt.Errorf("%w: invalid segment %q in skill path pattern %q", ErrInvalidInput, seg, entry)
 			}
