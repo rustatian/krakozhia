@@ -290,9 +290,10 @@ func newTutorialWorkerCmd(env *clibase.Env) *cobra.Command {
 		heartbeat    time.Duration
 		staleAfter   time.Duration
 		jobTimeout   time.Duration
-		afterComment int64
-		once         bool
-		repoMaps     clibase.RepoMapFlag
+		afterComment   int64
+		once           bool
+		keepWorkspaces bool
+		repoMaps       clibase.RepoMapFlag
 	)
 	cmd := &cobra.Command{
 		Use:   "worker",
@@ -321,9 +322,10 @@ Pass --once to drain pending tutorials and open learner comments and exit.`,
 				Heartbeat:    heartbeat,
 				StaleAfter:   staleAfter,
 				JobTimeout:   jobTimeout,
-				AfterComment: afterComment,
-				Once:         once,
-				Stdout:       env.Stdout,
+				AfterComment:   afterComment,
+				Once:           once,
+				KeepWorkspaces: keepWorkspaces,
+				Stdout:         env.Stdout,
 			}
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -339,6 +341,7 @@ Pass --once to drain pending tutorials and open learner comments and exit.`,
 	cmd.Flags().DurationVar(&jobTimeout, "job-timeout", tutorialworker.DefaultJobTimeout, "Maximum runtime per coding agent invocation")
 	cmd.Flags().Int64Var(&afterComment, "after-comment", 0, "Replay learner comments created after this comment ID")
 	cmd.Flags().BoolVar(&once, "once", false, "Process pending tutorials and open comments, then exit")
+	cmd.Flags().BoolVar(&keepWorkspaces, "keep-workspaces", false, "Retain job directories under --work-root after completion")
 	cmd.Flags().Var(&repoMaps, "repo-map", "Repeatable read-only local checkout mapping in project=/abs/path format")
 	return cmd
 }

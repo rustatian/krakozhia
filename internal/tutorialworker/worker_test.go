@@ -1,8 +1,10 @@
 package tutorialworker
 
 import (
+	"bytes"
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -187,7 +189,7 @@ func TestBuildAgentArgs(t *testing.T) {
 			name:       "agy_fresh_with_repo_map",
 			agentBin:   "/home/valery/.local/bin/agy",
 			repoMapDir: "/src/proj",
-			wantPrefix: []string{"-p", "do work", "--output-format", "json", "--mode", "auto", "--add-dir", "/tmp/ref"},
+			wantPrefix: []string{"--no-server", "-p", "do work", "--output-format", "json", "--mode", "auto", "--dangerously-skip-permissions", "--add-dir", "/tmp/ref"},
 			wantInArgs: []string{"/src/proj"},
 			omitArgs:   []string{"-r"},
 		},
@@ -195,7 +197,7 @@ func TestBuildAgentArgs(t *testing.T) {
 			name:       "agy_resume_custom_binary",
 			agentBin:   "/tmp/fake-agent",
 			resumeID:   "conv-99",
-			wantPrefix: []string{"-p", "do work", "--output-format", "json", "--mode", "auto", "--add-dir", "/tmp/ref", "-r", "conv-99"},
+			wantPrefix: []string{"--no-server", "-p", "do work", "--output-format", "json", "--mode", "auto", "--dangerously-skip-permissions", "--add-dir", "/tmp/ref", "-r", "conv-99"},
 		},
 		{
 			name:       "claude_resume",
@@ -823,6 +825,25 @@ func TestWorkerHelperProcess(t *testing.T) {
 	case "gen_sleep":
 		time.Sleep(5 * time.Second)
 		os.Exit(0)
+	case "gen_sleep_ready":
+		if marker := os.Getenv("KRK_HELPER_STARTED"); marker != "" {
+			_ = os.WriteFile(marker, []byte("started"), 0o600)
+		}
+		time.Sleep(250 * time.Millisecond)
+		client, err := apiclient.New(os.Getenv("KRK_HELPER_URL"), "tok")
+		if err != nil {
+			os.Exit(5)
+		}
+		_, updateErr := client.UpdateTutorialStatus(t.Context(), &api.UpdateTutorialStatusRequest{
+			TutorialID: os.Getenv("KRK_HELPER_TUT_ID"),
+			Status:     store.TutorialStatusReady,
+		})
+		_ = client.Close()
+		if updateErr != nil {
+			os.Exit(6)
+		}
+		_, _ = os.Stdout.WriteString(`{"conversation_id":"conv-drain-1"}` + "\n")
+		os.Exit(0)
 	case "qa_fallback":
 		f, err := os.OpenFile(os.Getenv("KRK_HELPER_LOG"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
@@ -885,5 +906,168 @@ func TestRunExternalAgentScrubsEnv(t *testing.T) {
 		if strings.Contains(res.output, bad) {
 			t.Errorf("agent env leaked %q\noutput:\n%s", bad, res.output)
 		}
+	}
+}
+
+func TestRunWorkerDrainsActiveJobOnCancelAndSkipsQueued(t *testing.T) {
+	t.Parallel()
+
+	const (
+		tutFirst  = "tut_drain_first"
+		tutSecond = "tut_drain_second"
+	)
+	var (
+		mu         sync.Mutex
+		claimed    []string
+		statuses   = map[string]pb.TutorialStatus{}
+		convIDs    = map[string]string{}
+		serverURL  string
+		startedDir = t.TempDir()
+		startedF   = filepath.Join(startedDir, "started")
+	)
+
+	serverURL, client := startFakeTutorialWorkerServer(t, &fakeTutorialWorkerServer{
+		watchGlobalEvents: func(_ *pb.WatchGlobalTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error {
+			for _, id := range []string{tutFirst, tutSecond} {
+				if err := stream.Send(&pb.WatchGlobalTutorialEventsResponse{
+					Event: &pb.TutorialEvent{
+						Event:      "tutorial.requested",
+						TutorialId: id,
+						Project:    "krakozhia",
+						Status:     pb.TutorialStatus_TUTORIAL_STATUS_REQUESTED,
+					},
+				}); err != nil {
+					return err
+				}
+			}
+			<-stream.Context().Done()
+			return nil
+		},
+		claimTutorial: func(_ context.Context, req *pb.ClaimTutorialRequest) (*pb.ClaimTutorialResponse, error) {
+			mu.Lock()
+			claimed = append(claimed, req.GetTutorialId())
+			mu.Unlock()
+			return &pb.ClaimTutorialResponse{
+				Claimed:  true,
+				Tutorial: &pb.Tutorial{Id: req.GetTutorialId(), Project: "krakozhia", Status: pb.TutorialStatus_TUTORIAL_STATUS_GENERATING},
+			}, nil
+		},
+		heartbeatTutorial: func(_ context.Context, _ *pb.HeartbeatTutorialRequest) (*pb.HeartbeatTutorialResponse, error) {
+			return &pb.HeartbeatTutorialResponse{}, nil
+		},
+		getTutorial: func(_ context.Context, req *pb.GetTutorialRequest) (*pb.GetTutorialResponse, error) {
+			mu.Lock()
+			st := statuses[req.GetTutorialId()]
+			mu.Unlock()
+			if st == pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED {
+				st = pb.TutorialStatus_TUTORIAL_STATUS_GENERATING
+			}
+			return &pb.GetTutorialResponse{
+				Tutorial: &pb.Tutorial{Id: req.GetTutorialId(), Project: "krakozhia", Title: "Drain test", Status: st},
+			}, nil
+		},
+		updateTutorialStatus: func(_ context.Context, req *pb.UpdateTutorialStatusRequest) (*pb.UpdateTutorialStatusResponse, error) {
+			mu.Lock()
+			statuses[req.GetTutorialId()] = req.GetStatus()
+			if req.GetSourceConversationId() != "" {
+				convIDs[req.GetTutorialId()] = req.GetSourceConversationId()
+			}
+			mu.Unlock()
+			return &pb.UpdateTutorialStatusResponse{
+				Tutorial: &pb.Tutorial{Id: req.GetTutorialId(), Status: req.GetStatus()},
+			}, nil
+		},
+	}, nil)
+
+	scriptPath := writeHelperAgentScript(t, map[string]string{
+		"KRK_HELPER_MODE":    "gen_sleep_ready",
+		"KRK_HELPER_URL":     serverURL,
+		"KRK_HELPER_TUT_ID":  tutFirst,
+		"KRK_HELPER_STARTED": startedF,
+	})
+
+	runCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var outBuf bytes.Buffer
+	cfg := Config{
+		WorkerID:   "drain-worker",
+		AgentCmd:   scriptPath,
+		WorkRoot:   t.TempDir(),
+		Heartbeat:  time.Second,
+		StaleAfter: time.Minute,
+		JobTimeout: 10 * time.Second,
+		Stdout:     &outBuf,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- Run(runCtx, client, &cfg)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(startedF); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for first tutorial agent start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(claimed, []string{tutFirst}) {
+		t.Fatalf("claimed = %v, want [%s]", claimed, tutFirst)
+	}
+	if statuses[tutFirst] != pb.TutorialStatus_TUTORIAL_STATUS_READY {
+		t.Fatalf("status[%s] = %v, want ready", tutFirst, statuses[tutFirst])
+	}
+	if convIDs[tutFirst] != "conv-drain-1" {
+		t.Fatalf("convID[%s] = %q, want conv-drain-1 (worker log=%s)", tutFirst, convIDs[tutFirst], outBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(cfg.WorkRoot, tutFirst)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected job dir removed after drain, stat err = %v", err)
+	}
+}
+
+func TestOpenWorkspaceCleanup(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		keepWorkspaces bool
+		wantExists     bool
+	}{
+		{name: "removes_dir_by_default", keepWorkspaces: false, wantExists: false},
+		{name: "keeps_dir_when_configured", keepWorkspaces: true, wantExists: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			w := newTutorialWorker(nil, &Config{
+				WorkRoot:       t.TempDir(),
+				KeepWorkspaces: tc.keepWorkspaces,
+			})
+			ws, err := w.openWorkspace("tut_cleanup", "krakozhia")
+			if err != nil {
+				t.Fatalf("openWorkspace: %v", err)
+			}
+			if err := ws.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			_, statErr := os.Stat(ws.jobDir)
+			exists := statErr == nil
+			if exists != tc.wantExists {
+				t.Fatalf("jobDir exists = %v (err=%v), want %v", exists, statErr, tc.wantExists)
+			}
+		})
 	}
 }
