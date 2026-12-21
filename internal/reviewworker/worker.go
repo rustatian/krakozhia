@@ -402,7 +402,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	}
 	outFile := filepath.Join(ws.jobDir, "audit_output.json")
 
-	prompt := buildReviewerAuditPrompt(&detail, string(in.Mode), in.BaseRevision, ws)
+	prompt := buildReviewerAuditPrompt(reviewer, &detail, string(in.Mode), in.BaseRevision, ws)
 	hb.Update(ctx, resumeSession, "Running "+reviewer)
 	{
 		snapCtx, snapCancel := context.WithTimeout(ctx, reviewStatusPushTimeout)

@@ -844,7 +844,36 @@ func TestWorkerHelperProcess(t *testing.T) {
 		}
 		_, _ = os.Stdout.WriteString(`{"conversation_id":"fresh-conv-88"}` + "\n")
 		os.Exit(0)
+	case "dump_env":
+		for _, kv := range os.Environ() {
+			_, _ = os.Stdout.WriteString(kv + "\n")
+		}
+		os.Exit(0)
 	default:
 		os.Exit(9)
+	}
+}
+
+func TestRunExternalAgentScrubsEnv(t *testing.T) {
+	t.Setenv("KRAKOZHIA_WORKER_GITHUB_TOKEN", "ghp_worker_secret")
+	t.Setenv("GITHUB_TOKEN", "ghp_host_secret")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws_secret")
+	t.Setenv("GOPATH", "/tmp/gopath-keep")
+
+	agent := writeHelperAgentScript(t, map[string]string{"KRK_HELPER_MODE": "dump_env"})
+	workDir := t.TempDir()
+	res, err := runExternalAgent(t.Context(), agent, "prompt", workDir, workDir, "", "", "claim-tok-42")
+	if err != nil {
+		t.Fatalf("runExternalAgent: %v (out=%q)", err, res.output)
+	}
+	for _, want := range []string{"KRAKOZHIA_TUTORIAL_CLAIM_TOKEN=claim-tok-42", "GOPATH=/tmp/gopath-keep"} {
+		if !strings.Contains(res.output, want) {
+			t.Errorf("agent env missing %q\noutput:\n%s", want, res.output)
+		}
+	}
+	for _, bad := range []string{"KRAKOZHIA_WORKER_GITHUB_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY"} {
+		if strings.Contains(res.output, bad) {
+			t.Errorf("agent env leaked %q\noutput:\n%s", bad, res.output)
+		}
 	}
 }

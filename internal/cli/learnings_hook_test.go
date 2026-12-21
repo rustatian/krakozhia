@@ -1073,3 +1073,39 @@ func TestLearningsHookTracksChatID(t *testing.T) {
 		})
 	}
 }
+
+func TestLearningsHookBudgetWarning(t *testing.T) {
+	bigContent := strings.Repeat("x", 34<<10)
+	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterKnowledgeServiceServer(srv, &fakeLearningsHookServer{
+			respRows: []store.Learning{
+				{ID: "big-rule", Category: "engineering", Title: "Big Rule", Content: bigContent, Status: "active"},
+			},
+		})
+	})
+
+	home := t.TempDir()
+	stateDir := t.TempDir()
+	cfgPath := filepath.Join(home, ".config", "krakozhia", "config.json")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, []byte(`{"url":"https://kb.test","grpc_url":"`+target+`","token":"secret-token"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	setTestHomeDir(t, home)
+	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+	t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
+
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"learnings", "hook", "--format", "antigravity", "--dir", home}, strings.NewReader(`{"hookEventName":"SessionStart"}`), &out, &errBuf); err != nil {
+		t.Fatalf("learnings hook err = %v", err)
+	}
+	if !strings.Contains(errBuf.String(), "always-on budget") {
+		t.Fatalf("expected budget warning on stderr, got %q", errBuf.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+		t.Fatalf("stdout must remain valid JSON when budget warning fires: %v\nstdout=%q", err, out.String())
+	}
+}

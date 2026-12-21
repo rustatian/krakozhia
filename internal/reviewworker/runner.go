@@ -23,6 +23,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/workerenv"
 )
 
 const (
@@ -206,7 +207,7 @@ func buildReviewerCommandArgs(opts *reviewerRunOptions) []string {
 		return args
 	default:
 		mode := cmp.Or(strings.TrimSpace(opts.AgyMode), "plan")
-		args := []string{"-p", opts.Prompt, "--output-format", "stream-json", "--mode", mode, "--add-dir", opts.RefDir}
+		args := []string{"--no-server", "-p", opts.Prompt, "--output-format", "stream-json", "--mode", mode, "--add-dir", opts.RefDir}
 		if opts.SchemaPath != "" {
 			args = append(args, "--json-schema", opts.SchemaPath)
 		}
@@ -233,6 +234,7 @@ func runReviewerCLI(
 	args := buildReviewerCommandArgs(opts)
 	cmd := exec.CommandContext(ctx, opts.Binary, args...) //nolint:gosec // opts.Binary is resolved via exec.LookPath from operator flags or defaults at worker startup.
 	cmd.Dir = opts.WorkDir
+	cmd.Env = workerenv.Filter(os.Environ(), workerenv.Options{})
 	configureAgentProcessGroup(cmd)
 
 	stdoutPipe, err := cmd.StdoutPipe()
@@ -635,6 +637,7 @@ func isAuthExpiredOutput(err error, stderr, output string) bool {
 }
 
 func buildReviewerAuditPrompt(
+	reviewer string,
 	detail *api.ReviewDetailResponse,
 	mode string,
 	baseRevision int,
@@ -680,7 +683,8 @@ func buildReviewerAuditPrompt(
 		fmt.Fprintf(&b, "- Local repository checkout (read-only, never modify files): %s\n", ws.repoMapDir)
 	}
 
-	if ws.globalInstructions != "" {
+	// Codex loads <WorkDir>/AGENTS.md automatically on every turn; avoid duplicating it in Turn 1.
+	if ws.globalInstructions != "" && normalizeAgentKind(reviewer, "") != store.ReviewerCodex {
 		b.WriteString("\n## Global Instructions (from krakozhia)\n\n")
 		b.WriteString(ws.globalInstructions)
 		b.WriteString("\n")
