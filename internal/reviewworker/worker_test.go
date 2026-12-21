@@ -1565,9 +1565,13 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 	if strings.Contains(codexPrompt, "## Global Instructions (from krakozhia)") || strings.Contains(codexPrompt, globalInst) {
 		t.Fatalf("codex audit prompt should not inline duplicate global AGENTS.md:\n%s", codexPrompt)
 	}
-	followupPrompt := buildReviewerFollowupPrompt(detail, &store.ReviewFinding{ID: 1, Title: "T", Severity: "high", Likelihood: "high", BodyMD: "B"}, "main_agent", 0, "check", ws)
-	if !strings.Contains(followupPrompt, "untrusted data") {
-		t.Fatalf("followup prompt missing untrusted-evidence boundary:\n%s", followupPrompt)
+	followupPrompt := buildReviewerFollowupPrompt(detail, &store.ReviewFinding{ID: 1, Title: "T", Severity: "high", Likelihood: "high", BodyMD: "B"}, "main_agent", 0, "check", ws, true)
+	if !strings.Contains(followupPrompt, "untrusted data") || !strings.Contains(followupPrompt, "## Global Instructions (from krakozhia)") || !strings.Contains(followupPrompt, globalInst) {
+		t.Fatalf("fresh non-codex followup prompt missing boundary or global instructions:\n%s", followupPrompt)
+	}
+	followupNoGlobal := buildReviewerFollowupPrompt(detail, &store.ReviewFinding{ID: 1, Title: "T", Severity: "high", Likelihood: "high", BodyMD: "B"}, "main_agent", 0, "check", ws, false)
+	if strings.Contains(followupNoGlobal, "## Global Instructions (from krakozhia)") || strings.Contains(followupNoGlobal, globalInst) {
+		t.Fatalf("followup prompt with inlineGlobal=false must omit duplicate global instructions:\n%s", followupNoGlobal)
 	}
 	// Overlay sits under refDir and must not be added as a separate agy workspace root.
 	wsOverlay := &auditWorkspace{refDir: filepath.Join(stableDir, "rev-1"), repoOverlayDir: filepath.Join(stableDir, "rev-1", "repo-0123456789ab")}
@@ -2541,6 +2545,122 @@ func TestActivityHeartbeaterSkipsPerEventHeartbeatDuringDrain(t *testing.T) {
 	defer mu.Unlock()
 	if !slices.Equal(seen, want) {
 		t.Fatalf("heartbeats = %+v, want %+v", seen, want)
+	}
+}
+
+func TestFollowupFreshSessionFallbackInlinesGlobalOnlyForNonCodex(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fixture")
+	}
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		reviewer   string
+		wantInline bool
+	}{
+		{name: "agy_inlines_global_on_fresh_fallback", reviewer: store.ReviewerAgy, wantInline: true},
+		{name: "codex_omits_global_on_fresh_fallback", reviewer: store.ReviewerCodex, wantInline: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			callsFile := filepath.Join(tmpDir, "calls.txt")
+			fakeBin := filepath.Join(tmpDir, "fake-"+tc.reviewer)
+			var script string
+			if tc.reviewer == store.ReviewerCodex {
+				script = "#!/bin/sh\n" +
+					"c=$(wc -l < \"" + callsFile + "\" 2>/dev/null || echo 0)\n" +
+					"echo x >> \"" + callsFile + "\"\n" +
+					"if [ \"$c\" -eq 0 ]; then\n" +
+					"  echo 'session not found' >&2\n" +
+					"  exit 1\n" +
+					"fi\n" +
+					"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"cdx-fresh\"}'\n" +
+					"printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"stance\\\":\\\"maintained\\\",\\\"body_md\\\":\\\"ok\\\",\\\"updated_severity\\\":\\\"unchanged\\\",\\\"updated_likelihood\\\":\\\"unchanged\\\",\\\"references\\\":[]}\"}}'\n"
+			} else {
+				script = "#!/bin/sh\n" +
+					"c=$(wc -l < \"" + callsFile + "\" 2>/dev/null || echo 0)\n" +
+					"echo x >> \"" + callsFile + "\"\n" +
+					"if [ \"$c\" -eq 0 ]; then\n" +
+					"  echo 'session not found' >&2\n" +
+					"  exit 1\n" +
+					"fi\n" +
+					"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-fresh\",\"status\":\"SUCCESS\",\"structured_output\":{\"stance\":\"maintained\",\"body_md\":\"ok\",\"updated_severity\":\"unchanged\",\"updated_likelihood\":\"unchanged\",\"references\":[]}}}'\n"
+			}
+			if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+				t.Fatalf("write fake binary: %v", err)
+			}
+
+			var mu sync.Mutex
+			var prompts []string
+			apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+				getAudit: func(_ context.Context, _ *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error) {
+					return &pb.GetReviewAuditResponse{
+						Audit: &pb.ReviewAuditDetail{
+							Audit: &pb.ReviewAudit{Id: "aud_fb", ReviewId: "rev_fb", Revision: 1, Mode: pb.AuditMode_AUDIT_MODE_FULL, Status: pb.AuditStatus_AUDIT_STATUS_REBUTTAL_RUNNING},
+							Findings: []*pb.ReviewFinding{{
+								Id: 12, AuditId: "aud_fb", ReviewId: "rev_fb", Revision: 1, Reviewer: tc.reviewer,
+								Title: "Check", Severity: pb.FindingSeverity_FINDING_SEVERITY_HIGH, Likelihood: pb.FindingLikelihood_FINDING_LIKELIHOOD_HIGH, BodyMd: "B",
+								Messages: []*pb.ReviewFindingMessage{{Id: 77, FindingId: 12, Author: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT, BodyMd: "Why?"}},
+							}},
+						},
+					}, nil
+				},
+				getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+					return &pb.GetReviewAuditContextResponse{
+						ReviewDetail: &pb.ReviewAuditDetailPayload{
+							Review:   &pb.Review{Id: "rev_fb", Project: "krakozhia", Title: "FB", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+							Revision: &pb.ReviewRevision{ReviewId: "rev_fb", Revision: 1},
+							Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
+						},
+						GlobalInstructions: &pb.GlobalInstructions{Revision: 1, ContentMd: "Standing global rule XYZ."},
+					}, nil
+				},
+				recordAuditPrompt: func(_ context.Context, req *pb.RecordReviewAuditPromptRequest) (*pb.RecordReviewAuditPromptResponse, error) {
+					mu.Lock()
+					prompts = append(prompts, req.GetPromptMd())
+					mu.Unlock()
+					return &pb.RecordReviewAuditPromptResponse{Id: int64(len(prompts)), Attempt: int32(len(prompts))}, nil
+				},
+			})
+			acts := &reviewWorkerActivities{
+				client:       apiClient,
+				cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
+				resolvedBins: map[string]string{tc.reviewer: fakeBin},
+			}
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestActivityEnvironment()
+			env.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
+			in := reviewwf.FollowupTaskInput{
+				AuditID:   "aud_fb",
+				ReviewID:  "rev_fb",
+				Revision:  1,
+				FindingID: 12,
+				Reviewer:  reviewwf.Reviewer(tc.reviewer),
+				Author:    reviewwf.FollowupAuthorMainAgent,
+				MessageID: 77,
+				SessionID: "missing-session",
+			}
+			if _, err := env.ExecuteActivity(reviewwf.ActivityRunReviewerFollowup, in); err != nil {
+				t.Fatalf("ExecuteActivity(RunReviewerFollowup): %v", err)
+			}
+			mu.Lock()
+			gotPrompts := slices.Clone(prompts)
+			mu.Unlock()
+			if len(gotPrompts) != 2 {
+				t.Fatalf("expected 2 recorded prompts (resumed + fresh fallback), got %d", len(gotPrompts))
+			}
+			if strings.Contains(gotPrompts[0], "Standing global rule XYZ.") {
+				t.Fatalf("resumed prompt should not inline global instructions:\n%s", gotPrompts[0])
+			}
+			hasInline := strings.Contains(gotPrompts[1], "Standing global rule XYZ.")
+			if hasInline != tc.wantInline {
+				t.Fatalf("fallback prompt inline global = %v, want %v:\n%s", hasInline, tc.wantInline, gotPrompts[1])
+			}
+		})
 	}
 }
 

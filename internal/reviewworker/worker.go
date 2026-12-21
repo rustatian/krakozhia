@@ -599,28 +599,35 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	}
 	outFile := filepath.Join(ws.jobDir, "followup_output.json")
 
-	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws)
-	promptCtx, promptCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
-	_, promptErr := a.client.RecordReviewAuditPrompt(promptCtx, &store.RecordReviewAuditPromptInput{
-		ReviewID:        in.ReviewID,
-		AuditID:         in.AuditID,
-		NodeKey:         reviewer,
-		Phase:           store.ReviewAuditPromptPhaseFollowup,
-		FindingID:       new(in.FindingID),
-		MessageID:       new(in.MessageID),
-		PromptMD:        prompt,
-		InjectedContext: ws.injectedContext,
-	})
-	promptCancel()
-	if promptErr != nil {
-		slog.Warn("failed to record follow-up prompt history",
-			"review_id", in.ReviewID,
-			"audit_id", in.AuditID,
-			"node_key", reviewer,
-			"finding_id", in.FindingID,
-			"message_id", in.MessageID,
-			"error", promptErr,
-		)
+	nonCodex := normalizeAgentKind(reviewer, "") != store.ReviewerCodex
+	recordFollowup := func(promptMD string) error {
+		promptCtx, promptCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
+		_, promptErr := a.client.RecordReviewAuditPrompt(promptCtx, &store.RecordReviewAuditPromptInput{
+			ReviewID:        in.ReviewID,
+			AuditID:         in.AuditID,
+			NodeKey:         reviewer,
+			Phase:           store.ReviewAuditPromptPhaseFollowup,
+			FindingID:       new(in.FindingID),
+			MessageID:       new(in.MessageID),
+			PromptMD:        promptMD,
+			InjectedContext: ws.injectedContext,
+		})
+		promptCancel()
+		if promptErr != nil {
+			slog.Warn("failed to record follow-up prompt history",
+				"review_id", in.ReviewID,
+				"audit_id", in.AuditID,
+				"node_key", reviewer,
+				"finding_id", in.FindingID,
+				"message_id", in.MessageID,
+				"error", promptErr,
+			)
+		}
+		return promptErr
+	}
+
+	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws, resumeSession == "" && nonCodex)
+	if promptErr := recordFollowup(prompt); promptErr != nil {
 		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
 	}
 	hb.Update(ctx, resumeSession, "Running follow-up on "+reviewer)
@@ -648,11 +655,15 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		if isWorkerStopping(ctx) {
 			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
 		}
+		freshPrompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws, nonCodex)
+		if promptErr := recordFollowup(freshPrompt); promptErr != nil {
+			return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
+		}
 		cliRes, runErr = runReviewerCLI(ctx, &reviewerRunOptions{
 			Reviewer:   reviewer,
 			Binary:     bin,
 			AgyMode:    a.cfg.AgyMode,
-			Prompt:     prompt,
+			Prompt:     freshPrompt,
 			WorkDir:    ws.workDir,
 			RefDir:     ws.refDir,
 			RepoMapDir: ws.repoMapDir,

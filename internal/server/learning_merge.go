@@ -32,6 +32,24 @@ type LearningMergeDraft struct {
 	Warnings  []string
 }
 
+// LearningMergePrompt describes the server learning consolidation system prompt for OpsService.GetPrompts.
+type LearningMergePrompt struct {
+	ID          string
+	Title       string
+	Description string
+	BodyMD      string
+}
+
+// LearningMergePromptSpec returns the read-only learning merge prompt specification.
+func LearningMergePromptSpec() LearningMergePrompt {
+	return LearningMergePrompt{
+		ID:          "server-learning-merge",
+		Title:       "Learning Merge Consolidator",
+		Description: "Consolidates overlapping knowledge-base learnings into one concise ASD-STE100 rule.",
+		BodyMD:      learningMergeSystemPrompt,
+	}
+}
+
 const (
 	learningMergeMaxTokens = 1024
 
@@ -40,7 +58,7 @@ Output format:
 {"id": "<slug>", "category": "<category>", "project": "<project_or_general>", "languages": ["<lang>"], "title": "<title>", "content": "<rule>"}
 Rules:
 - Preserve every concrete rule, command, flag, threshold, and boundary from the input learnings. Never invent new policies or drop concrete details.
-- Write "content" in clear, active-voice technical English under 550 characters (1 to 4 tight sentences) so it stays within the 600-character learning budget.
+- Write "content" in ASD-STE100 Simplified Technical English (short sentences, active voice, literal phrasing, no em-dashes or en-dashes) under 550 characters (1 to 4 tight sentences) so it stays within the 600-character learning budget.
 - "id": reuse the most fitting existing active learning ID when it still describes the merged rule, or emit a concise lowercase hyphenated slug of 2 to 6 words.
 - "category": one of "style", "discussion", "workflow", "engineering", "communication".
 - "project": "general" if any input is "general" or inputs span multiple projects, otherwise the shared project name.

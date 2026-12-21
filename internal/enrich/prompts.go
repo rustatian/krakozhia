@@ -9,6 +9,44 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
+// PromptSpec describes one read-only enrichment system prompt for OpsService.GetPrompts.
+type PromptSpec struct {
+	ID          string
+	Title       string
+	Description string
+	BodyMD      string
+}
+
+// PromptSpecs returns the enrichment system prompts in display order.
+func PromptSpecs() []PromptSpec {
+	return []PromptSpec{
+		{
+			ID:          "enrich-doc-meta",
+			Title:       "Document Metadata Summarizer",
+			Description: "Generates summaries, tags, possible superseding relationships, and related documents.",
+			BodyMD:      docMetaSystemPrompt,
+		},
+		{
+			ID:          "enrich-note-meta",
+			Title:       "Note Metadata Summarizer",
+			Description: "Generates concise summary and tags for stored developer notes.",
+			BodyMD:      noteMetaSystemPrompt,
+		},
+		{
+			ID:          "enrich-learning-extract",
+			Title:       "Collaboration Learning Extractor",
+			Description: "Extracts durable user collaboration rules from chat transcripts while routing workspace facts to notes.",
+			BodyMD:      learningExtractSystemPrompt,
+		},
+		{
+			ID:          "enrich-learning-verify",
+			Title:       "Learning Verifier and Consolidator",
+			Description: "Verifies candidate learnings against existing active, promoted, rejected, and archived rules.",
+			BodyMD:      learningVerifySystemPrompt,
+		},
+	}
+}
+
 const (
 	docMetaSystemPrompt = `You summarize technical knowledge documents and output one raw JSON object with no extra commentary.
 Keys:
@@ -28,7 +66,8 @@ Output format:
 Rules:
 - Most coding sessions contain NO new collaboration learnings. Return {"learnings": []} when none apply.
 - Extract ONLY from "User:" turns. Never extract from "Assistant:" turns, tool outputs, status updates, or automated prompts.
-- A learning must be a LONG-LIVED coding style, engineering, review, workflow, or collaboration rule that stays valid across future tasks and releases (for example: "Prefer private named structs over multi-field tuples in Rust" or "Prefer switch case over if-else in Go").
+- A learning must be a LONG-LIVED coding style, engineering, review, workflow, or collaboration procedure with an explicit trigger cue ("when X, do Y") that stays valid across future tasks and releases (for example: "When writing Rust multi-field results, prefer private named structs over tuples" or "When dispatching Go drivers, prefer switch case over if-else").
+- Separate workspace or operational facts from learnings: stable repository paths, ports, IP addresses, cluster names, versions, host layouts, or active deployment state belong in memory notes, not learnings. Omit facts even when stated as standing context.
 - Extract ONLY when the user explicitly states a standing rule ("always", "never", "remember", "I prefer", "do not") or corrects default assistant behavior in a way that stays true after the current task, PR, and release finish.
 - Do NOT extract tasks, follow-up PR instructions, ticket or milestone triage, release holds, feature design or codec/config choices, repo setup steps, session handoffs, or transient provider/error recovery. If a statement expires after one task, PR, or release, OMIT it or label "situational_decision"/"task_requirement" + "single_task_or_pr". Examples to OMIT: replacing gzip/zstd middleware and archiving repos, holding a docs PR until v3.5.0, removing an issue from a milestone, choosing Brotli quality 3 for one plugin, reverting PHP 8.6 in one PR, adding a fix to one Dependabot PR, pausing after one chapter, UI layout for one page, continuing a PR stack overnight, or retrying after a provider outage.
 - "trigger": classify honestly as one of "explicit_rule", "behavior_correction", "situational_decision", or "task_requirement".
@@ -39,7 +78,7 @@ Rules:
 - "languages": lowercase programming language slugs when the rule applies to specific languages (for example ["go"] or ["rust", "c"]), or [] when language-agnostic.
 - "category": one of "style", "discussion", "workflow", "engineering", "communication".
 - "title": short human-readable title (at most 10 words).
-- "content": 1 to 2 short active-voice sentences stating the preference and how to apply it.
+- "content": 1 to 2 short active-voice sentences stating the trigger cue and exact procedure in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.
 - Return at most 3 learnings.`
 
 	learningVerifySystemPrompt = `You are a strict learning verifier and consolidator for a developer knowledge base. Output one raw JSON object with no extra commentary.
