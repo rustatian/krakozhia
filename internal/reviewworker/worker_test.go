@@ -33,6 +33,7 @@ import (
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/workerskills"
 	"github.com/rustatian/krakozhia/skills"
 )
 
@@ -2398,12 +2399,7 @@ func TestMaterializeDBSkillsExternalLeaseAndOrphanCleanup(t *testing.T) {
 	if err := os.Chtimes(extLease, expired, expired); err != nil {
 		t.Fatalf("chtimes ext lease: %v", err)
 	}
-	skillCacheMu.Lock()
-	trash := stageStaleSkillTrashLocked(skillParent, skV2.ContentHash)
-	skillCacheMu.Unlock()
-	for _, p := range trash {
-		removeReadOnlyTree(p)
-	}
+	workerskills.ReapStaleSkills(skillParent, skV2.ContentHash, skillCacheLeaseMaxAge)
 	if _, err := os.Stat(filepath.Join(skillParent, skV1.ContentHash)); !os.IsNotExist(err) {
 		t.Fatalf("expected H1 removed after external lease expired, err=%v", err)
 	}

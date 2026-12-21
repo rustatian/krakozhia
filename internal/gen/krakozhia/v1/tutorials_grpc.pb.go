@@ -37,6 +37,7 @@ const (
 	TutorialService_DownloadTutorialArchive_FullMethodName     = "/krakozhia.v1.TutorialService/DownloadTutorialArchive"
 	TutorialService_WatchTutorialEvents_FullMethodName         = "/krakozhia.v1.TutorialService/WatchTutorialEvents"
 	TutorialService_WatchGlobalTutorialEvents_FullMethodName   = "/krakozhia.v1.TutorialService/WatchGlobalTutorialEvents"
+	TutorialService_GetTutorialContext_FullMethodName          = "/krakozhia.v1.TutorialService/GetTutorialContext"
 )
 
 // TutorialServiceClient is the client API for TutorialService service.
@@ -61,6 +62,7 @@ type TutorialServiceClient interface {
 	DownloadTutorialArchive(ctx context.Context, in *DownloadTutorialArchiveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[DownloadTutorialArchiveResponse], error)
 	WatchTutorialEvents(ctx context.Context, in *WatchTutorialEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WatchTutorialEventsResponse], error)
 	WatchGlobalTutorialEvents(ctx context.Context, in *WatchGlobalTutorialEventsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WatchGlobalTutorialEventsResponse], error)
+	GetTutorialContext(ctx context.Context, in *GetTutorialContextRequest, opts ...grpc.CallOption) (*GetTutorialContextResponse, error)
 }
 
 type tutorialServiceClient struct {
@@ -278,6 +280,16 @@ func (c *tutorialServiceClient) WatchGlobalTutorialEvents(ctx context.Context, i
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type TutorialService_WatchGlobalTutorialEventsClient = grpc.ServerStreamingClient[WatchGlobalTutorialEventsResponse]
 
+func (c *tutorialServiceClient) GetTutorialContext(ctx context.Context, in *GetTutorialContextRequest, opts ...grpc.CallOption) (*GetTutorialContextResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetTutorialContextResponse)
+	err := c.cc.Invoke(ctx, TutorialService_GetTutorialContext_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // TutorialServiceServer is the server API for TutorialService service.
 // All implementations must embed UnimplementedTutorialServiceServer
 // for forward compatibility.
@@ -300,6 +312,7 @@ type TutorialServiceServer interface {
 	DownloadTutorialArchive(*DownloadTutorialArchiveRequest, grpc.ServerStreamingServer[DownloadTutorialArchiveResponse]) error
 	WatchTutorialEvents(*WatchTutorialEventsRequest, grpc.ServerStreamingServer[WatchTutorialEventsResponse]) error
 	WatchGlobalTutorialEvents(*WatchGlobalTutorialEventsRequest, grpc.ServerStreamingServer[WatchGlobalTutorialEventsResponse]) error
+	GetTutorialContext(context.Context, *GetTutorialContextRequest) (*GetTutorialContextResponse, error)
 	mustEmbedUnimplementedTutorialServiceServer()
 }
 
@@ -363,6 +376,9 @@ func (UnimplementedTutorialServiceServer) WatchTutorialEvents(*WatchTutorialEven
 }
 func (UnimplementedTutorialServiceServer) WatchGlobalTutorialEvents(*WatchGlobalTutorialEventsRequest, grpc.ServerStreamingServer[WatchGlobalTutorialEventsResponse]) error {
 	return status.Error(codes.Unimplemented, "method WatchGlobalTutorialEvents not implemented")
+}
+func (UnimplementedTutorialServiceServer) GetTutorialContext(context.Context, *GetTutorialContextRequest) (*GetTutorialContextResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetTutorialContext not implemented")
 }
 func (UnimplementedTutorialServiceServer) mustEmbedUnimplementedTutorialServiceServer() {}
 func (UnimplementedTutorialServiceServer) testEmbeddedByValue()                         {}
@@ -688,6 +704,24 @@ func _TutorialService_WatchGlobalTutorialEvents_Handler(srv interface{}, stream 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type TutorialService_WatchGlobalTutorialEventsServer = grpc.ServerStreamingServer[WatchGlobalTutorialEventsResponse]
 
+func _TutorialService_GetTutorialContext_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetTutorialContextRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(TutorialServiceServer).GetTutorialContext(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: TutorialService_GetTutorialContext_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(TutorialServiceServer).GetTutorialContext(ctx, req.(*GetTutorialContextRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // TutorialService_ServiceDesc is the grpc.ServiceDesc for TutorialService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -754,6 +788,10 @@ var TutorialService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "UpdateTutorialCommentStatus",
 			Handler:    _TutorialService_UpdateTutorialCommentStatus_Handler,
+		},
+		{
+			MethodName: "GetTutorialContext",
+			Handler:    _TutorialService_GetTutorialContext_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

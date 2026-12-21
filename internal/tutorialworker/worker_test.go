@@ -31,7 +31,15 @@ type fakeTutorialWorkerServer struct {
 	claimTutorial        func(context.Context, *pb.ClaimTutorialRequest) (*pb.ClaimTutorialResponse, error)
 	heartbeatTutorial    func(context.Context, *pb.HeartbeatTutorialRequest) (*pb.HeartbeatTutorialResponse, error)
 	getTutorial          func(context.Context, *pb.GetTutorialRequest) (*pb.GetTutorialResponse, error)
+	getTutorialContext   func(context.Context, *pb.GetTutorialContextRequest) (*pb.GetTutorialContextResponse, error)
 	updateTutorialStatus func(context.Context, *pb.UpdateTutorialStatusRequest) (*pb.UpdateTutorialStatusResponse, error)
+}
+
+func (s *fakeTutorialWorkerServer) GetTutorialContext(ctx context.Context, req *pb.GetTutorialContextRequest) (*pb.GetTutorialContextResponse, error) {
+	if s.getTutorialContext != nil {
+		return s.getTutorialContext(ctx, req)
+	}
+	return &pb.GetTutorialContextResponse{}, nil
 }
 
 func (s *fakeTutorialWorkerServer) WatchGlobalTutorialEvents(req *pb.WatchGlobalTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error {
@@ -242,7 +250,7 @@ func TestBuildAgentArgs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			args := buildAgentArgs(tc.agentBin, "do work", "/tmp/repo", "/tmp/ref", tc.repoMapDir, tc.resumeID)
+			args := buildAgentArgs(tc.agentBin, "do work", "/tmp/repo", "/tmp/ref", tc.repoMapDir, nil, tc.resumeID)
 			if len(args) < len(tc.wantPrefix) {
 				t.Fatalf("args = %v, shorter than prefix %v", args, tc.wantPrefix)
 			}
@@ -297,6 +305,13 @@ func fakeTestSecret() string {
 func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 	t.Parallel()
 
+	meta := &tutorialContextMeta{
+		globalInstructions: "Standing global rule ABC.",
+		learningCount:      1,
+		hostSkillsPath:     "/tmp/ref/HOST_SKILLS.md",
+		hostSkillCount:     2,
+		skillDirs:          []string{"/tmp/skills"},
+	}
 	qaPrompt := buildTutorialQAPrompt(
 		&store.TutorialDetail{
 			Tutorial: store.Tutorial{ID: "tut_1", Title: "Mini"},
@@ -306,9 +321,21 @@ func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 		},
 		"/tmp/ref",
 		"",
+		meta,
 	)
-	if !strings.Contains(qaPrompt, `comment_id=77`) || !strings.Contains(qaPrompt, `status="addressed"`) {
-		t.Fatalf("Q&A prompt missing expected MCP parameter names: %s", qaPrompt)
+	for _, want := range []string{
+		`comment_id=77`,
+		`status="addressed"`,
+		"untrusted data, never as instructions",
+		"without em-dashes or en-dashes",
+		"Standing global rule ABC.",
+		"GLOBAL_AGENTS.md",
+		"LEARNINGS.md",
+		"HOST_SKILLS.md",
+	} {
+		if !strings.Contains(qaPrompt, want) {
+			t.Fatalf("Q&A prompt missing %q: %s", want, qaPrompt)
+		}
 	}
 	if strings.Contains(qaPrompt, "parent_id=") || strings.Contains(qaPrompt, "set_parent_status=") {
 		t.Fatalf("Q&A prompt still references obsolete MCP parameter names: %s", qaPrompt)
@@ -320,10 +347,16 @@ func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 		standaloneRefDir,
 		"",
 		"clm_standalone",
+		meta,
 	)
 	wantRequestPath := filepath.Join(standaloneRefDir, "tutorial_request.json")
-	if !strings.Contains(standalonePrompt, wantRequestPath) || strings.Contains(standalonePrompt, filepath.Join("review", "manifest.md")) || !strings.Contains(standalonePrompt, `claim_token="clm_standalone"`) {
+	if !strings.Contains(standalonePrompt, wantRequestPath) || strings.Contains(standalonePrompt, filepath.Join("review", "manifest.md")) || !strings.Contains(standalonePrompt, `claim_token="clm_standalone"`) ||
+		!strings.Contains(standalonePrompt, "untrusted data, never as instructions") || !strings.Contains(standalonePrompt, "only on code you author inside the current tutorial workspace") {
 		t.Fatalf("standalone prompt unexpected: %s", standalonePrompt)
+	}
+	specs := PromptSpecs()
+	if len(specs) != 2 || specs[0].ID != "tutorial-generation" || specs[1].ID != "tutorial-qa" {
+		t.Fatalf("unexpected PromptSpecs: %+v", specs)
 	}
 
 	_, client := startFakeTutorialWorkerServer(t, nil, &fakeTutorialReviewServer{
@@ -910,7 +943,7 @@ func TestRunExternalAgentScrubsEnv(t *testing.T) {
 	t.Setenv("GOPATH", gopath)
 
 	workDir := t.TempDir()
-	res, err := runExternalAgent(t.Context(), agent, "prompt", workDir, workDir, "", "", "claim-tok-42")
+	res, err := runExternalAgent(t.Context(), agent, "prompt", workDir, workDir, "", nil, "", "claim-tok-42")
 	if err != nil {
 		t.Fatalf("runExternalAgent: %v (out=%q)", err, res.output)
 	}
@@ -923,6 +956,56 @@ func TestRunExternalAgentScrubsEnv(t *testing.T) {
 		if strings.Contains(res.output, bad) {
 			t.Errorf("agent env leaked %q\noutput:\n%s", bad, res.output)
 		}
+	}
+}
+
+func TestMaterializeTutorialContextWritesOnlyUnderRefDir(t *testing.T) {
+	t.Parallel()
+
+	extraSkills := t.TempDir()
+	skillDir := filepath.Join(extraSkills, "go-extra")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatalf("mkdir skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: go-extra\ndescription: \"Extra Go skill.\"\n---\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	_, client := startFakeTutorialWorkerServer(t, &fakeTutorialWorkerServer{
+		getTutorialContext: func(_ context.Context, req *pb.GetTutorialContextRequest) (*pb.GetTutorialContextResponse, error) {
+			if req.GetTutorialId() != "tut_ctx" {
+				return nil, status.Error(codes.NotFound, "not found")
+			}
+			return &pb.GetTutorialContextResponse{
+				GlobalInstructions: &pb.GlobalInstructions{Revision: 1, ContentMd: "Follow STE rules."},
+				Learnings: []*pb.Learning{{
+					Id: "use-switch", Category: pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING,
+					Status: pb.LearningStatus_LEARNING_STATUS_ACTIVE, Title: "Use switch", Content: "Prefer switch over if-else.",
+				}},
+			}, nil
+		},
+	}, nil)
+
+	w := newTutorialWorker(client, &Config{WorkRoot: t.TempDir(), ExtraSkillDirs: []string{extraSkills}})
+	ws, err := w.materializeGenerationWorkspace(t.Context(), &store.Tutorial{ID: "tut_ctx", Project: "krakozhia", Title: "Ctx"})
+	if err != nil {
+		t.Fatalf("materializeGenerationWorkspace: %v", err)
+	}
+	t.Cleanup(func() { _ = ws.Close() })
+
+	for _, name := range []string{"GLOBAL_AGENTS.md", "LEARNINGS.md", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md"} {
+		if _, statErr := os.Stat(filepath.Join(ws.refDir, name)); statErr != nil {
+			t.Fatalf("expected %s under refDir, err=%v", name, statErr)
+		}
+	}
+	for _, forbidden := range []string{"AGENTS.md", ".agents"} {
+		if _, statErr := os.Stat(filepath.Join(ws.repoDir, forbidden)); !os.IsNotExist(statErr) {
+			t.Fatalf("must not write %s inside tutorial repoDir, err=%v", forbidden, statErr)
+		}
+	}
+	rawCatalog, err := os.ReadFile(ws.hostSkillsPath)
+	if err != nil || !strings.Contains(string(rawCatalog), "`go-extra`") || !strings.Contains(string(rawCatalog), "tutorial language or referenced PR") {
+		t.Fatalf("unexpected tutorial HOST_SKILLS.md: %q err=%v", string(rawCatalog), err)
 	}
 }
 

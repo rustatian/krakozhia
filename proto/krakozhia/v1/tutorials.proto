@@ -4,6 +4,7 @@ package krakozhia.v1;
 
 import "google/protobuf/timestamp.proto";
 import "krakozhia/v1/common.proto";
+import "krakozhia/v1/reviews.proto";
 
 option go_package = "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1;krakozhiav1";
 
@@ -26,6 +27,7 @@ service TutorialService {
   rpc DownloadTutorialArchive(DownloadTutorialArchiveRequest) returns (stream DownloadTutorialArchiveResponse);
   rpc WatchTutorialEvents(WatchTutorialEventsRequest) returns (stream WatchTutorialEventsResponse);
   rpc WatchGlobalTutorialEvents(WatchGlobalTutorialEventsRequest) returns (stream WatchGlobalTutorialEventsResponse);
+  rpc GetTutorialContext(GetTutorialContextRequest) returns (GetTutorialContextResponse);
 }
 
 message TutorialComparisonCard {
@@ -425,4 +427,14 @@ message WatchGlobalTutorialEventsRequest {
 
 message WatchGlobalTutorialEventsResponse {
   TutorialEvent event = 1;
+}
+
+message GetTutorialContextRequest {
+  string tutorial_id = 1;
+}
+
+message GetTutorialContextResponse {
+  GlobalInstructions global_instructions = 1;
+  repeated Learning learnings = 2;
+  repeated ReviewSkill review_skills = 3;
 }

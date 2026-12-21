@@ -114,3 +114,10 @@ type MCPGetTutorialResponse struct {
 	Notes    []store.TutorialNote          `json:"notes"`
 	Comments []store.TutorialCommentThread `json:"comments"`
 }
+
+// TutorialContextResponse bundles global instructions, scoped learnings, and lens-filtered skills for tutorial workers.
+type TutorialContextResponse struct {
+	GlobalInstructions *store.GlobalInstructions `json:"global_instructions,omitempty"`
+	Learnings          []store.Learning          `json:"learnings"`
+	ReviewSkills       []store.ReviewSkill       `json:"review_skills"`
+}

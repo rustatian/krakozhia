@@ -294,6 +294,7 @@ func newTutorialWorkerCmd(env *clibase.Env) *cobra.Command {
 		once           bool
 		keepWorkspaces bool
 		repoMaps       clibase.RepoMapFlag
+		skillsDirs     []string
 	)
 	cmd := &cobra.Command{
 		Use:   "worker",
@@ -319,6 +320,7 @@ Pass --once to drain pending tutorials and open learner comments and exit.`,
 				AgentCmd:       strings.TrimSpace(agentCmd),
 				WorkRoot:       strings.TrimSpace(workRoot),
 				RepoMap:        repoMaps,
+				ExtraSkillDirs: skillsDirs,
 				Heartbeat:      heartbeat,
 				StaleAfter:     staleAfter,
 				JobTimeout:     jobTimeout,
@@ -343,6 +345,7 @@ Pass --once to drain pending tutorials and open learner comments and exit.`,
 	cmd.Flags().BoolVar(&once, "once", false, "Process pending tutorials and open comments, then exit")
 	cmd.Flags().BoolVar(&keepWorkspaces, "keep-workspaces", false, "Retain job directories under --work-root after completion")
 	cmd.Flags().Var(&repoMaps, "repo-map", "Repeatable read-only local checkout mapping in project=/abs/path format")
+	cmd.Flags().StringArrayVar(&skillsDirs, "skills-dir", nil, "Repeatable extra local skill directory passed read-only to the agent")
 	return cmd
 }
 

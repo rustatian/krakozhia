@@ -1208,7 +1208,7 @@ func materializeReviewAuditWorkspace(
 	}
 	dbSkillDirs := make([]string, len(dbSkillPins))
 	for i := range dbSkillPins {
-		dbSkillDirs[i] = dbSkillPins[i].dir
+		dbSkillDirs[i] = dbSkillPins[i].Dir
 	}
 	hostDirs, hostOnlySkills := discoverHostSkills(defaultHostSkillRoots(extraSkillDirs))
 	skillDirs, hostSkills := mergeSkillEntries(dbSkillDirs, dbSkills, hostDirs, hostOnlySkills)

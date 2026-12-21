@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path"
-	"slices"
 	"strings"
 	"time"
 
@@ -328,49 +326,6 @@ func (s *Service) ListAuditPromptHistory(ctx context.Context, reviewID, auditID 
 	return s.store.ListReviewAuditPromptHistory(ctx, reviewID, auditID)
 }
 
-func collectReviewFilePaths(files []store.ReviewFile) []string {
-	out := make([]string, 0, len(files))
-	for i := range files {
-		f := &files[i]
-		if f.ChangeType == store.FileChangeContext || strings.TrimSpace(f.OmittedReason) != "" || store.IsReviewLockfile(f.Path) {
-			continue
-		}
-		if p := strings.TrimSpace(f.Path); p != "" {
-			out = append(out, p)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}
-
-func collectReviewLanguages(files []store.ReviewFile) []string {
-	var langs []string
-	addToken := func(raw string) {
-		norm, err := store.NormalizeLearningLanguage(raw)
-		if err != nil {
-			return
-		}
-		langs = append(langs, norm)
-	}
-	for i := range files {
-		f := &files[i]
-		if f.Language != "" {
-			addToken(f.Language)
-			continue
-		}
-		base := strings.ToLower(path.Base(f.Path))
-		if base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") {
-			addToken("docker")
-			continue
-		}
-		if ext := strings.TrimPrefix(strings.ToLower(path.Ext(base)), "."); ext != "" {
-			addToken(ext)
-		}
-	}
-	slices.Sort(langs)
-	return slices.Compact(langs)
-}
-
 func (s *Service) loadDesignDoc(ctx context.Context, designDocID string) (*store.Document, error) {
 	if strings.TrimSpace(designDocID) == "" {
 		return nil, nil
@@ -447,7 +402,7 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 		return api.ReviewAuditContextResponse{}, giErr
 	}
 
-	langs := collectReviewLanguages(detail.Files)
+	langs := store.CollectReviewLanguages(detail.Files)
 	filter := store.LearningFilter{
 		Status:         store.LearningStatusActive,
 		Project:        detail.Review.Project,
@@ -468,7 +423,7 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 		resp.Learnings = learnings
 	}
 
-	filePaths := collectReviewFilePaths(detail.Files)
+	filePaths := store.CollectReviewFilePaths(detail.Files)
 	skillFilter := store.ReviewSkillFilter{
 		Project:        detail.Review.Project,
 		IncludeGeneral: true,

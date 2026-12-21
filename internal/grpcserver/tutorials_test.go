@@ -601,3 +601,164 @@ func TestTutorialServiceIntegration(t *testing.T) {
 		}
 	}
 }
+
+func TestGetTutorialContextIntegration(t *testing.T) {
+	st := openGRPCTestStore(t)
+	env := newGRPCTestEnv(t, server.Config{Store: st}, testGRPCToken)
+	ctx := authedCtx(t.Context(), testGRPCToken)
+
+	if _, err := st.SaveGlobalInstructions(ctx, store.SaveGlobalInstructionsInput{
+		ContentMD:   "# Global\nFollow ASD-STE100.",
+		SourceAgent: "human",
+	}); err != nil {
+		t.Fatalf("SaveGlobalInstructions: %v", err)
+	}
+
+	seedLearnings := []store.SaveLearningInput{
+		{ID: "l-go", Category: "engineering", Languages: []string{"go"}, Title: "Go rule", Content: "Use switch.", Status: store.LearningStatusActive},
+		{ID: "l-agnostic", Category: "workflow", Title: "General rule", Content: "Sign commits.", Status: store.LearningStatusActive},
+		{ID: "l-rust", Category: "engineering", Languages: []string{"rust"}, Title: "Rust rule", Content: "Prefer structs.", Status: store.LearningStatusActive},
+		{ID: "l-cand", Category: "engineering", Languages: []string{"go"}, Title: "Candidate", Content: "Ignored.", Status: store.LearningStatusCandidate},
+	}
+	for _, l := range seedLearnings {
+		if _, err := st.SaveLearning(ctx, l); err != nil {
+			t.Fatalf("SaveLearning(%s): %v", l.ID, err)
+		}
+	}
+
+	skillMD := func(name string) []store.ReviewSkillFileInput {
+		return []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: " + name + "\ndescription: Test skill.\n---\n")}}
+	}
+	seedSkills := []store.UpsertReviewSkillInput{
+		{Name: "tut-go", Languages: new([]string{"go"}), Lenses: new([]string{"tutorial-worker"}), Files: skillMD("tut-go")},
+		{Name: "tut-agnostic", Files: skillMD("tut-agnostic")},
+		{Name: "codex-go", Languages: new([]string{"go"}), Lenses: new([]string{"codex"}), Files: skillMD("codex-go")},
+		{Name: "tut-rust", Languages: new([]string{"rust"}), Lenses: new([]string{"tutorial-worker"}), Files: skillMD("tut-rust")},
+		{Name: "tut-ci", Languages: new([]string{"yaml"}), PathPatterns: new([]string{".github/workflows/**"}), Lenses: new([]string{"tutorial-worker"}), Files: skillMD("tut-ci")},
+		{Name: "infra-ci", Languages: new([]string{"yaml"}), PathPatterns: new([]string{".github/workflows/**"}), Lenses: new([]string{"infra-ops"}), Files: skillMD("infra-ci")},
+	}
+	for i := range seedSkills {
+		if _, err := st.UpsertReviewSkill(ctx, &seedSkills[i]); err != nil {
+			t.Fatalf("UpsertReviewSkill(%s): %v", seedSkills[i].Name, err)
+		}
+	}
+
+	standalone, err := env.tuts.CreateTutorial(ctx, &pb.CreateTutorialRequest{
+		Project:  "krakozhia",
+		Title:    "Standalone Go",
+		Language: "go",
+	})
+	if err != nil {
+		t.Fatalf("CreateTutorial standalone: %v", err)
+	}
+
+	revWithFiles, err := env.reviews.CreateReview(ctx, &pb.CreateReviewRequest{
+		Project: "krakozhia",
+		Title:   "Go and CI",
+		Files: []*pb.ReviewFileInput{
+			{Path: "cmd/app/main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "go", AfterContent: "package main\nfunc main() {}\n"},
+			{Path: ".github/workflows/ci.yaml", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, Language: "yaml", BeforeContent: "name: a\n", AfterContent: "name: b\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview with files: %v", err)
+	}
+	revWithFilesID := revWithFiles.GetReviewId()
+	if _, err := st.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     revWithFilesID,
+		SummaryMD:    "Go and CI change.",
+		ReadingOrder: []string{"cmd/app/main.go", ".github/workflows/ci.yaml"},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes with files: %v", err)
+	}
+	linkedWithFiles, err := env.tuts.CreateTutorial(ctx, &pb.CreateTutorialRequest{
+		Project:  "krakozhia",
+		ReviewId: &revWithFilesID,
+		Title:    "Linked Go and CI",
+	})
+	if err != nil {
+		t.Fatalf("CreateTutorial linked: %v", err)
+	}
+
+	revSkippedOnly, err := env.reviews.CreateReview(ctx, &pb.CreateReviewRequest{
+		Project: "krakozhia",
+		Title:   "Generated only",
+		Files: []*pb.ReviewFileInput{
+			{Path: "gen/out.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "go", OmittedReason: "generated"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview skipped-only: %v", err)
+	}
+	revSkippedID := revSkippedOnly.GetReviewId()
+	if _, err := st.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     revSkippedID,
+		SummaryMD:    "Generated only.",
+		ReadingOrder: []string{"gen/out.go"},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes skipped-only: %v", err)
+	}
+	linkedSkipped, err := env.tuts.CreateTutorial(ctx, &pb.CreateTutorialRequest{
+		Project:  "krakozhia",
+		ReviewId: &revSkippedID,
+		Title:    "Linked skipped only",
+		Language: "go",
+	})
+	if err != nil {
+		t.Fatalf("CreateTutorial skipped: %v", err)
+	}
+
+	cases := []struct {
+		name          string
+		tutorialID    string
+		wantLearnings []string
+		wantSkills    []string
+	}{
+		{
+			name:          "standalone language scoping",
+			tutorialID:    standalone.GetTutorial().GetTutorial().GetId(),
+			wantLearnings: []string{"l-agnostic", "l-go"},
+			wantSkills:    []string{"tut-agnostic", "tut-go"},
+		},
+		{
+			name:          "linked review path and tutorial-worker lens",
+			tutorialID:    linkedWithFiles.GetTutorial().GetTutorial().GetId(),
+			wantLearnings: []string{"l-agnostic", "l-go"},
+			wantSkills:    []string{"tut-agnostic", "tut-ci", "tut-go"},
+		},
+		{
+			name:          "skipped-files-only review forces language-agnostic skills",
+			tutorialID:    linkedSkipped.GetTutorial().GetTutorial().GetId(),
+			wantLearnings: []string{"l-agnostic", "l-go"},
+			wantSkills:    []string{"tut-agnostic"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := env.tuts.GetTutorialContext(ctx, &pb.GetTutorialContextRequest{TutorialId: tc.tutorialID})
+			if err != nil {
+				t.Fatalf("GetTutorialContext: %v", err)
+			}
+			if gi := resp.GetGlobalInstructions(); gi == nil || !strings.Contains(gi.GetContentMd(), "ASD-STE100") {
+				t.Fatalf("unexpected global instructions: %+v", gi)
+			}
+			gotLearnings := make([]string, 0, len(resp.GetLearnings()))
+			for _, l := range resp.GetLearnings() {
+				gotLearnings = append(gotLearnings, l.GetId())
+			}
+			slices.Sort(gotLearnings)
+			if !slices.Equal(gotLearnings, tc.wantLearnings) {
+				t.Fatalf("learnings = %v, want %v", gotLearnings, tc.wantLearnings)
+			}
+			gotSkills := make([]string, 0, len(resp.GetReviewSkills()))
+			for _, sk := range resp.GetReviewSkills() {
+				gotSkills = append(gotSkills, sk.GetName())
+			}
+			slices.Sort(gotSkills)
+			if !slices.Equal(gotSkills, tc.wantSkills) {
+				t.Fatalf("skills = %v, want %v", gotSkills, tc.wantSkills)
+			}
+		})
+	}
+}

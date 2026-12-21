@@ -353,3 +353,19 @@ func (s *tutorialServer) WatchGlobalTutorialEvents(req *pb.WatchGlobalTutorialEv
 	)
 	return toGRPCError(err)
 }
+
+func (s *tutorialServer) GetTutorialContext(ctx context.Context, req *pb.GetTutorialContextRequest) (*pb.GetTutorialContextResponse, error) {
+	res, err := s.srv.Tutorials().GetTutorialContext(ctx, req.GetTutorialId())
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	learnings := make([]*pb.Learning, 0, len(res.Learnings))
+	for i := range res.Learnings {
+		learnings = append(learnings, learningToProto(&res.Learnings[i]))
+	}
+	return &pb.GetTutorialContextResponse{
+		GlobalInstructions: globalInstructionsToProto(res.GlobalInstructions),
+		Learnings:          learnings,
+		ReviewSkills:       reviewSkillsToProto(res.ReviewSkills),
+	}, nil
+}
