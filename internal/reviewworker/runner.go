@@ -207,7 +207,7 @@ func buildReviewerCommandArgs(opts *reviewerRunOptions) []string {
 		return args
 	default:
 		mode := cmp.Or(strings.TrimSpace(opts.AgyMode), "plan")
-		args := []string{"--no-server", "-p", opts.Prompt, "--output-format", "stream-json", "--mode", mode, "--add-dir", opts.RefDir}
+		args := []string{"--no-server", "-p", opts.Prompt, "--output-format", "stream-json", "--mode", mode, "--dangerously-skip-permissions", "--add-dir", opts.RefDir}
 		if opts.SchemaPath != "" {
 			args = append(args, "--json-schema", opts.SchemaPath)
 		}
