@@ -10,7 +10,9 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
-use crate::api::{BuiltinSkillItem, GrpcClient, PromptTemplateItem, PromptsCatalog};
+use crate::api::{
+    BuiltinSkillItem, GrpcClient, PromptTemplateItem, PromptsCatalog, ReviewSkillSummaryItem,
+};
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
@@ -18,6 +20,83 @@ use crate::ui::kit::{
     error_panel, grouped_card, neutral_badge, pane_header, section_header, surface_card,
     tone_badge,
 };
+
+const CATEGORY_ORDER: &[&str] = &["review", "review-lens", "tutorial", "enrichment", "merge"];
+
+struct PromptCategoryGroup<'a> {
+    label: String,
+    templates: Vec<&'a PromptTemplateItem>,
+}
+
+fn normalized_category(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "review"
+    } else {
+        trimmed
+    }
+}
+
+fn category_label(category: &str) -> String {
+    match category {
+        "review" => "Review prompts".to_string(),
+        "review-lens" => "Review lens prompts".to_string(),
+        "tutorial" => "Tutorial prompts".to_string(),
+        "enrichment" => "Enrichment prompts".to_string(),
+        "merge" => "Merge prompts".to_string(),
+        other => format!("{other} prompts"),
+    }
+}
+
+fn group_templates<'a>(templates: &[&'a PromptTemplateItem]) -> Vec<PromptCategoryGroup<'a>> {
+    let mut groups: Vec<PromptCategoryGroup<'a>> = Vec::new();
+    for &cat in CATEGORY_ORDER {
+        let items: Vec<&'a PromptTemplateItem> = templates
+            .iter()
+            .copied()
+            .filter(|tpl| normalized_category(&tpl.category) == cat)
+            .collect();
+        if !items.is_empty() {
+            groups.push(PromptCategoryGroup {
+                label: category_label(cat),
+                templates: items,
+            });
+        }
+    }
+
+    let mut extra_cats: Vec<&'a str> = templates
+        .iter()
+        .map(|tpl| normalized_category(&tpl.category))
+        .filter(|cat| !CATEGORY_ORDER.contains(cat))
+        .collect();
+    extra_cats.sort_unstable();
+    extra_cats.dedup();
+    for cat in extra_cats {
+        let items: Vec<&'a PromptTemplateItem> = templates
+            .iter()
+            .copied()
+            .filter(|tpl| normalized_category(&tpl.category) == cat)
+            .collect();
+        if !items.is_empty() {
+            groups.push(PromptCategoryGroup {
+                label: category_label(cat),
+                templates: items,
+            });
+        }
+    }
+    groups
+}
+
+fn format_compact_bytes(bytes: i64) -> String {
+    let b = bytes.max(0);
+    if b < 1024 {
+        format!("{b} B")
+    } else if b < 1024 * 1024 {
+        format!("{:.1} KiB", b as f64 / 1024.0)
+    } else {
+        format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0))
+    }
+}
 
 /// Events emitted from `PromptsView` to `AppShell`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +106,7 @@ pub enum PromptsViewEvent {
 
 impl EventEmitter<PromptsViewEvent> for PromptsView {}
 
-/// Read-only inspector for base reviewer prompt templates and bundled agent skills.
+/// Read-only inspector for agent prompt templates, bundled skills, and database review skills.
 pub struct PromptsView {
     pub(crate) catalog: Option<PromptsCatalog>,
     pub(crate) filter_input: Entity<InputState>,
@@ -49,7 +128,7 @@ impl PromptsView {
     pub fn new(connected: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter prompt templates and skills...")
+                .placeholder("Filter prompts and skills...")
                 .clean_on_escape()
         });
         let filter_sub = cx.subscribe(&filter_input, |this, input, event: &InputEvent, cx| {
@@ -207,6 +286,7 @@ impl PromptsView {
             || tpl.title.to_ascii_lowercase().contains(q)
             || tpl.description.to_ascii_lowercase().contains(q)
             || tpl.body_md.to_ascii_lowercase().contains(q)
+            || tpl.category.to_ascii_lowercase().contains(q)
     }
 
     pub(crate) fn matches_skill(&self, skill: &BuiltinSkillItem) -> bool {
@@ -217,6 +297,28 @@ impl PromptsView {
         skill.name.to_ascii_lowercase().contains(q)
             || skill.description.to_ascii_lowercase().contains(q)
             || skill.content_md.to_ascii_lowercase().contains(q)
+    }
+
+    pub(crate) fn matches_review_skill(&self, skill: &ReviewSkillSummaryItem) -> bool {
+        if self.filter_query.is_empty() {
+            return true;
+        }
+        let q = &self.filter_query;
+        skill.name.to_ascii_lowercase().contains(q)
+            || skill.description.to_ascii_lowercase().contains(q)
+            || skill.project.to_ascii_lowercase().contains(q)
+            || skill
+                .languages
+                .iter()
+                .any(|lang| lang.to_ascii_lowercase().contains(q))
+            || skill
+                .path_patterns
+                .iter()
+                .any(|pat| pat.to_ascii_lowercase().contains(q))
+            || skill
+                .lenses
+                .iter()
+                .any(|lens| lens.to_ascii_lowercase().contains(q))
     }
 }
 
@@ -301,7 +403,7 @@ impl gpui::Render for PromptsView {
             .child(pane_header(
                 "Agent prompts & skills",
                 Some(
-                    "Base reviewer prompt templates and bundled Krakozhia skills served over gRPC."
+                    "Agent prompt templates, bundled skills, and database review skills served over gRPC."
                         .into(),
                 ),
                 None,
@@ -342,124 +444,146 @@ impl gpui::Render for PromptsView {
                 .iter()
                 .filter(|tpl| self.matches_template(tpl))
                 .collect();
-            let templates_card = if filtered_templates.is_empty() {
-                surface_card(palette)
-                    .child(empty_state(
-                        IconName::FileCode,
-                        "No matching templates",
-                        "No prompt templates match the active filter.",
-                        None,
-                        palette,
-                    ))
-                    .into_any_element()
+            if filtered_templates.is_empty() {
+                body = body.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(Metrics::LABEL_GAP))
+                        .child(section_header("Prompt templates (0)", None, palette))
+                        .child(surface_card(palette).child(empty_state(
+                            IconName::FileCode,
+                            "No matching templates",
+                            "No prompt templates match the active filter.",
+                            None,
+                            palette,
+                        ))),
+                );
             } else {
-                let rows = filtered_templates
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, tpl)| {
-                        let expanded = self.expanded_templates.contains(&tpl.id);
-                        let toggle_id = tpl.id.clone();
+                for (cat_idx, group) in group_templates(&filtered_templates).into_iter().enumerate()
+                {
+                    let rows = group
+                        .templates
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, tpl)| {
+                            let expanded = self.expanded_templates.contains(&tpl.id);
+                            let toggle_id = tpl.id.clone();
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .px(px(14.))
+                                        .py(px(6.))
+                                        .child(
+                                            h_flex()
+                                                .id(SharedString::from(format!(
+                                                    "prompt-tpl-{cat_idx}-{idx}"
+                                                )))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .px(px(6.))
+                                                .py(px(4.))
+                                                .ml(px(-6.))
+                                                .rounded(px(Metrics::RADIUS_SM))
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(palette.hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_template(toggle_id.clone(), cx);
+                                                }))
+                                                .child(div().flex_shrink_0().child(lucide_icon(
+                                                    if expanded {
+                                                        IconName::ChevronDown
+                                                    } else {
+                                                        IconName::ChevronRight
+                                                    },
+                                                    px(ICON_MICRO),
+                                                    palette.fg_muted,
+                                                )))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .text_size(px(Metrics::TYPE_UI))
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(palette.fg)
+                                                        .truncate()
+                                                        .child(tpl.title.clone()),
+                                                )
+                                                .child(
+                                                    neutral_badge(tpl.id.clone(), palette)
+                                                        .font_family(MONO_FONT),
+                                                ),
+                                        )
+                                        .child(
+                                            div().flex_shrink_0().child(
+                                                copy_button(
+                                                    format!("copy-tpl-{}", tpl.id),
+                                                    tpl.body_md.clone(),
+                                                    ActionSize::Row,
+                                                    palette,
+                                                )
+                                                .tooltip("Copy prompt template"),
+                                            ),
+                                        ),
+                                )
+                                .when(expanded, |el| {
+                                    el.child(
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .px(px(14.))
+                                            .pb(px(14.))
+                                            .pt(px(8.))
+                                            .border_t_1()
+                                            .border_color(palette.border_subtle)
+                                            .gap(px(8.))
+                                            .when(!tpl.description.trim().is_empty(), |col| {
+                                                col.child(
+                                                    div()
+                                                        .text_size(px(Metrics::TYPE_DESC))
+                                                        .text_color(palette.fg_muted)
+                                                        .child(tpl.description.clone()),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .p(px(12.))
+                                                    .rounded(px(Metrics::RADIUS_MD))
+                                                    .bg(palette.bg)
+                                                    .border_1()
+                                                    .border_color(palette.border)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(Metrics::TYPE_DESC))
+                                                    .text_color(palette.fg)
+                                                    .child(tpl.body_md.clone()),
+                                            ),
+                                    )
+                                })
+                                .into_any_element()
+                        })
+                        .collect();
+                    body = body.child(
                         v_flex()
                             .w_full()
                             .min_w_0()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .px(px(14.))
-                                    .py(px(6.))
-                                    .child(
-                                        h_flex()
-                                            .id(SharedString::from(format!("prompt-tpl-{idx}")))
-                                            .flex_1()
-                                            .min_w_0()
-                                            .px(px(6.))
-                                            .py(px(4.))
-                                            .ml(px(-6.))
-                                            .rounded(px(Metrics::RADIUS_SM))
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(palette.hover))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_template(toggle_id.clone(), cx);
-                                            }))
-                                            .child(div().flex_shrink_0().child(lucide_icon(
-                                                if expanded {
-                                                    IconName::ChevronDown
-                                                } else {
-                                                    IconName::ChevronRight
-                                                },
-                                                px(ICON_MICRO),
-                                                palette.fg_muted,
-                                            )))
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .text_size(px(Metrics::TYPE_UI))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(palette.fg)
-                                                    .truncate()
-                                                    .child(tpl.title.clone()),
-                                            )
-                                            .child(
-                                                neutral_badge(tpl.id.clone(), palette)
-                                                    .font_family(MONO_FONT),
-                                            ),
-                                    )
-                                    .child(
-                                        div().flex_shrink_0().child(
-                                            copy_button(
-                                                format!("copy-tpl-{}", tpl.id),
-                                                tpl.body_md.clone(),
-                                                ActionSize::Row,
-                                                palette,
-                                            )
-                                            .tooltip("Copy prompt template"),
-                                        ),
-                                    ),
-                            )
-                            .when(expanded, |el| {
-                                el.child(
-                                    v_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .px(px(14.))
-                                        .pb(px(14.))
-                                        .pt(px(8.))
-                                        .border_t_1()
-                                        .border_color(palette.border_subtle)
-                                        .gap(px(8.))
-                                        .when(!tpl.description.trim().is_empty(), |col| {
-                                            col.child(
-                                                div()
-                                                    .text_size(px(Metrics::TYPE_DESC))
-                                                    .text_color(palette.fg_muted)
-                                                    .child(tpl.description.clone()),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .p(px(12.))
-                                                .rounded(px(Metrics::RADIUS_MD))
-                                                .bg(palette.bg)
-                                                .border_1()
-                                                .border_color(palette.border)
-                                                .font_family(MONO_FONT)
-                                                .text_size(px(Metrics::TYPE_DESC))
-                                                .text_color(palette.fg)
-                                                .child(tpl.body_md.clone()),
-                                        ),
-                                )
-                            })
-                            .into_any_element()
-                    })
-                    .collect();
-                grouped_card(rows, palette)
-            };
+                            .gap(px(Metrics::LABEL_GAP))
+                            .child(section_header(
+                                format!("{} ({})", group.label, group.templates.len()),
+                                None,
+                                palette,
+                            ))
+                            .child(grouped_card(rows, palette)),
+                    );
+                }
+            }
 
             let filtered_skills: Vec<&BuiltinSkillItem> = cat
                 .skills
@@ -591,22 +715,143 @@ impl gpui::Render for PromptsView {
                 grouped_card(rows, palette)
             };
 
+            let filtered_review_skills: Vec<&ReviewSkillSummaryItem> = cat
+                .review_skills
+                .iter()
+                .filter(|skill| self.matches_review_skill(skill))
+                .collect();
+            let review_skills_card = if filtered_review_skills.is_empty() {
+                surface_card(palette)
+                    .child(empty_state(
+                        IconName::Layers,
+                        "No matching review skills",
+                        "No database review skills match the active filter.",
+                        None,
+                        palette,
+                    ))
+                    .into_any_element()
+            } else {
+                let rows = filtered_review_skills
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, skill)| {
+                        let scope_label = if skill.project.trim().is_empty() {
+                            "general".to_string()
+                        } else {
+                            skill.project.clone()
+                        };
+                        let file_label = if skill.file_count == 1 {
+                            "file"
+                        } else {
+                            "files"
+                        };
+                        let size_label = format!(
+                            "{} {} · {}",
+                            skill.file_count,
+                            file_label,
+                            format_compact_bytes(skill.total_bytes)
+                        );
+                        let mut badges = h_flex().min_w_0().flex_wrap().items_center().gap(px(6.));
+                        badges = badges.child(neutral_badge(scope_label, palette));
+                        for lang in &skill.languages {
+                            badges = badges.child(neutral_badge(lang.clone(), palette));
+                        }
+                        for pat in &skill.path_patterns {
+                            badges = badges
+                                .child(neutral_badge(pat.clone(), palette).font_family(MONO_FONT));
+                        }
+                        for lens in &skill.lenses {
+                            badges = badges.child(tone_badge(
+                                lens.clone(),
+                                ToneStyle {
+                                    bg: palette.info_bg,
+                                    border: palette.info_border,
+                                    fg: palette.info,
+                                },
+                            ));
+                        }
+                        if skill.has_overlay {
+                            badges = badges.child(tone_badge(
+                                "overlay",
+                                ToneStyle {
+                                    bg: palette.ok_bg,
+                                    border: palette.ok_border,
+                                    fg: palette.ok,
+                                },
+                            ));
+                        }
+                        if !skill.enabled {
+                            badges = badges.child(tone_badge(
+                                "disabled",
+                                ToneStyle {
+                                    bg: palette.warn_bg,
+                                    border: palette.warn_border,
+                                    fg: palette.warn,
+                                },
+                            ));
+                        }
+                        v_flex()
+                            .id(SharedString::from(format!("prompt-review-skill-{idx}")))
+                            .w_full()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .px(px(14.))
+                            .py(px(10.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        h_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(Metrics::TYPE_DESC))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(if skill.enabled {
+                                                        palette.fg
+                                                    } else {
+                                                        palette.fg_muted
+                                                    })
+                                                    .child(skill.name.clone()),
+                                            )
+                                            .when(!skill.description.trim().is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(Metrics::TYPE_DESC))
+                                                        .text_color(palette.fg_muted)
+                                                        .truncate()
+                                                        .child(skill.description.clone()),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(Metrics::TYPE_META))
+                                            .text_color(palette.fg_muted)
+                                            .child(size_label),
+                                    ),
+                            )
+                            .child(badges)
+                            .into_any_element()
+                    })
+                    .collect();
+                grouped_card(rows, palette)
+            };
+
             body = body
-                .child(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap(px(Metrics::LABEL_GAP))
-                        .child(section_header(
-                            format!(
-                                "Base reviewer prompt templates ({})",
-                                filtered_templates.len()
-                            ),
-                            None,
-                            palette,
-                        ))
-                        .child(templates_card),
-                )
                 .child(
                     v_flex()
                         .w_full()
@@ -618,6 +863,18 @@ impl gpui::Render for PromptsView {
                             palette,
                         ))
                         .child(skills_card),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(Metrics::LABEL_GAP))
+                        .child(section_header(
+                            format!("Review skills ({})", filtered_review_skills.len()),
+                            None,
+                            palette,
+                        ))
+                        .child(review_skills_card),
                 );
         }
 

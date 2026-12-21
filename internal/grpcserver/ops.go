@@ -10,11 +10,13 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/rustatian/krakozhia/internal/enrich"
 	"github.com/rustatian/krakozhia/internal/eventbus"
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/tutorialworker"
 )
 
 const (
@@ -67,9 +69,13 @@ func (s *opsServer) GetMeta(ctx context.Context, _ *pb.GetMetaRequest) (*pb.GetM
 	return meta, nil
 }
 
-func (s *opsServer) GetPrompts(_ context.Context, _ *pb.GetPromptsRequest) (*pb.GetPromptsResponse, error) {
+func (s *opsServer) GetPrompts(ctx context.Context, _ *pb.GetPromptsRequest) (*pb.GetPromptsResponse, error) {
 	rawTemplates := reviewwf.BasePromptTemplates()
-	templates := make([]*pb.PromptTemplate, 0, len(rawTemplates))
+	tutorialSpecs := tutorialworker.PromptSpecs()
+	enrichSpecs := enrich.PromptSpecs()
+	mergeSpec := server.LearningMergePromptSpec()
+
+	templates := make([]*pb.PromptTemplate, 0, len(rawTemplates)+len(tutorialSpecs)+len(enrichSpecs)+1)
 	for i := range rawTemplates {
 		t := &rawTemplates[i]
 		templates = append(templates, &pb.PromptTemplate{
@@ -77,8 +83,37 @@ func (s *opsServer) GetPrompts(_ context.Context, _ *pb.GetPromptsRequest) (*pb.
 			Title:       t.Title,
 			Description: t.Description,
 			BodyMd:      t.BodyMD,
+			Category:    t.Category,
 		})
 	}
+	for i := range tutorialSpecs {
+		t := &tutorialSpecs[i]
+		templates = append(templates, &pb.PromptTemplate{
+			Id:          t.ID,
+			Title:       t.Title,
+			Description: t.Description,
+			BodyMd:      t.BodyMD,
+			Category:    "tutorial",
+		})
+	}
+	for i := range enrichSpecs {
+		t := &enrichSpecs[i]
+		templates = append(templates, &pb.PromptTemplate{
+			Id:          t.ID,
+			Title:       t.Title,
+			Description: t.Description,
+			BodyMd:      t.BodyMD,
+			Category:    "enrichment",
+		})
+	}
+	templates = append(templates, &pb.PromptTemplate{
+		Id:          mergeSpec.ID,
+		Title:       mergeSpec.Title,
+		Description: mergeSpec.Description,
+		BodyMd:      mergeSpec.BodyMD,
+		Category:    "merge",
+	})
+
 	rawSkills := reviewwf.BuiltinInjectedSkills()
 	skills := make([]*pb.BuiltinInjectedSkill, 0, len(rawSkills))
 	for i := range rawSkills {
@@ -89,9 +124,35 @@ func (s *opsServer) GetPrompts(_ context.Context, _ *pb.GetPromptsRequest) (*pb.
 			ContentMd:   sk.ContentMD,
 		})
 	}
+
+	var reviewSkills []*pb.ReviewSkillSummary
+	if st := s.srv.Store(); st != nil {
+		rows, err := st.ListReviewSkills(ctx, store.ReviewSkillFilter{IncludeDisabled: true})
+		if err != nil {
+			return nil, toGRPCError(err)
+		}
+		reviewSkills = make([]*pb.ReviewSkillSummary, 0, len(rows))
+		for i := range rows {
+			sk := &rows[i]
+			reviewSkills = append(reviewSkills, &pb.ReviewSkillSummary{
+				Name:         sk.Name,
+				Description:  sk.Description,
+				Project:      sk.Project,
+				Languages:    append([]string(nil), sk.Languages...),
+				PathPatterns: append([]string(nil), sk.PathPatterns...),
+				Lenses:       append([]string(nil), sk.Lenses...),
+				Enabled:      sk.Enabled,
+				HasOverlay:   strings.TrimSpace(sk.OverlayMD) != "",
+				FileCount:    clampInt32(sk.FileCount),
+				TotalBytes:   sk.TotalBytes,
+			})
+		}
+	}
+
 	return &pb.GetPromptsResponse{
-		Templates: templates,
-		Skills:    skills,
+		Templates:    templates,
+		Skills:       skills,
+		ReviewSkills: reviewSkills,
 	}, nil
 }
 

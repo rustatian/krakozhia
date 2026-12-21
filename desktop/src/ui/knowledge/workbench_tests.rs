@@ -499,12 +499,14 @@ impl MockKbState {
                     title: "Round 1 Correctness".to_string(),
                     description: "Audits correctness and edge cases".to_string(),
                     body_md: "Check Rust error handling and lifetimes.".to_string(),
+                    category: "review".to_string(),
                 },
                 pb::PromptTemplate {
                     id: "r2-security".to_string(),
                     title: "Round 2 Security".to_string(),
                     description: "Audits auth and input safety".to_string(),
                     body_md: "Verify URL validation.".to_string(),
+                    category: "tutorial".to_string(),
                 },
             ],
             skills: vec![pb::BuiltinInjectedSkill {
@@ -512,6 +514,32 @@ impl MockKbState {
                 description: "Checks GPUI entity ownership".to_string(),
                 content_md: "Never clone channels across dead tasks.".to_string(),
             }],
+            review_skills: vec![
+                pb::ReviewSkillSummary {
+                    name: "scoped-rust".to_string(),
+                    description: "Audit unsafe Rust code".to_string(),
+                    project: "rapira".to_string(),
+                    languages: vec!["rust".to_string()],
+                    path_patterns: vec!["crates/**".to_string()],
+                    lenses: vec!["correctness-security".to_string()],
+                    enabled: true,
+                    has_overlay: true,
+                    file_count: 2,
+                    total_bytes: 2048,
+                },
+                pb::ReviewSkillSummary {
+                    name: "disabled-general".to_string(),
+                    description: "Disabled skill".to_string(),
+                    project: String::new(),
+                    languages: Vec::new(),
+                    path_patterns: Vec::new(),
+                    lenses: Vec::new(),
+                    enabled: false,
+                    has_overlay: false,
+                    file_count: 1,
+                    total_bytes: 256,
+                },
+            ],
         };
 
         let mut overlaps = HashMap::new();
@@ -2001,7 +2029,45 @@ fn prompts_load_filter_and_open_instructions_jump(cx: &mut TestAppContext) {
         assert!(!v.matches_template(&cat.templates[0]));
         assert!(v.matches_template(&cat.templates[1]));
         assert!(!v.matches_skill(&cat.skills[0]));
+        assert!(v.matches_review_skill(&cat.review_skills[0]));
+        assert!(!v.matches_review_skill(&cat.review_skills[1]));
     });
+
+    // Verify category and review-skill metadata filters (language, path pattern, lens).
+    for (query, want_tpl_idxs, want_rskill_idxs) in [
+        ("tutorial", &[1usize][..], &[][..]),
+        ("rust", &[0][..], &[0][..]),
+        ("crates/**", &[][..], &[0][..]),
+        ("correctness-security", &[][..], &[0][..]),
+        ("disabled-general", &[][..], &[1][..]),
+    ] {
+        visual_cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.filter_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                    input.insert(query, window, cx);
+                });
+            });
+        });
+        draw_frames(visual_cx, 1);
+        visual_cx.read_entity(&view, |v, _| {
+            let cat = v.catalog.as_ref().expect("catalog");
+            for (idx, tpl) in cat.templates.iter().enumerate() {
+                assert_eq!(
+                    v.matches_template(tpl),
+                    want_tpl_idxs.contains(&idx),
+                    "query={query} template[{idx}]"
+                );
+            }
+            for (idx, sk) in cat.review_skills.iter().enumerate() {
+                assert_eq!(
+                    v.matches_review_skill(sk),
+                    want_rskill_idxs.contains(&idx),
+                    "query={query} review_skill[{idx}]"
+                );
+            }
+        });
+    }
     assert_eq!(
         h.server.state.lock().expect("lock state").get_prompts_calls,
         1
