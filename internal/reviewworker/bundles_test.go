@@ -176,6 +176,7 @@ func TestMaterializeReviewAuditWorkspaceBundles(t *testing.T) {
 		t.TempDir(),
 		nil,
 		nil,
+		repoFetchConfig{},
 		"rev_bundles",
 		1,
 		store.AuditModeFull,

@@ -20,6 +20,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
+	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/reviewworker"
@@ -344,8 +345,11 @@ func newReviewWorkerCmd(env *clibase.Env) *cobra.Command {
 		Use:   "worker",
 		Short: "Run the local Temporal worker for multi-agent code reviews",
 		Long: `Connect to the Temporal cluster from this workstation and poll workflow and per-reviewer activity task queues.
-Runs subscription-backed CLI reviewers (agy and codex) in read-only mode against materialized review snapshots and optional --repo-map checkouts, streaming heartbeats and stage updates back to Krakozhia.
-Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-token rotation.`,
+Runs subscription-backed CLI reviewers (agy and codex) in read-only mode against materialized review snapshots, optional --repo-map checkouts, or shallow GitHub base_sha overlays, streaming heartbeats and stage updates back to Krakozhia.
+Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-token rotation.
+Environment variables:
+  KRAKOZHIA_WORKER_GITHUB_TOKEN   Optional read-only GitHub token for shallow base_sha overlays (scrubbed from CLI subprocesses)
+  KRAKOZHIA_WORKER_GITHUB_TOKENS  Optional comma- or semicolon-separated owner=token overrides for base_sha overlays (scrubbed from CLI subprocesses)`,
 		Example: `  krakozhia review worker --temporal-address 10.5.0.30:7233 --repo-map krakozhia=/abs/path/to/krakozhia
   krakozhia review worker --workflow-worker=false --reviewers agy
   KRAKOZHIA_TEMPORAL_ADDRESS=10.5.0.30:7233 krakozhia review worker`,
@@ -393,6 +397,8 @@ Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-
 				WorkRoot:              strings.TrimSpace(workRoot),
 				RepoMap:               repoMaps,
 				SkillsDirs:            skillsDirs,
+				GitHubToken:           strings.TrimSpace(os.Getenv("KRAKOZHIA_WORKER_GITHUB_TOKEN")),
+				GitHubOwnerTokens:     githubsync.ParseOwnerTokens(os.Getenv("KRAKOZHIA_WORKER_GITHUB_TOKENS")),
 				Stdout:                env.Stdout,
 			}
 
