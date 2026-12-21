@@ -627,7 +627,7 @@ func (s *Store) ListReviewSkills(ctx context.Context, filter ReviewSkillFilter) 
 		if sk.Lenses == nil {
 			sk.Lenses = []string{}
 		}
-		if hasFilePaths && !ReviewSkillMatchesFilter(sk, filter.FilePaths, filterLangs, filter.IncludeLanguageAgnostic, filter.LanguageAgnosticOnly, lensFilter) {
+		if hasFilePaths && len(sk.PathPatterns) > 0 && !SkillMatchesAnyFilePath(sk.PathPatterns, filter.FilePaths) {
 			continue
 		}
 		out = append(out, sk)

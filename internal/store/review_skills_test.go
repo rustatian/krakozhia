@@ -177,15 +177,12 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 	png := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
 	skillMD := []byte("---\nname: rust-audit\ndescription: \"Audit Rust crates.\"\n---\n# Rust Audit\n")
 
-	rsGoLangs := []string{"rs", "go"}
-	initPaths := []string{"**/*.rs", "crates/**"}
-	initLenses := []string{"codex", "correctness-security"}
 	created, err := st.UpsertReviewSkill(ctx, &store.UpsertReviewSkillInput{
 		Name:         "rust-audit",
 		Project:      new("old-proj"),
-		Languages:    &rsGoLangs,
-		PathPatterns: &initPaths,
-		Lenses:       &initLenses,
+		Languages:    new([]string{"rs", "go"}),
+		PathPatterns: new([]string{"**/*.rs", "crates/**"}),
+		Lenses:       new([]string{"codex", "correctness-security"}),
 		OverlayMD:    new(overlay),
 		Files: []store.ReviewSkillFileInput{
 			{RelPath: "SKILL.md", Content: skillMD},
@@ -256,15 +253,12 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 	}
 
 	// Verify clearing project, languages, path_patterns, lenses, and overlay_md works via explicit empty pointers.
-	emptyLangs := []string{}
-	emptyPaths := []string{}
-	emptyLenses := []string{}
 	cleared, err := st.UpsertReviewSkill(ctx, &store.UpsertReviewSkillInput{
 		Name:         "rust-audit",
 		Project:      new(""),
-		Languages:    &emptyLangs,
-		PathPatterns: &emptyPaths,
-		Lenses:       &emptyLenses,
+		Languages:    new([]string{}),
+		PathPatterns: new([]string{}),
+		Lenses:       new([]string{}),
 		OverlayMD:    new(""),
 		Files:        []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: skillMD}},
 	})
@@ -305,6 +299,10 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 		{name: "language_agnostic_only", filter: store.ReviewSkillFilter{LanguageAgnosticOnly: true}, want: []string{"proj-any", "rust-audit"}},
 		{name: "path_beats_lang_miss_for_ci", filter: store.ReviewSkillFilter{Languages: []string{"markdown"}, FilePaths: []string{".github/workflows/ci.yaml"}}, want: []string{"gen-ci"}},
 		{name: "path_miss_excludes_yaml_ci", filter: store.ReviewSkillFilter{Languages: []string{"yaml"}, FilePaths: []string{"k8s/app.yaml"}}, want: []string{}},
+		{name: "empty_paths_matching_lang_includes_ci", filter: store.ReviewSkillFilter{Languages: []string{"yaml"}, IncludeLanguageAgnostic: true}, want: []string{"gen-ci", "proj-any", "rust-audit"}},
+		{name: "empty_paths_nonmatching_lang_excludes_ci", filter: store.ReviewSkillFilter{Languages: []string{"go"}, IncludeLanguageAgnostic: true}, want: []string{"gen-go", "proj-any", "rust-audit"}},
+		{name: "path_and_matching_lens", filter: store.ReviewSkillFilter{Languages: []string{"markdown"}, FilePaths: []string{".github/workflows/ci.yaml"}, Lens: "infra-ops"}, want: []string{"gen-ci"}},
+		{name: "path_and_mismatching_lens", filter: store.ReviewSkillFilter{Languages: []string{"markdown"}, FilePaths: []string{".github/workflows/ci.yaml"}, Lens: "codex"}, want: []string{}},
 		{name: "lens_filters_matching_or_unrestricted", filter: store.ReviewSkillFilter{Lens: "tutorial-worker"}, want: []string{"gen-go", "proj-any", "rust-audit"}},
 		{name: "include_disabled", filter: store.ReviewSkillFilter{IncludeDisabled: true}, want: []string{"gen-ci", "gen-disabled", "gen-go", "proj-any", "proj-rust", "rust-audit"}},
 	}

@@ -125,33 +125,13 @@ func segmentMatch(patSeg, fileSeg string) bool {
 	return err == nil && ok
 }
 
-// ReviewSkillMatchesFilter reports whether sk satisfies path, language, and lens matching rules.
-func ReviewSkillMatchesFilter(sk ReviewSkill, filePaths, langs []string, includeAgnostic, agnosticOnly bool, lens string) bool {
-	if lens != "" && len(sk.Lenses) > 0 && !slices.Contains(sk.Lenses, lens) {
-		return false
-	}
-	if len(filePaths) > 0 && len(sk.PathPatterns) > 0 {
-		for _, fp := range filePaths {
-			for _, pat := range sk.PathPatterns {
-				if MatchSkillPathPattern(pat, fp) {
-					return true
-				}
+// SkillMatchesAnyFilePath reports whether any pattern matches any file path.
+func SkillMatchesAnyFilePath(patterns, filePaths []string) bool {
+	for _, fp := range filePaths {
+		for _, pat := range patterns {
+			if MatchSkillPathPattern(pat, fp) {
+				return true
 			}
-		}
-		return false
-	}
-	if agnosticOnly {
-		return len(sk.Languages) == 0
-	}
-	if len(langs) == 0 {
-		return true
-	}
-	if len(sk.Languages) == 0 {
-		return includeAgnostic
-	}
-	for _, want := range langs {
-		if slices.Contains(sk.Languages, want) {
-			return true
 		}
 	}
 	return false

@@ -2,10 +2,6 @@ ALTER TABLE review_skills
     ADD COLUMN IF NOT EXISTS path_patterns TEXT[] NOT NULL DEFAULT '{}',
     ADD COLUMN IF NOT EXISTS lenses TEXT[] NOT NULL DEFAULT '{}';
 
-CREATE INDEX IF NOT EXISTS review_skills_lenses_gin_idx
-    ON review_skills USING GIN (lenses)
-    WHERE enabled = TRUE;
-
 CREATE TABLE IF NOT EXISTS review_audit_prompt_history (
     id                    BIGSERIAL PRIMARY KEY,
     audit_id              TEXT NOT NULL REFERENCES review_audits(id) ON DELETE CASCADE,
@@ -22,3 +18,11 @@ CREATE TABLE IF NOT EXISTS review_audit_prompt_history (
 
 CREATE INDEX IF NOT EXISTS review_audit_prompt_history_audit_node_idx
     ON review_audit_prompt_history (audit_id, node_key, id DESC);
+
+CREATE INDEX IF NOT EXISTS review_audit_prompt_history_finding_idx
+    ON review_audit_prompt_history (finding_id)
+    WHERE finding_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS review_audit_prompt_history_message_idx
+    ON review_audit_prompt_history (message_id)
+    WHERE message_id IS NOT NULL;

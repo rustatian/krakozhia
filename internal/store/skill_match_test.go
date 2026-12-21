@@ -119,49 +119,28 @@ func TestMatchSkillPathPattern(t *testing.T) {
 	}
 }
 
-func TestReviewSkillMatchesFilter(t *testing.T) {
+func TestSkillMatchesAnyFilePath(t *testing.T) {
 	t.Parallel()
 
-	pgSkill := store.ReviewSkill{
-		Name:         "postgres-best-practices",
-		Languages:    []string{"go", "sql"},
-		PathPatterns: []string{"**/*.sql", "**/store/**"},
-		Lenses:       []string{"codex", "correctness-security"},
-	}
-	goSkill := store.ReviewSkill{
-		Name:      "use-modern-go",
-		Languages: []string{"go"},
-	}
-	genericSkill := store.ReviewSkill{
-		Name:   "code-security",
-		Lenses: []string{"codex", "correctness-security"},
-	}
-
 	cases := []struct {
-		name            string
-		skill           store.ReviewSkill
-		filePaths       []string
-		langs           []string
-		includeAgnostic bool
-		agnosticOnly    bool
-		lens            string
-		want            bool
+		name      string
+		patterns  []string
+		filePaths []string
+		want      bool
 	}{
-		{name: "path_match_beats_lang_miss", skill: pgSkill, filePaths: []string{"docs/001.sql"}, langs: []string{"markdown"}, includeAgnostic: true, lens: "codex", want: true},
-		{name: "path_miss_excludes_despite_lang_match", skill: pgSkill, filePaths: []string{"internal/cli/app.go"}, langs: []string{"go"}, includeAgnostic: true, lens: "codex", want: false},
-		{name: "lens_mismatch_excludes", skill: pgSkill, filePaths: []string{"internal/store/db.go"}, langs: []string{"go"}, includeAgnostic: true, lens: "tests-verification", want: false},
-		{name: "empty_paths_falls_back_to_langs", skill: pgSkill, langs: []string{"go"}, includeAgnostic: true, lens: "codex", want: true},
-		{name: "empty_lenses_matches_any_lens", skill: goSkill, filePaths: []string{"main.go"}, langs: []string{"go"}, includeAgnostic: true, lens: "tutorial-worker", want: true},
-		{name: "generic_matches_with_include_agnostic", skill: genericSkill, filePaths: []string{"main.go"}, langs: []string{"go"}, includeAgnostic: true, lens: "correctness-security", want: true},
-		{name: "generic_excluded_without_include_agnostic", skill: genericSkill, filePaths: []string{"main.go"}, langs: []string{"go"}, includeAgnostic: false, lens: "correctness-security", want: false},
+		{name: "matching_sql_pattern", patterns: []string{"**/*.sql", "**/store/**"}, filePaths: []string{"docs/001.sql"}, want: true},
+		{name: "matching_second_file", patterns: []string{"**/*.sql", "**/store/**"}, filePaths: []string{"internal/cli/app.go", "internal/store/db.go"}, want: true},
+		{name: "no_pattern_match", patterns: []string{"**/*.sql", "**/store/**"}, filePaths: []string{"internal/cli/app.go"}, want: false},
+		{name: "empty_patterns", patterns: nil, filePaths: []string{"internal/cli/app.go"}, want: false},
+		{name: "empty_file_paths", patterns: []string{"**/*.sql"}, filePaths: nil, want: false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := store.ReviewSkillMatchesFilter(tc.skill, tc.filePaths, tc.langs, tc.includeAgnostic, tc.agnosticOnly, tc.lens)
+			got := store.SkillMatchesAnyFilePath(tc.patterns, tc.filePaths)
 			if got != tc.want {
-				t.Fatalf("ReviewSkillMatchesFilter(%s) = %v, want %v", tc.skill.Name, got, tc.want)
+				t.Fatalf("SkillMatchesAnyFilePath(%v, %v) = %v, want %v", tc.patterns, tc.filePaths, got, tc.want)
 			}
 		})
 	}
