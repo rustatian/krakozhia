@@ -45,7 +45,15 @@ type fakeReviewWorkerServer struct {
 	failRun          func(context.Context, *pb.FailReviewAuditRunRequest) (*pb.FailReviewAuditRunResponse, error)
 	finalizeAudit    func(context.Context, *pb.FinalizeReviewAuditRequest) (*pb.FinalizeReviewAuditResponse, error)
 	replyFinding     func(context.Context, *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error)
+	getSkill         func(context.Context, *pb.GetReviewSkillRequest) (*pb.GetReviewSkillResponse, error)
 	strictUnexpected bool
+}
+
+func (s *fakeReviewWorkerServer) GetReviewSkill(ctx context.Context, req *pb.GetReviewSkillRequest) (*pb.GetReviewSkillResponse, error) {
+	if s.getSkill != nil {
+		return s.getSkill(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
 }
 
 func (s *fakeReviewWorkerServer) GetReviewAuditContext(ctx context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
@@ -1933,6 +1941,154 @@ func TestRunWorkflowWorkerLoop(t *testing.T) {
 			t.Fatalf("backoff cancellation took %v, expected prompt exit", elapsed)
 		}
 	})
+}
+
+func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	workRoot := filepath.Join(tmpDir, "work")
+	hostDir := filepath.Join(tmpDir, "host-skills")
+	if err := os.MkdirAll(filepath.Join(hostDir, "rust-review"), 0o700); err != nil {
+		t.Fatalf("mkdir host skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(hostDir, "rust-review", "SKILL.md"), []byte("---\nname: rust-review\ndescription: Host version.\n---\n# Host\n"), 0o600); err != nil {
+		t.Fatalf("write host skill: %v", err)
+	}
+
+	makeSkillResp := func(overlay, scriptBody string, corrupt bool) (*pb.GetReviewSkillResponse, store.ReviewSkill) {
+		mainBytes := []byte("---\nname: rust-review\ndescription: DB version.\n---\n# DB Skill\n")
+		scriptBytes := []byte(scriptBody)
+		files := []store.ReviewSkillFile{
+			{SkillName: "rust-review", RelPath: "SKILL.md", Content: mainBytes, SHA256: store.SHA256Hex(mainBytes)},
+			{SkillName: "rust-review", RelPath: "scripts/run.sh", Content: scriptBytes, Executable: true, SHA256: store.SHA256Hex(scriptBytes)},
+		}
+		hash := store.ComputeReviewSkillContentHash(files, overlay)
+		if corrupt {
+			files[1].SHA256 = strings.Repeat("0", 64)
+		}
+		sk := store.ReviewSkill{Name: "rust-review", Description: "DB version.", OverlayMD: overlay, ContentHash: hash, Enabled: true}
+		pbFiles := make([]*pb.ReviewSkillFile, 0, len(files))
+		for i := range files {
+			f := &files[i]
+			pbFiles = append(pbFiles, &pb.ReviewSkillFile{RelPath: f.RelPath, Content: f.Content, Executable: f.Executable, Sha256: f.SHA256})
+		}
+		return &pb.GetReviewSkillResponse{
+			Skill: &pb.ReviewSkill{Name: sk.Name, Description: sk.Description, OverlayMd: sk.OverlayMD, ContentHash: sk.ContentHash, Enabled: true},
+			Files: pbFiles,
+		}, sk
+	}
+
+	var (
+		mu            sync.Mutex
+		getSkillCalls int
+		activeResp    *pb.GetReviewSkillResponse
+		activeSkill   store.ReviewSkill
+	)
+	respV1, skV1 := makeSkillResp("Focus on unsafe.", "#!/bin/sh\necho v1\n", false)
+	activeResp, activeSkill = respV1, skV1
+
+	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+			mu.Lock()
+			sk := activeSkill
+			mu.Unlock()
+			return &pb.GetReviewAuditContextResponse{
+				ReviewDetail: &pb.ReviewAuditDetailPayload{
+					Review:   &pb.Review{Id: "rev_skills", Project: "krakozhia", Title: "Skills", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+					Revision: &pb.ReviewRevision{ReviewId: "rev_skills", Revision: 1},
+					Files:    []*pb.ReviewFile{{Path: "lib.rs", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "rust", AfterContent: "pub fn f() {}\n"}},
+				},
+				ReviewSkills: []*pb.ReviewSkill{{Name: sk.Name, Description: sk.Description, ContentHash: sk.ContentHash, Enabled: true}},
+			}, nil
+		},
+		getSkill: func(_ context.Context, _ *pb.GetReviewSkillRequest) (*pb.GetReviewSkillResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			getSkillCalls++
+			return activeResp, nil
+		},
+	})
+
+	// Cold fetch materializes cache, appends overlay, sets executable bit, and wins over host skill.
+	ws1, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, "rev_skills", 1, store.AuditModeFull, 0)
+	if err != nil {
+		t.Fatalf("first materializeReviewAuditWorkspace: %v", err)
+	}
+	t.Cleanup(func() { _ = ws1.Close() })
+	if getSkillCalls != 1 {
+		t.Fatalf("getSkillCalls = %d, want 1", getSkillCalls)
+	}
+	cachedDirV1 := filepath.Join(workRoot, skillCacheDirName, "rust-review", skV1.ContentHash)
+	rawSkillV1, err := os.ReadFile(filepath.Join(cachedDirV1, "SKILL.md"))
+	if err != nil || !strings.Contains(string(rawSkillV1), "Focus on unsafe.") || !strings.Contains(string(rawSkillV1), "# DB Skill") {
+		t.Fatalf("unexpected cached SKILL.md v1: %q err=%v", string(rawSkillV1), err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Join(cachedDirV1, "scripts", "run.sh"))
+		if err != nil || info.Mode()&0o100 == 0 {
+			t.Fatalf("expected executable cached script, info=%v err=%v", info, err)
+		}
+		linkTarget, err := os.Readlink(filepath.Join(ws1.workDir, ".agents", "skills", "rust-review"))
+		if err != nil || !strings.Contains(linkTarget, skV1.ContentHash) {
+			t.Fatalf("codex symlink = %q err=%v, want hash %s", linkTarget, err, skV1.ContentHash)
+		}
+	}
+	rawCatalog, err := os.ReadFile(filepath.Join(ws1.refDir, "review", "HOST_SKILLS.md"))
+	if err != nil || !strings.Contains(string(rawCatalog), "DB version.") || strings.Contains(string(rawCatalog), "Host version.") {
+		t.Fatalf("expected DB skill to override host skill in HOST_SKILLS.md:\n%s (err=%v)", string(rawCatalog), err)
+	}
+
+	// Second audit with identical content hash hits cache (no extra GetReviewSkill RPC).
+	ws2, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, "rev_skills", 1, store.AuditModeFull, 0)
+	if err != nil {
+		t.Fatalf("second materializeReviewAuditWorkspace: %v", err)
+	}
+	t.Cleanup(func() { _ = ws2.Close() })
+	if getSkillCalls != 1 {
+		t.Fatalf("expected cache hit with getSkillCalls=1, got %d", getSkillCalls)
+	}
+
+	// Updated overlay/hash fetches again, preserves v1 while ws1 and ws2 remain open, and refreshes symlink.
+	respV2, skV2 := makeSkillResp("Focus on panics.", "#!/bin/sh\necho v2\n", false)
+	mu.Lock()
+	activeResp, activeSkill = respV2, skV2
+	mu.Unlock()
+	ws3, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, "rev_skills", 1, store.AuditModeFull, 0)
+	if err != nil {
+		t.Fatalf("third materializeReviewAuditWorkspace: %v", err)
+	}
+	t.Cleanup(func() { _ = ws3.Close() })
+	if getSkillCalls != 2 {
+		t.Fatalf("expected refetch with getSkillCalls=2, got %d", getSkillCalls)
+	}
+	if _, err := os.Stat(cachedDirV1); err != nil {
+		t.Fatalf("expected v1 cache dir %s to remain while ws1 and ws2 are open, err=%v", cachedDirV1, err)
+	}
+	_ = ws1.Close()
+	if _, err := os.Stat(cachedDirV1); err != nil {
+		t.Fatalf("expected v1 cache dir %s to remain while ws2 is open, err=%v", cachedDirV1, err)
+	}
+	_ = ws2.Close()
+	if _, err := os.Stat(cachedDirV1); !os.IsNotExist(err) {
+		t.Fatalf("expected stale cache dir %s to be pruned after last ref closes, err=%v", cachedDirV1, err)
+	}
+	rawSkillV2, err := os.ReadFile(filepath.Join(workRoot, skillCacheDirName, "rust-review", skV2.ContentHash, "SKILL.md"))
+	if err != nil || !strings.Contains(string(rawSkillV2), "Focus on panics.") {
+		t.Fatalf("unexpected cached SKILL.md v2: %q err=%v", string(rawSkillV2), err)
+	}
+
+	// Corrupted sha256 fails without writing .complete.
+	badResp, badSkill := makeSkillResp("Bad.", "#!/bin/sh\necho bad\n", true)
+	mu.Lock()
+	activeResp, activeSkill = badResp, badSkill
+	mu.Unlock()
+	if _, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, "rev_skills", 1, store.AuditModeFull, 0); err == nil {
+		t.Fatal("expected sha256 mismatch error, got nil")
+	}
+	if _, err := os.Stat(filepath.Join(workRoot, skillCacheDirName, "rust-review", badSkill.ContentHash, skillCacheCompleteMarker)); !os.IsNotExist(err) {
+		t.Fatalf("corrupted skill must not leave .complete marker, err=%v", err)
+	}
 }
 
 func TestActivityHeartbeaterSkipsPerEventHeartbeatDuringDrain(t *testing.T) {

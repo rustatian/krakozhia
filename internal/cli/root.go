@@ -101,6 +101,7 @@ Client Configuration:
 		kb.NewInstructionsCmd(env),
 		kb.NewLearningsCmd(env, hooks.NewLearningsHookCmd(env)),
 		kb.NewResourcesCmd(env),
+		review.NewSkillsCmd(env),
 		kb.NewBenchCmd(env),
 		// Reviews and tutorials
 		review.NewCmd(env),

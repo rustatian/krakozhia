@@ -1024,6 +1024,7 @@ type auditWorkspace struct {
 	workDir            string
 	refDir             string
 	repoMapDir         string
+	dbSkillDirs        []string
 	skillDirs          []string
 	hostSkillCount     int
 	globalInstructions string
@@ -1035,7 +1036,12 @@ type auditWorkspace struct {
 }
 
 func (ws *auditWorkspace) Close() error {
-	if ws != nil && ws.jobDir != "" {
+	if ws == nil {
+		return nil
+	}
+	releaseDBSkillDirs(ws.dbSkillDirs)
+	ws.dbSkillDirs = nil
+	if ws.jobDir != "" {
 		return os.RemoveAll(ws.jobDir)
 	}
 	return nil
@@ -1099,7 +1105,13 @@ func materializeReviewAuditWorkspace(
 			designDocID = strings.TrimSpace(bundle.DesignDoc.ID)
 		}
 	}
-	skillDirs, hostSkills := discoverHostSkills(defaultHostSkillRoots(extraSkillDirs))
+	dbSkillDirs, dbSkills, err := materializeDBSkills(ctx, apiClient, baseRoot, bundle.ReviewSkills)
+	if err != nil {
+		_ = os.RemoveAll(jobDir)
+		return nil, api.ReviewDetailResponse{}, err
+	}
+	hostDirs, hostOnlySkills := discoverHostSkills(defaultHostSkillRoots(extraSkillDirs))
+	skillDirs, hostSkills := mergeSkillEntries(dbSkillDirs, dbSkills, hostDirs, hostOnlySkills)
 	bundles, skippedFiles := buildReviewFileBundles(detail.Files)
 	bundlesMD := strings.TrimSpace(renderReviewBundlesMD(bundles, skippedFiles))
 
@@ -1170,6 +1182,7 @@ func materializeReviewAuditWorkspace(
 		workDir:            stableReviewDir,
 		refDir:             refDir,
 		repoMapDir:         repoMapDir,
+		dbSkillDirs:        dbSkillDirs,
 		skillDirs:          skillDirs,
 		hostSkillCount:     len(hostSkills) + 1,
 		globalInstructions: globalInstructions,
