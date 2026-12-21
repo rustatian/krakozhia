@@ -694,8 +694,8 @@ func (s *Service) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesR
 		activityAction:  "ready",
 		activityDetail:  fmt.Sprintf("rev %d · %s", res.Revision, res.Status),
 	})
-	if res.Revision == 1 {
-		s.triggerRev1AutoAudit(res.ID) //nolint:contextcheck // background audit intentionally detaches from request context and uses service lifecycle context.
+	if !req.SkipAudit {
+		s.triggerAutoAudit(res.ID, res.Revision) //nolint:contextcheck // background audit intentionally detaches from request context and uses service lifecycle context.
 	}
 	return api.SaveReviewNotesResponse{
 		ReviewID: res.ID,

@@ -198,19 +198,38 @@ func (s *Service) startAudit(
 	return s.auditDetailResponse(&created.Detail), nil
 }
 
-func (s *Service) triggerRev1AutoAudit(reviewID string) {
-	if s.auditWF == nil || s.store == nil {
+func (s *Service) triggerAutoAudit(reviewID string, revision int) {
+	if s.auditWF == nil || s.store == nil || revision < 1 {
 		return
 	}
 	s.startBackground(func(bgCtx context.Context) {
 		runCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
 		defer cancel()
-		_, err := s.startAudit(runCtx, reviewID, &api.StartReviewAuditRequest{
-			Revision: 1,
-			Mode:     store.AuditModeFull,
-		}, true)
+		var req *api.StartReviewAuditRequest
+		switch {
+		case revision == 1:
+			req = &api.StartReviewAuditRequest{
+				Revision: 1,
+				Mode:     store.AuditModeFull,
+			}
+		default:
+			prev, err := s.store.GetLatestReviewAudit(runCtx, reviewID, revision-1)
+			if err != nil {
+				slog.Warn("lookup prior review audit for auto-delta failed", "review_id", reviewID, "revision", revision, "error", err)
+				return
+			}
+			if prev == nil {
+				return
+			}
+			req = &api.StartReviewAuditRequest{
+				Revision:     revision,
+				Mode:         store.AuditModeDelta,
+				BaseRevision: revision - 1,
+			}
+		}
+		_, err := s.startAudit(runCtx, reviewID, req, true)
 		if err != nil && !errors.Is(err, store.ErrConflict) {
-			slog.Warn("auto-start rev 1 review audit failed", "review_id", reviewID, "error", err)
+			slog.Warn("auto-start review audit failed", "review_id", reviewID, "revision", revision, "mode", req.Mode, "error", err)
 		}
 	})
 }

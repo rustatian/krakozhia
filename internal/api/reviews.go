@@ -86,6 +86,7 @@ type SaveReviewNotesRequest struct {
 	DiagramMermaid string                     `json:"diagram_mermaid,omitempty"`
 	SourceAgent    string                     `json:"source_agent,omitempty"`
 	WhyNotes       []store.ReviewWhyNoteInput `json:"why_notes,omitempty"`
+	SkipAudit      bool                       `json:"skip_audit,omitempty" jsonschema:"Skip automatic audit trigger for this revision (default false)"`
 }
 
 // SaveReviewNotesResponse returns the promoted review URL and hunk coverage report.
