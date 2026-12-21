@@ -86,7 +86,7 @@ func TestValidateSkillDirName(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := validateSkillDirName(tc.input)
+			err := validateSkillDirName(tc.input)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("validateSkillDirName(%q) err=%v, wantErr=%v", tc.input, err, tc.wantErr)
 			}

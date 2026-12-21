@@ -36,7 +36,7 @@ const (
 	// SkillCacheLeasePrefix prefixes per-process lease files preventing eviction of active skills.
 	SkillCacheLeasePrefix = ".inuse-"
 	// SkillCacheTmpPrefix prefixes temporary staging directories during DB skill downloads.
-	SkillCacheTmpPrefix = ".tmp-"
+	SkillCacheTmpPrefix   = ".tmp-"
 	skillCacheTrashPrefix = ".trash-"
 	skillCacheOrphanAge   = 5 * time.Minute
 	// DefaultLeaseMaxAge bounds how long a crashed worker's lease file protects a stale skill version.
@@ -734,7 +734,7 @@ func syncCodexExtraHostSkills(stableReviewDir string, entries []HostSkillEntry) 
 		if entry.FromUserAgents || entry.DirName == "" || entry.DirName == "krakozhia" {
 			continue
 		}
-		if _, err := validateSkillDirName(entry.DirName); err != nil {
+		if err := validateSkillDirName(entry.DirName); err != nil {
 			continue
 		}
 		desired[entry.DirName] = struct{}{}
@@ -768,11 +768,11 @@ func syncCodexExtraHostSkills(stableReviewDir string, entries []HostSkillEntry) 
 	}
 }
 
-func validateSkillDirName(name string) (string, error) {
+func validateSkillDirName(name string) error {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-		return "", fmt.Errorf("invalid skill directory name %q", name)
+		return fmt.Errorf("invalid skill directory name %q", name)
 	}
-	return name, nil
+	return nil
 }
 
 func truncateRunes(s string, limit int) string {
