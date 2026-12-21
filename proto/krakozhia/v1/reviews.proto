@@ -115,6 +115,7 @@ message ReviewRevision {
   RevisionStatus status = 12;
   string source_agent = 13;
   google.protobuf.Timestamp created_at = 14;
+  string base_sha = 15;
 }
 
 message ReviewFile {
@@ -318,6 +319,7 @@ message AddReviewRevisionRequest {
   SnapshotOrigin snapshot_origin = 6;
   string source_agent = 7;
   repeated ReviewFileInput files = 8;
+  string base_sha = 9;
 }
 
 message AddReviewRevisionResponse {

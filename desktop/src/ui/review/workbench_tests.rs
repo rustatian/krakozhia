@@ -461,6 +461,7 @@ impl MockReviewState {
             revision: Some(pb::ReviewRevision {
                 review_id: "rev_1".to_string(),
                 revision: 2,
+                base_sha: String::new(),
                 head_sha: "2222222abcdef".to_string(),
                 summary_md: "```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```".to_string(),
                 step_summary_md: "Updated line 3 and line 12".to_string(),
@@ -505,6 +506,7 @@ impl MockReviewState {
             revision: Some(pb::ReviewRevision {
                 review_id: "rev_2".to_string(),
                 revision: 1,
+                base_sha: String::new(),
                 head_sha: "cccc111".to_string(),
                 summary_md: "Chart values update".to_string(),
                 step_summary_md: String::new(),
@@ -2899,6 +2901,7 @@ fn review_workbench_stream_mode_over_32_files_without_eviction_loop(cx: &mut Tes
                 revision: Some(pb::ReviewRevision {
                     review_id: "rev_stream35".to_string(),
                     revision: 1,
+                    base_sha: String::new(),
                     head_sha: "ddd2222".to_string(),
                     summary_md: String::new(),
                     step_summary_md: String::new(),
@@ -3223,6 +3226,7 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
                 revision: Some(pb::ReviewRevision {
                     review_id: "rev_term".to_string(),
                     revision: 1,
+                    base_sha: String::new(),
                     head_sha: "eee2222".to_string(),
                     summary_md: String::new(),
                     step_summary_md: String::new(),
@@ -4129,6 +4133,7 @@ fn review_workbench_viewport_preservation_tree_reveal_and_stream_navigation(
                 revision: Some(pb::ReviewRevision {
                     review_id: "rev_stream".to_string(),
                     revision: 1,
+                    base_sha: String::new(),
                     head_sha: "fff2222".to_string(),
                     summary_md: String::new(),
                     step_summary_md: String::new(),

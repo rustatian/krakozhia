@@ -68,6 +68,7 @@ func (s *reviewServer) AddReviewRevision(ctx context.Context, req *pb.AddReviewR
 		ReviewID:       req.GetReviewId(),
 		RepoFullName:   req.GetRepoFullName(),
 		Title:          req.GetTitle(),
+		BaseSHA:        req.GetBaseSha(),
 		HeadSHA:        req.GetHeadSha(),
 		DesignDocID:    req.GetDesignDocId(),
 		SnapshotOrigin: origin,

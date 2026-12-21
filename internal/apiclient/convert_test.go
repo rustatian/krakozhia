@@ -1093,7 +1093,7 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 		Status: pb.ReviewStatus_REVIEW_STATUS_OPEN, CurrentRevision: 2, CreatedAt: tsPB, UpdatedAt: tsPB,
 	}
 	pbRevision := &pb.ReviewRevision{
-		ReviewId: "rev_1", Revision: 2, HeadSha: "bda0079", SummaryMd: "sum", StepSummaryMd: "step",
+		ReviewId: "rev_1", Revision: 2, BaseSha: "base001", HeadSha: "bda0079", SummaryMd: "sum", StepSummaryMd: "step",
 		Tests:        []*pb.ReviewTestEntry{{Command: "go test ./...", Scope: "unit", Passed: true, Summary: "ok"}},
 		ReadingOrder: []string{"client.go"}, SnapshotOrigin: pb.SnapshotOrigin_SNAPSHOT_ORIGIN_COMMIT,
 		Status: pb.RevisionStatus_REVISION_STATUS_READY, SourceAgent: "agy", CreatedAt: tsPB,
@@ -1137,7 +1137,7 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 		Url: "/reviews/rev_1", AuditWorkflowUrl: "https://temporal/wf_1", Review: pbRev,
 		Revision: pbRevision, Files: []*pb.ReviewFile{{Id: 2, ReviewId: "rev_1", Revision: 2, Path: "b.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED}}, LatestAudit: pbAuditDetail,
 	})
-	if payload == nil || payload.URL != "https://kb.example/reviews/rev_1" || payload.Revision.SnapshotOrigin != store.SnapshotOriginCommit || len(payload.Files) != 1 {
+	if payload == nil || payload.URL != "https://kb.example/reviews/rev_1" || payload.Revision.BaseSHA != "base001" || payload.Revision.SnapshotOrigin != store.SnapshotOriginCommit || len(payload.Files) != 1 {
 		t.Fatalf("reviewAuditDetailPayloadFromProto mismatch: %+v", payload)
 	}
 

@@ -685,6 +685,7 @@ impl MockState {
             revision: Some(pb::ReviewRevision {
                 review_id: "rev_1".to_string(),
                 revision: 1,
+                base_sha: String::new(),
                 head_sha: "abc1234".to_string(),
                 summary_md: "Includes omitted legacy adapter".to_string(),
                 step_summary_md: String::new(),

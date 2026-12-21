@@ -122,6 +122,7 @@ Pushing a new revision to an existing review resets any prior approved status to
 				res, err = client.AddReviewRevision(ctx, existingID, &api.AddReviewRevisionRequest{
 					RepoFullName:   snap.RepoFullName,
 					Title:          strings.TrimSpace(title),
+					BaseSHA:        snap.BaseSHA,
 					HeadSHA:        snap.HeadSHA,
 					DesignDocID:    strings.TrimSpace(designDocID),
 					SnapshotOrigin: snap.SnapshotOrigin,

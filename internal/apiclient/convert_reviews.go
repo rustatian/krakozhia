@@ -238,6 +238,7 @@ func reviewRevisionFromProto(r *pb.ReviewRevision) store.ReviewRevision {
 	return store.ReviewRevision{
 		ReviewID:             r.GetReviewId(),
 		Revision:             int(r.GetRevision()),
+		BaseSHA:              r.GetBaseSha(),
 		HeadSHA:              r.GetHeadSha(),
 		SummaryMD:            r.GetSummaryMd(),
 		StepSummaryMD:        r.GetStepSummaryMd(),

@@ -154,7 +154,7 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 			RepoFullName: "acme/demo",
 			BaseSHA:      baseSHA,
 		},
-		Revision: store.ReviewRevision{Revision: 1},
+		Revision: store.ReviewRevision{Revision: 1, BaseSHA: baseSHA},
 		Files: []store.ReviewFile{
 			{Path: "add.txt", ChangeType: store.FileChangeAdded, AfterContent: "brand new\n"},
 			{Path: "mod.txt", ChangeType: store.FileChangeModified, AfterContent: "new mod\n"},
@@ -215,12 +215,20 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 		t.Fatalf("second overlay mod.txt = %q err=%v, want %q", string(raw), readErr, "alternate mod\\n")
 	}
 
-	// Invalid SHA falls back cleanly to snapshot-only mode.
+	// Invalid revision SHA falls back cleanly to snapshot-only mode.
 	badDetail := *detail
 	badDetail.Revision.Revision = 2
-	badDetail.Review.BaseSHA = strings.Repeat("f", 40)
+	badDetail.Revision.BaseSHA = strings.Repeat("f", 40)
 	if fallback := materializeGitHubRepoOverlay(t.Context(), cfg, stableDir, filepath.Join(stableDir, "rev-2"), &badDetail); fallback != "" {
 		t.Fatalf("expected empty fallback for missing SHA, got %q", fallback)
+	}
+
+	// Empty revision SHA must not fall back to Review.BaseSHA.
+	emptyRevBase := *detail
+	emptyRevBase.Revision.Revision = 4
+	emptyRevBase.Revision.BaseSHA = ""
+	if fallback := materializeGitHubRepoOverlay(t.Context(), cfg, stableDir, filepath.Join(stableDir, "rev-4"), &emptyRevBase); fallback != "" {
+		t.Fatalf("expected empty fallback when Revision.BaseSHA is empty, got %q", fallback)
 	}
 
 	// Missing git falls back cleanly.

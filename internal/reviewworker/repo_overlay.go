@@ -339,7 +339,7 @@ func materializeGitHubRepoOverlay(
 		return ""
 	}
 	owner, repo, ok := parseGitHubRepoFullName(detail.Review.RepoFullName)
-	baseSHA := strings.ToLower(strings.TrimSpace(detail.Review.BaseSHA))
+	baseSHA := strings.ToLower(strings.TrimSpace(detail.Revision.BaseSHA))
 	if !ok || !isValidGitCommitSHA(baseSHA) {
 		return ""
 	}
