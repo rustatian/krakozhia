@@ -1942,6 +1942,8 @@ func TestActivityHeartbeaterSkipsPerEventHeartbeatDuringDrain(t *testing.T) {
 		mu   sync.Mutex
 		seen []reviewwf.ReviewerHeartbeat
 	)
+	gotSession2 := make(chan struct{}, 1)
+	gotSession3 := make(chan struct{}, 1)
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
 	stopCh := make(chan struct{})
@@ -1952,31 +1954,56 @@ func TestActivityHeartbeaterSkipsPerEventHeartbeatDuringDrain(t *testing.T) {
 			mu.Lock()
 			seen = append(seen, hb)
 			mu.Unlock()
+			switch hb.SessionID {
+			case "sess-2":
+				select {
+				case gotSession2 <- struct{}{}:
+				default:
+				}
+			case "sess-3":
+				select {
+				case gotSession3 <- struct{}{}:
+				default:
+				}
+			}
 		}
 	})
+	waitHB := func(ch <-chan struct{}, label string) error {
+		timer := time.NewTimer(2 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-ch:
+			return nil
+		case <-timer.C:
+			return fmt.Errorf("timed out waiting for %s heartbeat", label)
+		}
+	}
 	actFn := func(ctx context.Context) error {
 		hb := startActivityHeartbeater(ctx, nil, "rev_1", "aud_1", store.ReviewerAgy, "sess-1", "start")
 		defer hb.Close()
 		close(stopCh)
-		hb.Update(ctx, "sess-1", "step-1")
-		hb.Update(ctx, "sess-1", "step-2")
+		hb.Update(ctx, "sess-2", "step-1")
+		if err := waitHB(gotSession2, "sess-2"); err != nil {
+			return err
+		}
+		hb.Update(ctx, "sess-2", "step-2")
 		hb.Update(ctx, "sess-2", "step-3")
-		return nil
+		hb.Update(ctx, "sess-3", "step-4")
+		return waitHB(gotSession3, "sess-3")
 	}
 	env.RegisterActivity(actFn)
 	if _, err := env.ExecuteActivity(actFn); err != nil {
 		t.Fatalf("ExecuteActivity: %v", err)
 	}
 
+	want := []reviewwf.ReviewerHeartbeat{
+		{SessionID: "sess-1", Stage: "start"},
+		{SessionID: "sess-2", Stage: "step-1"},
+		{SessionID: "sess-3", Stage: "step-4"},
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seen) != 2 {
-		t.Fatalf("heartbeat count = %d (%+v), want 2 (initial + session change only)", len(seen), seen)
-	}
-	if seen[0].SessionID != "sess-1" || seen[0].Stage != "start" {
-		t.Fatalf("first heartbeat = %+v, want sess-1/start", seen[0])
-	}
-	if seen[1].SessionID != "sess-2" || seen[1].Stage != "step-3" {
-		t.Fatalf("second heartbeat = %+v, want sess-2/step-3", seen[1])
+	if !slices.Equal(seen, want) {
+		t.Fatalf("heartbeats = %+v, want %+v", seen, want)
 	}
 }
