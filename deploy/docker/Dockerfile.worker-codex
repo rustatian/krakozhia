@@ -14,6 +14,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o
 FROM docker.io/library/debian:bookworm-slim AS cli-fetch
 ARG CODEX_TAG=rust-v0.179.0
 ARG CODEX_SHA256=8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74
+ARG CODEX_CODE_MODE_HOST_SHA256=38d6eed0a9bd7c7aad9d038c9a9c3bad36edf669b9523aec4723abef11b3763a
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
@@ -22,7 +23,12 @@ RUN apt-get update \
  && tar -xzf /tmp/codex.tar.gz -C /tmp codex-x86_64-unknown-linux-musl \
  && mkdir -p /out \
  && install -m 0755 /tmp/codex-x86_64-unknown-linux-musl /out/codex \
- && rm -f /tmp/codex.tar.gz /tmp/codex-x86_64-unknown-linux-musl
+ && rm -f /tmp/codex.tar.gz /tmp/codex-x86_64-unknown-linux-musl \
+ && curl -fsSL "https://github.com/openai/codex/releases/download/${CODEX_TAG}/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz" -o /tmp/codex-code-mode-host.tar.gz \
+ && echo "${CODEX_CODE_MODE_HOST_SHA256}  /tmp/codex-code-mode-host.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/codex-code-mode-host.tar.gz -C /tmp codex-code-mode-host-x86_64-unknown-linux-musl \
+ && install -m 0755 /tmp/codex-code-mode-host-x86_64-unknown-linux-musl /out/codex-code-mode-host \
+ && rm -f /tmp/codex-code-mode-host.tar.gz /tmp/codex-code-mode-host-x86_64-unknown-linux-musl
 
 FROM docker.io/library/debian:bookworm-slim
 ARG GO_MODERN_GUIDELINES_VERSION=v0.1.1
@@ -38,6 +44,7 @@ COPY --from=go-build /out/krakozhia /usr/local/bin/krakozhia
 COPY --from=go-build /out/go-modern-guidelines/go-modern-guidelines /usr/local/bin/go-modern-guidelines
 RUN ln -s /usr/local/bin/go-modern-guidelines "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines"
 COPY --from=cli-fetch /out/codex /usr/local/bin/codex
+COPY --from=cli-fetch /out/codex-code-mode-host /usr/local/bin/codex-code-mode-host
 
 ENV HOME=/home/worker \
     CODEX_HOME=/home/worker/.codex \
@@ -48,6 +55,7 @@ WORKDIR /work
 
 RUN krakozhia help >/dev/null \
  && codex --version \
+ && codex-code-mode-host --help >/dev/null \
  && go-modern-guidelines --version \
  && test -x "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines" \
  && "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines" --version \

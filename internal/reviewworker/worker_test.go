@@ -194,7 +194,7 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 				SkillDirs:  []string{"/home/user/.agents/skills", "/home/user/.gemini/config/skills"},
 				SchemaPath: "/tmp/schema.json",
 			},
-			wantHas:  []string{"--no-server", "-p", "review this", "--output-format", "stream-json", "--mode", "plan", "--add-dir", "/tmp/ref", "/repo/krakozhia", "/home/user/.agents/skills", "/home/user/.gemini/config/skills", "--json-schema", "/tmp/schema.json"},
+			wantHas:  []string{"--no-server", "-p", "review this", "--output-format", "stream-json", "--mode", "plan", "--dangerously-skip-permissions", "--add-dir", "/tmp/ref", "/repo/krakozhia", "/home/user/.agents/skills", "/home/user/.gemini/config/skills", "--json-schema", "/tmp/schema.json"},
 			wantLack: []string{"-r", "--sandbox"},
 		},
 		{
@@ -206,7 +206,7 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 				RefDir:          "/tmp/ref",
 				ResumeSessionID: "conv-123",
 			},
-			wantHas:  []string{"--no-server", "-p", "recheck", "--output-format", "stream-json", "--mode", "plan", "-r", "conv-123"},
+			wantHas:  []string{"--no-server", "-p", "recheck", "--output-format", "stream-json", "--mode", "plan", "--dangerously-skip-permissions", "-r", "conv-123"},
 			wantLack: []string{"--sandbox"},
 		},
 	}
