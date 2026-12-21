@@ -106,7 +106,7 @@ type ReviewAudit struct {
 	TriageSummaryMD string            `json:"triage_summary_md,omitempty"`
 	ErrorMessage    string            `json:"error_message,omitempty"`
 	GraphEdges      []ReviewGraphEdge `json:"graph_edges,omitempty"`
-	PlanJSON        json.RawMessage   `json:"plan_json,omitempty"`
+	PlanJSON        json.RawMessage   `json:"-"`
 	CreatedAt       time.Time         `json:"created_at"`
 	UpdatedAt       time.Time         `json:"updated_at"`
 }

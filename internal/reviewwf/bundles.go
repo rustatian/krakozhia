@@ -1,4 +1,4 @@
-package reviewworker
+package reviewwf
 
 import (
 	"cmp"
@@ -6,14 +6,17 @@ import (
 	"maps"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-const maxFilesPerReviewBundle = 10
+// MaxFilesPerReviewBundle caps how many changed files are grouped into one review bundle.
+const MaxFilesPerReviewBundle = 10
 
-type reviewFileBundle struct {
+// ReviewFileBundle groups related changed files into one deterministic review bundle.
+type ReviewFileBundle struct {
 	Index        int
 	Name         string
 	Files        []store.ReviewFile
@@ -21,45 +24,51 @@ type reviewFileBundle struct {
 	DeletedLines int
 }
 
-type skippedReviewFile struct {
+// SkippedReviewFile records a file excluded from bundling and the reason.
+type SkippedReviewFile struct {
 	Path   string
 	Reason string
 }
 
-// buildReviewFileBundles partitions reviewable changed files into deterministic logical bundles
-// of at most maxFilesPerReviewBundle files so reviewers cover every file without silent skips on large diffs.
-func buildReviewFileBundles(files []store.ReviewFile) ([]reviewFileBundle, []skippedReviewFile) {
+// BundleID returns the canonical short bundle identifier (for example "B1").
+func BundleID(index int) string {
+	return "B" + strconv.Itoa(index)
+}
+
+// BuildReviewFileBundles partitions reviewable changed files into deterministic logical bundles
+// of at most MaxFilesPerReviewBundle files so Gate and workers share identical bundle IDs.
+func BuildReviewFileBundles(files []store.ReviewFile) ([]ReviewFileBundle, []SkippedReviewFile) {
 	grouped := make(map[string][]store.ReviewFile)
-	var skipped []skippedReviewFile
+	var skipped []SkippedReviewFile
 	for i := range files {
 		f := files[i]
 		clean := path.Clean(strings.ReplaceAll(strings.TrimSpace(f.Path), "\\", "/"))
 		f.Path = clean
 
 		if reason := skipBundleReason(&f); reason != "" {
-			skipped = append(skipped, skippedReviewFile{Path: clean, Reason: reason})
+			skipped = append(skipped, SkippedReviewFile{Path: clean, Reason: reason})
 			continue
 		}
 		key := bundleGroupKey(clean)
 		grouped[key] = append(grouped[key], f)
 	}
 
-	slices.SortFunc(skipped, func(a, b skippedReviewFile) int {
+	slices.SortFunc(skipped, func(a, b SkippedReviewFile) int {
 		return cmp.Compare(a.Path, b.Path)
 	})
 
 	keys := slices.Sorted(maps.Keys(grouped))
-	var bundles []reviewFileBundle
+	var bundles []ReviewFileBundle
 	for _, key := range keys {
 		groupFiles := grouped[key]
 		slices.SortFunc(groupFiles, func(a, b store.ReviewFile) int {
 			return cmp.Compare(a.Path, b.Path)
 		})
 
-		totalParts := (len(groupFiles) + maxFilesPerReviewBundle - 1) / maxFilesPerReviewBundle
+		totalParts := (len(groupFiles) + MaxFilesPerReviewBundle - 1) / MaxFilesPerReviewBundle
 		for part := range totalParts {
-			start := part * maxFilesPerReviewBundle
-			end := min(start+maxFilesPerReviewBundle, len(groupFiles))
+			start := part * MaxFilesPerReviewBundle
+			end := min(start+MaxFilesPerReviewBundle, len(groupFiles))
 			chunkFiles := groupFiles[start:end]
 
 			name := key
@@ -71,7 +80,7 @@ func buildReviewFileBundles(files []store.ReviewFile) ([]reviewFileBundle, []ski
 				added += chunkFiles[j].AddedLines
 				deleted += chunkFiles[j].DeletedLines
 			}
-			bundles = append(bundles, reviewFileBundle{
+			bundles = append(bundles, ReviewFileBundle{
 				Index:        len(bundles) + 1,
 				Name:         name,
 				Files:        chunkFiles,
@@ -110,7 +119,8 @@ func bundleGroupKey(cleanPath string) string {
 	return parts[0]
 }
 
-func renderReviewBundlesMD(bundles []reviewFileBundle, skipped []skippedReviewFile) string {
+// RenderReviewBundlesMD renders deterministic bundles and skipped files as BUNDLES.md.
+func RenderReviewBundlesMD(bundles []ReviewFileBundle, skipped []SkippedReviewFile) string {
 	if len(bundles) == 0 && len(skipped) == 0 {
 		return ""
 	}
@@ -125,13 +135,13 @@ func renderReviewBundlesMD(bundles []reviewFileBundle, skipped []skippedReviewFi
 		fmt.Fprintf(&b, "All %d file(s) in this review are non-diff, omitted, or lockfiles.\n", len(skipped))
 	} else {
 		fmt.Fprintf(&b, "Review all %d changed file(s) across %d logical bundle(s) (maximum %d files per bundle). Do not skip any bundle.\n",
-			totalFiles, len(bundles), maxFilesPerReviewBundle)
+			totalFiles, len(bundles), MaxFilesPerReviewBundle)
 	}
 
 	for i := range bundles {
 		bd := &bundles[i]
-		fmt.Fprintf(&b, "\n## Bundle %d: %s (%d file(s), +%d -%d)\n\n",
-			bd.Index, bd.Name, len(bd.Files), bd.AddedLines, bd.DeletedLines)
+		fmt.Fprintf(&b, "\n## Bundle %d (%s): %s (%d file(s), +%d -%d)\n\n",
+			bd.Index, BundleID(bd.Index), bd.Name, len(bd.Files), bd.AddedLines, bd.DeletedLines)
 		for j := range bd.Files {
 			f := &bd.Files[j]
 			if f.OldPath != "" && f.OldPath != f.Path {

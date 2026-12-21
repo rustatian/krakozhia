@@ -127,12 +127,66 @@ func (s *Service) startAudit(
 		})
 	}
 
+	includeCodex := len(req.Reviewers) == 0
+	includeAgy := len(req.Reviewers) == 0
+	for _, r := range req.Reviewers {
+		switch strings.ToLower(strings.TrimSpace(r)) {
+		case store.ReviewerCodex:
+			includeCodex = true
+		case store.ReviewerAgy:
+			includeAgy = true
+		}
+	}
+	initialRuns := []store.AuditGraphRunSeed{
+		{
+			NodeKey:  reviewwf.NodeKeyGate,
+			Reviewer: store.ReviewerAgy,
+			NodeKind: store.AuditNodeKindGate,
+			Label:    "Gate",
+			Status:   store.AuditRunStatusQueued,
+		},
+	}
+	if includeCodex {
+		initialRuns = append(initialRuns, store.AuditGraphRunSeed{
+			NodeKey:         reviewwf.NodeKeyCodexFull,
+			Reviewer:        store.ReviewerCodex,
+			NodeKind:        store.AuditNodeKindReviewer,
+			Label:           "Codex Full",
+			Status:          store.AuditRunStatusQueued,
+			Model:           reviewwf.ModelCodexAstra,
+			ReasoningEffort: reviewwf.EffortUltra,
+		})
+	}
+	if includeAgy {
+		initialRuns = append(initialRuns, store.AuditGraphRunSeed{
+			NodeKey:         reviewwf.NodeKeyPlanner,
+			Reviewer:        store.ReviewerAgy,
+			NodeKind:        store.AuditNodeKindPlanner,
+			Label:           "Planner",
+			Status:          store.AuditRunStatusQueued,
+			Model:           reviewwf.ModelGeminiNeonHigh,
+			ReasoningEffort: reviewwf.EffortHigh,
+		})
+	}
+	initialRuns = append(initialRuns, store.AuditGraphRunSeed{
+		NodeKey:         reviewwf.NodeKeySynthesizer,
+		Reviewer:        store.ReviewerAgy,
+		NodeKind:        store.AuditNodeKindSynthesizer,
+		Label:           "Synthesizer",
+		Status:          store.AuditRunStatusQueued,
+		Model:           reviewwf.ModelGeminiHeliumMedium,
+		ReasoningEffort: reviewwf.EffortMedium,
+	})
+	initialEdges := toStoreGraphEdges(reviewwf.BuildGraphEdges(false, includeCodex, includeAgy, nil, nil))
+
 	created, err := s.store.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
 		ReviewID:               reviewID,
 		Revision:               req.Revision,
 		Mode:                   req.Mode,
 		BaseRevision:           req.BaseRevision,
 		Reviewers:              req.Reviewers,
+		InitialRuns:            initialRuns,
+		GraphEdges:             initialEdges,
 		OnlyIfFirstForRevision: onlyIfFirst,
 	})
 	if err != nil {
@@ -148,15 +202,28 @@ func (s *Service) startAudit(
 		return api.ReviewAuditDetailResponse{}, nil
 	}
 
-	reviewers := make([]reviewwf.Reviewer, 0, len(created.Detail.Runs))
-	for i := range created.Detail.Runs {
-		reviewers = append(reviewers, reviewwf.Reviewer(created.Detail.Runs[i].Reviewer))
+	var reviewers []reviewwf.Reviewer
+	if includeAgy {
+		reviewers = append(reviewers, reviewwf.ReviewerAgy)
 	}
-	var priorSessions map[reviewwf.Reviewer]string
+	if includeCodex {
+		reviewers = append(reviewers, reviewwf.ReviewerCodex)
+	}
+	var (
+		priorSessions map[reviewwf.Reviewer]string
+		nodeSessions  map[string]string
+	)
 	if len(created.PriorSessions) > 0 {
 		priorSessions = make(map[reviewwf.Reviewer]string, len(created.PriorSessions))
+		nodeSessions = make(map[string]string, len(created.PriorSessions))
 		for k, v := range created.PriorSessions {
-			priorSessions[reviewwf.Reviewer(k)] = v
+			nodeSessions[k] = v
+			switch k {
+			case reviewwf.NodeKeyCodexFull, store.ReviewerCodex:
+				priorSessions[reviewwf.ReviewerCodex] = v
+			case reviewwf.NodeKeyAgyGeneral, store.ReviewerAgy:
+				priorSessions[reviewwf.ReviewerAgy] = v
+			}
 		}
 	}
 
@@ -168,6 +235,7 @@ func (s *Service) startAudit(
 		BaseRevision:  created.Detail.Audit.BaseRevision,
 		Reviewers:     reviewers,
 		PriorSessions: priorSessions,
+		NodeSessions:  nodeSessions,
 	})
 	if err != nil {
 		cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -372,7 +440,7 @@ func (s *Service) buildReviewDetailResponse(reviewID string, detail store.Review
 }
 
 // GetAuditContext bundles review snapshots, instructions, learnings, and prior triage for audit workers.
-func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string) (api.ReviewAuditContextResponse, error) {
+func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string, skillNames ...string) (api.ReviewAuditContextResponse, error) {
 	if s.store == nil {
 		return api.ReviewAuditContextResponse{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
@@ -462,6 +530,23 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 	if err != nil {
 		return api.ReviewAuditContextResponse{}, err
 	}
+	if len(skillNames) > 0 {
+		allowed := make(map[string]struct{}, len(skillNames))
+		for _, name := range skillNames {
+			if clean := strings.TrimSpace(name); clean != "" {
+				allowed[clean] = struct{}{}
+			}
+		}
+		if len(allowed) > 0 {
+			filtered := make([]store.ReviewSkill, 0, len(allowed))
+			for i := range skills {
+				if _, ok := allowed[skills[i].Name]; ok {
+					filtered = append(filtered, skills[i])
+				}
+			}
+			skills = filtered
+		}
+	}
 	if skills != nil {
 		resp.ReviewSkills = skills
 	}
@@ -518,14 +603,20 @@ func (s *Service) CompleteAuditRun(ctx context.Context, in *store.CompleteReview
 
 // FailAuditRun marks a reviewer run as failed without aborting sibling reviewers.
 func (s *Service) FailAuditRun(ctx context.Context, reviewID, auditID, reviewer, sessionID, errMsg string) (api.ReviewAuditDetailResponse, error) {
-	detail, err := s.store.FailReviewAuditRun(ctx, reviewID, auditID, reviewer, sessionID, errMsg)
+	return s.FailAuditNode(ctx, reviewID, auditID, "", reviewer, sessionID, errMsg)
+}
+
+// FailAuditNode marks a graph node run as failed keyed by nodeKey (falling back to reviewer).
+func (s *Service) FailAuditNode(ctx context.Context, reviewID, auditID, nodeKey, reviewer, sessionID, errMsg string) (api.ReviewAuditDetailResponse, error) {
+	detail, err := s.store.FailReviewAuditNode(ctx, reviewID, auditID, nodeKey, reviewer, sessionID, errMsg)
 	if err != nil {
 		return api.ReviewAuditDetailResponse{}, err
 	}
+	label := cmp.Or(strings.TrimSpace(nodeKey), reviewer)
 	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
 		detail:       &detail,
 		detailLoaded: true,
-		activityText: fmt.Sprintf("audit rev %d · %s failed", detail.Audit.Revision, reviewer),
+		activityText: fmt.Sprintf("audit rev %d · %s failed", detail.Audit.Revision, label),
 	})
 	return s.auditDetailResponse(&detail), nil
 }
@@ -558,19 +649,25 @@ func (s *Service) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAud
 
 // RetryAuditRun resets a failed reviewer run and requests Temporal retry execution.
 func (s *Service) RetryAuditRun(ctx context.Context, reviewID, auditID, reviewer string) (store.ReviewAuditDetail, error) {
+	return s.RetryAuditNode(ctx, reviewID, auditID, "", reviewer)
+}
+
+// RetryAuditNode resets a failed graph node run keyed by nodeKey (falling back to reviewer) and requests Temporal retry execution.
+func (s *Service) RetryAuditNode(ctx context.Context, reviewID, auditID, nodeKey, reviewer string) (store.ReviewAuditDetail, error) {
 	if s.auditWF == nil {
 		return store.ReviewAuditDetail{}, httpx.ServiceUnavailableError{Msg: "temporal audit workflow is not configured"}
 	}
-	resetRes, err := s.store.ResetReviewAuditRunForRetry(ctx, reviewID, auditID, reviewer)
+	resetRes, err := s.store.ResetReviewAuditNodeForRetry(ctx, reviewID, auditID, nodeKey, reviewer)
 	if err != nil {
 		return store.ReviewAuditDetail{}, err
 	}
 	detail := resetRes.Detail
-	if err := s.auditWF.RequestRetryReviewer(ctx, detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, reviewwf.Reviewer(reviewer)); err != nil {
+	queueReviewer := reviewwf.NodeQueueReviewer(nodeKey, reviewwf.Reviewer(reviewer))
+	if err := s.auditWF.RequestRetryNode(ctx, detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, nodeKey, queueReviewer); err != nil {
 		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if revErr := s.store.RevertReviewAuditRunRetry(revertCtx, reviewID, auditID, reviewer, resetRes.PreviousAuditStatus, resetRes.PreviousRunError); revErr != nil {
-			slog.Warn("revert reviewer retry state after temporal update failure", "audit_id", auditID, "reviewer", reviewer, "error", revErr)
+		if revErr := s.store.RevertReviewAuditNodeRetry(revertCtx, reviewID, auditID, nodeKey, reviewer, resetRes.PreviousAuditStatus, resetRes.PreviousRunError); revErr != nil {
+			slog.Warn("revert reviewer retry state after temporal update failure", "audit_id", auditID, "node_key", nodeKey, "reviewer", reviewer, "error", revErr)
 		}
 		return store.ReviewAuditDetail{}, wrapTemporalUpdateErr("request temporal retry_reviewer", err)
 	}
@@ -597,11 +694,14 @@ func (s *Service) AskFinding(ctx context.Context, reviewID, auditID string, find
 		return store.ReviewAuditDetail{}, err
 	}
 	if err := s.auditWF.RequestFollowup(ctx, res.Audit.WorkflowID, res.Audit.WorkflowRunID, reviewwf.FollowupRequest{
-		FindingID: res.Finding.ID,
-		Reviewer:  reviewwf.Reviewer(res.Finding.Reviewer),
-		Author:    reviewwf.FollowupAuthorHuman,
-		MessageID: res.Message.ID,
-		SessionID: res.SessionID,
+		FindingID:       res.Finding.ID,
+		Reviewer:        reviewwf.NodeQueueReviewer(res.NodeKey, reviewwf.Reviewer(res.Finding.Reviewer)),
+		NodeKey:         res.NodeKey,
+		Model:           res.Model,
+		ReasoningEffort: res.ReasoningEffort,
+		Author:          reviewwf.FollowupAuthorHuman,
+		MessageID:       res.Message.ID,
+		SessionID:       res.SessionID,
 	}); err != nil {
 		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
@@ -768,11 +868,14 @@ func (s *Service) challengeReviewFindingMCP(ctx context.Context, in *mcpChalleng
 		return mcpChallengeReviewFindingOutput{}, err
 	}
 	if err := s.auditWF.RequestFollowup(ctx, res.Audit.WorkflowID, res.Audit.WorkflowRunID, reviewwf.FollowupRequest{
-		FindingID: res.Finding.ID,
-		Reviewer:  reviewwf.Reviewer(res.Finding.Reviewer),
-		Author:    reviewwf.FollowupAuthorMainAgent,
-		MessageID: res.Message.ID,
-		SessionID: res.SessionID,
+		FindingID:       res.Finding.ID,
+		Reviewer:        reviewwf.NodeQueueReviewer(res.NodeKey, reviewwf.Reviewer(res.Finding.Reviewer)),
+		NodeKey:         res.NodeKey,
+		Model:           res.Model,
+		ReasoningEffort: res.ReasoningEffort,
+		Author:          reviewwf.FollowupAuthorMainAgent,
+		MessageID:       res.Message.ID,
+		SessionID:       res.SessionID,
 	}); err != nil {
 		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()

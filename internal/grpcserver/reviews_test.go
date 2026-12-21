@@ -58,6 +58,10 @@ func (s *stubAuditWorkflow) RequestRetryReviewer(_ context.Context, _, _ string,
 	return nil
 }
 
+func (s *stubAuditWorkflow) RequestRetryNode(_ context.Context, _, _, _ string, reviewer reviewwf.Reviewer) error {
+	return s.RequestRetryReviewer(context.Background(), "", "", reviewer)
+}
+
 func (s *stubAuditWorkflow) SignalComplete(_ context.Context, workflowID, _, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -700,6 +704,19 @@ func TestReviewServiceIntegration(t *testing.T) {
 		t.Fatalf("StartReviewAudit = (%+v, %v)", startedAudit, err)
 	}
 	auditID := startedAudit.GetAudit().GetAudit().GetId()
+	if _, err := st.UpsertReviewAuditGraphState(ctx, reviewID, auditID, []store.AuditGraphRunSeed{
+		{
+			NodeKey:         reviewwf.NodeKeyAgyGeneral,
+			Reviewer:        store.ReviewerAgy,
+			NodeKind:        store.AuditNodeKindReviewer,
+			Label:           "Agy General",
+			Status:          store.AuditRunStatusQueued,
+			Model:           reviewwf.ModelGeminiHeliumHigh,
+			ReasoningEffort: reviewwf.EffortHigh,
+		},
+	}, nil, nil); err != nil {
+		t.Fatalf("UpsertReviewAuditGraphState: %v", err)
+	}
 
 	if listAudits, err := env.reviews.ListReviewAudits(ctx, &pb.ListReviewAuditsRequest{ReviewId: reviewID}); err != nil || len(listAudits.GetAudits()) != 1 || listAudits.GetLatestAudit().GetAudit().GetId() != auditID {
 		t.Fatalf("ListReviewAudits = (%+v, %v)", listAudits, err)
@@ -711,6 +728,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 		ReviewId:     reviewID,
 		AuditId:      auditID,
 		Reviewer:     "agy",
+		NodeKey:      reviewwf.NodeKeyAgyGeneral,
 		Status:       pb.AuditRunStatus_AUDIT_RUN_STATUS_RUNNING,
 		StageMessage: "Analyzing diff",
 		SessionId:    "sess-agy-1",
@@ -721,17 +739,22 @@ func TestReviewServiceIntegration(t *testing.T) {
 	}); err != nil || runUpd.GetRun().GetStatus() != pb.AuditRunStatus_AUDIT_RUN_STATUS_RUNNING {
 		t.Fatalf("UpdateReviewAuditRunStatus = (%+v, %v)", runUpd, err)
 	}
-	if promptsResp, err := env.reviews.GetReviewAuditPrompts(ctx, &pb.GetReviewAuditPromptsRequest{ReviewId: reviewID, AuditId: auditID}); err != nil || len(promptsResp.GetPrompts()) == 0 || promptsResp.GetPrompts()[0].GetPromptMd() != "Audit revision 3" {
+	if promptsResp, err := env.reviews.GetReviewAuditPrompts(ctx, &pb.GetReviewAuditPromptsRequest{ReviewId: reviewID, AuditId: auditID}); err != nil ||
+		!slices.ContainsFunc(promptsResp.GetPrompts(), func(p *pb.ReviewAuditRunPrompt) bool {
+			return p.GetPromptMd() == "Audit revision 3"
+		}) ||
+		len(promptsResp.GetHistory()) != 1 || promptsResp.GetHistory()[0].GetNodeKey() != reviewwf.NodeKeyAgyGeneral {
 		t.Fatalf("GetReviewAuditPrompts = (%+v, %v)", promptsResp, err)
 	}
 	if failedRun, err := env.reviews.FailReviewAuditRun(ctx, &pb.FailReviewAuditRunRequest{
 		ReviewId:     reviewID,
 		AuditId:      auditID,
 		Reviewer:     "codex",
+		NodeKey:      reviewwf.NodeKeyCodexFull,
 		SessionId:    "sess-codex-1",
 		ErrorMessage: "transient timeout",
 	}); err != nil || !slices.ContainsFunc(failedRun.GetAudit().GetRuns(), func(r *pb.ReviewAuditRun) bool {
-		return r.GetReviewer() == "codex" && r.GetStatus() == pb.AuditRunStatus_AUDIT_RUN_STATUS_FAILED
+		return r.GetNodeKey() == reviewwf.NodeKeyCodexFull && r.GetStatus() == pb.AuditRunStatus_AUDIT_RUN_STATUS_FAILED
 	}) {
 		t.Fatalf("FailReviewAuditRun = (%+v, %v)", failedRun, err)
 	}
@@ -739,8 +762,9 @@ func TestReviewServiceIntegration(t *testing.T) {
 		ReviewId: reviewID,
 		AuditId:  auditID,
 		Reviewer: "codex",
+		NodeKey:  reviewwf.NodeKeyCodexFull,
 	}); err != nil || !slices.ContainsFunc(retriedRun.GetAudit().GetRuns(), func(r *pb.ReviewAuditRun) bool {
-		return r.GetReviewer() == "codex" && r.GetStatus() == pb.AuditRunStatus_AUDIT_RUN_STATUS_QUEUED
+		return r.GetNodeKey() == reviewwf.NodeKeyCodexFull && r.GetStatus() == pb.AuditRunStatus_AUDIT_RUN_STATUS_QUEUED
 	}) {
 		t.Fatalf("RetryReviewAuditRun = (%+v, %v)", retriedRun, err)
 	}
@@ -748,6 +772,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 		ReviewId:  reviewID,
 		AuditId:   auditID,
 		Reviewer:  "agy",
+		NodeKey:   reviewwf.NodeKeyAgyGeneral,
 		SessionId: "sess-agy-1",
 		SummaryMd: "Found one bug.",
 		Findings: []*pb.ReviewFindingInput{
@@ -772,6 +797,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 		ReviewId:  reviewID,
 		AuditId:   auditID,
 		Reviewer:  "codex",
+		NodeKey:   reviewwf.NodeKeyCodexFull,
 		SessionId: "sess-codex-2",
 		SummaryMd: "No extra issues.",
 	}); err != nil {
@@ -827,7 +853,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 		t.Fatalf("expected InvalidArgument for missing finding_id, got %v", err)
 	}
 	recorded, err := env.reviews.RecordReviewAuditPrompt(ctx, &pb.RecordReviewAuditPromptRequest{
-		ReviewId: reviewID, AuditId: auditID, NodeKey: "agy",
+		ReviewId: reviewID, AuditId: auditID, NodeKey: reviewwf.NodeKeyAgyGeneral,
 		Phase:           pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP,
 		FindingId:       new(findingID),
 		MessageId:       new(questionMsgID),
@@ -838,7 +864,9 @@ func TestReviewServiceIntegration(t *testing.T) {
 		t.Fatalf("RecordReviewAuditPrompt = (%+v, %v)", recorded, err)
 	}
 	if promptsResp, err := env.reviews.GetReviewAuditPrompts(ctx, &pb.GetReviewAuditPromptsRequest{ReviewId: reviewID, AuditId: auditID}); err != nil ||
-		len(promptsResp.GetPrompts()) == 0 || promptsResp.GetPrompts()[0].GetPromptMd() != "Followup revision 3" ||
+		!slices.ContainsFunc(promptsResp.GetPrompts(), func(p *pb.ReviewAuditRunPrompt) bool {
+			return p.GetPromptMd() == "Followup revision 3"
+		}) ||
 		len(promptsResp.GetHistory()) != 2 ||
 		promptsResp.GetHistory()[0].GetPromptMd() != "Audit revision 3" ||
 		promptsResp.GetHistory()[1].GetId() != recorded.GetId() ||

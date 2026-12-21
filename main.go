@@ -348,6 +348,26 @@ type serverWorkflowCallbacks struct {
 	reviews *reviewsvc.Service
 }
 
+func (c serverWorkflowCallbacks) PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateInput) (reviewwf.AuditGateResult, error) {
+	return c.reviews.PlanAuditGate(ctx, in)
+}
+
+func (c serverWorkflowCallbacks) ApplyAuditPlan(ctx context.Context, in reviewwf.ApplyAuditPlanInput) error {
+	return c.reviews.ApplyAuditPlan(ctx, in)
+}
+
+func (c serverWorkflowCallbacks) ValidateAuditAnchors(ctx context.Context, in reviewwf.ValidateAnchorsInput) (reviewwf.AnchorValidationResult, error) {
+	return c.reviews.ValidateAuditAnchors(ctx, in)
+}
+
+func (c serverWorkflowCallbacks) ApplyAuditSynthesis(ctx context.Context, in reviewwf.ApplyAuditSynthesisInput) error {
+	return c.reviews.ApplyAuditSynthesis(ctx, in)
+}
+
+func (c serverWorkflowCallbacks) SkipAuditSynthesizer(ctx context.Context, in reviewwf.SkipSynthesizerInput) error {
+	return c.reviews.SkipAuditSynthesizer(ctx, in)
+}
+
 func (c serverWorkflowCallbacks) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
 	res, err := c.reviews.FinalizeAudit(ctx, in)
 	if err != nil {

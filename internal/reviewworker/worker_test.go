@@ -1751,6 +1751,26 @@ type stubWorkflowCallbacks struct {
 	finalizeErr error
 }
 
+func (stubWorkflowCallbacks) PlanAuditGate(context.Context, reviewwf.PlanAuditGateInput) (reviewwf.AuditGateResult, error) {
+	return reviewwf.AuditGateResult{}, nil
+}
+
+func (stubWorkflowCallbacks) ApplyAuditPlan(context.Context, reviewwf.ApplyAuditPlanInput) error {
+	return nil
+}
+
+func (stubWorkflowCallbacks) ValidateAuditAnchors(context.Context, reviewwf.ValidateAnchorsInput) (reviewwf.AnchorValidationResult, error) {
+	return reviewwf.AnchorValidationResult{}, nil
+}
+
+func (stubWorkflowCallbacks) ApplyAuditSynthesis(context.Context, reviewwf.ApplyAuditSynthesisInput) error {
+	return nil
+}
+
+func (stubWorkflowCallbacks) SkipAuditSynthesizer(context.Context, reviewwf.SkipSynthesizerInput) error {
+	return nil
+}
+
 func (s stubWorkflowCallbacks) FinalizeAudit(context.Context, *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
 	return nil, s.finalizeErr
 }

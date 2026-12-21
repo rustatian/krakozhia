@@ -305,7 +305,7 @@ func (s *reviewServer) GetReviewAuditContext(ctx context.Context, req *pb.GetRev
 		return nil, status.Error(codes.InvalidArgument, "revision and base_revision must be non-negative")
 	}
 	svc := s.srv.Reviews()
-	res, err := svc.GetAuditContext(ctx, req.GetReviewId(), int(req.GetRevision()), int(req.GetBaseRevision()), req.GetLens())
+	res, err := svc.GetAuditContext(ctx, req.GetReviewId(), int(req.GetRevision()), int(req.GetBaseRevision()), req.GetLens(), req.GetSkillNames()...)
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -518,7 +518,7 @@ func (s *reviewServer) CompleteReviewAuditRun(ctx context.Context, req *pb.Compl
 
 func (s *reviewServer) FailReviewAuditRun(ctx context.Context, req *pb.FailReviewAuditRunRequest) (*pb.FailReviewAuditRunResponse, error) {
 	svc := s.srv.Reviews()
-	res, err := svc.FailAuditRun(ctx, req.GetReviewId(), req.GetAuditId(), req.GetReviewer(), req.GetSessionId(), req.GetErrorMessage())
+	res, err := svc.FailAuditNode(ctx, req.GetReviewId(), req.GetAuditId(), req.GetNodeKey(), req.GetReviewer(), req.GetSessionId(), req.GetErrorMessage())
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -529,7 +529,7 @@ func (s *reviewServer) FailReviewAuditRun(ctx context.Context, req *pb.FailRevie
 
 func (s *reviewServer) RetryReviewAuditRun(ctx context.Context, req *pb.RetryReviewAuditRunRequest) (*pb.RetryReviewAuditRunResponse, error) {
 	svc := s.srv.Reviews()
-	detail, err := svc.RetryAuditRun(ctx, req.GetReviewId(), req.GetAuditId(), req.GetReviewer())
+	detail, err := svc.RetryAuditNode(ctx, req.GetReviewId(), req.GetAuditId(), req.GetNodeKey(), req.GetReviewer())
 	if err != nil {
 		return nil, toGRPCError(err)
 	}

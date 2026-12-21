@@ -654,7 +654,7 @@ func buildReviewerAuditPrompt(
 		BaseSHA:             detail.Revision.BaseSHA,
 		Revision:            detail.Revision.Revision,
 		SnapshotDir:         reviewSnapshotDir,
-		MaxFilesPerBundle:   maxFilesPerReviewBundle,
+		MaxFilesPerBundle:   reviewwf.MaxFilesPerReviewBundle,
 		KrakozhiaSkillPath:  filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"),
 		HostSkillCountLabel: strconv.Itoa(ws.hostSkillCount),
 		HostSkillsPath:      cmp.Or(ws.hostSkillsPath, filepath.Join(reviewSnapshotDir, "HOST_SKILLS.md")),

@@ -51,13 +51,40 @@ const (
 
 // WorkflowCallbacks persists workflow-level audit lifecycle transitions for ReviewAuditWorkflow.
 type WorkflowCallbacks interface {
+	PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateInput) (reviewwf.AuditGateResult, error)
+	ApplyAuditPlan(ctx context.Context, in reviewwf.ApplyAuditPlanInput) error
+	ValidateAuditAnchors(ctx context.Context, in reviewwf.ValidateAnchorsInput) (reviewwf.AnchorValidationResult, error)
+	ApplyAuditSynthesis(ctx context.Context, in reviewwf.ApplyAuditSynthesisInput) error
+	SkipAuditSynthesizer(ctx context.Context, in reviewwf.SkipSynthesizerInput) error
 	FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error)
 	CancelAudit(ctx context.Context, reviewID, auditID, reason string) error
 	RecordFailedFollowup(ctx context.Context, in *store.RecordReviewFindingReplyInput) error
 }
 
+var errServerWorkflowWorkerRequired = fmt.Errorf("%w: review graph workflow activities must run inside krakozhia server (KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true); run standalone workers with --disable-workflow-worker", store.ErrInvalidInput)
+
 type apiWorkflowCallbacks struct {
 	client *apiclient.Client
+}
+
+func (apiWorkflowCallbacks) PlanAuditGate(context.Context, reviewwf.PlanAuditGateInput) (reviewwf.AuditGateResult, error) {
+	return reviewwf.AuditGateResult{}, errServerWorkflowWorkerRequired
+}
+
+func (apiWorkflowCallbacks) ApplyAuditPlan(context.Context, reviewwf.ApplyAuditPlanInput) error {
+	return errServerWorkflowWorkerRequired
+}
+
+func (apiWorkflowCallbacks) ValidateAuditAnchors(context.Context, reviewwf.ValidateAnchorsInput) (reviewwf.AnchorValidationResult, error) {
+	return reviewwf.AnchorValidationResult{}, errServerWorkflowWorkerRequired
+}
+
+func (apiWorkflowCallbacks) ApplyAuditSynthesis(context.Context, reviewwf.ApplyAuditSynthesisInput) error {
+	return errServerWorkflowWorkerRequired
+}
+
+func (apiWorkflowCallbacks) SkipAuditSynthesizer(context.Context, reviewwf.SkipSynthesizerInput) error {
+	return errServerWorkflowWorkerRequired
 }
 
 func (c apiWorkflowCallbacks) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
@@ -199,6 +226,11 @@ func newWorkflowWorker(
 		OnFatalError:                onFatalError,
 	})
 	wfWorker.RegisterWorkflow(reviewwf.ReviewAuditWorkflow)
+	wfWorker.RegisterActivityWithOptions(acts.PlanAuditGate, activity.RegisterOptions{Name: reviewwf.ActivityPlanAuditGate})
+	wfWorker.RegisterActivityWithOptions(acts.ApplyAuditPlan, activity.RegisterOptions{Name: reviewwf.ActivityApplyAuditPlan})
+	wfWorker.RegisterActivityWithOptions(acts.ValidateAuditAnchors, activity.RegisterOptions{Name: reviewwf.ActivityValidateAnchors})
+	wfWorker.RegisterActivityWithOptions(acts.ApplyAuditSynthesis, activity.RegisterOptions{Name: reviewwf.ActivityApplyAuditSynthesis})
+	wfWorker.RegisterActivityWithOptions(acts.SkipAuditSynthesizer, activity.RegisterOptions{Name: reviewwf.ActivitySkipSynthesizer})
 	wfWorker.RegisterActivityWithOptions(acts.FinalizeAudit, activity.RegisterOptions{Name: reviewwf.ActivityFinalizeAudit})
 	wfWorker.RegisterActivityWithOptions(acts.CancelAudit, activity.RegisterOptions{Name: reviewwf.ActivityCancelAudit})
 	wfWorker.RegisterActivityWithOptions(acts.FailFollowup, activity.RegisterOptions{Name: reviewwf.ActivityFailFollowup})
@@ -734,11 +766,40 @@ type workflowActivities struct {
 	callbacks WorkflowCallbacks
 }
 
+func (a *workflowActivities) PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateInput) (reviewwf.AuditGateResult, error) {
+	res, err := a.callbacks.PlanAuditGate(ctx, in)
+	if err != nil {
+		return reviewwf.AuditGateResult{}, classifyAPIError(ctx, err)
+	}
+	return res, nil
+}
+
+func (a *workflowActivities) ApplyAuditPlan(ctx context.Context, in reviewwf.ApplyAuditPlanInput) error {
+	return classifyAPIError(ctx, a.callbacks.ApplyAuditPlan(ctx, in))
+}
+
+func (a *workflowActivities) ValidateAuditAnchors(ctx context.Context, in reviewwf.ValidateAnchorsInput) (reviewwf.AnchorValidationResult, error) {
+	res, err := a.callbacks.ValidateAuditAnchors(ctx, in)
+	if err != nil {
+		return reviewwf.AnchorValidationResult{}, classifyAPIError(ctx, err)
+	}
+	return res, nil
+}
+
+func (a *workflowActivities) ApplyAuditSynthesis(ctx context.Context, in reviewwf.ApplyAuditSynthesisInput) error {
+	return classifyAPIError(ctx, a.callbacks.ApplyAuditSynthesis(ctx, in))
+}
+
+func (a *workflowActivities) SkipAuditSynthesizer(ctx context.Context, in reviewwf.SkipSynthesizerInput) error {
+	return classifyAPIError(ctx, a.callbacks.SkipAuditSynthesizer(ctx, in))
+}
+
 func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.FinalizeAuditInput) (reviewwf.FinalizeAuditResult, error) {
 	failed := make([]store.FailedReviewerRun, 0, len(in.FailedReviewers))
 	for _, fr := range in.FailedReviewers {
 		failed = append(failed, store.FailedReviewerRun{
 			Reviewer: string(fr.Reviewer),
+			NodeKey:  fr.NodeKey,
 			Error:    fr.Error,
 		})
 	}
@@ -751,7 +812,10 @@ func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.Fina
 	if err != nil {
 		return reviewwf.FinalizeAuditResult{}, classifyAPIError(ctx, err)
 	}
-	var completedSessions map[reviewwf.Reviewer]string
+	var (
+		completedSessions     map[reviewwf.Reviewer]string
+		completedNodeSessions map[string]string
+	)
 	for i := range runs {
 		run := &runs[i]
 		if run.Status != store.AuditRunStatusCompleted {
@@ -759,11 +823,17 @@ func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.Fina
 		}
 		if completedSessions == nil {
 			completedSessions = make(map[reviewwf.Reviewer]string, len(runs))
+			completedNodeSessions = make(map[string]string, len(runs))
 		}
-		completedSessions[reviewwf.Reviewer(run.Reviewer)] = strings.TrimSpace(run.SessionID)
+		sid := strings.TrimSpace(run.SessionID)
+		completedSessions[reviewwf.Reviewer(run.Reviewer)] = sid
+		if nk := cmp.Or(strings.TrimSpace(run.NodeKey), run.Reviewer); nk != "" {
+			completedNodeSessions[nk] = sid
+		}
 	}
 	return reviewwf.FinalizeAuditResult{
-		CompletedSessions: completedSessions,
+		CompletedSessions:     completedSessions,
+		CompletedNodeSessions: completedNodeSessions,
 	}, nil
 }
 
@@ -1213,8 +1283,8 @@ func materializeReviewAuditWorkspace(
 	}
 	hostDirs, hostOnlySkills := workerskills.DiscoverHostSkills(workerskills.DefaultHostSkillRoots(extraSkillDirs))
 	skillDirs, hostSkills := workerskills.MergeSkillEntries(dbSkillDirs, dbSkills, hostDirs, hostOnlySkills)
-	bundles, skippedFiles := buildReviewFileBundles(detail.Files)
-	bundlesMD := strings.TrimSpace(renderReviewBundlesMD(bundles, skippedFiles))
+	bundles, skippedFiles := reviewwf.BuildReviewFileBundles(detail.Files)
+	bundlesMD := strings.TrimSpace(reviewwf.RenderReviewBundlesMD(bundles, skippedFiles))
 
 	injected := make([]store.InjectedContextItem, 0, 7)
 	if bundlesMD != "" {
