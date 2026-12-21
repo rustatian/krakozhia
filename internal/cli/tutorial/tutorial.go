@@ -284,12 +284,12 @@ func newTutorialDeleteCmd(env *clibase.Env) *cobra.Command {
 
 func newTutorialWorkerCmd(env *clibase.Env) *cobra.Command {
 	var (
-		workerID     string
-		agentCmd     string
-		workRoot     string
-		heartbeat    time.Duration
-		staleAfter   time.Duration
-		jobTimeout   time.Duration
+		workerID       string
+		agentCmd       string
+		workRoot       string
+		heartbeat      time.Duration
+		staleAfter     time.Duration
+		jobTimeout     time.Duration
 		afterComment   int64
 		once           bool
 		keepWorkspaces bool
@@ -315,13 +315,13 @@ Pass --once to drain pending tutorials and open learner comments and exit.`,
 				resolvedWorkerID = tutorialworker.DefaultWorkerID()
 			}
 			cfg := tutorialworker.Config{
-				WorkerID:     strings.TrimSpace(resolvedWorkerID),
-				AgentCmd:     strings.TrimSpace(agentCmd),
-				WorkRoot:     strings.TrimSpace(workRoot),
-				RepoMap:      repoMaps,
-				Heartbeat:    heartbeat,
-				StaleAfter:   staleAfter,
-				JobTimeout:   jobTimeout,
+				WorkerID:       strings.TrimSpace(resolvedWorkerID),
+				AgentCmd:       strings.TrimSpace(agentCmd),
+				WorkRoot:       strings.TrimSpace(workRoot),
+				RepoMap:        repoMaps,
+				Heartbeat:      heartbeat,
+				StaleAfter:     staleAfter,
+				JobTimeout:     jobTimeout,
 				AfterComment:   afterComment,
 				Once:           once,
 				KeepWorkspaces: keepWorkspaces,
