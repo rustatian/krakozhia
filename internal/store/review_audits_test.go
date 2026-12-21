@@ -1690,7 +1690,7 @@ func TestStoreReviewAuditGraphLifecycle(t *testing.T) {
 	}
 
 	// Complete codex:full and agy:correctness-security with overlapping findings plus one noisy finding.
-	detail, err = s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+	_, err = s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
 		ReviewID:  rev.ID,
 		AuditID:   auditID,
 		NodeKey:   "codex:full",

@@ -622,16 +622,17 @@ func (r *auditWorkflowRunner) runTinyDiffPass(ctx workflow.Context, gate AuditGa
 	}
 	sel := workflow.NewSelector(ctx)
 	var canceledErr error
-	for _, spec := range specs {
+	for i := range specs {
+		spec := &specs[i]
 		nk := spec.NodeKey
-		fut := r.runReviewerActivity(ctx, spec)
+		fut := r.runReviewerActivity(ctx, *spec)
 		sel.AddFuture(fut, func(f workflow.Future) {
 			if err := r.recordReviewerFuture(ctx, nk, f); err != nil {
 				canceledErr = err
 			}
 		})
 	}
-	for range len(specs) {
+	for range specs {
 		sel.Select(ctx)
 		if canceledErr != nil {
 			return r.abortPass(ctx, canceledErr)

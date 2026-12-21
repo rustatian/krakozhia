@@ -47,18 +47,20 @@ func TestMaterializeReviewAuditWorkspaceBundles(t *testing.T) {
 		},
 	})
 
-	ws, detail, err := materializeReviewAuditWorkspace(
+	ws, detail, err := materializeReviewAuditNodeWorkspace(
 		t.Context(),
 		client,
 		t.TempDir(),
 		nil,
 		nil,
 		repoFetchConfig{},
-		store.ReviewerAgy,
-		"rev_bundles",
-		1,
-		store.AuditModeFull,
-		0,
+		workspaceRequest{
+			reviewer: store.ReviewerAgy,
+			nodeKey:  store.ReviewerAgy,
+			reviewID: "rev_bundles",
+			revision: 1,
+			mode:     store.AuditModeFull,
+		},
 	)
 	if err != nil {
 		t.Fatalf("materializeReviewAuditWorkspace: %v", err)

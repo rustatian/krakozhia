@@ -48,8 +48,8 @@ type AuditGraphRunSeed struct {
 
 // SynthesisClusterInput merges duplicate raw findings into one canonical finding and records multi-node agreement.
 type SynthesisClusterInput struct {
-	CanonicalFindingID int64   `json:"canonical_finding_id"`
-	DuplicateIDs       []int64 `json:"duplicate_ids,omitempty"`
+	CanonicalFindingID int64    `json:"canonical_finding_id"`
+	DuplicateIDs       []int64  `json:"duplicate_ids,omitempty"`
 	FoundByNodes       []string `json:"found_by_nodes,omitempty"`
 }
 

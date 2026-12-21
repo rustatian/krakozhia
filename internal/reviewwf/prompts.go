@@ -183,12 +183,12 @@ Set "updated_severity" and "updated_likelihood" to "unchanged" unless the stance
 Return ONLY valid JSON matching the required output schema, in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.
 `
 
-func writeAuditMetadata(b *strings.Builder, in *AuditPromptInput) (revLabel, baseRevLabel string) {
-	revLabel = in.RevisionLabel
+func writeAuditMetadata(b *strings.Builder, in *AuditPromptInput) {
+	revLabel := in.RevisionLabel
 	if revLabel == "" {
 		revLabel = strconv.Itoa(in.Revision)
 	}
-	baseRevLabel = in.BaseRevisionLabel
+	baseRevLabel := in.BaseRevisionLabel
 	if baseRevLabel == "" && in.BaseRevision > 0 {
 		baseRevLabel = strconv.Itoa(in.BaseRevision)
 	}
@@ -236,7 +236,6 @@ func writeAuditMetadata(b *strings.Builder, in *AuditPromptInput) (revLabel, bas
 		b.WriteString(in.InlineGlobalInstructions)
 		b.WriteString("\n")
 	}
-	return revLabel, baseRevLabel
 }
 
 // BuildAuditPrompt renders a Pass 1 full or delta audit prompt shared by runner.go and OpsService.GetPrompts.
@@ -505,43 +504,44 @@ func BasePromptTemplates() []PromptTemplate {
 		InlineGlobalInstructions: "<inlined AGENTS.md when starting a fresh non-Codex session>",
 	}
 
-	out := []PromptTemplate{
-		{
+	out := make([]PromptTemplate, 0, 5+len(specialistLensCatalog))
+	out = append(out,
+		PromptTemplate{
 			ID:          "full-audit",
 			Category:    "review",
 			Title:       "Pass 1 Full Audit Prompt (codex + tiny-diff agy)",
 			Description: "Sent to Codex (gpt-6.3-astra ultra) and the tiny-diff agy general reviewer alongside materialized snapshot files, AGENTS.md, active learnings, and injected skills. Codex reads <WorkDir>/AGENTS.md natively and skips duplicate inlining in Turn 1.",
 			BodyMD:      BuildAuditPrompt(&fullIn),
 		},
-		{
+		PromptTemplate{
 			ID:          "delta-audit",
 			Category:    "review",
 			Title:       "Pass 1 Delta Audit Prompt (codex + tiny-diff agy)",
 			Description: "Sent on Revision 2+ delta re-checks with the previous revision snapshot and PRIOR_TRIAGE.md.",
 			BodyMD:      BuildAuditPrompt(&deltaIn),
 		},
-		{
+		PromptTemplate{
 			ID:          "finding-followup",
 			Category:    "review",
 			Title:       "Pass 2 Rebuttal / Human Follow-up Prompt",
 			Description: "Sent when the main agent challenges a finding or a human asks a question on a finding. Fresh non-Codex fallback sessions inline GLOBAL_AGENTS.md.",
 			BodyMD:      BuildFollowupPrompt(&followupIn),
 		},
-		{
+		PromptTemplate{
 			ID:          "review-planner",
 			Category:    "review",
 			Title:       "Stage 1 Review Graph Planner (gemini-4-neon-high)",
 			Description: "Runs in parallel with Codex at t=0 to select 1 to 4 specialist lenses, assign skills and bundles, and emit concrete risk focus bullets.",
 			BodyMD:      BuildPlannerPrompt(&plannerIn),
 		},
-		{
+		PromptTemplate{
 			ID:          "review-synthesizer",
 			Category:    "review",
 			Title:       "Stage 2 Review Graph Synthesizer (gemini-helium-medium)",
 			Description: "Runs after deterministic Go anchor validation when raw findings exist to cluster duplicates and auto-dismiss unrecoverable or previously dismissed findings.",
 			BodyMD:      BuildSynthesizerPrompt(&synthIn),
 		},
-	}
+	)
 
 	for _, spec := range specialistLensCatalog {
 		out = append(out, PromptTemplate{

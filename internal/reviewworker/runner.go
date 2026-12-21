@@ -247,10 +247,10 @@ func ensureCodexEffortProfile(effort string) (string, error) {
 	profileName := "krakozhia-" + clean
 	targetPath := filepath.Join(codexHome, profileName+".config.toml")
 	want := fmt.Appendf(nil, "model_reasoning_effort = %q\n", clean)
-	if existing, err := os.ReadFile(targetPath); err == nil && bytes.Equal(existing, want) {
+	if existing, err := os.ReadFile(targetPath); err == nil && bytes.Equal(existing, want) { //nolint:gosec // CODEX_HOME is operator-configured and effort is restricted to [a-z0-9_-].
 		return profileName, nil
 	}
-	if err := os.MkdirAll(codexHome, 0o700); err != nil {
+	if err := os.MkdirAll(codexHome, 0o700); err != nil { //nolint:gosec // CODEX_HOME is operator-configured.
 		return "", fmt.Errorf("create codex home dir: %w", err)
 	}
 	tmp, err := os.CreateTemp(codexHome, ".krakozhia-profile-*.tmp")
@@ -260,20 +260,20 @@ func ensureCodexEffortProfile(effort string) (string, error) {
 	tmpPath := tmp.Name()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
+		_ = os.Remove(tmpPath) //nolint:gosec // tmpPath is created by os.CreateTemp inside CODEX_HOME.
 		return "", err
 	}
 	if _, err := tmp.Write(want); err != nil {
 		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
+		_ = os.Remove(tmpPath) //nolint:gosec // tmpPath is created by os.CreateTemp inside CODEX_HOME.
 		return "", err
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
+		_ = os.Remove(tmpPath) //nolint:gosec // tmpPath is created by os.CreateTemp inside CODEX_HOME.
 		return "", err
 	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := os.Rename(tmpPath, targetPath); err != nil { //nolint:gosec // Atomic rename inside operator-configured CODEX_HOME.
+		_ = os.Remove(tmpPath) //nolint:gosec // tmpPath is created by os.CreateTemp inside CODEX_HOME.
 		return "", fmt.Errorf("rename codex profile: %w", err)
 	}
 	return profileName, nil

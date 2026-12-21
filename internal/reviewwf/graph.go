@@ -310,7 +310,8 @@ func ValidateAuditPlan(raw *AuditPlan, gate *AuditGateResult) (AuditPlan, error)
 
 	selectedMap := make(map[string]PlannedLens, len(raw.Selected))
 	selected := make([]PlannedLens, 0, min(len(raw.Selected), MaxActiveSpecialistLenses))
-	for _, item := range raw.Selected {
+	for i := range raw.Selected {
+		item := &raw.Selected[i]
 		spec, ok := LookupSpecialistLens(cmp.Or(item.Lens, item.NodeKey))
 		if !ok {
 			continue

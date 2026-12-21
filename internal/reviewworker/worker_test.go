@@ -2126,7 +2126,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	})
 
 	// Cold fetch materializes cache, appends overlay, sets executable bit, and wins over host skill.
-	ws1, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0)
+	ws1, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("first materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2162,7 +2162,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	}
 
 	// Second audit with identical content hash hits cache (no extra GetReviewSkill RPC).
-	ws2, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0)
+	ws2, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("second materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2176,7 +2176,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	mu.Lock()
 	activeResp, activeSkill = respV2, skV2
 	mu.Unlock()
-	ws3, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0)
+	ws3, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("third materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2219,7 +2219,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 				}, nil
 			},
 		})
-		ws4, _, err := materializeReviewAuditWorkspace(t.Context(), emptyClient, workRoot, nil, nil, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0)
+		ws4, _, err := materializeReviewAuditNodeWorkspace(t.Context(), emptyClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 		if err != nil {
 			t.Fatalf("fourth materializeReviewAuditWorkspace: %v", err)
 		}
@@ -2235,7 +2235,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	mu.Lock()
 	activeResp, activeSkill = fileBadResp, fileBadSkill
 	mu.Unlock()
-	if _, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+	if _, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull}); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
 		t.Fatalf("expected file sha256 mismatch error, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(workRoot, workerskills.SkillCacheDirName, "rust-review", fileBadSkill.ContentHash, workerskills.SkillCacheCompleteMarker)); !os.IsNotExist(err) {
@@ -2248,7 +2248,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	mu.Lock()
 	activeResp, activeSkill = bundleBadResp, bundleBadSkill
 	mu.Unlock()
-	if _, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0); err == nil || !strings.Contains(err.Error(), "content hash mismatch") {
+	if _, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull}); err == nil || !strings.Contains(err.Error(), "content hash mismatch") {
 		t.Fatalf("expected bundle content hash mismatch error, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(workRoot, workerskills.SkillCacheDirName, "rust-review", bundleBadSkill.ContentHash, workerskills.SkillCacheCompleteMarker)); !os.IsNotExist(err) {
@@ -2300,7 +2300,7 @@ func TestMaterializeDBSkillsRefreshesOnSkillChange(t *testing.T) {
 	})
 	_ = respV1
 
-	ws, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, store.ReviewerAgy, "rev_refresh", 1, store.AuditModeFull, 0)
+	ws, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerAgy, nodeKey: store.ReviewerAgy, reviewID: "rev_refresh", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2775,12 +2775,12 @@ func TestReviewerLensAndIsolatedSkillCatalogs(t *testing.T) {
 		},
 	})
 
-	wsCodex, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, store.ReviewerCodex, "rev_iso", 1, store.AuditModeFull, 0)
+	wsCodex, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_iso", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("materializeReviewAuditWorkspace(codex): %v", err)
 	}
 	t.Cleanup(func() { _ = wsCodex.Close() })
-	wsAgy, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, store.ReviewerAgy, "rev_iso", 1, store.AuditModeFull, 0)
+	wsAgy, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerAgy, nodeKey: store.ReviewerAgy, reviewID: "rev_iso", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("materializeReviewAuditWorkspace(agy): %v", err)
 	}

@@ -1547,30 +1547,6 @@ func writeSnapshotMarker(markerPath string) error {
 	return nil
 }
 
-func materializeReviewAuditWorkspace(
-	ctx context.Context,
-	apiClient *apiclient.Client,
-	workRoot string,
-	repoMap map[string]string,
-	extraSkillDirs []string,
-	repoFetchCfg repoFetchConfig,
-	reviewer string,
-	reviewID string,
-	revision int,
-	mode string,
-	baseRevision int,
-) (*auditWorkspace, api.ReviewDetailResponse, error) {
-	return materializeReviewAuditNodeWorkspace(ctx, apiClient, workRoot, repoMap, extraSkillDirs, repoFetchCfg, workspaceRequest{
-		reviewer:     reviewer,
-		nodeKey:      reviewer,
-		lens:         reviewerSkillLens(reviewer),
-		reviewID:     reviewID,
-		revision:     revision,
-		mode:         mode,
-		baseRevision: baseRevision,
-	})
-}
-
 func materializeReviewAuditNodeWorkspace(
 	ctx context.Context,
 	apiClient *apiclient.Client,

@@ -180,20 +180,18 @@ func (s *Service) PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateIn
 			DeletedLines: bd.DeletedLines,
 		})
 	}
-	if baseByPath != nil {
-		for clean, baseFile := range baseByPath {
-			if _, stillPresent := seenCurrent[clean]; stillPresent {
-				continue
-			}
-			if baseFile.ChangeType == store.FileChangeContext || strings.TrimSpace(baseFile.OmittedReason) != "" || store.IsReviewLockfile(clean) {
-				continue
-			}
-			touchedPaths = append(touchedPaths, baseFile.Path)
-			if !isDocOrConfigPath(baseFile.Path) {
-				nonDocFiles++
-			}
-			changedLines += countLinesSimple(baseFile.AfterContent)
+	for clean, baseFile := range baseByPath {
+		if _, stillPresent := seenCurrent[clean]; stillPresent {
+			continue
 		}
+		if baseFile.ChangeType == store.FileChangeContext || strings.TrimSpace(baseFile.OmittedReason) != "" || store.IsReviewLockfile(clean) {
+			continue
+		}
+		touchedPaths = append(touchedPaths, baseFile.Path)
+		if !isDocOrConfigPath(baseFile.Path) {
+			nonDocFiles++
+		}
+		changedLines += countLinesSimple(baseFile.AfterContent)
 	}
 	slices.Sort(touchedPaths)
 	touchedPaths = slices.Compact(touchedPaths)

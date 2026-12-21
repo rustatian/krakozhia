@@ -58,8 +58,8 @@ func (s *stubAuditWorkflow) RequestRetryReviewer(_ context.Context, _, _ string,
 	return nil
 }
 
-func (s *stubAuditWorkflow) RequestRetryNode(_ context.Context, _, _, _ string, reviewer reviewwf.Reviewer) error {
-	return s.RequestRetryReviewer(context.Background(), "", "", reviewer)
+func (s *stubAuditWorkflow) RequestRetryNode(ctx context.Context, _, _, _ string, reviewer reviewwf.Reviewer) error {
+	return s.RequestRetryReviewer(ctx, "", "", reviewer)
 }
 
 func (s *stubAuditWorkflow) SignalComplete(_ context.Context, workflowID, _, _ string) error {
