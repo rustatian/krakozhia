@@ -1391,27 +1391,106 @@ func TestReviewAuditPromptHistoryPreservesRetriesAndFollowups(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpdateReviewAuditRunStatus(2): %v", err)
 	}
-	if _, err := s.UpdateReviewAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
-		ReviewID: rev.ID,
-		AuditID:  auditID,
-		Reviewer: store.ReviewerAgy,
-		Status:   store.AuditRunStatusCompleted,
-	}); err != nil {
-		t.Fatalf("UpdateReviewAuditRunStatus(completed): %v", err)
+	detail, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "agy-conv-1",
+		SummaryMD: "Completed pass 1.",
+		Findings: []store.ReviewFindingInput{
+			{
+				Severity: store.FindingSeverityMedium,
+				Title:    "Sample finding",
+				BodyMD:   "Verify prompt history finding linkage.",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompleteReviewAuditRun: %v", err)
 	}
-	followupEntry, err := s.RecordReviewAuditPrompt(ctx, &store.RecordReviewAuditPromptInput{
+	if _, err := s.FinalizeReviewAuditPass(ctx, rev.ID, auditID); err != nil {
+		t.Fatalf("FinalizeReviewAuditPass: %v", err)
+	}
+	findingID := detail.Findings[0].ID
+	challenge, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		FindingID: findingID,
+		Author:    store.FindingMessageAuthorMainAgent,
+		BodyMD:    "Check caller reachability.",
+	})
+	if err != nil {
+		t.Fatalf("ChallengeReviewFinding: %v", err)
+	}
+	msgID := challenge.Message.ID
+
+	// Create a second review and audit to verify cross-audit finding/message references are rejected.
+	otherRev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Other prompt history test",
+		Branch:  "feat/other-prompt-history",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{Path: "other.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview(other): %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:  otherRev.ID,
+		SummaryMD: "Other audit ready.",
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes(other): %v", err)
+	}
+	otherCreated, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID:  otherRev.ID,
+		Revision:  1,
+		Mode:      store.AuditModeFull,
+		Reviewers: []string{store.ReviewerAgy},
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit(other): %v", err)
+	}
+	otherAuditID := otherCreated.Detail.Audit.ID
+
+	invalidCases := []struct {
+		name string
+		in   store.RecordReviewAuditPromptInput
+	}{
+		{name: "non_positive_finding_id", in: store.RecordReviewAuditPromptInput{ReviewID: rev.ID, AuditID: auditID, NodeKey: store.ReviewerAgy, Phase: store.ReviewAuditPromptPhaseFollowup, FindingID: new(int64(0)), PromptMD: "bad"}},
+		{name: "non_positive_message_id", in: store.RecordReviewAuditPromptInput{ReviewID: rev.ID, AuditID: auditID, NodeKey: store.ReviewerAgy, Phase: store.ReviewAuditPromptPhaseFollowup, MessageID: new(int64(-1)), PromptMD: "bad"}},
+		{name: "cross_audit_finding_id", in: store.RecordReviewAuditPromptInput{ReviewID: otherRev.ID, AuditID: otherAuditID, NodeKey: store.ReviewerAgy, Phase: store.ReviewAuditPromptPhaseFollowup, FindingID: new(findingID), PromptMD: "bad"}},
+		{name: "cross_audit_message_id", in: store.RecordReviewAuditPromptInput{ReviewID: otherRev.ID, AuditID: otherAuditID, NodeKey: store.ReviewerAgy, Phase: store.ReviewAuditPromptPhaseFollowup, MessageID: new(msgID), PromptMD: "bad"}},
+	}
+	for _, tc := range invalidCases {
+		if _, err := s.RecordReviewAuditPrompt(ctx, &tc.in); !errors.Is(err, store.ErrInvalidInput) {
+			t.Fatalf("%s: expected ErrInvalidInput, got %v", tc.name, err)
+		}
+	}
+
+	followupRes, err := s.RecordReviewAuditPrompt(ctx, &store.RecordReviewAuditPromptInput{
 		ReviewID:        rev.ID,
 		AuditID:         auditID,
 		NodeKey:         store.ReviewerAgy,
 		Phase:           store.ReviewAuditPromptPhaseFollowup,
+		FindingID:       new(findingID),
+		MessageID:       new(msgID),
 		PromptMD:        "followup prompt 1",
 		InjectedContext: []store.InjectedContextItem{{Name: "HOST_SKILLS.md", Kind: "skills_catalog", ContentMD: "# Skills"}},
 	})
 	if err != nil {
 		t.Fatalf("RecordReviewAuditPrompt: %v", err)
 	}
-	if followupEntry.Attempt != 1 || followupEntry.Phase != store.ReviewAuditPromptPhaseFollowup {
-		t.Fatalf("unexpected followup entry: %+v", followupEntry)
+	if followupRes.ID <= 0 || followupRes.Attempt != 1 {
+		t.Fatalf("unexpected followup result: %+v", followupRes)
+	}
+
+	runPrompts, err := s.ListReviewAuditRunPrompts(ctx, rev.ID, auditID)
+	if err != nil {
+		t.Fatalf("ListReviewAuditRunPrompts: %v", err)
+	}
+	if len(runPrompts) != 1 || runPrompts[0].PromptMD != "followup prompt 1" || len(runPrompts[0].InjectedContext) != 1 || runPrompts[0].InjectedContext[0].Name != "HOST_SKILLS.md" {
+		t.Fatalf("expected latest run prompt snapshot to match followup, got %+v", runPrompts)
 	}
 
 	history, err := s.ListReviewAuditPromptHistory(ctx, rev.ID, auditID)
@@ -1427,7 +1506,36 @@ func TestReviewAuditPromptHistoryPreservesRetriesAndFollowups(t *testing.T) {
 	if history[1].PromptMD != "pass1 attempt 2" || history[1].Attempt != 2 {
 		t.Fatalf("history[1] = %+v", history[1])
 	}
-	if history[2].PromptMD != "followup prompt 1" || history[2].Phase != store.ReviewAuditPromptPhaseFollowup || len(history[2].InjectedContext) != 1 {
+	if history[2].ID != followupRes.ID || history[2].PromptMD != "followup prompt 1" || history[2].Phase != store.ReviewAuditPromptPhaseFollowup || len(history[2].InjectedContext) != 1 ||
+		history[2].FindingID == nil || *history[2].FindingID != findingID || history[2].MessageID == nil || *history[2].MessageID != msgID {
 		t.Fatalf("history[2] = %+v", history[2])
+	}
+
+	// Verify ON DELETE SET NULL preserves prompt history when linked message/finding rows are removed.
+	if err := s.RevertReviewFindingChallenge(ctx, rev.ID, auditID, findingID, msgID, store.FindingMessageAuthorMainAgent, ""); err != nil {
+		t.Fatalf("RevertReviewFindingChallenge: %v", err)
+	}
+	historyAfterMsgDelete, err := s.ListReviewAuditPromptHistory(ctx, rev.ID, auditID)
+	if err != nil {
+		t.Fatalf("ListReviewAuditPromptHistory(after msg delete): %v", err)
+	}
+	if len(historyAfterMsgDelete) != 3 || historyAfterMsgDelete[2].MessageID != nil || historyAfterMsgDelete[2].FindingID == nil {
+		t.Fatalf("expected message_id set null while keeping finding_id, got %+v", historyAfterMsgDelete[2])
+	}
+	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "agy-conv-2",
+		SummaryMD: "Retried run without findings.",
+	}); err != nil {
+		t.Fatalf("CompleteReviewAuditRun(retry): %v", err)
+	}
+	historyAfterFindingDelete, err := s.ListReviewAuditPromptHistory(ctx, rev.ID, auditID)
+	if err != nil {
+		t.Fatalf("ListReviewAuditPromptHistory(after finding delete): %v", err)
+	}
+	if len(historyAfterFindingDelete) != 3 || historyAfterFindingDelete[2].FindingID != nil {
+		t.Fatalf("expected finding_id set null after retry deleted finding, got %+v", historyAfterFindingDelete[2])
 	}
 }

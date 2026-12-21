@@ -769,7 +769,7 @@ func materializeInstructionsAndSkills(
 	}
 
 	catalog := renderHostSkillsCatalog(filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"), skillDirs, entries)
-	if err := safefs.WriteUnderRoot(reviewSnapshotDir, "HOST_SKILLS.md", []byte(catalog), 0o400); err != nil {
+	if err := safefs.WriteUnderRoot(stableReviewDir, "HOST_SKILLS.md", []byte(catalog), 0o400); err != nil {
 		return "", err
 	}
 

@@ -759,7 +759,7 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		t.Fatalf("CompareFile err=%v resp=%+v", err, comparedFile)
 	}
 
-	bundle, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 2, 1)
+	bundle, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 2, 1, "")
 	if err != nil {
 		t.Fatalf("GetAuditContext: %v", err)
 	}

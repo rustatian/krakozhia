@@ -16,7 +16,7 @@ func invalidArgError(msg string) error {
 }
 
 // GetReviewAuditContext fetches snapshots, instructions, learnings, and prior triage context for auditing.
-func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int) (api.ReviewAuditContextResponse, error) {
+func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string) (api.ReviewAuditContextResponse, error) {
 	cleanID := strings.TrimSpace(reviewID)
 	if cleanID == "" {
 		return api.ReviewAuditContextResponse{}, invalidArgError("review id is required")
@@ -28,6 +28,7 @@ func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, rev
 		ReviewId:     cleanID,
 		Revision:     clampInt32(revision),
 		BaseRevision: clampInt32(baseRevision),
+		Lens:         strings.TrimSpace(lens),
 	})
 	if err != nil {
 		return api.ReviewAuditContextResponse{}, wrapGRPCError(callCtx, err)
@@ -193,13 +194,13 @@ func (c *Client) GetReviewAudit(ctx context.Context, reviewID, auditID string) (
 }
 
 // RecordReviewAuditPrompt appends one immutable prompt attempt to review_audit_prompt_history.
-func (c *Client) RecordReviewAuditPrompt(ctx context.Context, in *store.RecordReviewAuditPromptInput) (store.ReviewAuditPromptHistoryEntry, error) {
+func (c *Client) RecordReviewAuditPrompt(ctx context.Context, in *store.RecordReviewAuditPromptInput) (store.RecordReviewAuditPromptResult, error) {
 	if in == nil {
-		return store.ReviewAuditPromptHistoryEntry{}, invalidArgError("prompt input is required")
+		return store.RecordReviewAuditPromptResult{}, invalidArgError("prompt input is required")
 	}
 	phase, err := reviewAuditPromptPhaseToProto(in.Phase)
 	if err != nil {
-		return store.ReviewAuditPromptHistoryEntry{}, err
+		return store.RecordReviewAuditPromptResult{}, err
 	}
 	callCtx, cancel := c.unaryCtx(ctx)
 	defer cancel()
@@ -215,9 +216,12 @@ func (c *Client) RecordReviewAuditPrompt(ctx context.Context, in *store.RecordRe
 		InjectedContext: injectedContextItemsToProto(in.InjectedContext),
 	})
 	if err != nil {
-		return store.ReviewAuditPromptHistoryEntry{}, wrapGRPCError(callCtx, err)
+		return store.RecordReviewAuditPromptResult{}, wrapGRPCError(callCtx, err)
 	}
-	return reviewAuditPromptHistoryEntryFromProto(resp.GetEntry()), nil
+	return store.RecordReviewAuditPromptResult{
+		ID:      resp.GetId(),
+		Attempt: int(resp.GetAttempt()),
+	}, nil
 }
 
 // UpdateReviewAuditRunStatus reports reviewer run progress and optional prompt metadata.

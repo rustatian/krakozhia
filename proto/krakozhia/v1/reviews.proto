@@ -483,6 +483,7 @@ message GetReviewAuditContextRequest {
   string review_id = 1;
   int32 revision = 2;
   int32 base_revision = 3;
+  string lens = 4;
 }
 
 message GetReviewAuditContextResponse {
@@ -573,7 +574,8 @@ message RecordReviewAuditPromptRequest {
 }
 
 message RecordReviewAuditPromptResponse {
-  ReviewAuditPromptHistoryEntry entry = 1;
+  int64 id = 1;
+  int32 attempt = 2;
 }
 
 message GetReviewAuditPromptsResponse {

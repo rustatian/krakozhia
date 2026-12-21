@@ -305,7 +305,7 @@ func (s *reviewServer) GetReviewAuditContext(ctx context.Context, req *pb.GetRev
 		return nil, status.Error(codes.InvalidArgument, "revision and base_revision must be non-negative")
 	}
 	svc := s.srv.Reviews()
-	res, err := svc.GetAuditContext(ctx, req.GetReviewId(), int(req.GetRevision()), int(req.GetBaseRevision()))
+	res, err := svc.GetAuditContext(ctx, req.GetReviewId(), int(req.GetRevision()), int(req.GetBaseRevision()), req.GetLens())
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -422,7 +422,7 @@ func (s *reviewServer) RecordReviewAuditPrompt(ctx context.Context, req *pb.Reco
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	entry, err := s.srv.Reviews().RecordAuditPrompt(ctx, &store.RecordReviewAuditPromptInput{
+	res, err := s.srv.Reviews().RecordAuditPrompt(ctx, &store.RecordReviewAuditPromptInput{
 		ReviewID:        req.GetReviewId(),
 		AuditID:         req.GetAuditId(),
 		NodeKey:         req.GetNodeKey(),
@@ -435,7 +435,7 @@ func (s *reviewServer) RecordReviewAuditPrompt(ctx context.Context, req *pb.Reco
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	return &pb.RecordReviewAuditPromptResponse{Entry: reviewAuditPromptHistoryEntryToProto(&entry)}, nil
+	return &pb.RecordReviewAuditPromptResponse{Id: res.ID, Attempt: clampInt32(res.Attempt)}, nil
 }
 
 func (s *reviewServer) UpdateReviewAuditRunStatus(ctx context.Context, req *pb.UpdateReviewAuditRunStatusRequest) (*pb.UpdateReviewAuditRunStatusResponse, error) {

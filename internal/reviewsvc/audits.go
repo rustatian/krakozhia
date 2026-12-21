@@ -319,7 +319,7 @@ func (s *Service) GetAuditPrompts(ctx context.Context, reviewID, auditID string)
 }
 
 // RecordAuditPrompt appends one immutable prompt attempt to review_audit_prompt_history.
-func (s *Service) RecordAuditPrompt(ctx context.Context, in *store.RecordReviewAuditPromptInput) (store.ReviewAuditPromptHistoryEntry, error) {
+func (s *Service) RecordAuditPrompt(ctx context.Context, in *store.RecordReviewAuditPromptInput) (store.RecordReviewAuditPromptResult, error) {
 	return s.store.RecordReviewAuditPrompt(ctx, in)
 }
 
@@ -398,7 +398,7 @@ func (s *Service) buildReviewDetailResponse(reviewID string, detail store.Review
 }
 
 // GetAuditContext bundles review snapshots, instructions, learnings, and prior triage for audit workers.
-func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision, baseRevision int) (api.ReviewAuditContextResponse, error) {
+func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string) (api.ReviewAuditContextResponse, error) {
 	if s.store == nil {
 		return api.ReviewAuditContextResponse{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
@@ -468,15 +468,20 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 		resp.Learnings = learnings
 	}
 
+	filePaths := collectReviewFilePaths(detail.Files)
 	skillFilter := store.ReviewSkillFilter{
 		Project:        detail.Review.Project,
 		IncludeGeneral: true,
-		FilePaths:      collectReviewFilePaths(detail.Files),
+		FilePaths:      filePaths,
+		Lens:           strings.TrimSpace(lens),
 	}
-	if len(langs) > 0 {
+	switch {
+	case len(filePaths) == 0:
+		skillFilter.LanguageAgnosticOnly = true
+	case len(langs) > 0:
 		skillFilter.Languages = langs
 		skillFilter.IncludeLanguageAgnostic = true
-	} else {
+	default:
 		skillFilter.LanguageAgnosticOnly = true
 	}
 	skills, err := s.store.ListReviewSkills(ctx, skillFilter)

@@ -177,6 +177,7 @@ func TestMaterializeReviewAuditWorkspaceBundles(t *testing.T) {
 		nil,
 		nil,
 		repoFetchConfig{},
+		store.ReviewerAgy,
 		"rev_bundles",
 		1,
 		store.AuditModeFull,
