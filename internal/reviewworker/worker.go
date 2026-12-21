@@ -4,7 +4,8 @@ package reviewworker
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -30,7 +31,6 @@ import (
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/workerskills"
-	"github.com/rustatian/krakozhia/skills"
 )
 
 // Default workstation review worker settings.
@@ -64,7 +64,7 @@ type WorkflowCallbacks interface {
 	RecordFailedFollowup(ctx context.Context, in *store.RecordReviewFindingReplyInput) error
 }
 
-var errServerWorkflowWorkerRequired = fmt.Errorf("%w: review graph workflow activities must run inside krakozhia server (KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true); run standalone workers with --disable-workflow-worker", store.ErrInvalidInput)
+var errServerWorkflowWorkerRequired = fmt.Errorf("%w: review graph workflow activities must run inside krakozhia server (KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true); run standalone workers with --workflow-worker=false", store.ErrInvalidInput)
 
 type apiWorkflowCallbacks struct {
 	client *apiclient.Client
@@ -153,7 +153,7 @@ func validateConfig(cfg *Config) (map[string]string, error) {
 		return nil, errors.New("temporal-address is required")
 	}
 	if !cfg.DisableWorkflowWorker {
-		cfg.WorkflowTaskQueue = cmp.Or(strings.TrimSpace(cfg.WorkflowTaskQueue), reviewwf.DefaultWorkflowTaskQueue)
+		return nil, errServerWorkflowWorkerRequired
 	}
 	if cfg.WorkRoot != "" {
 		absRoot, err := filepath.Abs(cfg.WorkRoot)
@@ -453,6 +453,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		reviewer:     reviewer,
 		nodeKey:      nodeKey,
 		lens:         cmp.Or(strings.TrimSpace(in.Lens), reviewwf.LensSlugForNodeKey(nodeKey)),
+		filterSkills: strings.TrimSpace(in.Lens) != "" && nodeKey != reviewwf.NodeKeyCodexFull && nodeKey != reviewwf.NodeKeyAgyGeneral && nodeKey != reviewwf.NodeKeyPlanner && nodeKey != reviewwf.NodeKeySynthesizer,
 		skillNames:   in.AssignedSkills,
 		reviewID:     in.ReviewID,
 		revision:     in.Revision,
@@ -471,15 +472,12 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	outFile := filepath.Join(ws.jobDir, "audit_output.json")
 
 	codexProfile := strings.TrimSpace(in.CodexProfile)
-	if normalizeAgentKind(reviewer, bin) == store.ReviewerCodex && resumeSession == "" {
-		effort := strings.TrimSpace(in.ReasoningEffort)
-		if effort != "" {
-			prof, profErr := ensureCodexEffortProfile(effort)
-			if profErr != nil {
-				return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, profErr, reviewerErrorHints{})
-			}
-			codexProfile = prof
+	if resumeSession == "" {
+		prof, profErr := resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, codexProfile)
+		if profErr != nil {
+			return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, profErr, reviewerErrorHints{})
 		}
+		codexProfile = prof
 	}
 
 	var prompt string
@@ -515,7 +513,6 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		Binary:          bin,
 		AgyMode:         a.cfg.AgyMode,
 		Model:           in.Model,
-		ReasoningEffort: in.ReasoningEffort,
 		EnableSubagents: in.EnableSubagents,
 		CodexProfile:    codexProfile,
 		Prompt:          prompt,
@@ -541,18 +538,15 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		if isWorkerStopping(ctx) {
 			return reviewwf.ReviewerTaskResult{}, worker.ErrWorkerShutdown
 		}
-		freshProfile := codexProfile
-		if normalizeAgentKind(reviewer, bin) == store.ReviewerCodex && freshProfile == "" && strings.TrimSpace(in.ReasoningEffort) != "" {
-			if prof, profErr := ensureCodexEffortProfile(in.ReasoningEffort); profErr == nil {
-				freshProfile = prof
-			}
+		freshProfile, profErr := resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, codexProfile)
+		if profErr != nil {
+			return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, "", profErr, reviewerErrorHints{})
 		}
 		cliRes, runErr = runReviewerCLI(ctx, &reviewerRunOptions{
 			Reviewer:        reviewer,
 			Binary:          bin,
 			AgyMode:         a.cfg.AgyMode,
 			Model:           in.Model,
-			ReasoningEffort: in.ReasoningEffort,
 			EnableSubagents: in.EnableSubagents,
 			CodexProfile:    freshProfile,
 			Prompt:          prompt,
@@ -655,18 +649,17 @@ func (a *reviewWorkerActivities) PlanAudit(ctx context.Context, in reviewwf.Plan
 	}
 
 	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
-		Reviewer:        store.ReviewerAgy,
-		Binary:          bin,
-		AgyMode:         a.cfg.AgyMode,
-		Model:           model,
-		ReasoningEffort: in.ReasoningEffort,
-		Prompt:          prompt,
-		WorkDir:         ws.workDir,
-		RefDir:          ws.refDir,
-		RepoMapDir:      ws.repoMapDir,
-		SkillDirs:       ws.skillDirs,
-		SchemaPath:      schemaPath,
-		OutFile:         outFile,
+		Reviewer:   store.ReviewerAgy,
+		Binary:     bin,
+		AgyMode:    a.cfg.AgyMode,
+		Model:      model,
+		Prompt:     prompt,
+		WorkDir:    ws.workDir,
+		RefDir:     ws.refDir,
+		RepoMapDir: ws.repoMapDir,
+		SkillDirs:  ws.skillDirs,
+		SchemaPath: schemaPath,
+		OutFile:    outFile,
 	}, func(sessionID, stage string) {
 		hb.Update(ctx, sessionID, stage)
 	})
@@ -759,7 +752,7 @@ func (a *reviewWorkerActivities) SynthesizeAudit(ctx context.Context, in revieww
 			AnchorVerified: f.AnchorVerified,
 		})
 	}
-	rawJSON, err := json.MarshalIndent(rawFindings, "", "  ")
+	rawJSON, err := json.Marshal(rawFindings, jsontext.WithIndent("  "))
 	if err != nil {
 		return reviewwf.SynthesizeAuditResult{}, err
 	}
@@ -790,18 +783,17 @@ func (a *reviewWorkerActivities) SynthesizeAudit(ctx context.Context, in revieww
 	}
 
 	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
-		Reviewer:        store.ReviewerAgy,
-		Binary:          bin,
-		AgyMode:         a.cfg.AgyMode,
-		Model:           model,
-		ReasoningEffort: in.ReasoningEffort,
-		Prompt:          prompt,
-		WorkDir:         ws.workDir,
-		RefDir:          ws.refDir,
-		RepoMapDir:      ws.repoMapDir,
-		SkillDirs:       ws.skillDirs,
-		SchemaPath:      schemaPath,
-		OutFile:         outFile,
+		Reviewer:   store.ReviewerAgy,
+		Binary:     bin,
+		AgyMode:    a.cfg.AgyMode,
+		Model:      model,
+		Prompt:     prompt,
+		WorkDir:    ws.workDir,
+		RefDir:     ws.refDir,
+		RepoMapDir: ws.repoMapDir,
+		SkillDirs:  ws.skillDirs,
+		SchemaPath: schemaPath,
+		OutFile:    outFile,
 	}, func(sessionID, stage string) {
 		hb.Update(ctx, sessionID, stage)
 	})
@@ -815,6 +807,13 @@ func (a *reviewWorkerActivities) SynthesizeAudit(ctx context.Context, in revieww
 	}
 	synth, err := decodeStructuredJSON[reviewwf.SynthesizeAuditResult](cliRes.FinalText)
 	if err != nil {
+		return reviewwf.SynthesizeAuditResult{}, errors.New(secrets.FormatRedactedError(err, cmp.Or(cliRes.FinalText, cliRes.Stderr), secrets.DefaultErrorExcerptRunes))
+	}
+	rawIDSet := make(map[int64]struct{}, len(rawFindings))
+	for i := range rawFindings {
+		rawIDSet[rawFindings[i].ID] = struct{}{}
+	}
+	if err := validateSynthesisFindingIDs(&synth, rawIDSet); err != nil {
 		return reviewwf.SynthesizeAuditResult{}, errors.New(secrets.FormatRedactedError(err, cmp.Or(cliRes.FinalText, cliRes.Stderr), secrets.DefaultErrorExcerptRunes))
 	}
 	synth.FailedMessage = ""
@@ -912,7 +911,15 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	}
 	outFile := filepath.Join(ws.jobDir, "followup_output.json")
 
-	nonCodex := normalizeAgentKind(reviewer, "") != store.ReviewerCodex
+	nonCodex := normalizeAgentKind(reviewer, bin) != store.ReviewerCodex
+	codexProfile := ""
+	if resumeSession == "" {
+		var profErr error
+		codexProfile, profErr = resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, "")
+		if profErr != nil {
+			return reviewwf.FollowupTaskResult{}, classifyCodexProfileError(profErr)
+		}
+	}
 	recordFollowup := func(promptMD string) error {
 		promptCtx, promptCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
 		_, promptErr := a.client.RecordReviewAuditPrompt(promptCtx, &store.RecordReviewAuditPromptInput{
@@ -949,7 +956,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		Binary:          bin,
 		AgyMode:         a.cfg.AgyMode,
 		Model:           in.Model,
-		ReasoningEffort: in.ReasoningEffort,
+		CodexProfile:    codexProfile,
 		Prompt:          prompt,
 		WorkDir:         ws.workDir,
 		RefDir:          ws.refDir,
@@ -970,17 +977,21 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		if isWorkerStopping(ctx) {
 			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
 		}
+		freshProfile, profErr := resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, "")
+		if profErr != nil {
+			return reviewwf.FollowupTaskResult{}, classifyCodexProfileError(profErr)
+		}
 		freshPrompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws, nonCodex)
 		if promptErr := recordFollowup(freshPrompt); promptErr != nil {
 			return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
 		}
 		cliRes, runErr = runReviewerCLI(ctx, &reviewerRunOptions{
-			Reviewer:        reviewer,
-			Binary:          bin,
-			AgyMode:         a.cfg.AgyMode,
-			Model:           in.Model,
-			ReasoningEffort: in.ReasoningEffort,
-			Prompt:          freshPrompt,
+			Reviewer:     reviewer,
+			Binary:       bin,
+			AgyMode:      a.cfg.AgyMode,
+			Model:        in.Model,
+			CodexProfile: freshProfile,
+			Prompt:       freshPrompt,
 			WorkDir:         ws.workDir,
 			RefDir:          ws.refDir,
 			RepoMapDir:      ws.repoMapDir,
@@ -1490,6 +1501,7 @@ type workspaceRequest struct {
 	reviewer     string
 	nodeKey      string
 	lens         string
+	filterSkills bool
 	skillNames   []string
 	reviewID     string
 	revision     int
@@ -1497,53 +1509,46 @@ type workspaceRequest struct {
 	baseRevision int
 }
 
-func materializeNodeCatalogOnly(
-	nodeWorkDir string,
-	reviewSnapshotDir string,
-	globalInstructions string,
-	skillDirs []string,
-	entries []workerskills.HostSkillEntry,
-) (string, error) {
-	if globalInstructions != "" {
-		content := []byte(globalInstructions + "\n")
-		if err := safefs.WriteUnderRoot(nodeWorkDir, "AGENTS.md", content, 0o400); err != nil {
-			return "", err
+func resolveFreshCodexProfile(reviewer, bin, effort, fallbackProfile string) (string, error) {
+	if normalizeAgentKind(reviewer, bin) != store.ReviewerCodex {
+		return strings.TrimSpace(fallbackProfile), nil
+	}
+	cleanEffort := strings.TrimSpace(effort)
+	if cleanEffort == "" {
+		return strings.TrimSpace(fallbackProfile), nil
+	}
+	return ensureCodexEffortProfile(cleanEffort)
+}
+
+func classifyCodexProfileError(err error) error {
+	if strings.Contains(err.Error(), "invalid codex reasoning effort") {
+		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
+	}
+	return err
+}
+
+func validateSynthesisFindingIDs(synth *reviewwf.SynthesizeAuditResult, validIDs map[int64]struct{}) error {
+	for i := range synth.Clusters {
+		cl := &synth.Clusters[i]
+		if _, ok := validIDs[cl.CanonicalFindingID]; !ok {
+			return fmt.Errorf("synthesizer returned unknown canonical_finding_id %d", cl.CanonicalFindingID)
 		}
-	} else {
-		workerskills.RemoveReadOnlyFile(filepath.Join(nodeWorkDir, "AGENTS.md"))
+		for _, dupID := range cl.DuplicateIDs {
+			if _, ok := validIDs[dupID]; !ok {
+				return fmt.Errorf("synthesizer returned unknown duplicate_id %d", dupID)
+			}
+		}
 	}
-	krakozhiaSkill := []byte(strings.TrimSpace(skills.KrakozhiaSkillMD) + "\n")
-	if err := safefs.WriteUnderRoot(nodeWorkDir, ".agents/skills/krakozhia/SKILL.md", krakozhiaSkill, 0o400); err != nil {
-		return "", err
+	for i := range synth.Dismissals {
+		if _, ok := validIDs[synth.Dismissals[i].FindingID]; !ok {
+			return fmt.Errorf("synthesizer returned unknown dismissal finding_id %d", synth.Dismissals[i].FindingID)
+		}
 	}
-	catalog := workerskills.RenderHostSkillsCatalog(filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"), skillDirs, entries, "Use these skills when reviewing code.")
-	if err := safefs.WriteUnderRoot(nodeWorkDir, "HOST_SKILLS.md", []byte(catalog), 0o400); err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(catalog), nil
+	return nil
 }
 
 func writeSnapshotMarker(markerPath string) error {
-	dir := filepath.Dir(markerPath)
-	tmp, err := os.CreateTemp(dir, ".snapshot-marker-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, markerPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return safefs.WriteFileAtomic(markerPath, nil, 0o600)
 }
 
 func materializeReviewAuditNodeWorkspace(
@@ -1573,7 +1578,7 @@ func materializeReviewAuditNodeWorkspace(
 		err         error
 	)
 	for attempt := range 2 {
-		bundle, err = apiClient.GetReviewAuditContext(ctx, req.reviewID, req.revision, reqBaseRev, lens, false, req.skillNames...)
+		bundle, err = apiClient.GetReviewAuditContext(ctx, req.reviewID, req.revision, reqBaseRev, lens, req.filterSkills, req.skillNames...)
 		if err != nil {
 			return nil, api.ReviewDetailResponse{}, err
 		}
@@ -1734,20 +1739,19 @@ func materializeReviewAuditNodeWorkspace(
 	}
 	if needSnapshot {
 		writeErr = gitdiff.WriteReviewSnapshotDir(reviewSnapshotDir, &detail.ReviewDetail, 0o400, false)
-		if writeErr == nil {
-			catalogMD, writeErr = workerskills.MaterializeInstructionsAndSkills(reviewerWorkDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
-		}
-		if writeErr == nil {
-			writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, designDocMD, bundlesMD, bundle.Learnings, bundle.PriorAudit)
-		}
 		if writeErr == nil && bundle.BaseDetail != nil {
 			_ = gitdiff.WriteReviewSnapshotDir(filepath.Join(refDir, "base_revision"), &bundle.BaseDetail.ReviewDetail, 0o400, false)
 		}
 		if writeErr == nil && markerPath != "" {
 			writeErr = writeSnapshotMarker(markerPath)
 		}
-	} else {
-		catalogMD, writeErr = materializeNodeCatalogOnly(reviewerWorkDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
+	}
+	// Always refresh per-node skill symlinks and mutable KB guidance so disk matches recorded prompt history.
+	if writeErr == nil {
+		catalogMD, writeErr = workerskills.MaterializeInstructionsAndSkills(reviewerWorkDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
+	}
+	if writeErr == nil {
+		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, designDocMD, bundlesMD, bundle.Learnings, bundle.PriorAudit)
 	}
 	reviewWorkspaceMu.Unlock()
 	if writeErr != nil {

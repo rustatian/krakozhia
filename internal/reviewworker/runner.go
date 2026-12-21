@@ -22,6 +22,7 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
+	"github.com/rustatian/krakozhia/internal/safefs"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/workerenv"
 )
@@ -212,7 +213,6 @@ type reviewerRunOptions struct {
 	Binary          string
 	AgyMode         string
 	Model           string
-	ReasoningEffort string
 	EnableSubagents bool
 	CodexProfile    string
 	Prompt          string
@@ -253,28 +253,8 @@ func ensureCodexEffortProfile(effort string) (string, error) {
 	if err := os.MkdirAll(codexHome, 0o700); err != nil { //nolint:gosec // CODEX_HOME is operator-configured.
 		return "", fmt.Errorf("create codex home dir: %w", err)
 	}
-	tmp, err := os.CreateTemp(codexHome, ".krakozhia-profile-*.tmp")
-	if err != nil {
-		return "", fmt.Errorf("create temp codex profile: %w", err)
-	}
-	tmpPath := tmp.Name()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath) //nolint:gosec // tmpPath is created by os.CreateTemp inside CODEX_HOME.
-		return "", err
-	}
-	if _, err := tmp.Write(want); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath) //nolint:gosec // tmpPath is created by os.CreateTemp inside CODEX_HOME.
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath) //nolint:gosec // tmpPath is created by os.CreateTemp inside CODEX_HOME.
-		return "", err
-	}
-	if err := os.Rename(tmpPath, targetPath); err != nil { //nolint:gosec // Atomic rename inside operator-configured CODEX_HOME.
-		_ = os.Remove(tmpPath) //nolint:gosec // tmpPath is created by os.CreateTemp inside CODEX_HOME.
-		return "", fmt.Errorf("rename codex profile: %w", err)
+	if err := safefs.WriteFileAtomic(targetPath, want, 0o600); err != nil {
+		return "", fmt.Errorf("write codex profile: %w", err)
 	}
 	return profileName, nil
 }

@@ -345,15 +345,16 @@ func newReviewWorkerCmd(env *clibase.Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "worker",
 		Short: "Run the local Temporal worker for multi-agent code reviews",
-		Long: `Connect to the Temporal cluster from this workstation and poll workflow and per-reviewer activity task queues.
+		Long: `Connect to the Temporal cluster and poll per-reviewer activity task queues.
 Runs subscription-backed CLI reviewers (agy and codex) in read-only mode against materialized review snapshots, optional --repo-map checkouts, or shallow GitHub base_sha overlays, streaming heartbeats and stage updates back to Krakozhia.
+Review Graph workflow polling runs inside krakozhia serve (KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true), so --workflow-worker defaults to false on standalone workers.
 Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-token rotation.
 Environment variables:
   KRAKOZHIA_WORKER_GITHUB_TOKEN   Optional read-only GitHub token for shallow base_sha overlays (scrubbed from CLI subprocesses)
   KRAKOZHIA_WORKER_GITHUB_TOKENS  Optional comma- or semicolon-separated owner=token overrides for base_sha overlays (scrubbed from CLI subprocesses)`,
 		Example: `  krakozhia review worker --temporal-address 10.5.0.30:7233 --repo-map krakozhia=/abs/path/to/krakozhia
   krakozhia review worker --workflow-worker=false --reviewers agy
-  KRAKOZHIA_TEMPORAL_ADDRESS=10.5.0.30:7233 krakozhia review worker`,
+  KRAKOZHIA_TEMPORAL_ADDRESS=10.5.0.30:7233 krakozhia review worker --reviewers codex`,
 		Args: clibase.NoArgsUsage,
 		RunE: func(c *cobra.Command, _ []string) error {
 			client, _, err := env.LoadClient()
@@ -412,7 +413,7 @@ Environment variables:
 	cmd.Flags().StringVar(&temporalAddr, "temporal-address", reviewworker.DefaultTemporalAddr, "Temporal frontend host:port (or KRAKOZHIA_TEMPORAL_ADDRESS)")
 	cmd.Flags().StringVar(&temporalNamespace, "temporal-namespace", "default", "Temporal namespace (or KRAKOZHIA_TEMPORAL_NAMESPACE)")
 	cmd.Flags().StringVar(&workflowQueue, "workflow-task-queue", reviewwf.DefaultWorkflowTaskQueue, "Temporal workflow task queue")
-	cmd.Flags().BoolVar(&workflowWorker, "workflow-worker", true, "Poll the Temporal workflow task queue alongside reviewer activity queues (set false when krakozhia serve runs the workflow worker)")
+	cmd.Flags().BoolVar(&workflowWorker, "workflow-worker", false, "Poll the Temporal workflow task queue (unsupported for standalone Review Graph workers; keep false and enable KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true on krakozhia serve)")
 	cmd.Flags().StringVar(&reviewerQueuePrefix, "reviewer-queue-prefix", reviewwf.ReviewerTaskQueuePrefix, "Prefix for per-reviewer activity task queues")
 	cmd.Flags().StringVar(&reviewersRaw, "reviewers", "agy,codex", "Comma-separated reviewers to poll on this workstation")
 	cmd.Flags().StringVar(&agyCmd, "agy-cmd", "agy", "Path or executable name for the Antigravity CLI")

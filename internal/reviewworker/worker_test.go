@@ -1863,42 +1863,45 @@ func TestValidateConfig(t *testing.T) {
 		{
 			name: "non_positive_concurrency_for_enabled_reviewer_rejected",
 			cfg: &Config{
-				TemporalAddress:  "127.0.0.1:7233",
-				Reviewers:        []string{store.ReviewerAgy},
-				AgyCmd:           fakeBin,
-				AgyConcurrency:   0,
-				CodexConcurrency: 1,
+				TemporalAddress:       "127.0.0.1:7233",
+				DisableWorkflowWorker: true,
+				Reviewers:             []string{store.ReviewerAgy},
+				AgyCmd:                fakeBin,
+				AgyConcurrency:        0,
+				CodexConcurrency:      1,
 			},
 			wantErr: true,
 		},
 		{
 			name: "non_positive_concurrency_for_custom_reviewer_rejected",
 			cfg: &Config{
-				TemporalAddress:  "127.0.0.1:7233",
-				Reviewers:        []string{"claude"},
-				AgyConcurrency:   0,
-				CodexConcurrency: 1,
+				TemporalAddress:       "127.0.0.1:7233",
+				DisableWorkflowWorker: true,
+				Reviewers:             []string{"claude"},
+				AgyConcurrency:        0,
+				CodexConcurrency:      1,
 			},
 			wantErr: true,
 		},
 		{
-			name: "default_workflow_task_queue_populated",
+			name: "workflow_worker_rejected_for_standalone_worker",
 			cfg: &Config{
 				TemporalAddress:  "127.0.0.1:7233",
 				Reviewers:        []string{store.ReviewerCodex},
 				CodexCmd:         fakeBin,
 				CodexConcurrency: 1,
 			},
-			wantQueue: reviewwf.DefaultWorkflowTaskQueue,
-			wantRevs:  []string{store.ReviewerCodex},
+			wantErr:   true,
+			wantErrIs: errServerWorkflowWorkerRequired,
 		},
 		{
 			name: "invalid_reviewer_name_rejected",
 			cfg: &Config{
-				TemporalAddress:  "127.0.0.1:7233",
-				Reviewers:        []string{"bad/reviewer"},
-				AgyConcurrency:   1,
-				CodexConcurrency: 1,
+				TemporalAddress:       "127.0.0.1:7233",
+				DisableWorkflowWorker: true,
+				Reviewers:             []string{"bad/reviewer"},
+				AgyConcurrency:        1,
+				CodexConcurrency:      1,
 			},
 			wantErr:   true,
 			wantErrIs: store.ErrInvalidInput,
@@ -1906,10 +1909,11 @@ func TestValidateConfig(t *testing.T) {
 		{
 			name: "missing_executable_rejected",
 			cfg: &Config{
-				TemporalAddress: "127.0.0.1:7233",
-				Reviewers:       []string{store.ReviewerAgy},
-				AgyCmd:          filepath.Join(tmpDir, "missing-cli"),
-				AgyConcurrency:  1,
+				TemporalAddress:       "127.0.0.1:7233",
+				DisableWorkflowWorker: true,
+				Reviewers:             []string{store.ReviewerAgy},
+				AgyCmd:                filepath.Join(tmpDir, "missing-cli"),
+				AgyConcurrency:        1,
 			},
 			wantErr: true,
 		},
@@ -2919,8 +2923,12 @@ func TestEnsureCodexEffortProfile(t *testing.T) {
 	if string(raw) != "model_reasoning_effort = \"ultra\"\n" {
 		t.Fatalf("unexpected profile content: %q", string(raw))
 	}
-	if info, statErr := os.Stat(target); statErr != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("unexpected profile mode: info=%v err=%v", info, statErr)
+	info, statErr := os.Stat(target)
+	if statErr != nil {
+		t.Fatalf("stat profile: %v", statErr)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("unexpected profile mode: %v", info.Mode().Perm())
 	}
 	// Second call is idempotent.
 	if again, err := ensureCodexEffortProfile("ultra"); err != nil || again != profile {
@@ -2932,11 +2940,17 @@ func TestNodeWorkspaceIsolationAndSnapshotMarker(t *testing.T) {
 	t.Parallel()
 
 	workRoot := t.TempDir()
-	var seenSkills [][]string
+	var (
+		seenSkills       [][]string
+		seenFilterSkills []bool
+		designDocText    = "Design v1"
+	)
 	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
 		getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
 			seenSkills = append(seenSkills, slices.Clone(req.GetSkillNames()))
+			seenFilterSkills = append(seenFilterSkills, req.GetFilterSkills())
 			return &pb.GetReviewAuditContextResponse{
+				DesignDoc: &pb.Document{Id: "krakozhia/spec", Revision: 1, ContentMd: designDocText},
 				ReviewDetail: &pb.ReviewAuditDetailPayload{
 					Review: &pb.Review{
 						Id:      "rev_marker",
@@ -2956,14 +2970,15 @@ func TestNodeWorkspaceIsolationAndSnapshotMarker(t *testing.T) {
 	})
 
 	ws1, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{
-		auditID:    "aud_m1",
-		reviewer:   store.ReviewerAgy,
-		nodeKey:    "agy:correctness-security",
-		lens:       reviewwf.LensCorrectnessSecurity,
-		skillNames: []string{"code-security"},
-		reviewID:   "rev_marker",
-		revision:   1,
-		mode:       store.AuditModeFull,
+		auditID:      "aud_m1",
+		reviewer:     store.ReviewerAgy,
+		nodeKey:      "agy:correctness-security",
+		lens:         reviewwf.LensCorrectnessSecurity,
+		filterSkills: true,
+		skillNames:   []string{"code-security"},
+		reviewID:     "rev_marker",
+		revision:     1,
+		mode:         store.AuditModeFull,
 	})
 	if err != nil {
 		t.Fatalf("ws1: %v", err)
@@ -2982,15 +2997,17 @@ func TestNodeWorkspaceIsolationAndSnapshotMarker(t *testing.T) {
 		t.Fatalf("write sentinel manifest: %v", err)
 	}
 
+	designDocText = "Design v2"
 	ws2, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{
-		auditID:    "aud_m1",
-		reviewer:   store.ReviewerAgy,
-		nodeKey:    "agy:standards-simplification",
-		lens:       reviewwf.LensStandardsSimplification,
-		skillNames: []string{"use-modern-go"},
-		reviewID:   "rev_marker",
-		revision:   1,
-		mode:       store.AuditModeFull,
+		auditID:      "aud_m1",
+		reviewer:     store.ReviewerAgy,
+		nodeKey:      "agy:standards-simplification",
+		lens:         reviewwf.LensStandardsSimplification,
+		filterSkills: true,
+		skillNames:   nil,
+		reviewID:     "rev_marker",
+		revision:     1,
+		mode:         store.AuditModeFull,
 	})
 	if err != nil {
 		t.Fatalf("ws2: %v", err)
@@ -3004,8 +3021,19 @@ func TestNodeWorkspaceIsolationAndSnapshotMarker(t *testing.T) {
 	if err != nil || string(raw) != "sentinel" {
 		t.Fatalf("second node overwrote snapshot manifest: got=%q err=%v", string(raw), err)
 	}
-	if len(seenSkills) != 2 || !slices.Equal(seenSkills[0], []string{"code-security"}) || !slices.Equal(seenSkills[1], []string{"use-modern-go"}) {
+	docRaw, err := os.ReadFile(filepath.Join(ws2.refDir, "review", "DESIGN_DOC.md"))
+	if err != nil || strings.TrimSpace(string(docRaw)) != "Design v2" {
+		t.Fatalf("expected DESIGN_DOC.md refreshed to v2 on second node, got=%q err=%v", string(docRaw), err)
+	}
+	catalogRaw, err := os.ReadFile(ws2.hostSkillsPath)
+	if err != nil || !strings.Contains(string(catalogRaw), "references/") {
+		t.Fatalf("expected default review catalog intro on second node, got=%q err=%v", string(catalogRaw), err)
+	}
+	if len(seenSkills) != 2 || !slices.Equal(seenSkills[0], []string{"code-security"}) || len(seenSkills[1]) != 0 {
 		t.Fatalf("unexpected skillNames sent to GetReviewAuditContext: %+v", seenSkills)
+	}
+	if !slices.Equal(seenFilterSkills, []bool{true, true}) {
+		t.Fatalf("unexpected filter_skills flags: %+v", seenFilterSkills)
 	}
 }
 
@@ -3046,6 +3074,8 @@ func TestPlanAuditAndSynthesizeAuditActivities(t *testing.T) {
 					Audit: &pb.ReviewAudit{Id: "aud_ps", ReviewId: "rev_ps", Revision: 1, Mode: pb.AuditMode_AUDIT_MODE_FULL},
 					Findings: []*pb.ReviewFinding{
 						{Id: 1, Reviewer: "codex", NodeKey: "codex:full", Severity: pb.FindingSeverity_FINDING_SEVERITY_HIGH, Title: "Bug", BodyMd: "desc"},
+						{Id: 2, Reviewer: "agy", NodeKey: "agy:correctness-security", Severity: pb.FindingSeverity_FINDING_SEVERITY_HIGH, Title: "Dup", BodyMd: "desc"},
+						{Id: 3, Reviewer: "agy", NodeKey: "agy:correctness-security", Severity: pb.FindingSeverity_FINDING_SEVERITY_LOW, Title: "Noise", BodyMd: "desc"},
 					},
 				},
 			}, nil
@@ -3110,5 +3140,43 @@ func TestPlanAuditAndSynthesizeAuditActivities(t *testing.T) {
 	if !strings.Contains(string(loggedArgs), "--model "+reviewwf.ModelGeminiNeonHigh) ||
 		!strings.Contains(string(loggedArgs), "--model "+reviewwf.ModelGeminiHeliumMedium) {
 		t.Fatalf("expected --model flags in fake-agy invocations:\n%s", string(loggedArgs))
+	}
+}
+
+func TestResolveFreshCodexProfileAndValidateConfigAndSynthesisIDs(t *testing.T) {
+	codexHome := filepath.Join(t.TempDir(), "codex-home")
+	t.Setenv("CODEX_HOME", codexHome)
+
+	// Must create the profile file even when fallbackProfile is already set (fresh-session fallback bug #1306).
+	prof, err := resolveFreshCodexProfile(store.ReviewerCodex, "codex", reviewwf.EffortUltra, reviewwf.CodexProfileUltra)
+	if err != nil || prof != reviewwf.CodexProfileUltra {
+		t.Fatalf("resolveFreshCodexProfile = (%q, %v)", prof, err)
+	}
+	if _, err := os.Stat(filepath.Join(codexHome, reviewwf.CodexProfileUltra+".config.toml")); err != nil {
+		t.Fatalf("expected profile file created on disk: %v", err)
+	}
+	if _, err := resolveFreshCodexProfile(store.ReviewerCodex, "codex", "../bad", ""); err == nil {
+		t.Fatal("expected invalid effort error")
+	}
+
+	if _, err := validateConfig(&Config{TemporalAddress: "127.0.0.1:7233", DisableWorkflowWorker: false}); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "--workflow-worker=false") {
+		t.Fatalf("expected errServerWorkflowWorkerRequired citing --workflow-worker=false, got %v", err)
+	}
+
+	valid := map[int64]struct{}{1: {}, 2: {}}
+	if err := validateSynthesisFindingIDs(&reviewwf.SynthesizeAuditResult{
+		Clusters: []reviewwf.SynthesisCluster{{CanonicalFindingID: 1, DuplicateIDs: []int64{2}}},
+	}, valid); err != nil {
+		t.Fatalf("unexpected error for valid synthesis IDs: %v", err)
+	}
+	if err := validateSynthesisFindingIDs(&reviewwf.SynthesizeAuditResult{
+		Clusters: []reviewwf.SynthesisCluster{{CanonicalFindingID: 99}},
+	}, valid); err == nil {
+		t.Fatal("expected error for unknown canonical finding ID")
+	}
+	if err := validateSynthesisFindingIDs(&reviewwf.SynthesizeAuditResult{
+		Dismissals: []reviewwf.SynthesisDismissal{{FindingID: 42, Reason: "x"}},
+	}, valid); err == nil {
+		t.Fatal("expected error for unknown dismissal finding ID")
 	}
 }
