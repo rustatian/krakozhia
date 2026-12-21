@@ -134,7 +134,6 @@ type tutorialWorker struct {
 	activeTutorialID string
 	activeCancel     context.CancelFunc
 	closed           bool
-	draining         atomic.Bool
 	notifyCh         chan struct{}
 	onceReset        chan struct{}
 }
@@ -159,11 +158,7 @@ func Run(ctx context.Context, client *apiclient.Client, cfg *Config) error {
 	shutdownLogDone := make(chan struct{})
 	stopShutdown := context.AfterFunc(ctx, func() {
 		defer close(shutdownLogDone)
-		w.draining.Store(true)
-		select {
-		case w.notifyCh <- struct{}{}:
-		default:
-		}
+		w.closeQueue()
 		w.logf("worker: shutting down; draining active job (job_timeout=%s)", cfg.JobTimeout)
 	})
 	defer func() {
@@ -194,7 +189,7 @@ func Run(ctx context.Context, client *apiclient.Client, cfg *Config) error {
 				case <-w.onceReset:
 					timer.Reset(quiet)
 				case <-timer.C:
-					streamCancel()
+					w.closeQueue()
 					return
 				}
 			}
@@ -239,11 +234,11 @@ func (w *tutorialWorker) handleEvent(ev *api.TutorialEvent) error {
 
 	switch ev.Event {
 	case "tutorial.requested":
-		if !w.draining.Load() && ev.TutorialID != "" {
+		if ev.TutorialID != "" {
 			w.enqueue(workerJob{kind: workerJobGenerate, tutorialID: ev.TutorialID})
 		}
 	case "tutorial.comment.created", "comment.replied":
-		if !w.draining.Load() && ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman && ev.TutorialID != "" {
+		if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman && ev.TutorialID != "" {
 			w.enqueue(workerJob{
 				kind:       workerJobQA,
 				tutorialID: ev.TutorialID,

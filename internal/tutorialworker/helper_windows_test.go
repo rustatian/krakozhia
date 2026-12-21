@@ -20,6 +20,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"time"
 )
 
 type shimConfig struct {
@@ -39,6 +40,18 @@ func main() {
 	var cfg shimConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		os.Exit(13)
+	}
+	// Handle sleep-only modes directly so terminating fake-agent.exe releases pipes and the working directory immediately.
+	switch cfg.Env["KRK_HELPER_MODE"] {
+	case "gen_sleep":
+		time.Sleep(5 * time.Second)
+		os.Exit(0)
+	case "qa_wait_for_cancel":
+		if marker := cfg.Env["KRK_HELPER_STARTED"]; marker != "" {
+			_ = os.WriteFile(marker, []byte("started"), 0o600)
+		}
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
 	}
 	args := append([]string{"-test.run=^TestWorkerHelperProcess$", "--"}, os.Args[1:]...)
 	cmd := exec.Command(cfg.Exe, args...)
