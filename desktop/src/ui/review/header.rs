@@ -694,10 +694,18 @@ impl ReviewDetailView {
 
             for run in &audit_detail.runs {
                 let run_st = audit_run_status_style(run.status, palette);
-                let mut badge =
-                    tone_badge(format!("{}: {}", run.reviewer, run_st.label), run_st.into()).id(
-                        SharedString::from(format!("audit-run-pill-{}", run.reviewer)),
-                    );
+                let run_key = if run.node_key.trim().is_empty() {
+                    run.reviewer.as_str()
+                } else {
+                    run.node_key.as_str()
+                };
+                let run_label = if run.label.trim().is_empty() {
+                    run.reviewer.as_str()
+                } else {
+                    run.label.as_str()
+                };
+                let mut badge = tone_badge(format!("{run_label}: {}", run_st.label), run_st.into())
+                    .id(SharedString::from(format!("audit-run-pill-{run_key}")));
                 let tip = if !run.error_message.trim().is_empty() {
                     Some(run.error_message.clone())
                 } else if !run.stage_message.trim().is_empty() {
@@ -724,12 +732,13 @@ impl ReviewDetailView {
 
                 if can_retry && run.status == pb::AuditRunStatus::Failed {
                     let aid = audit.id.clone();
+                    let node_key = run.node_key.clone();
                     let reviewer = run.reviewer.clone();
                     let view = view.clone();
                     left = left.child(action_button(
                         ActionButtonSpec {
-                            id: SharedString::from(format!("retry-run-{}", run.reviewer)),
-                            label: Some(format!("Retry {}", run.reviewer).into()),
+                            id: SharedString::from(format!("retry-run-{run_key}")),
+                            label: Some(format!("Retry {run_label}").into()),
                             icon: Some(IconName::RotateCcw),
                             variant: ActionVariant::Secondary,
                             size: ActionSize::Row,
@@ -739,7 +748,13 @@ impl ReviewDetailView {
                         },
                         move |window, cx| {
                             view.update(cx, |this, cx| {
-                                this.retry_audit_run(aid.clone(), reviewer.clone(), window, cx);
+                                this.retry_audit_run(
+                                    aid.clone(),
+                                    node_key.clone(),
+                                    reviewer.clone(),
+                                    window,
+                                    cx,
+                                );
                             });
                         },
                     ));

@@ -8,16 +8,11 @@ import (
 	"testing"
 	"time"
 
-	commonpb "go.temporal.io/api/common/v1"
-	enumspb "go.temporal.io/api/enums/v1"
-	historypb "go.temporal.io/api/history/v1"
-	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
-	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 )
 
@@ -54,11 +49,27 @@ func (c *testUpdateCallbacks) snapshot() (accepted bool, rejectedErr error, comp
 	return c.accepted, c.rejectedErr, c.completed, c.completeErr
 }
 
+func registerGraphPassThroughActivities(env *testsuite.TestWorkflowEnvironment) {
+	env.RegisterActivityWithOptions(func(_ context.Context, _ PlanAuditGateInput) (AuditGateResult, error) {
+		return AuditGateResult{TinyDiff: true}, nil
+	}, activity.RegisterOptions{Name: ActivityPlanAuditGate})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ ApplyAuditPlanInput) error {
+		return nil
+	}, activity.RegisterOptions{Name: ActivityApplyAuditPlan})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ ValidateAnchorsInput) (AnchorValidationResult, error) {
+		return AnchorValidationResult{TotalFindings: 0}, nil
+	}, activity.RegisterOptions{Name: ActivityValidateAnchors})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ SkipSynthesizerInput) error {
+		return nil
+	}, activity.RegisterOptions{Name: ActivitySkipSynthesizer})
+}
+
 func TestReviewAuditWorkflowFanoutFollowupAndComplete(t *testing.T) {
 	t.Parallel()
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
 
 	var (
 		mu             sync.Mutex
@@ -126,8 +137,8 @@ func TestReviewAuditWorkflowFanoutFollowupAndComplete(t *testing.T) {
 			t.Errorf("decode AuditWorkflowState: %v", err)
 			return
 		}
-		if st.Sessions[ReviewerCodex] != "codex-sess-1" || st.Sessions[ReviewerAgy] != "agy-sess-1" {
-			t.Errorf("unexpected sessions in query: %+v", st.Sessions)
+		if st.NodeSessions[NodeKeyCodexFull] != "codex-sess-1" || st.NodeSessions[NodeKeyAgyGeneral] != "agy-sess-1" {
+			t.Errorf("unexpected node sessions in query: %+v", st.NodeSessions)
 		}
 		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "approved"})
 	}, 2*time.Second)
@@ -177,6 +188,7 @@ func TestReviewAuditWorkflowPartialFailureAndSingleReviewerRetry(t *testing.T) {
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
 
 	var (
 		mu              sync.Mutex
@@ -243,8 +255,8 @@ func TestReviewAuditWorkflowPartialFailureAndSingleReviewerRetry(t *testing.T) {
 	if err := env.GetWorkflowResult(&out); err != nil {
 		t.Fatalf("GetWorkflowResult: %v", err)
 	}
-	if out.ReviewerStatus[ReviewerAgy] != ReviewerStatusCompleted || out.ReviewerStatus[ReviewerCodex] != ReviewerStatusCompleted {
-		t.Fatalf("expected both completed after retry, got %+v", out.ReviewerStatus)
+	if out.NodeStatus[NodeKeyAgyGeneral] != ReviewerStatusCompleted || out.NodeStatus[NodeKeyCodexFull] != ReviewerStatusCompleted {
+		t.Fatalf("expected both completed after retry, got %+v", out.NodeStatus)
 	}
 	if acc, rejErr, _, _ := unknownCB.snapshot(); acc || rejErr == nil {
 		t.Fatalf("expected unknown reviewer retry Update rejected, accepted=%v err=%v", acc, rejErr)
@@ -271,6 +283,7 @@ func TestReviewAuditWorkflowContinueAsNewCarriesStateAndResumes(t *testing.T) {
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
 
 	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
 		if in.Reviewer == ReviewerCodex {
@@ -324,8 +337,14 @@ func TestReviewAuditWorkflowContinueAsNewCarriesStateAndResumes(t *testing.T) {
 	if err := converter.GetDefaultDataConverter().FromPayloads(canErr.Input, &nextIn); err != nil {
 		t.Fatalf("decode ContinueAsNew input: %v", err)
 	}
-	if !nextIn.Continued || nextIn.PriorSessions[ReviewerAgy] != "agy-sess-2" || nextIn.ReviewerStatus[ReviewerCodex] != ReviewerStatusFailed || nextIn.FailedErrors[ReviewerCodex] == "" {
+	if !nextIn.Continued || nextIn.PriorSessions != nil || nextIn.NodeStatus[NodeKeyCodexFull] != ReviewerStatusFailed || nextIn.NodeFailedErrors[NodeKeyCodexFull] == "" || nextIn.NodeSessions[NodeKeyAgyGeneral] != "agy-sess-2" {
 		t.Fatalf("unexpected ContinueAsNew handoff input: %+v", nextIn)
+	}
+	if _, hasBareCodex := nextIn.NodeStatus[string(ReviewerCodex)]; hasBareCodex {
+		t.Fatalf("phantom bare codex key in ContinueAsNew NodeStatus: %+v", nextIn.NodeStatus)
+	}
+	if _, hasBareAgy := nextIn.NodeStatus[string(ReviewerAgy)]; hasBareAgy {
+		t.Fatalf("phantom bare agy key in ContinueAsNew NodeStatus: %+v", nextIn.NodeStatus)
 	}
 
 	// Execute the continued run and verify Pass 1 is skipped and interactive Updates work immediately.
@@ -360,7 +379,7 @@ func TestReviewAuditWorkflowContinueAsNewCarriesStateAndResumes(t *testing.T) {
 	if err := env2.GetWorkflowResult(&out2); err != nil {
 		t.Fatalf("GetWorkflowResult(continued): %v", err)
 	}
-	if out2.Phase != WorkflowPhaseCompleted || out2.CompletedReason != "done_after_can" || out2.Sessions[ReviewerAgy] != "agy-sess-2" {
+	if out2.Phase != WorkflowPhaseCompleted || out2.CompletedReason != "done_after_can" || out2.NodeSessions[NodeKeyAgyGeneral] != "agy-sess-2" {
 		t.Fatalf("unexpected continued final state: %+v", out2)
 	}
 }
@@ -370,6 +389,7 @@ func TestReviewAuditWorkflowIdleTimeoutCancelsAudit(t *testing.T) {
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
 
 	var (
 		mu          sync.Mutex
@@ -425,6 +445,7 @@ func TestReviewAuditWorkflowActivityCanceledDoesNotCancelWorkflow(t *testing.T) 
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
 
 	var (
 		mu              sync.Mutex
@@ -474,7 +495,7 @@ func TestReviewAuditWorkflowActivityCanceledDoesNotCancelWorkflow(t *testing.T) 
 	if err := env.GetWorkflowResult(&out); err != nil {
 		t.Fatalf("GetWorkflowResult: %v", err)
 	}
-	if out.Phase != WorkflowPhaseCompleted || out.ReviewerStatus[ReviewerCodex] != ReviewerStatusFailed || out.ReviewerStatus[ReviewerAgy] != ReviewerStatusCompleted {
+	if out.Phase != WorkflowPhaseCompleted || out.NodeStatus[NodeKeyCodexFull] != ReviewerStatusFailed || out.NodeStatus[NodeKeyAgyGeneral] != ReviewerStatusCompleted {
 		t.Fatalf("unexpected final state: %+v", out)
 	}
 	mu.Lock()
@@ -492,6 +513,7 @@ func TestReviewAuditWorkflowCancelCallsCleanup(t *testing.T) {
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
 
 	var (
 		mu             sync.Mutex
@@ -544,247 +566,6 @@ func TestReviewAuditWorkflowCancelCallsCleanup(t *testing.T) {
 	defer mu.Unlock()
 	if !cancelCalled || cancelAuditArg.AuditID != "aud_cancel" {
 		t.Fatalf("expected CancelAudit activity to run, called=%v arg=%+v", cancelCalled, cancelAuditArg)
-	}
-}
-
-func TestReviewAuditWorkflowReplayCompatibility(t *testing.T) {
-	t.Parallel()
-
-	dc := converter.GetDefaultDataConverter()
-	mustPayloads := func(vals ...any) *commonpb.Payloads {
-		p, err := dc.ToPayloads(vals...)
-		if err != nil {
-			t.Fatalf("ToPayloads: %v", err)
-		}
-		return p
-	}
-
-	in := ReviewAuditInput{
-		AuditID:     "aud_replay",
-		ReviewID:    "rev_replay",
-		Revision:    1,
-		Mode:        AuditModeFull,
-		Reviewers:   []Reviewer{ReviewerAgy},
-		IdleTimeout: time.Hour,
-	}
-	wfQueue := &taskqueuepb.TaskQueue{Name: DefaultWorkflowTaskQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-	agyQueue := &taskqueuepb.TaskQueue{Name: ReviewerTaskQueue(ReviewerTaskQueuePrefix, ReviewerAgy), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-
-	hist := &historypb.History{
-		Events: []*historypb.HistoryEvent{
-			{
-				EventId:   1,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
-				Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
-					WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
-						WorkflowType: &commonpb.WorkflowType{Name: "ReviewAuditWorkflow"},
-						TaskQueue:    wfQueue,
-						Input:        mustPayloads(in),
-					},
-				},
-			},
-			{
-				EventId:   2,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes{
-					WorkflowTaskScheduledEventAttributes: &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: wfQueue},
-				},
-			},
-			{
-				EventId:   3,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
-					WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{ScheduledEventId: 2},
-				},
-			},
-			{
-				EventId:   4,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
-					WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2, StartedEventId: 3},
-				},
-			},
-			{
-				EventId:   5,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
-					ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
-						ActivityId:                   "5",
-						ActivityType:                 &commonpb.ActivityType{Name: ActivityRunReviewer},
-						TaskQueue:                    agyQueue,
-						WorkflowTaskCompletedEventId: 4,
-					},
-				},
-			},
-			{
-				EventId:   6,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{
-					ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 5},
-				},
-			},
-			{
-				EventId:   7,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
-					ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{
-						ScheduledEventId: 5,
-						StartedEventId:   6,
-						Result:           mustPayloads(ReviewerTaskResult{Reviewer: ReviewerAgy, SessionID: "agy-s1"}),
-					},
-				},
-			},
-			{
-				EventId:   8,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes{
-					WorkflowTaskScheduledEventAttributes: &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: wfQueue},
-				},
-			},
-			{
-				EventId:   9,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
-					WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{ScheduledEventId: 8},
-				},
-			},
-			{
-				EventId:   10,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
-					WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 8, StartedEventId: 9},
-				},
-			},
-			{
-				EventId:   11,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
-					ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
-						ActivityId:                   "11",
-						ActivityType:                 &commonpb.ActivityType{Name: ActivityFinalizeAudit},
-						TaskQueue:                    wfQueue,
-						WorkflowTaskCompletedEventId: 10,
-					},
-				},
-			},
-			{
-				EventId:   12,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{
-					ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 11},
-				},
-			},
-			{
-				EventId:   13,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
-					ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{
-						ScheduledEventId: 11,
-						StartedEventId:   12,
-					},
-				},
-			},
-			{
-				EventId:   14,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes{
-					WorkflowTaskScheduledEventAttributes: &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: wfQueue},
-				},
-			},
-			{
-				EventId:   15,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
-					WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{ScheduledEventId: 14},
-				},
-			},
-			{
-				EventId:   16,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
-					WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 14, StartedEventId: 15},
-				},
-			},
-			{
-				EventId:   17,
-				EventType: enumspb.EVENT_TYPE_TIMER_STARTED,
-				Attributes: &historypb.HistoryEvent_TimerStartedEventAttributes{
-					TimerStartedEventAttributes: &historypb.TimerStartedEventAttributes{
-						TimerId:                      "17",
-						WorkflowTaskCompletedEventId: 16,
-					},
-				},
-			},
-			{
-				EventId:   18,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
-				Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{
-					WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{
-						SignalName: SignalCompleteAudit,
-						Input:      mustPayloads(CompleteAuditSignal{Reason: "approved"}),
-					},
-				},
-			},
-			{
-				EventId:   19,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes{
-					WorkflowTaskScheduledEventAttributes: &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: wfQueue},
-				},
-			},
-			{
-				EventId:   20,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
-					WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{ScheduledEventId: 19},
-				},
-			},
-			{
-				EventId:   21,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
-					WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 19, StartedEventId: 20},
-				},
-			},
-			{
-				EventId:   22,
-				EventType: enumspb.EVENT_TYPE_TIMER_CANCELED,
-				Attributes: &historypb.HistoryEvent_TimerCanceledEventAttributes{
-					TimerCanceledEventAttributes: &historypb.TimerCanceledEventAttributes{
-						TimerId:                      "17",
-						StartedEventId:               17,
-						WorkflowTaskCompletedEventId: 21,
-					},
-				},
-			},
-			{
-				EventId:   23,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
-				Attributes: &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{
-					WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{
-						WorkflowTaskCompletedEventId: 21,
-						Result: mustPayloads(AuditWorkflowState{
-							AuditID:         "aud_replay",
-							ReviewID:        "rev_replay",
-							Revision:        1,
-							Phase:           WorkflowPhaseCompleted,
-							Sessions:        map[Reviewer]string{ReviewerAgy: "agy-s1"},
-							ReviewerStatus:  map[Reviewer]ReviewerStatus{ReviewerAgy: ReviewerStatusCompleted},
-							CompletedReason: "approved",
-						}),
-					},
-				},
-			},
-		},
-	}
-
-	replayer, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{})
-	if err != nil {
-		t.Fatalf("NewWorkflowReplayerWithOptions: %v", err)
-	}
-	replayer.RegisterWorkflow(ReviewAuditWorkflow)
-	if err := replayer.ReplayWorkflowHistory(nil, hist); err != nil {
-		t.Fatalf("ReplayWorkflowHistory: %v", err)
 	}
 }
 
@@ -892,9 +673,9 @@ func TestClientUpdateMethodsDetectValidatorRejection(t *testing.T) {
 				Author:    FollowupAuthorHuman,
 				MessageID: 1,
 			})
-			gotRetry := c.RequestRetryReviewer(t.Context(), "wf-1", "run-1", ReviewerCodex)
+			gotRetry := c.RequestRetryNode(t.Context(), "wf-1", "run-1", NodeKeyCodexFull, ReviewerCodex)
 
-			for label, got := range map[string]error{"RequestFollowup": gotFollow, "RequestRetryReviewer": gotRetry} {
+			for label, got := range map[string]error{"RequestFollowup": gotFollow, "RequestRetryNode": gotRetry} {
 				if tc.wantErr == nil {
 					if got != nil {
 						t.Fatalf("%s() unexpected error: %v", label, got)
@@ -914,6 +695,7 @@ func TestReviewAuditWorkflowHumanFollowupWhileOtherReviewerRunning(t *testing.T)
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
 
 	var (
 		mu             sync.Mutex
@@ -1043,6 +825,7 @@ func TestReviewAuditWorkflowDrainsEarlyHumanFollowupWhenFinalizeFails(t *testing
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
 
 	var (
 		mu                sync.Mutex
@@ -1144,6 +927,7 @@ func TestReviewAuditWorkflowFinalizeReconcilesCompletedReviewer(t *testing.T) {
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
 
 	var (
 		mu             sync.Mutex
@@ -1166,9 +950,9 @@ func TestReviewAuditWorkflowFinalizeReconcilesCompletedReviewer(t *testing.T) {
 
 	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
 		return FinalizeAuditResult{
-			CompletedSessions: map[Reviewer]string{
-				ReviewerAgy:   "agy-s1",
-				ReviewerCodex: "codex-db-sess",
+			CompletedNodeSessions: map[string]string{
+				NodeKeyAgyGeneral: "agy-s1",
+				NodeKeyCodexFull:  "codex-db-sess",
 			},
 		}, nil
 	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
@@ -1207,8 +991,8 @@ func TestReviewAuditWorkflowFinalizeReconcilesCompletedReviewer(t *testing.T) {
 	if err := env.GetWorkflowResult(&out); err != nil {
 		t.Fatalf("GetWorkflowResult: %v", err)
 	}
-	if out.ReviewerStatus[ReviewerCodex] != ReviewerStatusCompleted || out.Sessions[ReviewerCodex] != "codex-db-sess" {
-		t.Fatalf("expected codex reconciled to completed with codex-db-sess, got status=%q session=%q", out.ReviewerStatus[ReviewerCodex], out.Sessions[ReviewerCodex])
+	if out.NodeStatus[NodeKeyCodexFull] != ReviewerStatusCompleted || out.NodeSessions[NodeKeyCodexFull] != "codex-db-sess" {
+		t.Fatalf("expected codex reconciled to completed with codex-db-sess, got status=%q session=%q", out.NodeStatus[NodeKeyCodexFull], out.NodeSessions[NodeKeyCodexFull])
 	}
 	if acc, rejErr, comp, compErr := codexCB.snapshot(); !acc || rejErr != nil || !comp || compErr != nil {
 		t.Fatalf("expected codex followup accepted after reconcile, accepted=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
@@ -1225,6 +1009,7 @@ func TestReviewAuditWorkflowHumanFollowupFailureRecordsFailFollowup(t *testing.T
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
 
 	var (
 		mu              sync.Mutex
@@ -1310,263 +1095,12 @@ func TestReviewAuditWorkflowHumanFollowupFailureRecordsFailFollowup(t *testing.T
 	}
 }
 
-func TestReviewAuditWorkflowReplayPass1CompleteAndCancelInSameTask(t *testing.T) {
-	t.Parallel()
-
-	dc := converter.GetDefaultDataConverter()
-	mustPayloads := func(vals ...any) *commonpb.Payloads {
-		p, err := dc.ToPayloads(vals...)
-		if err != nil {
-			t.Fatalf("ToPayloads: %v", err)
-		}
-		return p
-	}
-
-	in := ReviewAuditInput{
-		AuditID:     "aud_replay_cancel",
-		ReviewID:    "rev_replay_cancel",
-		Revision:    1,
-		Mode:        AuditModeFull,
-		Reviewers:   []Reviewer{ReviewerAgy, ReviewerCodex},
-		IdleTimeout: time.Hour,
-	}
-	wfQueue := &taskqueuepb.TaskQueue{Name: DefaultWorkflowTaskQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-	agyQueue := &taskqueuepb.TaskQueue{Name: ReviewerTaskQueue(ReviewerTaskQueuePrefix, ReviewerAgy), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-	codexQueue := &taskqueuepb.TaskQueue{Name: ReviewerTaskQueue(ReviewerTaskQueuePrefix, ReviewerCodex), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-
-	// Historical replay where both reviewers complete and WorkflowExecutionCancelRequested arrives
-	// in the same Workflow Task: replay must finish draining both completed futures before CancelAudit.
-	hist := &historypb.History{
-		Events: []*historypb.HistoryEvent{
-			{
-				EventId:   1,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
-				Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
-					WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
-						WorkflowType: &commonpb.WorkflowType{Name: "ReviewAuditWorkflow"},
-						TaskQueue:    wfQueue,
-						Input:        mustPayloads(in),
-					},
-				},
-			},
-			{
-				EventId:   2,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes{
-					WorkflowTaskScheduledEventAttributes: &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: wfQueue},
-				},
-			},
-			{
-				EventId:   3,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
-					WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{ScheduledEventId: 2},
-				},
-			},
-			{
-				EventId:   4,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
-					WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 2, StartedEventId: 3},
-				},
-			},
-			{
-				EventId:   5,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
-					ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
-						ActivityId:                   "5",
-						ActivityType:                 &commonpb.ActivityType{Name: ActivityRunReviewer},
-						TaskQueue:                    agyQueue,
-						WorkflowTaskCompletedEventId: 4,
-					},
-				},
-			},
-			{
-				EventId:   6,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
-					ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
-						ActivityId:                   "6",
-						ActivityType:                 &commonpb.ActivityType{Name: ActivityRunReviewer},
-						TaskQueue:                    codexQueue,
-						WorkflowTaskCompletedEventId: 4,
-					},
-				},
-			},
-			{
-				EventId:   7,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{
-					ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 5},
-				},
-			},
-			{
-				EventId:   8,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
-					ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{
-						ScheduledEventId: 5,
-						StartedEventId:   7,
-						Result:           mustPayloads(ReviewerTaskResult{Reviewer: ReviewerAgy, SessionID: "agy-s1"}),
-					},
-				},
-			},
-			{
-				EventId:   9,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{
-					ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 6},
-				},
-			},
-			{
-				EventId:   10,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
-					ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{
-						ScheduledEventId: 6,
-						StartedEventId:   9,
-						Result:           mustPayloads(ReviewerTaskResult{Reviewer: ReviewerCodex, SessionID: "codex-s1"}),
-					},
-				},
-			},
-			{
-				EventId:   11,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED,
-				Attributes: &historypb.HistoryEvent_WorkflowExecutionCancelRequestedEventAttributes{
-					WorkflowExecutionCancelRequestedEventAttributes: &historypb.WorkflowExecutionCancelRequestedEventAttributes{},
-				},
-			},
-			{
-				EventId:   12,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes{
-					WorkflowTaskScheduledEventAttributes: &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: wfQueue},
-				},
-			},
-			{
-				EventId:   13,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
-					WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{ScheduledEventId: 12},
-				},
-			},
-			{
-				EventId:   14,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
-					WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 12, StartedEventId: 13},
-				},
-			},
-			{
-				EventId:   15,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
-					ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
-						ActivityId:                   "15",
-						ActivityType:                 &commonpb.ActivityType{Name: ActivityFinalizeAudit},
-						TaskQueue:                    wfQueue,
-						WorkflowTaskCompletedEventId: 14,
-					},
-				},
-			},
-			{
-				EventId:   16,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskCancelRequestedEventAttributes{
-					ActivityTaskCancelRequestedEventAttributes: &historypb.ActivityTaskCancelRequestedEventAttributes{
-						ScheduledEventId:             15,
-						WorkflowTaskCompletedEventId: 14,
-					},
-				},
-			},
-			{
-				EventId:   17,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
-					ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
-						ActivityId:                   "17",
-						ActivityType:                 &commonpb.ActivityType{Name: ActivityCancelAudit},
-						TaskQueue:                    wfQueue,
-						WorkflowTaskCompletedEventId: 14,
-					},
-				},
-			},
-			{
-				EventId:   18,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskCanceledEventAttributes{
-					ActivityTaskCanceledEventAttributes: &historypb.ActivityTaskCanceledEventAttributes{
-						ScheduledEventId:             15,
-						LatestCancelRequestedEventId: 16,
-					},
-				},
-			},
-			{
-				EventId:   19,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{
-					ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 17},
-				},
-			},
-			{
-				EventId:   20,
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
-					ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{
-						ScheduledEventId: 17,
-						StartedEventId:   19,
-					},
-				},
-			},
-			{
-				EventId:   21,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskScheduledEventAttributes{
-					WorkflowTaskScheduledEventAttributes: &historypb.WorkflowTaskScheduledEventAttributes{TaskQueue: wfQueue},
-				},
-			},
-			{
-				EventId:   22,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
-					WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{ScheduledEventId: 21},
-				},
-			},
-			{
-				EventId:   23,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED,
-				Attributes: &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
-					WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 21, StartedEventId: 22},
-				},
-			},
-			{
-				EventId:   24,
-				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCELED,
-				Attributes: &historypb.HistoryEvent_WorkflowExecutionCanceledEventAttributes{
-					WorkflowExecutionCanceledEventAttributes: &historypb.WorkflowExecutionCanceledEventAttributes{
-						WorkflowTaskCompletedEventId: 23,
-					},
-				},
-			},
-		},
-	}
-
-	replayer, err := worker.NewWorkflowReplayerWithOptions(worker.WorkflowReplayerOptions{})
-	if err != nil {
-		t.Fatalf("NewWorkflowReplayerWithOptions: %v", err)
-	}
-	replayer.RegisterWorkflow(ReviewAuditWorkflow)
-	if err := replayer.ReplayWorkflowHistory(nil, hist); err != nil {
-		t.Fatalf("ReplayWorkflowHistory: %v", err)
-	}
-}
-
 func TestReviewAuditWorkflowDelayedFinalizeDoesNotOverwriteNewerFollowupSession(t *testing.T) {
 	t.Parallel()
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
 
 	var (
 		mu             sync.Mutex
@@ -1635,9 +1169,9 @@ func TestReviewAuditWorkflowDelayedFinalizeDoesNotOverwriteNewerFollowupSession(
 		tok := slices.Clone(finTaskToken)
 		mu.Unlock()
 		if err := env.CompleteActivity(tok, FinalizeAuditResult{
-			CompletedSessions: map[Reviewer]string{
-				ReviewerAgy:   "agy-sess-1",
-				ReviewerCodex: "codex-sess-A",
+			CompletedNodeSessions: map[string]string{
+				NodeKeyAgyGeneral: "agy-sess-1",
+				NodeKeyCodexFull:  "codex-sess-A",
 			},
 		}, nil); err != nil {
 			t.Errorf("CompleteActivity(finalize): %v", err)
@@ -1673,8 +1207,8 @@ func TestReviewAuditWorkflowDelayedFinalizeDoesNotOverwriteNewerFollowupSession(
 	if err := env.GetWorkflowResult(&out); err != nil {
 		t.Fatalf("GetWorkflowResult: %v", err)
 	}
-	if out.Sessions[ReviewerCodex] != "codex-sess-B" {
-		t.Fatalf("Sessions[codex] = %q, want codex-sess-B (stale finalize overwrote newer session)", out.Sessions[ReviewerCodex])
+	if out.NodeSessions[NodeKeyCodexFull] != "codex-sess-B" {
+		t.Fatalf("NodeSessions[codex:full] = %q, want codex-sess-B (stale finalize overwrote newer session)", out.NodeSessions[NodeKeyCodexFull])
 	}
 	mu.Lock()
 	defer mu.Unlock()

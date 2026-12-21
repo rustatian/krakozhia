@@ -14,13 +14,13 @@ func TestReviewWorkerWorkflowFlag(t *testing.T) {
 	if flag == nil {
 		t.Fatal("expected --workflow-worker flag to be registered")
 	}
-	if flag.DefValue != "true" {
-		t.Fatalf("workflow-worker default = %q, want %q", flag.DefValue, "true")
+	if flag.DefValue != "false" {
+		t.Fatalf("workflow-worker default = %q, want %q", flag.DefValue, "false")
 	}
-	if err := cmd.Flags().Parse([]string{"--workflow-worker=false"}); err != nil {
-		t.Fatalf("parse --workflow-worker=false: %v", err)
+	if err := cmd.Flags().Parse([]string{"--workflow-worker=true"}); err != nil {
+		t.Fatalf("parse --workflow-worker=true: %v", err)
 	}
-	if flag.Value.String() != "false" {
-		t.Fatalf("workflow-worker value after parse = %q, want %q", flag.Value.String(), "false")
+	if flag.Value.String() != "true" {
+		t.Fatalf("workflow-worker value after parse = %q, want %q", flag.Value.String(), "true")
 	}
 }

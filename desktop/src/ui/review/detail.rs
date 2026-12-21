@@ -3157,6 +3157,7 @@ impl ReviewDetailView {
     pub fn retry_audit_run(
         &mut self,
         audit_id: String,
+        node_key: String,
         reviewer: String,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3167,6 +3168,7 @@ impl ReviewDetailView {
         let call = cx.global::<GrpcClient>().retry_review_audit_run(
             self.review_id.clone(),
             audit_id,
+            node_key,
             reviewer,
         );
         self.run_action(

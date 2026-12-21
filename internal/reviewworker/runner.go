@@ -22,6 +22,7 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
+	"github.com/rustatian/krakozhia/internal/safefs"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/workerenv"
 )
@@ -133,10 +134,87 @@ type reviewerFollowupPayload struct {
 	References        []store.ReviewCodeReference `json:"references,omitempty"`
 }
 
+// Strict JSON Schema for Stage 1 Planner output.
+const plannerOutputSchemaJSON = `{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "selected", "skipped"],
+  "properties": {
+    "summary": { "type": "string" },
+    "selected": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["lens", "node_key", "model", "focus_bullets", "target_bundles", "assigned_skills"],
+        "properties": {
+          "lens": { "type": "string", "enum": ["correctness-security", "standards-simplification", "tests-verification", "performance-systems", "infra-ops"] },
+          "node_key": { "type": "string" },
+          "model": { "type": "string", "enum": ["gemini-helium-high", "gemini-helium-medium"] },
+          "focus_bullets": { "type": "array", "items": { "type": "string" } },
+          "target_bundles": { "type": "array", "items": { "type": "string" } },
+          "assigned_skills": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "skipped": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["lens", "node_key", "reason"],
+        "properties": {
+          "lens": { "type": "string", "enum": ["correctness-security", "standards-simplification", "tests-verification", "performance-systems", "infra-ops"] },
+          "node_key": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    }
+  }
+}`
+
+// Strict JSON Schema for Stage 2 Synthesizer output.
+const synthesizerOutputSchemaJSON = `{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary_md", "clusters", "dismissals"],
+  "properties": {
+    "summary_md": { "type": "string" },
+    "clusters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["canonical_finding_id", "duplicate_ids", "found_by_nodes"],
+        "properties": {
+          "canonical_finding_id": { "type": "integer" },
+          "duplicate_ids": { "type": "array", "items": { "type": "integer" } },
+          "found_by_nodes": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "dismissals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["finding_id", "reason"],
+        "properties": {
+          "finding_id": { "type": "integer" },
+          "reason": { "type": "string" }
+        }
+      }
+    }
+  }
+}`
+
 type reviewerRunOptions struct {
 	Reviewer        string
 	Binary          string
 	AgyMode         string
+	Model           string
+	EnableSubagents bool
+	CodexProfile    string
 	Prompt          string
 	WorkDir         string
 	RefDir          string
@@ -145,6 +223,40 @@ type reviewerRunOptions struct {
 	SchemaPath      string
 	OutFile         string
 	ResumeSessionID string
+}
+
+func ensureCodexEffortProfile(effort string) (string, error) {
+	clean := strings.ToLower(strings.TrimSpace(effort))
+	if clean == "" {
+		return "", nil
+	}
+	for _, r := range clean {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_'
+		if !ok {
+			return "", fmt.Errorf("invalid codex reasoning effort %q", effort)
+		}
+	}
+	codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+	if codexHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory for codex profile: %w", err)
+		}
+		codexHome = filepath.Join(home, ".codex")
+	}
+	profileName := "krakozhia-" + clean
+	targetPath := filepath.Join(codexHome, profileName+".config.toml")
+	want := fmt.Appendf(nil, "model_reasoning_effort = %q\n", clean)
+	if existing, err := os.ReadFile(targetPath); err == nil && bytes.Equal(existing, want) { //nolint:gosec // CODEX_HOME is operator-configured and effort is restricted to [a-z0-9_-].
+		return profileName, nil
+	}
+	if err := os.MkdirAll(codexHome, 0o700); err != nil { //nolint:gosec // CODEX_HOME is operator-configured.
+		return "", fmt.Errorf("create codex home dir: %w", err)
+	}
+	if err := safefs.WriteFileAtomic(targetPath, want, 0o600); err != nil {
+		return "", fmt.Errorf("write codex profile: %w", err)
+	}
+	return profileName, nil
 }
 
 type reviewerCLIResult struct {
@@ -172,9 +284,12 @@ func buildReviewerCommandArgs(opts *reviewerRunOptions) []string {
 	kind := normalizeAgentKind(opts.Reviewer, opts.Binary)
 	switch kind {
 	case store.ReviewerCodex:
-		// codex exec resume inherits cwd from the stored thread and does not accept -C/--add-dir.
+		// codex exec resume inherits cwd and profile from the stored thread and does not accept -C, --add-dir, -p, or --subagents.
 		if opts.ResumeSessionID != "" {
 			args := []string{"exec", "resume", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check"}
+			if model := strings.TrimSpace(opts.Model); model != "" {
+				args = append(args, "-m", model)
+			}
 			if opts.SchemaPath != "" {
 				args = append(args, "--output-schema", opts.SchemaPath)
 			}
@@ -184,6 +299,15 @@ func buildReviewerCommandArgs(opts *reviewerRunOptions) []string {
 			return append(args, opts.ResumeSessionID, opts.Prompt)
 		}
 		args := []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "-C", opts.WorkDir}
+		if model := strings.TrimSpace(opts.Model); model != "" {
+			args = append(args, "-m", model)
+		}
+		if opts.EnableSubagents {
+			args = append(args, "--subagents")
+		}
+		if profile := strings.TrimSpace(opts.CodexProfile); profile != "" {
+			args = append(args, "-p", profile)
+		}
 		if opts.SchemaPath != "" {
 			args = append(args, "--output-schema", opts.SchemaPath)
 		}
@@ -207,7 +331,11 @@ func buildReviewerCommandArgs(opts *reviewerRunOptions) []string {
 		return args
 	default:
 		mode := cmp.Or(strings.TrimSpace(opts.AgyMode), "plan")
-		args := []string{"--no-server", "-p", opts.Prompt, "--output-format", "stream-json", "--mode", mode, "--dangerously-skip-permissions", "--add-dir", opts.RefDir}
+		args := []string{"--no-server", "-p", opts.Prompt, "--output-format", "stream-json", "--mode", mode, "--dangerously-skip-permissions"}
+		if model := strings.TrimSpace(opts.Model); model != "" {
+			args = append(args, "--model", model)
+		}
+		args = append(args, "--add-dir", opts.RefDir)
 		if opts.SchemaPath != "" {
 			args = append(args, "--json-schema", opts.SchemaPath)
 		}
@@ -636,13 +764,13 @@ func isAuthExpiredOutput(err error, stderr, output string) bool {
 	})
 }
 
-func buildReviewerAuditPrompt(
+func buildAuditPromptInput(
 	reviewer string,
 	detail *api.ReviewDetailResponse,
 	mode string,
 	baseRevision int,
 	ws *auditWorkspace,
-) string {
+) reviewwf.AuditPromptInput {
 	reviewSnapshotDir := filepath.Join(ws.refDir, "review")
 	in := reviewwf.AuditPromptInput{
 		ReviewID:            detail.Review.ID,
@@ -654,7 +782,7 @@ func buildReviewerAuditPrompt(
 		BaseSHA:             detail.Revision.BaseSHA,
 		Revision:            detail.Revision.Revision,
 		SnapshotDir:         reviewSnapshotDir,
-		MaxFilesPerBundle:   maxFilesPerReviewBundle,
+		MaxFilesPerBundle:   reviewwf.MaxFilesPerReviewBundle,
 		KrakozhiaSkillPath:  filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"),
 		HostSkillCountLabel: strconv.Itoa(ws.hostSkillCount),
 		HostSkillsPath:      cmp.Or(ws.hostSkillsPath, filepath.Join(reviewSnapshotDir, "HOST_SKILLS.md")),
@@ -690,7 +818,66 @@ func buildReviewerAuditPrompt(
 	if ws.globalInstructions != "" && normalizeAgentKind(reviewer, "") != store.ReviewerCodex {
 		in.InlineGlobalInstructions = ws.globalInstructions
 	}
+	return in
+}
+
+func buildReviewerAuditPrompt(
+	reviewer string,
+	detail *api.ReviewDetailResponse,
+	mode string,
+	baseRevision int,
+	ws *auditWorkspace,
+) string {
+	in := buildAuditPromptInput(reviewer, detail, mode, baseRevision, ws)
 	return reviewwf.BuildAuditPrompt(&in)
+}
+
+func buildSpecialistAuditPrompt(
+	task reviewwf.ReviewerTaskInput,
+	detail *api.ReviewDetailResponse,
+	ws *auditWorkspace,
+) string {
+	spec, _ := reviewwf.LookupSpecialistLens(task.Lens)
+	return reviewwf.BuildSpecialistAuditPrompt(&reviewwf.SpecialistAuditPromptInput{
+		Audit:          buildAuditPromptInput(string(task.Reviewer), detail, string(task.Mode), task.BaseRevision, ws),
+		Lens:           task.Lens,
+		LensLabel:      cmp.Or(spec.Label, task.Lens),
+		LensFocusRules: spec.FocusRules,
+		FocusMD:        task.FocusMD,
+		TargetBundles:  task.TargetBundles,
+		AssignedSkills: task.AssignedSkills,
+	})
+}
+
+func buildPlannerPrompt(
+	task reviewwf.PlanAuditTaskInput,
+	detail *api.ReviewDetailResponse,
+	ws *auditWorkspace,
+) string {
+	return reviewwf.BuildPlannerPrompt(&reviewwf.PlannerPromptInput{
+		Audit:             buildAuditPromptInput(store.ReviewerAgy, detail, string(task.Mode), task.BaseRevision, ws),
+		CandidateSkills:   task.Gate.CandidateSkills,
+		Bundles:           task.Gate.Bundles,
+		DocsOnly:          task.Gate.DocsOnly,
+		NonDocFiles:       task.Gate.NonDocFiles,
+		ChangedLines:      task.Gate.ChangedLines,
+		MaxSelectedLenses: reviewwf.MaxActiveSpecialistLenses,
+	})
+}
+
+func buildSynthesizerPrompt(
+	detail *api.ReviewDetailResponse,
+	mode string,
+	baseRevision int,
+	ws *auditWorkspace,
+	rawPath string,
+	rawCount int,
+) string {
+	return reviewwf.BuildSynthesizerPrompt(&reviewwf.SynthesizerPromptInput{
+		Audit:           buildAuditPromptInput(store.ReviewerAgy, detail, mode, baseRevision, ws),
+		RawFindingsPath: rawPath,
+		RawFindingCount: rawCount,
+	})
 }
 
 var retryAfterSecondsRE = regexp.MustCompile(`(?i)(?:retry[- ]after[:=\s]+|try again in\s+)(\d+)\s*(?:s|sec|seconds)?`)

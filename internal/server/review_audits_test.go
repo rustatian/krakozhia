@@ -78,13 +78,17 @@ func (f *fakeAuditWorkflowClient) RequestFollowup(_ context.Context, _, _ string
 	return nil
 }
 
-func (f *fakeAuditWorkflowClient) RequestRetryReviewer(_ context.Context, _, _ string, reviewer reviewwf.Reviewer) error {
+func (f *fakeAuditWorkflowClient) RequestRetryNode(_ context.Context, _, _, nodeKey string, reviewer reviewwf.Reviewer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.retryErr != nil {
 		return f.retryErr
 	}
-	f.retries = append(f.retries, string(reviewer))
+	if nodeKey != "" {
+		f.retries = append(f.retries, nodeKey)
+	} else {
+		f.retries = append(f.retries, string(reviewer))
+	}
 	return nil
 }
 
@@ -237,10 +241,19 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	})
 
 	auditID := autoAudit.input.AuditID
+	if _, err := h.srv.Reviews().PlanAuditGate(ctx, reviewwf.PlanAuditGateInput{
+		ReviewID: created.ReviewID,
+		AuditID:  auditID,
+		Revision: 1,
+		Mode:     reviewwf.AuditModeFull,
+	}); err != nil {
+		t.Fatalf("PlanAuditGate: %v", err)
+	}
 	if _, err := h.srv.Reviews().UpdateAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
 		ReviewID:     created.ReviewID,
 		AuditID:      auditID,
 		Reviewer:     store.ReviewerAgy,
+		NodeKey:      reviewwf.NodeKeyAgyGeneral,
 		Status:       store.AuditRunStatusRunning,
 		StageMessage: "Analyzing worker.go",
 		SessionID:    "agy-sess-1",
@@ -252,6 +265,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		ReviewID:  created.ReviewID,
 		AuditID:   auditID,
 		Reviewer:  store.ReviewerAgy,
+		NodeKey:   reviewwf.NodeKeyAgyGeneral,
 		SessionID: "agy-sess-1",
 		SummaryMD: "Found integer overflow.",
 		Findings: []store.ReviewFindingInput{
@@ -279,6 +293,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		ReviewID:  created.ReviewID,
 		AuditID:   auditID,
 		Reviewer:  store.ReviewerCodex,
+		NodeKey:   reviewwf.NodeKeyCodexFull,
 		SessionID: "codex-sess-1",
 		SummaryMD: "No additional findings.",
 		Findings:  []store.ReviewFindingInput{},
@@ -524,10 +539,21 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 		t.Fatalf("StartAudit(delta) err=%v audit=%+v", err, deltaResp.Audit)
 	}
 
+	if _, err := h.srv.Reviews().PlanAuditGate(ctx, reviewwf.PlanAuditGateInput{
+		ReviewID:     created.ReviewID,
+		AuditID:      deltaResp.Audit.ID,
+		Revision:     2,
+		Mode:         reviewwf.AuditModeDelta,
+		BaseRevision: 1,
+	}); err != nil {
+		t.Fatalf("PlanAuditGate(delta): %v", err)
+	}
+
 	if _, err := h.srv.Reviews().CompleteAuditRun(ctx, &store.CompleteReviewAuditRunInput{
 		ReviewID:  created.ReviewID,
 		AuditID:   deltaResp.Audit.ID,
 		Reviewer:  store.ReviewerAgy,
+		NodeKey:   reviewwf.NodeKeyAgyGeneral,
 		SessionID: "agy-delta-1",
 		SummaryMD: "Clean delta.",
 		Findings:  []store.ReviewFindingInput{},
@@ -538,7 +564,7 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	finResp, err := h.srv.Reviews().FinalizeAudit(ctx, &store.FinalizeReviewAuditInput{
 		ReviewID:        created.ReviewID,
 		AuditID:         deltaResp.Audit.ID,
-		FailedReviewers: []store.FailedReviewerRun{{Reviewer: store.ReviewerCodex, Error: "heartbeat timeout"}},
+		FailedReviewers: []store.FailedReviewerRun{{Reviewer: store.ReviewerCodex, NodeKey: reviewwf.NodeKeyCodexFull, Error: "heartbeat timeout"}},
 	})
 	if err != nil || finResp.Audit.Status != store.AuditStatusAwaitingHuman {
 		t.Fatalf("FinalizeAudit with timed-out codex err=%v audit=%+v", err, finResp.Audit)
@@ -549,8 +575,8 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	h.wf.mu.Lock()
 	h.wf.retryErr = errWorkflowClosed
 	h.wf.mu.Unlock()
-	if _, err := h.srv.Reviews().RetryAuditRun(ctx, created.ReviewID, deltaResp.Audit.ID, store.ReviewerCodex); !errors.Is(err, errWorkflowClosed) {
-		t.Fatalf("RetryAuditRun(codex) on update error err = %v, want %v", err, errWorkflowClosed)
+	if _, err := h.srv.Reviews().RetryAuditNode(ctx, created.ReviewID, deltaResp.Audit.ID, reviewwf.NodeKeyCodexFull, store.ReviewerCodex); !errors.Is(err, errWorkflowClosed) {
+		t.Fatalf("RetryAuditNode(codex:full) on update error err = %v, want %v", err, errWorkflowClosed)
 	}
 	h.wf.mu.Lock()
 	h.wf.retryErr = nil
@@ -561,8 +587,8 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	}
 
 	// Retry failed codex run, then push Rev 3 to cancel the active delta audit.
-	if _, err := h.srv.Reviews().RetryAuditRun(ctx, created.ReviewID, deltaResp.Audit.ID, store.ReviewerCodex); err != nil {
-		t.Fatalf("RetryAuditRun(codex): %v", err)
+	if _, err := h.srv.Reviews().RetryAuditNode(ctx, created.ReviewID, deltaResp.Audit.ID, reviewwf.NodeKeyCodexFull, store.ReviewerCodex); err != nil {
+		t.Fatalf("RetryAuditNode(codex:full): %v", err)
 	}
 
 	if _, err := h.srv.Reviews().AddRevision(ctx, &store.AddReviewRevisionInput{
@@ -623,8 +649,8 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	h.wf.mu.Lock()
 	retries := slices.Clone(h.wf.retries)
 	h.wf.mu.Unlock()
-	if len(retries) != 1 || retries[0] != store.ReviewerCodex {
-		t.Fatalf("expected codex retry signal, got %v", retries)
+	if len(retries) != 1 || retries[0] != reviewwf.NodeKeyCodexFull {
+		t.Fatalf("expected codex:full retry signal, got %v", retries)
 	}
 }
 
@@ -664,11 +690,20 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		t.Fatal("timed out waiting for Rev 1 auto-audit")
 	}
 	auditID := rev1Audit.input.AuditID
+	if _, err := h.srv.Reviews().PlanAuditGate(ctx, reviewwf.PlanAuditGateInput{
+		ReviewID: created.ReviewID,
+		AuditID:  auditID,
+		Revision: 1,
+		Mode:     reviewwf.AuditModeFull,
+	}); err != nil {
+		t.Fatalf("PlanAuditGate: %v", err)
+	}
 
 	afterAgy, err := h.srv.Reviews().CompleteAuditRun(ctx, &store.CompleteReviewAuditRunInput{
 		ReviewID:  created.ReviewID,
 		AuditID:   auditID,
 		Reviewer:  store.ReviewerAgy,
+		NodeKey:   reviewwf.NodeKeyAgyGeneral,
 		SessionID: "agy-1",
 		SummaryMD: "Found simplification.",
 		Findings: []store.ReviewFindingInput{
@@ -683,6 +718,7 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		ReviewID:  created.ReviewID,
 		AuditID:   auditID,
 		Reviewer:  store.ReviewerCodex,
+		NodeKey:   reviewwf.NodeKeyCodexFull,
 		SessionID: "codex-1",
 		SummaryMD: "Clean.",
 		Findings:  []store.ReviewFindingInput{},
@@ -759,7 +795,7 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		t.Fatalf("CompareFile err=%v resp=%+v", err, comparedFile)
 	}
 
-	bundle, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 2, 1, "")
+	bundle, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 2, 1, "", false)
 	if err != nil {
 		t.Fatalf("GetAuditContext: %v", err)
 	}
@@ -962,10 +998,19 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for rev 1 full auto-audit")
 		}
+		if _, err := h.srv.Reviews().PlanAuditGate(t.Context(), reviewwf.PlanAuditGateInput{
+			ReviewID: reviewID,
+			AuditID:  rev1Audit.input.AuditID,
+			Revision: 1,
+			Mode:     reviewwf.AuditModeFull,
+		}); err != nil {
+			t.Fatalf("PlanAuditGate(rev1): %v", err)
+		}
 		if _, err := h.srv.Reviews().CompleteAuditRun(t.Context(), &store.CompleteReviewAuditRunInput{
 			ReviewID:  reviewID,
 			AuditID:   rev1Audit.input.AuditID,
 			Reviewer:  store.ReviewerAgy,
+			NodeKey:   reviewwf.NodeKeyAgyGeneral,
 			SessionID: "agy-rev1",
 			SummaryMD: "Done.",
 			Findings:  []store.ReviewFindingInput{},
@@ -1116,4 +1161,258 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 			t.Fatal("timed out waiting for rev 3 delta auto-audit against rev 1")
 		}
 	})
+}
+
+func TestServerReviewAuditGraphEndToEnd(t *testing.T) {
+	ctx := t.Context()
+	h := newAuditTestHarness(t)
+
+	// Seed two Go skills to verify GetAuditContext skillNames filtering.
+	goLangs := []string{"go"}
+	goSkill := func(name string) {
+		if _, err := h.srv.Reviews().UpsertSkill(ctx, &store.UpsertReviewSkillInput{
+			Name:      name,
+			Languages: &goLangs,
+			Files: []store.ReviewSkillFileInput{
+				{RelPath: "SKILL.md", Content: []byte("---\nname: " + name + "\ndescription: " + name + " desc\n---\nBody\n")},
+			},
+		}); err != nil {
+			t.Fatalf("UpsertSkill(%s): %v", name, err)
+		}
+	}
+	goSkill("skill-alpha")
+	goSkill("skill-beta")
+
+	created, err := h.srv.Reviews().Create(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "feat: multi-bundle graph audit",
+		Branch:  "feat/graph-e2e",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{Path: "internal/store/a.go", ChangeType: store.FileChangeAdded, Language: "go", AddedLines: 30, AfterContent: "package store\nfunc A() int {\n\treturn 1\n}\n"},
+			{Path: "internal/store/b.go", ChangeType: store.FileChangeAdded, Language: "go", AddedLines: 25, AfterContent: "package store\nfunc B() int {\n\treturn 2\n}\n"},
+			{Path: "internal/server/c.go", ChangeType: store.FileChangeAdded, Language: "go", AddedLines: 20, AfterContent: "package server\nfunc C() int {\n\treturn 3\n}\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Create review: %v", err)
+	}
+	if res := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
+		ReviewID:     created.ReviewID,
+		Revision:     1,
+		SummaryMD:    "Graph e2e review.",
+		ReadingOrder: []string{"internal/store/a.go"},
+		SkipAudit:    true,
+	}); res.IsError {
+		t.Fatalf("save_review_notes failed: %+v", res.Content)
+	}
+
+	// Verify skillNames filtering on GetAuditContext.
+	filteredCtx, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 1, 0, "", true, "skill-beta")
+	if err != nil {
+		t.Fatalf("GetAuditContext(skillNames): %v", err)
+	}
+	if len(filteredCtx.ReviewSkills) != 1 || filteredCtx.ReviewSkills[0].Name != "skill-beta" {
+		t.Fatalf("expected only skill-beta, got %+v", filteredCtx.ReviewSkills)
+	}
+	emptyCtx, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 1, 0, "", true)
+	if err != nil || len(emptyCtx.ReviewSkills) != 0 {
+		t.Fatalf("expected 0 skills for explicit empty filter, got %+v err=%v", emptyCtx.ReviewSkills, err)
+	}
+	unknownCtx, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 1, 0, "", true, "no-such-skill")
+	if err != nil || len(unknownCtx.ReviewSkills) != 0 {
+		t.Fatalf("expected 0 skills for unknown filter, got %+v err=%v", unknownCtx.ReviewSkills, err)
+	}
+	unfilteredCtx, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 1, 0, "", false)
+	if err != nil || len(unfilteredCtx.ReviewSkills) == 0 {
+		t.Fatalf("expected matched skills when filterSkills=false, got %+v err=%v", unfilteredCtx.ReviewSkills, err)
+	}
+
+	started, err := h.srv.Reviews().StartAudit(ctx, created.ReviewID, &api.StartReviewAuditRequest{
+		Revision: 1,
+		Mode:     store.AuditModeFull,
+	})
+	if err != nil {
+		t.Fatalf("StartAudit: %v", err)
+	}
+	auditID := started.Audit.ID
+
+	// Standard path: 3 non-doc files, 75 changed lines.
+	gate, err := h.srv.Reviews().PlanAuditGate(ctx, reviewwf.PlanAuditGateInput{
+		ReviewID: created.ReviewID,
+		AuditID:  auditID,
+		Revision: 1,
+		Mode:     reviewwf.AuditModeFull,
+	})
+	if err != nil {
+		t.Fatalf("PlanAuditGate: %v", err)
+	}
+	if gate.TinyDiff || gate.DocsOnly || gate.NonDocFiles != 3 || gate.ChangedLines != 75 || len(gate.Bundles) != 2 {
+		t.Fatalf("unexpected gate result: %+v", gate)
+	}
+
+	plan := reviewwf.AuditPlan{
+		Summary: "Review store and server changes",
+		Selected: []reviewwf.PlannedLens{
+			{Lens: reviewwf.LensCorrectnessSecurity, NodeKey: "agy:correctness-security", Model: reviewwf.ModelGeminiHeliumHigh, ReasoningEffort: reviewwf.EffortHigh, TargetBundles: []string{"B1"}, AssignedSkills: []string{"skill-alpha"}},
+		},
+		Skipped: []reviewwf.SkippedLens{
+			{Lens: reviewwf.LensInfraOps, NodeKey: "agy:infra-ops", Reason: "no infra files"},
+		},
+	}
+	if err := h.srv.Reviews().ApplyAuditPlan(ctx, reviewwf.ApplyAuditPlanInput{
+		ReviewID:         created.ReviewID,
+		AuditID:          auditID,
+		Gate:             gate,
+		Plan:             plan,
+		PlannerSessionID: "planner-sess-1",
+	}); err != nil {
+		t.Fatalf("ApplyAuditPlan: %v", err)
+	}
+
+	// Complete specialist and codex with overlapping findings plus one missing-file noise item.
+	if _, err := h.srv.Reviews().CompleteAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  created.ReviewID,
+		AuditID:   auditID,
+		NodeKey:   "agy:correctness-security",
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "sec-1",
+		SummaryMD: "Security pass done.",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityHigh, FilePath: "internal/store/a.go", Side: store.SideAfter, StartLine: 2, EndLine: 4, Title: "Store issue", BodyMD: "Check A."},
+			{Severity: store.FindingSeverityLow, FilePath: "does/not/exist.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, Title: "Bad anchor", BodyMD: "Ghost."},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteAuditRun(specialist): %v", err)
+	}
+	if _, err := h.srv.Reviews().CompleteAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  created.ReviewID,
+		AuditID:   auditID,
+		NodeKey:   reviewwf.NodeKeyCodexFull,
+		Reviewer:  store.ReviewerCodex,
+		SessionID: "codex-1",
+		SummaryMD: "Codex pass done.",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityHigh, FilePath: "internal/store/a.go", Side: store.SideAfter, StartLine: 2, EndLine: 3, Title: "Same store issue", BodyMD: "Matches specialist."},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteAuditRun(codex:full): %v", err)
+	}
+
+	anchorRes, err := h.srv.Reviews().ValidateAuditAnchors(ctx, reviewwf.ValidateAnchorsInput{
+		ReviewID: created.ReviewID,
+		AuditID:  auditID,
+		Revision: 1,
+	})
+	if err != nil {
+		t.Fatalf("ValidateAuditAnchors: %v", err)
+	}
+	if anchorRes.TotalFindings != 3 || anchorRes.VerifiedCount != 2 || anchorRes.UnverifiedCount != 1 {
+		t.Fatalf("unexpected anchor validation counts: %+v", anchorRes)
+	}
+
+	audAfterVal, err := h.srv.Reviews().GetAudit(ctx, created.ReviewID, auditID)
+	if err != nil {
+		t.Fatalf("GetAudit: %v", err)
+	}
+	secID := audAfterVal.Findings[0].ID
+	noiseID := audAfterVal.Findings[1].ID
+	codexID := audAfterVal.Findings[2].ID
+	if err := h.srv.Reviews().ApplyAuditSynthesis(ctx, reviewwf.ApplyAuditSynthesisInput{
+		ReviewID: created.ReviewID,
+		AuditID:  auditID,
+		Result: reviewwf.SynthesizeAuditResult{
+			SessionID: "synth-1",
+			SummaryMD: "Clustered duplicate and dismissed ghost anchor.",
+			Clusters:  []reviewwf.SynthesisCluster{{CanonicalFindingID: codexID, DuplicateIDs: []int64{secID}}},
+			Dismissals: []reviewwf.SynthesisDismissal{
+				{FindingID: noiseID, Reason: "missing file"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyAuditSynthesis: %v", err)
+	}
+
+	finalAudit, err := h.srv.Reviews().GetAudit(ctx, created.ReviewID, auditID)
+	if err != nil {
+		t.Fatalf("GetAudit(final): %v", err)
+	}
+	for _, r := range finalAudit.Runs {
+		if r.NodeKey == reviewwf.NodeKeyPlanner && r.Status != store.AuditRunStatusCompleted {
+			t.Fatalf("expected planner completed, got %+v", r)
+		}
+		if r.NodeKey == reviewwf.NodeKeySynthesizer && r.Status != store.AuditRunStatusCompleted {
+			t.Fatalf("expected synthesizer completed, got %+v", r)
+		}
+		if r.NodeKey == "agy:infra-ops" && r.Status != store.AuditRunStatusSkipped {
+			t.Fatalf("expected infra-ops skipped, got %+v", r)
+		}
+	}
+
+	// Push Rev 2 changing only 1 line in 1 file of a 3-file review -> delta gate hits TinyDiff=true.
+	if _, err := h.srv.Reviews().AddRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: created.ReviewID,
+		HeadSHA:  "rev2-head",
+		Files: []store.ReviewFileInput{
+			{Path: "internal/store/a.go", ChangeType: store.FileChangeAdded, Language: "go", AddedLines: 30, AfterContent: "package store\nfunc A() int {\n\treturn 42\n}\n"},
+			{Path: "internal/store/b.go", ChangeType: store.FileChangeAdded, Language: "go", AddedLines: 25, AfterContent: "package store\nfunc B() int {\n\treturn 2\n}\n"},
+			{Path: "internal/server/c.go", ChangeType: store.FileChangeAdded, Language: "go", AddedLines: 20, AfterContent: "package server\nfunc C() int {\n\treturn 3\n}\n"},
+		},
+	}); err != nil {
+		t.Fatalf("AddRevision(2): %v", err)
+	}
+	if res := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
+		ReviewID:      created.ReviewID,
+		Revision:      2,
+		SummaryMD:     "Tiny 1-line fix.",
+		StepSummaryMD: "Return 42 in A.",
+		ReadingOrder:  []string{"internal/store/a.go"},
+		SkipAudit:     true,
+	}); res.IsError {
+		t.Fatalf("save_review_notes rev 2 failed: %+v", res.Content)
+	}
+	deltaAud, err := h.srv.Reviews().StartAudit(ctx, created.ReviewID, &api.StartReviewAuditRequest{
+		Revision:     2,
+		Mode:         store.AuditModeDelta,
+		BaseRevision: 1,
+	})
+	if err != nil {
+		t.Fatalf("StartAudit(delta rev 2): %v", err)
+	}
+	deltaGate, err := h.srv.Reviews().PlanAuditGate(ctx, reviewwf.PlanAuditGateInput{
+		ReviewID:     created.ReviewID,
+		AuditID:      deltaAud.Audit.ID,
+		Revision:     2,
+		Mode:         reviewwf.AuditModeDelta,
+		BaseRevision: 1,
+	})
+	if err != nil {
+		t.Fatalf("PlanAuditGate(delta rev 2): %v", err)
+	}
+	if !deltaGate.TinyDiff || deltaGate.NonDocFiles != 1 || deltaGate.ChangedLines != 2 || len(deltaGate.Bundles) != 2 {
+		t.Fatalf("expected delta tiny-diff (1 file, 2 lines, 2 bundles), got %+v", deltaGate)
+	}
+	if len(deltaGate.TouchedPaths) != 1 || deltaGate.TouchedPaths[0] != "internal/store/a.go" {
+		t.Fatalf("expected delta TouchedPaths=[internal/store/a.go], got %+v", deltaGate.TouchedPaths)
+	}
+	if err := h.srv.Reviews().SkipAuditSynthesizer(ctx, reviewwf.SkipSynthesizerInput{
+		ReviewID: created.ReviewID,
+		AuditID:  deltaAud.Audit.ID,
+		Reason:   "no raw findings",
+	}); err != nil {
+		t.Fatalf("SkipAuditSynthesizer: %v", err)
+	}
+
+	// Verify ApplyAuditPlan returns nil without ErrConflict when the audit was cancelled mid-plan.
+	if _, err := h.srv.Reviews().CancelAudit(ctx, created.ReviewID, deltaAud.Audit.ID, "superseded"); err != nil {
+		t.Fatalf("CancelAudit: %v", err)
+	}
+	if err := h.srv.Reviews().ApplyAuditPlan(ctx, reviewwf.ApplyAuditPlanInput{
+		ReviewID: created.ReviewID,
+		AuditID:  deltaAud.Audit.ID,
+		Gate:     gate,
+		Plan:     plan,
+	}); err != nil {
+		t.Fatalf("ApplyAuditPlan on cancelled audit returned error: %v", err)
+	}
 }

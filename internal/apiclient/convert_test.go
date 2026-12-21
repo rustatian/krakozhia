@@ -518,6 +518,7 @@ func TestConvertAuditEnums(t *testing.T) {
 		{raw: store.AuditRunStatusCompleted, proto: pb.AuditRunStatus_AUDIT_RUN_STATUS_COMPLETED, str: store.AuditRunStatusCompleted},
 		{raw: store.AuditRunStatusFailed, proto: pb.AuditRunStatus_AUDIT_RUN_STATUS_FAILED, str: store.AuditRunStatusFailed},
 		{raw: store.AuditRunStatusCancelled, proto: pb.AuditRunStatus_AUDIT_RUN_STATUS_CANCELLED, str: store.AuditRunStatusCancelled},
+		{raw: store.AuditRunStatusSkipped, proto: pb.AuditRunStatus_AUDIT_RUN_STATUS_SKIPPED, str: store.AuditRunStatusSkipped},
 		{raw: "paused", wantErr: true},
 	}
 	for _, tc := range auditRunCases {
@@ -1496,7 +1497,7 @@ func TestAuditRPCsAndValidation(t *testing.T) {
 
 	ctx := t.Context()
 
-	auditCtx, err := c.GetReviewAuditContext(ctx, " rev_1 ", 2, 1, " codex ")
+	auditCtx, err := c.GetReviewAuditContext(ctx, " rev_1 ", 2, 1, " codex ", false)
 	if err != nil {
 		t.Fatalf("GetReviewAuditContext: %v", err)
 	}
@@ -1613,7 +1614,7 @@ func TestAuditRPCsAndValidation(t *testing.T) {
 		wantSubstr string
 		call       func() error
 	}{
-		{name: "context_blank_review", wantSubstr: "review id is required", call: func() error { _, err := c.GetReviewAuditContext(ctx, "  ", 1, 0, ""); return err }},
+		{name: "context_blank_review", wantSubstr: "review id is required", call: func() error { _, err := c.GetReviewAuditContext(ctx, "  ", 1, 0, "", false); return err }},
 		{name: "prompt_nil_input", wantSubstr: "prompt input is required", call: func() error { _, err := c.RecordReviewAuditPrompt(ctx, nil); return err }},
 		{name: "prompt_bad_phase", wantSubstr: "unsupported prompt phase", call: func() error {
 			_, err := c.RecordReviewAuditPrompt(ctx, &store.RecordReviewAuditPromptInput{ReviewID: "rev_1", AuditID: "aud_1", NodeKey: "codex", Phase: "unknown", PromptMD: "p"})

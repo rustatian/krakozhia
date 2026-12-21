@@ -1375,14 +1375,14 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 	if err := val.Get(&finRes); err != nil {
 		t.Fatalf("decode FinalizeAuditResult: %v", err)
 	}
-	if finRes.CompletedSessions[reviewwf.ReviewerAgy] != "agy-s1" {
-		t.Fatalf("agy completed session = %q, want agy-s1", finRes.CompletedSessions[reviewwf.ReviewerAgy])
+	if finRes.CompletedNodeSessions[store.ReviewerAgy] != "agy-s1" {
+		t.Fatalf("agy completed session = %q, want agy-s1", finRes.CompletedNodeSessions[store.ReviewerAgy])
 	}
-	if sid, ok := finRes.CompletedSessions[reviewwf.Reviewer("claude")]; !ok || sid != "" {
+	if sid, ok := finRes.CompletedNodeSessions["claude"]; !ok || sid != "" {
 		t.Fatalf("expected completed reviewer claude with empty session key, got ok=%v sid=%q", ok, sid)
 	}
-	if _, ok := finRes.CompletedSessions[reviewwf.ReviewerCodex]; ok {
-		t.Fatalf("did not expect failed reviewer codex in CompletedSessions: %+v", finRes.CompletedSessions)
+	if _, ok := finRes.CompletedNodeSessions[store.ReviewerCodex]; ok {
+		t.Fatalf("did not expect failed reviewer codex in CompletedNodeSessions: %+v", finRes.CompletedNodeSessions)
 	}
 
 	if _, err := env.ExecuteActivity(reviewwf.ActivityFailFollowup, reviewwf.FailFollowupInput{
@@ -1751,6 +1751,26 @@ type stubWorkflowCallbacks struct {
 	finalizeErr error
 }
 
+func (stubWorkflowCallbacks) PlanAuditGate(context.Context, reviewwf.PlanAuditGateInput) (reviewwf.AuditGateResult, error) {
+	return reviewwf.AuditGateResult{}, nil
+}
+
+func (stubWorkflowCallbacks) ApplyAuditPlan(context.Context, reviewwf.ApplyAuditPlanInput) error {
+	return nil
+}
+
+func (stubWorkflowCallbacks) ValidateAuditAnchors(context.Context, reviewwf.ValidateAnchorsInput) (reviewwf.AnchorValidationResult, error) {
+	return reviewwf.AnchorValidationResult{}, nil
+}
+
+func (stubWorkflowCallbacks) ApplyAuditSynthesis(context.Context, reviewwf.ApplyAuditSynthesisInput) error {
+	return nil
+}
+
+func (stubWorkflowCallbacks) SkipAuditSynthesizer(context.Context, reviewwf.SkipSynthesizerInput) error {
+	return nil
+}
+
 func (s stubWorkflowCallbacks) FinalizeAudit(context.Context, *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
 	return nil, s.finalizeErr
 }
@@ -1820,7 +1840,6 @@ func TestValidateConfig(t *testing.T) {
 		cfg       *Config
 		wantErr   bool
 		wantErrIs error
-		wantQueue string
 		wantRevs  []string
 	}{
 		{
@@ -1843,42 +1862,45 @@ func TestValidateConfig(t *testing.T) {
 		{
 			name: "non_positive_concurrency_for_enabled_reviewer_rejected",
 			cfg: &Config{
-				TemporalAddress:  "127.0.0.1:7233",
-				Reviewers:        []string{store.ReviewerAgy},
-				AgyCmd:           fakeBin,
-				AgyConcurrency:   0,
-				CodexConcurrency: 1,
+				TemporalAddress:       "127.0.0.1:7233",
+				DisableWorkflowWorker: true,
+				Reviewers:             []string{store.ReviewerAgy},
+				AgyCmd:                fakeBin,
+				AgyConcurrency:        0,
+				CodexConcurrency:      1,
 			},
 			wantErr: true,
 		},
 		{
 			name: "non_positive_concurrency_for_custom_reviewer_rejected",
 			cfg: &Config{
-				TemporalAddress:  "127.0.0.1:7233",
-				Reviewers:        []string{"claude"},
-				AgyConcurrency:   0,
-				CodexConcurrency: 1,
+				TemporalAddress:       "127.0.0.1:7233",
+				DisableWorkflowWorker: true,
+				Reviewers:             []string{"claude"},
+				AgyConcurrency:        0,
+				CodexConcurrency:      1,
 			},
 			wantErr: true,
 		},
 		{
-			name: "default_workflow_task_queue_populated",
+			name: "workflow_worker_rejected_for_standalone_worker",
 			cfg: &Config{
 				TemporalAddress:  "127.0.0.1:7233",
 				Reviewers:        []string{store.ReviewerCodex},
 				CodexCmd:         fakeBin,
 				CodexConcurrency: 1,
 			},
-			wantQueue: reviewwf.DefaultWorkflowTaskQueue,
-			wantRevs:  []string{store.ReviewerCodex},
+			wantErr:   true,
+			wantErrIs: errServerWorkflowWorkerRequired,
 		},
 		{
 			name: "invalid_reviewer_name_rejected",
 			cfg: &Config{
-				TemporalAddress:  "127.0.0.1:7233",
-				Reviewers:        []string{"bad/reviewer"},
-				AgyConcurrency:   1,
-				CodexConcurrency: 1,
+				TemporalAddress:       "127.0.0.1:7233",
+				DisableWorkflowWorker: true,
+				Reviewers:             []string{"bad/reviewer"},
+				AgyConcurrency:        1,
+				CodexConcurrency:      1,
 			},
 			wantErr:   true,
 			wantErrIs: store.ErrInvalidInput,
@@ -1886,10 +1908,11 @@ func TestValidateConfig(t *testing.T) {
 		{
 			name: "missing_executable_rejected",
 			cfg: &Config{
-				TemporalAddress: "127.0.0.1:7233",
-				Reviewers:       []string{store.ReviewerAgy},
-				AgyCmd:          filepath.Join(tmpDir, "missing-cli"),
-				AgyConcurrency:  1,
+				TemporalAddress:       "127.0.0.1:7233",
+				DisableWorkflowWorker: true,
+				Reviewers:             []string{store.ReviewerAgy},
+				AgyCmd:                filepath.Join(tmpDir, "missing-cli"),
+				AgyConcurrency:        1,
 			},
 			wantErr: true,
 		},
@@ -1907,9 +1930,6 @@ func TestValidateConfig(t *testing.T) {
 					t.Fatalf("validateConfig err = %v, want errors.Is(%v)", err, tc.wantErrIs)
 				}
 				return
-			}
-			if tc.cfg.WorkflowTaskQueue != tc.wantQueue {
-				t.Fatalf("WorkflowTaskQueue = %q, want %q", tc.cfg.WorkflowTaskQueue, tc.wantQueue)
 			}
 			if !slices.Equal(tc.cfg.Reviewers, tc.wantRevs) {
 				t.Fatalf("Reviewers = %v, want %v", tc.cfg.Reviewers, tc.wantRevs)
@@ -2106,7 +2126,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	})
 
 	// Cold fetch materializes cache, appends overlay, sets executable bit, and wins over host skill.
-	ws1, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0)
+	ws1, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("first materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2142,7 +2162,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	}
 
 	// Second audit with identical content hash hits cache (no extra GetReviewSkill RPC).
-	ws2, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0)
+	ws2, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("second materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2156,7 +2176,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	mu.Lock()
 	activeResp, activeSkill = respV2, skV2
 	mu.Unlock()
-	ws3, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0)
+	ws3, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("third materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2199,7 +2219,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 				}, nil
 			},
 		})
-		ws4, _, err := materializeReviewAuditWorkspace(t.Context(), emptyClient, workRoot, nil, nil, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0)
+		ws4, _, err := materializeReviewAuditNodeWorkspace(t.Context(), emptyClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 		if err != nil {
 			t.Fatalf("fourth materializeReviewAuditWorkspace: %v", err)
 		}
@@ -2215,7 +2235,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	mu.Lock()
 	activeResp, activeSkill = fileBadResp, fileBadSkill
 	mu.Unlock()
-	if _, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+	if _, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull}); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
 		t.Fatalf("expected file sha256 mismatch error, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(workRoot, workerskills.SkillCacheDirName, "rust-review", fileBadSkill.ContentHash, workerskills.SkillCacheCompleteMarker)); !os.IsNotExist(err) {
@@ -2228,7 +2248,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	mu.Lock()
 	activeResp, activeSkill = bundleBadResp, bundleBadSkill
 	mu.Unlock()
-	if _, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0); err == nil || !strings.Contains(err.Error(), "content hash mismatch") {
+	if _, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull}); err == nil || !strings.Contains(err.Error(), "content hash mismatch") {
 		t.Fatalf("expected bundle content hash mismatch error, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(workRoot, workerskills.SkillCacheDirName, "rust-review", bundleBadSkill.ContentHash, workerskills.SkillCacheCompleteMarker)); !os.IsNotExist(err) {
@@ -2280,7 +2300,7 @@ func TestMaterializeDBSkillsRefreshesOnSkillChange(t *testing.T) {
 	})
 	_ = respV1
 
-	ws, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, store.ReviewerAgy, "rev_refresh", 1, store.AuditModeFull, 0)
+	ws, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerAgy, nodeKey: store.ReviewerAgy, reviewID: "rev_refresh", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2448,7 +2468,7 @@ func TestActivityHeartbeaterSkipsPerEventHeartbeatDuringDrain(t *testing.T) {
 		}
 	}
 	actFn := func(ctx context.Context) error {
-		hb := startActivityHeartbeater(ctx, nil, "rev_1", "aud_1", store.ReviewerAgy, "sess-1", "start")
+		hb := startActivityHeartbeater(ctx, nil, "rev_1", "aud_1", store.ReviewerAgy, store.ReviewerAgy, "sess-1", "start")
 		defer hb.Close()
 		close(stopCh)
 		hb.Update(ctx, "sess-2", "step-1")
@@ -2755,12 +2775,12 @@ func TestReviewerLensAndIsolatedSkillCatalogs(t *testing.T) {
 		},
 	})
 
-	wsCodex, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, store.ReviewerCodex, "rev_iso", 1, store.AuditModeFull, 0)
+	wsCodex, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_iso", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("materializeReviewAuditWorkspace(codex): %v", err)
 	}
 	t.Cleanup(func() { _ = wsCodex.Close() })
-	wsAgy, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, store.ReviewerAgy, "rev_iso", 1, store.AuditModeFull, 0)
+	wsAgy, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerAgy, nodeKey: store.ReviewerAgy, reviewID: "rev_iso", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("materializeReviewAuditWorkspace(agy): %v", err)
 	}
@@ -2824,5 +2844,335 @@ func TestRunReviewerCLIScrubsEnv(t *testing.T) {
 		if strings.Contains(res.FinalText, bad) {
 			t.Errorf("reviewer env leaked %q\noutput:\n%s", bad, res.FinalText)
 		}
+	}
+}
+
+func TestBuildReviewerCommandArgsModelProfileAndResume(t *testing.T) {
+	t.Parallel()
+
+	freshCodex := buildReviewerCommandArgs(&reviewerRunOptions{
+		Reviewer:        store.ReviewerCodex,
+		Binary:          "codex",
+		Model:           reviewwf.ModelCodexAstra,
+		EnableSubagents: true,
+		CodexProfile:    reviewwf.CodexProfileUltra,
+		WorkDir:         "/work/codex",
+		Prompt:          "review",
+	})
+	for _, want := range []string{"-m", reviewwf.ModelCodexAstra, "--subagents", "-p", reviewwf.CodexProfileUltra, "-C", "/work/codex"} {
+		if !slices.Contains(freshCodex, want) {
+			t.Fatalf("fresh codex args missing %q: %v", want, freshCodex)
+		}
+	}
+
+	resumeCodex := buildReviewerCommandArgs(&reviewerRunOptions{
+		Reviewer:        store.ReviewerCodex,
+		Binary:          "codex",
+		Model:           reviewwf.ModelCodexAstra,
+		EnableSubagents: true,
+		CodexProfile:    reviewwf.CodexProfileUltra,
+		WorkDir:         "/work/codex",
+		ResumeSessionID: "thread-1",
+		Prompt:          "followup",
+	})
+	if !slices.Contains(resumeCodex, "-m") || !slices.Contains(resumeCodex, reviewwf.ModelCodexAstra) {
+		t.Fatalf("resume codex args missing -m %s: %v", reviewwf.ModelCodexAstra, resumeCodex)
+	}
+	for _, forbidden := range []string{"-p", "--subagents", "-C"} {
+		if slices.Contains(resumeCodex, forbidden) {
+			t.Fatalf("resume codex args must not contain %q: %v", forbidden, resumeCodex)
+		}
+	}
+
+	agyArgs := buildReviewerCommandArgs(&reviewerRunOptions{
+		Reviewer: store.ReviewerAgy,
+		Binary:   "agy",
+		Model:    reviewwf.ModelGeminiNeonHigh,
+		RefDir:   "/ref",
+		Prompt:   "plan",
+	})
+	if !slices.Contains(agyArgs, "--model") || !slices.Contains(agyArgs, reviewwf.ModelGeminiNeonHigh) {
+		t.Fatalf("agy args missing --model %s: %v", reviewwf.ModelGeminiNeonHigh, agyArgs)
+	}
+}
+
+func TestEnsureCodexEffortProfile(t *testing.T) {
+	codexHome := filepath.Join(t.TempDir(), "codex-home")
+	t.Setenv("CODEX_HOME", codexHome)
+
+	if _, err := ensureCodexEffortProfile("../bad"); err == nil {
+		t.Fatal("expected error for invalid reasoning effort")
+	}
+
+	profile, err := ensureCodexEffortProfile(" ULTRA ")
+	if err != nil {
+		t.Fatalf("ensureCodexEffortProfile: %v", err)
+	}
+	if profile != reviewwf.CodexProfileUltra {
+		t.Fatalf("profile = %q, want %q", profile, reviewwf.CodexProfileUltra)
+	}
+	target := filepath.Join(codexHome, profile+".config.toml")
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read profile: %v", err)
+	}
+	if string(raw) != "model_reasoning_effort = \"ultra\"\n" {
+		t.Fatalf("unexpected profile content: %q", string(raw))
+	}
+	info, statErr := os.Stat(target)
+	if statErr != nil {
+		t.Fatalf("stat profile: %v", statErr)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("unexpected profile mode: %v", info.Mode().Perm())
+	}
+	// Second call is idempotent.
+	if again, err := ensureCodexEffortProfile("ultra"); err != nil || again != profile {
+		t.Fatalf("second ensureCodexEffortProfile = (%q, %v)", again, err)
+	}
+}
+
+func TestNodeWorkspaceIsolationAndSnapshotMarker(t *testing.T) {
+	t.Parallel()
+
+	workRoot := t.TempDir()
+	var (
+		seenSkills       [][]string
+		seenFilterSkills []bool
+		designDocText    = "Design v1"
+	)
+	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+			seenSkills = append(seenSkills, slices.Clone(req.GetSkillNames()))
+			seenFilterSkills = append(seenFilterSkills, req.GetFilterSkills())
+			return &pb.GetReviewAuditContextResponse{
+				DesignDoc: &pb.Document{Id: "krakozhia/spec", Revision: 1, ContentMd: designDocText},
+				ReviewDetail: &pb.ReviewAuditDetailPayload{
+					Review: &pb.Review{
+						Id:      "rev_marker",
+						Project: "krakozhia",
+						Title:   "Marker test",
+						Branch:  "feat/marker",
+						BaseRef: "main",
+						Status:  pb.ReviewStatus_REVIEW_STATUS_OPEN,
+					},
+					Revision: &pb.ReviewRevision{ReviewId: "rev_marker", Revision: 1},
+					Files: []*pb.ReviewFile{
+						{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AddedLines: 2, AfterContent: "package main\nfunc main() {}\n"},
+					},
+				},
+			}, nil
+		},
+	})
+
+	ws1, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{
+		auditID:      "aud_m1",
+		reviewer:     store.ReviewerAgy,
+		nodeKey:      "agy:correctness-security",
+		lens:         reviewwf.LensCorrectnessSecurity,
+		filterSkills: true,
+		skillNames:   []string{"code-security"},
+		reviewID:     "rev_marker",
+		revision:     1,
+		mode:         store.AuditModeFull,
+	})
+	if err != nil {
+		t.Fatalf("ws1: %v", err)
+	}
+	t.Cleanup(func() { _ = ws1.Close() })
+
+	manifestPath := filepath.Join(ws1.refDir, "review", "manifest.md")
+	markerPath := filepath.Join(ws1.refDir, ".snapshot-complete-aud_m1")
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("expected snapshot marker %s: %v", markerPath, err)
+	}
+	if err := os.Chmod(manifestPath, 0o600); err != nil {
+		t.Fatalf("chmod manifest: %v", err)
+	}
+	if err := os.WriteFile(manifestPath, []byte("sentinel"), 0o400); err != nil {
+		t.Fatalf("write sentinel manifest: %v", err)
+	}
+
+	designDocText = "Design v2"
+	ws2, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{
+		auditID:      "aud_m1",
+		reviewer:     store.ReviewerAgy,
+		nodeKey:      "agy:standards-simplification",
+		lens:         reviewwf.LensStandardsSimplification,
+		filterSkills: true,
+		skillNames:   nil,
+		reviewID:     "rev_marker",
+		revision:     1,
+		mode:         store.AuditModeFull,
+	})
+	if err != nil {
+		t.Fatalf("ws2: %v", err)
+	}
+	t.Cleanup(func() { _ = ws2.Close() })
+
+	if ws1.workDir == ws2.workDir || ws1.hostSkillsPath == ws2.hostSkillsPath {
+		t.Fatalf("expected isolated node dirs: ws1=%s ws2=%s", ws1.workDir, ws2.workDir)
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil || string(raw) != "sentinel" {
+		t.Fatalf("second node overwrote snapshot manifest: got=%q err=%v", string(raw), err)
+	}
+	docRaw, err := os.ReadFile(filepath.Join(ws2.refDir, "review", "DESIGN_DOC.md"))
+	if err != nil || strings.TrimSpace(string(docRaw)) != "Design v2" {
+		t.Fatalf("expected DESIGN_DOC.md refreshed to v2 on second node, got=%q err=%v", string(docRaw), err)
+	}
+	catalogRaw, err := os.ReadFile(ws2.hostSkillsPath)
+	if err != nil || !strings.Contains(string(catalogRaw), "references/") {
+		t.Fatalf("expected default review catalog intro on second node, got=%q err=%v", string(catalogRaw), err)
+	}
+	if len(seenSkills) != 2 || !slices.Equal(seenSkills[0], []string{"code-security"}) || len(seenSkills[1]) != 0 {
+		t.Fatalf("unexpected skillNames sent to GetReviewAuditContext: %+v", seenSkills)
+	}
+	if !slices.Equal(seenFilterSkills, []bool{true, true}) {
+		t.Fatalf("unexpected filter_skills flags: %+v", seenFilterSkills)
+	}
+}
+
+func TestPlanAuditAndSynthesizeAuditActivities(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub runs on unix")
+	}
+	tmpDir := t.TempDir()
+	argsLog := filepath.Join(tmpDir, "args.log")
+	planJSON := `{"type":"result","session_id":"plan-s1","response":"{\"summary\":\"ok\",\"selected\":[{\"lens\":\"correctness-security\",\"node_key\":\"agy:correctness-security\",\"model\":\"gemini-helium-high\",\"focus_bullets\":[\"check auth\"],\"target_bundles\":[\"B1\"],\"assigned_skills\":[]}],\"skipped\":[{\"lens\":\"infra-ops\",\"node_key\":\"agy:infra-ops\",\"reason\":\"no infra\"}]}"}`
+	synthJSON := `{"type":"result","session_id":"synth-s1","response":"{\"summary_md\":\"Merged 1\",\"clusters\":[{\"canonical_finding_id\":1,\"duplicate_ids\":[2],\"found_by_nodes\":[\"codex:full\",\"agy:correctness-security\"]}],\"dismissals\":[{\"finding_id\":3,\"reason\":\"missing\"}]}"}`
+
+	bin := filepath.Join(tmpDir, "fake-agy")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> " + argsLog + "\n" +
+		"case \"$*\" in\n" +
+		"  *gemini-4-neon-high*) printf '%s\\n' '" + planJSON + "' ;;\n" +
+		"  *) printf '%s\\n' '" + synthJSON + "' ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake-agy: %v", err)
+	}
+
+	var recordedPhases []pb.ReviewAuditPromptPhase
+	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+			return &pb.GetReviewAuditContextResponse{
+				ReviewDetail: &pb.ReviewAuditDetailPayload{
+					Review:   &pb.Review{Id: "rev_ps", Project: "krakozhia", Title: "Plan synth", Branch: "feat/ps", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+					Revision: &pb.ReviewRevision{ReviewId: "rev_ps", Revision: 1},
+					Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AddedLines: 5, AfterContent: "package main\n"}},
+				},
+			}, nil
+		},
+		getAudit: func(_ context.Context, _ *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error) {
+			return &pb.GetReviewAuditResponse{
+				Audit: &pb.ReviewAuditDetail{
+					Audit: &pb.ReviewAudit{Id: "aud_ps", ReviewId: "rev_ps", Revision: 1, Mode: pb.AuditMode_AUDIT_MODE_FULL},
+					Findings: []*pb.ReviewFinding{
+						{Id: 1, Reviewer: "codex", NodeKey: "codex:full", Severity: pb.FindingSeverity_FINDING_SEVERITY_HIGH, Title: "Bug", BodyMd: "desc"},
+						{Id: 2, Reviewer: "agy", NodeKey: "agy:correctness-security", Severity: pb.FindingSeverity_FINDING_SEVERITY_HIGH, Title: "Dup", BodyMd: "desc"},
+						{Id: 3, Reviewer: "agy", NodeKey: "agy:correctness-security", Severity: pb.FindingSeverity_FINDING_SEVERITY_LOW, Title: "Noise", BodyMd: "desc"},
+					},
+				},
+			}, nil
+		},
+		recordAuditPrompt: func(_ context.Context, req *pb.RecordReviewAuditPromptRequest) (*pb.RecordReviewAuditPromptResponse, error) {
+			recordedPhases = append(recordedPhases, req.GetPhase())
+			return &pb.RecordReviewAuditPromptResponse{Id: 1, Attempt: 1}, nil
+		},
+		updateRunStatus: func(_ context.Context, _ *pb.UpdateReviewAuditRunStatusRequest) (*pb.UpdateReviewAuditRunStatusResponse, error) {
+			return &pb.UpdateReviewAuditRunStatusResponse{Run: &pb.ReviewAuditRun{}}, nil
+		},
+	})
+
+	acts := &reviewWorkerActivities{
+		client:       apiClient,
+		cfg:          &Config{WorkRoot: filepath.Join(tmpDir, "work"), AgyMode: DefaultAgyMode},
+		resolvedBins: map[string]string{store.ReviewerAgy: bin},
+	}
+
+	planRes, err := acts.PlanAudit(t.Context(), reviewwf.PlanAuditTaskInput{
+		ReviewID:        "rev_ps",
+		AuditID:         "aud_ps",
+		Revision:        1,
+		Mode:            reviewwf.AuditModeFull,
+		Model:           reviewwf.ModelGeminiNeonHigh,
+		ReasoningEffort: reviewwf.EffortHigh,
+		Gate: reviewwf.AuditGateResult{
+			NonDocFiles:  3,
+			ChangedLines: 100,
+			Bundles:      []reviewwf.AuditBundleSummary{{ID: "B1", Name: "root", Files: []string{"main.go"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlanAudit: %v", err)
+	}
+	if planRes.SessionID != "plan-s1" || len(planRes.Plan.Selected) != 1 || planRes.Plan.Selected[0].Lens != reviewwf.LensCorrectnessSecurity {
+		t.Fatalf("unexpected planRes: %+v", planRes)
+	}
+
+	synthRes, err := acts.SynthesizeAudit(t.Context(), reviewwf.SynthesizeAuditTaskInput{
+		ReviewID:        "rev_ps",
+		AuditID:         "aud_ps",
+		Revision:        1,
+		Mode:            reviewwf.AuditModeFull,
+		Model:           reviewwf.ModelGeminiHeliumMedium,
+		ReasoningEffort: reviewwf.EffortMedium,
+	})
+	if err != nil {
+		t.Fatalf("SynthesizeAudit: %v", err)
+	}
+	if synthRes.SessionID != "synth-s1" || len(synthRes.Clusters) != 1 || len(synthRes.Dismissals) != 1 || synthRes.FailedMessage != "" {
+		t.Fatalf("unexpected synthRes: %+v", synthRes)
+	}
+
+	if !slices.Equal(recordedPhases, []pb.ReviewAuditPromptPhase{
+		pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PLANNER,
+		pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER,
+	}) {
+		t.Fatalf("recordedPhases = %v, want [PLANNER SYNTHESIZER]", recordedPhases)
+	}
+	loggedArgs, _ := os.ReadFile(argsLog)
+	if !strings.Contains(string(loggedArgs), "--model "+reviewwf.ModelGeminiNeonHigh) ||
+		!strings.Contains(string(loggedArgs), "--model "+reviewwf.ModelGeminiHeliumMedium) {
+		t.Fatalf("expected --model flags in fake-agy invocations:\n%s", string(loggedArgs))
+	}
+}
+
+func TestResolveFreshCodexProfileAndValidateConfigAndSynthesisIDs(t *testing.T) {
+	codexHome := filepath.Join(t.TempDir(), "codex-home")
+	t.Setenv("CODEX_HOME", codexHome)
+
+	// Must create the profile file even when fallbackProfile is already set (fresh-session fallback bug #1306).
+	prof, err := resolveFreshCodexProfile(store.ReviewerCodex, "codex", reviewwf.EffortUltra, reviewwf.CodexProfileUltra)
+	if err != nil || prof != reviewwf.CodexProfileUltra {
+		t.Fatalf("resolveFreshCodexProfile = (%q, %v)", prof, err)
+	}
+	if _, err := os.Stat(filepath.Join(codexHome, reviewwf.CodexProfileUltra+".config.toml")); err != nil {
+		t.Fatalf("expected profile file created on disk: %v", err)
+	}
+	if _, err := resolveFreshCodexProfile(store.ReviewerCodex, "codex", "../bad", ""); err == nil {
+		t.Fatal("expected invalid effort error")
+	}
+
+	if _, err := validateConfig(&Config{TemporalAddress: "127.0.0.1:7233", DisableWorkflowWorker: false}); !errors.Is(err, store.ErrInvalidInput) || !strings.Contains(err.Error(), "--workflow-worker=false") {
+		t.Fatalf("expected errServerWorkflowWorkerRequired citing --workflow-worker=false, got %v", err)
+	}
+
+	valid := map[int64]struct{}{1: {}, 2: {}}
+	if err := validateSynthesisFindingIDs(&reviewwf.SynthesizeAuditResult{
+		Clusters: []reviewwf.SynthesisCluster{{CanonicalFindingID: 1, DuplicateIDs: []int64{2}}},
+	}, valid); err != nil {
+		t.Fatalf("unexpected error for valid synthesis IDs: %v", err)
+	}
+	if err := validateSynthesisFindingIDs(&reviewwf.SynthesizeAuditResult{
+		Clusters: []reviewwf.SynthesisCluster{{CanonicalFindingID: 99}},
+	}, valid); err == nil {
+		t.Fatal("expected error for unknown canonical finding ID")
+	}
+	if err := validateSynthesisFindingIDs(&reviewwf.SynthesizeAuditResult{
+		Dismissals: []reviewwf.SynthesisDismissal{{FindingID: 42, Reason: "x"}},
+	}, valid); err == nil {
+		t.Fatal("expected error for unknown dismissal finding ID")
 	}
 }

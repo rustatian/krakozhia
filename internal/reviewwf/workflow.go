@@ -12,20 +12,50 @@ import (
 )
 
 type auditWorkflowRunner struct {
-	in           ReviewAuditInput
-	queuePrefix  string
-	idleTimeout  time.Duration
-	reviewers    []Reviewer
-	state        AuditWorkflowState
-	failedErrors map[Reviewer]string
-	wakeCh       workflow.Channel
-	inFlight     int
-	closing      bool
-	done         bool
+	in             ReviewAuditInput
+	queuePrefix    string
+	idleTimeout    time.Duration
+	includeCodex   bool
+	includeAgy     bool
+	nodeOrder      []string
+	nodeSpecs      map[string]NodeSpec
+	state          AuditWorkflowState
+	failedErrors   map[string]string
+	wakeCh         workflow.Channel
+	inFlight       int
+	activeRetries  int
+	resynthRunning bool
+	needsResynth   bool
+	closing        bool
+	done           bool
 }
 
-// ReviewAuditWorkflow fans out independent CLI reviewers in parallel, finalizes Pass 1,
-// and remains durably open for validated rebuttal/follow-up Updates, single-reviewer retries, and completion.
+func resolveIncludedReviewers(reviewers []Reviewer) (includeCodex, includeAgy bool) {
+	if len(reviewers) == 0 {
+		return true, true
+	}
+	for _, r := range reviewers {
+		switch strings.ToLower(strings.TrimSpace(string(r))) {
+		case string(ReviewerCodex):
+			includeCodex = true
+		case string(ReviewerAgy):
+			includeAgy = true
+		}
+	}
+	return includeCodex, includeAgy
+}
+
+func isNonExecutionNodeKey(nodeKey string) bool {
+	switch nodeKey {
+	case NodeKeyGate, NodeKeyPlanner, NodeKeySynthesizer:
+		return true
+	default:
+		return false
+	}
+}
+
+// ReviewAuditWorkflow runs Stage 0 Gate, parallel Planner + Codex (or tiny-diff fast path),
+// specialist lens fan-out, Stage 2 anchor validation + synthesis, Pass 1 finalization, and interactive follow-ups/retries.
 func ReviewAuditWorkflow(ctx workflow.Context, in ReviewAuditInput) (AuditWorkflowState, error) {
 	r := newAuditWorkflowRunner(ctx, &in)
 	if err := r.registerHandlers(ctx); err != nil {
@@ -42,44 +72,103 @@ func ReviewAuditWorkflow(ctx workflow.Context, in ReviewAuditInput) (AuditWorkfl
 }
 
 func newAuditWorkflowRunner(ctx workflow.Context, in *ReviewAuditInput) *auditWorkflowRunner {
-	reviewers := slices.Clone(in.Reviewers)
-	if len(reviewers) == 0 {
-		reviewers = DefaultReviewers()
-	}
-
 	phase := WorkflowPhaseReviewing
 	if in.Continued {
 		phase = WorkflowPhaseInteractive
 	}
 
 	state := AuditWorkflowState{
-		AuditID:        in.AuditID,
-		ReviewID:       in.ReviewID,
-		Revision:       in.Revision,
-		Phase:          phase,
-		Sessions:       make(map[Reviewer]string, len(reviewers)),
-		ReviewerStatus: make(map[Reviewer]ReviewerStatus, len(reviewers)),
+		AuditID:      in.AuditID,
+		ReviewID:     in.ReviewID,
+		Revision:     in.Revision,
+		Phase:        phase,
+		NodeSessions: maps.Clone(in.NodeSessions),
+		NodeStatus:   maps.Clone(in.NodeStatus),
 	}
-	failedErrors := make(map[Reviewer]string, len(reviewers))
-	for _, reviewer := range reviewers {
-		if sid := in.PriorSessions[reviewer]; sid != "" {
-			state.Sessions[reviewer] = sid
+	if state.NodeSessions == nil {
+		state.NodeSessions = make(map[string]string)
+	}
+	if state.NodeStatus == nil {
+		state.NodeStatus = make(map[string]ReviewerStatus)
+	}
+	failedErrors := maps.Clone(in.NodeFailedErrors)
+	if failedErrors == nil {
+		failedErrors = make(map[string]string)
+	}
+
+	if !in.Continued {
+		priorMappings := [2]struct {
+			rv      Reviewer
+			nodeKey string
+		}{
+			{rv: ReviewerAgy, nodeKey: NodeKeyAgyGeneral},
+			{rv: ReviewerCodex, nodeKey: NodeKeyCodexFull},
 		}
-		state.ReviewerStatus[reviewer] = cmp.Or(in.ReviewerStatus[reviewer], ReviewerStatusQueued)
-		if errMsg := in.FailedErrors[reviewer]; errMsg != "" {
-			failedErrors[reviewer] = errMsg
+		for _, m := range priorMappings {
+			sid := in.PriorSessions[m.rv]
+			if sid == "" {
+				continue
+			}
+			if _, ok := state.NodeSessions[m.nodeKey]; !ok {
+				state.NodeSessions[m.nodeKey] = sid
+			}
 		}
 	}
+
+	nodeSpecs := make(map[string]NodeSpec)
+	var nodeOrder []string
+	addSpec := func(spec NodeSpec) {
+		nk := strings.TrimSpace(spec.NodeKey)
+		if nk == "" {
+			return
+		}
+		if _, exists := nodeSpecs[nk]; !exists {
+			nodeOrder = append(nodeOrder, nk)
+		}
+		nodeSpecs[nk] = spec
+	}
+	for i := range in.NodeSpecs {
+		addSpec(in.NodeSpecs[i])
+	}
+	if _, ok := state.NodeStatus[NodeKeySynthesizer]; !ok {
+		state.NodeStatus[NodeKeySynthesizer] = ReviewerStatusQueued
+	}
+	includeCodex, includeAgy := resolveIncludedReviewers(in.Reviewers)
 
 	return &auditWorkflowRunner{
 		in:           *in,
 		queuePrefix:  cmp.Or(in.ReviewerQueuePrefix, ReviewerTaskQueuePrefix),
 		idleTimeout:  cmp.Or(in.IdleTimeout, DefaultAuditIdleTimeout),
-		reviewers:    reviewers,
+		includeCodex: includeCodex,
+		includeAgy:   includeAgy,
+		nodeOrder:    nodeOrder,
+		nodeSpecs:    nodeSpecs,
 		state:        state,
 		failedErrors: failedErrors,
 		wakeCh:       workflow.NewBufferedChannel(ctx, 1),
 	}
+}
+
+func (r *auditWorkflowRunner) registerNodeSpec(spec NodeSpec) {
+	nk := strings.TrimSpace(spec.NodeKey)
+	if nk == "" {
+		return
+	}
+	if _, exists := r.nodeSpecs[nk]; !exists {
+		r.nodeOrder = append(r.nodeOrder, nk)
+	}
+	r.nodeSpecs[nk] = spec
+}
+
+func (r *auditWorkflowRunner) setNodeStatus(nodeKey string, st ReviewerStatus) {
+	r.state.NodeStatus[nodeKey] = st
+}
+
+func (r *auditWorkflowRunner) setNodeSession(nodeKey, sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	r.state.NodeSessions[nodeKey] = sessionID
 }
 
 func (r *auditWorkflowRunner) notifyLoop() {
@@ -89,8 +178,8 @@ func (r *auditWorkflowRunner) notifyLoop() {
 func (r *auditWorkflowRunner) registerHandlers(ctx workflow.Context) error {
 	if err := workflow.SetQueryHandler(ctx, QueryAuditState, func() (AuditWorkflowState, error) {
 		snap := r.state
-		snap.Sessions = maps.Clone(r.state.Sessions)
-		snap.ReviewerStatus = maps.Clone(r.state.ReviewerStatus)
+		snap.NodeSessions = maps.Clone(r.state.NodeSessions)
+		snap.NodeStatus = maps.Clone(r.state.NodeStatus)
 		return snap, nil
 	}); err != nil {
 		return err
@@ -113,20 +202,44 @@ func (r *auditWorkflowRunner) registerHandlers(ctx workflow.Context) error {
 	)
 }
 
+func (r *auditWorkflowRunner) resolveExistingNodeKey(nodeKey string, reviewer Reviewer) string {
+	if clean := strings.TrimSpace(nodeKey); clean != "" {
+		return clean
+	}
+	rv := strings.TrimSpace(string(reviewer))
+	if _, ok := r.state.NodeStatus[rv]; ok {
+		return rv
+	}
+	switch rv {
+	case string(ReviewerCodex):
+		if _, ok := r.state.NodeStatus[NodeKeyCodexFull]; ok {
+			return NodeKeyCodexFull
+		}
+	case string(ReviewerAgy):
+		if _, ok := r.state.NodeStatus[NodeKeyAgyGeneral]; ok {
+			return NodeKeyAgyGeneral
+		}
+	}
+	return rv
+}
+
 func (r *auditWorkflowRunner) validateFollowup(ctx workflow.Context, req FollowupRequest) error {
 	if r.closing || ctx.Err() != nil {
 		return temporal.NewNonRetryableApplicationError("audit workflow is closing", ErrTypeUpdateRejected, nil)
 	}
-	reviewer := Reviewer(strings.TrimSpace(string(req.Reviewer)))
-	if reviewer == "" || req.FindingID <= 0 || req.MessageID <= 0 {
-		return temporal.NewNonRetryableApplicationError("reviewer, finding_id, and message_id are required", ErrTypeUpdateRejected, nil)
+	nodeKey := r.resolveExistingNodeKey(req.NodeKey, req.Reviewer)
+	if nodeKey == "" || req.FindingID <= 0 || req.MessageID <= 0 {
+		return temporal.NewNonRetryableApplicationError("node_key or reviewer, finding_id, and message_id are required", ErrTypeUpdateRejected, nil)
 	}
-	status, ok := r.state.ReviewerStatus[reviewer]
+	if isNonExecutionNodeKey(nodeKey) {
+		return temporal.NewNonRetryableApplicationError("follow-up is not supported for non-execution graph nodes", ErrTypeUpdateRejected, nil)
+	}
+	status, ok := r.state.NodeStatus[nodeKey]
 	if !ok {
-		return temporal.NewNonRetryableApplicationError("unknown reviewer for audit", ErrTypeUpdateRejected, nil)
+		return temporal.NewNonRetryableApplicationError("unknown node for audit", ErrTypeUpdateRejected, nil)
 	}
 	if status != ReviewerStatusCompleted {
-		return temporal.NewNonRetryableApplicationError("reviewer has not completed review yet", ErrTypeUpdateRejected, nil)
+		return temporal.NewNonRetryableApplicationError("node has not completed review yet", ErrTypeUpdateRejected, nil)
 	}
 	if req.Author != FollowupAuthorHuman && r.state.Phase != WorkflowPhaseInteractive {
 		return temporal.NewNonRetryableApplicationError("audit is still running initial review", ErrTypeUpdateRejected, nil)
@@ -141,14 +254,34 @@ func (r *auditWorkflowRunner) validateRetry(ctx workflow.Context, req RetryRevie
 	if r.state.Phase != WorkflowPhaseInteractive {
 		return temporal.NewNonRetryableApplicationError("audit is still running initial review", ErrTypeUpdateRejected, nil)
 	}
-	reviewer := Reviewer(strings.TrimSpace(string(req.Reviewer)))
-	if reviewer == "" {
-		return temporal.NewNonRetryableApplicationError("reviewer is required", ErrTypeUpdateRejected, nil)
+	nodeKey := r.resolveExistingNodeKey(req.NodeKey, req.Reviewer)
+	if nodeKey == "" {
+		return temporal.NewNonRetryableApplicationError("node_key or reviewer is required", ErrTypeUpdateRejected, nil)
 	}
-	if _, ok := r.state.ReviewerStatus[reviewer]; !ok {
-		return temporal.NewNonRetryableApplicationError("unknown reviewer for audit", ErrTypeUpdateRejected, nil)
+	if nodeKey == NodeKeyGate || nodeKey == NodeKeyPlanner {
+		return temporal.NewNonRetryableApplicationError("gate and planner nodes cannot be retried", ErrTypeUpdateRejected, nil)
+	}
+	status, ok := r.state.NodeStatus[nodeKey]
+	if !ok {
+		return temporal.NewNonRetryableApplicationError("unknown node for audit", ErrTypeUpdateRejected, nil)
+	}
+	if status != ReviewerStatusFailed {
+		return temporal.NewNonRetryableApplicationError("only failed nodes can be retried", ErrTypeUpdateRejected, nil)
 	}
 	return nil
+}
+
+func (r *auditWorkflowRunner) controlActivityOptions(scheduleTimeout time.Duration) workflow.ActivityOptions {
+	return workflow.ActivityOptions{
+		StartToCloseTimeout:    DefaultFinalizeHTTPTimeout,
+		ScheduleToCloseTimeout: scheduleTimeout,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:        2 * time.Second,
+			BackoffCoefficient:     2.0,
+			MaximumInterval:        30 * time.Second,
+			NonRetryableErrorTypes: []string{ErrTypeInvalidInput, ErrTypeAuthExpired},
+		},
+	}
 }
 
 func (r *auditWorkflowRunner) reviewerActivityOptions(reviewer Reviewer) workflow.ActivityOptions {
@@ -161,6 +294,38 @@ func (r *auditWorkflowRunner) reviewerActivityOptions(reviewer Reviewer) workflo
 			BackoffCoefficient:     2.0,
 			MaximumInterval:        2 * time.Minute,
 			MaximumAttempts:        3,
+			NonRetryableErrorTypes: []string{ErrTypeAuthExpired, ErrTypeInvalidInput},
+		},
+	}
+}
+
+func (r *auditWorkflowRunner) plannerActivityOptions() workflow.ActivityOptions {
+	return workflow.ActivityOptions{
+		TaskQueue:              ReviewerTaskQueue(r.queuePrefix, ReviewerAgy),
+		StartToCloseTimeout:    DefaultPlannerRunTimeout,
+		ScheduleToCloseTimeout: DefaultPlannerScheduleTimeout,
+		HeartbeatTimeout:       DefaultReviewerHeartbeat,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:        5 * time.Second,
+			BackoffCoefficient:     2.0,
+			MaximumInterval:        time.Minute,
+			MaximumAttempts:        2,
+			NonRetryableErrorTypes: []string{ErrTypeAuthExpired, ErrTypeInvalidInput},
+		},
+	}
+}
+
+func (r *auditWorkflowRunner) synthesizerActivityOptions() workflow.ActivityOptions {
+	return workflow.ActivityOptions{
+		TaskQueue:              ReviewerTaskQueue(r.queuePrefix, ReviewerAgy),
+		StartToCloseTimeout:    DefaultSynthesizerRunTimeout,
+		ScheduleToCloseTimeout: DefaultSynthesizerScheduleTimeout,
+		HeartbeatTimeout:       DefaultReviewerHeartbeat,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:        5 * time.Second,
+			BackoffCoefficient:     2.0,
+			MaximumInterval:        time.Minute,
+			MaximumAttempts:        2,
 			NonRetryableErrorTypes: []string{ErrTypeAuthExpired, ErrTypeInvalidInput},
 		},
 	}
@@ -184,16 +349,7 @@ func (r *auditWorkflowRunner) followupActivityOptions(reviewer Reviewer) workflo
 
 func (r *auditWorkflowRunner) cancelAudit(ctx workflow.Context, reason string) {
 	discCtx, _ := workflow.NewDisconnectedContext(ctx)
-	discCtx = workflow.WithActivityOptions(discCtx, workflow.ActivityOptions{
-		StartToCloseTimeout:    DefaultFinalizeHTTPTimeout,
-		ScheduleToCloseTimeout: DefaultCancelScheduleTimeout,
-		RetryPolicy: &temporal.RetryPolicy{
-			InitialInterval:        2 * time.Second,
-			BackoffCoefficient:     2.0,
-			MaximumInterval:        30 * time.Second,
-			NonRetryableErrorTypes: []string{ErrTypeInvalidInput, ErrTypeAuthExpired},
-		},
-	})
+	discCtx = workflow.WithActivityOptions(discCtx, r.controlActivityOptions(DefaultCancelScheduleTimeout))
 	if err := workflow.ExecuteActivity(discCtx, ActivityCancelAudit, CancelAuditInput{
 		ReviewID: r.in.ReviewID,
 		AuditID:  r.in.AuditID,
@@ -205,13 +361,17 @@ func (r *auditWorkflowRunner) cancelAudit(ctx workflow.Context, reason string) {
 
 func (r *auditWorkflowRunner) finalizePass(targetCtx workflow.Context, rebuttalFailure string) error {
 	failedList := make([]FailedReviewerError, 0, len(r.failedErrors))
-	for _, reviewer := range r.reviewers {
-		if msg, ok := r.failedErrors[reviewer]; ok {
-			failedList = append(failedList, FailedReviewerError{
-				Reviewer: reviewer,
-				Error:    msg,
-			})
+	for _, nk := range r.nodeOrder {
+		msg, ok := r.failedErrors[nk]
+		if !ok {
+			continue
 		}
+		spec := r.nodeSpecs[nk]
+		failedList = append(failedList, FailedReviewerError{
+			Reviewer: NodeQueueReviewer(nk, spec.Reviewer),
+			NodeKey:  nk,
+			Error:    msg,
+		})
 	}
 	finCtx := workflow.WithActivityOptions(targetCtx, workflow.ActivityOptions{
 		StartToCloseTimeout:    DefaultFinalizeHTTPTimeout,
@@ -232,40 +392,30 @@ func (r *auditWorkflowRunner) finalizePass(targetCtx workflow.Context, rebuttalF
 	}).Get(finCtx, &finRes); err != nil {
 		return err
 	}
-	for _, reviewer := range r.reviewers {
-		if r.state.ReviewerStatus[reviewer] != ReviewerStatusFailed {
+	for _, nk := range r.nodeOrder {
+		if r.state.NodeStatus[nk] != ReviewerStatusFailed {
 			continue
 		}
-		sid, ok := finRes.CompletedSessions[reviewer]
+		sid, ok := finRes.CompletedNodeSessions[nk]
 		if !ok {
 			continue
 		}
-		r.state.ReviewerStatus[reviewer] = ReviewerStatusCompleted
-		delete(r.failedErrors, reviewer)
-		if sid != "" {
-			r.state.Sessions[reviewer] = sid
-		}
+		r.setNodeStatus(nk, ReviewerStatusCompleted)
+		delete(r.failedErrors, nk)
+		r.setNodeSession(nk, sid)
 	}
 	return nil
 }
 
-func (r *auditWorkflowRunner) failHumanFollowup(targetCtx workflow.Context, req FollowupRequest, reviewer Reviewer, errMsg string) {
-	failCtx := workflow.WithActivityOptions(targetCtx, workflow.ActivityOptions{
-		StartToCloseTimeout:    DefaultFinalizeHTTPTimeout,
-		ScheduleToCloseTimeout: DefaultCancelScheduleTimeout,
-		RetryPolicy: &temporal.RetryPolicy{
-			InitialInterval:        2 * time.Second,
-			BackoffCoefficient:     2.0,
-			MaximumInterval:        30 * time.Second,
-			NonRetryableErrorTypes: []string{ErrTypeInvalidInput, ErrTypeAuthExpired},
-		},
-	})
+func (r *auditWorkflowRunner) failHumanFollowup(targetCtx workflow.Context, req FollowupRequest, nodeKey string, reviewer Reviewer, errMsg string) {
+	failCtx := workflow.WithActivityOptions(targetCtx, r.controlActivityOptions(DefaultCancelScheduleTimeout))
 	if err := workflow.ExecuteActivity(failCtx, ActivityFailFollowup, FailFollowupInput{
 		ReviewID:  r.in.ReviewID,
 		AuditID:   r.in.AuditID,
 		FindingID: req.FindingID,
 		MessageID: req.MessageID,
 		Reviewer:  reviewer,
+		NodeKey:   nodeKey,
 		Error:     errMsg,
 	}).Get(failCtx, nil); err != nil {
 		workflow.GetLogger(targetCtx).Error("fail followup activity failed",
@@ -277,81 +427,333 @@ func (r *auditWorkflowRunner) failHumanFollowup(targetCtx workflow.Context, req 
 	}
 }
 
-func (r *auditWorkflowRunner) runInitialPass(ctx workflow.Context) error {
+func (r *auditWorkflowRunner) abortPass(ctx workflow.Context, err error) error {
+	r.closing = true
+	if temporal.IsCanceledError(ctx.Err()) {
+		r.state.Phase = WorkflowPhaseCancelled
+		r.state.CompletedReason = "cancelled"
+		r.cancelAudit(ctx, "workflow cancelled")
+		return ctx.Err()
+	}
+	if awaitErr := workflow.Await(ctx, func() bool {
+		return workflow.AllHandlersFinished(ctx) && r.inFlight == 0
+	}); awaitErr != nil && temporal.IsCanceledError(ctx.Err()) {
+		r.state.Phase = WorkflowPhaseCancelled
+		r.state.CompletedReason = "cancelled"
+		r.cancelAudit(ctx, "workflow cancelled")
+		return ctx.Err()
+	}
+	return err
+}
+
+func (r *auditWorkflowRunner) runReviewerActivity(ctx workflow.Context, spec NodeSpec) workflow.Future {
+	r.registerNodeSpec(spec)
+	r.setNodeStatus(spec.NodeKey, ReviewerStatusRunning)
+	priorSid := r.state.NodeSessions[spec.NodeKey]
+	if priorSid == "" && (spec.NodeKey == NodeKeyCodexFull || spec.NodeKey == NodeKeyAgyGeneral) {
+		priorSid = r.state.NodeSessions[string(spec.Reviewer)]
+	}
+	actCtx := workflow.WithActivityOptions(ctx, r.reviewerActivityOptions(spec.Reviewer))
+	return workflow.ExecuteActivity(actCtx, ActivityRunReviewer, ReviewerTaskInput{
+		AuditID:         r.in.AuditID,
+		ReviewID:        r.in.ReviewID,
+		Revision:        r.in.Revision,
+		Mode:            cmp.Or(r.in.Mode, AuditModeFull),
+		BaseRevision:    r.in.BaseRevision,
+		Reviewer:        spec.Reviewer,
+		NodeKey:         spec.NodeKey,
+		Lens:            spec.Lens,
+		Model:           spec.Model,
+		ReasoningEffort: spec.ReasoningEffort,
+		FocusMD:         spec.FocusMD,
+		TargetBundles:   slices.Clone(spec.TargetBundles),
+		AssignedSkills:  slices.Clone(spec.AssignedSkills),
+		EnableSubagents: spec.EnableSubagents,
+		CodexProfile:    spec.CodexProfile,
+		PriorSessionID:  priorSid,
+	})
+}
+
+func (r *auditWorkflowRunner) applyPlan(ctx workflow.Context, in ApplyAuditPlanInput) error {
+	actCtx := workflow.WithActivityOptions(ctx, r.controlActivityOptions(DefaultCancelScheduleTimeout))
+	return workflow.ExecuteActivity(actCtx, ActivityApplyAuditPlan, in).Get(actCtx, nil)
+}
+
+func (r *auditWorkflowRunner) runAnchorAndSynthesis(ctx workflow.Context) error {
 	logger := workflow.GetLogger(ctx)
-	futures := make([]workflow.Future, len(r.reviewers))
-	for i, reviewer := range r.reviewers {
-		r.state.ReviewerStatus[reviewer] = ReviewerStatusRunning
-		actCtx := workflow.WithActivityOptions(ctx, r.reviewerActivityOptions(reviewer))
-		futures[i] = workflow.ExecuteActivity(actCtx, ActivityRunReviewer, ReviewerTaskInput{
-			AuditID:        r.in.AuditID,
-			ReviewID:       r.in.ReviewID,
-			Revision:       r.in.Revision,
-			Mode:           cmp.Or(r.in.Mode, AuditModeFull),
-			BaseRevision:   r.in.BaseRevision,
-			Reviewer:       reviewer,
-			PriorSessionID: r.state.Sessions[reviewer],
-		})
+	valCtx := workflow.WithActivityOptions(ctx, r.controlActivityOptions(DefaultCancelScheduleTimeout))
+	var anchorRes AnchorValidationResult
+	if err := workflow.ExecuteActivity(valCtx, ActivityValidateAnchors, ValidateAnchorsInput{
+		ReviewID: r.in.ReviewID,
+		AuditID:  r.in.AuditID,
+		Revision: r.in.Revision,
+	}).Get(valCtx, &anchorRes); err != nil {
+		return err
 	}
 
+	if anchorRes.TotalFindings == 0 || !r.includeAgy {
+		reason := "no raw findings"
+		if !r.includeAgy {
+			reason = "codex-only audit"
+		}
+		skipCtx := workflow.WithActivityOptions(ctx, r.controlActivityOptions(DefaultCancelScheduleTimeout))
+		err := workflow.ExecuteActivity(skipCtx, ActivitySkipSynthesizer, SkipSynthesizerInput{
+			ReviewID: r.in.ReviewID,
+			AuditID:  r.in.AuditID,
+			Reason:   reason,
+		}).Get(skipCtx, nil)
+		if err == nil {
+			r.setNodeStatus(NodeKeySynthesizer, ReviewerStatusSkipped)
+		}
+		return err
+	}
+
+	r.setNodeStatus(NodeKeySynthesizer, ReviewerStatusRunning)
+	synthCtx := workflow.WithActivityOptions(ctx, r.synthesizerActivityOptions())
+	var synthRes SynthesizeAuditResult
+	synthErr := workflow.ExecuteActivity(synthCtx, ActivitySynthesizeAudit, SynthesizeAuditTaskInput{
+		ReviewID:        r.in.ReviewID,
+		AuditID:         r.in.AuditID,
+		Revision:        r.in.Revision,
+		Mode:            cmp.Or(r.in.Mode, AuditModeFull),
+		BaseRevision:    r.in.BaseRevision,
+		Model:           ModelGeminiHeliumMedium,
+		ReasoningEffort: EffortMedium,
+	}).Get(synthCtx, &synthRes)
+	if synthErr != nil {
+		if temporal.IsCanceledError(ctx.Err()) {
+			return ctx.Err()
+		}
+		logger.Warn("synthesizer activity failed; preserving raw findings", "audit_id", r.in.AuditID, "error", synthErr)
+		synthRes = SynthesizeAuditResult{FailedMessage: synthErr.Error()}
+	}
+
+	applyCtx := workflow.WithActivityOptions(ctx, r.controlActivityOptions(DefaultCancelScheduleTimeout))
+	if err := workflow.ExecuteActivity(applyCtx, ActivityApplyAuditSynthesis, ApplyAuditSynthesisInput{
+		ReviewID: r.in.ReviewID,
+		AuditID:  r.in.AuditID,
+		Result:   synthRes,
+	}).Get(applyCtx, nil); err != nil {
+		r.setNodeStatus(NodeKeySynthesizer, ReviewerStatusFailed)
+		return err
+	}
+	if synthRes.FailedMessage != "" {
+		r.setNodeStatus(NodeKeySynthesizer, ReviewerStatusFailed)
+	} else {
+		r.setNodeStatus(NodeKeySynthesizer, ReviewerStatusCompleted)
+		r.setNodeSession(NodeKeySynthesizer, synthRes.SessionID)
+	}
+	return nil
+}
+
+func (r *auditWorkflowRunner) recordReviewerFuture(ctx workflow.Context, nodeKey string, f workflow.Future) error {
+	var res ReviewerTaskResult
+	err := f.Get(ctx, &res)
+	if err != nil {
+		if temporal.IsCanceledError(ctx.Err()) {
+			return ctx.Err()
+		}
+		workflow.GetLogger(ctx).Warn("reviewer node activity failed", "node_key", nodeKey, "error", err)
+		r.setNodeStatus(nodeKey, ReviewerStatusFailed)
+		r.failedErrors[nodeKey] = err.Error()
+		return nil
+	}
+	r.setNodeSession(nodeKey, res.SessionID)
+	r.setNodeStatus(nodeKey, ReviewerStatusCompleted)
+	delete(r.failedErrors, nodeKey)
+	return nil
+}
+
+func (r *auditWorkflowRunner) runTinyDiffPass(ctx workflow.Context, gate AuditGateResult) error {
+	plan := BuildDeterministicFallbackPlan(&gate, "")
+	if err := r.applyPlan(ctx, ApplyAuditPlanInput{
+		ReviewID: r.in.ReviewID,
+		AuditID:  r.in.AuditID,
+		Gate:     gate,
+		Plan:     plan,
+	}); err != nil {
+		return r.abortPass(ctx, err)
+	}
+
+	var specs []NodeSpec
+	if r.includeCodex {
+		specs = append(specs, CodexFullNodeSpec())
+	}
+	if r.includeAgy {
+		specs = append(specs, AgyGeneralNodeSpec())
+	}
+	if len(specs) == 0 {
+		return nil
+	}
 	sel := workflow.NewSelector(ctx)
 	var canceledErr error
-	for i, reviewer := range r.reviewers {
-		sel.AddFuture(futures[i], func(f workflow.Future) {
-			var res ReviewerTaskResult
-			err := f.Get(ctx, &res)
-			if err != nil {
+	for i := range specs {
+		spec := &specs[i]
+		nk := spec.NodeKey
+		fut := r.runReviewerActivity(ctx, *spec)
+		sel.AddFuture(fut, func(f workflow.Future) {
+			if err := r.recordReviewerFuture(ctx, nk, f); err != nil {
+				canceledErr = err
+			}
+		})
+	}
+	for range specs {
+		sel.Select(ctx)
+		if canceledErr != nil {
+			return r.abortPass(ctx, canceledErr)
+		}
+	}
+	return nil
+}
+
+func (r *auditWorkflowRunner) runStandardGraphPass(ctx workflow.Context, gate AuditGateResult) error {
+	logger := workflow.GetLogger(ctx)
+	sel := workflow.NewSelector(ctx)
+	var (
+		plannerDone        = !r.includeAgy
+		planApplied        = !r.includeAgy
+		codexDone          = !r.includeCodex
+		pendingSpecialists int
+		plannerErr         string
+		plannerSessionID   string
+		plannerRaw         *AuditPlan
+		canceledErr        error
+	)
+
+	if r.includeCodex {
+		codexSpec := CodexFullNodeSpec()
+		codexFuture := r.runReviewerActivity(ctx, codexSpec)
+		sel.AddFuture(codexFuture, func(f workflow.Future) {
+			codexDone = true
+			if err := r.recordReviewerFuture(ctx, codexSpec.NodeKey, f); err != nil {
+				canceledErr = err
+			}
+		})
+	}
+	if r.includeAgy {
+		planCtx := workflow.WithActivityOptions(ctx, r.plannerActivityOptions())
+		plannerFuture := workflow.ExecuteActivity(planCtx, ActivityPlanAudit, PlanAuditTaskInput{
+			ReviewID:        r.in.ReviewID,
+			AuditID:         r.in.AuditID,
+			Revision:        r.in.Revision,
+			Mode:            cmp.Or(r.in.Mode, AuditModeFull),
+			BaseRevision:    r.in.BaseRevision,
+			Model:           ModelGeminiNeonHigh,
+			ReasoningEffort: EffortHigh,
+			Gate:            gate,
+		})
+		sel.AddFuture(plannerFuture, func(f workflow.Future) {
+			plannerDone = true
+			var planOut PlanAuditTaskResult
+			if err := f.Get(ctx, &planOut); err != nil {
 				if temporal.IsCanceledError(ctx.Err()) {
 					canceledErr = ctx.Err()
 					return
 				}
-				logger.Warn("reviewer activity failed", "reviewer", reviewer, "error", err)
-				r.state.ReviewerStatus[reviewer] = ReviewerStatusFailed
-				r.failedErrors[reviewer] = err.Error()
+				logger.Warn("planner activity failed; using deterministic fallback plan", "audit_id", r.in.AuditID, "error", err)
+				plannerErr = err.Error()
 				return
 			}
-			if res.SessionID != "" {
-				r.state.Sessions[reviewer] = res.SessionID
-			}
-			r.state.ReviewerStatus[reviewer] = ReviewerStatusCompleted
-			delete(r.failedErrors, reviewer)
+			plannerSessionID = planOut.SessionID
+			plannerRaw = &planOut.Plan
 		})
-	}
-	for range len(r.reviewers) {
-		sel.Select(ctx)
-		if canceledErr != nil {
-			r.closing = true
-			r.state.Phase = WorkflowPhaseCancelled
-			r.state.CompletedReason = "cancelled"
-			r.cancelAudit(ctx, "workflow cancelled")
-			return canceledErr
+	} else {
+		if applyErr := r.applyPlan(ctx, ApplyAuditPlanInput{
+			ReviewID: r.in.ReviewID,
+			AuditID:  r.in.AuditID,
+			Gate:     gate,
+			Plan:     AuditPlan{Summary: "codex-only review"},
+		}); applyErr != nil {
+			return r.abortPass(ctx, applyErr)
 		}
 	}
 
-	if err := r.finalizePass(ctx, ""); err != nil {
-		r.closing = true
-		if temporal.IsCanceledError(ctx.Err()) {
-			r.state.Phase = WorkflowPhaseCancelled
-			r.state.CompletedReason = "cancelled"
-			r.cancelAudit(ctx, "workflow cancelled")
-			return ctx.Err()
+	for !plannerDone || !codexDone || pendingSpecialists > 0 {
+		sel.Select(ctx)
+		if canceledErr != nil {
+			return r.abortPass(ctx, canceledErr)
 		}
-		if awaitErr := workflow.Await(ctx, func() bool {
-			return workflow.AllHandlersFinished(ctx) && r.inFlight == 0
-		}); awaitErr != nil && temporal.IsCanceledError(ctx.Err()) {
-			r.state.Phase = WorkflowPhaseCancelled
-			r.state.CompletedReason = "cancelled"
-			r.cancelAudit(ctx, "workflow cancelled")
-			return ctx.Err()
+		if !plannerDone || planApplied {
+			continue
 		}
+		planApplied = true
+		var plan AuditPlan
+		if plannerRaw != nil {
+			validated, valErr := ValidateAuditPlan(plannerRaw, &gate)
+			if valErr != nil {
+				logger.Warn("planner output invalid; using deterministic fallback plan", "audit_id", r.in.AuditID, "error", valErr)
+				plannerErr = valErr.Error()
+				plan = BuildDeterministicFallbackPlan(&gate, valErr.Error())
+			} else {
+				plan = validated
+			}
+		} else {
+			plan = BuildDeterministicFallbackPlan(&gate, plannerErr)
+		}
+		if applyErr := r.applyPlan(ctx, ApplyAuditPlanInput{
+			ReviewID:         r.in.ReviewID,
+			AuditID:          r.in.AuditID,
+			Gate:             gate,
+			Plan:             plan,
+			PlannerSessionID: plannerSessionID,
+			PlannerError:     plannerErr,
+		}); applyErr != nil {
+			return r.abortPass(ctx, applyErr)
+		}
+		for i := range plan.Selected {
+			spec := SpecialistNodeSpec(&plan.Selected[i])
+			nk := spec.NodeKey
+			fut := r.runReviewerActivity(ctx, spec)
+			pendingSpecialists++
+			sel.AddFuture(fut, func(f workflow.Future) {
+				pendingSpecialists--
+				if err := r.recordReviewerFuture(ctx, nk, f); err != nil {
+					canceledErr = err
+				}
+			})
+		}
+	}
+	return nil
+}
+
+func (r *auditWorkflowRunner) runInitialPass(ctx workflow.Context) error {
+	gateCtx := workflow.WithActivityOptions(ctx, r.controlActivityOptions(DefaultGateScheduleTimeout))
+	var gate AuditGateResult
+	if err := workflow.ExecuteActivity(gateCtx, ActivityPlanAuditGate, PlanAuditGateInput{
+		ReviewID:     r.in.ReviewID,
+		AuditID:      r.in.AuditID,
+		Revision:     r.in.Revision,
+		Mode:         cmp.Or(r.in.Mode, AuditModeFull),
+		BaseRevision: r.in.BaseRevision,
+	}).Get(gateCtx, &gate); err != nil {
+		return r.abortPass(ctx, err)
+	}
+
+	var err error
+	if gate.TinyDiff {
+		err = r.runTinyDiffPass(ctx, gate)
+	} else {
+		err = r.runStandardGraphPass(ctx, gate)
+	}
+	if err != nil {
 		return err
+	}
+
+	if err := r.runAnchorAndSynthesis(ctx); err != nil {
+		return r.abortPass(ctx, err)
+	}
+
+	if err := r.finalizePass(ctx, ""); err != nil {
+		return r.abortPass(ctx, err)
 	}
 	return nil
 }
 
 func (r *auditWorkflowRunner) handleFollowup(uCtx workflow.Context, req FollowupRequest) error {
 	logger := workflow.GetLogger(uCtx)
-	reviewer := Reviewer(strings.TrimSpace(string(req.Reviewer)))
+	nodeKey := r.resolveExistingNodeKey(req.NodeKey, req.Reviewer)
+	spec := r.nodeSpecs[nodeKey]
+	reviewer := NodeQueueReviewer(nodeKey, cmp.Or(spec.Reviewer, req.Reviewer))
 	r.inFlight++
 	r.state.PendingFollowups = r.inFlight
 	r.notifyLoop()
@@ -364,20 +766,24 @@ func (r *auditWorkflowRunner) handleFollowup(uCtx workflow.Context, req Followup
 	actCtx := workflow.WithActivityOptions(uCtx, r.followupActivityOptions(reviewer))
 	var res FollowupTaskResult
 	err := workflow.ExecuteActivity(actCtx, ActivityRunReviewerFollowup, FollowupTaskInput{
-		AuditID:   r.in.AuditID,
-		ReviewID:  r.in.ReviewID,
-		Revision:  r.in.Revision,
-		FindingID: req.FindingID,
-		Reviewer:  reviewer,
-		Author:    req.Author,
-		MessageID: req.MessageID,
-		SessionID: cmp.Or(r.state.Sessions[reviewer], req.SessionID),
+		AuditID:         r.in.AuditID,
+		ReviewID:        r.in.ReviewID,
+		Revision:        r.in.Revision,
+		FindingID:       req.FindingID,
+		Reviewer:        reviewer,
+		NodeKey:         nodeKey,
+		Lens:            cmp.Or(spec.Lens, LensSlugForNodeKey(nodeKey)),
+		Model:           cmp.Or(req.Model, spec.Model),
+		ReasoningEffort: cmp.Or(req.ReasoningEffort, spec.ReasoningEffort),
+		Author:          req.Author,
+		MessageID:       req.MessageID,
+		SessionID:       cmp.Or(r.state.NodeSessions[nodeKey], req.SessionID),
 	}).Get(actCtx, &res)
 	if err != nil {
 		if temporal.IsCanceledError(uCtx.Err()) {
 			return uCtx.Err()
 		}
-		logger.Warn("followup activity failed", "reviewer", reviewer, "finding_id", req.FindingID, "error", err)
+		logger.Warn("followup activity failed", "node_key", nodeKey, "finding_id", req.FindingID, "error", err)
 		switch req.Author {
 		case FollowupAuthorMainAgent:
 			if finErr := r.finalizePass(uCtx, err.Error()); finErr != nil {
@@ -385,22 +791,22 @@ func (r *auditWorkflowRunner) handleFollowup(uCtx workflow.Context, req Followup
 				return finErr
 			}
 		case FollowupAuthorHuman:
-			r.failHumanFollowup(uCtx, req, reviewer, err.Error())
+			r.failHumanFollowup(uCtx, req, nodeKey, reviewer, err.Error())
 		}
 		return err
 	}
-	if res.SessionID != "" {
-		r.state.Sessions[reviewer] = res.SessionID
-	}
+	r.setNodeSession(nodeKey, res.SessionID)
 	return nil
 }
 
 func (r *auditWorkflowRunner) handleRetry(uCtx workflow.Context, req RetryReviewerRequest) error {
 	logger := workflow.GetLogger(uCtx)
-	reviewer := Reviewer(strings.TrimSpace(string(req.Reviewer)))
+	nodeKey := r.resolveExistingNodeKey(req.NodeKey, req.Reviewer)
 	r.inFlight++
+	r.activeRetries++
 	r.state.PendingFollowups = r.inFlight
-	r.state.ReviewerStatus[reviewer] = ReviewerStatusRunning
+	delete(r.failedErrors, nodeKey)
+	r.setNodeStatus(nodeKey, ReviewerStatusRunning)
 	r.notifyLoop()
 	defer func() {
 		r.inFlight--
@@ -408,34 +814,65 @@ func (r *auditWorkflowRunner) handleRetry(uCtx workflow.Context, req RetryReview
 		r.notifyLoop()
 	}()
 
-	actCtx := workflow.WithActivityOptions(uCtx, r.reviewerActivityOptions(reviewer))
-	var res ReviewerTaskResult
-	err := workflow.ExecuteActivity(actCtx, ActivityRunReviewer, ReviewerTaskInput{
-		AuditID:        r.in.AuditID,
-		ReviewID:       r.in.ReviewID,
-		Revision:       r.in.Revision,
-		Mode:           cmp.Or(r.in.Mode, AuditModeFull),
-		BaseRevision:   r.in.BaseRevision,
-		Reviewer:       reviewer,
-		PriorSessionID: r.state.Sessions[reviewer],
-	}).Get(actCtx, &res)
-	if err != nil {
-		if temporal.IsCanceledError(uCtx.Err()) {
-			return uCtx.Err()
-		}
-		logger.Warn("retry reviewer activity failed", "reviewer", reviewer, "error", err)
-		r.state.ReviewerStatus[reviewer] = ReviewerStatusFailed
-		r.failedErrors[reviewer] = err.Error()
+	var err error
+	if nodeKey == NodeKeySynthesizer {
+		r.needsResynth = true
 	} else {
-		if res.SessionID != "" {
-			r.state.Sessions[reviewer] = res.SessionID
+		spec, ok := r.nodeSpecs[nodeKey]
+		if !ok {
+			reviewer := NodeQueueReviewer(nodeKey, req.Reviewer)
+			spec = NodeSpec{NodeKey: nodeKey, Reviewer: reviewer}
 		}
-		r.state.ReviewerStatus[reviewer] = ReviewerStatusCompleted
-		delete(r.failedErrors, reviewer)
+		var res ReviewerTaskResult
+		err = r.runReviewerActivity(uCtx, spec).Get(uCtx, &res)
+		if err != nil {
+			if temporal.IsCanceledError(uCtx.Err()) {
+				r.activeRetries--
+				return uCtx.Err()
+			}
+			logger.Warn("retry reviewer node activity failed", "node_key", nodeKey, "error", err)
+			r.setNodeStatus(nodeKey, ReviewerStatusFailed)
+			r.failedErrors[nodeKey] = err.Error()
+		} else {
+			r.setNodeSession(nodeKey, res.SessionID)
+			r.setNodeStatus(nodeKey, ReviewerStatusCompleted)
+			r.needsResynth = true
+		}
+	}
+
+	r.activeRetries--
+	if r.activeRetries > 0 || r.resynthRunning {
+		return err
+	}
+	r.resynthRunning = true
+	defer func() { r.resynthRunning = false }()
+	for {
+		if r.needsResynth {
+			r.needsResynth = false
+			if synthErr := r.runAnchorAndSynthesis(uCtx); synthErr != nil {
+				if temporal.IsCanceledError(uCtx.Err()) {
+					return uCtx.Err()
+				}
+				logger.Warn("anchor/synthesis after retry failed", "audit_id", r.in.AuditID, "node_key", nodeKey, "error", synthErr)
+				if nodeKey == NodeKeySynthesizer {
+					err = synthErr
+				}
+			}
+		}
+		if r.activeRetries > 0 {
+			if awaitErr := workflow.Await(uCtx, func() bool { return r.activeRetries == 0 }); awaitErr != nil {
+				return awaitErr
+			}
+			continue
+		}
+		if r.needsResynth {
+			continue
+		}
+		break
 	}
 	if !temporal.IsCanceledError(uCtx.Err()) {
 		if finErr := r.finalizePass(uCtx, ""); finErr != nil {
-			logger.Error("finalize audit after reviewer retry failed", "audit_id", r.in.AuditID, "reviewer", reviewer, "error", finErr)
+			logger.Error("finalize audit after retry failed", "audit_id", r.in.AuditID, "node_key", nodeKey, "error", finErr)
 			return finErr
 		}
 	}
@@ -468,11 +905,17 @@ func (r *auditWorkflowRunner) runInteractiveLoop(ctx workflow.Context) (AuditWor
 					r.done = true
 					break
 				}
+				nextSpecs := make([]NodeSpec, 0, len(r.nodeOrder))
+				for _, nk := range r.nodeOrder {
+					nextSpecs = append(nextSpecs, r.nodeSpecs[nk])
+				}
 				nextIn := r.in
 				nextIn.Continued = true
-				nextIn.PriorSessions = maps.Clone(r.state.Sessions)
-				nextIn.ReviewerStatus = maps.Clone(r.state.ReviewerStatus)
-				nextIn.FailedErrors = maps.Clone(r.failedErrors)
+				nextIn.PriorSessions = nil
+				nextIn.NodeSpecs = nextSpecs
+				nextIn.NodeSessions = maps.Clone(r.state.NodeSessions)
+				nextIn.NodeStatus = maps.Clone(r.state.NodeStatus)
+				nextIn.NodeFailedErrors = maps.Clone(r.failedErrors)
 				return r.state, workflow.NewContinueAsNewError(ctx, ReviewAuditWorkflow, nextIn)
 			}
 		}

@@ -548,12 +548,15 @@ impl From<pb::ReviewAudit> for ReviewAudit {
     }
 }
 
-/// Single reviewer (`agy` or `codex`) run status inside an audit.
+/// Single reviewer or Review Graph node run status inside an audit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewAuditRun {
     pub id: i64,
     pub audit_id: String,
     pub reviewer: String,
+    pub node_key: String,
+    pub node_kind: String,
+    pub label: String,
     pub status: pb::AuditRunStatus,
     pub stage_message: String,
     pub session_id: String,
@@ -571,6 +574,9 @@ impl From<pb::ReviewAuditRun> for ReviewAuditRun {
             id: r.id,
             audit_id: r.audit_id,
             reviewer: r.reviewer,
+            node_key: r.node_key,
+            node_kind: r.node_kind,
+            label: r.label,
             status: proto_enum(r.status),
             stage_message: r.stage_message,
             session_id: r.session_id,
@@ -1320,11 +1326,12 @@ impl GrpcClient {
         })
     }
 
-    /// Retries a single failed reviewer run (`agy` or `codex`) inside an audit.
+    /// Retries a single failed reviewer or Review Graph node run inside an audit.
     pub fn retry_review_audit_run(
         &self,
         review_id: String,
         audit_id: String,
+        node_key: String,
         reviewer: String,
     ) -> super::client::RpcCall<ReviewAuditDetail> {
         self.spawn_unary(move |conn| async move {
@@ -1334,6 +1341,7 @@ impl GrpcClient {
                     review_id,
                     audit_id,
                     reviewer,
+                    node_key,
                 }))
                 .await?
                 .into_inner();

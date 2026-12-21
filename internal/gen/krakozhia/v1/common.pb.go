@@ -520,6 +520,7 @@ const (
 	AuditRunStatus_AUDIT_RUN_STATUS_COMPLETED   AuditRunStatus = 3
 	AuditRunStatus_AUDIT_RUN_STATUS_FAILED      AuditRunStatus = 4
 	AuditRunStatus_AUDIT_RUN_STATUS_CANCELLED   AuditRunStatus = 5
+	AuditRunStatus_AUDIT_RUN_STATUS_SKIPPED     AuditRunStatus = 6
 )
 
 // Enum value maps for AuditRunStatus.
@@ -531,6 +532,7 @@ var (
 		3: "AUDIT_RUN_STATUS_COMPLETED",
 		4: "AUDIT_RUN_STATUS_FAILED",
 		5: "AUDIT_RUN_STATUS_CANCELLED",
+		6: "AUDIT_RUN_STATUS_SKIPPED",
 	}
 	AuditRunStatus_value = map[string]int32{
 		"AUDIT_RUN_STATUS_UNSPECIFIED": 0,
@@ -539,6 +541,7 @@ var (
 		"AUDIT_RUN_STATUS_COMPLETED":   3,
 		"AUDIT_RUN_STATUS_FAILED":      4,
 		"AUDIT_RUN_STATUS_CANCELLED":   5,
+		"AUDIT_RUN_STATUS_SKIPPED":     6,
 	}
 )
 
@@ -5054,14 +5057,15 @@ const file_krakozhia_v1_common_proto_rawDesc = "" +
 	"\x1bAUDIT_STATUS_FIXES_APPROVED\x10\x06\x12\x1a\n" +
 	"\x16AUDIT_STATUS_COMPLETED\x10\a\x12\x17\n" +
 	"\x13AUDIT_STATUS_FAILED\x10\b\x12\x1a\n" +
-	"\x16AUDIT_STATUS_CANCELLED\x10\t*\xca\x01\n" +
+	"\x16AUDIT_STATUS_CANCELLED\x10\t*\xe8\x01\n" +
 	"\x0eAuditRunStatus\x12 \n" +
 	"\x1cAUDIT_RUN_STATUS_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17AUDIT_RUN_STATUS_QUEUED\x10\x01\x12\x1c\n" +
 	"\x18AUDIT_RUN_STATUS_RUNNING\x10\x02\x12\x1e\n" +
 	"\x1aAUDIT_RUN_STATUS_COMPLETED\x10\x03\x12\x1b\n" +
 	"\x17AUDIT_RUN_STATUS_FAILED\x10\x04\x12\x1e\n" +
-	"\x1aAUDIT_RUN_STATUS_CANCELLED\x10\x05*\xa4\x01\n" +
+	"\x1aAUDIT_RUN_STATUS_CANCELLED\x10\x05\x12\x1c\n" +
+	"\x18AUDIT_RUN_STATUS_SKIPPED\x10\x06*\xa4\x01\n" +
 	"\x0fFindingSeverity\x12 \n" +
 	"\x1cFINDING_SEVERITY_UNSPECIFIED\x10\x00\x12\x1d\n" +
 	"\x19FINDING_SEVERITY_CRITICAL\x10\x01\x12\x19\n" +

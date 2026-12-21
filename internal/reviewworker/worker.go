@@ -4,6 +4,8 @@ package reviewworker
 import (
 	"cmp"
 	"context"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +27,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
+	"github.com/rustatian/krakozhia/internal/safefs"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/workerskills"
@@ -51,13 +54,40 @@ const (
 
 // WorkflowCallbacks persists workflow-level audit lifecycle transitions for ReviewAuditWorkflow.
 type WorkflowCallbacks interface {
+	PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateInput) (reviewwf.AuditGateResult, error)
+	ApplyAuditPlan(ctx context.Context, in reviewwf.ApplyAuditPlanInput) error
+	ValidateAuditAnchors(ctx context.Context, in reviewwf.ValidateAnchorsInput) (reviewwf.AnchorValidationResult, error)
+	ApplyAuditSynthesis(ctx context.Context, in reviewwf.ApplyAuditSynthesisInput) error
+	SkipAuditSynthesizer(ctx context.Context, in reviewwf.SkipSynthesizerInput) error
 	FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error)
 	CancelAudit(ctx context.Context, reviewID, auditID, reason string) error
 	RecordFailedFollowup(ctx context.Context, in *store.RecordReviewFindingReplyInput) error
 }
 
+var errServerWorkflowWorkerRequired = fmt.Errorf("%w: review graph workflow activities must run inside krakozhia server (KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true); run standalone workers with --workflow-worker=false", store.ErrInvalidInput)
+
 type apiWorkflowCallbacks struct {
 	client *apiclient.Client
+}
+
+func (apiWorkflowCallbacks) PlanAuditGate(context.Context, reviewwf.PlanAuditGateInput) (reviewwf.AuditGateResult, error) {
+	return reviewwf.AuditGateResult{}, errServerWorkflowWorkerRequired
+}
+
+func (apiWorkflowCallbacks) ApplyAuditPlan(context.Context, reviewwf.ApplyAuditPlanInput) error {
+	return errServerWorkflowWorkerRequired
+}
+
+func (apiWorkflowCallbacks) ValidateAuditAnchors(context.Context, reviewwf.ValidateAnchorsInput) (reviewwf.AnchorValidationResult, error) {
+	return reviewwf.AnchorValidationResult{}, errServerWorkflowWorkerRequired
+}
+
+func (apiWorkflowCallbacks) ApplyAuditSynthesis(context.Context, reviewwf.ApplyAuditSynthesisInput) error {
+	return errServerWorkflowWorkerRequired
+}
+
+func (apiWorkflowCallbacks) SkipAuditSynthesizer(context.Context, reviewwf.SkipSynthesizerInput) error {
+	return errServerWorkflowWorkerRequired
 }
 
 func (c apiWorkflowCallbacks) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
@@ -123,7 +153,7 @@ func validateConfig(cfg *Config) (map[string]string, error) {
 		return nil, errors.New("temporal-address is required")
 	}
 	if !cfg.DisableWorkflowWorker {
-		cfg.WorkflowTaskQueue = cmp.Or(strings.TrimSpace(cfg.WorkflowTaskQueue), reviewwf.DefaultWorkflowTaskQueue)
+		return nil, errServerWorkflowWorkerRequired
 	}
 	if cfg.WorkRoot != "" {
 		absRoot, err := filepath.Abs(cfg.WorkRoot)
@@ -199,6 +229,11 @@ func newWorkflowWorker(
 		OnFatalError:                onFatalError,
 	})
 	wfWorker.RegisterWorkflow(reviewwf.ReviewAuditWorkflow)
+	wfWorker.RegisterActivityWithOptions(acts.PlanAuditGate, activity.RegisterOptions{Name: reviewwf.ActivityPlanAuditGate})
+	wfWorker.RegisterActivityWithOptions(acts.ApplyAuditPlan, activity.RegisterOptions{Name: reviewwf.ActivityApplyAuditPlan})
+	wfWorker.RegisterActivityWithOptions(acts.ValidateAuditAnchors, activity.RegisterOptions{Name: reviewwf.ActivityValidateAnchors})
+	wfWorker.RegisterActivityWithOptions(acts.ApplyAuditSynthesis, activity.RegisterOptions{Name: reviewwf.ActivityApplyAuditSynthesis})
+	wfWorker.RegisterActivityWithOptions(acts.SkipAuditSynthesizer, activity.RegisterOptions{Name: reviewwf.ActivitySkipSynthesizer})
 	wfWorker.RegisterActivityWithOptions(acts.FinalizeAudit, activity.RegisterOptions{Name: reviewwf.ActivityFinalizeAudit})
 	wfWorker.RegisterActivityWithOptions(acts.CancelAudit, activity.RegisterOptions{Name: reviewwf.ActivityCancelAudit})
 	wfWorker.RegisterActivityWithOptions(acts.FailFollowup, activity.RegisterOptions{Name: reviewwf.ActivityFailFollowup})
@@ -334,6 +369,10 @@ func Run(ctx context.Context, apiClient *apiclient.Client, cfg *Config) error {
 		})
 		rw.RegisterActivityWithOptions(acts.RunReviewer, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewer})
 		rw.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
+		if reviewer == store.ReviewerAgy {
+			rw.RegisterActivityWithOptions(acts.PlanAudit, activity.RegisterOptions{Name: reviewwf.ActivityPlanAudit})
+			rw.RegisterActivityWithOptions(acts.SynthesizeAudit, activity.RegisterOptions{Name: reviewwf.ActivitySynthesizeAudit})
+		}
 		workers = append(workers, rw)
 	}
 
@@ -394,6 +433,7 @@ type reviewWorkerActivities struct {
 
 func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.ReviewerTaskInput) (reviewwf.ReviewerTaskResult, error) {
 	reviewer := string(in.Reviewer)
+	nodeKey := cmp.Or(strings.TrimSpace(in.NodeKey), reviewer)
 	bin, ok := a.resolvedBins[reviewer]
 	if !ok {
 		return reviewwf.ReviewerTaskResult{}, temporal.NewNonRetryableApplicationError(
@@ -404,29 +444,55 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	}
 
 	resumeSession := loadHeartbeatSession(ctx, in.PriorSessionID)
-	hb := startActivityHeartbeater(ctx, a.client, in.ReviewID, in.AuditID, reviewer, resumeSession, "Fetching review snapshot")
+	hb := startActivityHeartbeater(ctx, a.client, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, "Fetching review snapshot")
 	defer hb.Close()
 	hb.PushStatus(ctx, resumeSession, "Fetching review snapshot")
 
-	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, reviewer, in.ReviewID, in.Revision, string(in.Mode), in.BaseRevision)
+	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, workspaceRequest{
+		auditID:      in.AuditID,
+		reviewer:     reviewer,
+		nodeKey:      nodeKey,
+		lens:         cmp.Or(strings.TrimSpace(in.Lens), reviewwf.LensSlugForNodeKey(nodeKey)),
+		filterSkills: strings.TrimSpace(in.Lens) != "" && nodeKey != reviewwf.NodeKeyCodexFull && nodeKey != reviewwf.NodeKeyAgyGeneral && nodeKey != reviewwf.NodeKeyPlanner && nodeKey != reviewwf.NodeKeySynthesizer,
+		skillNames:   in.AssignedSkills,
+		reviewID:     in.ReviewID,
+		revision:     in.Revision,
+		mode:         string(in.Mode),
+		baseRevision: in.BaseRevision,
+	})
 	if err != nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, resumeSession, err, reviewerErrorHints{})
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, err, reviewerErrorHints{})
 	}
 	defer func() { _ = ws.Close() }()
 
 	schemaPath := filepath.Join(ws.jobDir, "audit_schema.json")
 	if err := os.WriteFile(schemaPath, []byte(reviewAuditOutputSchemaJSON), 0o600); err != nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, resumeSession, err, reviewerErrorHints{})
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, err, reviewerErrorHints{})
 	}
 	outFile := filepath.Join(ws.jobDir, "audit_output.json")
 
-	prompt := buildReviewerAuditPrompt(reviewer, &detail, string(in.Mode), in.BaseRevision, ws)
-	hb.Update(ctx, resumeSession, "Running "+reviewer)
+	codexProfile := strings.TrimSpace(in.CodexProfile)
+	if resumeSession == "" {
+		prof, profErr := resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, codexProfile)
+		if profErr != nil {
+			return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, profErr, reviewerErrorHints{})
+		}
+		codexProfile = prof
+	}
+
+	var prompt string
+	if strings.TrimSpace(in.Lens) != "" && normalizeAgentKind(reviewer, bin) != store.ReviewerCodex {
+		prompt = buildSpecialistAuditPrompt(in, &detail, ws)
+	} else {
+		prompt = buildReviewerAuditPrompt(reviewer, &detail, string(in.Mode), in.BaseRevision, ws)
+	}
+	hb.Update(ctx, resumeSession, "Running "+nodeKey)
 	{
 		snapCtx, snapCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
 		_, snapErr := a.client.UpdateReviewAuditRunStatus(snapCtx, in.ReviewID, in.AuditID, reviewer, &api.UpdateReviewAuditRunRequest{
+			NodeKey:         nodeKey,
 			Status:          store.AuditRunStatusRunning,
-			StageMessage:    "Running " + reviewer,
+			StageMessage:    "Running " + nodeKey,
 			SessionID:       resumeSession,
 			PromptMD:        prompt,
 			InjectedContext: ws.injectedContext,
@@ -436,16 +502,19 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 			slog.Warn("failed to record Pass 1 audit prompt snapshot",
 				"review_id", in.ReviewID,
 				"audit_id", in.AuditID,
-				"reviewer", reviewer,
+				"node_key", nodeKey,
 				"error", snapErr,
 			)
-			return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, resumeSession, snapErr, reviewerErrorHints{})
+			return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, snapErr, reviewerErrorHints{})
 		}
 	}
 	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
 		Reviewer:        reviewer,
 		Binary:          bin,
 		AgyMode:         a.cfg.AgyMode,
+		Model:           in.Model,
+		EnableSubagents: in.EnableSubagents,
+		CodexProfile:    codexProfile,
 		Prompt:          prompt,
 		WorkDir:         ws.workDir,
 		RefDir:          ws.refDir,
@@ -469,17 +538,24 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		if isWorkerStopping(ctx) {
 			return reviewwf.ReviewerTaskResult{}, worker.ErrWorkerShutdown
 		}
+		freshProfile, profErr := resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, codexProfile)
+		if profErr != nil {
+			return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, "", profErr, reviewerErrorHints{})
+		}
 		cliRes, runErr = runReviewerCLI(ctx, &reviewerRunOptions{
-			Reviewer:   reviewer,
-			Binary:     bin,
-			AgyMode:    a.cfg.AgyMode,
-			Prompt:     prompt,
-			WorkDir:    ws.workDir,
-			RefDir:     ws.refDir,
-			RepoMapDir: ws.repoMapDir,
-			SkillDirs:  ws.skillDirs,
-			SchemaPath: schemaPath,
-			OutFile:    outFile,
+			Reviewer:        reviewer,
+			Binary:          bin,
+			AgyMode:         a.cfg.AgyMode,
+			Model:           in.Model,
+			EnableSubagents: in.EnableSubagents,
+			CodexProfile:    freshProfile,
+			Prompt:          prompt,
+			WorkDir:         ws.workDir,
+			RefDir:          ws.refDir,
+			RepoMapDir:      ws.repoMapDir,
+			SkillDirs:       ws.skillDirs,
+			SchemaPath:      schemaPath,
+			OutFile:         outFile,
 		}, func(sessionID, stage string) {
 			hb.Update(ctx, sessionID, stage)
 		})
@@ -492,7 +568,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		}
 		hints := classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText)
 		errText := secrets.FormatRedactedError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText), secrets.DefaultErrorExcerptRunes)
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, errors.New(errText), hints)
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, sessionID, errors.New(errText), hints)
 	}
 
 	redactedOutputErr := func(err error) error {
@@ -500,29 +576,254 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	}
 	payload, err := decodeStructuredJSON[reviewerAuditPayload](cliRes.FinalText)
 	if err != nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, redactedOutputErr(err), reviewerErrorHints{})
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, sessionID, redactedOutputErr(err), reviewerErrorHints{})
 	}
 	if strings.TrimSpace(payload.SummaryMD) == "" && payload.Findings == nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, redactedOutputErr(errors.New("reviewer returned incomplete audit payload")), reviewerErrorHints{})
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, sessionID, redactedOutputErr(errors.New("reviewer returned incomplete audit payload")), reviewerErrorHints{})
 	}
 
 	hb.Update(ctx, sessionID, "Uploading findings")
 	if _, err := a.client.CompleteReviewAuditRun(ctx, in.ReviewID, in.AuditID, reviewer, &api.CompleteReviewAuditRunRequest{
+		NodeKey:   nodeKey,
 		SessionID: sessionID,
 		SummaryMD: cmp.Or(strings.TrimSpace(payload.SummaryMD), "Review completed."),
 		Findings:  payload.Findings,
 	}); err != nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, err, reviewerErrorHints{})
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, sessionID, err, reviewerErrorHints{})
 	}
 
 	return reviewwf.ReviewerTaskResult{
 		Reviewer:  in.Reviewer,
+		NodeKey:   nodeKey,
 		SessionID: sessionID,
 	}, nil
 }
 
+func (a *reviewWorkerActivities) PlanAudit(ctx context.Context, in reviewwf.PlanAuditTaskInput) (reviewwf.PlanAuditTaskResult, error) {
+	bin, ok := a.resolvedBins[store.ReviewerAgy]
+	if !ok {
+		return reviewwf.PlanAuditTaskResult{}, temporal.NewNonRetryableApplicationError(
+			"agy reviewer is not configured on this worker",
+			reviewwf.ErrTypeInvalidInput,
+			nil,
+		)
+	}
+	model := cmp.Or(strings.TrimSpace(in.Model), reviewwf.ModelGeminiNeonHigh)
+	hb := startActivityHeartbeater(ctx, a.client, in.ReviewID, in.AuditID, store.ReviewerAgy, reviewwf.NodeKeyPlanner, "", "Planning specialist graph")
+	defer hb.Close()
+	hb.PushStatus(ctx, "", "Planning specialist graph")
+
+	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, workspaceRequest{
+		auditID:      in.AuditID,
+		reviewer:     store.ReviewerAgy,
+		nodeKey:      reviewwf.NodeKeyPlanner,
+		reviewID:     in.ReviewID,
+		revision:     in.Revision,
+		mode:         string(in.Mode),
+		baseRevision: in.BaseRevision,
+	})
+	if err != nil {
+		return reviewwf.PlanAuditTaskResult{}, classifyAPIError(ctx, err)
+	}
+	defer func() { _ = ws.Close() }()
+
+	schemaPath := filepath.Join(ws.jobDir, "planner_schema.json")
+	if err := os.WriteFile(schemaPath, []byte(plannerOutputSchemaJSON), 0o600); err != nil {
+		return reviewwf.PlanAuditTaskResult{}, err
+	}
+	outFile := filepath.Join(ws.jobDir, "planner_output.json")
+	prompt := buildPlannerPrompt(in, &detail, ws)
+
+	promptCtx, promptCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
+	_, promptErr := a.client.RecordReviewAuditPrompt(promptCtx, &store.RecordReviewAuditPromptInput{
+		ReviewID:        in.ReviewID,
+		AuditID:         in.AuditID,
+		NodeKey:         reviewwf.NodeKeyPlanner,
+		Phase:           store.ReviewAuditPromptPhasePlanner,
+		PromptMD:        prompt,
+		InjectedContext: ws.injectedContext,
+	})
+	promptCancel()
+	if promptErr != nil {
+		return reviewwf.PlanAuditTaskResult{}, classifyAPIError(ctx, promptErr)
+	}
+
+	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
+		Reviewer:   store.ReviewerAgy,
+		Binary:     bin,
+		AgyMode:    a.cfg.AgyMode,
+		Model:      model,
+		Prompt:     prompt,
+		WorkDir:    ws.workDir,
+		RefDir:     ws.refDir,
+		RepoMapDir: ws.repoMapDir,
+		SkillDirs:  ws.skillDirs,
+		SchemaPath: schemaPath,
+		OutFile:    outFile,
+	}, func(sessionID, stage string) {
+		hb.Update(ctx, sessionID, stage)
+	})
+	if runErr != nil {
+		if ctx.Err() != nil {
+			return reviewwf.PlanAuditTaskResult{}, context.Cause(ctx)
+		}
+		hints := classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText)
+		errText := secrets.FormatRedactedError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText), secrets.DefaultErrorExcerptRunes)
+		return reviewwf.PlanAuditTaskResult{}, wrapCLIFailureError(errText, nil, hints)
+	}
+	plan, err := decodeStructuredJSON[reviewwf.AuditPlan](cliRes.FinalText)
+	if err != nil {
+		return reviewwf.PlanAuditTaskResult{}, errors.New(secrets.FormatRedactedError(err, cmp.Or(cliRes.FinalText, cliRes.Stderr), secrets.DefaultErrorExcerptRunes))
+	}
+	return reviewwf.PlanAuditTaskResult{
+		SessionID: cliRes.SessionID,
+		Plan:      plan,
+	}, nil
+}
+
+type rawFindingForSynthesis struct {
+	ID             int64  `json:"id"`
+	NodeKey        string `json:"node_key"`
+	Reviewer       string `json:"reviewer"`
+	Severity       string `json:"severity"`
+	Likelihood     string `json:"likelihood"`
+	Category       string `json:"category"`
+	FilePath       string `json:"file_path,omitempty"`
+	Side           string `json:"side,omitempty"`
+	StartLine      int    `json:"start_line,omitzero"`
+	EndLine        int    `json:"end_line,omitzero"`
+	CodeSnippet    string `json:"code_snippet,omitempty"`
+	Title          string `json:"title"`
+	BodyMD         string `json:"body_md"`
+	TriggerMD      string `json:"trigger_md,omitempty"`
+	AnchorVerified *bool  `json:"anchor_verified,omitempty"`
+}
+
+func (a *reviewWorkerActivities) SynthesizeAudit(ctx context.Context, in reviewwf.SynthesizeAuditTaskInput) (reviewwf.SynthesizeAuditResult, error) {
+	bin, ok := a.resolvedBins[store.ReviewerAgy]
+	if !ok {
+		return reviewwf.SynthesizeAuditResult{}, temporal.NewNonRetryableApplicationError(
+			"agy reviewer is not configured on this worker",
+			reviewwf.ErrTypeInvalidInput,
+			nil,
+		)
+	}
+	model := cmp.Or(strings.TrimSpace(in.Model), reviewwf.ModelGeminiHeliumMedium)
+	hb := startActivityHeartbeater(ctx, a.client, in.ReviewID, in.AuditID, store.ReviewerAgy, reviewwf.NodeKeySynthesizer, "", "Synthesizing raw findings")
+	defer hb.Close()
+	hb.PushStatus(ctx, "", "Synthesizing raw findings")
+
+	auditDetail, err := a.client.GetReviewAudit(ctx, in.ReviewID, in.AuditID)
+	if err != nil {
+		return reviewwf.SynthesizeAuditResult{}, classifyAPIError(ctx, err)
+	}
+	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, workspaceRequest{
+		auditID:      in.AuditID,
+		reviewer:     store.ReviewerAgy,
+		nodeKey:      reviewwf.NodeKeySynthesizer,
+		reviewID:     in.ReviewID,
+		revision:     in.Revision,
+		mode:         string(in.Mode),
+		baseRevision: in.BaseRevision,
+	})
+	if err != nil {
+		return reviewwf.SynthesizeAuditResult{}, classifyAPIError(ctx, err)
+	}
+	defer func() { _ = ws.Close() }()
+
+	rawFindings := make([]rawFindingForSynthesis, 0, len(auditDetail.Findings))
+	for i := range auditDetail.Findings {
+		f := &auditDetail.Findings[i]
+		rawFindings = append(rawFindings, rawFindingForSynthesis{
+			ID:             f.ID,
+			NodeKey:        cmp.Or(f.NodeKey, f.Reviewer),
+			Reviewer:       f.Reviewer,
+			Severity:       f.Severity,
+			Likelihood:     f.Likelihood,
+			Category:       f.Category,
+			FilePath:       f.FilePath,
+			Side:           f.Side,
+			StartLine:      f.StartLine,
+			EndLine:        f.EndLine,
+			CodeSnippet:    f.CodeSnippet,
+			Title:          f.Title,
+			BodyMD:         f.BodyMD,
+			TriggerMD:      f.TriggerMD,
+			AnchorVerified: f.AnchorVerified,
+		})
+	}
+	rawJSON, err := json.Marshal(rawFindings, jsontext.WithIndent("  "))
+	if err != nil {
+		return reviewwf.SynthesizeAuditResult{}, err
+	}
+	rawPath := filepath.Join(ws.jobDir, "RAW_FINDINGS.json")
+	if err := os.WriteFile(rawPath, rawJSON, 0o600); err != nil {
+		return reviewwf.SynthesizeAuditResult{}, err
+	}
+
+	schemaPath := filepath.Join(ws.jobDir, "synthesizer_schema.json")
+	if err := os.WriteFile(schemaPath, []byte(synthesizerOutputSchemaJSON), 0o600); err != nil {
+		return reviewwf.SynthesizeAuditResult{}, err
+	}
+	outFile := filepath.Join(ws.jobDir, "synthesizer_output.json")
+	prompt := buildSynthesizerPrompt(&detail, string(in.Mode), in.BaseRevision, ws, rawPath, len(rawFindings))
+
+	promptCtx, promptCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
+	_, promptErr := a.client.RecordReviewAuditPrompt(promptCtx, &store.RecordReviewAuditPromptInput{
+		ReviewID:        in.ReviewID,
+		AuditID:         in.AuditID,
+		NodeKey:         reviewwf.NodeKeySynthesizer,
+		Phase:           store.ReviewAuditPromptPhaseSynthesizer,
+		PromptMD:        prompt,
+		InjectedContext: ws.injectedContext,
+	})
+	promptCancel()
+	if promptErr != nil {
+		return reviewwf.SynthesizeAuditResult{}, classifyAPIError(ctx, promptErr)
+	}
+
+	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
+		Reviewer:   store.ReviewerAgy,
+		Binary:     bin,
+		AgyMode:    a.cfg.AgyMode,
+		Model:      model,
+		Prompt:     prompt,
+		WorkDir:    ws.workDir,
+		RefDir:     ws.refDir,
+		RepoMapDir: ws.repoMapDir,
+		SkillDirs:  ws.skillDirs,
+		SchemaPath: schemaPath,
+		OutFile:    outFile,
+	}, func(sessionID, stage string) {
+		hb.Update(ctx, sessionID, stage)
+	})
+	if runErr != nil {
+		if ctx.Err() != nil {
+			return reviewwf.SynthesizeAuditResult{}, context.Cause(ctx)
+		}
+		hints := classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText)
+		errText := secrets.FormatRedactedError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText), secrets.DefaultErrorExcerptRunes)
+		return reviewwf.SynthesizeAuditResult{}, wrapCLIFailureError(errText, nil, hints)
+	}
+	synth, err := decodeStructuredJSON[reviewwf.SynthesizeAuditResult](cliRes.FinalText)
+	if err != nil {
+		return reviewwf.SynthesizeAuditResult{}, errors.New(secrets.FormatRedactedError(err, cmp.Or(cliRes.FinalText, cliRes.Stderr), secrets.DefaultErrorExcerptRunes))
+	}
+	rawIDSet := make(map[int64]struct{}, len(rawFindings))
+	for i := range rawFindings {
+		rawIDSet[rawFindings[i].ID] = struct{}{}
+	}
+	if err := validateSynthesisFindingIDs(&synth, rawIDSet); err != nil {
+		return reviewwf.SynthesizeAuditResult{}, errors.New(secrets.FormatRedactedError(err, cmp.Or(cliRes.FinalText, cliRes.Stderr), secrets.DefaultErrorExcerptRunes))
+	}
+	synth.FailedMessage = ""
+	synth.SessionID = cliRes.SessionID
+	return synth, nil
+}
+
 func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in reviewwf.FollowupTaskInput) (reviewwf.FollowupTaskResult, error) {
 	reviewer := string(in.Reviewer)
+	nodeKey := cmp.Or(strings.TrimSpace(in.NodeKey), reviewer)
 	bin, ok := a.resolvedBins[reviewer]
 	if !ok {
 		return reviewwf.FollowupTaskResult{}, temporal.NewNonRetryableApplicationError(
@@ -533,7 +834,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	}
 
 	resumeSession := loadHeartbeatSession(ctx, in.SessionID)
-	hb := startActivityHeartbeater(ctx, nil, in.ReviewID, in.AuditID, reviewer, resumeSession, "Loading follow-up context")
+	hb := startActivityHeartbeater(ctx, nil, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, "Loading follow-up context")
 	defer hb.Close()
 
 	auditDetail, err := a.client.GetReviewAudit(ctx, in.ReviewID, in.AuditID)
@@ -561,13 +862,14 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		if m.Author == store.FindingMessageAuthorReviewer && in.MessageID > 0 && m.ReplyToMessageID == in.MessageID {
 			persistedSession := ""
 			for j := range auditDetail.Runs {
-				if auditDetail.Runs[j].Reviewer == reviewer {
+				if cmp.Or(auditDetail.Runs[j].NodeKey, auditDetail.Runs[j].Reviewer) == nodeKey {
 					persistedSession = strings.TrimSpace(auditDetail.Runs[j].SessionID)
 					break
 				}
 			}
 			return reviewwf.FollowupTaskResult{
 				Reviewer:  in.Reviewer,
+				NodeKey:   nodeKey,
 				SessionID: cmp.Or(persistedSession, resumeSession),
 			}, nil
 		}
@@ -588,7 +890,16 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		)
 	}
 
-	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, reviewer, in.ReviewID, in.Revision, auditDetail.Audit.Mode, auditDetail.Audit.BaseRevision)
+	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, workspaceRequest{
+		auditID:      in.AuditID,
+		reviewer:     reviewer,
+		nodeKey:      nodeKey,
+		lens:         cmp.Or(strings.TrimSpace(in.Lens), reviewwf.LensSlugForNodeKey(nodeKey)),
+		reviewID:     in.ReviewID,
+		revision:     in.Revision,
+		mode:         auditDetail.Audit.Mode,
+		baseRevision: auditDetail.Audit.BaseRevision,
+	})
 	if err != nil {
 		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, err)
 	}
@@ -600,13 +911,21 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	}
 	outFile := filepath.Join(ws.jobDir, "followup_output.json")
 
-	nonCodex := normalizeAgentKind(reviewer, "") != store.ReviewerCodex
+	nonCodex := normalizeAgentKind(reviewer, bin) != store.ReviewerCodex
+	codexProfile := ""
+	if resumeSession == "" {
+		var profErr error
+		codexProfile, profErr = resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, "")
+		if profErr != nil {
+			return reviewwf.FollowupTaskResult{}, classifyCodexProfileError(profErr)
+		}
+	}
 	recordFollowup := func(promptMD string) error {
 		promptCtx, promptCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
 		_, promptErr := a.client.RecordReviewAuditPrompt(promptCtx, &store.RecordReviewAuditPromptInput{
 			ReviewID:        in.ReviewID,
 			AuditID:         in.AuditID,
-			NodeKey:         reviewer,
+			NodeKey:         nodeKey,
 			Phase:           store.ReviewAuditPromptPhaseFollowup,
 			FindingID:       new(in.FindingID),
 			MessageID:       new(in.MessageID),
@@ -618,7 +937,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 			slog.Warn("failed to record follow-up prompt history",
 				"review_id", in.ReviewID,
 				"audit_id", in.AuditID,
-				"node_key", reviewer,
+				"node_key", nodeKey,
 				"finding_id", in.FindingID,
 				"message_id", in.MessageID,
 				"error", promptErr,
@@ -631,11 +950,13 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	if promptErr := recordFollowup(prompt); promptErr != nil {
 		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
 	}
-	hb.Update(ctx, resumeSession, "Running follow-up on "+reviewer)
+	hb.Update(ctx, resumeSession, "Running follow-up on "+nodeKey)
 	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
 		Reviewer:        reviewer,
 		Binary:          bin,
 		AgyMode:         a.cfg.AgyMode,
+		Model:           in.Model,
+		CodexProfile:    codexProfile,
 		Prompt:          prompt,
 		WorkDir:         ws.workDir,
 		RefDir:          ws.refDir,
@@ -656,21 +977,27 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		if isWorkerStopping(ctx) {
 			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
 		}
+		freshProfile, profErr := resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, "")
+		if profErr != nil {
+			return reviewwf.FollowupTaskResult{}, classifyCodexProfileError(profErr)
+		}
 		freshPrompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws, nonCodex)
 		if promptErr := recordFollowup(freshPrompt); promptErr != nil {
 			return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
 		}
 		cliRes, runErr = runReviewerCLI(ctx, &reviewerRunOptions{
-			Reviewer:   reviewer,
-			Binary:     bin,
-			AgyMode:    a.cfg.AgyMode,
-			Prompt:     freshPrompt,
-			WorkDir:    ws.workDir,
-			RefDir:     ws.refDir,
-			RepoMapDir: ws.repoMapDir,
-			SkillDirs:  ws.skillDirs,
-			SchemaPath: schemaPath,
-			OutFile:    outFile,
+			Reviewer:     reviewer,
+			Binary:       bin,
+			AgyMode:      a.cfg.AgyMode,
+			Model:        in.Model,
+			CodexProfile: freshProfile,
+			Prompt:       freshPrompt,
+			WorkDir:      ws.workDir,
+			RefDir:       ws.refDir,
+			RepoMapDir:   ws.repoMapDir,
+			SkillDirs:    ws.skillDirs,
+			SchemaPath:   schemaPath,
+			OutFile:      outFile,
 		}, func(sessionID, stage string) {
 			hb.Update(ctx, sessionID, stage)
 		})
@@ -718,6 +1045,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 
 	return reviewwf.FollowupTaskResult{
 		Reviewer:  in.Reviewer,
+		NodeKey:   nodeKey,
 		SessionID: sessionID,
 	}, nil
 }
@@ -734,11 +1062,40 @@ type workflowActivities struct {
 	callbacks WorkflowCallbacks
 }
 
+func (a *workflowActivities) PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateInput) (reviewwf.AuditGateResult, error) {
+	res, err := a.callbacks.PlanAuditGate(ctx, in)
+	if err != nil {
+		return reviewwf.AuditGateResult{}, classifyAPIError(ctx, err)
+	}
+	return res, nil
+}
+
+func (a *workflowActivities) ApplyAuditPlan(ctx context.Context, in reviewwf.ApplyAuditPlanInput) error {
+	return classifyAPIError(ctx, a.callbacks.ApplyAuditPlan(ctx, in))
+}
+
+func (a *workflowActivities) ValidateAuditAnchors(ctx context.Context, in reviewwf.ValidateAnchorsInput) (reviewwf.AnchorValidationResult, error) {
+	res, err := a.callbacks.ValidateAuditAnchors(ctx, in)
+	if err != nil {
+		return reviewwf.AnchorValidationResult{}, classifyAPIError(ctx, err)
+	}
+	return res, nil
+}
+
+func (a *workflowActivities) ApplyAuditSynthesis(ctx context.Context, in reviewwf.ApplyAuditSynthesisInput) error {
+	return classifyAPIError(ctx, a.callbacks.ApplyAuditSynthesis(ctx, in))
+}
+
+func (a *workflowActivities) SkipAuditSynthesizer(ctx context.Context, in reviewwf.SkipSynthesizerInput) error {
+	return classifyAPIError(ctx, a.callbacks.SkipAuditSynthesizer(ctx, in))
+}
+
 func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.FinalizeAuditInput) (reviewwf.FinalizeAuditResult, error) {
 	failed := make([]store.FailedReviewerRun, 0, len(in.FailedReviewers))
 	for _, fr := range in.FailedReviewers {
 		failed = append(failed, store.FailedReviewerRun{
 			Reviewer: string(fr.Reviewer),
+			NodeKey:  fr.NodeKey,
 			Error:    fr.Error,
 		})
 	}
@@ -751,19 +1108,27 @@ func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.Fina
 	if err != nil {
 		return reviewwf.FinalizeAuditResult{}, classifyAPIError(ctx, err)
 	}
-	var completedSessions map[reviewwf.Reviewer]string
+	var completedNodeSessions map[string]string
 	for i := range runs {
 		run := &runs[i]
 		if run.Status != store.AuditRunStatusCompleted {
 			continue
 		}
-		if completedSessions == nil {
-			completedSessions = make(map[reviewwf.Reviewer]string, len(runs))
+		switch run.NodeKind {
+		case store.AuditNodeKindReviewer, store.AuditNodeKindSpecialist, "":
+		default:
+			continue
 		}
-		completedSessions[reviewwf.Reviewer(run.Reviewer)] = strings.TrimSpace(run.SessionID)
+		if completedNodeSessions == nil {
+			completedNodeSessions = make(map[string]string, len(runs))
+		}
+		sid := strings.TrimSpace(run.SessionID)
+		if nk := cmp.Or(strings.TrimSpace(run.NodeKey), run.Reviewer); nk != "" {
+			completedNodeSessions[nk] = sid
+		}
 	}
 	return reviewwf.FinalizeAuditResult{
-		CompletedSessions: completedSessions,
+		CompletedNodeSessions: completedNodeSessions,
 	}, nil
 }
 
@@ -791,6 +1156,7 @@ type activityHeartbeater struct {
 	reviewID     string
 	auditID      string
 	reviewer     string
+	nodeKey      string
 	mu           sync.Mutex
 	latestHB     reviewwf.ReviewerHeartbeat
 	lastPushTime time.Time
@@ -802,7 +1168,7 @@ type activityHeartbeater struct {
 func startActivityHeartbeater(
 	ctx context.Context,
 	apiClient *apiclient.Client,
-	reviewID, auditID, reviewer, sessionID, stage string,
+	reviewID, auditID, reviewer, nodeKey, sessionID, stage string,
 ) *activityHeartbeater {
 	hbCtx, cancel := context.WithCancel(ctx)
 	hb := &activityHeartbeater{
@@ -810,6 +1176,7 @@ func startActivityHeartbeater(
 		reviewID:    reviewID,
 		auditID:     auditID,
 		reviewer:    reviewer,
+		nodeKey:     cmp.Or(strings.TrimSpace(nodeKey), reviewer),
 		latestHB:    reviewwf.ReviewerHeartbeat{SessionID: sessionID, Stage: stage},
 		lastSentSid: sessionID,
 		cancel:      cancel,
@@ -897,6 +1264,7 @@ func (hb *activityHeartbeater) pushStatusBounded(ctx context.Context, snap revie
 	statusCtx, cancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
 	defer cancel()
 	_, _ = hb.client.UpdateReviewAuditRunStatus(statusCtx, hb.reviewID, hb.auditID, hb.reviewer, &api.UpdateReviewAuditRunRequest{
+		NodeKey:      hb.nodeKey,
 		Status:       store.AuditRunStatusRunning,
 		StageMessage: snap.Stage,
 		SessionID:    snap.SessionID,
@@ -1047,7 +1415,7 @@ func activityAttemptInfo(ctx context.Context) (attempt, maxAttempts int32) {
 
 func (a *reviewWorkerActivities) handleReviewerError(
 	ctx context.Context,
-	reviewID, auditID, reviewer, sessionID string,
+	reviewID, auditID, reviewer, nodeKey, sessionID string,
 	err error,
 	hints reviewerErrorHints,
 ) (reviewwf.ReviewerTaskResult, error) {
@@ -1063,6 +1431,7 @@ func (a *reviewWorkerActivities) handleReviewerError(
 	if isFinal {
 		failCtx, cancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
 		_, _ = a.client.FailReviewAuditRun(failCtx, reviewID, auditID, reviewer, &api.FailReviewAuditRunRequest{
+			NodeKey:      nodeKey,
 			SessionID:    sessionID,
 			ErrorMessage: err.Error(),
 		})
@@ -1070,6 +1439,7 @@ func (a *reviewWorkerActivities) handleReviewerError(
 	} else {
 		statusCtx, cancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
 		_, _ = a.client.UpdateReviewAuditRunStatus(statusCtx, reviewID, auditID, reviewer, &api.UpdateReviewAuditRunRequest{
+			NodeKey:      nodeKey,
 			Status:       store.AuditRunStatusRunning,
 			StageMessage: fmt.Sprintf("Attempt %d failed; retrying", attempt),
 			SessionID:    sessionID,
@@ -1126,25 +1496,80 @@ func reviewerSkillLens(reviewer string) string {
 	return ""
 }
 
-func materializeReviewAuditWorkspace(
+type workspaceRequest struct {
+	auditID      string
+	reviewer     string
+	nodeKey      string
+	lens         string
+	filterSkills bool
+	skillNames   []string
+	reviewID     string
+	revision     int
+	mode         string
+	baseRevision int
+}
+
+func resolveFreshCodexProfile(reviewer, bin, effort, fallbackProfile string) (string, error) {
+	if normalizeAgentKind(reviewer, bin) != store.ReviewerCodex {
+		return strings.TrimSpace(fallbackProfile), nil
+	}
+	cleanEffort := strings.TrimSpace(effort)
+	if cleanEffort == "" {
+		return strings.TrimSpace(fallbackProfile), nil
+	}
+	return ensureCodexEffortProfile(cleanEffort)
+}
+
+func classifyCodexProfileError(err error) error {
+	if strings.Contains(err.Error(), "invalid codex reasoning effort") {
+		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
+	}
+	return err
+}
+
+func validateSynthesisFindingIDs(synth *reviewwf.SynthesizeAuditResult, validIDs map[int64]struct{}) error {
+	for i := range synth.Clusters {
+		cl := &synth.Clusters[i]
+		if _, ok := validIDs[cl.CanonicalFindingID]; !ok {
+			return fmt.Errorf("synthesizer returned unknown canonical_finding_id %d", cl.CanonicalFindingID)
+		}
+		for _, dupID := range cl.DuplicateIDs {
+			if _, ok := validIDs[dupID]; !ok {
+				return fmt.Errorf("synthesizer returned unknown duplicate_id %d", dupID)
+			}
+		}
+	}
+	for i := range synth.Dismissals {
+		if _, ok := validIDs[synth.Dismissals[i].FindingID]; !ok {
+			return fmt.Errorf("synthesizer returned unknown dismissal finding_id %d", synth.Dismissals[i].FindingID)
+		}
+	}
+	return nil
+}
+
+func writeSnapshotMarker(markerPath string) error {
+	return safefs.WriteFileAtomic(markerPath, nil, 0o600)
+}
+
+func materializeReviewAuditNodeWorkspace(
 	ctx context.Context,
 	apiClient *apiclient.Client,
 	workRoot string,
 	repoMap map[string]string,
 	extraSkillDirs []string,
 	repoFetchCfg repoFetchConfig,
-	reviewer string,
-	reviewID string,
-	revision int,
-	mode string,
-	baseRevision int,
+	req workspaceRequest,
 ) (*auditWorkspace, api.ReviewDetailResponse, error) {
 	reqBaseRev := 0
-	if mode == store.AuditModeDelta && baseRevision > 0 {
-		reqBaseRev = baseRevision
+	if req.mode == store.AuditModeDelta && req.baseRevision > 0 {
+		reqBaseRev = req.baseRevision
 	}
-	lens := reviewerSkillLens(reviewer)
-	// Keep a stable per-review root for shared snapshots/overlays and a per-reviewer subdir so concurrent agents keep isolated skill catalogs and Codex cwd.
+	nodeKey := cmp.Or(strings.TrimSpace(req.nodeKey), req.reviewer)
+	lens := strings.TrimSpace(req.lens)
+	if lens == "" {
+		lens = reviewerSkillLens(req.reviewer)
+	}
+	// Keep a stable per-review root for shared snapshots/overlays and a per-node subdir so concurrent specialists keep isolated skill catalogs.
 	baseRoot := cmp.Or(strings.TrimSpace(workRoot), filepath.Join(os.TempDir(), "krakozhia-review-work"))
 	var (
 		bundle      api.ReviewAuditContextResponse
@@ -1153,7 +1578,7 @@ func materializeReviewAuditWorkspace(
 		err         error
 	)
 	for attempt := range 2 {
-		bundle, err = apiClient.GetReviewAuditContext(ctx, reviewID, revision, reqBaseRev, lens)
+		bundle, err = apiClient.GetReviewAuditContext(ctx, req.reviewID, req.revision, reqBaseRev, lens, req.filterSkills, req.skillNames...)
 		if err != nil {
 			return nil, api.ReviewDetailResponse{}, err
 		}
@@ -1168,8 +1593,8 @@ func materializeReviewAuditWorkspace(
 	}
 	detail := bundle.ReviewDetail
 
-	sharedReviewDir := filepath.Join(baseRoot, sanitizePathToken(reviewID))
-	reviewerDirName := "agent-" + cmp.Or(sanitizePathToken(reviewer), "default")
+	sharedReviewDir := filepath.Join(baseRoot, sanitizePathToken(req.reviewID))
+	reviewerDirName := "agent-" + cmp.Or(sanitizePathToken(nodeKey), "default")
 	reviewerWorkDir := filepath.Join(sharedReviewDir, reviewerDirName)
 	if err := os.MkdirAll(reviewerWorkDir, 0o700); err != nil {
 		workerskills.ReleaseDBSkillPins(dbSkillPins, skillCacheLeaseMaxAge)
@@ -1213,8 +1638,8 @@ func materializeReviewAuditWorkspace(
 	}
 	hostDirs, hostOnlySkills := workerskills.DiscoverHostSkills(workerskills.DefaultHostSkillRoots(extraSkillDirs))
 	skillDirs, hostSkills := workerskills.MergeSkillEntries(dbSkillDirs, dbSkills, hostDirs, hostOnlySkills)
-	bundles, skippedFiles := buildReviewFileBundles(detail.Files)
-	bundlesMD := strings.TrimSpace(renderReviewBundlesMD(bundles, skippedFiles))
+	bundles, skippedFiles := reviewwf.BuildReviewFileBundles(detail.Files)
+	bundlesMD := strings.TrimSpace(reviewwf.RenderReviewBundlesMD(bundles, skippedFiles))
 
 	injected := make([]store.InjectedContextItem, 0, 7)
 	if bundlesMD != "" {
@@ -1300,16 +1725,33 @@ func materializeReviewAuditWorkspace(
 	}
 
 	reviewWorkspaceMu.Lock()
-	var catalogMD string
-	writeErr := gitdiff.WriteReviewSnapshotDir(reviewSnapshotDir, &detail.ReviewDetail, 0o400, false)
+	var (
+		catalogMD string
+		writeErr  error
+	)
+	needSnapshot := req.auditID == ""
+	var markerPath string
+	if req.auditID != "" {
+		markerPath = filepath.Join(refDir, ".snapshot-complete-"+sanitizePathToken(req.auditID))
+		if _, statErr := os.Stat(markerPath); statErr != nil {
+			needSnapshot = true
+		}
+	}
+	if needSnapshot {
+		writeErr = gitdiff.WriteReviewSnapshotDir(reviewSnapshotDir, &detail.ReviewDetail, 0o400, false)
+		if writeErr == nil && bundle.BaseDetail != nil {
+			_ = gitdiff.WriteReviewSnapshotDir(filepath.Join(refDir, "base_revision"), &bundle.BaseDetail.ReviewDetail, 0o400, false)
+		}
+		if writeErr == nil && markerPath != "" {
+			writeErr = writeSnapshotMarker(markerPath)
+		}
+	}
+	// Always refresh per-node skill symlinks and mutable KB guidance so disk matches recorded prompt history.
 	if writeErr == nil {
 		catalogMD, writeErr = workerskills.MaterializeInstructionsAndSkills(reviewerWorkDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
 	}
 	if writeErr == nil {
 		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, designDocMD, bundlesMD, bundle.Learnings, bundle.PriorAudit)
-	}
-	if writeErr == nil && bundle.BaseDetail != nil {
-		_ = gitdiff.WriteReviewSnapshotDir(filepath.Join(refDir, "base_revision"), &bundle.BaseDetail.ReviewDetail, 0o400, false)
 	}
 	reviewWorkspaceMu.Unlock()
 	if writeErr != nil {
