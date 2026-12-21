@@ -206,8 +206,8 @@ func (s *Service) triggerAutoAudit(reviewID string, revision int) {
 		runCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
 		defer cancel()
 		var req *api.StartReviewAuditRequest
-		switch {
-		case revision == 1:
+		switch revision {
+		case 1:
 			req = &api.StartReviewAuditRequest{
 				Revision: 1,
 				Mode:     store.AuditModeFull,

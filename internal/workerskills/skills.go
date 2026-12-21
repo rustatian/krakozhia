@@ -1,3 +1,4 @@
+// Package workerskills caches database-backed review skills and materializes context files for review and tutorial workers.
 package workerskills
 
 import (

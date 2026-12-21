@@ -3,6 +3,7 @@ package reviewwf
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/rustatian/krakozhia/skills"
@@ -124,11 +125,11 @@ Return ONLY valid JSON matching the required output schema, in ASD-STE100 Simpli
 func BuildAuditPrompt(in *AuditPromptInput) string {
 	revLabel := in.RevisionLabel
 	if revLabel == "" {
-		revLabel = fmt.Sprintf("%d", in.Revision)
+		revLabel = strconv.Itoa(in.Revision)
 	}
 	baseRevLabel := in.BaseRevisionLabel
 	if baseRevLabel == "" && in.BaseRevision > 0 {
-		baseRevLabel = fmt.Sprintf("%d", in.BaseRevision)
+		baseRevLabel = strconv.Itoa(in.BaseRevision)
 	}
 	var b strings.Builder
 	if baseRevLabel != "" {

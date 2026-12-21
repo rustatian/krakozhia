@@ -645,22 +645,22 @@ func buildReviewerAuditPrompt(
 ) string {
 	reviewSnapshotDir := filepath.Join(ws.refDir, "review")
 	in := reviewwf.AuditPromptInput{
-		ReviewID:           detail.Review.ID,
-		Title:              detail.Review.Title,
-		Project:            detail.Review.Project,
-		RepoFullName:       detail.Review.RepoFullName,
-		Branch:             detail.Review.Branch,
-		BaseRef:            detail.Review.BaseRef,
-		BaseSHA:            detail.Revision.BaseSHA,
-		Revision:           detail.Revision.Revision,
-		SnapshotDir:        reviewSnapshotDir,
-		MaxFilesPerBundle:  maxFilesPerReviewBundle,
-		KrakozhiaSkillPath: filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"),
+		ReviewID:            detail.Review.ID,
+		Title:               detail.Review.Title,
+		Project:             detail.Review.Project,
+		RepoFullName:        detail.Review.RepoFullName,
+		Branch:              detail.Review.Branch,
+		BaseRef:             detail.Review.BaseRef,
+		BaseSHA:             detail.Revision.BaseSHA,
+		Revision:            detail.Revision.Revision,
+		SnapshotDir:         reviewSnapshotDir,
+		MaxFilesPerBundle:   maxFilesPerReviewBundle,
+		KrakozhiaSkillPath:  filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"),
 		HostSkillCountLabel: strconv.Itoa(ws.hostSkillCount),
-		HostSkillsPath:     cmp.Or(ws.hostSkillsPath, filepath.Join(reviewSnapshotDir, "HOST_SKILLS.md")),
-		SkillDirs:          ws.skillDirs,
-		RepoMapDir:         ws.repoMapDir,
-		RepoOverlayDir:     ws.repoOverlayDir,
+		HostSkillsPath:      cmp.Or(ws.hostSkillsPath, filepath.Join(reviewSnapshotDir, "HOST_SKILLS.md")),
+		SkillDirs:           ws.skillDirs,
+		RepoMapDir:          ws.repoMapDir,
+		RepoOverlayDir:      ws.repoOverlayDir,
 	}
 	if mode == store.AuditModeDelta && baseRevision > 0 {
 		in.BaseRevision = baseRevision
@@ -764,8 +764,8 @@ func buildReviewerFollowupPrompt(
 			continue
 		}
 		prior = append(prior, reviewwf.FollowupMessageInput{
-			Author: string(m.Author),
-			Stance: string(m.Stance),
+			Author: m.Author,
+			Stance: m.Stance,
 			BodyMD: m.BodyMD,
 		})
 	}
@@ -775,10 +775,10 @@ func buildReviewerFollowupPrompt(
 		FindingIDLabel:      strconv.FormatInt(finding.ID, 10),
 		FindingTitle:        finding.Title,
 		FilePath:            finding.FilePath,
-		Side:                string(finding.Side),
+		Side:                finding.Side,
 		LineRangeLabel:      fmt.Sprintf("L%d-%d", finding.StartLine, finding.EndLine),
-		Severity:            string(finding.Severity),
-		Likelihood:          string(finding.Likelihood),
+		Severity:            finding.Severity,
+		Likelihood:          finding.Likelihood,
 		BodyMD:              finding.BodyMD,
 		TriggerMD:           finding.TriggerMD,
 		PriorMessages:       prior,

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -45,10 +44,6 @@ func discoverHostSkills(roots []hostSkillRoot) ([]string, []hostSkillEntry) {
 
 func removeReadOnlyTree(dir string) {
 	workerskills.RemoveReadOnlyTree(dir)
-}
-
-func chmodReadOnlyRoot(root *os.Root, rel string) {
-	workerskills.ChmodReadOnlyRoot(root, rel)
 }
 
 func isAPISkillNotFound(err error) bool {

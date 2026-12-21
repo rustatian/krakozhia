@@ -2034,18 +2034,44 @@ fn prompts_load_filter_and_open_instructions_jump(cx: &mut TestAppContext) {
     });
 
     // Verify category and review-skill metadata filters (language, path pattern, lens).
-    for (query, want_tpl_idxs, want_rskill_idxs) in [
-        ("tutorial", &[1usize][..], &[][..]),
-        ("rust", &[0][..], &[0][..]),
-        ("crates/**", &[][..], &[0][..]),
-        ("correctness-security", &[][..], &[0][..]),
-        ("disabled-general", &[][..], &[1][..]),
-    ] {
+    struct FilterCase {
+        query: &'static str,
+        want_tpl_idxs: &'static [usize],
+        want_rskill_idxs: &'static [usize],
+    }
+    let cases = [
+        FilterCase {
+            query: "tutorial",
+            want_tpl_idxs: &[1],
+            want_rskill_idxs: &[],
+        },
+        FilterCase {
+            query: "rust",
+            want_tpl_idxs: &[0],
+            want_rskill_idxs: &[0],
+        },
+        FilterCase {
+            query: "crates/**",
+            want_tpl_idxs: &[],
+            want_rskill_idxs: &[0],
+        },
+        FilterCase {
+            query: "correctness-security",
+            want_tpl_idxs: &[],
+            want_rskill_idxs: &[0],
+        },
+        FilterCase {
+            query: "disabled-general",
+            want_tpl_idxs: &[],
+            want_rskill_idxs: &[1],
+        },
+    ];
+    for case in cases {
         visual_cx.update(|window, cx| {
             view.update(cx, |v, cx| {
                 v.filter_input.update(cx, |input, cx| {
                     input.set_value("", window, cx);
-                    input.insert(query, window, cx);
+                    input.insert(case.query, window, cx);
                 });
             });
         });
@@ -2055,15 +2081,17 @@ fn prompts_load_filter_and_open_instructions_jump(cx: &mut TestAppContext) {
             for (idx, tpl) in cat.templates.iter().enumerate() {
                 assert_eq!(
                     v.matches_template(tpl),
-                    want_tpl_idxs.contains(&idx),
-                    "query={query} template[{idx}]"
+                    case.want_tpl_idxs.contains(&idx),
+                    "query={} template[{idx}]",
+                    case.query
                 );
             }
             for (idx, sk) in cat.review_skills.iter().enumerate() {
                 assert_eq!(
                     v.matches_review_skill(sk),
-                    want_rskill_idxs.contains(&idx),
-                    "query={query} review_skill[{idx}]"
+                    case.want_rskill_idxs.contains(&idx),
+                    "query={} review_skill[{idx}]",
+                    case.query
                 );
             }
         });
