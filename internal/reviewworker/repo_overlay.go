@@ -182,7 +182,7 @@ func runGitCommand(ctx context.Context, gitBin, workDir string, env []string, ar
 		if msg == "" {
 			msg = strings.TrimSpace(stdout.String())
 		}
-		return fmt.Errorf("%w: %s", err, secrets.FormatRedactedError(err, msg, secrets.DefaultErrorExcerptRunes))
+		return errors.New(secrets.FormatRedactedError(err, msg, secrets.DefaultErrorExcerptRunes))
 	}
 	return nil
 }
@@ -344,9 +344,9 @@ func materializeGitHubRepoOverlay(
 		return ""
 	}
 
-	targetDir := filepath.Join(refDir, repoOverlayDirName)
-	markerPath := filepath.Join(targetDir, repoOverlayCompleteMarker)
 	wantSig := computeRepoOverlaySignature(detail.Review.RepoFullName, baseSHA, detail.Revision.Revision, detail.Files)
+	targetDir := filepath.Join(refDir, repoOverlayDirName+"-"+wantSig[:12])
+	markerPath := filepath.Join(targetDir, repoOverlayCompleteMarker)
 	if raw, err := os.ReadFile(markerPath); err == nil && strings.TrimSpace(string(raw)) == wantSig {
 		return targetDir
 	}
@@ -367,7 +367,7 @@ func materializeGitHubRepoOverlay(
 	if err := fetchBaseCommitToDir(ctx, cfg, tmpDir, owner, repo, baseSHA); err != nil {
 		slog.Warn("github base_sha overlay unavailable; falling back to snapshot-only mode",
 			"review_id", detail.Review.ID, "repo_full_name", detail.Review.RepoFullName, "base_sha", baseSHA,
-			"error", secrets.FormatRedactedError(err, err.Error(), secrets.DefaultErrorExcerptRunes))
+			"error", secrets.FormatRedactedError(err, "", secrets.DefaultErrorExcerptRunes))
 		return ""
 	}
 	if err := applyReviewOverlay(tmpDir, detail.Files); err != nil {
@@ -388,14 +388,20 @@ func materializeGitHubRepoOverlay(
 			reviewWorkspaceMu.Unlock()
 			return targetDir
 		}
+		var movedExisting string
 		if _, statErr := os.Stat(targetDir); statErr == nil {
 			trashPath := filepath.Join(stableReviewDir, repoTrashPrefix+rand.Text())
 			if mvErr := os.Rename(targetDir, trashPath); mvErr == nil {
-				trashDirs = append(trashDirs, trashPath)
+				movedExisting = trashPath
 			}
 		}
 		if mvErr := os.Rename(tmpDir, targetDir); mvErr == nil {
 			cleanupTmp = false
+			if movedExisting != "" {
+				trashDirs = append(trashDirs, movedExisting)
+			}
+		} else if movedExisting != "" {
+			_ = os.Rename(movedExisting, targetDir)
 		}
 	}
 	trashDirs = append(trashDirs, stageOldRepoTempDirsLocked(stableReviewDir)...)

@@ -734,10 +734,10 @@ func materializeInstructionsAndSkills(
 	entries []hostSkillEntry,
 ) error {
 	if globalInstructions != "" {
-		if len(globalInstructions) > MaxAlwaysOnContextBytes {
-			slog.Warn("global AGENTS.md exceeds always-on context budget", "bytes", len(globalInstructions), "limit_bytes", MaxAlwaysOnContextBytes)
-		}
 		content := []byte(globalInstructions + "\n")
+		if len(content) > MaxAlwaysOnContextBytes {
+			slog.Warn("global AGENTS.md exceeds always-on context budget", "bytes", len(content), "limit_bytes", MaxAlwaysOnContextBytes)
+		}
 		if err := safefs.WriteUnderRoot(stableReviewDir, "AGENTS.md", content, 0o400); err != nil {
 			return err
 		}

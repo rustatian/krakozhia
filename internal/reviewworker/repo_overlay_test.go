@@ -1,7 +1,9 @@
 package reviewworker
 
 import (
+	"bytes"
 	"encoding/base64"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -9,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -191,10 +194,25 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 		}
 	}
 
-	// Cache hit works even when gitBin is empty.
+	// Cache hit works without repoBaseURL or GitHub tokens.
 	cachedDir := materializeGitHubRepoOverlay(t.Context(), repoFetchConfig{gitBin: gitBin}, stableDir, refDir, detail)
 	if cachedDir != gotDir {
 		t.Fatalf("cache hit returned %q, want %q", cachedDir, gotDir)
+	}
+
+	// A different signature under the same refDir uses a distinct directory and keeps the prior overlay intact.
+	altDetail := *detail
+	altDetail.Files = slices.Clone(detail.Files)
+	altDetail.Files[1].AfterContent = "alternate mod\n"
+	gotDir2 := materializeGitHubRepoOverlay(t.Context(), cfg, stableDir, refDir, &altDetail)
+	if gotDir2 == "" || gotDir2 == gotDir {
+		t.Fatalf("second signature returned %q, want distinct non-empty path from %q", gotDir2, gotDir)
+	}
+	if raw, readErr := os.ReadFile(filepath.Join(gotDir, "mod.txt")); readErr != nil || string(raw) != "new mod\n" {
+		t.Fatalf("first overlay mod.txt = %q err=%v, want %q", string(raw), readErr, "new mod\\n")
+	}
+	if raw, readErr := os.ReadFile(filepath.Join(gotDir2, "mod.txt")); readErr != nil || string(raw) != "alternate mod\n" {
+		t.Fatalf("second overlay mod.txt = %q err=%v, want %q", string(raw), readErr, "alternate mod\\n")
 	}
 
 	// Invalid SHA falls back cleanly to snapshot-only mode.
@@ -249,5 +267,26 @@ func TestFetchBaseCommitUsesAskpassBasicAuth(t *testing.T) {
 	}
 	if strings.Contains(fetchErr.Error(), secretTok) {
 		t.Fatalf("fetch error leaked askpass token: %v", fetchErr)
+	}
+	if strings.Contains(fetchErr.Error(), "exit status 128: exit status 128") {
+		t.Fatalf("fetch error duplicated exit status: %v", fetchErr)
+	}
+}
+
+func TestMaterializeInstructionsAndSkillsWarnsAtExactBudgetBoundary(t *testing.T) {
+	var logBuf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	stableDir := filepath.Join(t.TempDir(), "stable")
+	snapshotDir := filepath.Join(stableDir, "rev-1", "review")
+	global := strings.Repeat("a", MaxAlwaysOnContextBytes)
+	if err := materializeInstructionsAndSkills(stableDir, snapshotDir, global, nil, nil); err != nil {
+		t.Fatalf("materializeInstructionsAndSkills: %v", err)
+	}
+	out := logBuf.String()
+	if !strings.Contains(out, "global AGENTS.md exceeds always-on context budget") || !strings.Contains(out, "bytes=32769") {
+		t.Fatalf("expected budget warning with bytes=32769, got %q", out)
 	}
 }
