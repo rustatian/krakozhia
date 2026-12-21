@@ -60,6 +60,18 @@ func (f *fakeSkillsSyncClient) UpsertReviewSkill(_ context.Context, in *store.Up
 			sk.Languages = []string{}
 		}
 	}
+	if in.PathPatterns != nil {
+		sk.PathPatterns = slices.Clone(*in.PathPatterns)
+		if sk.PathPatterns == nil {
+			sk.PathPatterns = []string{}
+		}
+	}
+	if in.Lenses != nil {
+		sk.Lenses = slices.Clone(*in.Lenses)
+		if sk.Lenses == nil {
+			sk.Lenses = []string{}
+		}
+	}
 	if in.OverlayMD != nil {
 		sk.OverlayMD = *in.OverlayMD
 	}
@@ -302,17 +314,33 @@ func TestSyncLocalSkillsBehaviorTable(t *testing.T) {
 			wantUpserts: 1,
 		},
 		{
-			name: "explicit_empty_metadata_clears_fields",
+			name: "path_patterns_and_lenses_change_updates_skill",
 			remote: map[string]store.ReviewSkill{
-				"go-review": {Name: "go-review", Project: "rapira", Languages: []string{"go"}, OverlayMD: "Check ctx.", ContentHash: baseHash, Enabled: true},
+				"go-review": {Name: "go-review", Project: "rapira", Languages: []string{"go"}, PathPatterns: []string{"**/*.go"}, Lenses: []string{"codex"}, OverlayMD: "Check ctx.", ContentHash: baseHash, Enabled: true},
 			},
-			opts:        syncOptions{meta: store.UpsertReviewSkillInput{Project: new(""), Languages: &emptyLangs, OverlayMD: new("")}},
+			opts:        syncOptions{meta: store.UpsertReviewSkillInput{PathPatterns: new([]string{"cmd/**"}), Lenses: new([]string{"infra-ops"})}},
 			wantUpdated: 1,
 			wantUpserts: 1,
 			checkFn: func(t *testing.T, c *fakeSkillsSyncClient) {
 				t.Helper()
 				got := c.remote["go-review"]
-				if got.Project != "" || len(got.Languages) != 0 || got.OverlayMD != "" {
+				if !slices.Equal(got.PathPatterns, []string{"cmd/**"}) || !slices.Equal(got.Lenses, []string{"infra-ops"}) {
+					t.Fatalf("unexpected updated scoping metadata: %+v", got)
+				}
+			},
+		},
+		{
+			name: "explicit_empty_metadata_clears_fields",
+			remote: map[string]store.ReviewSkill{
+				"go-review": {Name: "go-review", Project: "rapira", Languages: []string{"go"}, PathPatterns: []string{"**/*.go"}, Lenses: []string{"codex"}, OverlayMD: "Check ctx.", ContentHash: baseHash, Enabled: true},
+			},
+			opts:        syncOptions{meta: store.UpsertReviewSkillInput{Project: new(""), Languages: &emptyLangs, PathPatterns: new([]string{}), Lenses: new([]string{}), OverlayMD: new("")}},
+			wantUpdated: 1,
+			wantUpserts: 1,
+			checkFn: func(t *testing.T, c *fakeSkillsSyncClient) {
+				t.Helper()
+				got := c.remote["go-review"]
+				if got.Project != "" || len(got.Languages) != 0 || len(got.PathPatterns) != 0 || len(got.Lenses) != 0 || got.OverlayMD != "" {
 					t.Fatalf("expected cleared metadata, got %+v", got)
 				}
 			},
@@ -374,6 +402,8 @@ func TestSkillsSyncSelectionAndPruneGuards(t *testing.T) {
 		{name: "prune_with_positional_arg", args: []string{"--from", root, "--prune", "go-review"}, wantErrSub: "--prune requires an unscoped full root sync"},
 		{name: "prune_with_project", args: []string{"--from", root, "--project", "rapira", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
 		{name: "prune_with_languages", args: []string{"--from", root, "--languages", "go", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
+		{name: "prune_with_path_patterns", args: []string{"--from", root, "--path-patterns", "**/*.go", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
+		{name: "prune_with_lenses", args: []string{"--from", root, "--lenses", "codex", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
 		{name: "prune_with_overlay", args: []string{"--from", root, "--overlay", "", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
 		{name: "prune_with_enabled", args: []string{"--from", root, "--enabled=false", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
 		{name: "prune_with_single_skill_dir", args: []string{"--from", skillDir, "--prune"}, wantErrSub: "at least 1 local skill"},
@@ -391,5 +421,33 @@ func TestSkillsSyncSelectionAndPruneGuards(t *testing.T) {
 				t.Fatalf("args=%v error = %v, want substring %q", tc.args, err, tc.wantErrSub)
 			}
 		})
+	}
+}
+
+func TestLoadLocalSkillPackageSkipsRepoNoiseAndImages(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	writeTestSkillFile(t, root, "k8s/SKILL.md", "---\nname: k8s\ndescription: \"K8s skill.\"\n---\n", 0o600)
+	writeTestSkillFile(t, root, "k8s/references/pods.md", "# Pods\n", 0o600)
+	writeTestSkillFile(t, root, "k8s/CHANGELOG.md", "# Changelog\n", 0o600)
+	writeTestSkillFile(t, root, "k8s/nested/CHANGELOG.md", "# Keep nested changelog\n", 0o600)
+	writeTestSkillFile(t, root, "k8s/.github/workflows/test.yaml", "name: test\n", 0o600)
+	writeTestSkillFile(t, root, "k8s/assets/banner.PNG", "png-bytes", 0o600)
+	writeTestSkillFile(t, root, "k8s/assets/logo.webp", "webp-bytes", 0o600)
+	writeTestSkillFile(t, root, "k8s/assets/template.yaml", "kind: ConfigMap\n", 0o600)
+
+	pkg, err := loadLocalSkillPackage("k8s", filepath.Join(root, "k8s"))
+	if err != nil {
+		t.Fatalf("loadLocalSkillPackage: %v", err)
+	}
+	gotPaths := make([]string, len(pkg.files))
+	for i := range pkg.files {
+		gotPaths[i] = pkg.files[i].RelPath
+	}
+	slices.Sort(gotPaths)
+	wantPaths := []string{"SKILL.md", "assets/template.yaml", "nested/CHANGELOG.md", "references/pods.md"}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("got files %v, want %v", gotPaths, wantPaths)
 	}
 }

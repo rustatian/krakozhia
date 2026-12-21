@@ -68,22 +68,24 @@ func defaultSkillsSourceDir() (string, error) {
 
 func newSkillsSyncCmd(env *clibase.Env) *cobra.Command {
 	var (
-		fromDir      string
-		onlyRaw      string
-		project      string
-		languagesRaw string
-		overlayPath  string
-		enabled      bool
-		prune        bool
-		dryRun       bool
-		jsonOut      bool
+		fromDir         string
+		onlyRaw         string
+		project         string
+		languagesRaw    string
+		pathPatternsRaw string
+		lensesRaw       string
+		overlayPath     string
+		enabled         bool
+		prune           bool
+		dryRun          bool
+		jsonOut         bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "sync [skill-names...]",
 		Short: "Validate and upload review skills from local directories",
 		Long: `Scan a local skills root (or a single skill directory containing SKILL.md), validate each SKILL.md frontmatter locally, reject nested symlinks, and upsert changed skills into krakozhia.
-Existing project, languages, overlay_md, and enabled values are preserved unless the matching flag is explicitly set.`,
+Existing project, languages, path_patterns, lenses, overlay_md, and enabled values are preserved unless the matching flag is explicitly set.`,
 		Example: `  krakozhia skills sync --only rust-review,use-modern-go --dry-run
   krakozhia skills sync --from ~/.agents/skills/rust-review --languages rust --overlay rust-overlay.md`,
 		RunE: func(c *cobra.Command, args []string) error {
@@ -95,10 +97,12 @@ Existing project, languages, overlay_md, and enabled values are preserved unless
 
 			projectSet := c.Flags().Changed("project")
 			langsSet := c.Flags().Changed("languages")
+			pathsSet := c.Flags().Changed("path-patterns")
+			lensesSet := c.Flags().Changed("lenses")
 			overlaySet := c.Flags().Changed("overlay")
 			enabledSet := c.Flags().Changed("enabled")
-			if prune && (explicitSelection || projectSet || langsSet || overlaySet || enabledSet) {
-				return errors.New("--prune requires an unscoped full root sync and cannot be combined with skill names, --only, --project, --languages, --overlay, or --enabled")
+			if prune && (explicitSelection || projectSet || langsSet || pathsSet || lensesSet || overlaySet || enabledSet) {
+				return errors.New("--prune requires an unscoped full root sync and cannot be combined with skill names, --only, --project, --languages, --path-patterns, --lenses, --overlay, or --enabled")
 			}
 
 			srcDir := strings.TrimSpace(fromDir)
@@ -130,6 +134,20 @@ Existing project, languages, overlay_md, and enabled values are preserved unless
 					return parseErr
 				}
 				meta.Languages = &normLangs
+			}
+			if pathsSet {
+				normPaths, parseErr := store.NormalizeReviewSkillPathPatterns(store.ParseReviewSkillStringList(pathPatternsRaw))
+				if parseErr != nil {
+					return parseErr
+				}
+				meta.PathPatterns = &normPaths
+			}
+			if lensesSet {
+				normLenses, parseErr := store.NormalizeReviewSkillLenses(store.ParseReviewSkillStringList(lensesRaw))
+				if parseErr != nil {
+					return parseErr
+				}
+				meta.Lenses = &normLenses
 			}
 			if overlaySet {
 				if len(pkgs) != 1 {
@@ -183,6 +201,8 @@ Existing project, languages, overlay_md, and enabled values are preserved unless
 	cmd.Flags().StringVar(&onlyRaw, "only", "", "Comma-separated subset of skill names to sync")
 	cmd.Flags().StringVar(&project, "project", "", "Optional project scope (empty or general means all projects)")
 	cmd.Flags().StringVar(&languagesRaw, "languages", "", "Optional comma-separated language scopes (empty clears languages when set)")
+	cmd.Flags().StringVar(&pathPatternsRaw, "path-patterns", "", "Optional comma-separated **-aware glob patterns (empty clears path_patterns when set)")
+	cmd.Flags().StringVar(&lensesRaw, "lenses", "", "Optional comma-separated specialist lens names (empty clears lenses when set)")
 	cmd.Flags().StringVar(&overlayPath, "overlay", "", "Optional Markdown file stored as overlay_md (empty clears overlay_md; allowed only when syncing 1 skill)")
 	cmd.Flags().BoolVar(&enabled, "enabled", true, "Set whether synced skills are enabled")
 	cmd.Flags().BoolVar(&prune, "prune", false, "Delete remote skills absent from --from (full root sync only)")
@@ -257,6 +277,8 @@ func syncLocalSkills(ctx context.Context, client skillsSyncClient, pkgs []localS
 		}
 		metaChanged := exists && ((opts.meta.Project != nil && wantProject != existing.Project) ||
 			(opts.meta.Languages != nil && !slices.Equal(*opts.meta.Languages, existing.Languages)) ||
+			(opts.meta.PathPatterns != nil && !slices.Equal(*opts.meta.PathPatterns, existing.PathPatterns)) ||
+			(opts.meta.Lenses != nil && !slices.Equal(*opts.meta.Lenses, existing.Lenses)) ||
 			(opts.meta.Enabled != nil && *opts.meta.Enabled != existing.Enabled))
 		localHash := store.ComputeReviewSkillInputHash(pkg.files, effectiveOverlay)
 		if exists && localHash == existing.ContentHash && !metaChanged {
@@ -464,7 +486,7 @@ func loadLocalSkillPackage(name, skillDir string) (localSkillPackage, error) {
 		relSlash := filepath.ToSlash(relFS)
 		base := d.Name()
 		if d.IsDir() {
-			if base == ".git" {
+			if base == ".git" || base == ".github" {
 				return filepath.SkipDir
 			}
 			return nil
@@ -475,7 +497,11 @@ func loadLocalSkillPackage(name, skillDir string) (localSkillPackage, error) {
 		if !d.Type().IsRegular() {
 			return fmt.Errorf("skill %q contains non-regular file %q", name, relSlash)
 		}
-		if base == ".DS_Store" || base == "Thumbs.db" {
+		if base == ".DS_Store" || base == "Thumbs.db" || relSlash == "CHANGELOG.md" {
+			return nil
+		}
+		switch strings.ToLower(filepath.Ext(base)) {
+		case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico":
 			return nil
 		}
 		info, err := d.Info()
@@ -524,6 +550,7 @@ func newSkillsListCmd(env *clibase.Env) *cobra.Command {
 		project         string
 		includeGeneral  bool
 		languagesRaw    string
+		lens            string
 		includeAgnostic bool
 		includeDisabled bool
 		jsonOut         bool
@@ -558,6 +585,7 @@ func newSkillsListCmd(env *clibase.Env) *cobra.Command {
 				Languages:               langs,
 				IncludeLanguageAgnostic: includeAgnostic,
 				LanguageAgnosticOnly:    agnosticOnly,
+				Lens:                    strings.TrimSpace(lens),
 				IncludeDisabled:         includeDisabled,
 			})
 			if err != nil {
@@ -581,8 +609,15 @@ func newSkillsListCmd(env *clibase.Env) *cobra.Command {
 				if !sk.Enabled {
 					state = "disabled"
 				}
-				_, _ = fmt.Fprintf(env.Stdout, "%s\t%s\tproject=%s\tlangs=%s\tfiles=%d\thash=%s\n",
-					sk.Name, state, scope, langLabel, sk.FileCount, sk.ContentHash[:min(12, len(sk.ContentHash))])
+				var extra string
+				if len(sk.PathPatterns) > 0 {
+					extra += "\tpaths=" + strings.Join(sk.PathPatterns, ",")
+				}
+				if len(sk.Lenses) > 0 {
+					extra += "\tlenses=" + strings.Join(sk.Lenses, ",")
+				}
+				_, _ = fmt.Fprintf(env.Stdout, "%s\t%s\tproject=%s\tlangs=%s%s\tfiles=%d\thash=%s\n",
+					sk.Name, state, scope, langLabel, extra, sk.FileCount, sk.ContentHash[:min(12, len(sk.ContentHash))])
 			}
 			return nil
 		},
@@ -590,6 +625,7 @@ func newSkillsListCmd(env *clibase.Env) *cobra.Command {
 	cmd.Flags().StringVar(&project, "project", "", "Filter by project")
 	cmd.Flags().BoolVar(&includeGeneral, "include-general", false, "Include general skills alongside --project")
 	cmd.Flags().StringVar(&languagesRaw, "languages", "", "Filter by comma-separated languages (or none for language-agnostic skills)")
+	cmd.Flags().StringVar(&lens, "lens", "", "Filter by specialist lens name")
 	cmd.Flags().BoolVar(&includeAgnostic, "include-agnostic", false, "Include language-agnostic skills alongside --languages")
 	cmd.Flags().BoolVar(&includeDisabled, "include-disabled", false, "Include disabled skills")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print skills as JSON")
@@ -617,8 +653,9 @@ func newSkillsShowCmd(env *clibase.Env) *cobra.Command {
 				return writeJSON(env.Stdout, detail)
 			}
 			sk := &detail.Skill
-			_, _ = fmt.Fprintf(env.Stdout, "name: %s\ndescription: %s\nproject: %s\nlanguages: %s\nenabled: %t\ncontent_hash: %s\nfiles: %d (%d bytes)\n",
+			_, _ = fmt.Fprintf(env.Stdout, "name: %s\ndescription: %s\nproject: %s\nlanguages: %s\npath_patterns: %s\nlenses: %s\nenabled: %t\ncontent_hash: %s\nfiles: %d (%d bytes)\n",
 				sk.Name, sk.Description, cmp.Or(sk.Project, "general"), cmp.Or(strings.Join(sk.Languages, ","), "any"),
+				cmp.Or(strings.Join(sk.PathPatterns, ","), "any"), cmp.Or(strings.Join(sk.Lenses, ","), "any"),
 				sk.Enabled, sk.ContentHash, sk.FileCount, sk.TotalBytes)
 			if sk.OverlayMD != "" {
 				_, _ = fmt.Fprintf(env.Stdout, "\n--- overlay_md ---\n%s\n", sk.OverlayMD)
