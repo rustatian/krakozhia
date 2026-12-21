@@ -2505,7 +2505,10 @@ mod tests {
                         reasoning_effort: "high".to_string(),
                         focus_md: "Check lock ordering".to_string(),
                         target_bundles: vec!["b1".to_string()],
-                        assigned_skills: vec!["code-security".to_string(), "rust-async-patterns".to_string()],
+                        assigned_skills: vec![
+                            "code-security".to_string(),
+                            "rust-async-patterns".to_string(),
+                        ],
                         raw_finding_count: 3,
                         skip_reason: "no infra files".to_string(),
                         status: pb::AuditRunStatus::Completed as i32,
@@ -2573,17 +2576,46 @@ mod tests {
 
         for case in cases {
             let detail = ReviewAuditDetail::from(case.proto);
-            assert_eq!(detail.audit.graph_edges, case.expected_edges, "{}", case.name);
+            assert_eq!(
+                detail.audit.graph_edges, case.expected_edges,
+                "{}",
+                case.name
+            );
             let run = &detail.runs[0];
             assert_eq!(run.model, case.expected_run_model, "{}", case.name);
-            assert_eq!(run.reasoning_effort, case.expected_run_effort, "{}", case.name);
-            assert_eq!(run.assigned_skills, case.expected_run_skills, "{}", case.name);
-            assert_eq!(run.raw_finding_count, case.expected_run_raw, "{}", case.name);
+            assert_eq!(
+                run.reasoning_effort, case.expected_run_effort,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                run.assigned_skills, case.expected_run_skills,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                run.raw_finding_count, case.expected_run_raw,
+                "{}",
+                case.name
+            );
             assert_eq!(run.skip_reason, case.expected_run_skip, "{}", case.name);
             let finding = &detail.findings[0];
-            assert_eq!(finding.effective_node_key(), case.expected_finding_key, "{}", case.name);
-            assert_eq!(finding.found_by_nodes, case.expected_found_by, "{}", case.name);
-            assert_eq!(finding.anchor_verified, case.expected_anchor, "{}", case.name);
+            assert_eq!(
+                finding.effective_node_key(),
+                case.expected_finding_key,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                finding.found_by_nodes, case.expected_found_by,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                finding.anchor_verified, case.expected_anchor,
+                "{}",
+                case.name
+            );
         }
     }
 
@@ -2688,8 +2720,18 @@ mod tests {
             };
             assert_eq!(run.effective_node_key(), case.expected_key, "{}", case.name);
             assert_eq!(run.display_label(), case.expected_label, "{}", case.name);
-            assert_eq!(run.is_retryable_node(), case.expected_retryable, "{}", case.name);
-            assert_eq!(run.can_filter_findings(), case.expected_filterable, "{}", case.name);
+            assert_eq!(
+                run.is_retryable_node(),
+                case.expected_retryable,
+                "{}",
+                case.name
+            );
+            assert_eq!(
+                run.can_filter_findings(),
+                case.expected_filterable,
+                "{}",
+                case.name
+            );
         }
 
         let finding = ReviewFinding {

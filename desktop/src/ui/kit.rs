@@ -1786,7 +1786,14 @@ pub fn segmented_control(
                 })
                 .on_click(move |_, window, cx| handler(idx, window, cx))
                 .when_some(indicator_color, |el, color| {
-                    el.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(color).flex_shrink_0())
+                    el.child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(color)
+                            .flex_shrink_0(),
+                    )
                 })
                 .child(text),
         );

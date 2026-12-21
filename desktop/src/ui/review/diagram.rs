@@ -668,10 +668,9 @@ fn layout_diagram_boxes(diagram: &ReviewDiagram, mut boxes: Vec<DiagramNodeBox>)
             max_col_h = max_col_h.max(col_h);
         }
         total_h = (PAD_Y * 2.0 + max_col_h).max(180.0);
-        total_w = (PAD_X * 2.0
-            + total_col_w
-            + non_empty_cols.saturating_sub(1) as f32 * COL_GAP_LR)
-            .max(360.0);
+        total_w =
+            (PAD_X * 2.0 + total_col_w + non_empty_cols.saturating_sub(1) as f32 * COL_GAP_LR)
+                .max(360.0);
         let mut cur_x = PAD_X;
         for (l, ids) in buckets.iter().enumerate() {
             if ids.is_empty() {

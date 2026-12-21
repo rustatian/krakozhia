@@ -268,8 +268,10 @@ impl ReviewDetailView {
             ));
         }
         if counts.skipped > 0 {
-            summary_badges =
-                summary_badges.child(neutral_badge(format!("{} skipped", counts.skipped), palette));
+            summary_badges = summary_badges.child(neutral_badge(
+                format!("{} skipped", counts.skipped),
+                palette,
+            ));
         }
         if counts.raw_findings > 0 {
             summary_badges = summary_badges.child(neutral_badge(
@@ -298,8 +300,9 @@ impl ReviewDetailView {
             .runs
             .iter()
             .map(|run| {
-                let show_retry =
-                    can_retry && run.status == pb::AuditRunStatus::Failed && run.is_retryable_node();
+                let show_retry = can_retry
+                    && run.status == pb::AuditRunStatus::Failed
+                    && run.is_retryable_node();
                 measure_graph_node_size(run, show_retry)
             })
             .collect();
@@ -377,12 +380,16 @@ impl ReviewDetailView {
 
             let (bg, border, is_running, is_skipped) = match run.status {
                 pb::AuditRunStatus::Running => (palette.ai_bg, palette.ai, true, false),
-                pb::AuditRunStatus::Failed => (palette.danger_bg, palette.danger_border, false, false),
+                pb::AuditRunStatus::Failed => {
+                    (palette.danger_bg, palette.danger_border, false, false)
+                }
                 pb::AuditRunStatus::Skipped => (palette.surface_2, palette.border, false, true),
                 pb::AuditRunStatus::Completed => (palette.surface, palette.ok_border, false, false),
                 pb::AuditRunStatus::Queued
                 | pb::AuditRunStatus::Cancelled
-                | pb::AuditRunStatus::Unspecified => (palette.surface, palette.border, false, false),
+                | pb::AuditRunStatus::Unspecified => {
+                    (palette.surface, palette.border, false, false)
+                }
             };
 
             let icon_color = match run.status {
@@ -499,7 +506,12 @@ impl ReviewDetailView {
                         .child(status_pill),
                 )
                 .when_some(model_badge, |el, text| {
-                    el.child(h_flex().w_full().min_w_0().child(neutral_badge(text, palette)))
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .child(neutral_badge(text, palette)),
+                    )
                 })
                 .child(metrics)
                 .when_some(note, |el, text| {
@@ -527,35 +539,33 @@ impl ReviewDetailView {
                 let retry_key = run_key.clone();
                 let retry_reviewer = run.reviewer.clone();
                 let view = view.clone();
-                card = card.child(
-                    h_flex().w_full().justify_end().child(action_button(
-                        ActionButtonSpec {
-                            id: SharedString::from(format!("graph-retry-run-{run_key}")),
-                            label: Some("Retry".into()),
-                            icon: Some(IconName::RotateCcw),
-                            variant: ActionVariant::Secondary,
-                            size: ActionSize::Row,
-                            disabled: self.busy || is_archived,
-                            tooltip: None,
-                            palette,
-                        },
-                        move |window, cx| {
-                            view.update(cx, |this, cx| {
-                                this.retry_audit_run(
-                                    aid.clone(),
-                                    retry_key.clone(),
-                                    retry_reviewer.clone(),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        },
-                    )),
-                );
+                card = card.child(h_flex().w_full().justify_end().child(action_button(
+                    ActionButtonSpec {
+                        id: SharedString::from(format!("graph-retry-run-{run_key}")),
+                        label: Some("Retry".into()),
+                        icon: Some(IconName::RotateCcw),
+                        variant: ActionVariant::Secondary,
+                        size: ActionSize::Row,
+                        disabled: self.busy || is_archived,
+                        tooltip: None,
+                        palette,
+                    },
+                    move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.retry_audit_run(
+                                aid.clone(),
+                                retry_key.clone(),
+                                retry_reviewer.clone(),
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                )));
             }
 
             if can_filter {
-                let filter_key = run_key.clone();
+                let filter_key = run_key;
                 let tip = format!("View findings from {run_label}");
                 let view = view.clone();
                 card = card

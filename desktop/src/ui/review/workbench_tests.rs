@@ -8802,3 +8802,618 @@ fn review_graph_sibling_agy_nodes_use_distinct_ids_and_retry_node_key(cx: &mut T
         vec!["agy:standards-simplification".to_string()]
     );
 }
+
+#[gpui::test]
+fn review_graph_tab_renders_live_nodes_and_updates_on_stream_event(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    let now_ts = prost_types::Timestamp {
+        seconds: 1_796_000_000,
+        nanos: 0,
+    };
+    let later_ts = prost_types::Timestamp {
+        seconds: 1_796_000_045,
+        nanos: 0,
+    };
+
+    let edges = vec![
+        pb::ReviewGraphEdge {
+            from_node: "gate".to_string(),
+            to_node: "planner".to_string(),
+            label: "plan".to_string(),
+            style: String::new(),
+        },
+        pb::ReviewGraphEdge {
+            from_node: "gate".to_string(),
+            to_node: "codex:full".to_string(),
+            label: "full".to_string(),
+            style: String::new(),
+        },
+        pb::ReviewGraphEdge {
+            from_node: "planner".to_string(),
+            to_node: "agy:correctness-security".to_string(),
+            label: "lens".to_string(),
+            style: String::new(),
+        },
+        pb::ReviewGraphEdge {
+            from_node: "planner".to_string(),
+            to_node: "agy:infra-ops".to_string(),
+            label: "skipped".to_string(),
+            style: "dashed".to_string(),
+        },
+        pb::ReviewGraphEdge {
+            from_node: "codex:full".to_string(),
+            to_node: "synthesizer".to_string(),
+            label: "raw".to_string(),
+            style: String::new(),
+        },
+        pb::ReviewGraphEdge {
+            from_node: "agy:correctness-security".to_string(),
+            to_node: "synthesizer".to_string(),
+            label: "raw".to_string(),
+            style: String::new(),
+        },
+    ];
+
+    let initial_runs = vec![
+        pb::ReviewAuditRun {
+            id: 1,
+            audit_id: "aud_1".to_string(),
+            reviewer: "gate".to_string(),
+            node_key: "gate".to_string(),
+            node_kind: "gate".to_string(),
+            label: "Stage 0 Gate".to_string(),
+            status: pb::AuditRunStatus::Completed as i32,
+            started_at: Some(now_ts),
+            finished_at: Some(now_ts),
+            updated_at: Some(now_ts),
+            ..Default::default()
+        },
+        pb::ReviewAuditRun {
+            id: 2,
+            audit_id: "aud_1".to_string(),
+            reviewer: "agy".to_string(),
+            node_key: "planner".to_string(),
+            node_kind: "planner".to_string(),
+            label: "Planner".to_string(),
+            model: "gemini-4-neon-high".to_string(),
+            reasoning_effort: "high".to_string(),
+            status: pb::AuditRunStatus::Completed as i32,
+            started_at: Some(now_ts),
+            finished_at: Some(later_ts),
+            updated_at: Some(later_ts),
+            ..Default::default()
+        },
+        pb::ReviewAuditRun {
+            id: 3,
+            audit_id: "aud_1".to_string(),
+            reviewer: "codex".to_string(),
+            node_key: "codex:full".to_string(),
+            node_kind: "reviewer".to_string(),
+            label: "Codex Full".to_string(),
+            model: "gpt-6.3-astra".to_string(),
+            reasoning_effort: "ultra".to_string(),
+            raw_finding_count: 2,
+            status: pb::AuditRunStatus::Completed as i32,
+            started_at: Some(now_ts),
+            finished_at: Some(later_ts),
+            updated_at: Some(later_ts),
+            ..Default::default()
+        },
+        pb::ReviewAuditRun {
+            id: 4,
+            audit_id: "aud_1".to_string(),
+            reviewer: "agy".to_string(),
+            node_key: "agy:correctness-security".to_string(),
+            node_kind: "specialist".to_string(),
+            label: "Correctness & Security".to_string(),
+            model: "gemini-helium-high".to_string(),
+            assigned_skills: vec!["code-security".to_string()],
+            stage_message: "Checking lock order".to_string(),
+            status: pb::AuditRunStatus::Running as i32,
+            started_at: Some(now_ts),
+            updated_at: Some(later_ts),
+            ..Default::default()
+        },
+        pb::ReviewAuditRun {
+            id: 5,
+            audit_id: "aud_1".to_string(),
+            reviewer: "agy".to_string(),
+            node_key: "agy:infra-ops".to_string(),
+            node_kind: "specialist".to_string(),
+            label: "Infra & Ops".to_string(),
+            skip_reason: "no infra files changed".to_string(),
+            status: pb::AuditRunStatus::Skipped as i32,
+            updated_at: Some(later_ts),
+            ..Default::default()
+        },
+        pb::ReviewAuditRun {
+            id: 6,
+            audit_id: "aud_1".to_string(),
+            reviewer: "agy".to_string(),
+            node_key: "synthesizer".to_string(),
+            node_kind: "synthesizer".to_string(),
+            label: "Synthesizer".to_string(),
+            model: "gemini-helium-medium".to_string(),
+            status: pb::AuditRunStatus::Queued as i32,
+            updated_at: Some(later_ts),
+            ..Default::default()
+        },
+    ];
+
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        let detail = guard.detail_by_id.get_mut("rev_1").expect("rev_1");
+        let audit_detail = detail.latest_audit.as_mut().expect("latest_audit");
+        audit_detail.runs = initial_runs.clone();
+        if let Some(audit) = audit_detail.audit.as_mut() {
+            audit.status = pb::AuditStatus::Reviewing as i32;
+            audit.graph_edges = edges.clone();
+        }
+    }
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "graph stream rev_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .review_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let detail_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
+        .expect("detail entity");
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Graph, window, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+
+    let mut updated_runs = initial_runs;
+    updated_runs[3].status = pb::AuditRunStatus::Completed as i32;
+    updated_runs[3].raw_finding_count = 1;
+    updated_runs[3].finished_at = Some(later_ts);
+    updated_runs[5].status = pb::AuditRunStatus::Completed as i32;
+    updated_runs[5].started_at = Some(now_ts);
+    updated_runs[5].finished_at = Some(later_ts);
+
+    let updated_audit = pb::ReviewAuditDetail {
+        audit: Some(pb::ReviewAudit {
+            id: "aud_1".to_string(),
+            review_id: "rev_1".to_string(),
+            revision: 1,
+            mode: pb::AuditMode::Full as i32,
+            status: pb::AuditStatus::AwaitingTriage as i32,
+            graph_edges: edges,
+            created_at: Some(now_ts),
+            updated_at: Some(later_ts),
+            ..Default::default()
+        }),
+        runs: updated_runs,
+        findings: Vec::new(),
+        workflow_url: String::new(),
+    };
+    h.server.emit_event(pb::ReviewEvent {
+        event: "audit.updated".to_string(),
+        review_id: "rev_1".to_string(),
+        revision: 1,
+        audit_id: "aud_1".to_string(),
+        audit_status: "awaiting_triage".to_string(),
+        audit_detail: Some(updated_audit),
+        ..Default::default()
+    });
+
+    pump_until(visual_cx, "graph stream audit updated", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.detail
+                .as_ref()
+                .and_then(|d| d.latest_audit.as_ref())
+                .is_some_and(|a| {
+                    a.runs.iter().any(|r| {
+                        r.node_key == "agy:correctness-security"
+                            && r.status == pb::AuditRunStatus::Completed
+                    }) && a.runs.iter().any(|r| {
+                        r.node_key == "synthesizer" && r.status == pb::AuditRunStatus::Completed
+                    })
+                })
+        })
+    });
+    draw_frames(visual_cx, 2);
+}
+
+#[gpui::test]
+fn review_graph_node_click_filters_findings_including_agreed_and_restores_on_back(
+    cx: &mut TestAppContext,
+) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    let now_ts = prost_types::Timestamp {
+        seconds: 1_796_000_000,
+        nanos: 0,
+    };
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        let detail = guard.detail_by_id.get_mut("rev_1").expect("rev_1");
+        let audit_detail = detail.latest_audit.as_mut().expect("latest_audit");
+        audit_detail.runs = vec![
+            pb::ReviewAuditRun {
+                id: 21,
+                audit_id: "aud_1".to_string(),
+                reviewer: "codex".to_string(),
+                node_key: "codex:full".to_string(),
+                node_kind: "reviewer".to_string(),
+                label: "Codex Full".to_string(),
+                raw_finding_count: 2,
+                status: pb::AuditRunStatus::Completed as i32,
+                started_at: Some(now_ts),
+                finished_at: Some(now_ts),
+                updated_at: Some(now_ts),
+                ..Default::default()
+            },
+            pb::ReviewAuditRun {
+                id: 22,
+                audit_id: "aud_1".to_string(),
+                reviewer: "agy".to_string(),
+                node_key: "agy:correctness-security".to_string(),
+                node_kind: "specialist".to_string(),
+                label: "Correctness & Security".to_string(),
+                raw_finding_count: 1,
+                status: pb::AuditRunStatus::Completed as i32,
+                started_at: Some(now_ts),
+                finished_at: Some(now_ts),
+                updated_at: Some(now_ts),
+                ..Default::default()
+            },
+        ];
+        audit_detail.findings = vec![
+            pb::ReviewFinding {
+                id: 101,
+                audit_id: "aud_1".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 1,
+                reviewer: "codex".to_string(),
+                node_key: "codex:full".to_string(),
+                found_by_nodes: vec![
+                    "agy:correctness-security".to_string(),
+                    "codex:full".to_string(),
+                ],
+                anchor_verified: Some(true),
+                severity: pb::FindingSeverity::High as i32,
+                category: pb::FindingCategory::Bug as i32,
+                file_path: "desktop/src/ui/review/graph.rs".to_string(),
+                start_line: 10,
+                end_line: 12,
+                title: "Agreed finding".to_string(),
+                body_md: "Both reviewers flagged this path.".to_string(),
+                triage_status: pb::FindingTriageStatus::Confirmed as i32,
+                ..Default::default()
+            },
+            pb::ReviewFinding {
+                id: 102,
+                audit_id: "aud_1".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 1,
+                reviewer: "codex".to_string(),
+                node_key: "codex:full".to_string(),
+                found_by_nodes: vec!["codex:full".to_string()],
+                anchor_verified: Some(false),
+                severity: pb::FindingSeverity::Low as i32,
+                category: pb::FindingCategory::Standards as i32,
+                file_path: "desktop/src/ui/review/findings.rs".to_string(),
+                start_line: 20,
+                end_line: 22,
+                title: "Codex only finding".to_string(),
+                body_md: "Only codex reported this item.".to_string(),
+                triage_status: pb::FindingTriageStatus::Pending as i32,
+                ..Default::default()
+            },
+        ];
+        if let Some(audit) = audit_detail.audit.as_mut() {
+            audit.status = pb::AuditStatus::AwaitingHuman as i32;
+        }
+    }
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "filter rev_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .review_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let detail_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
+        .expect("detail entity");
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Graph, window, cx);
+            view.open_findings_for_node("agy:correctness-security".to_string(), window, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Findings);
+        assert_eq!(
+            view.findings_node_filter.as_deref(),
+            Some("agy:correctness-security")
+        );
+        let findings = &view
+            .detail
+            .as_ref()
+            .and_then(|d| d.latest_audit.as_ref())
+            .expect("audit")
+            .findings;
+        let matched: Vec<i64> = findings
+            .iter()
+            .filter(|f| f.matches_node_filter("agy:correctness-security"))
+            .map(|f| f.id)
+            .collect();
+        assert_eq!(matched, vec![101]);
+    });
+
+    visual_cx.update(|_, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_findings_node_filter(None, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.findings_node_filter, None);
+    });
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.go_back(window, cx));
+        });
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Graph);
+    });
+}
+
+#[gpui::test]
+fn review_graph_retry_targets_node_key_and_excludes_gate_and_planner(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    let now_ts = prost_types::Timestamp {
+        seconds: 1_796_000_000,
+        nanos: 0,
+    };
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        let detail = guard.detail_by_id.get_mut("rev_1").expect("rev_1");
+        let audit_detail = detail.latest_audit.as_mut().expect("latest_audit");
+        audit_detail.runs = vec![
+            pb::ReviewAuditRun {
+                id: 31,
+                audit_id: "aud_1".to_string(),
+                reviewer: "gate".to_string(),
+                node_key: "gate".to_string(),
+                node_kind: "gate".to_string(),
+                label: "Stage 0 Gate".to_string(),
+                status: pb::AuditRunStatus::Failed as i32,
+                error_message: "gate failed".to_string(),
+                started_at: Some(now_ts),
+                finished_at: Some(now_ts),
+                updated_at: Some(now_ts),
+                ..Default::default()
+            },
+            pb::ReviewAuditRun {
+                id: 32,
+                audit_id: "aud_1".to_string(),
+                reviewer: "agy".to_string(),
+                node_key: "planner".to_string(),
+                node_kind: "planner".to_string(),
+                label: "Planner".to_string(),
+                status: pb::AuditRunStatus::Failed as i32,
+                error_message: "planner failed".to_string(),
+                started_at: Some(now_ts),
+                finished_at: Some(now_ts),
+                updated_at: Some(now_ts),
+                ..Default::default()
+            },
+            pb::ReviewAuditRun {
+                id: 33,
+                audit_id: "aud_1".to_string(),
+                reviewer: "agy".to_string(),
+                node_key: "agy:correctness-security".to_string(),
+                node_kind: "specialist".to_string(),
+                label: "Correctness & Security".to_string(),
+                status: pb::AuditRunStatus::Failed as i32,
+                error_message: "specialist failed".to_string(),
+                started_at: Some(now_ts),
+                finished_at: Some(now_ts),
+                updated_at: Some(now_ts),
+                ..Default::default()
+            },
+            pb::ReviewAuditRun {
+                id: 34,
+                audit_id: "aud_1".to_string(),
+                reviewer: "agy".to_string(),
+                node_key: "synthesizer".to_string(),
+                node_kind: "synthesizer".to_string(),
+                label: "Synthesizer".to_string(),
+                status: pb::AuditRunStatus::Failed as i32,
+                error_message: "synthesizer failed".to_string(),
+                started_at: Some(now_ts),
+                finished_at: Some(now_ts),
+                updated_at: Some(now_ts),
+                ..Default::default()
+            },
+        ];
+        if let Some(audit) = audit_detail.audit.as_mut() {
+            audit.status = pb::AuditStatus::Failed as i32;
+        }
+    }
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "retry guard rev_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .review_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let detail_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
+        .expect("detail entity");
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Graph, window, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        let runs = &view
+            .detail
+            .as_ref()
+            .and_then(|d| d.latest_audit.as_ref())
+            .expect("audit")
+            .runs;
+        let by_key = |key: &str| {
+            runs.iter()
+                .find(|r| r.effective_node_key() == key)
+                .expect("run")
+        };
+        assert!(!by_key("gate").is_retryable_node());
+        assert!(!by_key("planner").is_retryable_node());
+        assert!(by_key("agy:correctness-security").is_retryable_node());
+        assert!(by_key("synthesizer").is_retryable_node());
+    });
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.retry_audit_run(
+                "aud_1".to_string(),
+                "synthesizer".to_string(),
+                "agy".to_string(),
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "synthesizer retried", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.busy
+                && view
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.latest_audit.as_ref())
+                    .is_some_and(|a| {
+                        a.runs.iter().any(|r| {
+                            r.node_key == "synthesizer" && r.status == pb::AuditRunStatus::Completed
+                        })
+                    })
+        })
+    });
+    let guard = h.server.state.lock().expect("lock state");
+    assert_eq!(guard.retry_run_calls, vec!["synthesizer".to_string()]);
+}
+
+#[gpui::test]
+fn review_graph_legacy_empty_edges_audit_renders_cleanly(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        let detail = guard.detail_by_id.get_mut("rev_1").expect("rev_1");
+        let audit_detail = detail.latest_audit.as_mut().expect("latest_audit");
+        audit_detail.runs = vec![pb::ReviewAuditRun {
+            id: 41,
+            audit_id: "aud_1".to_string(),
+            reviewer: "codex".to_string(),
+            status: pb::AuditRunStatus::Completed as i32,
+            ..Default::default()
+        }];
+        audit_detail.findings = vec![pb::ReviewFinding {
+            id: 201,
+            audit_id: "aud_1".to_string(),
+            review_id: "rev_1".to_string(),
+            revision: 1,
+            reviewer: "codex".to_string(),
+            anchor_verified: None,
+            severity: pb::FindingSeverity::Medium as i32,
+            category: pb::FindingCategory::Bug as i32,
+            title: "Legacy finding".to_string(),
+            body_md: "Pre-039 finding without graph fields.".to_string(),
+            triage_status: pb::FindingTriageStatus::Confirmed as i32,
+            ..Default::default()
+        }];
+        if let Some(audit) = audit_detail.audit.as_mut() {
+            audit.graph_edges.clear();
+            audit.status = pb::AuditStatus::AwaitingHuman as i32;
+        }
+    }
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "legacy rev_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .review_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let detail_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
+        .expect("detail entity");
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Graph, window, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Findings, window, cx);
+        });
+    });
+    draw_frames(visual_cx, 2);
+}

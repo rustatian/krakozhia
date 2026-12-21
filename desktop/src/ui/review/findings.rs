@@ -301,7 +301,11 @@ impl ReviewDetailView {
                 let view_pill = view.clone();
                 pills = pills.child(render_filter_pill(
                     SharedString::from(format!("findings-node-filter-{}", pill.node_key)),
-                    format!("{} ({})", short_node_badge_label(&pill.node_key), pill.active_count),
+                    format!(
+                        "{} ({})",
+                        short_node_badge_label(&pill.node_key),
+                        pill.active_count
+                    ),
                     selected,
                     palette,
                     move |_, cx| {
@@ -599,9 +603,7 @@ impl ReviewDetailView {
             Some(
                 tone_badge(label, ai_tone)
                     .id(SharedString::from(format!("finding-agreement-{fid}")))
-                    .tooltip(move |window, cx| {
-                        Tooltip::new(tooltip_text.clone()).build(window, cx)
-                    })
+                    .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                     .into_any_element(),
             )
         } else if !finding.effective_node_key().is_empty() {
@@ -1302,7 +1304,12 @@ mod tests {
 
         for case in cases {
             let nodes: Vec<String> = case.input.into_iter().map(str::to_string).collect();
-            assert_eq!(format_agreement_label(&nodes), case.expected, "{}", case.name);
+            assert_eq!(
+                format_agreement_label(&nodes),
+                case.expected,
+                "{}",
+                case.name
+            );
         }
     }
 
