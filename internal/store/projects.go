@@ -406,6 +406,10 @@ func (s *Store) MergeProject(ctx context.Context, from, to string) (MergeProject
 	}
 	res.ResourcesMoved = tag.RowsAffected()
 
+	if _, err := tx.Exec(ctx, `UPDATE review_skills SET project = $2, updated_at = NOW() WHERE project = $1`, src, target); err != nil {
+		return MergeProjectResult{}, err
+	}
+
 	tag, err = tx.Exec(ctx, `UPDATE reviews SET project = $2, updated_at = NOW() WHERE project = $1`, src, target)
 	if err != nil {
 		return MergeProjectResult{}, err
