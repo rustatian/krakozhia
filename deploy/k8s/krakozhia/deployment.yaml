@@ -38,11 +38,18 @@ spec:
             - name: grpc
               containerPort: 9090
               protocol: TCP
+            # Optional: internal plaintext gRPC listener for in-cluster workers only.
+            # - name: grpc-internal
+            #   containerPort: 9091
+            #   protocol: TCP
           env:
             - name: KRAKOZHIA_LISTEN
               value: ":8080"
             - name: KRAKOZHIA_GRPC_LISTEN
               value: ":9090"
+            # Optional: plaintext ClusterIP-only gRPC listener for in-cluster workers (Bearer auth).
+            # - name: KRAKOZHIA_GRPC_INTERNAL_LISTEN
+            #   value: ":9091"
             # Optional: canonical base URL for review and tutorial links (defaults to krakozhia://).
             # - name: KRAKOZHIA_PUBLIC_URL
             #   value: "krakozhia://"
@@ -79,6 +86,8 @@ spec:
             #   value: "default"
             # - name: KRAKOZHIA_TEMPORAL_TASK_QUEUE
             #   value: "krakozhia-review-workflow"
+            # - name: KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER
+            #   value: "true"
             # - name: KRAKOZHIA_TEMPORAL_UI_URL
             #   value: "https://temporal.example.com"
           envFrom:

@@ -4,6 +4,8 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -904,21 +906,114 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 	})
 
-	t.Run("worker_stop_channel_aborts_cli_with_err_worker_shutdown", func(t *testing.T) {
+	t.Run("worker_stop_channel_drains_inflight_cli_to_completion", func(t *testing.T) {
 		t.Parallel()
 		tmpDir := t.TempDir()
-		fakeAgy := filepath.Join(tmpDir, "fake-agy-slow")
-		script := "#!/bin/sh\nsleep 30\n"
+		sentinel := filepath.Join(tmpDir, "ready")
+		release := filepath.Join(tmpDir, "release")
+		fakeAgy := filepath.Join(tmpDir, "fake-agy-drain")
+		script := "#!/bin/sh\n" +
+			"trap 'echo unexpected SIGTERM >&2; exit 99' TERM\n" +
+			"touch \"" + sentinel + "\"\n" +
+			"while [ ! -f \"" + release + "\" ]; do sleep 0.05; done\n" +
+			"printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"agy-drain-1\"}'\n" +
+			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-drain-1\",\"status\":\"SUCCESS\",\"structured_output\":{\"summary_md\":\"Drained cleanly.\",\"findings\":[]}}}'\n"
 		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
-			t.Fatalf("write slow fake agy: %v", err)
+			t.Fatalf("write drain fake agy: %v", err)
+		}
+
+		var completeCalls, failCalls atomic.Int32
+		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+			getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+				return &pb.GetReviewAuditContextResponse{
+					ReviewDetail: &pb.ReviewAuditDetailPayload{
+						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+						Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 1},
+						Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
+					},
+				}, nil
+			},
+			completeRun: func(_ context.Context, _ *pb.CompleteReviewAuditRunRequest) (*pb.CompleteReviewAuditRunResponse, error) {
+				completeCalls.Add(1)
+				return &pb.CompleteReviewAuditRunResponse{}, nil
+			},
+			failRun: func(_ context.Context, _ *pb.FailReviewAuditRunRequest) (*pb.FailReviewAuditRunResponse, error) {
+				failCalls.Add(1)
+				return &pb.FailReviewAuditRunResponse{}, nil
+			},
+		})
+
+		acts := &reviewWorkerActivities{
+			client:       apiClient,
+			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
+			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
+		}
+
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestActivityEnvironment()
+		env.RegisterActivityWithOptions(acts.RunReviewer, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewer})
+		stopCh := make(chan struct{})
+		env.SetWorkerStopChannel(stopCh)
+		go func() {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(sentinel); err == nil {
+					close(stopCh)
+					time.Sleep(100 * time.Millisecond)
+					_ = os.WriteFile(release, []byte("go"), 0o600)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			close(stopCh)
+			_ = os.WriteFile(release, []byte("go"), 0o600)
+		}()
+
+		val, err := env.ExecuteActivity(reviewwf.ActivityRunReviewer, reviewwf.ReviewerTaskInput{
+			AuditID:  "aud_drain",
+			ReviewID: "rev_1",
+			Revision: 1,
+			Mode:     reviewwf.AuditModeFull,
+			Reviewer: reviewwf.ReviewerAgy,
+		})
+		if err != nil {
+			t.Fatalf("expected draining RunReviewer to succeed, got %v", err)
+		}
+		var res reviewwf.ReviewerTaskResult
+		if err := val.Get(&res); err != nil {
+			t.Fatalf("decode result: %v", err)
+		}
+		if res.SessionID != "agy-drain-1" {
+			t.Fatalf("SessionID = %q, want agy-drain-1", res.SessionID)
+		}
+		if completeCalls.Load() != 1 {
+			t.Fatalf("completeCalls = %d, want 1", completeCalls.Load())
+		}
+		if failCalls.Load() != 0 {
+			t.Fatalf("failCalls = %d, want 0", failCalls.Load())
+		}
+	})
+
+	t.Run("worker_stop_skips_fresh_session_fallback_on_draining_worker", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		sentinel := filepath.Join(tmpDir, "ready")
+		release := filepath.Join(tmpDir, "release")
+		countFile := filepath.Join(tmpDir, "count")
+		fakeAgy := filepath.Join(tmpDir, "fake-agy-stale")
+		script := "#!/bin/sh\n" +
+			"echo x >> \"" + countFile + "\"\n" +
+			"touch \"" + sentinel + "\"\n" +
+			"while [ ! -f \"" + release + "\" ]; do sleep 0.05; done\n" +
+			"echo 'session stale-1 not found' >&2\n" +
+			"exit 1\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
+			t.Fatalf("write stale fake agy: %v", err)
 		}
 
 		var failCalls atomic.Int32
 		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
-			getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
-				if req.GetReviewId() != "rev_1" {
-					return nil, status.Error(codes.NotFound, "not found")
-				}
+			getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
 				return &pb.GetReviewAuditContextResponse{
 					ReviewDetail: &pb.ReviewAuditDetailPayload{
 						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
@@ -944,48 +1039,63 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		env.RegisterActivityWithOptions(acts.RunReviewer, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewer})
 		stopCh := make(chan struct{})
 		env.SetWorkerStopChannel(stopCh)
-		time.AfterFunc(150*time.Millisecond, func() { close(stopCh) })
+		go func() {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(sentinel); err == nil {
+					close(stopCh)
+					time.Sleep(50 * time.Millisecond)
+					_ = os.WriteFile(release, []byte("go"), 0o600)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			close(stopCh)
+			_ = os.WriteFile(release, []byte("go"), 0o600)
+		}()
 
 		_, err := env.ExecuteActivity(reviewwf.ActivityRunReviewer, reviewwf.ReviewerTaskInput{
-			AuditID:  "aud_stop",
-			ReviewID: "rev_1",
-			Revision: 1,
-			Mode:     reviewwf.AuditModeFull,
-			Reviewer: reviewwf.ReviewerAgy,
+			AuditID:        "aud_stop_stale",
+			ReviewID:       "rev_1",
+			Revision:       1,
+			Mode:           reviewwf.AuditModeFull,
+			Reviewer:       reviewwf.ReviewerAgy,
+			PriorSessionID: "stale-1",
 		})
 		appErr, ok := errors.AsType[*temporal.ApplicationError](err)
 		if !ok || appErr.NonRetryable() || !strings.Contains(appErr.Message(), worker.ErrWorkerShutdown.Error()) {
-			t.Fatalf("expected retryable worker.ErrWorkerShutdown ApplicationError on worker stop, got %v", err)
+			t.Fatalf("expected retryable worker.ErrWorkerShutdown ApplicationError, got %v", err)
+		}
+		rawCount, readErr := os.ReadFile(countFile)
+		if readErr != nil {
+			t.Fatalf("read count file: %v", readErr)
+		}
+		if lines := strings.Count(string(rawCount), "\n"); lines != 1 {
+			t.Fatalf("fake agy invoked %d times, want 1 (no fresh fallback during drain)", lines)
 		}
 		if failCalls.Load() != 0 {
-			t.Fatalf("expected worker shutdown NOT to mark run failed, got %d fail calls", failCalls.Load())
+			t.Fatalf("failCalls = %d, want 0", failCalls.Load())
 		}
 	})
 
-	t.Run("worker_stop_flushes_buffered_session_with_activity_context", func(t *testing.T) {
+	t.Run("worker_stop_during_reset_session_skips_fresh_fallback", func(t *testing.T) {
 		t.Parallel()
 		tmpDir := t.TempDir()
-		sentinel := filepath.Join(tmpDir, "ready")
-		fakeAgy := filepath.Join(tmpDir, "fake-agy-trap")
+		countFile := filepath.Join(tmpDir, "count")
+		fakeAgy := filepath.Join(tmpDir, "fake-agy-stale-reset")
 		script := "#!/bin/sh\n" +
-			"trap 'printf \"{\\\"event\\\":\\\"init\\\",\\\"conversation_id\\\":\\\"agy-stop-sess-42\\\"}\\n\"; exit 0' TERM\n" +
-			"touch " + sentinel + "\n" +
-			"while :; do sleep 1 & wait $!; done\n"
+			"echo x >> \"" + countFile + "\"\n" +
+			"echo 'session stale-1 not found' >&2\n" +
+			"exit 1\n"
 		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
-			t.Fatalf("write trap fake agy: %v", err)
+			t.Fatalf("write stale reset fake agy: %v", err)
 		}
 
-		var (
-			statusMu       sync.Mutex
-			statusSessions []string
-			hbSessionsMu   sync.Mutex
-			heartbeatSids  []string
-		)
+		stopCh := make(chan struct{})
+		var closeOnce sync.Once
+		var failCalls atomic.Int32
 		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
-			getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
-				if req.GetReviewId() != "rev_1" {
-					return nil, status.Error(codes.NotFound, "not found")
-				}
+			getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
 				return &pb.GetReviewAuditContextResponse{
 					ReviewDetail: &pb.ReviewAuditDetailPayload{
 						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
@@ -995,14 +1105,14 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 				}, nil
 			},
 			updateRunStatus: func(_ context.Context, req *pb.UpdateReviewAuditRunStatusRequest) (*pb.UpdateReviewAuditRunStatusResponse, error) {
-				if req.GetReviewer() == store.ReviewerAgy && req.GetSessionId() != "" {
-					statusMu.Lock()
-					statusSessions = append(statusSessions, req.GetSessionId())
-					statusMu.Unlock()
+				if strings.Contains(req.GetStageMessage(), "Previous session unavailable") {
+					closeOnce.Do(func() { close(stopCh) })
 				}
-				return &pb.UpdateReviewAuditRunStatusResponse{
-					Run: &pb.ReviewAuditRun{Reviewer: store.ReviewerAgy, Status: pb.AuditRunStatus_AUDIT_RUN_STATUS_RUNNING, SessionId: req.GetSessionId()},
-				}, nil
+				return &pb.UpdateReviewAuditRunStatusResponse{}, nil
+			},
+			failRun: func(_ context.Context, _ *pb.FailReviewAuditRunRequest) (*pb.FailReviewAuditRunResponse, error) {
+				failCalls.Add(1)
+				return &pb.FailReviewAuditRunResponse{}, nil
 			},
 		})
 
@@ -1015,52 +1125,166 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		var suite testsuite.WorkflowTestSuite
 		env := suite.NewTestActivityEnvironment()
 		env.RegisterActivityWithOptions(acts.RunReviewer, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewer})
-		env.SetOnActivityHeartbeatListener(func(_ *activity.Info, details converter.EncodedValues) {
-			var hb reviewwf.ReviewerHeartbeat
-			if err := details.Get(&hb); err == nil && hb.SessionID != "" {
-				hbSessionsMu.Lock()
-				heartbeatSids = append(heartbeatSids, hb.SessionID)
-				hbSessionsMu.Unlock()
-			}
-		})
-		stopCh := make(chan struct{})
 		env.SetWorkerStopChannel(stopCh)
+
+		_, err := env.ExecuteActivity(reviewwf.ActivityRunReviewer, reviewwf.ReviewerTaskInput{
+			AuditID:        "aud_stop_reset",
+			ReviewID:       "rev_1",
+			Revision:       1,
+			Mode:           reviewwf.AuditModeFull,
+			Reviewer:       reviewwf.ReviewerAgy,
+			PriorSessionID: "stale-1",
+		})
+		appErr, ok := errors.AsType[*temporal.ApplicationError](err)
+		if !ok || appErr.NonRetryable() || !strings.Contains(appErr.Message(), worker.ErrWorkerShutdown.Error()) {
+			t.Fatalf("expected retryable worker.ErrWorkerShutdown ApplicationError, got %v", err)
+		}
+		rawCount, readErr := os.ReadFile(countFile)
+		if readErr != nil {
+			t.Fatalf("read count file: %v", readErr)
+		}
+		if lines := strings.Count(string(rawCount), "\n"); lines != 1 {
+			t.Fatalf("fake agy invoked %d times, want 1 (no fresh fallback when stop arrives during ResetSession)", lines)
+		}
+		if failCalls.Load() != 0 {
+			t.Fatalf("failCalls = %d, want 0", failCalls.Load())
+		}
+	})
+
+	t.Run("explicit_activity_cancellation_aborts_cli_immediately", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		sentinel := filepath.Join(tmpDir, "ready")
+		fakeAgy := filepath.Join(tmpDir, "fake-agy-slow")
+		script := "#!/bin/sh\ntouch \"" + sentinel + "\"\nexec sleep 30\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
+			t.Fatalf("write slow fake agy: %v", err)
+		}
+
+		var failCalls atomic.Int32
+		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+			getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+				return &pb.GetReviewAuditContextResponse{
+					ReviewDetail: &pb.ReviewAuditDetailPayload{
+						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+						Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 1},
+						Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
+					},
+				}, nil
+			},
+			failRun: func(_ context.Context, _ *pb.FailReviewAuditRunRequest) (*pb.FailReviewAuditRunResponse, error) {
+				failCalls.Add(1)
+				return &pb.FailReviewAuditRunResponse{}, nil
+			},
+		})
+
+		acts := &reviewWorkerActivities{
+			client:       apiClient,
+			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
+			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
+		}
+
+		bgCtx, cancelBG := context.WithCancelCause(t.Context())
+		defer cancelBG(nil)
+
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestActivityEnvironment()
+		env.SetWorkerOptions(worker.Options{BackgroundActivityContext: bgCtx})
+		env.RegisterActivityWithOptions(acts.RunReviewer, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewer})
 		go func() {
 			deadline := time.Now().Add(5 * time.Second)
 			for time.Now().Before(deadline) {
 				if _, err := os.Stat(sentinel); err == nil {
-					close(stopCh)
+					cancelBG(temporal.NewCanceledError())
 					return
 				}
 				time.Sleep(10 * time.Millisecond)
 			}
-			close(stopCh)
+			cancelBG(temporal.NewCanceledError())
 		}()
 
+		start := time.Now()
 		_, err := env.ExecuteActivity(reviewwf.ActivityRunReviewer, reviewwf.ReviewerTaskInput{
-			AuditID:  "aud_stop_hb",
+			AuditID:  "aud_cancel",
 			ReviewID: "rev_1",
 			Revision: 1,
 			Mode:     reviewwf.AuditModeFull,
 			Reviewer: reviewwf.ReviewerAgy,
 		})
-		appErr, ok := errors.AsType[*temporal.ApplicationError](err)
-		if !ok || appErr.NonRetryable() || !strings.Contains(appErr.Message(), worker.ErrWorkerShutdown.Error()) {
-			t.Fatalf("expected retryable worker.ErrWorkerShutdown ApplicationError on worker stop, got %v", err)
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("explicit cancellation took %v, expected immediate abort", elapsed)
+		}
+		if !temporal.IsCanceledError(err) && !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected canceled error on explicit cancellation, got %v", err)
+		}
+		if failCalls.Load() != 0 {
+			t.Fatalf("failCalls = %d, want 0", failCalls.Load())
+		}
+	})
+
+	t.Run("worker_stop_timeout_context_cause_returns_err_worker_shutdown", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		sentinel := filepath.Join(tmpDir, "ready")
+		fakeAgy := filepath.Join(tmpDir, "fake-agy-slow-timeout")
+		script := "#!/bin/sh\ntouch \"" + sentinel + "\"\nexec sleep 30\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
+			t.Fatalf("write slow fake agy: %v", err)
 		}
 
-		statusMu.Lock()
-		gotStatus := slices.Clone(statusSessions)
-		statusMu.Unlock()
-		if !slices.Contains(gotStatus, "agy-stop-sess-42") {
-			t.Fatalf("expected shutdown progress status push to deliver session agy-stop-sess-42 using activity ctx, got %v", gotStatus)
+		var failCalls atomic.Int32
+		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+			getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+				return &pb.GetReviewAuditContextResponse{
+					ReviewDetail: &pb.ReviewAuditDetailPayload{
+						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+						Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 1},
+						Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
+					},
+				}, nil
+			},
+			failRun: func(_ context.Context, _ *pb.FailReviewAuditRunRequest) (*pb.FailReviewAuditRunResponse, error) {
+				failCalls.Add(1)
+				return &pb.FailReviewAuditRunResponse{}, nil
+			},
+		})
+
+		acts := &reviewWorkerActivities{
+			client:       apiClient,
+			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
+			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 		}
 
-		hbSessionsMu.Lock()
-		gotHB := slices.Clone(heartbeatSids)
-		hbSessionsMu.Unlock()
-		if !slices.Contains(gotHB, "agy-stop-sess-42") {
-			t.Fatalf("expected shutdown progress heartbeat to record session agy-stop-sess-42, got %v", gotHB)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		go func() {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(sentinel); err == nil {
+					cancel(worker.ErrWorkerShutdown)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			cancel(worker.ErrWorkerShutdown)
+		}()
+
+		start := time.Now()
+		_, err := acts.RunReviewer(ctx, reviewwf.ReviewerTaskInput{
+			AuditID:  "aud_stop_timeout",
+			ReviewID: "rev_1",
+			Revision: 1,
+			Mode:     reviewwf.AuditModeFull,
+			Reviewer: reviewwf.ReviewerAgy,
+		})
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("stop timeout abort took %v, expected immediate abort", elapsed)
+		}
+		if !errors.Is(err, worker.ErrWorkerShutdown) {
+			t.Fatalf("err = %v, want worker.ErrWorkerShutdown", err)
+		}
+		if failCalls.Load() != 0 {
+			t.Fatalf("failCalls = %d, want 0", failCalls.Load())
 		}
 	})
 }
@@ -1095,7 +1319,7 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 		},
 	})
 
-	acts := &reviewWorkerActivities{client: apiClient}
+	acts := &workflowActivities{callbacks: apiWorkflowCallbacks{client: apiClient}}
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
@@ -1417,5 +1641,342 @@ func TestParseReviewerJSONLStreamErrorsAndFallback(t *testing.T) {
 				t.Errorf("StreamError = %q, want substring %q", got.StreamError, tc.wantErrSub)
 			}
 		})
+	}
+}
+
+type stubWorkflowCallbacks struct {
+	finalizeErr error
+}
+
+func (s stubWorkflowCallbacks) FinalizeAudit(context.Context, *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
+	return nil, s.finalizeErr
+}
+
+func (s stubWorkflowCallbacks) CancelAudit(context.Context, string, string, string) error {
+	return nil
+}
+
+func (s stubWorkflowCallbacks) RecordFailedFollowup(context.Context, *store.RecordReviewFindingReplyInput) error {
+	return nil
+}
+
+func TestWorkflowActivitiesDirectStoreErrorClassification(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name             string
+		err              error
+		wantAppErrType   string
+		wantNonRetryable bool
+	}{
+		{name: "invalid_input", err: fmt.Errorf("bad payload: %w", store.ErrInvalidInput), wantAppErrType: reviewwf.ErrTypeInvalidInput, wantNonRetryable: true},
+		{name: "not_found", err: store.ErrNotFound, wantAppErrType: reviewwf.ErrTypeInvalidInput, wantNonRetryable: true},
+		{name: "conflict", err: store.ErrConflict, wantAppErrType: reviewwf.ErrTypeInvalidInput, wantNonRetryable: true},
+		{name: "transient_db_error", err: errors.New("connection reset")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			acts := &workflowActivities{callbacks: stubWorkflowCallbacks{finalizeErr: tc.err}}
+			_, err := acts.FinalizeAudit(t.Context(), reviewwf.FinalizeAuditInput{ReviewID: "rev_1", AuditID: "aud_1"})
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			appErr, ok := errors.AsType[*temporal.ApplicationError](err)
+			if tc.wantAppErrType == "" {
+				if ok {
+					t.Fatalf("expected retryable plain error, got ApplicationError %v", appErr)
+				}
+				return
+			}
+			if !ok {
+				t.Fatalf("expected ApplicationError(%s), got %T: %v", tc.wantAppErrType, err, err)
+			}
+			if appErr.Type() != tc.wantAppErrType {
+				t.Fatalf("ApplicationError.Type() = %q, want %q", appErr.Type(), tc.wantAppErrType)
+			}
+			if appErr.NonRetryable() != tc.wantNonRetryable {
+				t.Fatalf("ApplicationError.NonRetryable() = %v, want %v", appErr.NonRetryable(), tc.wantNonRetryable)
+			}
+		})
+	}
+}
+
+func TestValidateConfig(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	fakeBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	cases := []struct {
+		name      string
+		cfg       *Config
+		wantErr   bool
+		wantErrIs error
+		wantQueue string
+		wantRevs  []string
+	}{
+		{
+			name:    "missing_temporal_address",
+			cfg:     &Config{AgyConcurrency: 1, CodexConcurrency: 1},
+			wantErr: true,
+		},
+		{
+			name: "activity_only_single_reviewer_ignores_disabled_codex_concurrency",
+			cfg: &Config{
+				TemporalAddress:       "127.0.0.1:7233",
+				DisableWorkflowWorker: true,
+				Reviewers:             []string{store.ReviewerAgy},
+				AgyCmd:                fakeBin,
+				AgyConcurrency:        1,
+				CodexConcurrency:      0,
+			},
+			wantRevs: []string{store.ReviewerAgy},
+		},
+		{
+			name: "non_positive_concurrency_for_enabled_reviewer_rejected",
+			cfg: &Config{
+				TemporalAddress:  "127.0.0.1:7233",
+				Reviewers:        []string{store.ReviewerAgy},
+				AgyCmd:           fakeBin,
+				AgyConcurrency:   0,
+				CodexConcurrency: 1,
+			},
+			wantErr: true,
+		},
+		{
+			name: "non_positive_concurrency_for_custom_reviewer_rejected",
+			cfg: &Config{
+				TemporalAddress:  "127.0.0.1:7233",
+				Reviewers:        []string{"claude"},
+				AgyConcurrency:   0,
+				CodexConcurrency: 1,
+			},
+			wantErr: true,
+		},
+		{
+			name: "default_workflow_task_queue_populated",
+			cfg: &Config{
+				TemporalAddress:  "127.0.0.1:7233",
+				Reviewers:        []string{store.ReviewerCodex},
+				CodexCmd:         fakeBin,
+				CodexConcurrency: 1,
+			},
+			wantQueue: reviewwf.DefaultWorkflowTaskQueue,
+			wantRevs:  []string{store.ReviewerCodex},
+		},
+		{
+			name: "invalid_reviewer_name_rejected",
+			cfg: &Config{
+				TemporalAddress:  "127.0.0.1:7233",
+				Reviewers:        []string{"bad/reviewer"},
+				AgyConcurrency:   1,
+				CodexConcurrency: 1,
+			},
+			wantErr:   true,
+			wantErrIs: store.ErrInvalidInput,
+		},
+		{
+			name: "missing_executable_rejected",
+			cfg: &Config{
+				TemporalAddress: "127.0.0.1:7233",
+				Reviewers:       []string{store.ReviewerAgy},
+				AgyCmd:          filepath.Join(tmpDir, "missing-cli"),
+				AgyConcurrency:  1,
+			},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bins, err := validateConfig(tc.cfg)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateConfig err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if tc.wantErr {
+				if tc.wantErrIs != nil && !errors.Is(err, tc.wantErrIs) {
+					t.Fatalf("validateConfig err = %v, want errors.Is(%v)", err, tc.wantErrIs)
+				}
+				return
+			}
+			if tc.cfg.WorkflowTaskQueue != tc.wantQueue {
+				t.Fatalf("WorkflowTaskQueue = %q, want %q", tc.cfg.WorkflowTaskQueue, tc.wantQueue)
+			}
+			if !slices.Equal(tc.cfg.Reviewers, tc.wantRevs) {
+				t.Fatalf("Reviewers = %v, want %v", tc.cfg.Reviewers, tc.wantRevs)
+			}
+			for _, rev := range tc.wantRevs {
+				if bins[rev] == "" {
+					t.Fatalf("resolved bin missing for reviewer %q", rev)
+				}
+			}
+		})
+	}
+}
+
+type fakeWorkflowWorker struct {
+	stopCalls atomic.Int32
+}
+
+func (f *fakeWorkflowWorker) Stop() {
+	f.stopCalls.Add(1)
+}
+
+func TestRunWorkflowWorkerLoop(t *testing.T) {
+	t.Parallel()
+	discardLogger := slog.New(slog.DiscardHandler)
+
+	t.Run("retries_start_failures_and_stops_on_cancel", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var attempts atomic.Int32
+		handle := &fakeWorkflowWorker{}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runWorkflowWorkerLoop(ctx, func() (workflowWorkerHandle, <-chan error, error) {
+				if attempts.Add(1) < 3 {
+					return nil, nil, errors.New("temporal unavailable")
+				}
+				cancel()
+				return handle, make(chan error, 1), nil
+			}, discardLogger, "test-q", 5*time.Millisecond, 20*time.Millisecond)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for runWorkflowWorkerLoop")
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts.Load())
+		}
+		if handle.stopCalls.Load() != 1 {
+			t.Fatalf("stopCalls = %d, want 1", handle.stopCalls.Load())
+		}
+	})
+
+	t.Run("restarts_fresh_worker_after_fatal_error", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var (
+			attempts atomic.Int32
+			mu       sync.Mutex
+			handles  []*fakeWorkflowWorker
+		)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runWorkflowWorkerLoop(ctx, func() (workflowWorkerHandle, <-chan error, error) {
+				n := attempts.Add(1)
+				h := &fakeWorkflowWorker{}
+				fatalCh := make(chan error, 1)
+				mu.Lock()
+				handles = append(handles, h)
+				mu.Unlock()
+				if n == 1 {
+					fatalCh <- errors.New("fatal stream drop")
+				} else {
+					cancel()
+				}
+				return h, fatalCh, nil
+			}, discardLogger, "test-q", 5*time.Millisecond, 20*time.Millisecond)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for runWorkflowWorkerLoop")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(handles) != 2 {
+			t.Fatalf("len(handles) = %d, want 2", len(handles))
+		}
+		if handles[0].stopCalls.Load() != 1 || handles[1].stopCalls.Load() != 1 {
+			t.Fatalf("expected each worker stopped once, got %d and %d", handles[0].stopCalls.Load(), handles[1].stopCalls.Load())
+		}
+	})
+
+	t.Run("cancels_promptly_during_backoff", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			defer close(done)
+			runWorkflowWorkerLoop(ctx, func() (workflowWorkerHandle, <-chan error, error) {
+				go func() {
+					time.Sleep(20 * time.Millisecond)
+					cancel()
+				}()
+				return nil, nil, errors.New("temporal unavailable")
+			}, discardLogger, "test-q", 5*time.Second, 5*time.Second)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for backoff cancellation")
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("backoff cancellation took %v, expected prompt exit", elapsed)
+		}
+	})
+}
+
+func TestActivityHeartbeaterSkipsPerEventHeartbeatDuringDrain(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu   sync.Mutex
+		seen []reviewwf.ReviewerHeartbeat
+	)
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestActivityEnvironment()
+	stopCh := make(chan struct{})
+	env.SetWorkerStopChannel(stopCh)
+	env.SetOnActivityHeartbeatListener(func(_ *activity.Info, details converter.EncodedValues) {
+		var hb reviewwf.ReviewerHeartbeat
+		if err := details.Get(&hb); err == nil {
+			mu.Lock()
+			seen = append(seen, hb)
+			mu.Unlock()
+		}
+	})
+	actFn := func(ctx context.Context) error {
+		hb := startActivityHeartbeater(ctx, nil, "rev_1", "aud_1", store.ReviewerAgy, "sess-1", "start")
+		defer hb.Close()
+		close(stopCh)
+		hb.Update(ctx, "sess-1", "step-1")
+		hb.Update(ctx, "sess-1", "step-2")
+		hb.Update(ctx, "sess-2", "step-3")
+		return nil
+	}
+	env.RegisterActivity(actFn)
+	if _, err := env.ExecuteActivity(actFn); err != nil {
+		t.Fatalf("ExecuteActivity: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("heartbeat count = %d (%+v), want 2 (initial + session change only)", len(seen), seen)
+	}
+	if seen[0].SessionID != "sess-1" || seen[0].Stage != "start" {
+		t.Fatalf("first heartbeat = %+v, want sess-1/start", seen[0])
+	}
+	if seen[1].SessionID != "sess-2" || seen[1].Stage != "step-3" {
+		t.Fatalf("second heartbeat = %+v, want sess-2/step-3", seen[1])
 	}
 }

@@ -247,6 +247,13 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "review_worker_help",
+			args: []string{"review", "worker", "--help"},
+			wantContains: []string{
+				"--workflow-worker",
+			},
+		},
+		{
 			name: "tutorial_group_help",
 			args: []string{"tutorial", "--help"},
 			wantContains: []string{
@@ -376,6 +383,8 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 				"KRAKOZHIA_DB_DSN",
 				"KRAKOZHIA_API_TOKEN",
 				"KRAKOZHIA_LISTEN",
+				"KRAKOZHIA_GRPC_INTERNAL_LISTEN",
+				"KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER",
 				"KRAKOZHIA_VERTEX_PROJECT",
 			},
 		},

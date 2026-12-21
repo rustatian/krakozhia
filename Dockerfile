@@ -11,5 +11,6 @@ FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/krakozhia /krakozhia
 EXPOSE 8080
 EXPOSE 9090
+EXPOSE 9091
 ENTRYPOINT ["/krakozhia"]
 CMD ["serve"]

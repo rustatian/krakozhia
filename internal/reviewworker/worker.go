@@ -7,15 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"google.golang.org/grpc/codes"
@@ -35,29 +36,78 @@ const (
 )
 
 const (
-	reviewHeartbeatInterval    = 15 * time.Second
-	reviewStatusPushMinGap     = 5 * time.Second
-	reviewStatusPushTimeout    = 3 * time.Second
-	reviewWorkerStopTimeout    = 15 * time.Second
-	defaultReviewerMaxAttempts = int32(3)
+	reviewHeartbeatInterval         = 15 * time.Second
+	reviewStatusPushMinGap          = 5 * time.Second
+	reviewStatusPushTimeout         = 3 * time.Second
+	reviewWorkflowWorkerStopTimeout = 15 * time.Second
+	reviewActivityWorkerStopTimeout = reviewwf.DefaultReviewerRunTimeout
+	workflowWorkerInitialBackoff    = 2 * time.Second
+	workflowWorkerMaxBackoff        = 30 * time.Second
+	workflowWorkerHealthyReset      = 30 * time.Second
+	defaultReviewerMaxAttempts      = int32(3)
 )
+
+// WorkflowCallbacks persists workflow-level audit lifecycle transitions for ReviewAuditWorkflow.
+type WorkflowCallbacks interface {
+	FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error)
+	CancelAudit(ctx context.Context, reviewID, auditID, reason string) error
+	RecordFailedFollowup(ctx context.Context, in *store.RecordReviewFindingReplyInput) error
+}
+
+type apiWorkflowCallbacks struct {
+	client *apiclient.Client
+}
+
+func (c apiWorkflowCallbacks) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
+	res, err := c.client.FinalizeReviewAudit(ctx, in.ReviewID, in.AuditID, &api.FinalizeReviewAuditRequest{
+		FailedReviewers: in.FailedReviewers,
+		RebuttalFailure: in.RebuttalFailure,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.Runs, nil
+}
+
+func (c apiWorkflowCallbacks) CancelAudit(ctx context.Context, reviewID, auditID, reason string) error {
+	_, err := c.client.CancelReviewAudit(ctx, reviewID, auditID, reason)
+	return err
+}
+
+func (c apiWorkflowCallbacks) RecordFailedFollowup(ctx context.Context, in *store.RecordReviewFindingReplyInput) error {
+	_, err := c.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &api.ReplyReviewFindingRequest{
+		ReplyToMessageID: in.ReplyToMessageID,
+		Reviewer:         in.Reviewer,
+		Stance:           in.Stance,
+		BodyMD:           in.BodyMD,
+	})
+	return err
+}
 
 // Config configures the local Temporal multi-agent review worker.
 type Config struct {
-	TemporalAddress     string
-	TemporalNamespace   string
-	WorkflowTaskQueue   string
-	ReviewerQueuePrefix string
-	Reviewers           []string
-	AgyCmd              string
-	AgyMode             string
-	CodexCmd            string
-	AgyConcurrency      int
-	CodexConcurrency    int
-	WorkRoot            string
-	RepoMap             map[string]string
-	SkillsDirs          []string
-	Stdout              io.Writer
+	TemporalAddress       string
+	TemporalNamespace     string
+	WorkflowTaskQueue     string
+	ReviewerQueuePrefix   string
+	DisableWorkflowWorker bool
+	Reviewers             []string
+	AgyCmd                string
+	AgyMode               string
+	CodexCmd              string
+	AgyConcurrency        int
+	CodexConcurrency      int
+	WorkRoot              string
+	RepoMap               map[string]string
+	SkillsDirs            []string
+	Stdout                io.Writer
+}
+
+func reviewerConcurrency(cfg *Config, reviewer string) int {
+	if reviewer == store.ReviewerCodex {
+		return cfg.CodexConcurrency
+	}
+	return cfg.AgyConcurrency
 }
 
 func validateConfig(cfg *Config) (map[string]string, error) {
@@ -67,8 +117,8 @@ func validateConfig(cfg *Config) (map[string]string, error) {
 	if cfg.TemporalAddress == "" {
 		return nil, errors.New("temporal-address is required")
 	}
-	if cfg.AgyConcurrency <= 0 || cfg.CodexConcurrency <= 0 {
-		return nil, errors.New("reviewer concurrency must be positive")
+	if !cfg.DisableWorkflowWorker {
+		cfg.WorkflowTaskQueue = cmp.Or(strings.TrimSpace(cfg.WorkflowTaskQueue), reviewwf.DefaultWorkflowTaskQueue)
 	}
 	if cfg.WorkRoot != "" {
 		absRoot, err := filepath.Abs(cfg.WorkRoot)
@@ -97,6 +147,9 @@ func validateConfig(cfg *Config) (map[string]string, error) {
 		if _, exists := resolvedBins[norm]; exists {
 			continue
 		}
+		if reviewerConcurrency(cfg, norm) <= 0 {
+			return nil, fmt.Errorf("%s concurrency must be positive", norm)
+		}
 		var rawBin string
 		switch norm {
 		case store.ReviewerAgy:
@@ -117,7 +170,115 @@ func validateConfig(cfg *Config) (map[string]string, error) {
 	return resolvedBins, nil
 }
 
-// Run connects to Temporal and polls the review workflow and per-reviewer activity queues until ctx is canceled.
+type workflowWorkerHandle interface {
+	Stop()
+}
+
+func newWorkflowWorker(
+	tc client.Client,
+	taskQueue string,
+	callbacks WorkflowCallbacks,
+	onFatalError func(error),
+) worker.Worker {
+	acts := &workflowActivities{callbacks: callbacks}
+	wfWorker := worker.New(tc, taskQueue, worker.Options{
+		WorkerStopTimeout:           reviewWorkflowWorkerStopTimeout,
+		DisableRegistrationAliasing: true,
+		OnFatalError:                onFatalError,
+	})
+	wfWorker.RegisterWorkflow(reviewwf.ReviewAuditWorkflow)
+	wfWorker.RegisterActivityWithOptions(acts.FinalizeAudit, activity.RegisterOptions{Name: reviewwf.ActivityFinalizeAudit})
+	wfWorker.RegisterActivityWithOptions(acts.CancelAudit, activity.RegisterOptions{Name: reviewwf.ActivityCancelAudit})
+	wfWorker.RegisterActivityWithOptions(acts.FailFollowup, activity.RegisterOptions{Name: reviewwf.ActivityFailFollowup})
+	return wfWorker
+}
+
+// RunWorkflowWorker runs the pure-Go ReviewAuditWorkflow worker and retries transient start or fatal failures until ctx is canceled.
+func RunWorkflowWorker(
+	ctx context.Context,
+	wfClient *reviewwf.Client,
+	callbacks WorkflowCallbacks,
+	logger *slog.Logger,
+) error {
+	if wfClient == nil || wfClient.Raw() == nil {
+		return errors.New("temporal client is required")
+	}
+	if callbacks == nil {
+		return errors.New("workflow callbacks are required")
+	}
+	taskQueue := cmp.Or(strings.TrimSpace(wfClient.WorkflowTaskQueue()), reviewwf.DefaultWorkflowTaskQueue)
+	logger = cmp.Or(logger, slog.Default())
+	startFn := func() (workflowWorkerHandle, <-chan error, error) {
+		fatalCh := make(chan error, 1)
+		// Construct a fresh worker on each attempt because SDK Start() memoizes errors via sync.OnceValue.
+		w := newWorkflowWorker(wfClient.Raw(), taskQueue, callbacks, func(err error) {
+			select {
+			case fatalCh <- err:
+			default:
+			}
+		})
+		if err := w.Start(); err != nil {
+			return nil, nil, err
+		}
+		logger.Info("temporal review workflow worker started", "task_queue", taskQueue, "namespace", wfClient.Namespace())
+		return w, fatalCh, nil
+	}
+	runWorkflowWorkerLoop(ctx, startFn, logger, taskQueue, workflowWorkerInitialBackoff, workflowWorkerMaxBackoff)
+	return nil
+}
+
+func runWorkflowWorkerLoop(
+	ctx context.Context,
+	startFn func() (workflowWorkerHandle, <-chan error, error),
+	logger *slog.Logger,
+	taskQueue string,
+	initialBackoff time.Duration,
+	maxBackoff time.Duration,
+) {
+	backoff := initialBackoff
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		w, fatalCh, err := startFn()
+		msg := "temporal review workflow worker start failed; retrying"
+		if err == nil {
+			startedAt := time.Now()
+			select {
+			case <-ctx.Done():
+				w.Stop()
+				return
+			case err = <-fatalCh:
+				w.Stop()
+				if time.Since(startedAt) >= workflowWorkerHealthyReset {
+					backoff = initialBackoff
+				}
+				msg = "temporal review workflow worker stopped with fatal error; retrying"
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		logger.Warn(msg, "task_queue", taskQueue, "backoff", backoff, "error", err)
+		if !waitForRetry(ctx, backoff) {
+			return
+		}
+		backoff = min(backoff*2, maxBackoff)
+	}
+}
+
+func waitForRetry(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// Run connects to Temporal and polls the review workflow (unless disabled) and per-reviewer activity queues until ctx is canceled.
 func Run(ctx context.Context, apiClient *apiclient.Client, cfg *Config) error {
 	resolvedBins, err := validateConfig(cfg)
 	if err != nil {
@@ -141,26 +302,17 @@ func Run(ctx context.Context, apiClient *apiclient.Client, cfg *Config) error {
 		resolvedBins: resolvedBins,
 	}
 
-	wfWorker := worker.New(wfClient.Raw(), cfg.WorkflowTaskQueue, worker.Options{
-		WorkerStopTimeout:           reviewWorkerStopTimeout,
-		DisableRegistrationAliasing: true,
-	})
-	wfWorker.RegisterWorkflow(reviewwf.ReviewAuditWorkflow)
-	wfWorker.RegisterActivityWithOptions(acts.FinalizeAudit, activity.RegisterOptions{Name: reviewwf.ActivityFinalizeAudit})
-	wfWorker.RegisterActivityWithOptions(acts.CancelAudit, activity.RegisterOptions{Name: reviewwf.ActivityCancelAudit})
-	wfWorker.RegisterActivityWithOptions(acts.FailFollowup, activity.RegisterOptions{Name: reviewwf.ActivityFailFollowup})
-
-	workers := []worker.Worker{wfWorker}
+	workers := make([]worker.Worker, 0, len(cfg.Reviewers)+1)
+	if !cfg.DisableWorkflowWorker {
+		workers = append(workers, newWorkflowWorker(wfClient.Raw(), cfg.WorkflowTaskQueue, apiWorkflowCallbacks{client: apiClient}, nil))
+	}
 	for _, reviewer := range cfg.Reviewers {
-		conc := cfg.AgyConcurrency
-		if reviewer == store.ReviewerCodex {
-			conc = cfg.CodexConcurrency
-		}
+		conc := reviewerConcurrency(cfg, reviewer)
 		q := reviewwf.ReviewerTaskQueue(cfg.ReviewerQueuePrefix, reviewwf.Reviewer(reviewer))
 		rw := worker.New(wfClient.Raw(), q, worker.Options{
 			MaxConcurrentActivityExecutionSize: conc,
 			DisableWorkflowWorker:              true,
-			WorkerStopTimeout:                  reviewWorkerStopTimeout,
+			WorkerStopTimeout:                  reviewActivityWorkerStopTimeout,
 			DisableRegistrationAliasing:        true,
 		})
 		rw.RegisterActivityWithOptions(acts.RunReviewer, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewer})
@@ -168,8 +320,24 @@ func Run(ctx context.Context, apiClient *apiclient.Client, cfg *Config) error {
 		workers = append(workers, rw)
 	}
 
-	_, _ = fmt.Fprintf(cfg.Stdout, "review worker connected to %s (namespace=%s workflow_queue=%s reviewers=%s)\n",
-		cfg.TemporalAddress, cfg.TemporalNamespace, cfg.WorkflowTaskQueue, strings.Join(cfg.Reviewers, ","))
+	if cfg.DisableWorkflowWorker {
+		_, _ = fmt.Fprintf(cfg.Stdout, "review worker connected to %s (namespace=%s workflow_worker=disabled reviewers=%s)\n",
+			cfg.TemporalAddress, cfg.TemporalNamespace, strings.Join(cfg.Reviewers, ","))
+	} else {
+		_, _ = fmt.Fprintf(cfg.Stdout, "review worker connected to %s (namespace=%s workflow_queue=%s reviewers=%s)\n",
+			cfg.TemporalAddress, cfg.TemporalNamespace, cfg.WorkflowTaskQueue, strings.Join(cfg.Reviewers, ","))
+	}
+
+	stopLogDone := make(chan struct{})
+	stopLog := context.AfterFunc(ctx, func() {
+		defer close(stopLogDone)
+		_, _ = fmt.Fprintf(cfg.Stdout, "review worker shutting down; draining in-flight activities (stop_timeout=%s)\n", reviewActivityWorkerStopTimeout)
+	})
+	defer func() {
+		if !stopLog() {
+			<-stopLogDone
+		}
+	}()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -247,7 +415,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		})
 		snapCancel()
 	}
-	cliRes, stopRequested, runErr := executeCLIWithWorkerStop(ctx, hb, &reviewerRunOptions{
+	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
 		Reviewer:        reviewer,
 		Binary:          bin,
 		AgyMode:         a.cfg.AgyMode,
@@ -259,17 +427,22 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		SchemaPath:      schemaPath,
 		OutFile:         outFile,
 		ResumeSessionID: resumeSession,
+	}, func(sessionID, stage string) {
+		hb.Update(ctx, sessionID, stage)
 	})
-	if stopRequested {
-		return reviewwf.ReviewerTaskResult{}, worker.ErrWorkerShutdown
-	}
 	sessionID := cmp.Or(cliRes.SessionID, resumeSession)
 
-	// If a delta/retry resume failed because the local session no longer exists, retry once fresh inside this attempt.
+	// If a delta/retry resume failed because the local session no longer exists, retry once fresh inside this attempt unless the worker is draining.
 	if runErr != nil && resumeSession != "" && ctx.Err() == nil && canFallbackToFreshSession(runErr, cliRes.Stderr, cliRes.FinalText) {
+		if isWorkerStopping(ctx) {
+			return reviewwf.ReviewerTaskResult{}, worker.ErrWorkerShutdown
+		}
 		_ = os.Remove(outFile)
 		hb.ResetSession(ctx, "Previous session unavailable; starting fresh review session")
-		cliRes, stopRequested, runErr = executeCLIWithWorkerStop(ctx, hb, &reviewerRunOptions{
+		if isWorkerStopping(ctx) {
+			return reviewwf.ReviewerTaskResult{}, worker.ErrWorkerShutdown
+		}
+		cliRes, runErr = runReviewerCLI(ctx, &reviewerRunOptions{
 			Reviewer:   reviewer,
 			Binary:     bin,
 			AgyMode:    a.cfg.AgyMode,
@@ -280,16 +453,15 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 			SkillDirs:  ws.skillDirs,
 			SchemaPath: schemaPath,
 			OutFile:    outFile,
+		}, func(sessionID, stage string) {
+			hb.Update(ctx, sessionID, stage)
 		})
-		if stopRequested {
-			return reviewwf.ReviewerTaskResult{}, worker.ErrWorkerShutdown
-		}
 		sessionID = cmp.Or(cliRes.SessionID, sessionID)
 	}
 
 	if runErr != nil {
 		if ctx.Err() != nil {
-			return reviewwf.ReviewerTaskResult{}, ctx.Err()
+			return reviewwf.ReviewerTaskResult{}, context.Cause(ctx)
 		}
 		hints := classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText)
 		errText := secrets.FormatRedactedError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText), secrets.DefaultErrorExcerptRunes)
@@ -403,7 +575,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 
 	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws)
 	hb.Update(ctx, resumeSession, "Running follow-up on "+reviewer)
-	cliRes, stopRequested, runErr := executeCLIWithWorkerStop(ctx, hb, &reviewerRunOptions{
+	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
 		Reviewer:        reviewer,
 		Binary:          bin,
 		AgyMode:         a.cfg.AgyMode,
@@ -415,14 +587,19 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		SchemaPath:      schemaPath,
 		OutFile:         outFile,
 		ResumeSessionID: resumeSession,
+	}, func(sessionID, stage string) {
+		hb.Update(ctx, sessionID, stage)
 	})
-	if stopRequested {
-		return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
-	}
 	if runErr != nil && resumeSession != "" && ctx.Err() == nil && canFallbackToFreshSession(runErr, cliRes.Stderr, cliRes.FinalText) {
+		if isWorkerStopping(ctx) {
+			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
+		}
 		_ = os.Remove(outFile)
 		hb.ResetSession(ctx, "Starting fresh follow-up session")
-		cliRes, stopRequested, runErr = executeCLIWithWorkerStop(ctx, hb, &reviewerRunOptions{
+		if isWorkerStopping(ctx) {
+			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
+		}
+		cliRes, runErr = runReviewerCLI(ctx, &reviewerRunOptions{
 			Reviewer:   reviewer,
 			Binary:     bin,
 			AgyMode:    a.cfg.AgyMode,
@@ -433,15 +610,14 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 			SkillDirs:  ws.skillDirs,
 			SchemaPath: schemaPath,
 			OutFile:    outFile,
+		}, func(sessionID, stage string) {
+			hb.Update(ctx, sessionID, stage)
 		})
-		if stopRequested {
-			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
-		}
 	}
 	sessionID := cmp.Or(cliRes.SessionID, resumeSession)
 	if runErr != nil {
 		if ctx.Err() != nil {
-			return reviewwf.FollowupTaskResult{}, ctx.Err()
+			return reviewwf.FollowupTaskResult{}, context.Cause(ctx)
 		}
 		hints := classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText)
 		errText := secrets.FormatRedactedError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText), secrets.DefaultErrorExcerptRunes)
@@ -493,7 +669,11 @@ func normalizeFollowupOverride(raw string) string {
 	return clean
 }
 
-func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.FinalizeAuditInput) (reviewwf.FinalizeAuditResult, error) {
+type workflowActivities struct {
+	callbacks WorkflowCallbacks
+}
+
+func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.FinalizeAuditInput) (reviewwf.FinalizeAuditResult, error) {
 	failed := make([]store.FailedReviewerRun, 0, len(in.FailedReviewers))
 	for _, fr := range in.FailedReviewers {
 		failed = append(failed, store.FailedReviewerRun{
@@ -501,7 +681,9 @@ func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.
 			Error:    fr.Error,
 		})
 	}
-	res, err := a.client.FinalizeReviewAudit(ctx, in.ReviewID, in.AuditID, &api.FinalizeReviewAuditRequest{
+	runs, err := a.callbacks.FinalizeAudit(ctx, &store.FinalizeReviewAuditInput{
+		ReviewID:        in.ReviewID,
+		AuditID:         in.AuditID,
 		FailedReviewers: failed,
 		RebuttalFailure: in.RebuttalFailure,
 	})
@@ -509,13 +691,13 @@ func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.
 		return reviewwf.FinalizeAuditResult{}, classifyAPIError(ctx, err)
 	}
 	var completedSessions map[reviewwf.Reviewer]string
-	for i := range res.Runs {
-		run := &res.Runs[i]
+	for i := range runs {
+		run := &runs[i]
 		if run.Status != store.AuditRunStatusCompleted {
 			continue
 		}
 		if completedSessions == nil {
-			completedSessions = make(map[reviewwf.Reviewer]string, len(res.Runs))
+			completedSessions = make(map[reviewwf.Reviewer]string, len(runs))
 		}
 		completedSessions[reviewwf.Reviewer(run.Reviewer)] = strings.TrimSpace(run.SessionID)
 	}
@@ -524,9 +706,12 @@ func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.
 	}, nil
 }
 
-func (a *reviewWorkerActivities) FailFollowup(ctx context.Context, in reviewwf.FailFollowupInput) error {
+func (a *workflowActivities) FailFollowup(ctx context.Context, in reviewwf.FailFollowupInput) error {
 	errText := cmp.Or(strings.TrimSpace(in.Error), "reviewer follow-up activity failed")
-	_, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &api.ReplyReviewFindingRequest{
+	err := a.callbacks.RecordFailedFollowup(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:         in.ReviewID,
+		AuditID:          in.AuditID,
+		FindingID:        in.FindingID,
 		ReplyToMessageID: in.MessageID,
 		Reviewer:         string(in.Reviewer),
 		Stance:           store.FindingStanceFailed,
@@ -535,8 +720,8 @@ func (a *reviewWorkerActivities) FailFollowup(ctx context.Context, in reviewwf.F
 	return classifyAPIError(ctx, err)
 }
 
-func (a *reviewWorkerActivities) CancelAudit(ctx context.Context, in reviewwf.CancelAuditInput) error {
-	_, err := a.client.CancelReviewAudit(ctx, in.ReviewID, in.AuditID, in.Reason)
+func (a *workflowActivities) CancelAudit(ctx context.Context, in reviewwf.CancelAuditInput) error {
+	err := a.callbacks.CancelAudit(ctx, in.ReviewID, in.AuditID, in.Reason)
 	return classifyAPIError(ctx, err)
 }
 
@@ -589,6 +774,7 @@ func startActivityHeartbeater(
 
 func (hb *activityHeartbeater) Update(ctx context.Context, sessionID, stage string) {
 	hb.mu.Lock()
+	sessionChanged := sessionID != "" && sessionID != hb.latestHB.SessionID
 	if sessionID != "" {
 		hb.latestHB.SessionID = sessionID
 	}
@@ -604,7 +790,9 @@ func (hb *activityHeartbeater) Update(ctx context.Context, sessionID, stage stri
 	}
 	hb.mu.Unlock()
 
-	recordActivityHeartbeat(ctx, snap)
+	if sessionChanged || !isWorkerStopping(ctx) {
+		recordActivityHeartbeat(ctx, snap)
+	}
 	if shouldPush {
 		hb.pushStatusBounded(ctx, snap)
 	}
@@ -691,35 +879,17 @@ func getActivityWorkerStopChannel(ctx context.Context) <-chan struct{} {
 	return ch
 }
 
-func executeCLIWithWorkerStop(
-	ctx context.Context,
-	hb *activityHeartbeater,
-	opts *reviewerRunOptions,
-) (reviewerCLIResult, bool, error) {
-	cliCtx, cancelCLI := context.WithCancel(ctx)
-	defer cancelCLI()
-
-	var (
-		stopRequested atomic.Bool
-		stopWG        sync.WaitGroup
-	)
-	if workerStopCh := getActivityWorkerStopChannel(ctx); workerStopCh != nil {
-		stopWG.Go(func() {
-			select {
-			case <-workerStopCh:
-				stopRequested.Store(true)
-				cancelCLI()
-			case <-cliCtx.Done():
-			}
-		})
+func isWorkerStopping(ctx context.Context) bool {
+	ch := getActivityWorkerStopChannel(ctx)
+	if ch == nil {
+		return false
 	}
-
-	res, err := runReviewerCLI(cliCtx, opts, func(sessionID, stage string) {
-		hb.Update(ctx, sessionID, stage)
-	})
-	cancelCLI()
-	stopWG.Wait()
-	return res, stopRequested.Load(), err
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 type reviewerErrorHints struct {
@@ -763,6 +933,9 @@ func wrapCLIFailureError(errText string, cause error, hints reviewerErrorHints) 
 }
 
 func classifyAPIFailureHints(err error) reviewerErrorHints {
+	if errors.Is(err, store.ErrInvalidInput) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrConflict) {
+		return reviewerErrorHints{invalidInput: true}
+	}
 	apiErr, ok := errors.AsType[*apiclient.APIError](err)
 	if !ok {
 		return reviewerErrorHints{}
@@ -782,7 +955,7 @@ func classifyAPIError(ctx context.Context, err error) error {
 		return nil
 	}
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return context.Cause(ctx)
 	}
 	hints := classifyAPIFailureHints(err)
 	switch {
@@ -818,7 +991,7 @@ func (a *reviewWorkerActivities) handleReviewerError(
 	hints reviewerErrorHints,
 ) (reviewwf.ReviewerTaskResult, error) {
 	if ctx.Err() != nil {
-		return reviewwf.ReviewerTaskResult{}, ctx.Err()
+		return reviewwf.ReviewerTaskResult{}, context.Cause(ctx)
 	}
 	apiHints := classifyAPIFailureHints(err)
 	hints.authExpired = hints.authExpired || apiHints.authExpired
@@ -874,7 +1047,7 @@ var reviewWorkspaceMu sync.Mutex
 
 func materializeReviewAuditWorkspace(
 	ctx context.Context,
-	client *apiclient.Client,
+	apiClient *apiclient.Client,
 	workRoot string,
 	repoMap map[string]string,
 	extraSkillDirs []string,
@@ -887,7 +1060,7 @@ func materializeReviewAuditWorkspace(
 	if mode == store.AuditModeDelta && baseRevision > 0 {
 		reqBaseRev = baseRevision
 	}
-	bundle, err := client.GetReviewAuditContext(ctx, reviewID, revision, reqBaseRev)
+	bundle, err := apiClient.GetReviewAuditContext(ctx, reviewID, revision, reqBaseRev)
 	if err != nil {
 		return nil, api.ReviewDetailResponse{}, err
 	}

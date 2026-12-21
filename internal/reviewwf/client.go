@@ -91,6 +91,14 @@ func (c *Client) Namespace() string {
 	return c.namespace
 }
 
+// WorkflowTaskQueue returns the configured Temporal workflow task queue name.
+func (c *Client) WorkflowTaskQueue() string {
+	if c == nil {
+		return ""
+	}
+	return c.workflowTaskQueue
+}
+
 // UIURL returns the configured Temporal Web UI base URL.
 func (c *Client) UIURL() string {
 	if c == nil {

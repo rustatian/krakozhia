@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
 	"github.com/rustatian/krakozhia/internal/cli"
@@ -27,7 +29,9 @@ import (
 	"github.com/rustatian/krakozhia/internal/grpcserver"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/inference"
+	"github.com/rustatian/krakozhia/internal/reviewsvc"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
+	"github.com/rustatian/krakozhia/internal/reviewworker"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -64,6 +68,14 @@ func runServe() error {
 
 	listen := cmp.Or(os.Getenv("KRAKOZHIA_LISTEN"), ":8080")
 	grpcListen := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_LISTEN")), ":9090")
+	grpcInternalListen := strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_INTERNAL_LISTEN"))
+	workflowWorkerEnabled, err := parseOptionalBoolEnv("KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER", os.Getenv("KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER"))
+	if err != nil {
+		return err
+	}
+	if err := validateServeOptions(grpcListen, grpcInternalListen, os.Getenv("KRAKOZHIA_TEMPORAL_ADDRESS"), workflowWorkerEnabled); err != nil {
+		return err
+	}
 	grpcTLSCreds, err := loadGRPCTLSCredentials(
 		os.Getenv("KRAKOZHIA_GRPC_TLS_CERT"),
 		os.Getenv("KRAKOZHIA_GRPC_TLS_KEY"),
@@ -169,14 +181,9 @@ func runServe() error {
 		workers = n
 	}
 
-	grpcSrv := grpcserver.New(grpcserver.Config{
-		Server:         srv,
-		Token:          token,
-		TLSCredentials: grpcTLSCreds,
-	})
-	grpcLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcListen)
+	grpcPair, err := newGRPCListenerPair(ctx, srv, token, grpcListen, grpcInternalListen, grpcTLSCreds)
 	if err != nil {
-		return fmt.Errorf("listen grpc %s: %w", grpcListen, err)
+		return err
 	}
 
 	var wg sync.WaitGroup
@@ -184,6 +191,13 @@ func runServe() error {
 		stop()
 		wg.Wait()
 	}()
+	if workflowWorkerEnabled {
+		wg.Go(func() {
+			if runErr := reviewworker.RunWorkflowWorker(ctx, auditWF, serverWorkflowCallbacks{reviews: srv.Reviews()}, slog.Default()); runErr != nil {
+				slog.Error("temporal review workflow worker exited with error", "error", runErr)
+			}
+		})
+	}
 	if inf != nil {
 		for range workers {
 			w := enrich.New(enrich.Config{
@@ -211,25 +225,17 @@ func runServe() error {
 	}
 	httpSrv.RegisterOnShutdown(srv.CloseStreams)
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	wg.Go(func() {
 		_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve http listening on %s\n", listen)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http serve: %w", err)
 		}
 	})
-	wg.Go(func() {
-		if grpcTLSCreds != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve grpc (tls) listening on %s\n", grpcListen)
-		} else {
-			_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve grpc listening on %s\n", grpcListen)
-		}
-		if err := grpcSrv.Serve(grpcLis); err != nil {
-			errCh <- fmt.Errorf("grpc serve: %w", err)
-		}
-	})
+	grpcPair.serve(&wg, errCh, os.Stderr)
 
 	shutdownAll := func() error {
+		stop()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		srv.CloseStreams()
@@ -239,11 +245,11 @@ func runServe() error {
 			httpErr = httpSrv.Shutdown(shutCtx)
 		})
 		shutWG.Go(func() {
-			grpcSrv.Shutdown(shutCtx)
+			grpcPair.shutdown(shutCtx)
 		})
 		shutWG.Wait()
-		srv.Close()
 		wg.Wait()
+		srv.Close()
 		return httpErr
 	}
 
@@ -254,6 +260,132 @@ func runServe() error {
 	case <-ctx.Done():
 		return shutdownAll()
 	}
+}
+
+type grpcListenerPair struct {
+	externalSrv    *grpcserver.Server
+	externalLis    net.Listener
+	externalListen string
+	externalTLS    bool
+	internalSrv    *grpcserver.Server
+	internalLis    net.Listener
+	internalListen string
+}
+
+func newGRPCListenerPair(
+	ctx context.Context,
+	srv *server.Server,
+	token string,
+	grpcListen string,
+	grpcInternalListen string,
+	tlsCreds credentials.TransportCredentials,
+) (*grpcListenerPair, error) {
+	extLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcListen)
+	if err != nil {
+		return nil, fmt.Errorf("listen grpc %s: %w", grpcListen, err)
+	}
+	pair := &grpcListenerPair{
+		externalSrv: grpcserver.New(grpcserver.Config{
+			Server:         srv,
+			Token:          token,
+			TLSCredentials: tlsCreds,
+		}),
+		externalLis:    extLis,
+		externalListen: grpcListen,
+		externalTLS:    tlsCreds != nil,
+	}
+	if grpcInternalListen != "" {
+		intLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcInternalListen)
+		if err != nil {
+			_ = extLis.Close()
+			return nil, fmt.Errorf("listen internal grpc %s: %w", grpcInternalListen, err)
+		}
+		pair.internalLis = intLis
+		pair.internalListen = grpcInternalListen
+		pair.internalSrv = grpcserver.New(grpcserver.Config{
+			Server: srv,
+			Token:  token,
+		})
+	}
+	return pair, nil
+}
+
+func (p *grpcListenerPair) serve(wg *sync.WaitGroup, errCh chan<- error, logOut io.Writer) {
+	wg.Go(func() {
+		if p.externalTLS {
+			_, _ = fmt.Fprintf(logOut, "krakozhia serve grpc (tls) listening on %s\n", p.externalListen)
+		} else {
+			_, _ = fmt.Fprintf(logOut, "krakozhia serve grpc listening on %s\n", p.externalListen)
+		}
+		if err := p.externalSrv.Serve(p.externalLis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			errCh <- fmt.Errorf("grpc serve: %w", err)
+		}
+	})
+	if p.internalSrv != nil {
+		wg.Go(func() {
+			_, _ = fmt.Fprintf(logOut, "krakozhia serve internal grpc (plaintext) listening on %s\n", p.internalListen)
+			if err := p.internalSrv.Serve(p.internalLis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+				errCh <- fmt.Errorf("internal grpc serve: %w", err)
+			}
+		})
+	}
+}
+
+func (p *grpcListenerPair) shutdown(ctx context.Context) {
+	var shutWG sync.WaitGroup
+	shutWG.Go(func() {
+		p.externalSrv.Shutdown(ctx)
+	})
+	if p.internalSrv != nil {
+		shutWG.Go(func() {
+			p.internalSrv.Shutdown(ctx)
+		})
+	}
+	shutWG.Wait()
+}
+
+type serverWorkflowCallbacks struct {
+	reviews *reviewsvc.Service
+}
+
+func (c serverWorkflowCallbacks) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
+	res, err := c.reviews.FinalizeAudit(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+	return res.Runs, nil
+}
+
+func (c serverWorkflowCallbacks) CancelAudit(ctx context.Context, reviewID, auditID, reason string) error {
+	_, err := c.reviews.CancelAudit(ctx, reviewID, auditID, reason)
+	return err
+}
+
+func (c serverWorkflowCallbacks) RecordFailedFollowup(ctx context.Context, in *store.RecordReviewFindingReplyInput) error {
+	_, err := c.reviews.ReplyFinding(ctx, in)
+	return err
+}
+
+func parseOptionalBoolEnv(envName, raw string) (bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false, nil
+	}
+	val, err := strconv.ParseBool(trimmed)
+	if err != nil {
+		return false, fmt.Errorf("invalid %s %q: expected boolean", envName, raw)
+	}
+	return val, nil
+}
+
+func validateServeOptions(grpcListen, grpcInternalListen, temporalAddr string, workflowWorker bool) error {
+	if grpcInternalListen != "" && grpcInternalListen == grpcListen {
+		return errors.New("KRAKOZHIA_GRPC_INTERNAL_LISTEN must differ from KRAKOZHIA_GRPC_LISTEN")
+	}
+	if workflowWorker && strings.TrimSpace(temporalAddr) == "" {
+		return errors.New("KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER requires KRAKOZHIA_TEMPORAL_ADDRESS")
+	}
+	return nil
 }
 
 func setOptionalReviewDeps(cfg *server.Config, branchClient *githubsync.BranchClient, auditWF *reviewwf.Client) {
