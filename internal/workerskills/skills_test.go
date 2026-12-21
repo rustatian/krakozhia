@@ -1,11 +1,54 @@
 package workerskills
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/rustatian/krakozhia/internal/store"
 )
+
+type fakeSkillFetcher struct {
+	mu      sync.Mutex
+	details map[string]store.ReviewSkillDetail
+}
+
+func (f *fakeSkillFetcher) GetReviewSkill(_ context.Context, name string) (store.ReviewSkillDetail, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	d, ok := f.details[name]
+	if !ok {
+		return store.ReviewSkillDetail{}, store.ErrNotFound
+	}
+	return d, nil
+}
+
+func makeTestSkill(name, body string) store.ReviewSkillDetail {
+	content := []byte("---\nname: " + name + "\ndescription: " + body + "\n---\n# " + name + "\n" + body + "\n")
+	sum := sha256.Sum256(content)
+	files := []store.ReviewSkillFile{{
+		RelPath: "SKILL.md",
+		Content: content,
+		SHA256:  hex.EncodeToString(sum[:]),
+	}}
+	hash := store.ComputeReviewSkillContentHash(files, "")
+	return store.ReviewSkillDetail{
+		Skill: store.ReviewSkill{
+			Name:        name,
+			Description: body,
+			ContentHash: hash,
+			Enabled:     true,
+			FileCount:   len(files),
+		},
+		Files: files,
+	}
+}
 
 func TestRenderHelpersAcceptCustomIntros(t *testing.T) {
 	t.Parallel()
@@ -43,10 +86,72 @@ func TestValidateSkillDirName(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := ValidateSkillDirName(tc.input)
+			_, err := validateSkillDirName(tc.input)
 			if (err != nil) != tc.wantErr {
-				t.Fatalf("ValidateSkillDirName(%q) err=%v, wantErr=%v", tc.input, err, tc.wantErr)
+				t.Fatalf("validateSkillDirName(%q) err=%v, wantErr=%v", tc.input, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestMaterializeDBSkillsExternalLeaseAndOrphanCleanup(t *testing.T) {
+	t.Parallel()
+
+	const leaseMaxAge = 35 * time.Minute
+	workRoot := filepath.Join(t.TempDir(), "work")
+	dV1 := makeTestSkill("lease-skill", "v1")
+	dV2 := makeTestSkill("lease-skill", "v2")
+	skillParent := filepath.Join(workRoot, SkillCacheDirName, "lease-skill")
+
+	fetcher := &fakeSkillFetcher{details: map[string]store.ReviewSkillDetail{"lease-skill": dV1}}
+	pins1, _, err := MaterializeDBSkills(t.Context(), fetcher, func(error) bool { return false }, workRoot, []store.ReviewSkill{dV1.Skill}, leaseMaxAge)
+	if err != nil {
+		t.Fatalf("materialize v1: %v", err)
+	}
+	extLease := filepath.Join(skillParent, SkillCacheLeasePrefix+dV1.Skill.ContentHash+"-external")
+	if err := os.WriteFile(extLease, nil, 0o600); err != nil {
+		t.Fatalf("write external lease: %v", err)
+	}
+	orphanTmp := filepath.Join(skillParent, SkillCacheTmpPrefix+"orphan")
+	if err := os.MkdirAll(orphanTmp, 0o700); err != nil {
+		t.Fatalf("mkdir orphan tmp: %v", err)
+	}
+	oldTime := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(orphanTmp, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes orphan tmp: %v", err)
+	}
+
+	fetcher.mu.Lock()
+	fetcher.details["lease-skill"] = dV2
+	fetcher.mu.Unlock()
+	pins2, _, err := MaterializeDBSkills(t.Context(), fetcher, func(error) bool { return false }, workRoot, []store.ReviewSkill{dV2.Skill}, leaseMaxAge)
+	if err != nil {
+		t.Fatalf("materialize v2: %v", err)
+	}
+	t.Cleanup(func() { ReleaseDBSkillPins(pins2, leaseMaxAge) })
+	ReleaseDBSkillPins(pins1, leaseMaxAge)
+
+	if _, err := os.Stat(filepath.Join(skillParent, dV1.Skill.ContentHash)); err != nil {
+		t.Fatalf("expected external lease to protect H1 dir, err=%v", err)
+	}
+	if _, err := os.Stat(orphanTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected old orphan .tmp dir removed, err=%v", err)
+	}
+
+	expired := time.Now().Add(-(leaseMaxAge + time.Minute))
+	if err := os.Chtimes(extLease, expired, expired); err != nil {
+		t.Fatalf("chtimes ext lease: %v", err)
+	}
+	skillCacheMu.Lock()
+	trashDirs := stageStaleSkillTrashLocked(skillParent, dV2.Skill.ContentHash, leaseMaxAge)
+	skillCacheMu.Unlock()
+	for _, p := range trashDirs {
+		RemoveReadOnlyTree(p)
+	}
+	if _, err := os.Stat(filepath.Join(skillParent, dV1.Skill.ContentHash)); !os.IsNotExist(err) {
+		t.Fatalf("expected H1 removed after external lease expired, err=%v", err)
+	}
+	if _, err := os.Stat(extLease); !os.IsNotExist(err) {
+		t.Fatalf("expected expired lease file removed, err=%v", err)
 	}
 }

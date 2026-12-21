@@ -37,16 +37,12 @@ const (
 	SkillCacheLeasePrefix = ".inuse-"
 	// SkillCacheTmpPrefix prefixes temporary staging directories during DB skill downloads.
 	SkillCacheTmpPrefix = ".tmp-"
-	// SkillCacheTrashPrefix prefixes stale cache directories pending deletion.
-	SkillCacheTrashPrefix = ".trash-"
-	// SkillCacheOrphanAge is the minimum age before unreferenced temp or trash dirs are removed.
-	SkillCacheOrphanAge = 5 * time.Minute
+	skillCacheTrashPrefix = ".trash-"
+	skillCacheOrphanAge   = 5 * time.Minute
 	// DefaultLeaseMaxAge bounds how long a crashed worker's lease file protects a stale skill version.
-	DefaultLeaseMaxAge = 35 * time.Minute
-	// DefaultSkillOverlayHeading separates a DB skill SKILL.md from its overlay_md suffix.
-	DefaultSkillOverlayHeading = "\n\n## Krakozhia Review Overlay\n\n"
-	// DefaultReviewCatalogIntro introduces HOST_SKILLS.md in review workspaces.
-	DefaultReviewCatalogIntro = "Consult any skill below whose domain, language, or framework matches the reviewed diff. Read its `SKILL.md` and relevant files under its `references/` directory before reporting findings in that domain."
+	DefaultLeaseMaxAge         = 35 * time.Minute
+	defaultSkillOverlayHeading = "\n\n## Krakozhia Review Overlay\n\n"
+	defaultReviewCatalogIntro  = "Consult any skill below whose domain, language, or framework matches the reviewed diff. Read its `SKILL.md` and relevant files under its `references/` directory before reporting findings in that domain."
 	// DefaultTutorialCatalogIntro introduces HOST_SKILLS.md in tutorial workspaces.
 	DefaultTutorialCatalogIntro = "Consult any skill below whose domain, language, or framework matches the tutorial language or referenced PR. Read its `SKILL.md` and relevant files under its `references/` directory while authoring code, tests, or answers."
 	// DefaultReviewLearningsIntro introduces LEARNINGS.md in review workspaces.
@@ -250,15 +246,14 @@ func RemoveReadOnlyTree(dir string) {
 	if err == nil && info.IsDir() {
 		if root, openErr := os.OpenRoot(dir); openErr == nil {
 			_ = root.Chmod(".", 0o700)
-			ChmodReadOnlyRoot(root, ".")
+			chmodReadOnlyRoot(root, ".")
 			_ = root.Close()
 		}
 	}
 	_ = os.RemoveAll(dir)
 }
 
-// ChmodReadOnlyRoot recursively restores owner read/write/exec permissions under root without following symlinks.
-func ChmodReadOnlyRoot(root *os.Root, rel string) {
+func chmodReadOnlyRoot(root *os.Root, rel string) {
 	entries, err := fs.ReadDir(root.FS(), rel)
 	if err != nil {
 		return
@@ -271,7 +266,7 @@ func ChmodReadOnlyRoot(root *os.Root, rel string) {
 		childPath := filepath.FromSlash(childSlash)
 		if d.IsDir() {
 			_ = root.Chmod(childPath, 0o700)
-			ChmodReadOnlyRoot(root, childSlash)
+			chmodReadOnlyRoot(root, childSlash)
 			continue
 		}
 		_ = root.Chmod(childPath, 0o600)
@@ -413,19 +408,6 @@ func ReleaseDBSkillPins(pins []PinnedSkillDir, leaseMaxAge time.Duration) {
 	}
 }
 
-// ReapStaleSkills sweeps expired leases, orphan staging directories, and unleased older hashes under skillParent.
-func ReapStaleSkills(skillParent, activeHash string, leaseMaxAge time.Duration) {
-	if leaseMaxAge <= 0 {
-		leaseMaxAge = DefaultLeaseMaxAge
-	}
-	skillCacheMu.Lock()
-	trashDirs := stageStaleSkillTrashLocked(skillParent, activeHash, leaseMaxAge)
-	skillCacheMu.Unlock()
-	for _, trashPath := range trashDirs {
-		RemoveReadOnlyTree(trashPath)
-	}
-}
-
 func ensureCachedDBSkill(
 	ctx context.Context,
 	fetcher SkillFetcher,
@@ -480,7 +462,7 @@ func ensureCachedDBSkill(
 		}
 		content := f.Content
 		if overlay != "" && f.RelPath == store.ReviewSkillMainFile {
-			content = append(slices.Clone(content), []byte(DefaultSkillOverlayHeading+overlay+"\n")...)
+			content = append(slices.Clone(content), []byte(defaultSkillOverlayHeading+overlay+"\n")...)
 		}
 		mode := os.FileMode(0o400)
 		if f.Executable {
@@ -511,7 +493,7 @@ func ensureCachedDBSkill(
 	skillCacheMu.Lock()
 	if err := os.Rename(tmpDir, targetDir); err != nil {
 		if _, statErr := os.Stat(completeMarker); statErr != nil {
-			stalePath := filepath.Join(skillParent, SkillCacheTrashPrefix+rand.Text())
+			stalePath := filepath.Join(skillParent, skillCacheTrashPrefix+rand.Text())
 			if mvErr := os.Rename(targetDir, stalePath); mvErr == nil {
 				trashDirs = append(trashDirs, stalePath)
 			}
@@ -571,8 +553,8 @@ func stageStaleSkillTrashLocked(skillParent, activeHash string, leaseMaxAge time
 			continue
 		}
 		entryPath := filepath.Join(skillParent, name)
-		if strings.HasPrefix(name, SkillCacheTmpPrefix) || strings.HasPrefix(name, SkillCacheTrashPrefix) {
-			if info, statErr := it.Info(); statErr == nil && now.Sub(info.ModTime()) > SkillCacheOrphanAge {
+		if strings.HasPrefix(name, SkillCacheTmpPrefix) || strings.HasPrefix(name, skillCacheTrashPrefix) {
+			if info, statErr := it.Info(); statErr == nil && now.Sub(info.ModTime()) > skillCacheOrphanAge {
 				toRemove = append(toRemove, entryPath)
 			}
 			continue
@@ -580,7 +562,7 @@ func stageStaleSkillTrashLocked(skillParent, activeHash string, leaseMaxAge time
 		if _, leased := leasedHashes[name]; leased {
 			continue
 		}
-		trashPath := filepath.Join(skillParent, SkillCacheTrashPrefix+rand.Text())
+		trashPath := filepath.Join(skillParent, skillCacheTrashPrefix+rand.Text())
 		if err := os.Rename(entryPath, trashPath); err == nil {
 			toRemove = append(toRemove, trashPath)
 		}
@@ -635,7 +617,7 @@ func MergeSkillEntries(
 func RenderHostSkillsCatalog(krakozhiaSkillPath string, skillDirs []string, entries []HostSkillEntry, intro string) string {
 	var b strings.Builder
 	b.WriteString("# Available Host Skills\n\n")
-	b.WriteString(cmp.Or(strings.TrimSpace(intro), DefaultReviewCatalogIntro))
+	b.WriteString(cmp.Or(strings.TrimSpace(intro), defaultReviewCatalogIntro))
 	b.WriteString("\n\n")
 	if len(skillDirs) > 0 {
 		b.WriteString("Host skill roots: ")
@@ -732,17 +714,16 @@ func MaterializeInstructionsAndSkills(
 		return "", err
 	}
 
-	catalog := RenderHostSkillsCatalog(filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"), skillDirs, entries, DefaultReviewCatalogIntro)
+	catalog := RenderHostSkillsCatalog(filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"), skillDirs, entries, defaultReviewCatalogIntro)
 	if err := safefs.WriteUnderRoot(stableReviewDir, "HOST_SKILLS.md", []byte(catalog), 0o400); err != nil {
 		return "", err
 	}
 
-	SyncCodexExtraHostSkills(stableReviewDir, entries)
+	syncCodexExtraHostSkills(stableReviewDir, entries)
 	return strings.TrimSpace(catalog), nil
 }
 
-// SyncCodexExtraHostSkills symlinks cached DB skills and host skills outside ~/.agents/skills into <WorkDir>/.agents/skills/.
-func SyncCodexExtraHostSkills(stableReviewDir string, entries []HostSkillEntry) {
+func syncCodexExtraHostSkills(stableReviewDir string, entries []HostSkillEntry) {
 	skillsBase := filepath.Join(stableReviewDir, ".agents", "skills")
 	if err := os.MkdirAll(skillsBase, 0o700); err != nil {
 		return
@@ -753,7 +734,7 @@ func SyncCodexExtraHostSkills(stableReviewDir string, entries []HostSkillEntry) 
 		if entry.FromUserAgents || entry.DirName == "" || entry.DirName == "krakozhia" {
 			continue
 		}
-		if _, err := ValidateSkillDirName(entry.DirName); err != nil {
+		if _, err := validateSkillDirName(entry.DirName); err != nil {
 			continue
 		}
 		desired[entry.DirName] = struct{}{}
@@ -787,8 +768,7 @@ func SyncCodexExtraHostSkills(stableReviewDir string, entries []HostSkillEntry) 
 	}
 }
 
-// ValidateSkillDirName verifies that name is a safe single directory component.
-func ValidateSkillDirName(name string) (string, error) {
+func validateSkillDirName(name string) (string, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 		return "", fmt.Errorf("invalid skill directory name %q", name)
 	}

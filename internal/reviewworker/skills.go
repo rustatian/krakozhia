@@ -1,81 +1,17 @@
 package reviewworker
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"google.golang.org/grpc/codes"
-
-	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/safefs"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/workerskills"
 )
 
-const (
-	// MaxAlwaysOnContextBytes warns when always-on AGENTS.md text approaches Codex's 32 KiB silent truncation limit.
-	MaxAlwaysOnContextBytes  = workerskills.MaxAlwaysOnContextBytes
-	skillCacheCompleteMarker = workerskills.SkillCacheCompleteMarker
-	skillCacheDirName        = workerskills.SkillCacheDirName
-	skillCacheLeasePrefix    = workerskills.SkillCacheLeasePrefix
-	skillCacheTmpPrefix      = workerskills.SkillCacheTmpPrefix
-	skillCacheLeaseMaxAge    = reviewActivityWorkerStopTimeout + 5*time.Minute
-)
-
-var errReviewSkillChanged = workerskills.ErrSkillChanged
-
-type (
-	pinnedSkillDir = workerskills.PinnedSkillDir
-	hostSkillRoot  = workerskills.HostSkillRoot
-	hostSkillEntry = workerskills.HostSkillEntry
-)
-
-func defaultHostSkillRoots(extraDirs []string) []hostSkillRoot {
-	return workerskills.DefaultHostSkillRoots(extraDirs)
-}
-
-func discoverHostSkills(roots []hostSkillRoot) ([]string, []hostSkillEntry) {
-	return workerskills.DiscoverHostSkills(roots)
-}
-
-func removeReadOnlyTree(dir string) {
-	workerskills.RemoveReadOnlyTree(dir)
-}
-
-func isAPISkillNotFound(err error) bool {
-	apiErr, ok := errors.AsType[*apiclient.APIError](err)
-	return ok && apiErr.Code == codes.NotFound
-}
-
-func materializeDBSkills(
-	ctx context.Context,
-	apiClient *apiclient.Client,
-	baseRoot string,
-	dbSkills []store.ReviewSkill,
-) ([]pinnedSkillDir, []hostSkillEntry, error) {
-	return workerskills.MaterializeDBSkills(ctx, apiClient, isAPISkillNotFound, baseRoot, dbSkills, skillCacheLeaseMaxAge)
-}
-
-func releaseDBSkillPins(pins []pinnedSkillDir) {
-	workerskills.ReleaseDBSkillPins(pins, skillCacheLeaseMaxAge)
-}
-
-func mergeSkillEntries(
-	dbDirs []string,
-	dbEntries []hostSkillEntry,
-	hostDirs []string,
-	hostEntries []hostSkillEntry,
-) ([]string, []hostSkillEntry) {
-	return workerskills.MergeSkillEntries(dbDirs, dbEntries, hostDirs, hostEntries)
-}
-
-func renderActiveLearningsMD(project string, learnings []store.Learning) string {
-	return workerskills.RenderActiveLearningsMD(project, learnings, workerskills.DefaultReviewLearningsIntro)
-}
+const skillCacheLeaseMaxAge = reviewActivityWorkerStopTimeout + 5*time.Minute
 
 func renderPriorTriageMD(prior *store.ReviewAuditDetail) string {
 	if prior == nil {
@@ -167,18 +103,8 @@ func materializeAuditKBContext(
 	if err := writeOrRemove("BUNDLES.md", bundlesMD); err != nil {
 		return err
 	}
-	if err := writeOrRemove("LEARNINGS.md", renderActiveLearningsMD(project, learnings)); err != nil {
+	if err := writeOrRemove("LEARNINGS.md", workerskills.RenderActiveLearningsMD(project, learnings, workerskills.DefaultReviewLearningsIntro)); err != nil {
 		return err
 	}
 	return writeOrRemove("PRIOR_TRIAGE.md", renderPriorTriageMD(priorAudit))
-}
-
-func materializeInstructionsAndSkills(
-	stableReviewDir string,
-	reviewSnapshotDir string,
-	globalInstructions string,
-	skillDirs []string,
-	entries []hostSkillEntry,
-) (string, error) {
-	return workerskills.MaterializeInstructionsAndSkills(stableReviewDir, reviewSnapshotDir, globalInstructions, skillDirs, entries)
 }
