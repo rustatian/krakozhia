@@ -238,7 +238,7 @@ func TestFetchBaseCommitUsesAskpassBasicAuth(t *testing.T) {
 		t.Skip("git not installed")
 	}
 
-	secretTok := "ghp_askpass_secret_test_token_123456"
+	secretTok := "ghp_" + strings.Repeat("a", 36)
 	wantAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+secretTok))
 	var sawValidAuth atomic.Bool
 
