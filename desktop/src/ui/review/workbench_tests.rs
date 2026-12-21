@@ -3837,18 +3837,21 @@ fn review_workbench_audit_draft_retry_and_stream_recovery_guards(cx: &mut TestAp
                 entry.update(cx, |ta, cx| ta.set_value("question on 901", window, cx));
             }
             assert!(view.has_unsent_drafts(cx));
-            view.apply_audit_detail(ReviewAuditDetail {
-                audit: ReviewAudit {
-                    id: "aud_2".to_string(),
-                    review_id: "rev_1".to_string(),
-                    revision: 2,
-                    status: pb::AuditStatus::Reviewing,
-                    ..Default::default()
+            view.apply_audit_detail(
+                ReviewAuditDetail {
+                    audit: ReviewAudit {
+                        id: "aud_2".to_string(),
+                        review_id: "rev_1".to_string(),
+                        revision: 2,
+                        status: pb::AuditStatus::Reviewing,
+                        ..Default::default()
+                    },
+                    runs: Vec::new(),
+                    findings: Vec::new(),
+                    workflow_url: String::new(),
                 },
-                runs: Vec::new(),
-                findings: Vec::new(),
-                workflow_url: String::new(),
-            });
+                cx,
+            );
             assert!(!view.ask_composers.contains_key(&901));
             assert!(!view.has_unsent_drafts(cx));
         });
@@ -5005,24 +5008,27 @@ fn review_workbench_inplace_stream_deltas_skip_reload_and_preserve_drafts(cx: &m
     );
 
     // Older revision audit event must not overwrite newer revision latest_audit.
-    visual_cx.update_entity(&detail_entity, |view, _| {
+    visual_cx.update_entity(&detail_entity, |view, cx| {
         view.detail
             .as_mut()
             .expect("detail present")
             .revision
             .revision = 1;
-        let applied = view.apply_audit_detail(ReviewAuditDetail {
-            workflow_url: String::new(),
-            audit: ReviewAudit {
-                id: "aud_old_r1".to_string(),
-                review_id: "rev_1".to_string(),
-                revision: 1,
-                status: pb::AuditStatus::Completed,
-                ..Default::default()
+        let applied = view.apply_audit_detail(
+            ReviewAuditDetail {
+                workflow_url: String::new(),
+                audit: ReviewAudit {
+                    id: "aud_old_r1".to_string(),
+                    review_id: "rev_1".to_string(),
+                    revision: 1,
+                    status: pb::AuditStatus::Completed,
+                    ..Default::default()
+                },
+                runs: Vec::new(),
+                findings: Vec::new(),
             },
-            runs: Vec::new(),
-            findings: Vec::new(),
-        });
+            cx,
+        );
         assert!(!applied);
         assert_eq!(
             view.detail
@@ -8946,6 +8952,7 @@ fn review_graph_tab_renders_live_nodes_and_updates_on_stream_event(cx: &mut Test
         let audit_detail = detail.latest_audit.as_mut().expect("latest_audit");
         audit_detail.runs = initial_runs.clone();
         if let Some(audit) = audit_detail.audit.as_mut() {
+            audit.revision = 2;
             audit.status = pb::AuditStatus::Reviewing as i32;
             audit.graph_edges = edges.clone();
         }
@@ -8964,10 +8971,10 @@ fn review_graph_tab_renders_live_nodes_and_updates_on_stream_event(cx: &mut Test
     });
     pump_until(visual_cx, "graph stream rev_1 loaded", || {
         visual_cx.read_entity(&h.shell, |shell, cx| {
-            shell
-                .review_detail
-                .as_ref()
-                .is_some_and(|d| d.read(cx).detail.is_some())
+            shell.review_detail.as_ref().is_some_and(|d| {
+                let v = d.read(cx);
+                v.detail.is_some() && v.stream_had_initial_state
+            })
         })
     });
     let detail_entity = visual_cx
@@ -8979,6 +8986,11 @@ fn review_graph_tab_renders_live_nodes_and_updates_on_stream_event(cx: &mut Test
         });
     });
     draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx
+            .debug_bounds("graph-node-agy:correctness-security")
+            .is_some()
+    );
 
     let mut updated_runs = initial_runs;
     updated_runs[3].status = pb::AuditRunStatus::Completed as i32;
@@ -8992,7 +9004,7 @@ fn review_graph_tab_renders_live_nodes_and_updates_on_stream_event(cx: &mut Test
         audit: Some(pb::ReviewAudit {
             id: "aud_1".to_string(),
             review_id: "rev_1".to_string(),
-            revision: 1,
+            revision: 2,
             mode: pb::AuditMode::Full as i32,
             status: pb::AuditStatus::AwaitingTriage as i32,
             graph_edges: edges,
@@ -9007,7 +9019,7 @@ fn review_graph_tab_renders_live_nodes_and_updates_on_stream_event(cx: &mut Test
     h.server.emit_event(pb::ReviewEvent {
         event: "audit.updated".to_string(),
         review_id: "rev_1".to_string(),
-        revision: 1,
+        revision: 2,
         audit_id: "aud_1".to_string(),
         audit_status: "awaiting_triage".to_string(),
         audit_detail: Some(updated_audit),
@@ -9018,7 +9030,7 @@ fn review_graph_tab_renders_live_nodes_and_updates_on_stream_event(cx: &mut Test
         visual_cx.read_entity(&detail_entity, |view, _| {
             view.detail
                 .as_ref()
-                .and_then(|d| d.latest_audit.as_ref())
+                .and_then(|d| view.revision_audit(d))
                 .is_some_and(|a| {
                     a.runs.iter().any(|r| {
                         r.node_key == "agy:correctness-security"
@@ -9030,6 +9042,7 @@ fn review_graph_tab_renders_live_nodes_and_updates_on_stream_event(cx: &mut Test
         })
     });
     draw_frames(visual_cx, 2);
+    assert!(visual_cx.debug_bounds("graph-node-synthesizer").is_some());
 }
 
 #[gpui::test]
@@ -9074,13 +9087,27 @@ fn review_graph_node_click_filters_findings_including_agreed_and_restores_on_bac
                 updated_at: Some(now_ts),
                 ..Default::default()
             },
+            pb::ReviewAuditRun {
+                id: 23,
+                audit_id: "aud_1".to_string(),
+                reviewer: "agy".to_string(),
+                node_key: "agy:infra-ops".to_string(),
+                node_kind: "specialist".to_string(),
+                label: "Infra & Ops".to_string(),
+                raw_finding_count: 0,
+                status: pb::AuditRunStatus::Completed as i32,
+                started_at: Some(now_ts),
+                finished_at: Some(now_ts),
+                updated_at: Some(now_ts),
+                ..Default::default()
+            },
         ];
         audit_detail.findings = vec![
             pb::ReviewFinding {
                 id: 101,
                 audit_id: "aud_1".to_string(),
                 review_id: "rev_1".to_string(),
-                revision: 1,
+                revision: 2,
                 reviewer: "codex".to_string(),
                 node_key: "codex:full".to_string(),
                 found_by_nodes: vec![
@@ -9090,9 +9117,9 @@ fn review_graph_node_click_filters_findings_including_agreed_and_restores_on_bac
                 anchor_verified: Some(true),
                 severity: pb::FindingSeverity::High as i32,
                 category: pb::FindingCategory::Bug as i32,
-                file_path: "desktop/src/ui/review/graph.rs".to_string(),
-                start_line: 10,
-                end_line: 12,
+                file_path: "src/lib.rs".to_string(),
+                start_line: 3,
+                end_line: 3,
                 title: "Agreed finding".to_string(),
                 body_md: "Both reviewers flagged this path.".to_string(),
                 triage_status: pb::FindingTriageStatus::Confirmed as i32,
@@ -9102,16 +9129,16 @@ fn review_graph_node_click_filters_findings_including_agreed_and_restores_on_bac
                 id: 102,
                 audit_id: "aud_1".to_string(),
                 review_id: "rev_1".to_string(),
-                revision: 1,
+                revision: 2,
                 reviewer: "codex".to_string(),
                 node_key: "codex:full".to_string(),
                 found_by_nodes: vec!["codex:full".to_string()],
                 anchor_verified: Some(false),
                 severity: pb::FindingSeverity::Low as i32,
                 category: pb::FindingCategory::Standards as i32,
-                file_path: "desktop/src/ui/review/findings.rs".to_string(),
-                start_line: 20,
-                end_line: 22,
+                file_path: "src/api.rs".to_string(),
+                start_line: 2,
+                end_line: 2,
                 title: "Codex only finding".to_string(),
                 body_md: "Only codex reported this item.".to_string(),
                 triage_status: pb::FindingTriageStatus::Pending as i32,
@@ -9119,7 +9146,22 @@ fn review_graph_node_click_filters_findings_including_agreed_and_restores_on_bac
             },
         ];
         if let Some(audit) = audit_detail.audit.as_mut() {
+            audit.revision = 2;
             audit.status = pb::AuditStatus::AwaitingHuman as i32;
+            audit.graph_edges = vec![
+                pb::ReviewGraphEdge {
+                    from_node: "codex:full".to_string(),
+                    to_node: "agy:correctness-security".to_string(),
+                    label: "edge".to_string(),
+                    style: String::new(),
+                },
+                pb::ReviewGraphEdge {
+                    from_node: "agy:correctness-security".to_string(),
+                    to_node: "agy:infra-ops".to_string(),
+                    label: "edge".to_string(),
+                    style: String::new(),
+                },
+            ];
         }
     }
 
@@ -9149,9 +9191,28 @@ fn review_graph_node_click_filters_findings_including_agreed_and_restores_on_bac
     visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
             view.set_tab(ReviewTab::Graph, window, cx);
-            view.open_findings_for_node("agy:correctness-security".to_string(), window, cx);
         });
     });
+    draw_frames(visual_cx, 2);
+
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        view.graph_scroll_handle
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(-24.)));
+        view.graph_canvas_scroll_handle
+            .set_offset(gpui::point(gpui::px(-40.), gpui::px(0.)));
+    });
+    draw_frames(visual_cx, 2);
+    let (saved_vertical_offset, saved_canvas_offset) =
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            (
+                view.graph_scroll_handle.offset(),
+                view.graph_canvas_scroll_handle.offset(),
+            )
+        });
+    let node_bounds = visual_cx
+        .debug_bounds("graph-node-agy:correctness-security")
+        .expect("specialist node rendered");
+    visual_cx.simulate_click(node_bounds.center(), gpui::Modifiers::default());
     draw_frames(visual_cx, 2);
 
     visual_cx.read_entity(&detail_entity, |view, _| {
@@ -9160,38 +9221,47 @@ fn review_graph_node_click_filters_findings_including_agreed_and_restores_on_bac
             view.findings_node_filter.as_deref(),
             Some("agy:correctness-security")
         );
-        let findings = &view
-            .detail
-            .as_ref()
-            .and_then(|d| d.latest_audit.as_ref())
-            .expect("audit")
-            .findings;
-        let matched: Vec<i64> = findings
-            .iter()
-            .filter(|f| f.matches_node_filter("agy:correctness-security"))
-            .map(|f| f.id)
-            .collect();
-        assert_eq!(matched, vec![101]);
     });
+    assert!(visual_cx.debug_bounds("finding-card-101").is_some());
+    assert!(visual_cx.debug_bounds("finding-card-102").is_none());
+    assert!(visual_cx.debug_bounds("fix-queue-summary").is_some());
 
-    visual_cx.update(|_, cx| {
+    // Jumping from Changes to an incompatible finding clears the node filter and preserves it on Back.
+    visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
-            view.set_findings_node_filter(None, cx);
+            view.set_tab(ReviewTab::Changes, window, cx);
+            view.open_finding_in_findings_tab(102, window, cx);
         });
     });
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Findings);
         assert_eq!(view.findings_node_filter, None);
     });
+    assert!(visual_cx.debug_bounds("finding-card-101").is_some());
+    assert!(visual_cx.debug_bounds("finding-card-102").is_some());
 
     visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
+            assert!(view.go_back(window, cx));
+            assert_eq!(view.active_tab, ReviewTab::Changes);
+            assert_eq!(
+                view.findings_node_filter.as_deref(),
+                Some("agy:correctness-security")
+            );
+            assert!(view.go_back(window, cx));
+            assert_eq!(view.active_tab, ReviewTab::Findings);
             assert!(view.go_back(window, cx));
         });
     });
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&detail_entity, |view, _| {
         assert_eq!(view.active_tab, ReviewTab::Graph);
+        assert_eq!(view.graph_scroll_handle.offset(), saved_vertical_offset);
+        assert_eq!(
+            view.graph_canvas_scroll_handle.offset(),
+            saved_canvas_offset
+        );
     });
 }
 
@@ -9265,6 +9335,7 @@ fn review_graph_retry_targets_node_key_and_excludes_gate_and_planner(cx: &mut Te
             },
         ];
         if let Some(audit) = audit_detail.audit.as_mut() {
+            audit.revision = 2;
             audit.status = pb::AuditStatus::Failed as i32;
         }
     }
@@ -9299,35 +9370,18 @@ fn review_graph_retry_targets_node_key_and_excludes_gate_and_planner(cx: &mut Te
     });
     draw_frames(visual_cx, 2);
 
-    visual_cx.read_entity(&detail_entity, |view, _| {
-        let runs = &view
-            .detail
-            .as_ref()
-            .and_then(|d| d.latest_audit.as_ref())
-            .expect("audit")
-            .runs;
-        let by_key = |key: &str| {
-            runs.iter()
-                .find(|r| r.effective_node_key() == key)
-                .expect("run")
-        };
-        assert!(!by_key("gate").is_retryable_node());
-        assert!(!by_key("planner").is_retryable_node());
-        assert!(by_key("agy:correctness-security").is_retryable_node());
-        assert!(by_key("synthesizer").is_retryable_node());
-    });
+    assert!(visual_cx.debug_bounds("graph-retry-run-gate").is_none());
+    assert!(visual_cx.debug_bounds("graph-retry-run-planner").is_none());
+    assert!(
+        visual_cx
+            .debug_bounds("graph-retry-run-agy:correctness-security")
+            .is_some()
+    );
+    let synth_retry_bounds = visual_cx
+        .debug_bounds("graph-retry-run-synthesizer")
+        .expect("synthesizer retry button rendered");
+    visual_cx.simulate_click(synth_retry_bounds.center(), gpui::Modifiers::default());
 
-    visual_cx.update(|window, cx| {
-        detail_entity.update(cx, |view, cx| {
-            view.retry_audit_run(
-                "aud_1".to_string(),
-                "synthesizer".to_string(),
-                "agy".to_string(),
-                window,
-                cx,
-            );
-        });
-    });
     pump_until(visual_cx, "synthesizer retried", || {
         visual_cx.read_entity(&detail_entity, |view, _| {
             !view.busy
@@ -9364,7 +9418,7 @@ fn review_graph_legacy_empty_edges_audit_renders_cleanly(cx: &mut TestAppContext
             id: 201,
             audit_id: "aud_1".to_string(),
             review_id: "rev_1".to_string(),
-            revision: 1,
+            revision: 2,
             reviewer: "codex".to_string(),
             anchor_verified: None,
             severity: pb::FindingSeverity::Medium as i32,
@@ -9375,6 +9429,7 @@ fn review_graph_legacy_empty_edges_audit_renders_cleanly(cx: &mut TestAppContext
             ..Default::default()
         }];
         if let Some(audit) = audit_detail.audit.as_mut() {
+            audit.revision = 2;
             audit.graph_edges.clear();
             audit.status = pb::AuditStatus::AwaitingHuman as i32;
         }
@@ -9409,6 +9464,7 @@ fn review_graph_legacy_empty_edges_audit_renders_cleanly(cx: &mut TestAppContext
         });
     });
     draw_frames(visual_cx, 2);
+    assert!(visual_cx.debug_bounds("graph-node-codex").is_some());
 
     visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
@@ -9416,4 +9472,5 @@ fn review_graph_legacy_empty_edges_audit_renders_cleanly(cx: &mut TestAppContext
         });
     });
     draw_frames(visual_cx, 2);
+    assert!(visual_cx.debug_bounds("finding-card-201").is_some());
 }

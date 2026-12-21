@@ -968,11 +968,11 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
     surface_card(palette).child(body).into_any_element()
 }
 
-fn build_diagram_canvas(
+pub(super) fn build_diagram_canvas_shell(
     layout: &DiagramLayout,
     id_prefix: &str,
     palette: ThemePalette,
-    on_jump: DiagramJumpHandler,
+    node_elements: Vec<AnyElement>,
 ) -> AnyElement {
     let layout_for_paint = layout.clone();
     let edge_canvas = canvas(
@@ -985,55 +985,6 @@ fn build_diagram_canvas(
     .inset_0()
     .w(px(layout.width))
     .h(px(layout.height));
-
-    let node_id_prefix: SharedString = format!("{id_prefix}-node").into();
-    let node_elements = layout.nodes.iter().enumerate().map(|(idx, node)| {
-        let tone = node.tone.style(palette);
-        let jump_path = node.ref_path.clone();
-        let jump_line = node.ref_line;
-        let has_jump = !jump_path.is_empty();
-        let on_jump = Rc::clone(&on_jump);
-
-        div()
-            .id((node_id_prefix.clone(), idx))
-            .absolute()
-            .left(px(node.x))
-            .top(px(node.y))
-            .w(px(node.w))
-            .h(px(node.h))
-            .px(px(12.))
-            .py(px(8.))
-            .rounded(px(Metrics::RADIUS_LG))
-            .bg(tone.bg)
-            .border_1()
-            .border_color(tone.border)
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(px(2.))
-            .when(has_jump, |el| {
-                el.cursor_pointer()
-                    .hover(move |s| s.border_color(palette.border_strong))
-                    .on_click(move |_, window, cx| {
-                        on_jump(jump_path.clone(), jump_line, window, cx)
-                    })
-            })
-            .children(node.title_rows.iter().map(|row| {
-                div()
-                    .text_size(px(Metrics::TYPE_DESC))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(tone.fg)
-                    .truncate()
-                    .child(row.clone())
-            }))
-            .children(node.sub_rows.iter().map(|row| {
-                div()
-                    .text_size(px(Metrics::TYPE_META))
-                    .text_color(palette.fg_muted)
-                    .truncate()
-                    .child(row.clone())
-            }))
-    });
 
     let edge_label_prefix: SharedString = format!("{id_prefix}-edge-label").into();
     let max_label_top = (layout.height - 24.0).max(2.0);
@@ -1077,7 +1028,71 @@ fn build_diagram_canvas(
         .into_any_element()
 }
 
-fn diagram_scroll_viewport(
+fn build_diagram_canvas(
+    layout: &DiagramLayout,
+    id_prefix: &str,
+    palette: ThemePalette,
+    on_jump: DiagramJumpHandler,
+) -> AnyElement {
+    let node_id_prefix: SharedString = format!("{id_prefix}-node").into();
+    let node_elements: Vec<AnyElement> = layout
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| {
+            let tone = node.tone.style(palette);
+            let jump_path = node.ref_path.clone();
+            let jump_line = node.ref_line;
+            let has_jump = !jump_path.is_empty();
+            let on_jump = Rc::clone(&on_jump);
+
+            div()
+                .id((node_id_prefix.clone(), idx))
+                .absolute()
+                .left(px(node.x))
+                .top(px(node.y))
+                .w(px(node.w))
+                .h(px(node.h))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(Metrics::RADIUS_LG))
+                .bg(tone.bg)
+                .border_1()
+                .border_color(tone.border)
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(2.))
+                .when(has_jump, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.border_color(palette.border_strong))
+                        .on_click(move |_, window, cx| {
+                            on_jump(jump_path.clone(), jump_line, window, cx)
+                        })
+                })
+                .children(node.title_rows.iter().map(|row| {
+                    div()
+                        .text_size(px(Metrics::TYPE_DESC))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(tone.fg)
+                        .truncate()
+                        .child(row.clone())
+                }))
+                .children(node.sub_rows.iter().map(|row| {
+                    div()
+                        .text_size(px(Metrics::TYPE_META))
+                        .text_color(palette.fg_muted)
+                        .truncate()
+                        .child(row.clone())
+                }))
+                .into_any_element()
+        })
+        .collect();
+
+    build_diagram_canvas_shell(layout, id_prefix, palette, node_elements)
+}
+
+pub(super) fn diagram_scroll_viewport(
     id: SharedString,
     content: AnyElement,
     handle: ScrollHandle,
@@ -1815,5 +1830,153 @@ mod tests {
             "horizontal sweep must reach full right end (-{max_x:?}), got {:?}",
             diagram_handle.offset().x
         );
+    }
+
+    #[test]
+    fn build_diagram_layout_with_sizes_handles_varied_widths_and_edge_cases() {
+        struct Case {
+            name: &'static str,
+            direction: &'static str,
+            node_ids: Vec<&'static str>,
+            edges: Vec<(&'static str, &'static str)>,
+            sizes: Vec<DiagramBoxSizing>,
+            expected_width: f32,
+            expected_positions: Vec<(&'static str, f32, f32, f32)>,
+        }
+
+        let cases = [
+            Case {
+                name: "empty diagram returns default",
+                direction: "lr",
+                node_ids: Vec::new(),
+                edges: Vec::new(),
+                sizes: Vec::new(),
+                expected_width: 0.0,
+                expected_positions: Vec::new(),
+            },
+            Case {
+                name: "lr uses max width per column",
+                direction: "lr",
+                node_ids: vec!["a", "b", "c"],
+                edges: vec![("a", "b"), ("a", "c")],
+                sizes: vec![
+                    DiagramBoxSizing {
+                        width: 180.0,
+                        height: 80.0,
+                    },
+                    DiagramBoxSizing {
+                        width: 260.0,
+                        height: 90.0,
+                    },
+                    DiagramBoxSizing {
+                        width: 300.0,
+                        height: 100.0,
+                    },
+                ],
+                expected_width: PAD_X * 2.0 + 180.0 + COL_GAP_LR + 300.0,
+                expected_positions: vec![
+                    ("a", PAD_X, 180.0, 80.0),
+                    ("b", PAD_X + 180.0 + COL_GAP_LR, 260.0, 90.0),
+                    ("c", PAD_X + 180.0 + COL_GAP_LR, 300.0, 100.0),
+                ],
+            },
+            Case {
+                name: "tb centers varied row widths",
+                direction: "tb",
+                node_ids: vec!["root", "left", "right"],
+                edges: vec![("root", "left"), ("root", "right")],
+                sizes: vec![
+                    DiagramBoxSizing {
+                        width: 160.0,
+                        height: 70.0,
+                    },
+                    DiagramBoxSizing {
+                        width: 200.0,
+                        height: 80.0,
+                    },
+                    DiagramBoxSizing {
+                        width: 300.0,
+                        height: 80.0,
+                    },
+                ],
+                expected_width: PAD_X * 2.0 + 200.0 + COL_GAP_TB + 300.0,
+                expected_positions: vec![
+                    ("root", (PAD_X * 2.0 + 532.0 - 160.0) / 2.0, 160.0, 70.0),
+                    ("left", PAD_X, 200.0, 80.0),
+                    ("right", PAD_X + 200.0 + COL_GAP_TB, 300.0, 80.0),
+                ],
+            },
+            Case {
+                name: "short sizes slice falls back to BOX_W x 64",
+                direction: "lr",
+                node_ids: vec!["a", "b"],
+                edges: vec![("a", "b")],
+                sizes: vec![DiagramBoxSizing {
+                    width: 210.0,
+                    height: 90.0,
+                }],
+                expected_width: PAD_X * 2.0 + 210.0 + COL_GAP_LR + BOX_W,
+                expected_positions: vec![
+                    ("a", PAD_X, 210.0, 90.0),
+                    ("b", PAD_X + 210.0 + COL_GAP_LR, BOX_W, 64.0),
+                ],
+            },
+            Case {
+                name: "empty edges keep legacy nodes in column zero",
+                direction: "lr",
+                node_ids: vec!["codex", "agy"],
+                edges: Vec::new(),
+                sizes: vec![
+                    DiagramBoxSizing {
+                        width: 268.0,
+                        height: 102.0,
+                    },
+                    DiagramBoxSizing {
+                        width: 268.0,
+                        height: 102.0,
+                    },
+                ],
+                expected_width: 360.0,
+                expected_positions: vec![
+                    ("codex", PAD_X, 268.0, 102.0),
+                    ("agy", PAD_X, 268.0, 102.0),
+                ],
+            },
+        ];
+
+        for case in cases {
+            let diagram = ReviewDiagram {
+                direction: case.direction.to_string(),
+                nodes: case
+                    .node_ids
+                    .into_iter()
+                    .map(|id| ReviewDiagramNode {
+                        id: id.to_string(),
+                        label: id.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                edges: case
+                    .edges
+                    .into_iter()
+                    .map(|(from, to)| ReviewDiagramEdge {
+                        from: from.to_string(),
+                        to: to.to_string(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let layout = build_diagram_layout_with_sizes(&diagram, &case.sizes);
+            assert_eq!(layout.width, case.expected_width, "{}", case.name);
+            for (id, x, w, h) in case.expected_positions {
+                let b = layout
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .unwrap_or_else(|| panic!("{}: missing node {id}", case.name));
+                assert_eq!((b.x, b.w, b.h), (x, w, h), "{} node {id}", case.name);
+            }
+        }
     }
 }

@@ -1476,10 +1476,13 @@ impl ReviewDetailView {
                 .render_gutter_marker(move |marker, _window, cx| {
                     let palette = ThemePalette::for_mode(cx.theme().mode);
                     let label = marker.label().clone();
-                    let is_finding = matches!(
-                        marker.id(),
-                        ElementId::NamedInteger(name, _) if name == "gutter-finding"
-                    );
+                    let gutter_finding_id = match marker.id() {
+                        ElementId::NamedInteger(name, raw_id) if name == "gutter-finding" => {
+                            Some(*raw_id as i64)
+                        }
+                        _ => None,
+                    };
+                    let is_finding = gutter_finding_id.is_some();
                     let (icon, color) = if is_finding {
                         (IconName::ShieldAlert, palette.danger)
                     } else {
@@ -1488,14 +1491,17 @@ impl ReviewDetailView {
                     let marker_pos = marker.position().clone();
                     let entity_click = entity_gutter.clone();
                     Button::new(marker.id().clone())
+                        .when_some(gutter_finding_id, |el, fid| {
+                            el.debug_selector(move || format!("gutter-finding-{fid}"))
+                        })
                         .ghost()
                         .xsmall()
                         .icon(lucide_icon(icon, px(ICON_MICRO), color))
                         .tooltip(label)
                         .on_click(move |_, window, cx| {
-                            if is_finding {
+                            if let Some(fid) = gutter_finding_id {
                                 entity_click.update(cx, |this, cx| {
-                                    this.set_tab(super::detail::ReviewTab::Findings, window, cx);
+                                    this.open_finding_in_findings_tab(fid, window, cx);
                                 });
                             } else {
                                 entity_click.update(cx, |this, cx| {
@@ -1742,27 +1748,29 @@ impl ReviewDetailView {
                                             .child(finding.title.clone()),
                                     ),
                             )
-                            .child(action_button(
-                                ActionButtonSpec {
-                                    id: SharedString::from(format!("inline-finding-tab-{fid}")),
-                                    label: Some("Inspect in Findings".into()),
-                                    icon: None,
-                                    variant: ActionVariant::Ghost,
-                                    size: ActionSize::Row,
-                                    disabled: false,
-                                    tooltip: None,
-                                    palette,
-                                },
-                                move |window, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.set_tab(
-                                            super::detail::ReviewTab::Findings,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                },
-                            )),
+                            .child(
+                                div()
+                                    .debug_selector(move || format!("inline-finding-tab-{fid}"))
+                                    .child(action_button(
+                                        ActionButtonSpec {
+                                            id: SharedString::from(format!(
+                                                "inline-finding-tab-{fid}"
+                                            )),
+                                            label: Some("Inspect in Findings".into()),
+                                            icon: None,
+                                            variant: ActionVariant::Ghost,
+                                            size: ActionSize::Row,
+                                            disabled: false,
+                                            tooltip: None,
+                                            palette,
+                                        },
+                                        move |window, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.open_finding_in_findings_tab(fid, window, cx);
+                                            });
+                                        },
+                                    )),
+                            ),
                     )
                     .when(!finding.body_md.trim().is_empty(), |el| {
                         el.child(markdown_view(

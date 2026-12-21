@@ -712,13 +712,6 @@ impl ReviewDetailView {
                 st.into(),
             ));
 
-            let can_retry = matches!(
-                audit.status,
-                pb::AuditStatus::AwaitingTriage
-                    | pb::AuditStatus::AwaitingHuman
-                    | pb::AuditStatus::Failed
-            );
-
             for run in header_strip_runs(&audit_detail.runs) {
                 let run_st = audit_run_status_style(run.status, palette);
                 let run_key = run.effective_node_key();
@@ -749,8 +742,7 @@ impl ReviewDetailView {
                 }
                 left = left.child(badge);
 
-                if can_retry && run.status == pb::AuditRunStatus::Failed && run.is_retryable_node()
-                {
+                if run.can_retry_in_audit(audit.status) {
                     let aid = audit.id.clone();
                     let node_key = run_key.to_string();
                     let reviewer = run.reviewer.clone();

@@ -581,8 +581,6 @@ pub struct ReviewAuditRun {
     pub label: String,
     pub model: String,
     pub reasoning_effort: String,
-    pub focus_md: String,
-    pub target_bundles: Vec<String>,
     pub assigned_skills: Vec<String>,
     pub raw_finding_count: i32,
     pub skip_reason: String,
@@ -624,6 +622,17 @@ impl ReviewAuditRun {
             && !matches!(self.effective_node_key(), "gate" | "planner")
     }
 
+    /// Returns true when this run can be retried in the given audit lifecycle state.
+    pub fn can_retry_in_audit(&self, audit_status: pb::AuditStatus) -> bool {
+        matches!(
+            audit_status,
+            pb::AuditStatus::AwaitingTriage
+                | pb::AuditStatus::AwaitingHuman
+                | pb::AuditStatus::Failed
+        ) && self.status == pb::AuditRunStatus::Failed
+            && self.is_retryable_node()
+    }
+
     /// Returns true when clicking this node should open `Findings` filtered to it.
     pub fn can_filter_findings(&self) -> bool {
         self.status == pb::AuditRunStatus::Completed
@@ -646,8 +655,6 @@ impl From<pb::ReviewAuditRun> for ReviewAuditRun {
             label: r.label,
             model: r.model,
             reasoning_effort: r.reasoning_effort,
-            focus_md: r.focus_md,
-            target_bundles: r.target_bundles,
             assigned_skills: r.assigned_skills,
             raw_finding_count: r.raw_finding_count,
             skip_reason: r.skip_reason,
@@ -2472,6 +2479,9 @@ mod tests {
             name: &'static str,
             proto: pb::ReviewAuditDetail,
             expected_edges: Vec<ReviewGraphEdge>,
+            expected_node_key: &'static str,
+            expected_node_kind: &'static str,
+            expected_label: &'static str,
             expected_run_model: &'static str,
             expected_run_effort: &'static str,
             expected_run_skills: Vec<&'static str>,
@@ -2503,8 +2513,6 @@ mod tests {
                         label: "Correctness & Security".to_string(),
                         model: "gemini-helium-high".to_string(),
                         reasoning_effort: "high".to_string(),
-                        focus_md: "Check lock ordering".to_string(),
-                        target_bundles: vec!["b1".to_string()],
                         assigned_skills: vec![
                             "code-security".to_string(),
                             "rust-async-patterns".to_string(),
@@ -2533,6 +2541,9 @@ mod tests {
                     label: "skipped".to_string(),
                     style: "dashed".to_string(),
                 }],
+                expected_node_key: "agy:correctness-security",
+                expected_node_kind: "specialist",
+                expected_label: "Correctness & Security",
                 expected_run_model: "gemini-helium-high",
                 expected_run_effort: "high",
                 expected_run_skills: vec!["code-security", "rust-async-patterns"],
@@ -2563,6 +2574,9 @@ mod tests {
                     workflow_url: String::new(),
                 },
                 expected_edges: Vec::new(),
+                expected_node_key: "",
+                expected_node_kind: "",
+                expected_label: "",
                 expected_run_model: "",
                 expected_run_effort: "",
                 expected_run_skills: Vec::new(),
@@ -2582,6 +2596,9 @@ mod tests {
                 case.name
             );
             let run = &detail.runs[0];
+            assert_eq!(run.node_key, case.expected_node_key, "{}", case.name);
+            assert_eq!(run.node_kind, case.expected_node_kind, "{}", case.name);
+            assert_eq!(run.label, case.expected_label, "{}", case.name);
             assert_eq!(run.model, case.expected_run_model, "{}", case.name);
             assert_eq!(
                 run.reasoning_effort, case.expected_run_effort,
@@ -2627,10 +2644,12 @@ mod tests {
             node_key: &'static str,
             node_kind: &'static str,
             label: &'static str,
+            audit_status: pb::AuditStatus,
             status: pb::AuditRunStatus,
             expected_key: &'static str,
             expected_label: &'static str,
             expected_retryable: bool,
+            expected_can_retry: bool,
             expected_filterable: bool,
         }
 
@@ -2641,58 +2660,166 @@ mod tests {
                 node_key: "gate",
                 node_kind: "gate",
                 label: "Stage 0 Gate",
+                audit_status: pb::AuditStatus::Failed,
                 status: pb::AuditRunStatus::Completed,
                 expected_key: "gate",
                 expected_label: "Stage 0 Gate",
                 expected_retryable: false,
+                expected_can_retry: false,
                 expected_filterable: false,
             },
             RunCase {
-                name: "planner cannot retry or filter",
+                name: "planner cannot retry even when failed",
                 reviewer: "agy",
                 node_key: "planner",
                 node_kind: "planner",
                 label: "Planner",
+                audit_status: pb::AuditStatus::Failed,
                 status: pb::AuditRunStatus::Failed,
                 expected_key: "planner",
                 expected_label: "Planner",
                 expected_retryable: false,
+                expected_can_retry: false,
                 expected_filterable: false,
             },
             RunCase {
-                name: "completed specialist can retry on failure and filter findings",
+                name: "whitespace node_key falling back to gate reviewer is non-retryable",
+                reviewer: " gate ",
+                node_key: "   ",
+                node_kind: "reviewer",
+                label: "",
+                audit_status: pb::AuditStatus::Failed,
+                status: pb::AuditRunStatus::Failed,
+                expected_key: "gate",
+                expected_label: "gate",
+                expected_retryable: false,
+                expected_can_retry: false,
+                expected_filterable: false,
+            },
+            RunCase {
+                name: "whitespace node_key falling back to planner reviewer is non-retryable",
+                reviewer: "planner",
+                node_key: "  ",
+                node_kind: "",
+                label: "",
+                audit_status: pb::AuditStatus::AwaitingHuman,
+                status: pb::AuditRunStatus::Failed,
+                expected_key: "planner",
+                expected_label: "planner",
+                expected_retryable: false,
+                expected_can_retry: false,
+                expected_filterable: false,
+            },
+            RunCase {
+                name: "failed specialist can retry in awaiting_human audit",
                 reviewer: "agy",
                 node_key: "agy:correctness-security",
                 node_kind: "specialist",
                 label: "",
+                audit_status: pb::AuditStatus::AwaitingHuman,
+                status: pb::AuditRunStatus::Failed,
+                expected_key: "agy:correctness-security",
+                expected_label: "agy:correctness-security",
+                expected_retryable: true,
+                expected_can_retry: true,
+                expected_filterable: false,
+            },
+            RunCase {
+                name: "failed specialist cannot retry while reviewing",
+                reviewer: "agy",
+                node_key: "agy:correctness-security",
+                node_kind: "specialist",
+                label: "",
+                audit_status: pb::AuditStatus::Reviewing,
+                status: pb::AuditRunStatus::Failed,
+                expected_key: "agy:correctness-security",
+                expected_label: "agy:correctness-security",
+                expected_retryable: true,
+                expected_can_retry: false,
+                expected_filterable: false,
+            },
+            RunCase {
+                name: "completed specialist can filter findings",
+                reviewer: "agy",
+                node_key: "agy:correctness-security",
+                node_kind: "specialist",
+                label: "",
+                audit_status: pb::AuditStatus::AwaitingHuman,
                 status: pb::AuditRunStatus::Completed,
                 expected_key: "agy:correctness-security",
                 expected_label: "agy:correctness-security",
                 expected_retryable: true,
+                expected_can_retry: false,
                 expected_filterable: true,
             },
             RunCase {
-                name: "running specialist cannot filter findings yet",
+                name: "cancelled queued skipped and unspecified cannot filter",
                 reviewer: "agy",
                 node_key: "agy:infra-ops",
                 node_kind: "specialist",
                 label: "Infra & Ops",
-                status: pb::AuditRunStatus::Running,
+                audit_status: pb::AuditStatus::Failed,
+                status: pb::AuditRunStatus::Cancelled,
                 expected_key: "agy:infra-ops",
                 expected_label: "Infra & Ops",
                 expected_retryable: true,
+                expected_can_retry: false,
                 expected_filterable: false,
             },
             RunCase {
-                name: "synthesizer can retry but cannot filter findings",
+                name: "queued specialist cannot filter",
+                reviewer: "agy",
+                node_key: "agy:infra-ops",
+                node_kind: "specialist",
+                label: "Infra & Ops",
+                audit_status: pb::AuditStatus::AwaitingTriage,
+                status: pb::AuditRunStatus::Queued,
+                expected_key: "agy:infra-ops",
+                expected_label: "Infra & Ops",
+                expected_retryable: true,
+                expected_can_retry: false,
+                expected_filterable: false,
+            },
+            RunCase {
+                name: "skipped specialist cannot filter",
+                reviewer: "agy",
+                node_key: "agy:infra-ops",
+                node_kind: "specialist",
+                label: "Infra & Ops",
+                audit_status: pb::AuditStatus::AwaitingTriage,
+                status: pb::AuditRunStatus::Skipped,
+                expected_key: "agy:infra-ops",
+                expected_label: "Infra & Ops",
+                expected_retryable: true,
+                expected_can_retry: false,
+                expected_filterable: false,
+            },
+            RunCase {
+                name: "unspecified specialist cannot filter",
+                reviewer: "agy",
+                node_key: "agy:infra-ops",
+                node_kind: "specialist",
+                label: "Infra & Ops",
+                audit_status: pb::AuditStatus::AwaitingTriage,
+                status: pb::AuditRunStatus::Unspecified,
+                expected_key: "agy:infra-ops",
+                expected_label: "Infra & Ops",
+                expected_retryable: true,
+                expected_can_retry: false,
+                expected_filterable: false,
+            },
+            RunCase {
+                name: "synthesizer can retry in awaiting_triage but cannot filter findings",
                 reviewer: "agy",
                 node_key: "synthesizer",
                 node_kind: "synthesizer",
                 label: "Synthesizer",
-                status: pb::AuditRunStatus::Completed,
+                audit_status: pb::AuditStatus::AwaitingTriage,
+                status: pb::AuditRunStatus::Failed,
                 expected_key: "synthesizer",
                 expected_label: "Synthesizer",
                 expected_retryable: true,
+                expected_can_retry: true,
                 expected_filterable: false,
             },
             RunCase {
@@ -2701,10 +2828,12 @@ mod tests {
                 node_key: "",
                 node_kind: "",
                 label: "",
+                audit_status: pb::AuditStatus::AwaitingHuman,
                 status: pb::AuditRunStatus::Completed,
                 expected_key: "codex",
                 expected_label: "codex",
                 expected_retryable: true,
+                expected_can_retry: false,
                 expected_filterable: true,
             },
         ];
@@ -2727,6 +2856,12 @@ mod tests {
                 case.name
             );
             assert_eq!(
+                run.can_retry_in_audit(case.audit_status),
+                case.expected_can_retry,
+                "{}",
+                case.name
+            );
+            assert_eq!(
                 run.can_filter_findings(),
                 case.expected_filterable,
                 "{}",
@@ -2734,24 +2869,67 @@ mod tests {
             );
         }
 
-        let finding = ReviewFinding {
-            reviewer: "codex".to_string(),
-            node_key: "codex:full".to_string(),
-            found_by_nodes: vec![
-                "agy:correctness-security".to_string(),
-                "codex:full".to_string(),
-            ],
-            ..Default::default()
-        };
-        assert!(finding.matches_node_filter("codex:full"));
-        assert!(finding.matches_node_filter("agy:correctness-security"));
-        assert!(!finding.matches_node_filter("agy:infra-ops"));
+        struct FilterCase {
+            name: &'static str,
+            reviewer: &'static str,
+            node_key: &'static str,
+            found_by_nodes: Vec<&'static str>,
+            filter_key: &'static str,
+            expected: bool,
+        }
 
-        let legacy_finding = ReviewFinding {
-            reviewer: "agy".to_string(),
-            ..Default::default()
-        };
-        assert!(legacy_finding.matches_node_filter("agy"));
-        assert!(!legacy_finding.matches_node_filter("codex"));
+        let filter_cases = [
+            FilterCase {
+                name: "matches primary node_key",
+                reviewer: "codex",
+                node_key: "codex:full",
+                found_by_nodes: vec!["agy:correctness-security", "codex:full"],
+                filter_key: "codex:full",
+                expected: true,
+            },
+            FilterCase {
+                name: "matches trimmed found_by_nodes entry",
+                reviewer: "codex",
+                node_key: "codex:full",
+                found_by_nodes: vec![" agy:correctness-security ", "codex:full"],
+                filter_key: "agy:correctness-security",
+                expected: true,
+            },
+            FilterCase {
+                name: "rejects unrelated node_key",
+                reviewer: "codex",
+                node_key: "codex:full",
+                found_by_nodes: vec!["agy:correctness-security", "codex:full"],
+                filter_key: "agy:infra-ops",
+                expected: false,
+            },
+            FilterCase {
+                name: "legacy empty node_key falls back to reviewer",
+                reviewer: "agy",
+                node_key: "  ",
+                found_by_nodes: Vec::new(),
+                filter_key: "agy",
+                expected: true,
+            },
+        ];
+
+        for case in filter_cases {
+            let finding = ReviewFinding {
+                reviewer: case.reviewer.to_string(),
+                node_key: case.node_key.to_string(),
+                found_by_nodes: case
+                    .found_by_nodes
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                ..Default::default()
+            };
+            assert_eq!(
+                finding.matches_node_filter(case.filter_key),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
     }
 }

@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
+    AnyElement, Context, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::scroll::Scrollbar;
 use gpui_component::tooltip::Tooltip;
@@ -28,14 +28,19 @@ use super::badges::{
 };
 use super::detail::ReviewDetailView;
 use super::diagram::{
-    DiagramBoxSizing, DiagramScrollViewport, build_diagram_layout_with_sizes,
-    compute_edge_label_rect, paint_diagram_edges,
+    DiagramBoxSizing, build_diagram_canvas_shell, build_diagram_layout_with_sizes,
+    diagram_scroll_viewport,
 };
 
 const GRAPH_NODE_WIDTH: f32 = 268.0;
 const GRAPH_NODE_BASE_HEIGHT: f32 = 102.0;
 const GRAPH_NODE_NOTE_HEIGHT: f32 = 22.0;
 const GRAPH_NODE_RETRY_HEIGHT: f32 = 30.0;
+
+struct NodeCardColors {
+    bg: Hsla,
+    border: Hsla,
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct GraphStatusCounts {
@@ -48,12 +53,41 @@ struct GraphStatusCounts {
     raw_findings: i32,
 }
 
-fn summarize_graph_runs(runs: &[ReviewAuditRun]) -> GraphStatusCounts {
+fn graph_node_order_rank(run: &ReviewAuditRun) -> u8 {
+    match run.node_kind.as_str() {
+        "gate" => 0,
+        "planner" => 1,
+        "specialist" => 2,
+        "reviewer" => 3,
+        "synthesizer" => 4,
+        _ => 5,
+    }
+}
+
+fn ordered_graph_runs(runs: &[ReviewAuditRun]) -> Vec<&ReviewAuditRun> {
+    let mut indexed: Vec<(usize, &ReviewAuditRun)> = runs.iter().enumerate().collect();
+    indexed.sort_by_key(|(idx, run)| (graph_node_order_rank(run), *idx));
+    indexed.into_iter().map(|(_, run)| run).collect()
+}
+
+fn effective_raw_finding_count(run: &ReviewAuditRun, audit_detail: &ReviewAuditDetail) -> i32 {
+    if audit_detail.audit.graph_edges.is_empty() && run.raw_finding_count == 0 {
+        let key = run.effective_node_key();
+        return audit_detail
+            .findings
+            .iter()
+            .filter(|finding| finding.effective_node_key() == key)
+            .count() as i32;
+    }
+    run.raw_finding_count.max(0)
+}
+
+fn summarize_graph_runs(audit_detail: &ReviewAuditDetail) -> GraphStatusCounts {
     let mut counts = GraphStatusCounts {
-        total: runs.len(),
+        total: audit_detail.runs.len(),
         ..Default::default()
     };
-    for run in runs {
+    for run in &audit_detail.runs {
         match run.status {
             pb::AuditRunStatus::Completed => counts.completed += 1,
             pb::AuditRunStatus::Running => counts.running += 1,
@@ -63,7 +97,7 @@ fn summarize_graph_runs(runs: &[ReviewAuditRun]) -> GraphStatusCounts {
             pb::AuditRunStatus::Cancelled | pb::AuditRunStatus::Unspecified => {}
         }
         if matches!(run.node_kind.as_str(), "reviewer" | "specialist" | "") {
-            counts.raw_findings += run.raw_finding_count.max(0);
+            counts.raw_findings += effective_raw_finding_count(run, audit_detail);
         }
     }
     counts
@@ -150,9 +184,11 @@ fn measure_graph_node_size(run: &ReviewAuditRun, show_retry: bool) -> DiagramBox
     }
 }
 
-fn build_review_graph_diagram(audit_detail: &ReviewAuditDetail) -> ReviewDiagram {
-    let nodes = audit_detail
-        .runs
+fn build_review_graph_diagram(
+    ordered_runs: &[&ReviewAuditRun],
+    audit_detail: &ReviewAuditDetail,
+) -> ReviewDiagram {
+    let nodes = ordered_runs
         .iter()
         .map(|run| ReviewDiagramNode {
             id: run.effective_node_key().to_string(),
@@ -223,14 +259,8 @@ impl ReviewDetailView {
         };
 
         let audit = &audit_detail.audit;
-        let counts = summarize_graph_runs(&audit_detail.runs);
+        let counts = summarize_graph_runs(audit_detail);
         let audit_st = audit_status_style(audit.status, palette);
-        let can_retry = matches!(
-            audit.status,
-            pb::AuditStatus::AwaitingTriage
-                | pb::AuditStatus::AwaitingHuman
-                | pb::AuditStatus::Failed
-        );
         let is_archived = detail.review.status == pb::ReviewStatus::Archived;
         let now = now_unix_secs();
 
@@ -295,292 +325,276 @@ impl ReviewDetailView {
             );
         }
 
-        let diagram = build_review_graph_diagram(audit_detail);
-        let sizes: Vec<DiagramBoxSizing> = audit_detail
-            .runs
+        let ordered_runs = ordered_graph_runs(&audit_detail.runs);
+        let diagram = build_review_graph_diagram(&ordered_runs, audit_detail);
+        let sizes: Vec<DiagramBoxSizing> = ordered_runs
             .iter()
-            .map(|run| {
-                let show_retry = can_retry
-                    && run.status == pb::AuditRunStatus::Failed
-                    && run.is_retryable_node();
-                measure_graph_node_size(run, show_retry)
-            })
+            .map(|run| measure_graph_node_size(run, run.can_retry_in_audit(audit.status)))
             .collect();
         let layout = build_diagram_layout_with_sizes(&diagram, &sizes);
 
-        let runs_by_key: HashMap<&str, &ReviewAuditRun> = audit_detail
-            .runs
+        let runs_by_key: HashMap<&str, &ReviewAuditRun> = ordered_runs
             .iter()
-            .map(|run| (run.effective_node_key(), run))
+            .map(|run| (run.effective_node_key(), *run))
             .collect();
 
         let view = cx.entity();
-        let layout_for_paint = layout.clone();
-        let edge_canvas = canvas(
-            |_, _, _| (),
-            move |bounds, (), window, _| {
-                paint_diagram_edges(bounds, &layout_for_paint, palette, window)
-            },
-        )
-        .absolute()
-        .inset_0()
-        .w(px(layout.width))
-        .h(px(layout.height));
-
-        let edge_label_prefix: SharedString = format!("graph-edge-label-{}", audit.id).into();
-        let max_label_top = (layout.height - 24.0).max(2.0);
-        let edge_labels = layout.edges.iter().enumerate().filter_map(|(idx, edge)| {
-            let text = edge.label_rows.first()?.clone();
-            let rect = compute_edge_label_rect(&layout, edge);
-            Some(
-                div()
-                    .id((edge_label_prefix.clone(), idx))
-                    .absolute()
-                    .left(px(rect.left))
-                    .top(px((edge.label_y - 10.0).clamp(2.0, max_label_top)))
-                    .w(px(rect.width))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(Metrics::RADIUS_SM))
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.border)
-                            .text_size(px(Metrics::TYPE_META))
-                            .text_color(palette.fg_muted)
-                            .truncate()
-                            .child(text),
-                    ),
-            )
-        });
-
-        let node_cards = layout.nodes.iter().filter_map(|node_box| {
-            let run = *runs_by_key.get(node_box.id.as_str())?;
-            let run_key = run.effective_node_key().to_string();
-            let run_label = run.display_label().to_string();
-            let run_st = audit_run_status_style(run.status, palette);
-            let show_retry =
-                can_retry && run.status == pb::AuditRunStatus::Failed && run.is_retryable_node();
-            let can_filter = run.can_filter_findings();
-            let model_badge =
-                format_model_effort_badge(&run.node_kind, &run.model, &run.reasoning_effort);
-            let elapsed = format_elapsed_duration(run.started_at, run.finished_at, run.status, now);
-            let note = node_status_note(run).map(str::to_string);
-            let show_raw_count = matches!(run.node_kind.as_str(), "reviewer" | "specialist" | "")
-                || run.raw_finding_count > 0;
-            let skill_count = run.assigned_skills.len();
-            let skills_tooltip = if skill_count > 0 {
-                Some(run.assigned_skills.join(", "))
-            } else {
-                None
-            };
-
-            let (bg, border, is_running, is_skipped) = match run.status {
-                pb::AuditRunStatus::Running => (palette.ai_bg, palette.ai, true, false),
-                pb::AuditRunStatus::Failed => {
-                    (palette.danger_bg, palette.danger_border, false, false)
-                }
-                pb::AuditRunStatus::Skipped => (palette.surface_2, palette.border, false, true),
-                pb::AuditRunStatus::Completed => (palette.surface, palette.ok_border, false, false),
-                pb::AuditRunStatus::Queued
-                | pb::AuditRunStatus::Cancelled
-                | pb::AuditRunStatus::Unspecified => {
-                    (palette.surface, palette.border, false, false)
-                }
-            };
-
-            let icon_color = match run.status {
-                pb::AuditRunStatus::Running => palette.ai,
-                pb::AuditRunStatus::Failed => palette.danger,
-                pb::AuditRunStatus::Completed => palette.ok,
-                _ => palette.fg_muted,
-            };
-
-            let mut status_pill = tone_badge(run_st.label, run_st.into());
-            if is_running {
-                status_pill = h_flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(4.))
-                    .px(px(6.))
-                    .py(px(1.))
-                    .rounded(px(Metrics::RADIUS_SM))
-                    .bg(palette.ai_bg)
-                    .border_1()
-                    .border_color(palette.ai_border)
-                    .child(
-                        div()
-                            .w(px(6.))
-                            .h(px(6.))
-                            .rounded_full()
-                            .bg(palette.ai)
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(Metrics::TYPE_META))
-                            .text_color(palette.ai)
-                            .child(run_st.label),
-                    );
-            }
-
-            let mut metrics = h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .flex_wrap()
-                .gap(px(8.))
-                .text_size(px(Metrics::TYPE_META))
-                .text_color(palette.fg_muted);
-            if let Some(dur) = elapsed {
-                metrics = metrics.child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(3.))
-                        .child(lucide_icon(IconName::Clock, px(11.), palette.fg_subtle))
-                        .child(dur),
-                );
-            }
-            if let Some(tip) = skills_tooltip {
-                let label = if skill_count == 1 {
-                    "1 skill".to_string()
+        let node_cards: Vec<AnyElement> = layout
+            .nodes
+            .iter()
+            .filter_map(|node_box| {
+                let run = *runs_by_key.get(node_box.id.as_str())?;
+                let run_key = run.effective_node_key().to_string();
+                let node_selector = format!("graph-node-{run_key}");
+                let retry_selector = format!("graph-retry-run-{run_key}");
+                let run_label = run.display_label().to_string();
+                let run_st = audit_run_status_style(run.status, palette);
+                let show_retry = run.can_retry_in_audit(audit.status);
+                let can_filter = run.can_filter_findings();
+                let model_badge =
+                    format_model_effort_badge(&run.node_kind, &run.model, &run.reasoning_effort);
+                let elapsed =
+                    format_elapsed_duration(run.started_at, run.finished_at, run.status, now);
+                let note = node_status_note(run).map(str::to_string);
+                let raw_count = effective_raw_finding_count(run, audit_detail);
+                let show_raw_count =
+                    matches!(run.node_kind.as_str(), "reviewer" | "specialist" | "")
+                        || raw_count > 0;
+                let skill_count = run.assigned_skills.len();
+                let skills_tooltip = if skill_count > 0 {
+                    Some(run.assigned_skills.join(", "))
                 } else {
-                    format!("{skill_count} skills")
+                    None
                 };
-                metrics = metrics.child(
-                    div()
-                        .id(SharedString::from(format!("graph-node-skills-{run_key}")))
-                        .child(label)
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
-                );
-            }
-            if show_raw_count {
-                metrics = metrics.child(format!("{} raw", run.raw_finding_count.max(0)));
-            }
 
-            let mut card = div()
-                .id(SharedString::from(format!("graph-node-{run_key}")))
-                .absolute()
-                .left(px(node_box.x))
-                .top(px(node_box.y))
-                .w(px(node_box.w))
-                .h(px(node_box.h))
-                .px(px(12.))
-                .py(px(10.))
-                .rounded(px(Metrics::RADIUS_LG))
-                .bg(bg)
-                .when(is_running, |el| el.border_2().border_color(border))
-                .when(!is_running, |el| el.border_1().border_color(border))
-                .when(is_skipped, |el| el.opacity(0.75))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .gap(px(6.))
-                .child(
+                let is_running = run.status == pb::AuditRunStatus::Running;
+                let is_skipped = run.status == pb::AuditRunStatus::Skipped;
+                let colors = match run.status {
+                    pb::AuditRunStatus::Running => NodeCardColors {
+                        bg: palette.ai_bg,
+                        border: palette.ai,
+                    },
+                    pb::AuditRunStatus::Failed => NodeCardColors {
+                        bg: palette.danger_bg,
+                        border: palette.danger_border,
+                    },
+                    pb::AuditRunStatus::Skipped => NodeCardColors {
+                        bg: palette.surface_2,
+                        border: palette.border,
+                    },
+                    pb::AuditRunStatus::Completed => NodeCardColors {
+                        bg: palette.surface,
+                        border: palette.ok_border,
+                    },
+                    pb::AuditRunStatus::Queued
+                    | pb::AuditRunStatus::Cancelled
+                    | pb::AuditRunStatus::Unspecified => NodeCardColors {
+                        bg: palette.surface,
+                        border: palette.border,
+                    },
+                };
+
+                let icon_color = match run.status {
+                    pb::AuditRunStatus::Running => palette.ai,
+                    pb::AuditRunStatus::Failed => palette.danger,
+                    pb::AuditRunStatus::Completed => palette.ok,
+                    _ => palette.fg_muted,
+                };
+
+                let status_pill = if is_running {
                     h_flex()
-                        .w_full()
-                        .min_w_0()
+                        .flex_shrink_0()
                         .items_center()
-                        .justify_between()
-                        .gap(px(6.))
+                        .gap(px(4.))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(Metrics::RADIUS_SM))
+                        .bg(palette.ai_bg)
+                        .border_1()
+                        .border_color(palette.ai_border)
                         .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(lucide_icon(node_role_icon(run), px(14.), icon_color))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_size(px(Metrics::TYPE_DESC))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(palette.fg)
-                                        .truncate()
-                                        .child(run_label.clone()),
-                                ),
+                            div()
+                                .w(px(6.))
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(palette.ai)
+                                .flex_shrink_0(),
                         )
-                        .child(status_pill),
-                )
-                .when_some(model_badge, |el, text| {
-                    el.child(
+                        .child(
+                            div()
+                                .text_size(px(Metrics::TYPE_META))
+                                .text_color(palette.ai)
+                                .child(run_st.label),
+                        )
+                } else {
+                    tone_badge(run_st.label, run_st.into())
+                };
+
+                let mut metrics = h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .text_size(px(Metrics::TYPE_META))
+                    .text_color(palette.fg_muted);
+                if let Some(dur) = elapsed {
+                    metrics = metrics.child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .child(lucide_icon(IconName::Clock, px(11.), palette.fg_subtle))
+                            .child(dur),
+                    );
+                }
+                if let Some(tip) = skills_tooltip {
+                    let label = if skill_count == 1 {
+                        "1 skill".to_string()
+                    } else {
+                        format!("{skill_count} skills")
+                    };
+                    metrics = metrics.child(
+                        div()
+                            .id(SharedString::from(format!("graph-node-skills-{run_key}")))
+                            .child(label)
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                    );
+                }
+                if show_raw_count {
+                    metrics = metrics.child(format!("{raw_count} raw"));
+                }
+
+                let mut card = div()
+                    .id(SharedString::from(node_selector.clone()))
+                    .debug_selector(move || node_selector)
+                    .absolute()
+                    .left(px(node_box.x))
+                    .top(px(node_box.y))
+                    .w(px(node_box.w))
+                    .h(px(node_box.h))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(Metrics::RADIUS_LG))
+                    .bg(colors.bg)
+                    .when(is_running, |el| el.border_2().border_color(colors.border))
+                    .when(!is_running, |el| el.border_1().border_color(colors.border))
+                    .when(is_skipped, |el| el.opacity(0.75))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
                         h_flex()
                             .w_full()
                             .min_w_0()
-                            .child(neutral_badge(text, palette)),
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(lucide_icon(node_role_icon(run), px(14.), icon_color))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.fg)
+                                            .truncate()
+                                            .child(run_label.clone()),
+                                    ),
+                            )
+                            .child(status_pill),
                     )
-                })
-                .child(metrics)
-                .when_some(note, |el, text| {
-                    let color = if run.status == pb::AuditRunStatus::Failed {
-                        palette.danger
-                    } else {
-                        palette.fg_muted
-                    };
-                    let tip = text.clone();
-                    el.child(
-                        div()
-                            .id(SharedString::from(format!("graph-node-note-{run_key}")))
-                            .w_full()
-                            .min_w_0()
-                            .text_size(px(Metrics::TYPE_META))
-                            .text_color(color)
-                            .truncate()
-                            .child(text)
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
-                    )
-                });
-
-            if show_retry {
-                let aid = audit.id.clone();
-                let retry_key = run_key.clone();
-                let retry_reviewer = run.reviewer.clone();
-                let view = view.clone();
-                card = card.child(h_flex().w_full().justify_end().child(action_button(
-                    ActionButtonSpec {
-                        id: SharedString::from(format!("graph-retry-run-{run_key}")),
-                        label: Some("Retry".into()),
-                        icon: Some(IconName::RotateCcw),
-                        variant: ActionVariant::Secondary,
-                        size: ActionSize::Row,
-                        disabled: self.busy || is_archived,
-                        tooltip: None,
-                        palette,
-                    },
-                    move |window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.retry_audit_run(
-                                aid.clone(),
-                                retry_key.clone(),
-                                retry_reviewer.clone(),
-                                window,
-                                cx,
-                            );
-                        });
-                    },
-                )));
-            }
-
-            if can_filter {
-                let filter_key = run_key;
-                let tip = format!("View findings from {run_label}");
-                let view = view.clone();
-                card = card
-                    .cursor_pointer()
-                    .hover(move |s| s.border_color(palette.border_strong))
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .on_click(move |_, window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.open_findings_for_node(filter_key.clone(), window, cx);
-                        });
+                    .when_some(model_badge, |el, text| {
+                        el.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .child(neutral_badge(text, palette)),
+                        )
+                    })
+                    .child(metrics)
+                    .when_some(note, |el, text| {
+                        let color = if run.status == pb::AuditRunStatus::Failed {
+                            palette.danger
+                        } else {
+                            palette.fg_muted
+                        };
+                        let tip = text.clone();
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("graph-node-note-{run_key}")))
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(Metrics::TYPE_META))
+                                .text_color(color)
+                                .truncate()
+                                .child(text)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                }),
+                        )
                     });
-            }
 
-            Some(card)
-        });
+                if show_retry {
+                    let aid = audit.id.clone();
+                    let retry_key = run_key.clone();
+                    let retry_reviewer = run.reviewer.clone();
+                    let retry_id = SharedString::from(retry_selector.clone());
+                    let view = view.clone();
+                    card = card.child(
+                        h_flex().w_full().justify_end().child(
+                            div()
+                                .debug_selector(move || retry_selector)
+                                .child(action_button(
+                                    ActionButtonSpec {
+                                        id: retry_id,
+                                        label: Some("Retry".into()),
+                                        icon: Some(IconName::RotateCcw),
+                                        variant: ActionVariant::Secondary,
+                                        size: ActionSize::Row,
+                                        disabled: self.busy || is_archived,
+                                        tooltip: None,
+                                        palette,
+                                    },
+                                    move |window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.retry_audit_run(
+                                                aid.clone(),
+                                                retry_key.clone(),
+                                                retry_reviewer.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                )),
+                        ),
+                    );
+                }
+
+                if can_filter {
+                    let filter_key = run_key;
+                    let tip = format!("View findings from {run_label}");
+                    let view = view.clone();
+                    card = card
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(palette.border_strong))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_click(move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.open_findings_for_node(filter_key.clone(), window, cx);
+                            });
+                        });
+                }
+
+                Some(card.into_any_element())
+            })
+            .collect();
 
         let graph_canvas = if audit_detail.runs.is_empty() {
             empty_state(
@@ -592,22 +606,19 @@ impl ReviewDetailView {
             )
             .into_any_element()
         } else {
-            DiagramScrollViewport {
-                id: SharedString::from(format!("review-graph-canvas-{}", audit.id)),
-                content: div()
-                    .relative()
-                    .flex_shrink_0()
-                    .w(px(layout.width))
-                    .min_w(px(layout.width))
-                    .h(px(layout.height))
-                    .child(edge_canvas)
-                    .children(node_cards)
-                    .children(edge_labels)
-                    .into_any_element(),
+            let canvas_shell = build_diagram_canvas_shell(
+                &layout,
+                &format!("graph-{}", audit.id),
                 palette,
-                inner_pad: 0.0,
-            }
-            .into_any_element()
+                node_cards,
+            );
+            diagram_scroll_viewport(
+                SharedString::from(format!("review-graph-canvas-{}", audit.id)),
+                canvas_shell,
+                self.graph_canvas_scroll_handle.clone(),
+                palette,
+                0.0,
+            )
         };
 
         let content = v_flex()
@@ -651,6 +662,7 @@ impl ReviewDetailView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{ReviewAudit, ReviewFinding, ReviewGraphEdge};
 
     #[test]
     fn model_effort_badge_formatting_table() {
@@ -685,17 +697,38 @@ mod tests {
                 expected: Some("gpt-6.3-astra ultra"),
             },
             Case {
-                name: "gate with empty model shows deterministic",
+                name: "model only trims whitespace",
+                node_kind: "specialist",
+                model: " gemini-helium-high ",
+                effort: "  ",
+                expected: Some("helium-high"),
+            },
+            Case {
+                name: "effort only returns trimmed effort",
+                node_kind: "reviewer",
+                model: "   ",
+                effort: " ultra ",
+                expected: Some("ultra"),
+            },
+            Case {
+                name: "case insensitive effort suffix is not duplicated",
+                node_kind: "planner",
+                model: "gemini-4-neon-HIGH",
+                effort: "high",
+                expected: Some("neon-HIGH"),
+            },
+            Case {
+                name: "gate with empty or whitespace model shows deterministic",
                 node_kind: "gate",
-                model: "",
+                model: "  ",
                 effort: "",
                 expected: Some("deterministic"),
             },
             Case {
-                name: "non-gate with empty model returns none",
+                name: "non-gate with whitespace model returns none",
                 node_kind: "reviewer",
-                model: "",
-                effort: "",
+                model: " ",
+                effort: " ",
                 expected: None,
             },
         ];
@@ -711,110 +744,385 @@ mod tests {
     }
 
     #[test]
-    fn summarize_runs_and_measure_node_size_table() {
-        let runs = vec![
-            ReviewAuditRun {
-                node_kind: "gate".to_string(),
-                status: pb::AuditRunStatus::Completed,
-                raw_finding_count: 99,
-                ..Default::default()
+    fn summarize_graph_runs_and_legacy_raw_counts_table() {
+        struct Case {
+            name: &'static str,
+            audit: ReviewAuditDetail,
+            expected: GraphStatusCounts,
+        }
+
+        let cases = [
+            Case {
+                name: "standard graph counts all statuses and ignores gate and negative raw counts",
+                audit: ReviewAuditDetail {
+                    audit: ReviewAudit {
+                        graph_edges: vec![ReviewGraphEdge {
+                            from_node: "gate".to_string(),
+                            to_node: "planner".to_string(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    runs: vec![
+                        ReviewAuditRun {
+                            node_kind: "gate".to_string(),
+                            status: pb::AuditRunStatus::Completed,
+                            raw_finding_count: 99,
+                            ..Default::default()
+                        },
+                        ReviewAuditRun {
+                            node_kind: "reviewer".to_string(),
+                            status: pb::AuditRunStatus::Completed,
+                            raw_finding_count: 2,
+                            ..Default::default()
+                        },
+                        ReviewAuditRun {
+                            node_kind: "specialist".to_string(),
+                            status: pb::AuditRunStatus::Running,
+                            raw_finding_count: -4,
+                            ..Default::default()
+                        },
+                        ReviewAuditRun {
+                            node_kind: "specialist".to_string(),
+                            status: pb::AuditRunStatus::Skipped,
+                            ..Default::default()
+                        },
+                        ReviewAuditRun {
+                            node_kind: "synthesizer".to_string(),
+                            status: pb::AuditRunStatus::Failed,
+                            ..Default::default()
+                        },
+                        ReviewAuditRun {
+                            node_kind: "specialist".to_string(),
+                            status: pb::AuditRunStatus::Queued,
+                            ..Default::default()
+                        },
+                        ReviewAuditRun {
+                            node_kind: "".to_string(),
+                            status: pb::AuditRunStatus::Cancelled,
+                            raw_finding_count: 1,
+                            ..Default::default()
+                        },
+                        ReviewAuditRun {
+                            node_kind: "specialist".to_string(),
+                            status: pb::AuditRunStatus::Unspecified,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                expected: GraphStatusCounts {
+                    total: 8,
+                    completed: 2,
+                    running: 1,
+                    failed: 1,
+                    skipped: 1,
+                    queued: 1,
+                    raw_findings: 3,
+                },
             },
-            ReviewAuditRun {
-                node_kind: "reviewer".to_string(),
-                status: pb::AuditRunStatus::Completed,
-                raw_finding_count: 2,
-                ..Default::default()
-            },
-            ReviewAuditRun {
-                node_kind: "specialist".to_string(),
-                status: pb::AuditRunStatus::Running,
-                raw_finding_count: 1,
-                ..Default::default()
-            },
-            ReviewAuditRun {
-                node_kind: "specialist".to_string(),
-                status: pb::AuditRunStatus::Skipped,
-                skip_reason: "no infra files".to_string(),
-                ..Default::default()
-            },
-            ReviewAuditRun {
-                node_kind: "synthesizer".to_string(),
-                status: pb::AuditRunStatus::Failed,
-                error_message: "timeout".to_string(),
-                ..Default::default()
+            Case {
+                name: "legacy empty-edge audit derives raw count from stored findings including dismissed and duplicates",
+                audit: ReviewAuditDetail {
+                    runs: vec![ReviewAuditRun {
+                        reviewer: "codex".to_string(),
+                        node_kind: "".to_string(),
+                        status: pb::AuditRunStatus::Completed,
+                        raw_finding_count: 0,
+                        ..Default::default()
+                    }],
+                    findings: vec![
+                        ReviewFinding {
+                            id: 1,
+                            reviewer: "codex".to_string(),
+                            triage_status: pb::FindingTriageStatus::Confirmed,
+                            ..Default::default()
+                        },
+                        ReviewFinding {
+                            id: 2,
+                            reviewer: "codex".to_string(),
+                            triage_status: pb::FindingTriageStatus::Dismissed,
+                            duplicate_of_id: Some(1),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                expected: GraphStatusCounts {
+                    total: 1,
+                    completed: 1,
+                    raw_findings: 2,
+                    ..Default::default()
+                },
             },
         ];
 
-        let summary = summarize_graph_runs(&runs);
-        assert_eq!(
-            summary,
-            GraphStatusCounts {
-                total: 5,
-                completed: 2,
-                running: 1,
-                failed: 1,
-                skipped: 1,
-                queued: 0,
-                raw_findings: 3,
-            }
-        );
-
-        assert_eq!(
-            measure_graph_node_size(&runs[0], false).height,
-            GRAPH_NODE_BASE_HEIGHT
-        );
-        assert_eq!(
-            measure_graph_node_size(&runs[3], false).height,
-            GRAPH_NODE_BASE_HEIGHT + GRAPH_NODE_NOTE_HEIGHT
-        );
-        assert_eq!(
-            measure_graph_node_size(&runs[4], true).height,
-            GRAPH_NODE_BASE_HEIGHT + GRAPH_NODE_NOTE_HEIGHT + GRAPH_NODE_RETRY_HEIGHT
-        );
+        for case in cases {
+            assert_eq!(
+                summarize_graph_runs(&case.audit),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
     }
 
     #[test]
-    fn shared_badge_label_and_duration_helpers_table() {
-        assert_eq!(short_node_badge_label("codex:full"), "codex");
-        assert_eq!(short_node_badge_label("agy:general"), "agy");
-        assert_eq!(
-            short_node_badge_label("agy:correctness-security"),
-            "correctness-security"
-        );
-        assert_eq!(short_node_badge_label("planner"), "planner");
+    fn node_status_note_and_measure_size_table() {
+        struct Case {
+            name: &'static str,
+            status: pb::AuditRunStatus,
+            skip_reason: &'static str,
+            error_message: &'static str,
+            stage_message: &'static str,
+            show_retry: bool,
+            expected_note: Option<&'static str>,
+            expected_height: f32,
+        }
 
-        assert_eq!(
-            format_elapsed_duration(None, None, pb::AuditRunStatus::Queued, 100),
-            None
+        let cases = [
+            Case {
+                name: "completed ignores stale messages",
+                status: pb::AuditRunStatus::Completed,
+                skip_reason: "old skip",
+                error_message: "old error",
+                stage_message: "old stage",
+                show_retry: false,
+                expected_note: None,
+                expected_height: GRAPH_NODE_BASE_HEIGHT,
+            },
+            Case {
+                name: "skipped trims skip_reason",
+                status: pb::AuditRunStatus::Skipped,
+                skip_reason: " no infra files ",
+                error_message: "",
+                stage_message: "",
+                show_retry: false,
+                expected_note: Some("no infra files"),
+                expected_height: GRAPH_NODE_BASE_HEIGHT + GRAPH_NODE_NOTE_HEIGHT,
+            },
+            Case {
+                name: "whitespace skip_reason yields none",
+                status: pb::AuditRunStatus::Skipped,
+                skip_reason: "   ",
+                error_message: "",
+                stage_message: "",
+                show_retry: false,
+                expected_note: None,
+                expected_height: GRAPH_NODE_BASE_HEIGHT,
+            },
+            Case {
+                name: "running shows stage_message",
+                status: pb::AuditRunStatus::Running,
+                skip_reason: "",
+                error_message: "",
+                stage_message: "Checking lock order",
+                show_retry: false,
+                expected_note: Some("Checking lock order"),
+                expected_height: GRAPH_NODE_BASE_HEIGHT + GRAPH_NODE_NOTE_HEIGHT,
+            },
+            Case {
+                name: "failed with error and retry expands height",
+                status: pb::AuditRunStatus::Failed,
+                skip_reason: "",
+                error_message: "timeout",
+                stage_message: "",
+                show_retry: true,
+                expected_note: Some("timeout"),
+                expected_height: GRAPH_NODE_BASE_HEIGHT
+                    + GRAPH_NODE_NOTE_HEIGHT
+                    + GRAPH_NODE_RETRY_HEIGHT,
+            },
+        ];
+
+        for case in cases {
+            let run = ReviewAuditRun {
+                status: case.status,
+                skip_reason: case.skip_reason.to_string(),
+                error_message: case.error_message.to_string(),
+                stage_message: case.stage_message.to_string(),
+                ..Default::default()
+            };
+            assert_eq!(node_status_note(&run), case.expected_note, "{}", case.name);
+            assert_eq!(
+                measure_graph_node_size(&run, case.show_retry).height,
+                case.expected_height,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_graph_runs_places_planner_above_codex_so_edge_clears_planner() {
+        let audit_detail = ReviewAuditDetail {
+            audit: ReviewAudit {
+                graph_edges: vec![
+                    ReviewGraphEdge {
+                        from_node: "gate".to_string(),
+                        to_node: "planner".to_string(),
+                        label: "plan".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "gate".to_string(),
+                        to_node: "codex:full".to_string(),
+                        label: "full".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "planner".to_string(),
+                        to_node: "agy:correctness-security".to_string(),
+                        label: "lens".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "planner".to_string(),
+                        to_node: "agy:standards-simplification".to_string(),
+                        label: "lens".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "planner".to_string(),
+                        to_node: "agy:tests-verification".to_string(),
+                        label: "lens".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "planner".to_string(),
+                        to_node: "agy:performance-systems".to_string(),
+                        label: "skipped".to_string(),
+                        style: "dashed".to_string(),
+                    },
+                    ReviewGraphEdge {
+                        from_node: "planner".to_string(),
+                        to_node: "agy:infra-ops".to_string(),
+                        label: "skipped".to_string(),
+                        style: "dashed".to_string(),
+                    },
+                    ReviewGraphEdge {
+                        from_node: "agy:correctness-security".to_string(),
+                        to_node: "synthesizer".to_string(),
+                        label: "raw".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "agy:standards-simplification".to_string(),
+                        to_node: "synthesizer".to_string(),
+                        label: "raw".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "agy:tests-verification".to_string(),
+                        to_node: "synthesizer".to_string(),
+                        label: "raw".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "codex:full".to_string(),
+                        to_node: "synthesizer".to_string(),
+                        label: "raw".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            // Server creates Codex before Planner in review_audit_runs ordered by id ASC.
+            runs: vec![
+                ReviewAuditRun {
+                    node_key: "gate".to_string(),
+                    node_kind: "gate".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    node_key: "codex:full".to_string(),
+                    node_kind: "reviewer".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    node_key: "planner".to_string(),
+                    node_kind: "planner".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    node_key: "synthesizer".to_string(),
+                    node_kind: "synthesizer".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    node_key: "agy:correctness-security".to_string(),
+                    node_kind: "specialist".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    node_key: "agy:standards-simplification".to_string(),
+                    node_kind: "specialist".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    node_key: "agy:tests-verification".to_string(),
+                    node_kind: "specialist".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    node_key: "agy:performance-systems".to_string(),
+                    node_kind: "specialist".to_string(),
+                    status: pb::AuditRunStatus::Skipped,
+                    skip_reason: "no perf code".to_string(),
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    node_key: "agy:infra-ops".to_string(),
+                    node_kind: "specialist".to_string(),
+                    status: pb::AuditRunStatus::Skipped,
+                    skip_reason: "no infra code".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let ordered = ordered_graph_runs(&audit_detail.runs);
+        let diagram = build_review_graph_diagram(&ordered, &audit_detail);
+        let sizes: Vec<DiagramBoxSizing> = ordered
+            .iter()
+            .map(|run| measure_graph_node_size(run, false))
+            .collect();
+        let layout = build_diagram_layout_with_sizes(&diagram, &sizes);
+        let planner = layout
+            .nodes
+            .iter()
+            .find(|n| n.id == "planner")
+            .expect("planner");
+        let codex = layout
+            .nodes
+            .iter()
+            .find(|n| n.id == "codex:full")
+            .expect("codex");
+        assert!(
+            planner.y < codex.y,
+            "planner ({}) must render above codex ({})",
+            planner.y,
+            codex.y
         );
-        assert_eq!(
-            format_elapsed_duration(Some(100), Some(100), pb::AuditRunStatus::Completed, 200)
-                .as_deref(),
-            Some("<1s")
-        );
-        assert_eq!(
-            format_elapsed_duration(Some(100), None, pb::AuditRunStatus::Running, 100).as_deref(),
-            Some("0s")
-        );
-        assert_eq!(
-            format_elapsed_duration(Some(100), Some(142), pb::AuditRunStatus::Completed, 200)
-                .as_deref(),
-            Some("42s")
-        );
-        assert_eq!(
-            format_elapsed_duration(Some(100), Some(225), pb::AuditRunStatus::Completed, 300)
-                .as_deref(),
-            Some("2m 05s")
-        );
-        assert_eq!(
-            format_elapsed_duration(Some(0), Some(3720), pb::AuditRunStatus::Completed, 4000)
-                .as_deref(),
-            Some("1h 02m")
-        );
-        assert_eq!(
-            format_elapsed_duration(Some(200), Some(100), pb::AuditRunStatus::Failed, 250)
-                .as_deref(),
-            Some("<1s")
+        let codex_edge = layout
+            .edges
+            .iter()
+            .find(|e| {
+                (e.x1 - (codex.x + codex.w / 2.0)).abs() < 1.0
+                    && (e.y1 - (codex.y + codex.h)).abs() < 1.0
+            })
+            .expect("codex->synthesizer bottom arc");
+        assert!(
+            codex_edge.y1 >= planner.y + planner.h,
+            "codex->synthesizer edge must leave below planner"
         );
     }
 }

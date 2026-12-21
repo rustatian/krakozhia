@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -40,50 +40,48 @@ fn collect_producing_nodes(
     runs: &[ReviewAuditRun],
     findings: &[ReviewFinding],
 ) -> Vec<ProducingNodePill> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut ordered_keys: Vec<String> = Vec::new();
+    let mut active_counts: HashMap<&str, usize> = HashMap::new();
+    let mut remaining: BTreeSet<&str> = BTreeSet::new();
 
     for finding in findings {
+        let actionable = is_actionable_finding(finding);
+        let mut per_finding: HashSet<&str> = HashSet::new();
         let primary = finding.effective_node_key();
-        if !primary.is_empty() && seen.insert(primary.to_string()) {
-            ordered_keys.push(primary.to_string());
+        if !primary.is_empty() {
+            per_finding.insert(primary);
         }
         for node in &finding.found_by_nodes {
             let trimmed = node.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-                ordered_keys.push(trimmed.to_string());
+            if !trimmed.is_empty() {
+                per_finding.insert(trimmed);
+            }
+        }
+        for key in per_finding {
+            remaining.insert(key);
+            let count = active_counts.entry(key).or_insert(0);
+            if actionable {
+                *count += 1;
             }
         }
     }
 
-    let mut run_ordered: Vec<String> = Vec::new();
-    let mut placed: HashSet<String> = HashSet::new();
+    let mut pills = Vec::with_capacity(remaining.len());
     for run in runs {
         let key = run.effective_node_key();
-        if seen.contains(key) && placed.insert(key.to_string()) {
-            run_ordered.push(key.to_string());
+        if remaining.remove(key) {
+            pills.push(ProducingNodePill {
+                node_key: key.to_string(),
+                active_count: active_counts.get(key).copied().unwrap_or(0),
+            });
         }
     }
-    let mut remaining: Vec<String> = ordered_keys
-        .into_iter()
-        .filter(|key| placed.insert(key.clone()))
-        .collect();
-    remaining.sort();
-    run_ordered.extend(remaining);
-
-    run_ordered
-        .into_iter()
-        .map(|node_key| {
-            let active_count = findings
-                .iter()
-                .filter(|f| is_actionable_finding(f) && f.matches_node_filter(&node_key))
-                .count();
-            ProducingNodePill {
-                node_key,
-                active_count,
-            }
-        })
-        .collect()
+    for key in remaining {
+        pills.push(ProducingNodePill {
+            node_key: key.to_string(),
+            active_count: active_counts.get(key).copied().unwrap_or(0),
+        });
+    }
+    pills
 }
 
 fn unique_agreement_nodes(found_by_nodes: &[String]) -> Vec<&str> {
@@ -101,9 +99,10 @@ fn unique_agreement_nodes(found_by_nodes: &[String]) -> Vec<&str> {
     nodes
 }
 
-fn format_agreement_label(found_by_nodes: &[String]) -> String {
-    unique_agreement_nodes(found_by_nodes)
-        .into_iter()
+fn format_agreement_nodes(nodes: &[&str]) -> String {
+    nodes
+        .iter()
+        .copied()
         .map(short_node_badge_label)
         .collect::<Vec<_>>()
         .join(" + ")
@@ -121,8 +120,10 @@ fn render_filter_pill(
     } else {
         (palette.surface_2, palette.border, palette.fg_muted)
     };
+    let selector_id = id.to_string();
     div()
         .id(id)
+        .debug_selector(move || selector_id)
         .flex_shrink_0()
         .px(px(8.))
         .py(px(3.))
@@ -484,12 +485,18 @@ impl ReviewDetailView {
                             .child(tone_badge(format!("{approved_count} queued"), ok_tone))
                             .child(
                                 div()
+                                    .debug_selector(|| "fix-queue-summary".to_string())
                                     .text_size(px(Metrics::TYPE_DESC))
                                     .text_color(palette.fg_muted)
-                                    .child(format!(
-                                        "{confirmed_count} confirmed / {} actionable",
-                                        active.len()
-                                    )),
+                                    .child(if active_filter.is_some() {
+                                        format!(
+                                            "All nodes: {confirmed_count} confirmed / {total_active} actionable"
+                                        )
+                                    } else {
+                                        format!(
+                                            "{confirmed_count} confirmed / {total_active} actionable"
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -598,7 +605,7 @@ impl ReviewDetailView {
         let ai_tone = palette.ai_tone();
         let agreeing_nodes = unique_agreement_nodes(&finding.found_by_nodes);
         let attribution_badge = if agreeing_nodes.len() > 1 {
-            let label = format_agreement_label(&finding.found_by_nodes);
+            let label = format_agreement_nodes(&agreeing_nodes);
             let tooltip_text = format!("Agreed by: {}", agreeing_nodes.join(", "));
             Some(
                 tone_badge(label, ai_tone)
@@ -636,6 +643,7 @@ impl ReviewDetailView {
         };
 
         let mut card = v_flex()
+            .debug_selector(move || format!("finding-card-{fid}"))
             .w_full()
             .min_w_0()
             .p(px(14.))
@@ -1290,10 +1298,15 @@ mod tests {
                 input: vec![
                     "agy:tests-verification",
                     " agy:correctness-security ",
-                    "agy:tests-verification",
+                    " agy:tests-verification ",
                     "",
                 ],
                 expected: "correctness-security + tests-verification",
+            },
+            Case {
+                name: "empty and whitespace only yield empty string",
+                input: vec!["", "   "],
+                expected: "",
             },
             Case {
                 name: "single node stays unjoined",
@@ -1304,8 +1317,9 @@ mod tests {
 
         for case in cases {
             let nodes: Vec<String> = case.input.into_iter().map(str::to_string).collect();
+            let unique = unique_agreement_nodes(&nodes);
             assert_eq!(
-                format_agreement_label(&nodes),
+                format_agreement_nodes(&unique),
                 case.expected,
                 "{}",
                 case.name
@@ -1314,7 +1328,14 @@ mod tests {
     }
 
     #[test]
-    fn collect_producing_nodes_orders_by_runs_and_counts_agreed_active_findings() {
+    fn collect_producing_nodes_table() {
+        struct Case {
+            name: &'static str,
+            runs: Vec<ReviewAuditRun>,
+            findings: Vec<ReviewFinding>,
+            expected: Vec<ProducingNodePill>,
+        }
+
         let runs = vec![
             ReviewAuditRun {
                 node_key: "codex:full".to_string(),
@@ -1332,51 +1353,95 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let findings = vec![
-            ReviewFinding {
-                id: 1,
-                reviewer: "codex".to_string(),
-                node_key: "codex:full".to_string(),
-                found_by_nodes: vec![
-                    "agy:correctness-security".to_string(),
-                    "codex:full".to_string(),
+
+        let cases = [
+            Case {
+                name: "empty findings yield no pills",
+                runs: runs.clone(),
+                findings: Vec::new(),
+                expected: Vec::new(),
+            },
+            Case {
+                name: "orders by runs counts agreed active findings and keeps zero-active pill",
+                runs,
+                findings: vec![
+                    ReviewFinding {
+                        id: 1,
+                        reviewer: "codex".to_string(),
+                        node_key: "codex:full".to_string(),
+                        found_by_nodes: vec![
+                            "agy:correctness-security".to_string(),
+                            "codex:full".to_string(),
+                            " codex:full ".to_string(),
+                        ],
+                        triage_status: pb::FindingTriageStatus::Confirmed,
+                        ..Default::default()
+                    },
+                    ReviewFinding {
+                        id: 2,
+                        reviewer: "codex".to_string(),
+                        node_key: "codex:full".to_string(),
+                        duplicate_of_id: Some(1),
+                        triage_status: pb::FindingTriageStatus::Confirmed,
+                        ..Default::default()
+                    },
+                    ReviewFinding {
+                        id: 3,
+                        reviewer: "agy".to_string(),
+                        node_key: "agy:infra-ops".to_string(),
+                        triage_status: pb::FindingTriageStatus::Dismissed,
+                        ..Default::default()
+                    },
+                    ReviewFinding {
+                        id: 4,
+                        reviewer: "agy".to_string(),
+                        node_key: "agy:extra".to_string(),
+                        triage_status: pb::FindingTriageStatus::Pending,
+                        ..Default::default()
+                    },
                 ],
-                triage_status: pb::FindingTriageStatus::Confirmed,
-                ..Default::default()
+                expected: vec![
+                    ProducingNodePill {
+                        node_key: "codex:full".to_string(),
+                        active_count: 1,
+                    },
+                    ProducingNodePill {
+                        node_key: "agy:infra-ops".to_string(),
+                        active_count: 0,
+                    },
+                    ProducingNodePill {
+                        node_key: "agy:correctness-security".to_string(),
+                        active_count: 1,
+                    },
+                    ProducingNodePill {
+                        node_key: "agy:extra".to_string(),
+                        active_count: 1,
+                    },
+                ],
             },
-            ReviewFinding {
-                id: 2,
-                reviewer: "codex".to_string(),
-                node_key: "codex:full".to_string(),
-                triage_status: pb::FindingTriageStatus::Dismissed,
-                ..Default::default()
-            },
-            ReviewFinding {
-                id: 3,
-                reviewer: "agy".to_string(),
-                node_key: "agy:extra".to_string(),
-                triage_status: pb::FindingTriageStatus::Pending,
-                ..Default::default()
+            Case {
+                name: "legacy empty node_key falls back to reviewer",
+                runs: Vec::new(),
+                findings: vec![ReviewFinding {
+                    id: 5,
+                    reviewer: "codex".to_string(),
+                    triage_status: pb::FindingTriageStatus::Pending,
+                    ..Default::default()
+                }],
+                expected: vec![ProducingNodePill {
+                    node_key: "codex".to_string(),
+                    active_count: 1,
+                }],
             },
         ];
 
-        let pills = collect_producing_nodes(&runs, &findings);
-        assert_eq!(
-            pills,
-            vec![
-                ProducingNodePill {
-                    node_key: "codex:full".to_string(),
-                    active_count: 1,
-                },
-                ProducingNodePill {
-                    node_key: "agy:correctness-security".to_string(),
-                    active_count: 1,
-                },
-                ProducingNodePill {
-                    node_key: "agy:extra".to_string(),
-                    active_count: 1,
-                },
-            ]
-        );
+        for case in cases {
+            assert_eq!(
+                collect_producing_nodes(&case.runs, &case.findings),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
     }
 }
