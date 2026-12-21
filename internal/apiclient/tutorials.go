@@ -91,6 +91,37 @@ func (c *Client) ListTutorials(ctx context.Context, project, status string, limi
 	return out, nil
 }
 
+// GetTutorialContext fetches global instructions, scoped learnings, and tutorial-worker skills for a tutorial.
+// When reviewRevision > 0, linked review file scoping uses that exact revision.
+func (c *Client) GetTutorialContext(ctx context.Context, tutorialID string, reviewRevision int) (api.TutorialContextResponse, error) {
+	cleanID := strings.TrimSpace(tutorialID)
+	if cleanID == "" {
+		return api.TutorialContextResponse{}, errors.New("tutorial id is required")
+	}
+	if reviewRevision < 0 {
+		return api.TutorialContextResponse{}, errors.New("review revision must be non-negative")
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.tuts.GetTutorialContext(callCtx, &pb.GetTutorialContextRequest{
+		TutorialId:     cleanID,
+		ReviewRevision: clampInt32(reviewRevision),
+	})
+	if err != nil {
+		return api.TutorialContextResponse{}, wrapGRPCError(callCtx, err)
+	}
+	learnings := make([]store.Learning, 0, len(resp.GetLearnings()))
+	for _, l := range resp.GetLearnings() {
+		learnings = append(learnings, learningFromProto(l))
+	}
+	return api.TutorialContextResponse{
+		GlobalInstructions: globalInstructionsFromProto(resp.GetGlobalInstructions()),
+		Learnings:          learnings,
+		ReviewSkills:       reviewSkillsFromProto(resp.GetReviewSkills()),
+	}, nil
+}
+
 // GetTutorial fetches the full tutorial detail including steps, files, notes, and comment threads.
 func (c *Client) GetTutorial(ctx context.Context, tutorialID string) (api.TutorialDetailResponse, error) {
 	cleanID := strings.TrimSpace(tutorialID)

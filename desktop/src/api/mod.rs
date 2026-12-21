@@ -24,7 +24,8 @@ pub use knowledge::{
 };
 pub use ops::{
     BuiltinSkillItem, EnrichmentJobItem, JobStatusCounts, JobsListPage, JobsStreamSnapshot,
-    JobsWatchSubscription, ListJobsFilter, PromptTemplateItem, PromptsCatalog, WatchJobsFilter,
+    JobsWatchSubscription, ListJobsFilter, PromptTemplateItem, PromptsCatalog,
+    ReviewSkillSummaryItem, WatchJobsFilter,
 };
 pub use reviews::{
     CodeReference, CompareFileResult, CompareReviewFileParams, CreateReviewCommentParams,

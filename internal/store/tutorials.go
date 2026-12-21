@@ -1377,6 +1377,31 @@ type TutorialPageData struct {
 	Comments []TutorialCommentThread `json:"comments"`
 }
 
+// TutorialContextTarget holds the minimal tutorial columns needed to scope instructions, learnings, and skills.
+type TutorialContextTarget struct {
+	ID       string
+	ReviewID *string
+	Project  string
+	Language string
+}
+
+// GetTutorialContextTarget loads minimal tutorial scoping metadata without querying steps, files, notes, or comments.
+func (s *Store) GetTutorialContextTarget(ctx context.Context, tutorialID string) (TutorialContextTarget, error) {
+	id := strings.TrimSpace(tutorialID)
+	if id == "" {
+		return TutorialContextTarget{}, fmt.Errorf("%w: tutorial_id is required", ErrInvalidInput)
+	}
+	var target TutorialContextTarget
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, review_id, project, language
+		FROM tutorials
+		WHERE id = $1`, id).Scan(&target.ID, &target.ReviewID, &target.Project, &target.Language)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return TutorialContextTarget{}, ErrNotFound
+	}
+	return target, err
+}
+
 // GetTutorialPageData returns lightweight tutorial data for initial HTML rendering without loading all step file bodies.
 func (s *Store) GetTutorialPageData(ctx context.Context, tutorialID string) (TutorialPageData, error) {
 	id := strings.TrimSpace(tutorialID)

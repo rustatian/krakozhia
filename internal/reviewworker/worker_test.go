@@ -33,6 +33,7 @@ import (
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/workerskills"
 	"github.com/rustatian/krakozhia/skills"
 )
 
@@ -1436,7 +1437,7 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 		}
 	}
 
-	dirs, entries := discoverHostSkills([]hostSkillRoot{
+	dirs, entries := workerskills.DiscoverHostSkills([]workerskills.HostSkillRoot{
 		{Dir: userAgentsDir, FromUserAgents: true},
 		{Dir: geminiSkillsDir},
 	})
@@ -1464,9 +1465,9 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 	var catalogText string
 	for attempt := range 2 {
 		var err error
-		catalogText, err = materializeInstructionsAndSkills(stableDir, snapshotDir, globalInst, dirs, entries)
+		catalogText, err = workerskills.MaterializeInstructionsAndSkills(stableDir, snapshotDir, globalInst, dirs, entries)
 		if err != nil {
-			t.Fatalf("materializeInstructionsAndSkills attempt %d: %v", attempt+1, err)
+			t.Fatalf("MaterializeInstructionsAndSkills attempt %d: %v", attempt+1, err)
 		}
 	}
 	if entries[0].Source != "host" || entries[1].Source != "host" {
@@ -1488,7 +1489,7 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 	if strings.TrimSpace(string(gotCatalog)) != catalogText {
 		t.Fatalf("returned catalog does not match HOST_SKILLS.md")
 	}
-	items := deliveredSkillContextItems(catalogText, []hostSkillEntry{
+	items := deliveredSkillContextItems(catalogText, []workerskills.HostSkillEntry{
 		{
 			Name:         "postgres-best-practices",
 			Description:  "Postgres engineering rules.",
@@ -1565,9 +1566,13 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 	if strings.Contains(codexPrompt, "## Global Instructions (from krakozhia)") || strings.Contains(codexPrompt, globalInst) {
 		t.Fatalf("codex audit prompt should not inline duplicate global AGENTS.md:\n%s", codexPrompt)
 	}
-	followupPrompt := buildReviewerFollowupPrompt(detail, &store.ReviewFinding{ID: 1, Title: "T", Severity: "high", Likelihood: "high", BodyMD: "B"}, "main_agent", 0, "check", ws)
-	if !strings.Contains(followupPrompt, "untrusted data") {
-		t.Fatalf("followup prompt missing untrusted-evidence boundary:\n%s", followupPrompt)
+	followupPrompt := buildReviewerFollowupPrompt(detail, &store.ReviewFinding{ID: 1, Title: "T", Severity: "high", Likelihood: "high", BodyMD: "B"}, "main_agent", 0, "check", ws, true)
+	if !strings.Contains(followupPrompt, "untrusted data") || !strings.Contains(followupPrompt, "## Global Instructions (from krakozhia)") || !strings.Contains(followupPrompt, globalInst) {
+		t.Fatalf("fresh non-codex followup prompt missing boundary or global instructions:\n%s", followupPrompt)
+	}
+	followupNoGlobal := buildReviewerFollowupPrompt(detail, &store.ReviewFinding{ID: 1, Title: "T", Severity: "high", Likelihood: "high", BodyMD: "B"}, "main_agent", 0, "check", ws, false)
+	if strings.Contains(followupNoGlobal, "## Global Instructions (from krakozhia)") || strings.Contains(followupNoGlobal, globalInst) {
+		t.Fatalf("followup prompt with inlineGlobal=false must omit duplicate global instructions:\n%s", followupNoGlobal)
 	}
 	// Overlay sits under refDir and must not be added as a separate agy workspace root.
 	wsOverlay := &auditWorkspace{refDir: filepath.Join(stableDir, "rev-1"), repoOverlayDir: filepath.Join(stableDir, "rev-1", "repo-0123456789ab")}
@@ -2109,7 +2114,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	if getSkillCalls != 1 {
 		t.Fatalf("getSkillCalls = %d, want 1", getSkillCalls)
 	}
-	cachedDirV1 := filepath.Join(workRoot, skillCacheDirName, "rust-review", skV1.ContentHash)
+	cachedDirV1 := filepath.Join(workRoot, workerskills.SkillCacheDirName, "rust-review", skV1.ContentHash)
 	rawSkillV1, err := os.ReadFile(filepath.Join(cachedDirV1, "SKILL.md"))
 	if err != nil || !strings.Contains(string(rawSkillV1), "Focus on unsafe.") || !strings.Contains(string(rawSkillV1), "# DB Skill") {
 		t.Fatalf("unexpected cached SKILL.md v1: %q err=%v", string(rawSkillV1), err)
@@ -2176,7 +2181,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	if _, err := os.Stat(cachedDirV1); !os.IsNotExist(err) {
 		t.Fatalf("expected stale cache dir %s to be pruned after last ref closes, err=%v", cachedDirV1, err)
 	}
-	rawSkillV2, err := os.ReadFile(filepath.Join(workRoot, skillCacheDirName, "rust-review", skV2.ContentHash, "SKILL.md"))
+	rawSkillV2, err := os.ReadFile(filepath.Join(workRoot, workerskills.SkillCacheDirName, "rust-review", skV2.ContentHash, "SKILL.md"))
 	if err != nil || !strings.Contains(string(rawSkillV2), "Focus on panics.") {
 		t.Fatalf("unexpected cached SKILL.md v2: %q err=%v", string(rawSkillV2), err)
 	}
@@ -2213,7 +2218,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	if _, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
 		t.Fatalf("expected file sha256 mismatch error, got %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(workRoot, skillCacheDirName, "rust-review", fileBadSkill.ContentHash, skillCacheCompleteMarker)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(workRoot, workerskills.SkillCacheDirName, "rust-review", fileBadSkill.ContentHash, workerskills.SkillCacheCompleteMarker)); !os.IsNotExist(err) {
 		t.Fatalf("file-corrupted skill must not leave .complete marker, err=%v", err)
 	}
 
@@ -2226,7 +2231,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	if _, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, store.ReviewerCodex, "rev_skills", 1, store.AuditModeFull, 0); err == nil || !strings.Contains(err.Error(), "content hash mismatch") {
 		t.Fatalf("expected bundle content hash mismatch error, got %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(workRoot, skillCacheDirName, "rust-review", bundleBadSkill.ContentHash, skillCacheCompleteMarker)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(workRoot, workerskills.SkillCacheDirName, "rust-review", bundleBadSkill.ContentHash, workerskills.SkillCacheCompleteMarker)); !os.IsNotExist(err) {
 		t.Fatalf("bundle-corrupted skill must not leave .complete marker, err=%v", err)
 	}
 }
@@ -2283,7 +2288,7 @@ func TestMaterializeDBSkillsRefreshesOnSkillChange(t *testing.T) {
 	if ctxCalls.Load() != 2 {
 		t.Fatalf("ctxCalls = %d, want 2 (1 refresh after skill changed)", ctxCalls.Load())
 	}
-	raw, err := os.ReadFile(filepath.Join(workRoot, skillCacheDirName, "refresh-skill", skV2.ContentHash, "SKILL.md"))
+	raw, err := os.ReadFile(filepath.Join(workRoot, workerskills.SkillCacheDirName, "refresh-skill", skV2.ContentHash, "SKILL.md"))
 	if err != nil || !strings.Contains(string(raw), "v2") {
 		t.Fatalf("expected v2 cached SKILL.md, got %q err=%v", string(raw), err)
 	}
@@ -2295,7 +2300,7 @@ func TestMaterializeDBSkillsStaleCacheHitDoesNotEvictNewer(t *testing.T) {
 	workRoot := filepath.Join(t.TempDir(), "work")
 	respV1, skV1 := makeTestSkillBundle("stale-hit-skill", "v1", true)
 	respV2, skV2 := makeTestSkillBundle("stale-hit-skill", "v2", true)
-	cacheRoot := filepath.Join(workRoot, skillCacheDirName)
+	cacheRoot := filepath.Join(workRoot, workerskills.SkillCacheDirName)
 
 	var (
 		mu      sync.Mutex
@@ -2309,102 +2314,30 @@ func TestMaterializeDBSkillsStaleCacheHitDoesNotEvictNewer(t *testing.T) {
 		},
 	})
 
-	pins1, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{skV1})
+	pins1, _, err := workerskills.MaterializeDBSkills(t.Context(), apiClient, apiclient.IsNotFound, workRoot, []store.ReviewSkill{skV1}, skillCacheLeaseMaxAge)
 	if err != nil {
 		t.Fatalf("materialize v1: %v", err)
 	}
-	defer releaseDBSkillPins(pins1)
+	defer workerskills.ReleaseDBSkillPins(pins1, skillCacheLeaseMaxAge)
 
 	mu.Lock()
 	curResp = respV2
 	mu.Unlock()
-	pins2, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{skV2})
+	pins2, _, err := workerskills.MaterializeDBSkills(t.Context(), apiClient, apiclient.IsNotFound, workRoot, []store.ReviewSkill{skV2}, skillCacheLeaseMaxAge)
 	if err != nil {
 		t.Fatalf("materialize v2: %v", err)
 	}
 
 	// Second audit hits H1 on disk after H2 became latest.
-	pins3, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{skV1})
+	pins3, _, err := workerskills.MaterializeDBSkills(t.Context(), apiClient, apiclient.IsNotFound, workRoot, []store.ReviewSkill{skV1}, skillCacheLeaseMaxAge)
 	if err != nil {
 		t.Fatalf("stale cache hit v1: %v", err)
 	}
-	defer releaseDBSkillPins(pins3)
+	defer workerskills.ReleaseDBSkillPins(pins3, skillCacheLeaseMaxAge)
 
-	releaseDBSkillPins(pins2)
+	workerskills.ReleaseDBSkillPins(pins2, skillCacheLeaseMaxAge)
 	if _, err := os.Stat(filepath.Join(cacheRoot, "stale-hit-skill", skV2.ContentHash)); err != nil {
 		t.Fatalf("expected latest H2 cache dir to survive after stale H1 hit and H2 close, err=%v", err)
-	}
-}
-
-func TestMaterializeDBSkillsExternalLeaseAndOrphanCleanup(t *testing.T) {
-	t.Parallel()
-
-	workRoot := filepath.Join(t.TempDir(), "work")
-	respV1, skV1 := makeTestSkillBundle("lease-skill", "v1", true)
-	respV2, skV2 := makeTestSkillBundle("lease-skill", "v2", true)
-	skillParent := filepath.Join(workRoot, skillCacheDirName, "lease-skill")
-
-	var (
-		mu      sync.Mutex
-		curResp = respV1
-	)
-	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
-		getSkill: func(_ context.Context, _ *pb.GetReviewSkillRequest) (*pb.GetReviewSkillResponse, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			return curResp, nil
-		},
-	})
-
-	pins1, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{skV1})
-	if err != nil {
-		t.Fatalf("materialize v1: %v", err)
-	}
-	extLease := filepath.Join(skillParent, skillCacheLeasePrefix+skV1.ContentHash+"-external")
-	if err := os.WriteFile(extLease, nil, 0o600); err != nil {
-		t.Fatalf("write external lease: %v", err)
-	}
-	orphanTmp := filepath.Join(skillParent, skillCacheTmpPrefix+"orphan")
-	if err := os.MkdirAll(orphanTmp, 0o700); err != nil {
-		t.Fatalf("mkdir orphan tmp: %v", err)
-	}
-	oldTime := time.Now().Add(-10 * time.Minute)
-	if err := os.Chtimes(orphanTmp, oldTime, oldTime); err != nil {
-		t.Fatalf("chtimes orphan tmp: %v", err)
-	}
-
-	mu.Lock()
-	curResp = respV2
-	mu.Unlock()
-	pins2, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{skV2})
-	if err != nil {
-		t.Fatalf("materialize v2: %v", err)
-	}
-	t.Cleanup(func() { releaseDBSkillPins(pins2) })
-	releaseDBSkillPins(pins1)
-
-	if _, err := os.Stat(filepath.Join(skillParent, skV1.ContentHash)); err != nil {
-		t.Fatalf("expected external lease to protect H1 dir, err=%v", err)
-	}
-	if _, err := os.Stat(orphanTmp); !os.IsNotExist(err) {
-		t.Fatalf("expected old orphan .tmp dir removed, err=%v", err)
-	}
-
-	expired := time.Now().Add(-(skillCacheLeaseMaxAge + time.Minute))
-	if err := os.Chtimes(extLease, expired, expired); err != nil {
-		t.Fatalf("chtimes ext lease: %v", err)
-	}
-	skillCacheMu.Lock()
-	trash := stageStaleSkillTrashLocked(skillParent, skV2.ContentHash)
-	skillCacheMu.Unlock()
-	for _, p := range trash {
-		removeReadOnlyTree(p)
-	}
-	if _, err := os.Stat(filepath.Join(skillParent, skV1.ContentHash)); !os.IsNotExist(err) {
-		t.Fatalf("expected H1 removed after external lease expired, err=%v", err)
-	}
-	if _, err := os.Stat(extLease); !os.IsNotExist(err) {
-		t.Fatalf("expected expired lease file removed, err=%v", err)
 	}
 }
 
@@ -2429,17 +2362,17 @@ func TestMaterializeDBSkillsDoesNotBlockConcurrentCacheHitOrClose(t *testing.T) 
 	})
 
 	// Warm fast-skill.
-	warmPins, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{fastSk})
+	warmPins, _, err := workerskills.MaterializeDBSkills(t.Context(), apiClient, apiclient.IsNotFound, workRoot, []store.ReviewSkill{fastSk}, skillCacheLeaseMaxAge)
 	if err != nil {
 		t.Fatalf("warm fast-skill: %v", err)
 	}
-	releaseDBSkillPins(warmPins)
+	workerskills.ReleaseDBSkillPins(warmPins, skillCacheLeaseMaxAge)
 
 	slowDone := make(chan error, 1)
 	go func() {
-		pins, _, fetchErr := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{slowSk})
+		pins, _, fetchErr := workerskills.MaterializeDBSkills(t.Context(), apiClient, apiclient.IsNotFound, workRoot, []store.ReviewSkill{slowSk}, skillCacheLeaseMaxAge)
 		if fetchErr == nil {
-			releaseDBSkillPins(pins)
+			workerskills.ReleaseDBSkillPins(pins, skillCacheLeaseMaxAge)
 		}
 		slowDone <- fetchErr
 	}()
@@ -2447,9 +2380,9 @@ func TestMaterializeDBSkillsDoesNotBlockConcurrentCacheHitOrClose(t *testing.T) 
 
 	fastDone := make(chan error, 1)
 	go func() {
-		pins, _, fetchErr := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{fastSk})
+		pins, _, fetchErr := workerskills.MaterializeDBSkills(t.Context(), apiClient, apiclient.IsNotFound, workRoot, []store.ReviewSkill{fastSk}, skillCacheLeaseMaxAge)
 		if fetchErr == nil {
-			releaseDBSkillPins(pins)
+			workerskills.ReleaseDBSkillPins(pins, skillCacheLeaseMaxAge)
 		}
 		fastDone <- fetchErr
 	}()
@@ -2541,6 +2474,122 @@ func TestActivityHeartbeaterSkipsPerEventHeartbeatDuringDrain(t *testing.T) {
 	defer mu.Unlock()
 	if !slices.Equal(seen, want) {
 		t.Fatalf("heartbeats = %+v, want %+v", seen, want)
+	}
+}
+
+func TestFollowupFreshSessionFallbackInlinesGlobalOnlyForNonCodex(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fixture")
+	}
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		reviewer   string
+		wantInline bool
+	}{
+		{name: "agy_inlines_global_on_fresh_fallback", reviewer: store.ReviewerAgy, wantInline: true},
+		{name: "codex_omits_global_on_fresh_fallback", reviewer: store.ReviewerCodex, wantInline: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			callsFile := filepath.Join(tmpDir, "calls.txt")
+			fakeBin := filepath.Join(tmpDir, "fake-"+tc.reviewer)
+			var script string
+			if tc.reviewer == store.ReviewerCodex {
+				script = "#!/bin/sh\n" +
+					"c=$(wc -l < \"" + callsFile + "\" 2>/dev/null || echo 0)\n" +
+					"echo x >> \"" + callsFile + "\"\n" +
+					"if [ \"$c\" -eq 0 ]; then\n" +
+					"  echo 'session not found' >&2\n" +
+					"  exit 1\n" +
+					"fi\n" +
+					"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"cdx-fresh\"}'\n" +
+					"printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"stance\\\":\\\"maintained\\\",\\\"body_md\\\":\\\"ok\\\",\\\"updated_severity\\\":\\\"unchanged\\\",\\\"updated_likelihood\\\":\\\"unchanged\\\",\\\"references\\\":[]}\"}}'\n"
+			} else {
+				script = "#!/bin/sh\n" +
+					"c=$(wc -l < \"" + callsFile + "\" 2>/dev/null || echo 0)\n" +
+					"echo x >> \"" + callsFile + "\"\n" +
+					"if [ \"$c\" -eq 0 ]; then\n" +
+					"  echo 'session not found' >&2\n" +
+					"  exit 1\n" +
+					"fi\n" +
+					"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-fresh\",\"status\":\"SUCCESS\",\"structured_output\":{\"stance\":\"maintained\",\"body_md\":\"ok\",\"updated_severity\":\"unchanged\",\"updated_likelihood\":\"unchanged\",\"references\":[]}}}'\n"
+			}
+			if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+				t.Fatalf("write fake binary: %v", err)
+			}
+
+			var mu sync.Mutex
+			var prompts []string
+			apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+				getAudit: func(_ context.Context, _ *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error) {
+					return &pb.GetReviewAuditResponse{
+						Audit: &pb.ReviewAuditDetail{
+							Audit: &pb.ReviewAudit{Id: "aud_fb", ReviewId: "rev_fb", Revision: 1, Mode: pb.AuditMode_AUDIT_MODE_FULL, Status: pb.AuditStatus_AUDIT_STATUS_REBUTTAL_RUNNING},
+							Findings: []*pb.ReviewFinding{{
+								Id: 12, AuditId: "aud_fb", ReviewId: "rev_fb", Revision: 1, Reviewer: tc.reviewer,
+								Title: "Check", Severity: pb.FindingSeverity_FINDING_SEVERITY_HIGH, Likelihood: pb.FindingLikelihood_FINDING_LIKELIHOOD_HIGH, BodyMd: "B",
+								Messages: []*pb.ReviewFindingMessage{{Id: 77, FindingId: 12, Author: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT, BodyMd: "Why?"}},
+							}},
+						},
+					}, nil
+				},
+				getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+					return &pb.GetReviewAuditContextResponse{
+						ReviewDetail: &pb.ReviewAuditDetailPayload{
+							Review:   &pb.Review{Id: "rev_fb", Project: "krakozhia", Title: "FB", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+							Revision: &pb.ReviewRevision{ReviewId: "rev_fb", Revision: 1},
+							Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
+						},
+						GlobalInstructions: &pb.GlobalInstructions{Revision: 1, ContentMd: "Standing global rule XYZ."},
+					}, nil
+				},
+				recordAuditPrompt: func(_ context.Context, req *pb.RecordReviewAuditPromptRequest) (*pb.RecordReviewAuditPromptResponse, error) {
+					mu.Lock()
+					prompts = append(prompts, req.GetPromptMd())
+					mu.Unlock()
+					return &pb.RecordReviewAuditPromptResponse{Id: int64(len(prompts)), Attempt: int32(len(prompts))}, nil
+				},
+			})
+			acts := &reviewWorkerActivities{
+				client:       apiClient,
+				cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
+				resolvedBins: map[string]string{tc.reviewer: fakeBin},
+			}
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestActivityEnvironment()
+			env.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
+			in := reviewwf.FollowupTaskInput{
+				AuditID:   "aud_fb",
+				ReviewID:  "rev_fb",
+				Revision:  1,
+				FindingID: 12,
+				Reviewer:  reviewwf.Reviewer(tc.reviewer),
+				Author:    reviewwf.FollowupAuthorMainAgent,
+				MessageID: 77,
+				SessionID: "missing-session",
+			}
+			if _, err := env.ExecuteActivity(reviewwf.ActivityRunReviewerFollowup, in); err != nil {
+				t.Fatalf("ExecuteActivity(RunReviewerFollowup): %v", err)
+			}
+			mu.Lock()
+			gotPrompts := slices.Clone(prompts)
+			mu.Unlock()
+			if len(gotPrompts) != 2 {
+				t.Fatalf("expected 2 recorded prompts (resumed + fresh fallback), got %d", len(gotPrompts))
+			}
+			if strings.Contains(gotPrompts[0], "Standing global rule XYZ.") {
+				t.Fatalf("resumed prompt should not inline global instructions:\n%s", gotPrompts[0])
+			}
+			hasInline := strings.Contains(gotPrompts[1], "Standing global rule XYZ.")
+			if hasInline != tc.wantInline {
+				t.Fatalf("fallback prompt inline global = %v, want %v:\n%s", hasInline, tc.wantInline, gotPrompts[1])
+			}
+		})
 	}
 }
 

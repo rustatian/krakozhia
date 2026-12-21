@@ -20,6 +20,7 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/workerenv"
+	"github.com/rustatian/krakozhia/internal/workerskills"
 )
 
 func TestParseGitHubRepoAndSHAAndTokenPrecedence(t *testing.T) {
@@ -154,7 +155,7 @@ func TestMaterializeGitHubRepoOverlayLocalBareRepo(t *testing.T) {
 	}
 
 	workRoot := filepath.Join(tmpDir, "work")
-	t.Cleanup(func() { removeReadOnlyTree(workRoot) })
+	t.Cleanup(func() { workerskills.RemoveReadOnlyTree(workRoot) })
 	stableDir := filepath.Join(workRoot, "rev_overlay")
 	refDir := filepath.Join(stableDir, "rev-1")
 	if err := os.MkdirAll(stableDir, 0o700); err != nil {
@@ -371,7 +372,7 @@ func TestApplyReviewOverlayTwoPass(t *testing.T) {
 
 func TestRepoOverlayRetentionAndLeases(t *testing.T) {
 	workRoot := t.TempDir()
-	t.Cleanup(func() { removeReadOnlyTree(workRoot) })
+	t.Cleanup(func() { workerskills.RemoveReadOnlyTree(workRoot) })
 
 	mkOverlay := func(review, rev, name string, mod time.Time) string {
 		t.Helper()
@@ -501,9 +502,9 @@ func TestMaterializeInstructionsAndSkillsWarnsAtExactBudgetBoundary(t *testing.T
 
 	stableDir := filepath.Join(t.TempDir(), "stable")
 	snapshotDir := filepath.Join(stableDir, "rev-1", "review")
-	global := strings.Repeat("a", MaxAlwaysOnContextBytes)
-	if _, err := materializeInstructionsAndSkills(stableDir, snapshotDir, global, nil, nil); err != nil {
-		t.Fatalf("materializeInstructionsAndSkills: %v", err)
+	global := strings.Repeat("a", workerskills.MaxAlwaysOnContextBytes)
+	if _, err := workerskills.MaterializeInstructionsAndSkills(stableDir, snapshotDir, global, nil, nil); err != nil {
+		t.Fatalf("MaterializeInstructionsAndSkills: %v", err)
 	}
 	out := logBuf.String()
 	if !strings.Contains(out, "global AGENTS.md exceeds always-on context budget") || !strings.Contains(out, "bytes=32769") {

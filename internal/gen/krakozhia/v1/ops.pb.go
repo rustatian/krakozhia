@@ -216,6 +216,7 @@ type PromptTemplate struct {
 	Title         string                 `protobuf:"bytes,2,opt,name=title,proto3" json:"title,omitempty"`
 	Description   string                 `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
 	BodyMd        string                 `protobuf:"bytes,4,opt,name=body_md,json=bodyMd,proto3" json:"body_md,omitempty"`
+	Category      string                 `protobuf:"bytes,5,opt,name=category,proto3" json:"category,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -274,6 +275,13 @@ func (x *PromptTemplate) GetDescription() string {
 func (x *PromptTemplate) GetBodyMd() string {
 	if x != nil {
 		return x.BodyMd
+	}
+	return ""
+}
+
+func (x *PromptTemplate) GetCategory() string {
+	if x != nil {
+		return x.Category
 	}
 	return ""
 }
@@ -338,17 +346,134 @@ func (x *BuiltinInjectedSkill) GetContentMd() string {
 	return ""
 }
 
+type ReviewSkillSummary struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Description   string                 `protobuf:"bytes,2,opt,name=description,proto3" json:"description,omitempty"`
+	Project       string                 `protobuf:"bytes,3,opt,name=project,proto3" json:"project,omitempty"`
+	Languages     []string               `protobuf:"bytes,4,rep,name=languages,proto3" json:"languages,omitempty"`
+	PathPatterns  []string               `protobuf:"bytes,5,rep,name=path_patterns,json=pathPatterns,proto3" json:"path_patterns,omitempty"`
+	Lenses        []string               `protobuf:"bytes,6,rep,name=lenses,proto3" json:"lenses,omitempty"`
+	Enabled       bool                   `protobuf:"varint,7,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	HasOverlay    bool                   `protobuf:"varint,8,opt,name=has_overlay,json=hasOverlay,proto3" json:"has_overlay,omitempty"`
+	FileCount     int32                  `protobuf:"varint,9,opt,name=file_count,json=fileCount,proto3" json:"file_count,omitempty"`
+	TotalBytes    int64                  `protobuf:"varint,10,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReviewSkillSummary) Reset() {
+	*x = ReviewSkillSummary{}
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReviewSkillSummary) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReviewSkillSummary) ProtoMessage() {}
+
+func (x *ReviewSkillSummary) ProtoReflect() protoreflect.Message {
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReviewSkillSummary.ProtoReflect.Descriptor instead.
+func (*ReviewSkillSummary) Descriptor() ([]byte, []int) {
+	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ReviewSkillSummary) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ReviewSkillSummary) GetDescription() string {
+	if x != nil {
+		return x.Description
+	}
+	return ""
+}
+
+func (x *ReviewSkillSummary) GetProject() string {
+	if x != nil {
+		return x.Project
+	}
+	return ""
+}
+
+func (x *ReviewSkillSummary) GetLanguages() []string {
+	if x != nil {
+		return x.Languages
+	}
+	return nil
+}
+
+func (x *ReviewSkillSummary) GetPathPatterns() []string {
+	if x != nil {
+		return x.PathPatterns
+	}
+	return nil
+}
+
+func (x *ReviewSkillSummary) GetLenses() []string {
+	if x != nil {
+		return x.Lenses
+	}
+	return nil
+}
+
+func (x *ReviewSkillSummary) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *ReviewSkillSummary) GetHasOverlay() bool {
+	if x != nil {
+		return x.HasOverlay
+	}
+	return false
+}
+
+func (x *ReviewSkillSummary) GetFileCount() int32 {
+	if x != nil {
+		return x.FileCount
+	}
+	return 0
+}
+
+func (x *ReviewSkillSummary) GetTotalBytes() int64 {
+	if x != nil {
+		return x.TotalBytes
+	}
+	return 0
+}
+
 type GetPromptsResponse struct {
 	state         protoimpl.MessageState  `protogen:"open.v1"`
 	Templates     []*PromptTemplate       `protobuf:"bytes,1,rep,name=templates,proto3" json:"templates,omitempty"`
 	Skills        []*BuiltinInjectedSkill `protobuf:"bytes,2,rep,name=skills,proto3" json:"skills,omitempty"`
+	ReviewSkills  []*ReviewSkillSummary   `protobuf:"bytes,3,rep,name=review_skills,json=reviewSkills,proto3" json:"review_skills,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetPromptsResponse) Reset() {
 	*x = GetPromptsResponse{}
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[5]
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -360,7 +485,7 @@ func (x *GetPromptsResponse) String() string {
 func (*GetPromptsResponse) ProtoMessage() {}
 
 func (x *GetPromptsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[5]
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -373,7 +498,7 @@ func (x *GetPromptsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetPromptsResponse.ProtoReflect.Descriptor instead.
 func (*GetPromptsResponse) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{5}
+	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *GetPromptsResponse) GetTemplates() []*PromptTemplate {
@@ -390,6 +515,13 @@ func (x *GetPromptsResponse) GetSkills() []*BuiltinInjectedSkill {
 	return nil
 }
 
+func (x *GetPromptsResponse) GetReviewSkills() []*ReviewSkillSummary {
+	if x != nil {
+		return x.ReviewSkills
+	}
+	return nil
+}
+
 type ListJobsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Project       string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
@@ -401,7 +533,7 @@ type ListJobsRequest struct {
 
 func (x *ListJobsRequest) Reset() {
 	*x = ListJobsRequest{}
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[6]
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -413,7 +545,7 @@ func (x *ListJobsRequest) String() string {
 func (*ListJobsRequest) ProtoMessage() {}
 
 func (x *ListJobsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[6]
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -426,7 +558,7 @@ func (x *ListJobsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListJobsRequest.ProtoReflect.Descriptor instead.
 func (*ListJobsRequest) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{6}
+	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ListJobsRequest) GetProject() string {
@@ -460,7 +592,7 @@ type ListJobsResponse struct {
 
 func (x *ListJobsResponse) Reset() {
 	*x = ListJobsResponse{}
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[7]
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -472,7 +604,7 @@ func (x *ListJobsResponse) String() string {
 func (*ListJobsResponse) ProtoMessage() {}
 
 func (x *ListJobsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[7]
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -485,7 +617,7 @@ func (x *ListJobsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListJobsResponse.ProtoReflect.Descriptor instead.
 func (*ListJobsResponse) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{7}
+	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ListJobsResponse) GetJobs() []*EnrichmentJob {
@@ -514,7 +646,7 @@ type WatchJobsRequest struct {
 
 func (x *WatchJobsRequest) Reset() {
 	*x = WatchJobsRequest{}
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[8]
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -526,7 +658,7 @@ func (x *WatchJobsRequest) String() string {
 func (*WatchJobsRequest) ProtoMessage() {}
 
 func (x *WatchJobsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[8]
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -539,7 +671,7 @@ func (x *WatchJobsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchJobsRequest.ProtoReflect.Descriptor instead.
 func (*WatchJobsRequest) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{8}
+	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *WatchJobsRequest) GetProject() string {
@@ -581,7 +713,7 @@ type WatchJobsResponse struct {
 
 func (x *WatchJobsResponse) Reset() {
 	*x = WatchJobsResponse{}
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[9]
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -593,7 +725,7 @@ func (x *WatchJobsResponse) String() string {
 func (*WatchJobsResponse) ProtoMessage() {}
 
 func (x *WatchJobsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[9]
+	mi := &file_krakozhia_v1_ops_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -606,7 +738,7 @@ func (x *WatchJobsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchJobsResponse.ProtoReflect.Descriptor instead.
 func (*WatchJobsResponse) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{9}
+	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *WatchJobsResponse) GetJobs() []*EnrichmentJob {
@@ -649,20 +781,37 @@ const file_krakozhia_v1_ops_proto_rawDesc = "" +
 	"\x10inference_status\x18\t \x01(\tR\x0finferenceStatus\x12.\n" +
 	"\x05stats\x18\n" +
 	" \x01(\v2\x18.krakozhia.v1.StoreStatsR\x05stats\"\x13\n" +
-	"\x11GetPromptsRequest\"q\n" +
+	"\x11GetPromptsRequest\"\x8d\x01\n" +
 	"\x0ePromptTemplate\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
 	"\x05title\x18\x02 \x01(\tR\x05title\x12 \n" +
 	"\vdescription\x18\x03 \x01(\tR\vdescription\x12\x17\n" +
-	"\abody_md\x18\x04 \x01(\tR\x06bodyMd\"k\n" +
+	"\abody_md\x18\x04 \x01(\tR\x06bodyMd\x12\x1a\n" +
+	"\bcategory\x18\x05 \x01(\tR\bcategory\"k\n" +
 	"\x14BuiltinInjectedSkill\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x1d\n" +
 	"\n" +
-	"content_md\x18\x03 \x01(\tR\tcontentMd\"\x8c\x01\n" +
+	"content_md\x18\x03 \x01(\tR\tcontentMd\"\xba\x02\n" +
+	"\x12ReviewSkillSummary\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12 \n" +
+	"\vdescription\x18\x02 \x01(\tR\vdescription\x12\x18\n" +
+	"\aproject\x18\x03 \x01(\tR\aproject\x12\x1c\n" +
+	"\tlanguages\x18\x04 \x03(\tR\tlanguages\x12#\n" +
+	"\rpath_patterns\x18\x05 \x03(\tR\fpathPatterns\x12\x16\n" +
+	"\x06lenses\x18\x06 \x03(\tR\x06lenses\x12\x18\n" +
+	"\aenabled\x18\a \x01(\bR\aenabled\x12\x1f\n" +
+	"\vhas_overlay\x18\b \x01(\bR\n" +
+	"hasOverlay\x12\x1d\n" +
+	"\n" +
+	"file_count\x18\t \x01(\x05R\tfileCount\x12\x1f\n" +
+	"\vtotal_bytes\x18\n" +
+	" \x01(\x03R\n" +
+	"totalBytes\"\xd3\x01\n" +
 	"\x12GetPromptsResponse\x12:\n" +
 	"\ttemplates\x18\x01 \x03(\v2\x1c.krakozhia.v1.PromptTemplateR\ttemplates\x12:\n" +
-	"\x06skills\x18\x02 \x03(\v2\".krakozhia.v1.BuiltinInjectedSkillR\x06skills\"r\n" +
+	"\x06skills\x18\x02 \x03(\v2\".krakozhia.v1.BuiltinInjectedSkillR\x06skills\x12E\n" +
+	"\rreview_skills\x18\x03 \x03(\v2 .krakozhia.v1.ReviewSkillSummaryR\freviewSkills\"r\n" +
 	"\x0fListJobsRequest\x12\x18\n" +
 	"\aproject\x18\x01 \x01(\tR\aproject\x12/\n" +
 	"\x06status\x18\x02 \x01(\x0e2\x17.krakozhia.v1.JobStatusR\x06status\x12\x14\n" +
@@ -706,49 +855,51 @@ func file_krakozhia_v1_ops_proto_rawDescGZIP() []byte {
 	return file_krakozhia_v1_ops_proto_rawDescData
 }
 
-var file_krakozhia_v1_ops_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_krakozhia_v1_ops_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_krakozhia_v1_ops_proto_goTypes = []any{
 	(*GetMetaRequest)(nil),        // 0: krakozhia.v1.GetMetaRequest
 	(*GetMetaResponse)(nil),       // 1: krakozhia.v1.GetMetaResponse
 	(*GetPromptsRequest)(nil),     // 2: krakozhia.v1.GetPromptsRequest
 	(*PromptTemplate)(nil),        // 3: krakozhia.v1.PromptTemplate
 	(*BuiltinInjectedSkill)(nil),  // 4: krakozhia.v1.BuiltinInjectedSkill
-	(*GetPromptsResponse)(nil),    // 5: krakozhia.v1.GetPromptsResponse
-	(*ListJobsRequest)(nil),       // 6: krakozhia.v1.ListJobsRequest
-	(*ListJobsResponse)(nil),      // 7: krakozhia.v1.ListJobsResponse
-	(*WatchJobsRequest)(nil),      // 8: krakozhia.v1.WatchJobsRequest
-	(*WatchJobsResponse)(nil),     // 9: krakozhia.v1.WatchJobsResponse
-	nil,                           // 10: krakozhia.v1.ListJobsResponse.CountsByStatusEntry
-	nil,                           // 11: krakozhia.v1.WatchJobsResponse.CountsByStatusEntry
-	(*StoreStats)(nil),            // 12: krakozhia.v1.StoreStats
-	(JobStatus)(0),                // 13: krakozhia.v1.JobStatus
-	(*EnrichmentJob)(nil),         // 14: krakozhia.v1.EnrichmentJob
-	(*timestamppb.Timestamp)(nil), // 15: google.protobuf.Timestamp
+	(*ReviewSkillSummary)(nil),    // 5: krakozhia.v1.ReviewSkillSummary
+	(*GetPromptsResponse)(nil),    // 6: krakozhia.v1.GetPromptsResponse
+	(*ListJobsRequest)(nil),       // 7: krakozhia.v1.ListJobsRequest
+	(*ListJobsResponse)(nil),      // 8: krakozhia.v1.ListJobsResponse
+	(*WatchJobsRequest)(nil),      // 9: krakozhia.v1.WatchJobsRequest
+	(*WatchJobsResponse)(nil),     // 10: krakozhia.v1.WatchJobsResponse
+	nil,                           // 11: krakozhia.v1.ListJobsResponse.CountsByStatusEntry
+	nil,                           // 12: krakozhia.v1.WatchJobsResponse.CountsByStatusEntry
+	(*StoreStats)(nil),            // 13: krakozhia.v1.StoreStats
+	(JobStatus)(0),                // 14: krakozhia.v1.JobStatus
+	(*EnrichmentJob)(nil),         // 15: krakozhia.v1.EnrichmentJob
+	(*timestamppb.Timestamp)(nil), // 16: google.protobuf.Timestamp
 }
 var file_krakozhia_v1_ops_proto_depIdxs = []int32{
-	12, // 0: krakozhia.v1.GetMetaResponse.stats:type_name -> krakozhia.v1.StoreStats
+	13, // 0: krakozhia.v1.GetMetaResponse.stats:type_name -> krakozhia.v1.StoreStats
 	3,  // 1: krakozhia.v1.GetPromptsResponse.templates:type_name -> krakozhia.v1.PromptTemplate
 	4,  // 2: krakozhia.v1.GetPromptsResponse.skills:type_name -> krakozhia.v1.BuiltinInjectedSkill
-	13, // 3: krakozhia.v1.ListJobsRequest.status:type_name -> krakozhia.v1.JobStatus
-	14, // 4: krakozhia.v1.ListJobsResponse.jobs:type_name -> krakozhia.v1.EnrichmentJob
-	10, // 5: krakozhia.v1.ListJobsResponse.counts_by_status:type_name -> krakozhia.v1.ListJobsResponse.CountsByStatusEntry
-	13, // 6: krakozhia.v1.WatchJobsRequest.status:type_name -> krakozhia.v1.JobStatus
-	14, // 7: krakozhia.v1.WatchJobsResponse.jobs:type_name -> krakozhia.v1.EnrichmentJob
-	11, // 8: krakozhia.v1.WatchJobsResponse.counts_by_status:type_name -> krakozhia.v1.WatchJobsResponse.CountsByStatusEntry
-	15, // 9: krakozhia.v1.WatchJobsResponse.sampled_at:type_name -> google.protobuf.Timestamp
-	0,  // 10: krakozhia.v1.OpsService.GetMeta:input_type -> krakozhia.v1.GetMetaRequest
-	2,  // 11: krakozhia.v1.OpsService.GetPrompts:input_type -> krakozhia.v1.GetPromptsRequest
-	6,  // 12: krakozhia.v1.OpsService.ListJobs:input_type -> krakozhia.v1.ListJobsRequest
-	8,  // 13: krakozhia.v1.OpsService.WatchJobs:input_type -> krakozhia.v1.WatchJobsRequest
-	1,  // 14: krakozhia.v1.OpsService.GetMeta:output_type -> krakozhia.v1.GetMetaResponse
-	5,  // 15: krakozhia.v1.OpsService.GetPrompts:output_type -> krakozhia.v1.GetPromptsResponse
-	7,  // 16: krakozhia.v1.OpsService.ListJobs:output_type -> krakozhia.v1.ListJobsResponse
-	9,  // 17: krakozhia.v1.OpsService.WatchJobs:output_type -> krakozhia.v1.WatchJobsResponse
-	14, // [14:18] is the sub-list for method output_type
-	10, // [10:14] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	5,  // 3: krakozhia.v1.GetPromptsResponse.review_skills:type_name -> krakozhia.v1.ReviewSkillSummary
+	14, // 4: krakozhia.v1.ListJobsRequest.status:type_name -> krakozhia.v1.JobStatus
+	15, // 5: krakozhia.v1.ListJobsResponse.jobs:type_name -> krakozhia.v1.EnrichmentJob
+	11, // 6: krakozhia.v1.ListJobsResponse.counts_by_status:type_name -> krakozhia.v1.ListJobsResponse.CountsByStatusEntry
+	14, // 7: krakozhia.v1.WatchJobsRequest.status:type_name -> krakozhia.v1.JobStatus
+	15, // 8: krakozhia.v1.WatchJobsResponse.jobs:type_name -> krakozhia.v1.EnrichmentJob
+	12, // 9: krakozhia.v1.WatchJobsResponse.counts_by_status:type_name -> krakozhia.v1.WatchJobsResponse.CountsByStatusEntry
+	16, // 10: krakozhia.v1.WatchJobsResponse.sampled_at:type_name -> google.protobuf.Timestamp
+	0,  // 11: krakozhia.v1.OpsService.GetMeta:input_type -> krakozhia.v1.GetMetaRequest
+	2,  // 12: krakozhia.v1.OpsService.GetPrompts:input_type -> krakozhia.v1.GetPromptsRequest
+	7,  // 13: krakozhia.v1.OpsService.ListJobs:input_type -> krakozhia.v1.ListJobsRequest
+	9,  // 14: krakozhia.v1.OpsService.WatchJobs:input_type -> krakozhia.v1.WatchJobsRequest
+	1,  // 15: krakozhia.v1.OpsService.GetMeta:output_type -> krakozhia.v1.GetMetaResponse
+	6,  // 16: krakozhia.v1.OpsService.GetPrompts:output_type -> krakozhia.v1.GetPromptsResponse
+	8,  // 17: krakozhia.v1.OpsService.ListJobs:output_type -> krakozhia.v1.ListJobsResponse
+	10, // 18: krakozhia.v1.OpsService.WatchJobs:output_type -> krakozhia.v1.WatchJobsResponse
+	15, // [15:19] is the sub-list for method output_type
+	11, // [11:15] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_krakozhia_v1_ops_proto_init() }
@@ -763,7 +914,7 @@ func file_krakozhia_v1_ops_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_krakozhia_v1_ops_proto_rawDesc), len(file_krakozhia_v1_ops_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   12,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

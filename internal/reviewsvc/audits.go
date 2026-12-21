@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path"
-	"slices"
 	"strings"
 	"time"
 
@@ -200,19 +198,38 @@ func (s *Service) startAudit(
 	return s.auditDetailResponse(&created.Detail), nil
 }
 
-func (s *Service) triggerRev1AutoAudit(reviewID string) {
-	if s.auditWF == nil || s.store == nil {
+func (s *Service) triggerAutoAudit(reviewID string, revision int) {
+	if s.auditWF == nil || s.store == nil || revision < 1 {
 		return
 	}
 	s.startBackground(func(bgCtx context.Context) {
 		runCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
 		defer cancel()
-		_, err := s.startAudit(runCtx, reviewID, &api.StartReviewAuditRequest{
-			Revision: 1,
-			Mode:     store.AuditModeFull,
-		}, true)
+		var req *api.StartReviewAuditRequest
+		switch revision {
+		case 1:
+			req = &api.StartReviewAuditRequest{
+				Revision: 1,
+				Mode:     store.AuditModeFull,
+			}
+		default:
+			baseRev, err := s.store.GetLatestAuditedRevisionBefore(runCtx, reviewID, revision)
+			if err != nil {
+				slog.Warn("lookup prior audited revision for auto-delta failed", "review_id", reviewID, "revision", revision, "error", err)
+				return
+			}
+			if baseRev <= 0 {
+				return
+			}
+			req = &api.StartReviewAuditRequest{
+				Revision:     revision,
+				Mode:         store.AuditModeDelta,
+				BaseRevision: baseRev,
+			}
+		}
+		_, err := s.startAudit(runCtx, reviewID, req, true)
 		if err != nil && !errors.Is(err, store.ErrConflict) {
-			slog.Warn("auto-start rev 1 review audit failed", "review_id", reviewID, "error", err)
+			slog.Warn("auto-start review audit failed", "review_id", reviewID, "revision", revision, "mode", req.Mode, "error", err)
 		}
 	})
 }
@@ -328,49 +345,6 @@ func (s *Service) ListAuditPromptHistory(ctx context.Context, reviewID, auditID 
 	return s.store.ListReviewAuditPromptHistory(ctx, reviewID, auditID)
 }
 
-func collectReviewFilePaths(files []store.ReviewFile) []string {
-	out := make([]string, 0, len(files))
-	for i := range files {
-		f := &files[i]
-		if f.ChangeType == store.FileChangeContext || strings.TrimSpace(f.OmittedReason) != "" || store.IsReviewLockfile(f.Path) {
-			continue
-		}
-		if p := strings.TrimSpace(f.Path); p != "" {
-			out = append(out, p)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
-}
-
-func collectReviewLanguages(files []store.ReviewFile) []string {
-	var langs []string
-	addToken := func(raw string) {
-		norm, err := store.NormalizeLearningLanguage(raw)
-		if err != nil {
-			return
-		}
-		langs = append(langs, norm)
-	}
-	for i := range files {
-		f := &files[i]
-		if f.Language != "" {
-			addToken(f.Language)
-			continue
-		}
-		base := strings.ToLower(path.Base(f.Path))
-		if base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") {
-			addToken("docker")
-			continue
-		}
-		if ext := strings.TrimPrefix(strings.ToLower(path.Ext(base)), "."); ext != "" {
-			addToken(ext)
-		}
-	}
-	slices.Sort(langs)
-	return slices.Compact(langs)
-}
-
 func (s *Service) loadDesignDoc(ctx context.Context, designDocID string) (*store.Document, error) {
 	if strings.TrimSpace(designDocID) == "" {
 		return nil, nil
@@ -447,7 +421,7 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 		return api.ReviewAuditContextResponse{}, giErr
 	}
 
-	langs := collectReviewLanguages(detail.Files)
+	langs := store.CollectReviewLanguages(detail.Files)
 	filter := store.LearningFilter{
 		Status:         store.LearningStatusActive,
 		Project:        detail.Review.Project,
@@ -468,7 +442,7 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 		resp.Learnings = learnings
 	}
 
-	filePaths := collectReviewFilePaths(detail.Files)
+	filePaths := store.CollectReviewFilePaths(detail.Files)
 	skillFilter := store.ReviewSkillFilter{
 		Project:        detail.Review.Project,
 		IncludeGeneral: true,

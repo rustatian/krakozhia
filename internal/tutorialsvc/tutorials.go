@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -660,4 +661,100 @@ func toMCPGetTutorialResponse(tutorialURL string, detail *store.TutorialDetail) 
 		Notes:    detail.Notes,
 		Comments: detail.Comments,
 	}
+}
+
+// GetTutorialContext returns global instructions, scoped learnings, and tutorial-worker skills for one tutorial.
+func (s *Service) GetTutorialContext(ctx context.Context, tutorialID string, reviewRevision int) (api.TutorialContextResponse, error) {
+	if s.store == nil {
+		return api.TutorialContextResponse{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
+	}
+	if reviewRevision < 0 {
+		return api.TutorialContextResponse{}, httpx.BadRequestError{Msg: "review_revision must be non-negative"}
+	}
+	target, err := s.store.GetTutorialContextTarget(ctx, tutorialID)
+	if err != nil {
+		return api.TutorialContextResponse{}, err
+	}
+
+	resp := api.TutorialContextResponse{
+		Learnings:    []store.Learning{},
+		ReviewSkills: []store.ReviewSkill{},
+	}
+	if gi, giErr := s.store.GetGlobalInstructions(ctx, 0); giErr == nil {
+		resp.GlobalInstructions = &gi
+	} else if !errors.Is(giErr, store.ErrNotFound) {
+		return api.TutorialContextResponse{}, giErr
+	}
+
+	var (
+		filePaths    []string
+		langs        []string
+		linkedReview bool
+	)
+	if target.ReviewID != nil && strings.TrimSpace(*target.ReviewID) != "" {
+		filesMeta, revErr := s.store.GetReviewFilesMetaForContext(ctx, strings.TrimSpace(*target.ReviewID), reviewRevision)
+		if revErr == nil {
+			linkedReview = true
+			filePaths = store.CollectReviewFileMetaPaths(filesMeta)
+			langs = store.CollectReviewFileMetaLanguages(filesMeta)
+		} else if !errors.Is(revErr, store.ErrNotFound) {
+			return api.TutorialContextResponse{}, revErr
+		}
+	}
+	if rawLang := strings.TrimSpace(target.Language); rawLang != "" {
+		tokens := strings.FieldsFunc(rawLang, func(r rune) bool {
+			return r == ',' || r == ';' || r == '/' || unicode.IsSpace(r)
+		})
+		for _, tok := range tokens {
+			if norm, normErr := store.NormalizeLearningLanguage(tok); normErr == nil {
+				langs = append(langs, norm)
+			}
+		}
+	}
+	slices.Sort(langs)
+	langs = slices.Compact(langs)
+
+	learningFilter := store.LearningFilter{
+		Status:         store.LearningStatusActive,
+		Project:        target.Project,
+		IncludeGeneral: true,
+		Limit:          200,
+	}
+	if len(langs) > 0 {
+		learningFilter.Languages = langs
+		learningFilter.IncludeLanguageAgnostic = true
+	} else {
+		learningFilter.LanguageAgnosticOnly = true
+	}
+	learnings, err := s.store.ListLearnings(ctx, learningFilter)
+	if err != nil {
+		return api.TutorialContextResponse{}, err
+	}
+	if learnings != nil {
+		resp.Learnings = learnings
+	}
+
+	skillFilter := store.ReviewSkillFilter{
+		Project:        target.Project,
+		IncludeGeneral: true,
+		FilePaths:      filePaths,
+		Lens:           "tutorial-worker",
+	}
+	switch {
+	case linkedReview && len(filePaths) == 0:
+		skillFilter.LanguageAgnosticOnly = true
+	case len(langs) > 0:
+		skillFilter.Languages = langs
+		skillFilter.IncludeLanguageAgnostic = true
+	default:
+		skillFilter.LanguageAgnosticOnly = true
+	}
+	skills, err := s.store.ListReviewSkills(ctx, skillFilter)
+	if err != nil {
+		return api.TutorialContextResponse{}, err
+	}
+	if skills != nil {
+		resp.ReviewSkills = skills
+	}
+	return resp, nil
 }

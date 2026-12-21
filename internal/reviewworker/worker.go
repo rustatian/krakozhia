@@ -27,6 +27,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/workerskills"
 )
 
 // Default workstation review worker settings.
@@ -599,28 +600,35 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	}
 	outFile := filepath.Join(ws.jobDir, "followup_output.json")
 
-	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws)
-	promptCtx, promptCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
-	_, promptErr := a.client.RecordReviewAuditPrompt(promptCtx, &store.RecordReviewAuditPromptInput{
-		ReviewID:        in.ReviewID,
-		AuditID:         in.AuditID,
-		NodeKey:         reviewer,
-		Phase:           store.ReviewAuditPromptPhaseFollowup,
-		FindingID:       new(in.FindingID),
-		MessageID:       new(in.MessageID),
-		PromptMD:        prompt,
-		InjectedContext: ws.injectedContext,
-	})
-	promptCancel()
-	if promptErr != nil {
-		slog.Warn("failed to record follow-up prompt history",
-			"review_id", in.ReviewID,
-			"audit_id", in.AuditID,
-			"node_key", reviewer,
-			"finding_id", in.FindingID,
-			"message_id", in.MessageID,
-			"error", promptErr,
-		)
+	nonCodex := normalizeAgentKind(reviewer, "") != store.ReviewerCodex
+	recordFollowup := func(promptMD string) error {
+		promptCtx, promptCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
+		_, promptErr := a.client.RecordReviewAuditPrompt(promptCtx, &store.RecordReviewAuditPromptInput{
+			ReviewID:        in.ReviewID,
+			AuditID:         in.AuditID,
+			NodeKey:         reviewer,
+			Phase:           store.ReviewAuditPromptPhaseFollowup,
+			FindingID:       new(in.FindingID),
+			MessageID:       new(in.MessageID),
+			PromptMD:        promptMD,
+			InjectedContext: ws.injectedContext,
+		})
+		promptCancel()
+		if promptErr != nil {
+			slog.Warn("failed to record follow-up prompt history",
+				"review_id", in.ReviewID,
+				"audit_id", in.AuditID,
+				"node_key", reviewer,
+				"finding_id", in.FindingID,
+				"message_id", in.MessageID,
+				"error", promptErr,
+			)
+		}
+		return promptErr
+	}
+
+	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws, resumeSession == "" && nonCodex)
+	if promptErr := recordFollowup(prompt); promptErr != nil {
 		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
 	}
 	hb.Update(ctx, resumeSession, "Running follow-up on "+reviewer)
@@ -648,11 +656,15 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		if isWorkerStopping(ctx) {
 			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
 		}
+		freshPrompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws, nonCodex)
+		if promptErr := recordFollowup(freshPrompt); promptErr != nil {
+			return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
+		}
 		cliRes, runErr = runReviewerCLI(ctx, &reviewerRunOptions{
 			Reviewer:   reviewer,
 			Binary:     bin,
 			AgyMode:    a.cfg.AgyMode,
-			Prompt:     prompt,
+			Prompt:     freshPrompt,
 			WorkDir:    ws.workDir,
 			RefDir:     ws.refDir,
 			RepoMapDir: ws.repoMapDir,
@@ -1077,7 +1089,7 @@ type auditWorkspace struct {
 	repoOverlayDir          string
 	repoOverlayPin          pinnedRepoOverlay
 	maxRetainedRepoOverlays int
-	dbSkillPins             []pinnedSkillDir
+	dbSkillPins             []workerskills.PinnedSkillDir
 	skillDirs               []string
 	hostSkillsPath          string
 	hostSkillCount          int
@@ -1095,7 +1107,7 @@ func (ws *auditWorkspace) Close() error {
 	}
 	releaseRepoOverlayPin(ws.workRoot, ws.repoOverlayPin, ws.maxRetainedRepoOverlays)
 	ws.repoOverlayPin = pinnedRepoOverlay{}
-	releaseDBSkillPins(ws.dbSkillPins)
+	workerskills.ReleaseDBSkillPins(ws.dbSkillPins, skillCacheLeaseMaxAge)
 	ws.dbSkillPins = nil
 	if ws.jobDir != "" {
 		return os.RemoveAll(ws.jobDir)
@@ -1136,8 +1148,8 @@ func materializeReviewAuditWorkspace(
 	baseRoot := cmp.Or(strings.TrimSpace(workRoot), filepath.Join(os.TempDir(), "krakozhia-review-work"))
 	var (
 		bundle      api.ReviewAuditContextResponse
-		dbSkillPins []pinnedSkillDir
-		dbSkills    []hostSkillEntry
+		dbSkillPins []workerskills.PinnedSkillDir
+		dbSkills    []workerskills.HostSkillEntry
 		err         error
 	)
 	for attempt := range 2 {
@@ -1145,11 +1157,11 @@ func materializeReviewAuditWorkspace(
 		if err != nil {
 			return nil, api.ReviewDetailResponse{}, err
 		}
-		dbSkillPins, dbSkills, err = materializeDBSkills(ctx, apiClient, baseRoot, bundle.ReviewSkills)
+		dbSkillPins, dbSkills, err = workerskills.MaterializeDBSkills(ctx, apiClient, apiclient.IsNotFound, baseRoot, bundle.ReviewSkills, skillCacheLeaseMaxAge)
 		if err == nil {
 			break
 		}
-		if attempt == 0 && errors.Is(err, errReviewSkillChanged) {
+		if attempt == 0 && errors.Is(err, workerskills.ErrSkillChanged) {
 			continue
 		}
 		return nil, api.ReviewDetailResponse{}, err
@@ -1160,13 +1172,13 @@ func materializeReviewAuditWorkspace(
 	reviewerDirName := "agent-" + cmp.Or(sanitizePathToken(reviewer), "default")
 	reviewerWorkDir := filepath.Join(sharedReviewDir, reviewerDirName)
 	if err := os.MkdirAll(reviewerWorkDir, 0o700); err != nil {
-		releaseDBSkillPins(dbSkillPins)
+		workerskills.ReleaseDBSkillPins(dbSkillPins, skillCacheLeaseMaxAge)
 		return nil, api.ReviewDetailResponse{}, err
 	}
 
 	jobDir, err := os.MkdirTemp(reviewerWorkDir, "job-*")
 	if err != nil {
-		releaseDBSkillPins(dbSkillPins)
+		workerskills.ReleaseDBSkillPins(dbSkillPins, skillCacheLeaseMaxAge)
 		return nil, api.ReviewDetailResponse{}, err
 	}
 
@@ -1197,10 +1209,10 @@ func materializeReviewAuditWorkspace(
 	}
 	dbSkillDirs := make([]string, len(dbSkillPins))
 	for i := range dbSkillPins {
-		dbSkillDirs[i] = dbSkillPins[i].dir
+		dbSkillDirs[i] = dbSkillPins[i].Dir
 	}
-	hostDirs, hostOnlySkills := discoverHostSkills(defaultHostSkillRoots(extraSkillDirs))
-	skillDirs, hostSkills := mergeSkillEntries(dbSkillDirs, dbSkills, hostDirs, hostOnlySkills)
+	hostDirs, hostOnlySkills := workerskills.DiscoverHostSkills(workerskills.DefaultHostSkillRoots(extraSkillDirs))
+	skillDirs, hostSkills := workerskills.MergeSkillEntries(dbSkillDirs, dbSkills, hostDirs, hostOnlySkills)
 	bundles, skippedFiles := buildReviewFileBundles(detail.Files)
 	bundlesMD := strings.TrimSpace(renderReviewBundlesMD(bundles, skippedFiles))
 
@@ -1241,7 +1253,7 @@ func materializeReviewAuditWorkspace(
 			ContentMD:   designDocMD,
 		})
 	}
-	if learningsMD := strings.TrimSpace(renderActiveLearningsMD(detail.Review.Project, bundle.Learnings)); learningsMD != "" {
+	if learningsMD := strings.TrimSpace(workerskills.RenderActiveLearningsMD(detail.Review.Project, bundle.Learnings, workerskills.DefaultReviewLearningsIntro)); learningsMD != "" {
 		injected = append(injected, store.InjectedContextItem{
 			Name:        "LEARNINGS.md",
 			Kind:        "learnings",
@@ -1291,7 +1303,7 @@ func materializeReviewAuditWorkspace(
 	var catalogMD string
 	writeErr := gitdiff.WriteReviewSnapshotDir(reviewSnapshotDir, &detail.ReviewDetail, 0o400, false)
 	if writeErr == nil {
-		catalogMD, writeErr = materializeInstructionsAndSkills(reviewerWorkDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
+		catalogMD, writeErr = workerskills.MaterializeInstructionsAndSkills(reviewerWorkDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
 	}
 	if writeErr == nil {
 		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, designDocMD, bundlesMD, bundle.Learnings, bundle.PriorAudit)
@@ -1309,7 +1321,7 @@ func materializeReviewAuditWorkspace(
 	return ws, detail, nil
 }
 
-func deliveredSkillContextItems(catalogMD string, entries []hostSkillEntry) []store.InjectedContextItem {
+func deliveredSkillContextItems(catalogMD string, entries []workerskills.HostSkillEntry) []store.InjectedContextItem {
 	out := make([]store.InjectedContextItem, 0, len(entries)+1)
 	if catalogMD != "" {
 		out = append(out, store.InjectedContextItem{

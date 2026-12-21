@@ -343,6 +343,12 @@ func (e *APIError) Error() string {
 	return "grpc " + e.Code.String()
 }
 
+// IsNotFound reports whether err represents a gRPC NotFound APIError.
+func IsNotFound(err error) bool {
+	apiErr, ok := errors.AsType[*APIError](err)
+	return ok && apiErr.Code == codes.NotFound
+}
+
 func wrapGRPCError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil

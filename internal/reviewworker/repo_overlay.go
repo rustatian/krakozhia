@@ -24,6 +24,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/workerenv"
+	"github.com/rustatian/krakozhia/internal/workerskills"
 )
 
 const (
@@ -238,7 +239,7 @@ func fetchBaseCommitToDir(ctx context.Context, cfg repoFetchConfig, dstDir, owne
 		return fmt.Errorf("git checkout FETCH_HEAD: %w", err)
 	}
 
-	removeReadOnlyTree(filepath.Join(dstDir, ".git"))
+	workerskills.RemoveReadOnlyTree(filepath.Join(dstDir, ".git"))
 	return nil
 }
 
@@ -431,7 +432,7 @@ func releaseRepoOverlayPin(workRoot string, pin pinnedRepoOverlay, maxRetained i
 	trashDirs := stageRepoOverlayTrashLocked(workRoot, "", "", maxRetained)
 	reviewWorkspaceMu.Unlock()
 	for _, trashPath := range trashDirs {
-		removeReadOnlyTree(trashPath)
+		workerskills.RemoveReadOnlyTree(trashPath)
 	}
 }
 
@@ -587,7 +588,7 @@ func materializeGitHubRepoOverlay(
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			removeReadOnlyTree(tmpDir)
+			workerskills.RemoveReadOnlyTree(tmpDir)
 		}
 	}()
 
@@ -678,7 +679,7 @@ func materializeGitHubRepoOverlay(
 	reviewWorkspaceMu.Unlock()
 
 	for _, trashPath := range trashDirs {
-		removeReadOnlyTree(trashPath)
+		workerskills.RemoveReadOnlyTree(trashPath)
 	}
 	if leasePath == "" {
 		slog.Warn("github base_sha overlay commit failed; falling back to snapshot-only mode",
