@@ -1235,14 +1235,24 @@ impl ReviewService for MockReviewSvc {
         require_bearer(&request)?;
         let req = request.into_inner();
         let mut guard = self.state.lock().expect("lock state");
-        guard.retry_run_calls.push(req.reviewer.clone());
+        let target_key = if req.node_key.trim().is_empty() {
+            req.reviewer.clone()
+        } else {
+            req.node_key.clone()
+        };
+        guard.retry_run_calls.push(target_key.clone());
         let detail = guard
             .detail_by_id
             .get_mut(&req.review_id)
             .ok_or_else(|| Status::not_found("review not found"))?;
         if let Some(audit_detail) = &mut detail.latest_audit {
             for run in &mut audit_detail.runs {
-                if run.reviewer == req.reviewer {
+                let run_key = if run.node_key.trim().is_empty() {
+                    run.reviewer.as_str()
+                } else {
+                    run.node_key.as_str()
+                };
+                if run_key == target_key {
                     run.status = pb::AuditRunStatus::Completed as i32;
                     run.error_message.clear();
                 }
@@ -2174,7 +2184,13 @@ fn review_workbench_audit_findings_fix_queue_prompts_and_jumps(cx: &mut TestAppC
     visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
             view.set_tab(ReviewTab::Findings, window, cx);
-            view.retry_audit_run("aud_1".to_string(), "agy".to_string(), window, cx);
+            view.retry_audit_run(
+                "aud_1".to_string(),
+                String::new(),
+                "agy".to_string(),
+                window,
+                cx,
+            );
         });
     });
     pump_until(visual_cx, "agy run retried", || {
@@ -3464,7 +3480,13 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
             assert!(!view.busy && view.action_task.is_none());
             view.cancel_audit("aud_x".to_string(), window, cx);
             assert!(!view.busy && view.action_task.is_none());
-            view.retry_audit_run("aud_x".to_string(), "agy".to_string(), window, cx);
+            view.retry_audit_run(
+                "aud_x".to_string(),
+                String::new(),
+                "agy".to_string(),
+                window,
+                cx,
+            );
             assert!(!view.busy && view.action_task.is_none());
         });
     });
@@ -8663,4 +8685,120 @@ fn rev10_tab_switch_preserves_pending_file_jump_and_hunks_clears_restore(cx: &mu
             "pending anchor must restore on src/module_12.rs line 25 after switching to Full"
         );
     });
+}
+
+#[gpui::test]
+fn review_graph_sibling_agy_nodes_use_distinct_ids_and_retry_node_key(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    let now_ts = prost_types::Timestamp {
+        seconds: 1_796_000_000,
+        nanos: 0,
+    };
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        let detail = guard.detail_by_id.get_mut("rev_1").expect("rev_1");
+        let audit_detail = detail.latest_audit.as_mut().expect("latest_audit");
+        audit_detail.runs = vec![
+            pb::ReviewAuditRun {
+                id: 10,
+                audit_id: "aud_1".to_string(),
+                reviewer: "agy".to_string(),
+                node_key: "agy:correctness-security".to_string(),
+                node_kind: "specialist".to_string(),
+                label: "Correctness & Security".to_string(),
+                status: pb::AuditRunStatus::Failed as i32,
+                error_message: "Timeout 1".to_string(),
+                started_at: Some(now_ts),
+                finished_at: Some(now_ts),
+                updated_at: Some(now_ts),
+                ..Default::default()
+            },
+            pb::ReviewAuditRun {
+                id: 11,
+                audit_id: "aud_1".to_string(),
+                reviewer: "agy".to_string(),
+                node_key: "agy:standards-simplification".to_string(),
+                node_kind: "specialist".to_string(),
+                label: "Standards & Simplification".to_string(),
+                status: pb::AuditRunStatus::Failed as i32,
+                error_message: "Timeout 2".to_string(),
+                started_at: Some(now_ts),
+                finished_at: Some(now_ts),
+                updated_at: Some(now_ts),
+                ..Default::default()
+            },
+        ];
+        if let Some(audit) = audit_detail.audit.as_mut() {
+            audit.status = pb::AuditStatus::AwaitingHuman as i32;
+        }
+    }
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "graph rev_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .review_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    draw_frames(visual_cx, 2);
+
+    let detail_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
+        .expect("detail entity");
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.retry_audit_run(
+                "aud_1".to_string(),
+                "agy:standards-simplification".to_string(),
+                "agy".to_string(),
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "standards specialist retried", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.busy
+                && view
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.latest_audit.as_ref())
+                    .is_some_and(|a| {
+                        a.runs.iter().any(|r| {
+                            r.node_key == "agy:standards-simplification"
+                                && r.status == pb::AuditRunStatus::Completed
+                        })
+                    })
+        })
+    });
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        let runs = &view
+            .detail
+            .as_ref()
+            .and_then(|d| d.latest_audit.as_ref())
+            .expect("audit")
+            .runs;
+        let sec = runs
+            .iter()
+            .find(|r| r.node_key == "agy:correctness-security")
+            .expect("sec");
+        assert_eq!(sec.status, pb::AuditRunStatus::Failed);
+    });
+    let guard = h.server.state.lock().expect("lock state");
+    assert_eq!(
+        guard.retry_run_calls,
+        vec!["agy:standards-simplification".to_string()]
+    );
 }
