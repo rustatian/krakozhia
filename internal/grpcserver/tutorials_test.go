@@ -708,11 +708,42 @@ func TestGetTutorialContextIntegration(t *testing.T) {
 		t.Fatalf("CreateTutorial skipped: %v", err)
 	}
 
+	multiLang, err := env.tuts.CreateTutorial(ctx, &pb.CreateTutorialRequest{
+		Project:  "krakozhia",
+		Title:    "Multilingual Go and Rust",
+		Language: "Go, Rust",
+	})
+	if err != nil {
+		t.Fatalf("CreateTutorial multilingual: %v", err)
+	}
+
+	// Add Rev 2 with a Rust file on revWithFiles so pinning review_revision=1 must exclude tut-rust.
+	if _, err := st.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: revWithFilesID,
+		HeadSHA:  "rev2-rust",
+		Files: []store.ReviewFileInput{
+			{Path: "cmd/app/main.go", ChangeType: store.FileChangeAdded, Language: "go", AfterContent: "package main\nfunc main() {}\n"},
+			{Path: "crates/lib.rs", ChangeType: store.FileChangeAdded, Language: "rust", AfterContent: "pub fn run() {}\n"},
+		},
+	}); err != nil {
+		t.Fatalf("AddReviewRevision(2): %v", err)
+	}
+	if _, err := st.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:      revWithFilesID,
+		Revision:      2,
+		SummaryMD:     "Adds Rust crate.",
+		StepSummaryMD: "Adds lib.rs.",
+		ReadingOrder:  []string{"cmd/app/main.go", "crates/lib.rs"},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev 2: %v", err)
+	}
+
 	cases := []struct {
-		name          string
-		tutorialID    string
-		wantLearnings []string
-		wantSkills    []string
+		name           string
+		tutorialID     string
+		reviewRevision int32
+		wantLearnings  []string
+		wantSkills     []string
 	}{
 		{
 			name:          "standalone language scoping",
@@ -721,10 +752,23 @@ func TestGetTutorialContextIntegration(t *testing.T) {
 			wantSkills:    []string{"tut-agnostic", "tut-go"},
 		},
 		{
-			name:          "linked review path and tutorial-worker lens",
+			name:          "standalone comma-separated languages",
+			tutorialID:    multiLang.GetTutorial().GetTutorial().GetId(),
+			wantLearnings: []string{"l-agnostic", "l-go", "l-rust"},
+			wantSkills:    []string{"tut-agnostic", "tut-go", "tut-rust"},
+		},
+		{
+			name:           "linked review pinned to rev 1 excludes rev 2 rust skill",
+			tutorialID:     linkedWithFiles.GetTutorial().GetTutorial().GetId(),
+			reviewRevision: 1,
+			wantLearnings:  []string{"l-agnostic", "l-go"},
+			wantSkills:     []string{"tut-agnostic", "tut-ci", "tut-go"},
+		},
+		{
+			name:          "linked review latest rev 2 includes rust skill",
 			tutorialID:    linkedWithFiles.GetTutorial().GetTutorial().GetId(),
-			wantLearnings: []string{"l-agnostic", "l-go"},
-			wantSkills:    []string{"tut-agnostic", "tut-ci", "tut-go"},
+			wantLearnings: []string{"l-agnostic", "l-go", "l-rust"},
+			wantSkills:    []string{"tut-agnostic", "tut-go", "tut-rust"},
 		},
 		{
 			name:          "skipped-files-only review forces language-agnostic skills",
@@ -736,7 +780,10 @@ func TestGetTutorialContextIntegration(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, err := env.tuts.GetTutorialContext(ctx, &pb.GetTutorialContextRequest{TutorialId: tc.tutorialID})
+			resp, err := env.tuts.GetTutorialContext(ctx, &pb.GetTutorialContextRequest{
+				TutorialId:     tc.tutorialID,
+				ReviewRevision: tc.reviewRevision,
+			})
 			if err != nil {
 				t.Fatalf("GetTutorialContext: %v", err)
 			}
@@ -761,4 +808,14 @@ func TestGetTutorialContextIntegration(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("negative review_revision returns InvalidArgument", func(t *testing.T) {
+		_, err := env.tuts.GetTutorialContext(ctx, &pb.GetTutorialContextRequest{
+			TutorialId:     standalone.GetTutorial().GetTutorial().GetId(),
+			ReviewRevision: -1,
+		})
+		if got := status.Code(err); got != codes.InvalidArgument {
+			t.Fatalf("code = %s (%v), want InvalidArgument", got, err)
+		}
+	})
 }

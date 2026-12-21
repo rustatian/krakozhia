@@ -372,7 +372,7 @@ func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 	})
 
 	w := newTutorialWorker(client, &Config{})
-	if err := w.materializeReviewReference(t.Context(), t.TempDir(), "rev_bad"); err == nil {
+	if _, err := w.materializeReviewReference(t.Context(), t.TempDir(), "rev_bad"); err == nil {
 		t.Fatal("expected traversal path rejection, got nil")
 	}
 }

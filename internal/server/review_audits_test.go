@@ -915,11 +915,11 @@ func TestServerCloseClosesTutorialStreamsBeforeWaitingReviewTasks(t *testing.T) 
 }
 
 func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
-	pushRev2 := func(t *testing.T, h *auditTestHarness, reviewID string) {
+	pushRev := func(t *testing.T, h *auditTestHarness, reviewID, headSHA string) {
 		t.Helper()
 		if _, err := h.srv.Reviews().AddRevision(t.Context(), &store.AddReviewRevisionInput{
 			ReviewID: reviewID,
-			HeadSHA:  "333",
+			HeadSHA:  headSHA,
 			Files: []store.ReviewFileInput{
 				{
 					Path:         "worker.go",
@@ -931,7 +931,7 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 				},
 			},
 		}); err != nil {
-			t.Fatalf("AddRevision(2): %v", err)
+			t.Fatalf("AddRevision(%s): %v", headSHA, err)
 		}
 	}
 	assertNoAudit := func(t *testing.T, h *auditTestHarness, msg string) {
@@ -940,6 +940,37 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 		case got := <-h.wf.startNotify:
 			t.Fatalf("%s: unexpected audit start %+v", msg, got)
 		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	promoteAndCompleteRev1 := func(t *testing.T, h *auditTestHarness, reviewID string) {
+		t.Helper()
+		res := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
+			ReviewID:     reviewID,
+			Revision:     1,
+			SummaryMD:    "Promote rev 1.",
+			ReadingOrder: []string{"worker.go"},
+		})
+		if res.IsError {
+			t.Fatalf("save_review_notes rev 1 failed: %+v", res.Content)
+		}
+		var rev1Audit startedAuditCall
+		select {
+		case rev1Audit = <-h.wf.startNotify:
+			if rev1Audit.input.Revision != 1 || rev1Audit.input.Mode != reviewwf.AuditModeFull {
+				t.Fatalf("unexpected rev 1 audit: %+v", rev1Audit.input)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for rev 1 full auto-audit")
+		}
+		if _, err := h.srv.Reviews().CompleteAuditRun(t.Context(), &store.CompleteReviewAuditRunInput{
+			ReviewID:  reviewID,
+			AuditID:   rev1Audit.input.AuditID,
+			Reviewer:  store.ReviewerAgy,
+			SessionID: "agy-rev1",
+			SummaryMD: "Done.",
+			Findings:  []store.ReviewFindingInput{},
+		}); err != nil {
+			t.Fatalf("CompleteAuditRun(rev1 agy): %v", err)
 		}
 	}
 
@@ -959,7 +990,7 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 		}
 		assertNoAudit(t, h, "rev 1 skip_audit=true")
 
-		pushRev2(t, h, created.ReviewID)
+		pushRev(t, h, created.ReviewID, "333")
 		res = h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
 			ReviewID:      created.ReviewID,
 			Revision:      2,
@@ -973,7 +1004,7 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 		assertNoAudit(t, h, "rev 2 with unaudited rev 1")
 	})
 
-	t.Run("rev 2 auto-starts delta audit once when rev 1 was audited", func(t *testing.T) {
+	t.Run("cancelled queued rev 1 audit suppresses rev 2 auto-delta", func(t *testing.T) {
 		h := newAuditTestHarness(t)
 		created := h.createSampleReview()
 
@@ -987,16 +1018,33 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 			t.Fatalf("save_review_notes rev 1 failed: %+v", res.Content)
 		}
 		select {
-		case got := <-h.wf.startNotify:
-			if got.input.Revision != 1 || got.input.Mode != reviewwf.AuditModeFull {
-				t.Fatalf("unexpected rev 1 audit: %+v", got.input)
-			}
+		case <-h.wf.startNotify:
 		case <-time.After(3 * time.Second):
 			t.Fatal("timed out waiting for rev 1 full auto-audit")
 		}
 
-		pushRev2(t, h, created.ReviewID)
+		// Pushing Rev 2 cancels the still-queued Rev 1 audit with zero completed runs.
+		pushRev(t, h, created.ReviewID, "333")
 		res = h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
+			ReviewID:      created.ReviewID,
+			Revision:      2,
+			SummaryMD:     "Promote rev 2.",
+			StepSummaryMD: "Simplify Run.",
+			ReadingOrder:  []string{"worker.go"},
+		})
+		if res.IsError {
+			t.Fatalf("save_review_notes rev 2 failed: %+v", res.Content)
+		}
+		assertNoAudit(t, h, "rev 2 after cancelled zero-run rev 1")
+	})
+
+	t.Run("rev 2 auto-starts delta audit once when rev 1 completed a run", func(t *testing.T) {
+		h := newAuditTestHarness(t)
+		created := h.createSampleReview()
+		promoteAndCompleteRev1(t, h, created.ReviewID)
+
+		pushRev(t, h, created.ReviewID, "333")
+		res := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
 			ReviewID:      created.ReviewID,
 			Revision:      2,
 			SummaryMD:     "Promote rev 2.",
@@ -1029,31 +1077,17 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 		assertNoAudit(t, h, "rev 2 idempotency")
 	})
 
-	t.Run("skip_audit on rev 2 suppresses auto-delta even when rev 1 was audited", func(t *testing.T) {
+	t.Run("skip_audit on rev 2 suppresses rev 2 but rev 3 still deltas against rev 1", func(t *testing.T) {
 		h := newAuditTestHarness(t)
 		created := h.createSampleReview()
+		promoteAndCompleteRev1(t, h, created.ReviewID)
 
+		pushRev(t, h, created.ReviewID, "333")
 		res := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
-			ReviewID:     created.ReviewID,
-			Revision:     1,
-			SummaryMD:    "Promote rev 1.",
-			ReadingOrder: []string{"worker.go"},
-		})
-		if res.IsError {
-			t.Fatalf("save_review_notes rev 1 failed: %+v", res.Content)
-		}
-		select {
-		case <-h.wf.startNotify:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for rev 1 full auto-audit")
-		}
-
-		pushRev2(t, h, created.ReviewID)
-		res = h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
 			ReviewID:      created.ReviewID,
 			Revision:      2,
 			SummaryMD:     "Promote rev 2 without audit.",
-			StepSummaryMD: "Simplify Run.",
+			StepSummaryMD: "Format only.",
 			ReadingOrder:  []string{"worker.go"},
 			SkipAudit:     true,
 		})
@@ -1061,5 +1095,25 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 			t.Fatalf("save_review_notes rev 2 skip_audit failed: %+v", res.Content)
 		}
 		assertNoAudit(t, h, "rev 2 skip_audit=true")
+
+		pushRev(t, h, created.ReviewID, "444")
+		res = h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
+			ReviewID:      created.ReviewID,
+			Revision:      3,
+			SummaryMD:     "Promote rev 3.",
+			StepSummaryMD: "Real fix.",
+			ReadingOrder:  []string{"worker.go"},
+		})
+		if res.IsError {
+			t.Fatalf("save_review_notes rev 3 failed: %+v", res.Content)
+		}
+		select {
+		case got := <-h.wf.startNotify:
+			if got.input.Revision != 3 || got.input.Mode != reviewwf.AuditModeDelta || got.input.BaseRevision != 1 {
+				t.Fatalf("unexpected rev 3 delta auto-audit: %+v", got.input)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for rev 3 delta auto-audit against rev 1")
+		}
 	})
 }

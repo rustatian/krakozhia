@@ -1344,6 +1344,43 @@ func (s *Store) GetReviewAudit(ctx context.Context, reviewID, auditID string) (R
 	return detail, nil
 }
 
+// GetLatestAuditedRevisionBefore returns the highest revision strictly below beforeRevision that has an effective audit
+// (awaiting triage or later, or at least one completed reviewer run), or 0 when none exists.
+func (s *Store) GetLatestAuditedRevisionBefore(ctx context.Context, reviewID string, beforeRevision int) (int, error) {
+	cleanReview := strings.TrimSpace(reviewID)
+	if cleanReview == "" {
+		return 0, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
+	}
+	if beforeRevision <= 1 {
+		return 0, nil
+	}
+	var rev int
+	err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(MAX(a.revision), 0)
+		FROM review_audits a
+		WHERE a.review_id = $1
+		  AND a.revision < $2
+		  AND (
+		      a.status IN ($3, $4, $5, $6, $7)
+		      OR EXISTS (
+		          SELECT 1 FROM review_audit_runs r
+		          WHERE r.audit_id = a.id AND r.status = $8
+		      )
+		  )`,
+		cleanReview, beforeRevision,
+		AuditStatusAwaitingTriage,
+		AuditStatusRebuttalRunning,
+		AuditStatusAwaitingHuman,
+		AuditStatusFixesApproved,
+		AuditStatusCompleted,
+		AuditRunStatusCompleted,
+	).Scan(&rev)
+	if err != nil {
+		return 0, err
+	}
+	return rev, nil
+}
+
 // GetLatestReviewAudit fetches the newest audit for a review (and optional revision when > 0), or nil if none exist.
 func (s *Store) GetLatestReviewAudit(ctx context.Context, reviewID string, revision int) (*ReviewAuditDetail, error) {
 	cleanReview := strings.TrimSpace(reviewID)

@@ -431,6 +431,7 @@ message WatchGlobalTutorialEventsResponse {
 
 message GetTutorialContextRequest {
   string tutorial_id = 1;
+  int32 review_revision = 2;
 }
 
 message GetTutorialContextResponse {

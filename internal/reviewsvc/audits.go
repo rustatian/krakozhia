@@ -213,18 +213,18 @@ func (s *Service) triggerAutoAudit(reviewID string, revision int) {
 				Mode:     store.AuditModeFull,
 			}
 		default:
-			prev, err := s.store.GetLatestReviewAudit(runCtx, reviewID, revision-1)
+			baseRev, err := s.store.GetLatestAuditedRevisionBefore(runCtx, reviewID, revision)
 			if err != nil {
-				slog.Warn("lookup prior review audit for auto-delta failed", "review_id", reviewID, "revision", revision, "error", err)
+				slog.Warn("lookup prior audited revision for auto-delta failed", "review_id", reviewID, "revision", revision, "error", err)
 				return
 			}
-			if prev == nil {
+			if baseRev <= 0 {
 				return
 			}
 			req = &api.StartReviewAuditRequest{
 				Revision:     revision,
 				Mode:         store.AuditModeDelta,
-				BaseRevision: revision - 1,
+				BaseRevision: baseRev,
 			}
 		}
 		_, err := s.startAudit(runCtx, reviewID, req, true)

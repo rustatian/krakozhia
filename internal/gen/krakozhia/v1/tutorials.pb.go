@@ -3889,10 +3889,11 @@ func (x *WatchGlobalTutorialEventsResponse) GetEvent() *TutorialEvent {
 }
 
 type GetTutorialContextRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TutorialId    string                 `protobuf:"bytes,1,opt,name=tutorial_id,json=tutorialId,proto3" json:"tutorial_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	TutorialId     string                 `protobuf:"bytes,1,opt,name=tutorial_id,json=tutorialId,proto3" json:"tutorial_id,omitempty"`
+	ReviewRevision int32                  `protobuf:"varint,2,opt,name=review_revision,json=reviewRevision,proto3" json:"review_revision,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *GetTutorialContextRequest) Reset() {
@@ -3930,6 +3931,13 @@ func (x *GetTutorialContextRequest) GetTutorialId() string {
 		return x.TutorialId
 	}
 	return ""
+}
+
+func (x *GetTutorialContextRequest) GetReviewRevision() int32 {
+	if x != nil {
+		return x.ReviewRevision
+	}
+	return 0
 }
 
 type GetTutorialContextResponse struct {
@@ -4374,10 +4382,11 @@ const file_krakozhia_v1_tutorials_proto_rawDesc = "" +
 	"\rafter_comment\x18\x01 \x01(\x03R\fafterComment\x12.\n" +
 	"\x13stale_after_seconds\x18\x02 \x01(\x05R\x11staleAfterSeconds\"V\n" +
 	"!WatchGlobalTutorialEventsResponse\x121\n" +
-	"\x05event\x18\x01 \x01(\v2\x1b.krakozhia.v1.TutorialEventR\x05event\"<\n" +
+	"\x05event\x18\x01 \x01(\v2\x1b.krakozhia.v1.TutorialEventR\x05event\"e\n" +
 	"\x19GetTutorialContextRequest\x12\x1f\n" +
 	"\vtutorial_id\x18\x01 \x01(\tR\n" +
-	"tutorialId\"\xe5\x01\n" +
+	"tutorialId\x12'\n" +
+	"\x0freview_revision\x18\x02 \x01(\x05R\x0ereviewRevision\"\xe5\x01\n" +
 	"\x1aGetTutorialContextResponse\x12Q\n" +
 	"\x13global_instructions\x18\x01 \x01(\v2 .krakozhia.v1.GlobalInstructionsR\x12globalInstructions\x124\n" +
 	"\tlearnings\x18\x02 \x03(\v2\x16.krakozhia.v1.LearningR\tlearnings\x12>\n" +

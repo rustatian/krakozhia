@@ -686,13 +686,16 @@ func (w *tutorialWorker) materializeGenerationWorkspace(
 		return nil, err
 	}
 
+	reviewRevision := 0
 	if tut.ReviewID != nil && strings.TrimSpace(*tut.ReviewID) != "" {
-		if err := w.materializeReviewReference(ctx, ws.refDir, *tut.ReviewID); err != nil {
+		revNum, err := w.materializeReviewReference(ctx, ws.refDir, *tut.ReviewID)
+		if err != nil {
 			_ = ws.Close()
 			return nil, err
 		}
+		reviewRevision = revNum
 	}
-	if err := w.materializeTutorialContext(ctx, ws, tut.ID, tut.Project); err != nil {
+	if err := w.materializeTutorialContext(ctx, ws, tut.ID, tut.Project, reviewRevision); err != nil {
 		_ = ws.Close()
 		return nil, err
 	}
@@ -758,12 +761,16 @@ func (w *tutorialWorker) materializeQAWorkspace(
 		return nil, err
 	}
 
+	reviewRevision := 0
 	if detail.Tutorial.ReviewID != nil && strings.TrimSpace(*detail.Tutorial.ReviewID) != "" {
-		if err := w.materializeReviewReference(ctx, ws.refDir, *detail.Tutorial.ReviewID); err != nil {
+		revNum, err := w.materializeReviewReference(ctx, ws.refDir, *detail.Tutorial.ReviewID)
+		if err != nil {
 			w.logf("worker: optional review context %s unavailable: %v", *detail.Tutorial.ReviewID, err)
+		} else {
+			reviewRevision = revNum
 		}
 	}
-	if err := w.materializeTutorialContext(ctx, ws, detail.Tutorial.ID, detail.Tutorial.Project); err != nil {
+	if err := w.materializeTutorialContext(ctx, ws, detail.Tutorial.ID, detail.Tutorial.Project, reviewRevision); err != nil {
 		_ = ws.Close()
 		return nil, err
 	}
@@ -775,7 +782,7 @@ func isAPISkillNotFound(err error) bool {
 	return ok && apiErr.Code == codes.NotFound
 }
 
-func (w *tutorialWorker) materializeTutorialContext(ctx context.Context, ws *tutorialWorkspace, tutorialID, project string) error {
+func (w *tutorialWorker) materializeTutorialContext(ctx context.Context, ws *tutorialWorkspace, tutorialID, project string, reviewRevision int) error {
 	baseRoot := cmp.Or(strings.TrimSpace(w.cfg.WorkRoot), filepath.Join(os.TempDir(), "krakozhia-tutorial-work"))
 	var (
 		bundle      api.TutorialContextResponse
@@ -784,7 +791,7 @@ func (w *tutorialWorker) materializeTutorialContext(ctx context.Context, ws *tut
 		err         error
 	)
 	for attempt := range 2 {
-		bundle, err = w.client.GetTutorialContext(ctx, tutorialID)
+		bundle, err = w.client.GetTutorialContext(ctx, tutorialID, reviewRevision)
 		if err != nil {
 			return fmt.Errorf("get tutorial context %s: %w", tutorialID, err)
 		}
@@ -843,12 +850,15 @@ func (w *tutorialWorker) materializeTutorialContext(ctx context.Context, ws *tut
 	return nil
 }
 
-func (w *tutorialWorker) materializeReviewReference(ctx context.Context, refDir, reviewID string) error {
+func (w *tutorialWorker) materializeReviewReference(ctx context.Context, refDir, reviewID string) (int, error) {
 	rev, err := w.client.GetReviewDetail(ctx, reviewID, 0)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return gitdiff.WriteReviewSnapshotDir(filepath.Join(refDir, "review"), &rev.ReviewDetail, 0o600, true)
+	if err := gitdiff.WriteReviewSnapshotDir(filepath.Join(refDir, "review"), &rev.ReviewDetail, 0o600, true); err != nil {
+		return 0, err
+	}
+	return rev.Revision.Revision, nil
 }
 
 func (w *tutorialWorker) lookupRepoMap(project string) string {

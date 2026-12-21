@@ -355,7 +355,10 @@ func (s *tutorialServer) WatchGlobalTutorialEvents(req *pb.WatchGlobalTutorialEv
 }
 
 func (s *tutorialServer) GetTutorialContext(ctx context.Context, req *pb.GetTutorialContextRequest) (*pb.GetTutorialContextResponse, error) {
-	res, err := s.srv.Tutorials().GetTutorialContext(ctx, req.GetTutorialId())
+	if req.GetReviewRevision() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "review_revision must be non-negative")
+	}
+	res, err := s.srv.Tutorials().GetTutorialContext(ctx, req.GetTutorialId(), int(req.GetReviewRevision()))
 	if err != nil {
 		return nil, toGRPCError(err)
 	}

@@ -1791,6 +1791,36 @@ func (s *Store) GetReviewPageData(ctx context.Context, id string, revision int) 
 	}, nil
 }
 
+// GetReviewFilesMetaForContext loads metadata-only file rows for revision (or the latest ready revision, falling back to current_revision, when revision <= 0).
+func (s *Store) GetReviewFilesMetaForContext(ctx context.Context, reviewID string, revision int) ([]ReviewFileMeta, error) {
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" {
+		return nil, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
+	}
+	if revision < 0 {
+		return nil, fmt.Errorf("%w: revision must be non-negative", ErrInvalidInput)
+	}
+	var targetRev int
+	err := s.pool.QueryRow(ctx, `
+		SELECT COALESCE(
+			NULLIF($2, 0),
+			(SELECT MAX(rr.revision) FROM review_revisions rr WHERE rr.review_id = r.id AND rr.status = $3),
+			r.current_revision
+		)
+		FROM reviews r
+		WHERE r.id = $1`, cleanID, revision, RevisionStatusReady).Scan(&targetRev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if targetRev <= 0 {
+		return []ReviewFileMeta{}, nil
+	}
+	return s.GetReviewFilesMeta(ctx, cleanID, targetRev)
+}
+
 // GetReviewFilesMeta fetches metadata-only file rows for one review revision.
 func (s *Store) GetReviewFilesMeta(ctx context.Context, reviewID string, revision int) ([]ReviewFileMeta, error) {
 	cleanID := strings.TrimSpace(reviewID)

@@ -664,11 +664,14 @@ func toMCPGetTutorialResponse(tutorialURL string, detail *store.TutorialDetail) 
 }
 
 // GetTutorialContext returns global instructions, scoped learnings, and tutorial-worker skills for one tutorial.
-func (s *Service) GetTutorialContext(ctx context.Context, tutorialID string) (api.TutorialContextResponse, error) {
+func (s *Service) GetTutorialContext(ctx context.Context, tutorialID string, reviewRevision int) (api.TutorialContextResponse, error) {
 	if s.store == nil {
 		return api.TutorialContextResponse{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
-	page, err := s.store.GetTutorialPageData(ctx, tutorialID)
+	if reviewRevision < 0 {
+		return api.TutorialContextResponse{}, httpx.BadRequestError{Msg: "review_revision must be non-negative"}
+	}
+	target, err := s.store.GetTutorialContextTarget(ctx, tutorialID)
 	if err != nil {
 		return api.TutorialContextResponse{}, err
 	}
@@ -688,26 +691,32 @@ func (s *Service) GetTutorialContext(ctx context.Context, tutorialID string) (ap
 		langs        []string
 		linkedReview bool
 	)
-	if page.Tutorial.ReviewID != nil && strings.TrimSpace(*page.Tutorial.ReviewID) != "" {
-		rev, revErr := s.store.GetReview(ctx, strings.TrimSpace(*page.Tutorial.ReviewID), 0)
+	if target.ReviewID != nil && strings.TrimSpace(*target.ReviewID) != "" {
+		filesMeta, revErr := s.store.GetReviewFilesMetaForContext(ctx, strings.TrimSpace(*target.ReviewID), reviewRevision)
 		if revErr == nil {
 			linkedReview = true
-			filePaths = store.CollectReviewFilePaths(rev.Files)
-			langs = store.CollectReviewLanguages(rev.Files)
+			filePaths = store.CollectReviewFileMetaPaths(filesMeta)
+			langs = store.CollectReviewFileMetaLanguages(filesMeta)
 		} else if !errors.Is(revErr, store.ErrNotFound) {
 			return api.TutorialContextResponse{}, revErr
 		}
 	}
-	if rawLang := strings.TrimSpace(page.Tutorial.Language); rawLang != "" {
-		if norm, normErr := store.NormalizeLearningLanguage(rawLang); normErr == nil && !slices.Contains(langs, norm) {
-			langs = append(langs, norm)
-			slices.Sort(langs)
+	if rawLang := strings.TrimSpace(target.Language); rawLang != "" {
+		tokens := strings.FieldsFunc(rawLang, func(r rune) bool {
+			return r == ',' || r == ';' || r == '/' || unicode.IsSpace(r)
+		})
+		for _, tok := range tokens {
+			if norm, normErr := store.NormalizeLearningLanguage(tok); normErr == nil {
+				langs = append(langs, norm)
+			}
 		}
 	}
+	slices.Sort(langs)
+	langs = slices.Compact(langs)
 
 	learningFilter := store.LearningFilter{
 		Status:         store.LearningStatusActive,
-		Project:        page.Tutorial.Project,
+		Project:        target.Project,
 		IncludeGeneral: true,
 		Limit:          200,
 	}
@@ -726,7 +735,7 @@ func (s *Service) GetTutorialContext(ctx context.Context, tutorialID string) (ap
 	}
 
 	skillFilter := store.ReviewSkillFilter{
-		Project:        page.Tutorial.Project,
+		Project:        target.Project,
 		IncludeGeneral: true,
 		FilePaths:      filePaths,
 		Lens:           "tutorial-worker",
