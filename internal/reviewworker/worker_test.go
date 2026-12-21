@@ -2545,6 +2545,9 @@ func TestActivityHeartbeaterSkipsPerEventHeartbeatDuringDrain(t *testing.T) {
 }
 
 func TestPromptRecordingFailureBlocksCLIAndRetries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fixture")
+	}
 	t.Parallel()
 
 	t.Run("pass1_prompt_snapshot_failure_blocks_cli_and_retries", func(t *testing.T) {
