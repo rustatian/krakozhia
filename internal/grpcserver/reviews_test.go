@@ -653,8 +653,8 @@ func TestReviewServiceIntegration(t *testing.T) {
 			NodeKind:        store.AuditNodeKindReviewer,
 			Label:           "Agy General",
 			Status:          store.AuditRunStatusQueued,
-			Model:           reviewwf.ModelGeminiHeliumHigh,
-			ReasoningEffort: reviewwf.EffortHigh,
+			Model:           reviewwf.ModelGeminiHeliumXHigh,
+			ReasoningEffort: reviewwf.EffortXHigh,
 		},
 	}, nil, nil); err != nil {
 		t.Fatalf("UpsertReviewAuditGraphState: %v", err)

@@ -683,6 +683,13 @@ mod tests {
                 expected: Some("neon-high"),
             },
             Case {
+                name: "gemini helium xhigh strips prefix without duplicating effort",
+                node_kind: "specialist",
+                model: "gemini-helium-xhigh",
+                effort: "xhigh",
+                expected: Some("helium-xhigh"),
+            },
+            Case {
                 name: "gemini helium medium strips prefix",
                 node_kind: "specialist",
                 model: "gemini-helium-medium",

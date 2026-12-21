@@ -3039,7 +3039,7 @@ func TestPlanAuditAndSynthesizeAuditActivities(t *testing.T) {
 	}
 	tmpDir := t.TempDir()
 	argsLog := filepath.Join(tmpDir, "args.log")
-	planJSON := `{"type":"result","session_id":"plan-s1","response":"{\"summary\":\"ok\",\"selected\":[{\"lens\":\"correctness-security\",\"node_key\":\"agy:correctness-security\",\"model\":\"gemini-helium-high\",\"focus_bullets\":[\"check auth\"],\"target_bundles\":[\"B1\"],\"assigned_skills\":[]}],\"skipped\":[{\"lens\":\"infra-ops\",\"node_key\":\"agy:infra-ops\",\"reason\":\"no infra\"}]}"}`
+	planJSON := `{"type":"result","session_id":"plan-s1","response":"{\"summary\":\"ok\",\"selected\":[{\"lens\":\"correctness-security\",\"node_key\":\"agy:correctness-security\",\"focus_bullets\":[\"check auth\"],\"target_bundles\":[\"B1\"],\"assigned_skills\":[]}],\"skipped\":[{\"lens\":\"infra-ops\",\"node_key\":\"agy:infra-ops\",\"reason\":\"no infra\"}]}"}`
 	synthJSON := `{"type":"result","session_id":"synth-s1","response":"{\"summary_md\":\"Merged 1\",\"clusters\":[{\"canonical_finding_id\":1,\"duplicate_ids\":[2],\"found_by_nodes\":[\"codex:full\",\"agy:correctness-security\"]}],\"dismissals\":[{\"finding_id\":3,\"reason\":\"missing\"}]}"}`
 
 	bin := filepath.Join(tmpDir, "fake-agy")

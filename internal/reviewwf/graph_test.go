@@ -44,24 +44,24 @@ func TestValidateAuditPlanAndDeterministicFallback(t *testing.T) {
 		Selected: []PlannedLens{
 			{
 				Lens:           LensCorrectnessSecurity,
-				Model:          "gpt-6.3-astra", // disallowed for specialist -> reset to default helium-high
+				Model:          "gpt-6.3-astra", // overridden to fixed specialist model helium-xhigh
 				FocusBullets:   []string{"Check SQL injection", "Check PSS", "b3", "b4", "b5", "b6", "b7"},
 				TargetBundles:  []string{"b1", "B99", "B1"},
 				AssignedSkills: []string{"code-security", "use-modern-go", "nonexistent"},
 			},
 			{
 				Lens:           "invented-lens",
-				Model:          ModelGeminiHeliumMedium,
+				Model:          ModelGeminiHeliumXHigh,
 				TargetBundles:  []string{"B1"},
 				AssignedSkills: []string{"code-security"},
 			},
 			{
 				Lens:  LensCorrectnessSecurity, // duplicate
-				Model: ModelGeminiHeliumMedium,
+				Model: ModelGeminiHeliumXHigh,
 			},
 			{
 				Lens:           LensInfraOps,
-				Model:          ModelGeminiHeliumHigh,
+				Model:          ModelGeminiHeliumMedium,
 				TargetBundles:  []string{"B2"},
 				AssignedSkills: []string{"kubernetes-skill"},
 			},
@@ -79,8 +79,12 @@ func TestValidateAuditPlanAndDeterministicFallback(t *testing.T) {
 		t.Fatalf("expected 2 selected lenses, got %+v", got.Selected)
 	}
 	sec := got.Selected[0]
-	if sec.Model != ModelGeminiHeliumHigh || sec.ReasoningEffort != EffortHigh {
+	if sec.Model != ModelGeminiHeliumXHigh || sec.ReasoningEffort != EffortXHigh {
 		t.Fatalf("unexpected sanitized model/effort: %+v", sec)
+	}
+	infra := got.Selected[1]
+	if infra.Model != ModelGeminiHeliumXHigh || infra.ReasoningEffort != EffortXHigh {
+		t.Fatalf("unexpected infra model/effort: %+v", infra)
 	}
 	if len(sec.FocusBullets) != MaxFocusBulletsPerLens {
 		t.Fatalf("expected %d focus bullets, got %d", MaxFocusBulletsPerLens, len(sec.FocusBullets))
@@ -180,8 +184,8 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 			SessionID: "planner-sess-1",
 			Plan: AuditPlan{
 				Selected: []PlannedLens{
-					{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumHigh, TargetBundles: []string{"B1"}},
-					{Lens: LensStandardsSimplification, Model: ModelGeminiHeliumMedium, TargetBundles: []string{"B1"}},
+					{Lens: LensCorrectnessSecurity, TargetBundles: []string{"B1"}},
+					{Lens: LensStandardsSimplification, TargetBundles: []string{"B1"}},
 				},
 			},
 		}, nil
@@ -550,7 +554,7 @@ func TestReviewAuditWorkflowSpecialistAndSynthesizerRetry(t *testing.T) {
 		return PlanAuditTaskResult{
 			SessionID: "planner-1",
 			Plan: AuditPlan{
-				Selected: []PlannedLens{{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumHigh}},
+				Selected: []PlannedLens{{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumXHigh}},
 			},
 		}, nil
 	}, activity.RegisterOptions{Name: ActivityPlanAudit})
@@ -627,7 +631,7 @@ func TestReviewAuditWorkflowSpecialistAndSynthesizerRetry(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if secAttempts != 2 || synthAttempts != 3 || !slices.Equal(retryModels, []string{ModelGeminiHeliumHigh, ModelGeminiHeliumHigh}) {
+	if secAttempts != 2 || synthAttempts != 3 || !slices.Equal(retryModels, []string{ModelGeminiHeliumXHigh, ModelGeminiHeliumXHigh}) {
 		t.Fatalf("secAttempts=%d synthAttempts=%d retryModels=%v", secAttempts, synthAttempts, retryModels)
 	}
 }
@@ -727,8 +731,8 @@ func TestConcurrentNodeRetriesSerializeSynthesis(t *testing.T) {
 		return PlanAuditTaskResult{
 			Plan: AuditPlan{
 				Selected: []PlannedLens{
-					{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumHigh},
-					{Lens: LensStandardsSimplification, Model: ModelGeminiHeliumMedium},
+					{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumXHigh},
+					{Lens: LensStandardsSimplification, Model: ModelGeminiHeliumXHigh},
 				},
 			},
 		}, nil
@@ -917,7 +921,7 @@ func TestReviewAuditWorkflowReplayStandardGraphSkippedSynthesizer(t *testing.T) 
 	planRes := PlanAuditTaskResult{
 		SessionID: "planner-1",
 		Plan: AuditPlan{
-			Selected: []PlannedLens{{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumHigh}},
+			Selected: []PlannedLens{{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumXHigh}},
 		},
 	}
 

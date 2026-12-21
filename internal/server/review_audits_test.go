@@ -1254,7 +1254,7 @@ func TestServerReviewAuditGraphEndToEnd(t *testing.T) {
 	plan := reviewwf.AuditPlan{
 		Summary: "Review store and server changes",
 		Selected: []reviewwf.PlannedLens{
-			{Lens: reviewwf.LensCorrectnessSecurity, NodeKey: "agy:correctness-security", Model: reviewwf.ModelGeminiHeliumHigh, ReasoningEffort: reviewwf.EffortHigh, TargetBundles: []string{"B1"}, AssignedSkills: []string{"skill-alpha"}},
+			{Lens: reviewwf.LensCorrectnessSecurity, NodeKey: "agy:correctness-security", Model: reviewwf.ModelGeminiHeliumXHigh, ReasoningEffort: reviewwf.EffortXHigh, TargetBundles: []string{"B1"}, AssignedSkills: []string{"skill-alpha"}},
 		},
 		Skipped: []reviewwf.SkippedLens{
 			{Lens: reviewwf.LensInfraOps, NodeKey: "agy:infra-ops", Reason: "no infra files"},

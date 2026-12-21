@@ -303,8 +303,8 @@ func (s *Service) PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateIn
 					NodeKind:        store.AuditNodeKindReviewer,
 					Label:           "Agy General",
 					Status:          store.AuditRunStatusQueued,
-					Model:           reviewwf.ModelGeminiHeliumHigh,
-					ReasoningEffort: reviewwf.EffortHigh,
+					Model:           reviewwf.ModelGeminiHeliumXHigh,
+					ReasoningEffort: reviewwf.EffortXHigh,
 				},
 			)
 		} else {
@@ -351,8 +351,8 @@ func (s *Service) ApplyAuditPlan(ctx context.Context, in reviewwf.ApplyAuditPlan
 				NodeKind:        store.AuditNodeKindReviewer,
 				Label:           "Agy General",
 				Status:          store.AuditRunStatusQueued,
-				Model:           reviewwf.ModelGeminiHeliumHigh,
-				ReasoningEffort: reviewwf.EffortHigh,
+				Model:           reviewwf.ModelGeminiHeliumXHigh,
+				ReasoningEffort: reviewwf.EffortXHigh,
 			})
 		} else {
 			seeds = append(seeds, store.AuditGraphRunSeed{
