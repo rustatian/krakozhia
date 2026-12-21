@@ -538,6 +538,7 @@ func reviewRevisionToProto(rev *store.ReviewRevision) *pb.ReviewRevision {
 	return &pb.ReviewRevision{
 		ReviewId:             rev.ReviewID,
 		Revision:             clampInt32(rev.Revision),
+		BaseSha:              rev.BaseSHA,
 		HeadSha:              rev.HeadSHA,
 		SummaryMd:            rev.SummaryMD,
 		StepSummaryMd:        rev.StepSummaryMD,

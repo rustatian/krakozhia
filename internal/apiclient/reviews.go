@@ -80,6 +80,7 @@ func (c *Client) AddReviewRevision(ctx context.Context, reviewID string, req *ap
 		ReviewId:       cleanID,
 		RepoFullName:   req.RepoFullName,
 		Title:          req.Title,
+		BaseSha:        req.BaseSHA,
 		HeadSha:        req.HeadSHA,
 		DesignDocId:    req.DesignDocID,
 		SnapshotOrigin: origin,

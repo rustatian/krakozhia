@@ -1764,6 +1764,53 @@ func TestReviewFileHelpers(t *testing.T) {
 	}
 }
 
+func TestStoreReviewRevisionBaseSHA(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	baseA := strings.Repeat("a", 40)
+	baseB := strings.Repeat("b", 40)
+	baseC := strings.Repeat("c", 40)
+	file := []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, Language: "go", AfterContent: "package p\n"}}
+
+	created, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia", Title: "base sha test", Branch: "feat/base", BaseRef: "main",
+		BaseSHA: baseA, HeadSHA: strings.Repeat("1", 40), Files: file,
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: created.ID, BaseSHA: baseB, HeadSHA: strings.Repeat("2", 40), Files: file,
+	}); err != nil {
+		t.Fatalf("AddReviewRevision rev2: %v", err)
+	}
+	if _, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: created.ID, HeadSHA: strings.Repeat("3", 40), Files: file,
+	}); err != nil {
+		t.Fatalf("AddReviewRevision rev3 empty base: %v", err)
+	}
+	if _, err := s.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
+		ReviewID: created.ID, BaseSHA: baseC, HeadSHA: strings.Repeat("4", 40), Files: file,
+	}); err != nil {
+		t.Fatalf("SyncReviewRevision rev4: %v", err)
+	}
+
+	want := map[int]string{1: baseA, 2: baseB, 3: "", 4: baseC}
+	for rev, wantBase := range want {
+		d, err := s.GetReview(ctx, created.ID, rev)
+		if err != nil {
+			t.Fatalf("GetReview rev %d: %v", rev, err)
+		}
+		if d.Revision.BaseSHA != wantBase {
+			t.Fatalf("rev %d Revision.BaseSHA = %q, want %q", rev, d.Revision.BaseSHA, wantBase)
+		}
+		if d.Review.BaseSHA != baseC {
+			t.Fatalf("rev %d Review.BaseSHA = %q, want latest %q", rev, d.Review.BaseSHA, baseC)
+		}
+	}
+}
+
 func TestStoreSyncReviewRevision(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
@@ -1910,6 +1957,9 @@ func TestStoreSyncReviewRevision(t *testing.T) {
 	}
 	if rev1Detail.Revision.GuidanceFromRevision != 0 {
 		t.Fatalf("rev1 GuidanceFromRevision = %d, want 0", rev1Detail.Revision.GuidanceFromRevision)
+	}
+	if rev1Detail.Revision.BaseSHA != "1111111111111111111111111111111111111111" || detail.Revision.BaseSHA != "1111111111111111111111111111111111111111" {
+		t.Fatalf("revision base_sha mismatch: rev1=%q rev2=%q", rev1Detail.Revision.BaseSHA, detail.Revision.BaseSHA)
 	}
 	if len(detail.WhyNotes) != 1 || detail.WhyNotes[0].FilePath != "keep.go" {
 		t.Fatalf("expected only unchanged file WHY note carried forward, got %+v", detail.WhyNotes)

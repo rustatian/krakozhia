@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"maps"
 	"os"
 	"path"
@@ -27,7 +28,9 @@ import (
 )
 
 const (
-	maxSkillDescriptionChars  = 240
+	maxSkillDescriptionChars = 240
+	// MaxAlwaysOnContextBytes warns when always-on AGENTS.md text approaches Codex's 32 KiB silent truncation limit.
+	MaxAlwaysOnContextBytes   = 32 << 10
 	skillCacheCompleteMarker  = ".complete"
 	skillCacheDirName         = "_skills_cache"
 	skillCacheLeasePrefix     = ".inuse-"
@@ -111,7 +114,7 @@ func discoverHostSkills(roots []hostSkillRoot) ([]string, []hostSkillEntry) {
 		}
 		for _, de := range dirEntries {
 			entryName := de.Name()
-			if strings.HasPrefix(entryName, ".") {
+			if strings.HasPrefix(entryName, ".") || strings.EqualFold(entryName, "krakozhia") {
 				continue
 			}
 			entryDir := filepath.Join(absDir, entryName)
@@ -125,11 +128,12 @@ func discoverHostSkills(roots []hostSkillRoot) ([]string, []hostSkillEntry) {
 				continue
 			}
 
-			name, desc := readSkillFrontmatter(skillFile, entryName)
-			key := strings.ToLower(strings.TrimSpace(name))
-			if key == "" || key == "krakozhia" {
+			name, desc, validErr := validateHostSkillFrontmatter(skillFile, entryName)
+			if validErr != nil {
+				slog.Warn("skipping invalid host skill", "dir", entryDir, "name", entryName, "error", validErr)
 				continue
 			}
+			key := name
 			if existing, exists := byName[key]; exists {
 				if root.FromUserAgents && !existing.FromUserAgents {
 					existingReal, errA := filepath.EvalSymlinks(existing.SkillDir)
@@ -169,22 +173,22 @@ func discoverHostSkills(roots []hostSkillRoot) ([]string, []hostSkillEntry) {
 	return skillDirs, entries
 }
 
-func readSkillFrontmatter(skillPath, fallbackName string) (name, description string) {
+func validateHostSkillFrontmatter(skillPath, dirName string) (name, description string, err error) {
 	f, err := os.Open(skillPath)
 	if err != nil {
-		return fallbackName, ""
+		return "", "", err
 	}
 	defer func() { _ = f.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(f, store.MaxSkillFrontmatterBytes+64))
 	if err != nil {
-		return fallbackName, ""
+		return "", "", err
 	}
-	fm, err := store.ParseSkillFrontmatter(raw)
+	fm, err := store.ValidateSkillFrontmatter(dirName, raw)
 	if err != nil {
-		return fallbackName, ""
+		return "", "", err
 	}
-	return cmp.Or(fm.Name, fallbackName), truncateDescription(fm.Description)
+	return fm.Name, truncateDescription(fm.Description), nil
 }
 
 func truncateDescription(desc string) string {
@@ -728,6 +732,9 @@ func materializeInstructionsAndSkills(
 ) error {
 	if globalInstructions != "" {
 		content := []byte(globalInstructions + "\n")
+		if len(content) > MaxAlwaysOnContextBytes {
+			slog.Warn("global AGENTS.md exceeds always-on context budget", "bytes", len(content), "limit_bytes", MaxAlwaysOnContextBytes)
+		}
 		if err := safefs.WriteUnderRoot(stableReviewDir, "AGENTS.md", content, 0o400); err != nil {
 			return err
 		}

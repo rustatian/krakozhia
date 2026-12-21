@@ -418,6 +418,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 
 	rev2, err := env.reviews.AddReviewRevision(ctx, &pb.AddReviewRevisionRequest{
 		ReviewId:       reviewID,
+		BaseSha:        "base-sha-2",
 		HeadSha:        "head-sha-2",
 		SnapshotOrigin: pb.SnapshotOrigin_SNAPSHOT_ORIGIN_COMMIT,
 		Files: []*pb.ReviewFileInput{
@@ -501,7 +502,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 		ReviewId:     reviewID,
 		Revision:     2,
 		BaseRevision: 1,
-	}); err != nil || auditCtx.GetReviewDetail() == nil || auditCtx.GetBaseDetail() == nil || auditCtx.GetDesignDoc() == nil {
+	}); err != nil || auditCtx.GetReviewDetail() == nil || auditCtx.GetBaseDetail() == nil || auditCtx.GetDesignDoc() == nil || auditCtx.GetReviewDetail().GetRevision().GetBaseSha() != "base-sha-2" {
 		t.Fatalf("GetReviewAuditContext = (%+v, %v)", auditCtx, err)
 	}
 
@@ -1097,6 +1098,71 @@ func TestReviewSkillsGRPCAuthAndRoundTrip(t *testing.T) {
 		delAgain, err := env.reviews.DeleteReviewSkill(ctx, &pb.DeleteReviewSkillRequest{Name: "go-audit"})
 		if err != nil || delAgain.GetDeleted() {
 			t.Fatalf("DeleteReviewSkill(missing) = (%+v, %v), want deleted=false", delAgain, err)
+		}
+	})
+}
+
+func TestGetReviewAuditContextResolvesRepoFromProjectRepos(t *testing.T) {
+	t.Parallel()
+
+	t.Run("falls_back_to_project_repos", func(t *testing.T) {
+		t.Parallel()
+		st := openGRPCTestStore(t)
+		env := newGRPCTestEnv(t, server.Config{Store: st}, testGRPCToken)
+		ctx := authedCtx(t.Context(), testGRPCToken)
+
+		if err := st.UpsertProjectRepo(ctx, "demo-proj", "acme/demo-proj"); err != nil {
+			t.Fatalf("UpsertProjectRepo: %v", err)
+		}
+		created, err := env.reviews.CreateReview(ctx, &pb.CreateReviewRequest{
+			Project: "demo-proj",
+			Title:   "Fallback repo test",
+			Branch:  "feat/repo",
+			BaseRef: "main",
+			Files: []*pb.ReviewFileInput{
+				{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "go", AfterContent: "package main\n"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateReview: %v", err)
+		}
+		auditCtx, err := env.reviews.GetReviewAuditContext(ctx, &pb.GetReviewAuditContextRequest{ReviewId: created.GetReviewId()})
+		if err != nil {
+			t.Fatalf("GetReviewAuditContext: %v", err)
+		}
+		if got := auditCtx.GetReviewDetail().GetReview().GetRepoFullName(); got != "acme/demo-proj" {
+			t.Fatalf("RepoFullName = %q, want acme/demo-proj", got)
+		}
+	})
+
+	t.Run("explicit_repo_takes_precedence", func(t *testing.T) {
+		t.Parallel()
+		st := openGRPCTestStore(t)
+		env := newGRPCTestEnv(t, server.Config{Store: st}, testGRPCToken)
+		ctx := authedCtx(t.Context(), testGRPCToken)
+
+		if err := st.UpsertProjectRepo(ctx, "demo-proj", "acme/default-repo"); err != nil {
+			t.Fatalf("UpsertProjectRepo: %v", err)
+		}
+		created, err := env.reviews.CreateReview(ctx, &pb.CreateReviewRequest{
+			Project:      "demo-proj",
+			RepoFullName: "acme/explicit-repo",
+			Title:        "Explicit repo test",
+			Branch:       "feat/repo",
+			BaseRef:      "main",
+			Files: []*pb.ReviewFileInput{
+				{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "go", AfterContent: "package main\n"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateReview: %v", err)
+		}
+		auditCtx, err := env.reviews.GetReviewAuditContext(ctx, &pb.GetReviewAuditContextRequest{ReviewId: created.GetReviewId()})
+		if err != nil {
+			t.Fatalf("GetReviewAuditContext: %v", err)
+		}
+		if got := auditCtx.GetReviewDetail().GetReview().GetRepoFullName(); got != "acme/explicit-repo" {
+			t.Fatalf("RepoFullName = %q, want acme/explicit-repo", got)
 		}
 	})
 }

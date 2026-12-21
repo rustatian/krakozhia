@@ -522,6 +522,7 @@ type ReviewRevision struct {
 	Status               RevisionStatus         `protobuf:"varint,12,opt,name=status,proto3,enum=krakozhia.v1.RevisionStatus" json:"status,omitempty"`
 	SourceAgent          string                 `protobuf:"bytes,13,opt,name=source_agent,json=sourceAgent,proto3" json:"source_agent,omitempty"`
 	CreatedAt            *timestamppb.Timestamp `protobuf:"bytes,14,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	BaseSha              string                 `protobuf:"bytes,15,opt,name=base_sha,json=baseSha,proto3" json:"base_sha,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -652,6 +653,13 @@ func (x *ReviewRevision) GetCreatedAt() *timestamppb.Timestamp {
 		return x.CreatedAt
 	}
 	return nil
+}
+
+func (x *ReviewRevision) GetBaseSha() string {
+	if x != nil {
+		return x.BaseSha
+	}
+	return ""
 }
 
 type ReviewFile struct {
@@ -2368,6 +2376,7 @@ type AddReviewRevisionRequest struct {
 	SnapshotOrigin SnapshotOrigin         `protobuf:"varint,6,opt,name=snapshot_origin,json=snapshotOrigin,proto3,enum=krakozhia.v1.SnapshotOrigin" json:"snapshot_origin,omitempty"`
 	SourceAgent    string                 `protobuf:"bytes,7,opt,name=source_agent,json=sourceAgent,proto3" json:"source_agent,omitempty"`
 	Files          []*ReviewFileInput     `protobuf:"bytes,8,rep,name=files,proto3" json:"files,omitempty"`
+	BaseSha        string                 `protobuf:"bytes,9,opt,name=base_sha,json=baseSha,proto3" json:"base_sha,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2456,6 +2465,13 @@ func (x *AddReviewRevisionRequest) GetFiles() []*ReviewFileInput {
 		return x.Files
 	}
 	return nil
+}
+
+func (x *AddReviewRevisionRequest) GetBaseSha() string {
+	if x != nil {
+		return x.BaseSha
+	}
+	return ""
 }
 
 type AddReviewRevisionResponse struct {
@@ -7231,7 +7247,7 @@ const file_krakozhia_v1_reviews_proto_rawDesc = "" +
 	"\acommand\x18\x01 \x01(\tR\acommand\x12\x14\n" +
 	"\x05scope\x18\x02 \x01(\tR\x05scope\x12\x16\n" +
 	"\x06passed\x18\x03 \x01(\bR\x06passed\x12\x18\n" +
-	"\asummary\x18\x04 \x01(\tR\asummary\"\xf6\x04\n" +
+	"\asummary\x18\x04 \x01(\tR\asummary\"\x91\x05\n" +
 	"\x0eReviewRevision\x12\x1b\n" +
 	"\treview_id\x18\x01 \x01(\tR\breviewId\x12\x1a\n" +
 	"\brevision\x18\x02 \x01(\x05R\brevision\x12\x19\n" +
@@ -7249,7 +7265,8 @@ const file_krakozhia_v1_reviews_proto_rawDesc = "" +
 	"\x06status\x18\f \x01(\x0e2\x1c.krakozhia.v1.RevisionStatusR\x06status\x12!\n" +
 	"\fsource_agent\x18\r \x01(\tR\vsourceAgent\x129\n" +
 	"\n" +
-	"created_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"\x8f\x04\n" +
+	"created_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12\x19\n" +
+	"\bbase_sha\x18\x0f \x01(\tR\abaseSha\"\x8f\x04\n" +
 	"\n" +
 	"ReviewFile\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x1b\n" +
@@ -7465,7 +7482,7 @@ const file_krakozhia_v1_reviews_proto_rawDesc = "" +
 	"\brevision\x18\x03 \x01(\x05R\brevision\x122\n" +
 	"\x06status\x18\x04 \x01(\x0e2\x1a.krakozhia.v1.ReviewStatusR\x06status\x12\x10\n" +
 	"\x03url\x18\x05 \x01(\tR\x03url\x126\n" +
-	"\x05files\x18\x06 \x03(\v2 .krakozhia.v1.ReviewFileManifestR\x05files\"\xd1\x02\n" +
+	"\x05files\x18\x06 \x03(\v2 .krakozhia.v1.ReviewFileManifestR\x05files\"\xec\x02\n" +
 	"\x18AddReviewRevisionRequest\x12\x1b\n" +
 	"\treview_id\x18\x01 \x01(\tR\breviewId\x12$\n" +
 	"\x0erepo_full_name\x18\x02 \x01(\tR\frepoFullName\x12\x14\n" +
@@ -7474,7 +7491,8 @@ const file_krakozhia_v1_reviews_proto_rawDesc = "" +
 	"\rdesign_doc_id\x18\x05 \x01(\tR\vdesignDocId\x12E\n" +
 	"\x0fsnapshot_origin\x18\x06 \x01(\x0e2\x1c.krakozhia.v1.SnapshotOriginR\x0esnapshotOrigin\x12!\n" +
 	"\fsource_agent\x18\a \x01(\tR\vsourceAgent\x123\n" +
-	"\x05files\x18\b \x03(\v2\x1d.krakozhia.v1.ReviewFileInputR\x05files\"\xec\x01\n" +
+	"\x05files\x18\b \x03(\v2\x1d.krakozhia.v1.ReviewFileInputR\x05files\x12\x19\n" +
+	"\bbase_sha\x18\t \x01(\tR\abaseSha\"\xec\x01\n" +
 	"\x19AddReviewRevisionResponse\x12\x1b\n" +
 	"\treview_id\x18\x01 \x01(\tR\breviewId\x12\x18\n" +
 	"\aproject\x18\x02 \x01(\tR\aproject\x12\x1a\n" +

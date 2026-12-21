@@ -1,0 +1,58 @@
+FROM docker.io/library/golang:1.27-bookworm AS go-build
+ARG GO_MODERN_GUIDELINES_VERSION=v0.1.1
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/krakozhia . \
+ && mkdir -p /out/go-modern-guidelines \
+ && GOFLAGS= GOWORK=off CGO_ENABLED=0 GOBIN=/out/go-modern-guidelines go install "github.com/JetBrains/go-modern-guidelines@${GO_MODERN_GUIDELINES_VERSION}" \
+ && /out/go-modern-guidelines/go-modern-guidelines --version
+
+FROM docker.io/library/debian:bookworm-slim AS cli-fetch
+ARG AGY_VERSION=1.6.1-5833254750781440
+ARG AGY_SHA256=773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_VERSION}/linux-x64/cli_linux_x64.tar.gz" -o /tmp/agy.tar.gz \
+ && echo "${AGY_SHA256}  /tmp/agy.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/agy.tar.gz -C /tmp antigravity \
+ && mkdir -p /out \
+ && install -m 0755 /tmp/antigravity /out/agy \
+ && rm -f /tmp/agy.tar.gz /tmp/antigravity
+
+FROM docker.io/library/debian:bookworm-slim
+ARG GO_MODERN_GUIDELINES_VERSION=v0.1.1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git ripgrep tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 65532 worker \
+ && useradd --uid 65532 --gid 65532 --home-dir /home/worker --create-home --shell /bin/sh worker \
+ && mkdir -p /work /home/worker/.gemini /home/worker/.agents/skills "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}" \
+ && chown -R 65532:65532 /work /home/worker
+
+COPY --from=go-build /out/krakozhia /usr/local/bin/krakozhia
+COPY --from=go-build /out/go-modern-guidelines/go-modern-guidelines /usr/local/bin/go-modern-guidelines
+RUN ln -s /usr/local/bin/go-modern-guidelines "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines"
+COPY --from=cli-fetch /out/agy /usr/local/bin/agy
+
+ENV HOME=/home/worker \
+    TMPDIR=/tmp \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true
+
+USER 65532:65532
+WORKDIR /work
+
+RUN krakozhia help >/dev/null \
+ && agy --version \
+ && go-modern-guidelines --version \
+ && test -x "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines" \
+ && "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines" --version \
+ && git --version \
+ && rg --version
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/krakozhia"]
+CMD ["review", "worker", "--workflow-worker=false", "--reviewers", "agy", "--work-root", "/work"]

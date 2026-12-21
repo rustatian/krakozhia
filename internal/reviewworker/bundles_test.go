@@ -176,6 +176,7 @@ func TestMaterializeReviewAuditWorkspaceBundles(t *testing.T) {
 		t.TempDir(),
 		nil,
 		nil,
+		repoFetchConfig{},
 		"rev_bundles",
 		1,
 		store.AuditModeFull,
@@ -205,7 +206,7 @@ func TestMaterializeReviewAuditWorkspaceBundles(t *testing.T) {
 		t.Fatalf("BUNDLES.md missing from injectedContext: %+v", ws.injectedContext)
 	}
 
-	prompt := buildReviewerAuditPrompt(&detail, store.AuditModeFull, 0, ws)
+	prompt := buildReviewerAuditPrompt(store.ReviewerAgy, &detail, store.AuditModeFull, 0, ws)
 	if !strings.Contains(prompt, bundlesPath) || !strings.Contains(prompt, "self-reflection and verification pass") {
 		t.Fatalf("prompt missing bundle path or self-reflection rule:\n%s", prompt)
 	}

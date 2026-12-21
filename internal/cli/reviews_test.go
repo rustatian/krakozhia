@@ -349,6 +349,10 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	if gotRev2Req.GetSnapshotOrigin() != pb.SnapshotOrigin_SNAPSHOT_ORIGIN_WORKING_TREE {
 		t.Fatalf("working-tree SnapshotOrigin = %v, want %v", gotRev2Req.GetSnapshotOrigin(), pb.SnapshotOrigin_SNAPSHOT_ORIGIN_WORKING_TREE)
 	}
+	wantBaseSHA := runGitTest(t, repo, "merge-base", "main", "HEAD")
+	if gotRev2Req.GetBaseSha() != wantBaseSHA {
+		t.Fatalf("AddReviewRevision BaseSha = %q, want %q", gotRev2Req.GetBaseSha(), wantBaseSHA)
+	}
 	wantUntrackedSHA := runGitTest(t, repo, "hash-object", "--", "untracked.go")
 	wantCargoSHA := runGitTest(t, repo, "hash-object", "--", "Cargo.lock")
 	wantDirtyAppBefore := runGitTest(t, repo, "rev-parse", "main:app.go")

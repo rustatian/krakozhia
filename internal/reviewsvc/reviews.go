@@ -598,11 +598,15 @@ func (s *Service) SyncBranch(ctx context.Context, reviewID string) (SyncBranchRe
 	if err != nil {
 		return SyncBranchResult{}, err
 	}
+	prevBaseSHA := state.BaseSHA
+	if strings.TrimSpace(state.Review.BaseRef) == "" {
+		prevBaseSHA = cmp.Or(state.BaseSHA, state.Review.BaseSHA)
+	}
 	snap, err := s.branchSyncer.FetchBranchSnapshot(ctx, &githubsync.BranchSnapshotRequest{
 		RepoFullName:       repoFullName,
 		Branch:             state.Review.Branch,
 		BaseRef:            state.Review.BaseRef,
-		BaseSHA:            state.Review.BaseSHA,
+		BaseSHA:            prevBaseSHA,
 		PrevHeadSHA:        state.HeadSHA,
 		PrevSnapshotOrigin: state.SnapshotOrigin,
 		PrevFiles:          state.Files,

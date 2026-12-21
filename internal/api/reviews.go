@@ -48,6 +48,7 @@ type CreateReviewRequest struct {
 type AddReviewRevisionRequest struct {
 	RepoFullName   string                  `json:"repo_full_name,omitempty"`
 	Title          string                  `json:"title,omitempty"`
+	BaseSHA        string                  `json:"base_sha,omitempty"`
 	HeadSHA        string                  `json:"head_sha,omitempty"`
 	DesignDocID    string                  `json:"design_doc_id,omitempty"`
 	SnapshotOrigin string                  `json:"snapshot_origin,omitempty"`

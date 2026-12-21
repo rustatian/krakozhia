@@ -1,0 +1,58 @@
+FROM docker.io/library/golang:1.27-bookworm AS go-build
+ARG GO_MODERN_GUIDELINES_VERSION=v0.1.1
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/krakozhia . \
+ && mkdir -p /out/go-modern-guidelines \
+ && GOFLAGS= GOWORK=off CGO_ENABLED=0 GOBIN=/out/go-modern-guidelines go install "github.com/JetBrains/go-modern-guidelines@${GO_MODERN_GUIDELINES_VERSION}" \
+ && /out/go-modern-guidelines/go-modern-guidelines --version
+
+FROM docker.io/library/debian:bookworm-slim AS cli-fetch
+ARG CODEX_TAG=rust-v0.179.0
+ARG CODEX_SHA256=8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL "https://github.com/openai/codex/releases/download/${CODEX_TAG}/codex-x86_64-unknown-linux-musl.tar.gz" -o /tmp/codex.tar.gz \
+ && echo "${CODEX_SHA256}  /tmp/codex.tar.gz" | sha256sum -c - \
+ && tar -xzf /tmp/codex.tar.gz -C /tmp codex-x86_64-unknown-linux-musl \
+ && mkdir -p /out \
+ && install -m 0755 /tmp/codex-x86_64-unknown-linux-musl /out/codex \
+ && rm -f /tmp/codex.tar.gz /tmp/codex-x86_64-unknown-linux-musl
+
+FROM docker.io/library/debian:bookworm-slim
+ARG GO_MODERN_GUIDELINES_VERSION=v0.1.1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git ripgrep tini \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 65532 worker \
+ && useradd --uid 65532 --gid 65532 --home-dir /home/worker --create-home --shell /bin/sh worker \
+ && mkdir -p /work /home/worker/.codex /home/worker/.agents/skills "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}" \
+ && chown -R 65532:65532 /work /home/worker
+
+COPY --from=go-build /out/krakozhia /usr/local/bin/krakozhia
+COPY --from=go-build /out/go-modern-guidelines/go-modern-guidelines /usr/local/bin/go-modern-guidelines
+RUN ln -s /usr/local/bin/go-modern-guidelines "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines"
+COPY --from=cli-fetch /out/codex /usr/local/bin/codex
+
+ENV HOME=/home/worker \
+    CODEX_HOME=/home/worker/.codex \
+    TMPDIR=/tmp
+
+USER 65532:65532
+WORKDIR /work
+
+RUN krakozhia help >/dev/null \
+ && codex --version \
+ && go-modern-guidelines --version \
+ && test -x "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines" \
+ && "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines" --version \
+ && git --version \
+ && rg --version
+
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/krakozhia"]
+CMD ["review", "worker", "--workflow-worker=false", "--reviewers", "codex", "--work-root", "/work"]

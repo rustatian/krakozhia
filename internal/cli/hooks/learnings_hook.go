@@ -30,15 +30,16 @@ import (
 )
 
 const (
-	sessionHookDeadline       = 3 * time.Second
-	sessionHookLearningsLimit = 500
-	sessionHookResourcesLimit = 30
-	maxLangWalkDepth          = 3
-	maxLangWalkEntries        = 1000
-	learningsCacheSubdir      = "learnings-cache"
-	compactionCursorSubdir    = "compaction-cursors"
-	learningsInjectMarker     = "Active krakozhia learnings loaded"
-	trackChatsEnvVar          = "KRAKOZHIA_TRACK_CHATS"
+	sessionHookDeadline         = 3 * time.Second
+	sessionHookLearningsLimit   = 500
+	sessionHookResourcesLimit   = 30
+	maxSessionHookAlwaysOnBytes = 32 << 10
+	maxLangWalkDepth            = 3
+	maxLangWalkEntries          = 1000
+	learningsCacheSubdir        = "learnings-cache"
+	compactionCursorSubdir      = "compaction-cursors"
+	learningsInjectMarker       = "Active krakozhia learnings loaded"
+	trackChatsEnvVar            = "KRAKOZHIA_TRACK_CHATS"
 )
 
 type sessionHookInput struct {
@@ -254,7 +255,7 @@ When KRAKOZHIA_TRACK_CHATS is set, appends active chat or session IDs to that fi
   krakozhia learnings hook --format text --dir /path/to/repo`,
 		Args: clibase.NoArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return runLearningsHook(formatFlag, dirFlag, env.Stdin, env.Stdout)
+			return runLearningsHook(formatFlag, dirFlag, env.Stdin, env.Stdout, env.Stderr)
 		},
 	}
 	cmd.Flags().StringVar(&formatFlag, "format", "auto", "Output format: auto, antigravity, claude, or text")
@@ -262,7 +263,7 @@ When KRAKOZHIA_TRACK_CHATS is set, appends active chat or session IDs to that fi
 	return cmd
 }
 
-func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Writer) error {
+func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout, stderr io.Writer) error {
 	format := strings.ToLower(strings.TrimSpace(formatFlag))
 	switch format {
 	case "auto", "antigravity", "claude", "text":
@@ -372,6 +373,7 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 		}
 		if stateErr == nil {
 			if cached := loadCachedLearnings(stateDir, project, languages); cached != "" {
+				warnAlwaysOnBudget(stderr, cached)
 				return writeHookOutput(stdout, format, cached)
 			}
 		}
@@ -382,6 +384,7 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 	if stateErr == nil {
 		saveCachedLearnings(stateDir, project, languages, body)
 	}
+	warnAlwaysOnBudget(stderr, body)
 	return writeHookOutput(stdout, format, body)
 }
 
@@ -541,6 +544,14 @@ func writeSessionResources(b *strings.Builder, resources []store.Resource) {
 		fmt.Fprintf(b, "- [%s] `%s`: %s (%s) - %s\n",
 			strings.Join(meta, "; "), r.ID, strings.TrimSpace(r.Title), strings.TrimSpace(r.URL), strings.TrimSpace(r.WhenToRead))
 	}
+}
+
+func warnAlwaysOnBudget(stderr io.Writer, body string) {
+	if stderr == nil || len(body) <= maxSessionHookAlwaysOnBytes {
+		return
+	}
+	_, _ = fmt.Fprintf(stderr, "krakozhia warning: session learnings payload is %d bytes (exceeds %d-byte always-on budget)\n",
+		len(body), maxSessionHookAlwaysOnBytes)
 }
 
 func writeHookEmptyOrError(stdout io.Writer, format string, err error) error {

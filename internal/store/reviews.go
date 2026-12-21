@@ -144,6 +144,7 @@ type ReviewDiagram struct {
 type ReviewRevision struct {
 	ReviewID             string            `json:"review_id"`
 	Revision             int               `json:"revision"`
+	BaseSHA              string            `json:"base_sha,omitempty"`
 	HeadSHA              string            `json:"head_sha"`
 	SummaryMD            string            `json:"summary_md"`
 	StepSummaryMD        string            `json:"step_summary_md,omitempty"`
@@ -304,6 +305,7 @@ type AddReviewRevisionInput struct {
 	ReviewID       string            `json:"review_id"`
 	RepoFullName   string            `json:"repo_full_name,omitempty"`
 	Title          string            `json:"title,omitempty"`
+	BaseSHA        string            `json:"base_sha,omitempty"`
 	HeadSHA        string            `json:"head_sha,omitempty"`
 	DesignDocID    string            `json:"design_doc_id,omitempty"`
 	SnapshotOrigin string            `json:"snapshot_origin,omitempty"`
@@ -337,6 +339,7 @@ type SyncReviewRevisionResult struct {
 // ReviewSyncState holds the review metadata and latest revision files needed to sync a branch.
 type ReviewSyncState struct {
 	Review         Review
+	BaseSHA        string
 	HeadSHA        string
 	SnapshotOrigin string
 	Files          []ReviewFile
@@ -648,14 +651,14 @@ func insertReviewRevisionFilesTx(
 	tx pgx.Tx,
 	reviewID string,
 	revision int,
-	headSHA, snapshotOrigin, sourceAgent string,
+	baseSHA, headSHA, snapshotOrigin, sourceAgent string,
 	files []ReviewFileInput,
 	viewedByPath map[string]bool,
 ) ([]ReviewFileManifest, error) {
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO review_revisions (review_id, revision, head_sha, snapshot_origin, status, source_agent)
-		VALUES ($1, $2, $3, $4, $5, $6)`,
-		reviewID, revision, strings.TrimSpace(headSHA), snapshotOrigin, RevisionStatusDraft, strings.TrimSpace(sourceAgent)); err != nil {
+		INSERT INTO review_revisions (review_id, revision, base_sha, head_sha, snapshot_origin, status, source_agent)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		reviewID, revision, strings.TrimSpace(baseSHA), strings.TrimSpace(headSHA), snapshotOrigin, RevisionStatusDraft, strings.TrimSpace(sourceAgent)); err != nil {
 		return nil, err
 	}
 
@@ -776,7 +779,7 @@ func (s *Store) CreateReview(ctx context.Context, in *CreateReviewInput) (Create
 		return CreateReviewResult{}, mapReviewDesignDocFKError(err, designDocID)
 	}
 
-	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, 1, in.HeadSHA, snapshotOrigin, in.SourceAgent, files, nil)
+	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, 1, in.BaseSHA, in.HeadSHA, snapshotOrigin, in.SourceAgent, files, nil)
 	if err != nil {
 		return CreateReviewResult{}, err
 	}
@@ -852,7 +855,8 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 	carryViewed, _ := collectUnchangedReviewFiles(prevFiles, files)
 
 	nextRev := currentRev + 1
-	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, nextRev, in.HeadSHA, snapshotOrigin, in.SourceAgent, files, carryViewed)
+	baseSHA := strings.TrimSpace(in.BaseSHA)
+	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, nextRev, baseSHA, in.HeadSHA, snapshotOrigin, in.SourceAgent, files, carryViewed)
 	if err != nil {
 		return CreateReviewResult{}, err
 	}
@@ -864,10 +868,11 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 		    title = CASE WHEN $3 <> '' THEN $3 ELSE title END,
 		    repo_full_name = CASE WHEN repo_full_name = '' AND $4 <> '' THEN $4 ELSE repo_full_name END,
 		    design_doc_id = COALESCE($5, design_doc_id),
+		    base_sha = CASE WHEN $6 <> '' THEN $6 ELSE base_sha END,
 		    status = CASE WHEN status = 'approved' THEN 'open' ELSE status END,
 		    updated_at = NOW()
 		WHERE id = $1
-		RETURNING status`, reviewID, nextRev, title, repoFullName, designDocID).Scan(&status)
+		RETURNING status`, reviewID, nextRev, title, repoFullName, designDocID, baseSHA).Scan(&status)
 	if err != nil {
 		return CreateReviewResult{}, mapReviewDesignDocFKError(err, designDocID)
 	}
@@ -908,9 +913,9 @@ func (s *Store) GetReviewSyncState(ctx context.Context, reviewID string) (Review
 		return out, nil
 	}
 	err = s.pool.QueryRow(ctx, `
-		SELECT head_sha, snapshot_origin
+		SELECT head_sha, base_sha, snapshot_origin
 		FROM review_revisions
-		WHERE review_id = $1 AND revision = $2`, id, out.Review.CurrentRevision).Scan(&out.HeadSHA, &out.SnapshotOrigin)
+		WHERE review_id = $1 AND revision = $2`, id, out.Review.CurrentRevision).Scan(&out.HeadSHA, &out.BaseSHA, &out.SnapshotOrigin)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return ReviewSyncState{}, err
 	}
@@ -1032,21 +1037,21 @@ func (s *Store) SyncReviewRevision(ctx context.Context, in *SyncReviewRevisionIn
 		return SyncReviewRevisionResult{}, fmt.Errorf("%w: review is archived, reopen it before syncing", ErrConflict)
 	}
 
-	var currentHeadSHA, currentOrigin string
+	var currentHeadSHA, currentRevBaseSHA, currentOrigin string
 	err = tx.QueryRow(ctx, `
-		SELECT head_sha, snapshot_origin
+		SELECT head_sha, base_sha, snapshot_origin
 		FROM review_revisions
-		WHERE review_id = $1 AND revision = $2`, reviewID, currentRev).Scan(&currentHeadSHA, &currentOrigin)
+		WHERE review_id = $1 AND revision = $2`, reviewID, currentRev).Scan(&currentHeadSHA, &currentRevBaseSHA, &currentOrigin)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return SyncReviewRevisionResult{}, err
 	}
-	if currentOrigin != SnapshotOriginWorkingTree && currentHeadSHA == headSHA && (baseSHA == "" || currentBaseSHA == baseSHA) {
+	if currentOrigin != SnapshotOriginWorkingTree && currentHeadSHA == headSHA && (baseSHA == "" || currentRevBaseSHA == baseSHA) {
 		return SyncReviewRevisionResult{
 			ID:       reviewID,
 			Project:  project,
 			Revision: currentRev,
 			HeadSHA:  currentHeadSHA,
-			BaseSHA:  currentBaseSHA,
+			BaseSHA:  cmp.Or(currentRevBaseSHA, currentBaseSHA),
 			Status:   status,
 			Synced:   false,
 			UpToDate: true,
@@ -1105,11 +1110,11 @@ func (s *Store) SyncReviewRevision(ctx context.Context, in *SyncReviewRevisionIn
 	sourceAgent := cmp.Or(strings.TrimSpace(in.SourceAgent), "github-sync")
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO review_revisions (
-			review_id, revision, head_sha, summary_md, step_summary_md,
+			review_id, revision, base_sha, head_sha, summary_md, step_summary_md,
 			tests_json, reading_order, diagram_mermaid, diagram_json, guidance_from_revision, status, source_agent
 		)
-		VALUES ($1, $2, $3, $4, $5, '[]'::jsonb, $6, $7, $8::jsonb, $9, $10, $11)`,
-		reviewID, nextRev, headSHA, summaryMD, stepSummary,
+		VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb, $7, $8, $9::jsonb, $10, $11, $12)`,
+		reviewID, nextRev, baseSHA, headSHA, summaryMD, stepSummary,
 		filteredOrderJSON, diagramMermaid, diagramArg, guidanceFromRev, RevisionStatusReady, sourceAgent); err != nil {
 		return SyncReviewRevisionResult{}, err
 	}
@@ -2427,10 +2432,10 @@ func (s *Store) getReviewRevision(ctx context.Context, reviewID string, revision
 	var rev ReviewRevision
 	var testsRaw, orderRaw, diagramRaw []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT review_id, revision, head_sha, summary_md, step_summary_md, tests_json, reading_order, diagram_mermaid, diagram_json, guidance_from_revision, snapshot_origin, status, source_agent, created_at
+		SELECT review_id, revision, base_sha, head_sha, summary_md, step_summary_md, tests_json, reading_order, diagram_mermaid, diagram_json, guidance_from_revision, snapshot_origin, status, source_agent, created_at
 		FROM review_revisions
 		WHERE review_id = $1 AND revision = $2`, reviewID, revision).Scan(
-		&rev.ReviewID, &rev.Revision, &rev.HeadSHA, &rev.SummaryMD, &rev.StepSummaryMD,
+		&rev.ReviewID, &rev.Revision, &rev.BaseSHA, &rev.HeadSHA, &rev.SummaryMD, &rev.StepSummaryMD,
 		&testsRaw, &orderRaw, &rev.DiagramMermaid, &diagramRaw, &rev.GuidanceFromRevision, &rev.SnapshotOrigin, &rev.Status, &rev.SourceAgent, &rev.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ReviewRevision{}, ErrNotFound

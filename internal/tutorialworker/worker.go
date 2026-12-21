@@ -28,6 +28,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/safefs"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/workerenv"
 )
 
 // Default tutorial worker settings.
@@ -785,9 +786,14 @@ func runExternalAgent(
 	args := buildAgentArgs(agentBin, prompt, workDir, refDir, repoMapDir, resumeConvID)
 	cmd := exec.CommandContext(ctx, agentBin, args...)
 	cmd.Dir = workDir
+	var extraEnv []string
 	if claimToken != "" {
-		cmd.Env = append(os.Environ(), "KRAKOZHIA_TUTORIAL_CLAIM_TOKEN="+claimToken)
+		extraEnv = append(extraEnv, "KRAKOZHIA_TUTORIAL_CLAIM_TOKEN="+claimToken)
 	}
+	cmd.Env = workerenv.Filter(os.Environ(), workerenv.Options{
+		AllowBuildToolchains: true,
+		Extra:                extraEnv,
+	})
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
