@@ -16,6 +16,8 @@ EnvironmentFile=-%h/.config/krakozhia/worker.env
 ExecStart=%h/.local/bin/krakozhia tutorial worker $KRAKOZHIA_WORKER_ARGS
 Restart=on-failure
 RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=1860
 
 [Install]
 WantedBy=default.target

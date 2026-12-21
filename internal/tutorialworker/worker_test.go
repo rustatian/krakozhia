@@ -829,7 +829,18 @@ func TestWorkerHelperProcess(t *testing.T) {
 		if marker := os.Getenv("KRK_HELPER_STARTED"); marker != "" {
 			_ = os.WriteFile(marker, []byte("started"), 0o600)
 		}
-		time.Sleep(250 * time.Millisecond)
+		if release := os.Getenv("KRK_HELPER_RELEASE"); release != "" {
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				if _, err := os.Stat(release); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					os.Exit(7)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
 		client, err := apiclient.New(os.Getenv("KRK_HELPER_URL"), "tok")
 		if err != nil {
 			os.Exit(5)
@@ -843,6 +854,12 @@ func TestWorkerHelperProcess(t *testing.T) {
 			os.Exit(6)
 		}
 		_, _ = os.Stdout.WriteString(`{"conversation_id":"conv-drain-1"}` + "\n")
+		os.Exit(0)
+	case "qa_wait_for_cancel":
+		if marker := os.Getenv("KRK_HELPER_STARTED"); marker != "" {
+			_ = os.WriteFile(marker, []byte("started"), 0o600)
+		}
+		time.Sleep(10 * time.Second)
 		os.Exit(0)
 	case "qa_fallback":
 		f, err := os.OpenFile(os.Getenv("KRK_HELPER_LOG"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -921,9 +938,11 @@ func TestRunWorkerDrainsActiveJobOnCancelAndSkipsQueued(t *testing.T) {
 		claimed    []string
 		statuses   = map[string]pb.TutorialStatus{}
 		convIDs    = map[string]string{}
+		hbCalls    atomic.Int32
 		serverURL  string
 		startedDir = t.TempDir()
 		startedF   = filepath.Join(startedDir, "started")
+		releaseF   = filepath.Join(startedDir, "release")
 	)
 
 	serverURL, client := startFakeTutorialWorkerServer(t, &fakeTutorialWorkerServer{
@@ -953,6 +972,7 @@ func TestRunWorkerDrainsActiveJobOnCancelAndSkipsQueued(t *testing.T) {
 			}, nil
 		},
 		heartbeatTutorial: func(_ context.Context, _ *pb.HeartbeatTutorialRequest) (*pb.HeartbeatTutorialResponse, error) {
+			hbCalls.Add(1)
 			return &pb.HeartbeatTutorialResponse{}, nil
 		},
 		getTutorial: func(_ context.Context, req *pb.GetTutorialRequest) (*pb.GetTutorialResponse, error) {
@@ -984,6 +1004,7 @@ func TestRunWorkerDrainsActiveJobOnCancelAndSkipsQueued(t *testing.T) {
 		"KRK_HELPER_URL":     serverURL,
 		"KRK_HELPER_TUT_ID":  tutFirst,
 		"KRK_HELPER_STARTED": startedF,
+		"KRK_HELPER_RELEASE": releaseF,
 	})
 
 	runCtx, cancel := context.WithCancel(t.Context())
@@ -994,7 +1015,7 @@ func TestRunWorkerDrainsActiveJobOnCancelAndSkipsQueued(t *testing.T) {
 		WorkerID:   "drain-worker",
 		AgentCmd:   scriptPath,
 		WorkRoot:   t.TempDir(),
-		Heartbeat:  time.Second,
+		Heartbeat:  25 * time.Millisecond,
 		StaleAfter: time.Minute,
 		JobTimeout: 10 * time.Second,
 		Stdout:     &outBuf,
@@ -1015,10 +1036,26 @@ func TestRunWorkerDrainsActiveJobOnCancelAndSkipsQueued(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	hbBeforeCancel := hbCalls.Load()
 	cancel()
+
+	hbDeadline := time.Now().Add(5 * time.Second)
+	for hbCalls.Load() <= hbBeforeCancel {
+		if time.Now().After(hbDeadline) {
+			t.Fatal("timed out waiting for heartbeat during shutdown drain")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := os.WriteFile(releaseF, []byte("release"), 0o600); err != nil {
+		t.Fatalf("write release marker: %v", err)
+	}
 
 	if err := <-errCh; err != nil {
 		t.Fatalf("Run: %v", err)
+	}
+
+	if got := outBuf.String(); !strings.Contains(got, "worker: shutting down; draining active job") {
+		t.Fatalf("worker log missing shutdown drain message: %q", got)
 	}
 
 	mu.Lock()
@@ -1034,6 +1071,130 @@ func TestRunWorkerDrainsActiveJobOnCancelAndSkipsQueued(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cfg.WorkRoot, tutFirst)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected job dir removed after drain, stat err = %v", err)
+	}
+}
+
+func TestNextJobPreservesQueueWhenCanceled(t *testing.T) {
+	t.Parallel()
+
+	w := newTutorialWorker(nil, &Config{})
+	w.enqueue(workerJob{kind: workerJobGenerate, tutorialID: "tut_queued"})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if job, ok := w.nextJob(ctx); ok {
+		t.Fatalf("nextJob returned %+v on canceled ctx, want none", job)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.queue) != 1 || w.queue[0].tutorialID != "tut_queued" {
+		t.Fatalf("queue = %+v, want [tut_queued]", w.queue)
+	}
+}
+
+func TestRunWorkerCancelsActiveQAOnDeleteDuringDrain(t *testing.T) {
+	t.Parallel()
+
+	const tutID = "tut_qa_delete_drain"
+	deleteCh := make(chan struct{}, 1)
+	startedF := filepath.Join(t.TempDir(), "started")
+
+	_, client := startFakeTutorialWorkerServer(t, &fakeTutorialWorkerServer{
+		watchGlobalEvents: func(_ *pb.WatchGlobalTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error {
+			if err := stream.Send(&pb.WatchGlobalTutorialEventsResponse{
+				Event: &pb.TutorialEvent{
+					Event:      "tutorial.comment.created",
+					TutorialId: tutID,
+					StepIndex:  new(int32(1)),
+					Comment: &pb.TutorialComment{
+						Id:         11,
+						TutorialId: tutID,
+						StepIndex:  1,
+						Author:     pb.CommentAuthor_COMMENT_AUTHOR_HUMAN,
+						Body:       "Why?",
+						Status:     pb.CommentStatus_COMMENT_STATUS_OPEN,
+					},
+					NextAfterComment: 11,
+				},
+			}); err != nil {
+				return err
+			}
+			select {
+			case <-deleteCh:
+				if err := stream.Send(&pb.WatchGlobalTutorialEventsResponse{
+					Event: &pb.TutorialEvent{
+						Event:      "tutorial.deleted",
+						TutorialId: tutID,
+					},
+				}); err != nil {
+					return err
+				}
+			case <-stream.Context().Done():
+				return nil
+			}
+			<-stream.Context().Done()
+			return nil
+		},
+		getTutorial: func(_ context.Context, _ *pb.GetTutorialRequest) (*pb.GetTutorialResponse, error) {
+			return &pb.GetTutorialResponse{
+				Tutorial: &pb.Tutorial{Id: tutID, Project: "krakozhia", Title: "QA", Status: pb.TutorialStatus_TUTORIAL_STATUS_READY},
+				Comments: []*pb.TutorialCommentThread{
+					{
+						Root: &pb.TutorialComment{
+							Id:         11,
+							TutorialId: tutID,
+							StepIndex:  1,
+							Author:     pb.CommentAuthor_COMMENT_AUTHOR_HUMAN,
+							Body:       "Why?",
+							Status:     pb.CommentStatus_COMMENT_STATUS_OPEN,
+						},
+					},
+				},
+			}, nil
+		},
+	}, nil)
+
+	scriptPath := writeHelperAgentScript(t, map[string]string{
+		"KRK_HELPER_MODE":    "qa_wait_for_cancel",
+		"KRK_HELPER_STARTED": startedF,
+	})
+
+	runCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	cfg := Config{
+		WorkerID:   "qa-drain-worker",
+		AgentCmd:   scriptPath,
+		WorkRoot:   t.TempDir(),
+		Heartbeat:  time.Second,
+		StaleAfter: time.Minute,
+		JobTimeout: 10 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		errCh <- Run(runCtx, client, &cfg)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(startedF); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for Q&A agent start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	deleteCh <- struct{}{}
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Q&A job was not canceled by tutorial.deleted during drain (%v)", elapsed)
 	}
 }
 

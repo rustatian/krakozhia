@@ -134,6 +134,7 @@ type tutorialWorker struct {
 	activeTutorialID string
 	activeCancel     context.CancelFunc
 	closed           bool
+	draining         atomic.Bool
 	notifyCh         chan struct{}
 	onceReset        chan struct{}
 }
@@ -156,17 +157,24 @@ func Run(ctx context.Context, client *apiclient.Client, cfg *Config) error {
 	}
 	w := newTutorialWorker(client, cfg)
 	shutdownLogDone := make(chan struct{})
-	stopLog := context.AfterFunc(ctx, func() {
+	stopShutdown := context.AfterFunc(ctx, func() {
 		defer close(shutdownLogDone)
+		w.draining.Store(true)
+		select {
+		case w.notifyCh <- struct{}{}:
+		default:
+		}
 		w.logf("worker: shutting down; draining active job (job_timeout=%s)", cfg.JobTimeout)
 	})
 	defer func() {
-		if !stopLog() {
+		if !stopShutdown() {
 			<-shutdownLogDone
 		}
 	}()
 
-	streamCtx, streamCancel := context.WithCancel(ctx)
+	// Keep the event stream alive until the active job finishes so tutorial.cancelled
+	// and tutorial.deleted still interrupt draining Q&A jobs.
+	streamCtx, streamCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer streamCancel()
 
 	var (
@@ -231,11 +239,11 @@ func (w *tutorialWorker) handleEvent(ev *api.TutorialEvent) error {
 
 	switch ev.Event {
 	case "tutorial.requested":
-		if ev.TutorialID != "" {
+		if !w.draining.Load() && ev.TutorialID != "" {
 			w.enqueue(workerJob{kind: workerJobGenerate, tutorialID: ev.TutorialID})
 		}
 	case "tutorial.comment.created", "comment.replied":
-		if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman && ev.TutorialID != "" {
+		if !w.draining.Load() && ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman && ev.TutorialID != "" {
 			w.enqueue(workerJob{
 				kind:       workerJobQA,
 				tutorialID: ev.TutorialID,
@@ -536,9 +544,6 @@ afterQA:
 }
 
 func (w *tutorialWorker) reportFailure(ctx context.Context, tutorialID, claimToken, convID, errMsg string) {
-	if ctx.Err() != nil {
-		return
-	}
 	_, err := w.client.UpdateTutorialStatus(ctx, &api.UpdateTutorialStatusRequest{
 		TutorialID:           tutorialID,
 		Status:               store.TutorialStatusFailed,
