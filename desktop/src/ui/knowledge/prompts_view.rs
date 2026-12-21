@@ -154,17 +154,13 @@ impl PromptsView {
         }
     }
 
-    /// Tracks active route state and loads `OpsService.GetPrompts` when entering `/prompts`.
+    /// Tracks active route state and refreshes `OpsService.GetPrompts` when entering `/prompts`.
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.is_active == active {
             return;
         }
         self.is_active = active;
-        if active
-            && self.connected
-            && (self.catalog.is_none() || self.error.is_some())
-            && self.load_task.is_none()
-        {
+        if active && self.connected && self.load_task.is_none() {
             self.reload(cx);
         }
     }
@@ -282,11 +278,15 @@ impl PromptsView {
             return true;
         }
         let q = &self.filter_query;
+        let norm_cat = normalized_category(&tpl.category);
+        let cat_label = category_label(norm_cat).to_ascii_lowercase();
         tpl.id.to_ascii_lowercase().contains(q)
             || tpl.title.to_ascii_lowercase().contains(q)
             || tpl.description.to_ascii_lowercase().contains(q)
             || tpl.body_md.to_ascii_lowercase().contains(q)
             || tpl.category.to_ascii_lowercase().contains(q)
+            || norm_cat.to_ascii_lowercase().contains(q)
+            || cat_label.contains(q)
     }
 
     pub(crate) fn matches_skill(&self, skill: &BuiltinSkillItem) -> bool {
@@ -304,9 +304,16 @@ impl PromptsView {
             return true;
         }
         let q = &self.filter_query;
+        let scope = if skill.project.trim().is_empty() {
+            "general"
+        } else {
+            skill.project.trim()
+        };
         skill.name.to_ascii_lowercase().contains(q)
             || skill.description.to_ascii_lowercase().contains(q)
-            || skill.project.to_ascii_lowercase().contains(q)
+            || scope.to_ascii_lowercase().contains(q)
+            || (skill.has_overlay && "overlay".contains(q))
+            || (!skill.enabled && "disabled".contains(q))
             || skill
                 .languages
                 .iter()
@@ -326,7 +333,9 @@ impl gpui::Render for PromptsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let has_catalog = self.catalog.is_some();
+        let can_refresh = self.connected && self.load_task.is_none();
 
+        let view_refresh = cx.entity();
         let view_expand = cx.entity();
         let view_collapse = cx.entity();
         let view_agents = cx.entity();
@@ -344,6 +353,21 @@ impl gpui::Render for PromptsView {
                         .rounded(px(Metrics::RADIUS_MD)),
                 ),
             )
+            .child(action_button(
+                ActionButtonSpec {
+                    id: "prompts-refresh".into(),
+                    label: Some("Refresh".into()),
+                    icon: Some(IconName::RefreshCw),
+                    variant: ActionVariant::Secondary,
+                    size: ActionSize::Standard,
+                    disabled: !can_refresh,
+                    tooltip: Some("Reload prompts and database review skills".into()),
+                    palette,
+                },
+                move |_window, cx| {
+                    view_refresh.update(cx, |this, cx| this.reload(cx));
+                },
+            ))
             .child(action_button(
                 ActionButtonSpec {
                     id: "prompts-expand-all".into(),
@@ -761,34 +785,13 @@ impl gpui::Render for PromptsView {
                                 .child(neutral_badge(pat.clone(), palette).font_family(MONO_FONT));
                         }
                         for lens in &skill.lenses {
-                            badges = badges.child(tone_badge(
-                                lens.clone(),
-                                ToneStyle {
-                                    bg: palette.info_bg,
-                                    border: palette.info_border,
-                                    fg: palette.info,
-                                },
-                            ));
+                            badges = badges.child(tone_badge(lens.clone(), palette.info_tone()));
                         }
                         if skill.has_overlay {
-                            badges = badges.child(tone_badge(
-                                "overlay",
-                                ToneStyle {
-                                    bg: palette.ok_bg,
-                                    border: palette.ok_border,
-                                    fg: palette.ok,
-                                },
-                            ));
+                            badges = badges.child(tone_badge("overlay", palette.ok_tone()));
                         }
                         if !skill.enabled {
-                            badges = badges.child(tone_badge(
-                                "disabled",
-                                ToneStyle {
-                                    bg: palette.warn_bg,
-                                    border: palette.warn_border,
-                                    fg: palette.warn,
-                                },
-                            ));
+                            badges = badges.child(tone_badge("disabled", palette.warn_tone()));
                         }
                         v_flex()
                             .id(SharedString::from(format!("prompt-review-skill-{idx}")))

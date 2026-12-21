@@ -528,8 +528,8 @@ impl MockKbState {
                     total_bytes: 2048,
                 },
                 pb::ReviewSkillSummary {
-                    name: "disabled-general".to_string(),
-                    description: "Disabled skill".to_string(),
+                    name: "legacy-docs".to_string(),
+                    description: "Archived docs rule".to_string(),
                     project: String::new(),
                     languages: Vec::new(),
                     path_patterns: Vec::new(),
@@ -2061,9 +2061,29 @@ fn prompts_load_filter_and_open_instructions_jump(cx: &mut TestAppContext) {
             want_rskill_idxs: &[0],
         },
         FilterCase {
-            query: "disabled-general",
+            query: "legacy-docs",
             want_tpl_idxs: &[],
             want_rskill_idxs: &[1],
+        },
+        FilterCase {
+            query: "general",
+            want_tpl_idxs: &[],
+            want_rskill_idxs: &[1],
+        },
+        FilterCase {
+            query: "overlay",
+            want_tpl_idxs: &[],
+            want_rskill_idxs: &[0],
+        },
+        FilterCase {
+            query: "disabled",
+            want_tpl_idxs: &[],
+            want_rskill_idxs: &[1],
+        },
+        FilterCase {
+            query: "review prompts",
+            want_tpl_idxs: &[0],
+            want_rskill_idxs: &[],
         },
     ];
     for case in cases {
@@ -2101,7 +2121,17 @@ fn prompts_load_filter_and_open_instructions_jump(cx: &mut TestAppContext) {
         1
     );
 
-    // Click Edit AGENTS.md button to jump to Instructions.
+    // Clicking Refresh triggers another GetPrompts RPC.
+    let refresh_btn = visual_cx
+        .debug_bounds("prompts-refresh")
+        .expect("prompts-refresh button");
+    visual_cx.simulate_click(refresh_btn.center(), Modifiers::none());
+    pump_until(visual_cx, "prompts refreshed manually", || {
+        h.server.state.lock().expect("lock state").get_prompts_calls == 2
+    });
+    draw_frames(visual_cx, 1);
+
+    // Click Edit AGENTS.md button to jump to Instructions, then return and confirm refresh on re-enter.
     let edit_btn = visual_cx
         .debug_bounds("prompts-edit-agents")
         .expect("prompts-edit-agents button");
@@ -2109,6 +2139,11 @@ fn prompts_load_filter_and_open_instructions_jump(cx: &mut TestAppContext) {
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&h.shell, |this, _| {
         assert_eq!(this.route(), &AppRoute::Instructions);
+    });
+
+    navigate_shell(&h.shell, visual_cx, AppRoute::Prompts);
+    pump_until(visual_cx, "prompts refreshed on re-enter", || {
+        h.server.state.lock().expect("lock state").get_prompts_calls == 3
     });
 }
 
