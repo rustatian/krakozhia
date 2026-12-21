@@ -4,7 +4,7 @@ These Kustomize manifests deploy `krakozhia` on Kubernetes using PostgreSQL with
 
 ## Prerequisites
 
-- A PostgreSQL 18 database (PostgreSQL 17 is also supported) with `pgvector` and `pg_trgm` enabled.
+- A PostgreSQL 19 database (PostgreSQL 17 and 18 are also supported) with `pgvector` and `pg_trgm` enabled.
 - A Google Cloud project with `aiplatform.googleapis.com` and `discoveryengine.googleapis.com` enabled.
 - A least-privilege GCP service account with `roles/aiplatform.user` and `roles/discoveryengine.viewer` (or Workload Identity Federation).
 

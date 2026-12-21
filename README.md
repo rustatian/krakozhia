@@ -3,7 +3,7 @@
 [![CI](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml/badge.svg)](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml)
 ![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
 
-Self-hosted knowledge base for coding agents, backed by PostgreSQL 18 (`pgvector`, weighted `tsvector`, `pg_trgm`) and Google Cloud Vertex AI inference (`gemini-embedding-2`, `gemini-helium`, and Discovery Engine `semantic-ranker-default-004`).
+Self-hosted knowledge base for coding agents, backed by PostgreSQL 19 (`pgvector`, weighted `tsvector`, `pg_trgm`) and Google Cloud Vertex AI inference (`gemini-embedding-2`, `gemini-helium`, and Discovery Engine `semantic-ranker-default-004`).
 
 `krakozhia` stores versioned Markdown specs and decisions, memory notes, synced GitHub issues and PRs, benchmarks, language-scoped engineering learnings, curated topic reading resources, and interactive pre-push code reviews.
 
