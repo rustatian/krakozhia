@@ -222,6 +222,48 @@ pub fn audit_run_status_style(status: pb::AuditRunStatus, palette: ThemePalette)
     }
 }
 
+/// Shortens Review Graph node keys for compact badges (`codex:full` -> `codex`, `agy:<lens>` -> `<lens>`).
+pub(super) fn short_node_badge_label(node_key: &str) -> &str {
+    let key = node_key.trim();
+    match key {
+        "codex:full" => "codex",
+        "agy:general" => "agy",
+        _ => key.strip_prefix("agy:").unwrap_or(key),
+    }
+}
+
+/// Formats elapsed run duration from Unix seconds without producing negative values.
+pub(super) fn format_elapsed_duration(
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+    status: pb::AuditRunStatus,
+    now: i64,
+) -> Option<String> {
+    let start = started_at?;
+    let end = if let Some(fin) = finished_at {
+        fin
+    } else if status == pb::AuditRunStatus::Running {
+        now
+    } else {
+        start
+    };
+    let secs = (end - start).max(0);
+    if secs == 0 {
+        return Some(if status == pb::AuditRunStatus::Running {
+            "0s".to_string()
+        } else {
+            "<1s".to_string()
+        });
+    }
+    if secs < 60 {
+        return Some(format!("{secs}s"));
+    }
+    if secs < 3600 {
+        return Some(format!("{}m {:02}s", secs / 60, secs % 60));
+    }
+    Some(format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60))
+}
+
 /// Returns badge label and OpenCode colors for a `FindingSeverity`.
 pub fn finding_severity_style(severity: pb::FindingSeverity, palette: ThemePalette) -> BadgeColors {
     match severity {

@@ -69,6 +69,7 @@ fn review_tab_has_primary_cta(
     match active_tab {
         ReviewTab::Changes => inline_composer_visible,
         ReviewTab::Findings => fix_queue_primary_active,
+        ReviewTab::Graph => false,
         ReviewTab::Overview => false,
         ReviewTab::Discussion => false,
     }
@@ -442,11 +443,18 @@ impl ReviewDetailView {
                 .count()
         });
 
+        let graph_running = self.revision_audit(detail).is_some_and(|a| {
+            a.runs
+                .iter()
+                .any(|run| run.status == pb::AuditRunStatus::Running)
+        });
+
         let tab_bar = segmented_control(
             "review-detail-tabs",
             vec![
                 SegmentOption::new("Changes").with_count(self.active_files_meta(detail).len()),
                 SegmentOption::new("Findings").with_count(actionable_count),
+                SegmentOption::new("Graph").with_indicator_if(graph_running, palette.ai),
                 SegmentOption::new("Overview"),
                 SegmentOption::new("Discussion").with_count(detail.comments.len()),
             ],
@@ -694,16 +702,8 @@ impl ReviewDetailView {
 
             for run in &audit_detail.runs {
                 let run_st = audit_run_status_style(run.status, palette);
-                let run_key = if run.node_key.trim().is_empty() {
-                    run.reviewer.as_str()
-                } else {
-                    run.node_key.as_str()
-                };
-                let run_label = if run.label.trim().is_empty() {
-                    run.reviewer.as_str()
-                } else {
-                    run.label.as_str()
-                };
+                let run_key = run.effective_node_key();
+                let run_label = run.display_label();
                 let mut badge = tone_badge(format!("{run_label}: {}", run_st.label), run_st.into())
                     .id(SharedString::from(format!("audit-run-pill-{run_key}")));
                 let tip = if !run.error_message.trim().is_empty() {
@@ -730,7 +730,8 @@ impl ReviewDetailView {
                 }
                 left = left.child(badge);
 
-                if can_retry && run.status == pb::AuditRunStatus::Failed {
+                if can_retry && run.status == pb::AuditRunStatus::Failed && run.is_retryable_node()
+                {
                     let aid = audit.id.clone();
                     let node_key = run.node_key.clone();
                     let reviewer = run.reviewer.clone();
@@ -1196,6 +1197,13 @@ mod tests {
         }
 
         let cases = [
+            Case {
+                name: "graph tab has no body primary cta",
+                tab: ReviewTab::Graph,
+                composer_visible: true,
+                fix_queue_active: true,
+                expected: false,
+            },
             Case {
                 name: "overview tab has no body primary cta",
                 tab: ReviewTab::Overview,

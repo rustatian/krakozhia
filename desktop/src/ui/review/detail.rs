@@ -54,25 +54,30 @@ pub enum ReviewTab {
     #[default]
     Changes,
     Findings,
+    Graph,
     Overview,
     Discussion,
 }
 
 impl ReviewTab {
+    pub(super) const COUNT: usize = 5;
+
     pub(super) fn index(self) -> usize {
         match self {
             Self::Changes => 0,
             Self::Findings => 1,
-            Self::Overview => 2,
-            Self::Discussion => 3,
+            Self::Graph => 2,
+            Self::Overview => 3,
+            Self::Discussion => 4,
         }
     }
 
     pub(super) fn from_index(idx: usize) -> Self {
         match idx {
             1 => Self::Findings,
-            2 => Self::Overview,
-            3 => Self::Discussion,
+            2 => Self::Graph,
+            3 => Self::Overview,
+            4 => Self::Discussion,
             _ => Self::Changes,
         }
     }
@@ -106,7 +111,9 @@ pub(super) struct ReviewJumpCheckpoint {
     overview_scroll_offset: Point<Pixels>,
     overview_rail_scroll_offset: Point<Pixels>,
     findings_scroll_offset: Point<Pixels>,
+    graph_scroll_offset: Point<Pixels>,
     discussion_scroll_offset: Point<Pixels>,
+    findings_node_filter: Option<String>,
     diff_target: Option<DiffCheckpointTarget>,
 }
 
@@ -303,7 +310,9 @@ pub struct ReviewDetailView {
     pub(super) overview_rail_width: f32,
     pub(super) resizing_overview_rail: Option<PaneResizeDrag>,
     pub(super) findings_scroll_handle: ScrollHandle,
+    pub(super) graph_scroll_handle: ScrollHandle,
     pub(super) discussion_scroll_handle: ScrollHandle,
+    pub(super) findings_node_filter: Option<String>,
     pub(super) expanded_code_refs: HashSet<String>,
     pub(super) dismissed_expanded: bool,
     last_tree_paths: Vec<String>,
@@ -448,7 +457,9 @@ impl ReviewDetailView {
             overview_rail_width: OVERVIEW_RAIL_DEFAULT_W,
             resizing_overview_rail: None,
             findings_scroll_handle: ScrollHandle::new(),
+            graph_scroll_handle: ScrollHandle::new(),
             discussion_scroll_handle: ScrollHandle::new(),
+            findings_node_filter: None,
             expanded_code_refs: HashSet::new(),
             dismissed_expanded: false,
             last_tree_paths: Vec::new(),
@@ -530,7 +541,9 @@ impl ReviewDetailView {
         self.overview_rail_scroll_handle
             .set_offset(Point::default());
         self.findings_scroll_handle.set_offset(Point::default());
+        self.graph_scroll_handle.set_offset(Point::default());
         self.discussion_scroll_handle.set_offset(Point::default());
+        self.findings_node_filter = None;
         self.clear_pending_diff_scroll_targets();
         self.pending_jump = None;
         self.pending_load_target = None;
@@ -934,8 +947,10 @@ impl ReviewDetailView {
             .set_offset(cp.overview_rail_scroll_offset);
         self.findings_scroll_handle
             .set_offset(cp.findings_scroll_offset);
+        self.graph_scroll_handle.set_offset(cp.graph_scroll_offset);
         self.discussion_scroll_handle
             .set_offset(cp.discussion_scroll_offset);
+        self.findings_node_filter = cp.findings_node_filter;
         self.clear_pending_diff_scroll_targets();
         if cp.active_tab == ReviewTab::Changes
             && let Some(target) = cp.diff_target
@@ -1008,7 +1023,9 @@ impl ReviewDetailView {
             self.overview_rail_scroll_handle
                 .set_offset(Point::default());
             self.findings_scroll_handle.set_offset(Point::default());
+            self.graph_scroll_handle.set_offset(Point::default());
             self.discussion_scroll_handle.set_offset(Point::default());
+            self.findings_node_filter = None;
             self.clear_pending_diff_scroll_targets();
             self.inline_composer = None;
             self.last_diff_keys.clear();
@@ -1752,7 +1769,9 @@ impl ReviewDetailView {
             overview_scroll_offset: self.overview_scroll_handle.offset(),
             overview_rail_scroll_offset: self.overview_rail_scroll_handle.offset(),
             findings_scroll_offset: self.findings_scroll_handle.offset(),
+            graph_scroll_offset: self.graph_scroll_handle.offset(),
             discussion_scroll_offset: self.discussion_scroll_handle.offset(),
+            findings_node_filter: self.findings_node_filter.clone(),
             diff_target,
         }
     }
@@ -1972,6 +1991,7 @@ impl ReviewDetailView {
         match self.nav_back.back()?.active_tab {
             ReviewTab::Overview => Some("Overview"),
             ReviewTab::Findings => Some("Findings"),
+            ReviewTab::Graph => Some("Graph"),
             ReviewTab::Discussion => Some("Discussion"),
             ReviewTab::Changes => None,
         }
@@ -2148,6 +2168,31 @@ impl ReviewDetailView {
         self.push_nav_checkpoint(cx);
         self.clear_pending_diff_restore_targets();
         self.active_tab = tab;
+        cx.notify();
+    }
+
+    pub(super) fn open_findings_for_node(
+        &mut self,
+        node_key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab(ReviewTab::Findings, window, cx);
+        self.findings_node_filter = Some(node_key);
+        self.findings_scroll_handle.set_offset(Point::default());
+        cx.notify();
+    }
+
+    pub(super) fn set_findings_node_filter(
+        &mut self,
+        node_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.findings_node_filter == node_key {
+            return;
+        }
+        self.findings_node_filter = node_key;
+        self.findings_scroll_handle.set_offset(Point::default());
         cx.notify();
     }
 
@@ -2396,6 +2441,21 @@ impl ReviewDetailView {
         {
             detail.latest_audit = Some(audit_detail);
             applied = true;
+            if let Some(filter_key) = self.findings_node_filter.as_deref()
+                && let Some(latest) = &detail.latest_audit
+            {
+                let exists = latest
+                    .runs
+                    .iter()
+                    .any(|run| run.effective_node_key() == filter_key)
+                    || latest
+                        .findings
+                        .iter()
+                        .any(|finding| finding.matches_node_filter(filter_key));
+                if !exists {
+                    self.findings_node_filter = None;
+                }
+            }
         }
         self.prune_inaccessible_ask_composers();
         applied
@@ -3574,8 +3634,10 @@ impl ReviewDetailView {
             return;
         }
         let next = match ev.keystroke.key.as_str() {
-            "left" => ReviewTab::from_index((self.active_tab.index() + 3) % 4),
-            "right" => ReviewTab::from_index((self.active_tab.index() + 1) % 4),
+            "left" => ReviewTab::from_index(
+                (self.active_tab.index() + ReviewTab::COUNT - 1) % ReviewTab::COUNT,
+            ),
+            "right" => ReviewTab::from_index((self.active_tab.index() + 1) % ReviewTab::COUNT),
             _ => return,
         };
         self.set_tab(next, window, cx);
@@ -3684,6 +3746,7 @@ impl Render for ReviewDetailView {
             let tab_body = match self.active_tab {
                 ReviewTab::Changes => self.render_changes_tab(detail, palette, window, cx),
                 ReviewTab::Findings => self.render_findings_tab(detail, palette, window, cx),
+                ReviewTab::Graph => self.render_graph_tab(detail, palette, window, cx),
                 ReviewTab::Overview => self.render_overview_tab(detail, palette, window, cx),
                 ReviewTab::Discussion => self.render_discussion_tab(detail, palette, window, cx),
             };

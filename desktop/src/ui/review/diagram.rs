@@ -531,6 +531,13 @@ fn route_edge(
     }
 }
 
+/// Explicit width and height overrides for custom-rendered diagram node cards.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct DiagramBoxSizing {
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Computes deterministic node boxes and Bezier edge routes for `diagram`.
 pub fn build_diagram_layout(diagram: &ReviewDiagram) -> DiagramLayout {
     if diagram.nodes.is_empty() {
@@ -542,6 +549,52 @@ pub fn build_diagram_layout(diagram: &ReviewDiagram) -> DiagramLayout {
         group_tone.insert(g.id.as_str(), g.tone.as_str());
     }
 
+    let boxes: Vec<DiagramNodeBox> = diagram
+        .nodes
+        .iter()
+        .map(|n| measure_node_box(n, group_tone.get(n.group.as_str()).copied()))
+        .collect();
+
+    layout_diagram_boxes(diagram, boxes)
+}
+
+/// Computes deterministic node boxes and Bezier edge routes using explicit per-node card sizes.
+pub(super) fn build_diagram_layout_with_sizes(
+    diagram: &ReviewDiagram,
+    sizes: &[DiagramBoxSizing],
+) -> DiagramLayout {
+    if diagram.nodes.is_empty() {
+        return DiagramLayout::default();
+    }
+
+    let boxes: Vec<DiagramNodeBox> = diagram
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| {
+            let size = sizes.get(idx).copied().unwrap_or(DiagramBoxSizing {
+                width: BOX_W,
+                height: 64.0,
+            });
+            DiagramNodeBox {
+                id: node.id.clone(),
+                x: 0.0,
+                y: 0.0,
+                w: size.width,
+                h: size.height,
+                title_rows: Vec::new(),
+                sub_rows: Vec::new(),
+                tone: resolve_node_tone(&node.role, None),
+                ref_path: String::new(),
+                ref_line: 0,
+            }
+        })
+        .collect();
+
+    layout_diagram_boxes(diagram, boxes)
+}
+
+fn layout_diagram_boxes(diagram: &ReviewDiagram, mut boxes: Vec<DiagramNodeBox>) -> DiagramLayout {
     let mut node_index = HashMap::new();
     for (idx, n) in diagram.nodes.iter().enumerate() {
         node_index.insert(n.id.as_str(), idx);
@@ -554,24 +607,21 @@ pub fn build_diagram_layout(diagram: &ReviewDiagram) -> DiagramLayout {
         buckets[l].push(idx);
     }
 
-    let mut boxes: Vec<DiagramNodeBox> = diagram
-        .nodes
-        .iter()
-        .map(|n| measure_node_box(n, group_tone.get(n.group.as_str()).copied()))
-        .collect();
-
     let is_tb = diagram.direction.trim().eq_ignore_ascii_case("tb");
     let total_w;
     let total_h;
 
     if is_tb {
         let mut row_heights = vec![0.0f32; max_layer + 1];
+        let mut row_widths = vec![0.0f32; max_layer + 1];
         let mut max_row_w = 0.0f32;
         for (l, ids) in buckets.iter().enumerate() {
             if ids.is_empty() {
                 continue;
             }
-            let row_w = ids.len() as f32 * BOX_W + ids.len().saturating_sub(1) as f32 * COL_GAP_TB;
+            let sum_w: f32 = ids.iter().map(|&id| boxes[id].w).sum();
+            let row_w = sum_w + ids.len().saturating_sub(1) as f32 * COL_GAP_TB;
+            row_widths[l] = row_w;
             max_row_w = max_row_w.max(row_w);
             for &id in ids {
                 row_heights[l] = row_heights[l].max(boxes[id].h);
@@ -583,12 +633,11 @@ pub fn build_diagram_layout(diagram: &ReviewDiagram) -> DiagramLayout {
             if ids.is_empty() {
                 continue;
             }
-            let row_w = ids.len() as f32 * BOX_W + ids.len().saturating_sub(1) as f32 * COL_GAP_TB;
-            let mut cur_x = (total_w - row_w) / 2.0;
+            let mut cur_x = (total_w - row_widths[l]) / 2.0;
             for &id in ids {
                 boxes[id].x = cur_x;
                 boxes[id].y = cur_y + (row_heights[l] - boxes[id].h) / 2.0;
-                cur_x += BOX_W + COL_GAP_TB;
+                cur_x += boxes[id].w + COL_GAP_TB;
             }
             cur_y += row_heights[l] + ROW_GAP_TB;
         }
@@ -596,25 +645,31 @@ pub fn build_diagram_layout(diagram: &ReviewDiagram) -> DiagramLayout {
     } else {
         let mut non_empty_cols = 0usize;
         let mut col_heights = vec![0.0f32; max_layer + 1];
+        let mut col_widths = vec![0.0f32; max_layer + 1];
         let mut max_col_h = 0.0f32;
+        let mut total_col_w = 0.0f32;
         for (l, ids) in buckets.iter().enumerate() {
             if ids.is_empty() {
                 continue;
             }
             non_empty_cols += 1;
             let mut col_h = 0.0f32;
+            let mut col_w = 0.0f32;
             for (pos, &id) in ids.iter().enumerate() {
                 if pos > 0 {
                     col_h += ROW_GAP_LR;
                 }
                 col_h += boxes[id].h;
+                col_w = col_w.max(boxes[id].w);
             }
             col_heights[l] = col_h;
+            col_widths[l] = col_w;
+            total_col_w += col_w;
             max_col_h = max_col_h.max(col_h);
         }
         total_h = (PAD_Y * 2.0 + max_col_h).max(180.0);
         total_w = (PAD_X * 2.0
-            + non_empty_cols as f32 * BOX_W
+            + total_col_w
             + non_empty_cols.saturating_sub(1) as f32 * COL_GAP_LR)
             .max(360.0);
         let mut cur_x = PAD_X;
@@ -628,7 +683,7 @@ pub fn build_diagram_layout(diagram: &ReviewDiagram) -> DiagramLayout {
                 boxes[id].y = cur_y;
                 cur_y += boxes[id].h + ROW_GAP_LR;
             }
-            cur_x += BOX_W + COL_GAP_LR;
+            cur_x += col_widths[l] + COL_GAP_LR;
         }
     }
 
@@ -704,7 +759,7 @@ pub fn render_structured_diagram_mermaid_code(diagram: &ReviewDiagram) -> String
     lines.join("\n")
 }
 
-fn paint_diagram_edges(
+pub(super) fn paint_diagram_edges(
     bounds: Bounds<gpui::Pixels>,
     layout: &DiagramLayout,
     palette: ThemePalette,
@@ -756,12 +811,15 @@ fn paint_diagram_edges(
     }
 }
 
-struct EdgeLabelRect {
-    left: f32,
-    width: f32,
+pub(super) struct EdgeLabelRect {
+    pub(super) left: f32,
+    pub(super) width: f32,
 }
 
-fn compute_edge_label_rect(layout: &DiagramLayout, edge: &DiagramEdgeRoute) -> EdgeLabelRect {
+pub(super) fn compute_edge_label_rect(
+    layout: &DiagramLayout,
+    edge: &DiagramEdgeRoute,
+) -> EdgeLabelRect {
     let width = if layout.top_to_bottom {
         136.0
     } else {
@@ -1047,11 +1105,11 @@ fn diagram_scroll_viewport(
 }
 
 #[derive(IntoElement)]
-struct DiagramScrollViewport {
-    id: SharedString,
-    content: AnyElement,
-    palette: ThemePalette,
-    inner_pad: f32,
+pub(super) struct DiagramScrollViewport {
+    pub(super) id: SharedString,
+    pub(super) content: AnyElement,
+    pub(super) palette: ThemePalette,
+    pub(super) inner_pad: f32,
 }
 
 impl RenderOnce for DiagramScrollViewport {
