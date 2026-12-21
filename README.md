@@ -58,6 +58,8 @@ When `KRAKOZHIA_TEMPORAL_ADDRESS` and `KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true` 
 
 Database-backed multi-file review skills are stored in PostgreSQL (`review_skills` and `review_skill_files`). Use `krakozhia skills sync` to validate `SKILL.md` frontmatter, upload skill directories with optional per-skill `overlay_md`, and scope skills by project and language. `ReviewService.GetReviewAuditContext` returns only enabled skills that match the review project and detected languages (or general and language-agnostic skills). Audit workers cache those skills on disk by SHA-256 content hash, release stale hash directories only after active workspaces close, and give database skills precedence over local host skills.
 
+When no local `--repo-map` checkout is provided and `git` is installed, `krakozhia review worker` shallow-fetches `base_sha` from GitHub in the Go parent process using a temporary `GIT_ASKPASS` helper (`KRAKOZHIA_WORKER_GITHUB_TOKEN` or `KRAKOZHIA_WORKER_GITHUB_TOKENS`), strips `.git/`, overlays snapshot files into a read-only workspace directory, and falls back to snapshot-only mode if fetching fails or metadata is absent. Both `reviewworker` and `tutorialworker` filter child CLI environments through an allowlist (`internal/workerenv`) so GitHub tokens and unrelated host credentials never reach `agy` or `codex`, run `agy` with `--no-server`, treat reviewed files as untrusted data, omit duplicate `AGENTS.md` inlining for Codex, and warn when always-on context exceeds 32 KiB. Single-reviewer worker container images live in `deploy/docker/Dockerfile.worker-agy` and `deploy/docker/Dockerfile.worker-codex` with `go-modern-guidelines` `v0.1.1` pre-built.
+
 ## Interfaces
 
 | Endpoint | Auth | Purpose |
