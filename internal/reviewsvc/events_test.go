@@ -386,7 +386,7 @@ func TestServiceUnavailableAndWatchValidation(t *testing.T) {
 		{
 			name: "retry_audit_nil_workflow",
 			call: func() error {
-				_, err := svc.RetryAuditRun(ctx, "rev_1", "aud_1", "agy")
+				_, err := svc.RetryAuditNode(ctx, "rev_1", "aud_1", "agy:general", "agy")
 				return err
 			},
 		},

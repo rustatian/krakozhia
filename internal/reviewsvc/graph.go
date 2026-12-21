@@ -3,9 +3,10 @@ package reviewsvc
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"slices"
 	"strings"
@@ -72,26 +73,19 @@ func fileChangedFromBase(cur, base *store.ReviewFile) bool {
 	return cur.AfterContent != base.AfterContent || cur.UnifiedDiff != base.UnifiedDiff
 }
 
-func countLinesSimple(content string) int {
-	if content == "" {
-		return 0
+const maxMyersEditDistance = 256
+
+func splitNonEmptyTrailingLines(content string) []string {
+	lines := strings.Split(content, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
 	}
-	n := strings.Count(content, "\n")
-	if !strings.HasSuffix(content, "\n") {
-		n++
-	}
-	return n
+	return lines
 }
 
 func countChangedLinesBetween(before, after string) int {
-	beforeLines := strings.Split(before, "\n")
-	afterLines := strings.Split(after, "\n")
-	if len(beforeLines) > 0 && beforeLines[len(beforeLines)-1] == "" {
-		beforeLines = beforeLines[:len(beforeLines)-1]
-	}
-	if len(afterLines) > 0 && afterLines[len(afterLines)-1] == "" {
-		afterLines = afterLines[:len(afterLines)-1]
-	}
+	beforeLines := splitNonEmptyTrailingLines(before)
+	afterLines := splitNonEmptyTrailingLines(after)
 	prefix := 0
 	for prefix < len(beforeLines) && prefix < len(afterLines) && beforeLines[prefix] == afterLines[prefix] {
 		prefix++
@@ -103,7 +97,36 @@ func countChangedLinesBetween(before, after string) int {
 		beforeLines[len(beforeLines)-1-suffix] == afterLines[len(afterLines)-1-suffix] {
 		suffix++
 	}
-	return (beforeRem - suffix) + (afterRem - suffix)
+	a := beforeLines[prefix : len(beforeLines)-suffix]
+	b := afterLines[prefix : len(afterLines)-suffix]
+	n, m := len(a), len(b)
+	if n == 0 || m == 0 {
+		return n + m
+	}
+	// Bounded Myers O(ND) shortest edit distance (insert + delete count).
+	maxD := min(maxMyersEditDistance, n+m)
+	offset := maxD
+	v := make([]int, 2*maxD+1)
+	for d := 0; d <= maxD; d++ {
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if k == -d || (k != d && v[k-1+offset] < v[k+1+offset]) {
+				x = v[k+1+offset]
+			} else {
+				x = v[k-1+offset] + 1
+			}
+			y := x - k
+			for x < n && y < m && a[x] == b[y] {
+				x++
+				y++
+			}
+			v[k+offset] = x
+			if x >= n && y >= m {
+				return d
+			}
+		}
+	}
+	return n + m
 }
 
 // PlanAuditGate runs Stage 0 deterministic diff gating, records gate completion and initial edges, and returns candidate bundles/skills.
@@ -140,6 +163,7 @@ func (s *Service) PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateIn
 	seenCurrent := make(map[string]struct{}, len(detail.Files))
 	var (
 		touchedPaths []string
+		deltaFiles   []store.ReviewFile
 		nonDocFiles  int
 		changedLines int
 	)
@@ -151,12 +175,16 @@ func (s *Service) PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateIn
 			clean := normalizeCleanPath(f.Path)
 			seenCurrent[clean] = struct{}{}
 			filePaths = append(filePaths, f.Path)
-			touchedPaths = append(touchedPaths, f.Path)
+			if f.ChangeType == store.FileChangeContext || strings.TrimSpace(f.OmittedReason) != "" || store.IsReviewLockfile(clean) {
+				continue
+			}
 			if baseByPath != nil {
 				baseFile, existed := baseByPath[clean]
 				if existed && !fileChangedFromBase(f, baseFile) {
 					continue
 				}
+				touchedPaths = append(touchedPaths, f.Path)
+				deltaFiles = append(deltaFiles, *f)
 				if !isDocOrConfigPath(f.Path) {
 					nonDocFiles++
 				}
@@ -167,6 +195,7 @@ func (s *Service) PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateIn
 				}
 				continue
 			}
+			touchedPaths = append(touchedPaths, f.Path)
 			if !isDocOrConfigPath(f.Path) {
 				nonDocFiles++
 			}
@@ -188,15 +217,20 @@ func (s *Service) PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateIn
 			continue
 		}
 		touchedPaths = append(touchedPaths, baseFile.Path)
+		deltaFiles = append(deltaFiles, *baseFile)
 		if !isDocOrConfigPath(baseFile.Path) {
 			nonDocFiles++
 		}
-		changedLines += countLinesSimple(baseFile.AfterContent)
+		changedLines += baseFile.AddedLines + baseFile.DeletedLines
 	}
 	slices.Sort(touchedPaths)
 	touchedPaths = slices.Compact(touchedPaths)
 
-	langs := store.CollectReviewLanguages(detail.Files)
+	langFiles := detail.Files
+	if baseByPath != nil {
+		langFiles = deltaFiles
+	}
+	langs := store.CollectReviewLanguages(langFiles)
 	skillFilter := store.ReviewSkillFilter{
 		Project:        detail.Review.Project,
 		IncludeGeneral: true,
@@ -321,20 +355,14 @@ func (s *Service) ApplyAuditPlan(ctx context.Context, in reviewwf.ApplyAuditPlan
 				ReasoningEffort: reviewwf.EffortHigh,
 			})
 		} else {
-			plannerStatus := store.AuditRunStatusCompleted
-			skipReason := ""
-			if in.PlannerError != "" || in.Plan.PlannerUsedFallback {
-				skipReason = cmp.Or(strings.TrimSpace(in.PlannerError), "fallback plan used")
-			}
 			seeds = append(seeds, store.AuditGraphRunSeed{
 				NodeKey:         reviewwf.NodeKeyPlanner,
 				Reviewer:        store.ReviewerAgy,
 				NodeKind:        store.AuditNodeKindPlanner,
 				Label:           "Planner",
-				Status:          plannerStatus,
+				Status:          store.AuditRunStatusCompleted,
 				Model:           reviewwf.ModelGeminiNeonHigh,
 				ReasoningEffort: reviewwf.EffortHigh,
-				SkipReason:      skipReason,
 			})
 			for i := range in.Plan.Selected {
 				spec := reviewwf.SpecialistNodeSpec(&in.Plan.Selected[i])
@@ -374,6 +402,9 @@ func (s *Service) ApplyAuditPlan(ctx context.Context, in reviewwf.ApplyAuditPlan
 	updated, err := s.store.UpsertReviewAuditGraphState(ctx, in.ReviewID, in.AuditID, seeds, edges, planJSON)
 	if err != nil {
 		return err
+	}
+	if updated.Audit.Status == store.AuditStatusCancelled {
+		return nil
 	}
 	if !in.Gate.TinyDiff && includeAgy {
 		stage := "Planned"
@@ -423,20 +454,29 @@ func (s *Service) ValidateAuditAnchors(ctx context.Context, in reviewwf.Validate
 		filesByPath[clean] = *f
 	}
 
-	verified := make(map[int64]bool, len(auditDetail.Findings))
+	toPersist := make(map[int64]bool)
 	var res reviewwf.AnchorValidationResult
 	res.TotalFindings = len(auditDetail.Findings)
 	for i := range auditDetail.Findings {
-		ok := verifyFindingAnchor(&auditDetail.Findings[i], filesByPath)
-		verified[auditDetail.Findings[i].ID] = ok
+		f := &auditDetail.Findings[i]
+		var ok bool
+		if f.AnchorVerified != nil {
+			// Preserve raw verification computed before anchorFindingLocation normalized coordinates.
+			ok = *f.AnchorVerified
+		} else {
+			ok = verifyFindingAnchor(f, filesByPath)
+			toPersist[f.ID] = ok
+		}
 		if ok {
 			res.VerifiedCount++
 		} else {
 			res.UnverifiedCount++
 		}
 	}
-	if err := s.store.SetReviewFindingAnchorVerifications(ctx, in.ReviewID, in.AuditID, verified); err != nil {
-		return reviewwf.AnchorValidationResult{}, err
+	if len(toPersist) > 0 {
+		if err := s.store.SetReviewFindingAnchorVerifications(ctx, in.ReviewID, in.AuditID, toPersist); err != nil {
+			return reviewwf.AnchorValidationResult{}, err
+		}
 	}
 	return res, nil
 }
@@ -489,22 +529,21 @@ func (s *Service) ApplyAuditSynthesis(ctx context.Context, in reviewwf.ApplyAudi
 	if s.store == nil {
 		return httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
-	clusters := make([]store.SynthesisClusterInput, 0, len(in.Result.Clusters))
-	for i := range in.Result.Clusters {
-		c := &in.Result.Clusters[i]
-		clusters = append(clusters, store.SynthesisClusterInput{
-			CanonicalFindingID: c.CanonicalFindingID,
-			DuplicateIDs:       slices.Clone(c.DuplicateIDs),
-			FoundByNodes:       slices.Clone(c.FoundByNodes),
-		})
+	auditDetail, err := s.store.GetReviewAudit(ctx, in.ReviewID, in.AuditID)
+	if err != nil {
+		return err
 	}
-	dismissals := make([]store.SynthesisDismissalInput, 0, len(in.Result.Dismissals))
-	for i := range in.Result.Dismissals {
-		d := &in.Result.Dismissals[i]
-		dismissals = append(dismissals, store.SynthesisDismissalInput{
-			FindingID: d.FindingID,
-			Reason:    d.Reason,
-		})
+	validIDs := make(map[int64]struct{}, len(auditDetail.Findings))
+	for i := range auditDetail.Findings {
+		validIDs[auditDetail.Findings[i].ID] = struct{}{}
+	}
+	clusters, dismissals, dropped := sanitizeSynthesisPayload(in.Result.Clusters, in.Result.Dismissals, validIDs)
+	if dropped > 0 && strings.TrimSpace(in.Result.FailedMessage) == "" {
+		slog.Warn("dropped invalid finding IDs from synthesis output",
+			"review_id", in.ReviewID,
+			"audit_id", in.AuditID,
+			"dropped_count", dropped,
+		)
 	}
 	updated, err := s.store.ApplyReviewAuditSynthesis(ctx, &store.ApplyReviewAuditSynthesisInput{
 		ReviewID:      in.ReviewID,
@@ -516,6 +555,20 @@ func (s *Service) ApplyAuditSynthesis(ctx context.Context, in reviewwf.ApplyAudi
 		Dismissals:    dismissals,
 		FailedMessage: in.Result.FailedMessage,
 	})
+	if err != nil && errors.Is(err, store.ErrInvalidInput) && strings.TrimSpace(in.Result.FailedMessage) == "" {
+		slog.Warn("synthesis output rejected; marking synthesizer failed and preserving raw findings",
+			"review_id", in.ReviewID,
+			"audit_id", in.AuditID,
+			"error", err,
+		)
+		updated, err = s.store.ApplyReviewAuditSynthesis(ctx, &store.ApplyReviewAuditSynthesisInput{
+			ReviewID:      in.ReviewID,
+			AuditID:       in.AuditID,
+			NodeKey:       reviewwf.NodeKeySynthesizer,
+			SessionID:     in.Result.SessionID,
+			FailedMessage: err.Error(),
+		})
+	}
 	if err != nil {
 		return err
 	}
@@ -524,6 +577,57 @@ func (s *Service) ApplyAuditSynthesis(ctx context.Context, in reviewwf.ApplyAudi
 		detailLoaded: true,
 	})
 	return nil
+}
+
+func sanitizeSynthesisPayload(
+	rawClusters []reviewwf.SynthesisCluster,
+	rawDismissals []reviewwf.SynthesisDismissal,
+	validIDs map[int64]struct{},
+) ([]store.SynthesisClusterInput, []store.SynthesisDismissalInput, int) {
+	clusters := make([]store.SynthesisClusterInput, 0, len(rawClusters))
+	canonRoots := make(map[int64]struct{}, len(rawClusters))
+	dropped := 0
+	for i := range rawClusters {
+		c := &rawClusters[i]
+		if _, ok := validIDs[c.CanonicalFindingID]; !ok {
+			dropped++
+			continue
+		}
+		var dups []int64
+		for _, dupID := range c.DuplicateIDs {
+			if dupID == c.CanonicalFindingID {
+				dropped++
+				continue
+			}
+			if _, ok := validIDs[dupID]; !ok {
+				dropped++
+				continue
+			}
+			dups = append(dups, dupID)
+		}
+		canonRoots[c.CanonicalFindingID] = struct{}{}
+		clusters = append(clusters, store.SynthesisClusterInput{
+			CanonicalFindingID: c.CanonicalFindingID,
+			DuplicateIDs:       dups,
+		})
+	}
+	dismissals := make([]store.SynthesisDismissalInput, 0, len(rawDismissals))
+	for i := range rawDismissals {
+		d := &rawDismissals[i]
+		if _, ok := validIDs[d.FindingID]; !ok {
+			dropped++
+			continue
+		}
+		if _, isCanon := canonRoots[d.FindingID]; isCanon {
+			dropped++
+			continue
+		}
+		dismissals = append(dismissals, store.SynthesisDismissalInput{
+			FindingID: d.FindingID,
+			Reason:    d.Reason,
+		})
+	}
+	return clusters, dismissals, dropped
 }
 
 // SkipAuditSynthesizer marks the synthesizer node skipped when Pass 1 produced zero raw findings.

@@ -453,6 +453,7 @@ func (s *Store) ApplyReviewAuditSynthesis(ctx context.Context, in *ApplyReviewAu
 	}
 	findingNode := make(map[int64]string, len(findings))
 	findingProtected := make(map[int64]bool, len(findings))
+	keptDuplicate := make(map[int64]bool)
 	findingDecision := make(map[int64]string, len(findings))
 	sortedIDs := make([]int64, 0, len(findings))
 	for i := range findings {
@@ -462,6 +463,9 @@ func (s *Store) ApplyReviewAuditSynthesis(ctx context.Context, in *ApplyReviewAu
 		findingDecision[f.ID] = f.HumanDecision
 		if f.HumanDecision != FindingHumanPending || f.TriageStatus == FindingTriageConfirmed || f.TriageStatus == FindingTriageDisputed {
 			findingProtected[f.ID] = true
+			if f.DuplicateOfID != nil {
+				keptDuplicate[f.ID] = true
+			}
 		}
 	}
 	slices.Sort(sortedIDs)
@@ -498,6 +502,9 @@ func (s *Store) ApplyReviewAuditSynthesis(ctx context.Context, in *ApplyReviewAu
 	rawDupOf := make(map[int64]int64)
 	clusterCanonicals := make(map[int64]struct{}, len(in.Clusters))
 	for _, cl := range in.Clusters {
+		if keptDuplicate[cl.CanonicalFindingID] {
+			continue
+		}
 		clusterCanonicals[cl.CanonicalFindingID] = struct{}{}
 		for _, dupID := range cl.DuplicateIDs {
 			if dupID == cl.CanonicalFindingID || findingProtected[dupID] {

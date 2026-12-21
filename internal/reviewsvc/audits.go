@@ -114,6 +114,19 @@ func (s *Service) startAudit(
 		req = &api.StartReviewAuditRequest{}
 	}
 
+	includeCodex := len(req.Reviewers) == 0
+	includeAgy := len(req.Reviewers) == 0
+	for _, r := range req.Reviewers {
+		switch strings.ToLower(strings.TrimSpace(r)) {
+		case store.ReviewerCodex:
+			includeCodex = true
+		case store.ReviewerAgy:
+			includeAgy = true
+		default:
+			return api.ReviewAuditDetailResponse{}, fmt.Errorf("%w: unsupported reviewer %q", store.ErrInvalidInput, r)
+		}
+	}
+
 	// Cancel any active audits on the same revision before launching a manual re-run.
 	cancelledPrior := false
 	if !onlyIfFirst {
@@ -125,17 +138,6 @@ func (s *Service) startAudit(
 			Action:   store.AuditStatusCancelled,
 			TargetID: reviewID,
 		})
-	}
-
-	includeCodex := len(req.Reviewers) == 0
-	includeAgy := len(req.Reviewers) == 0
-	for _, r := range req.Reviewers {
-		switch strings.ToLower(strings.TrimSpace(r)) {
-		case store.ReviewerCodex:
-			includeCodex = true
-		case store.ReviewerAgy:
-			includeAgy = true
-		}
 	}
 	initialRuns := []store.AuditGraphRunSeed{
 		{
@@ -599,11 +601,6 @@ func (s *Service) CompleteAuditRun(ctx context.Context, in *store.CompleteReview
 	return s.auditDetailResponse(&detail), nil
 }
 
-// FailAuditRun marks a reviewer run as failed without aborting sibling reviewers.
-func (s *Service) FailAuditRun(ctx context.Context, reviewID, auditID, reviewer, sessionID, errMsg string) (api.ReviewAuditDetailResponse, error) {
-	return s.FailAuditNode(ctx, reviewID, auditID, "", reviewer, sessionID, errMsg)
-}
-
 // FailAuditNode marks a graph node run as failed keyed by nodeKey (falling back to reviewer).
 func (s *Service) FailAuditNode(ctx context.Context, reviewID, auditID, nodeKey, reviewer, sessionID, errMsg string) (api.ReviewAuditDetailResponse, error) {
 	detail, err := s.store.FailReviewAuditNode(ctx, reviewID, auditID, nodeKey, reviewer, sessionID, errMsg)
@@ -643,11 +640,6 @@ func (s *Service) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAud
 		})
 	}
 	return s.auditDetailResponse(&detail), nil
-}
-
-// RetryAuditRun resets a failed reviewer run and requests Temporal retry execution.
-func (s *Service) RetryAuditRun(ctx context.Context, reviewID, auditID, reviewer string) (store.ReviewAuditDetail, error) {
-	return s.RetryAuditNode(ctx, reviewID, auditID, "", reviewer)
 }
 
 // RetryAuditNode resets a failed graph node run keyed by nodeKey (falling back to reviewer) and requests Temporal retry execution.

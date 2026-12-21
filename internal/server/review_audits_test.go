@@ -1215,6 +1215,18 @@ func TestServerReviewAuditGraphEndToEnd(t *testing.T) {
 	if len(filteredCtx.ReviewSkills) != 1 || filteredCtx.ReviewSkills[0].Name != "skill-beta" {
 		t.Fatalf("expected only skill-beta, got %+v", filteredCtx.ReviewSkills)
 	}
+	emptyCtx, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 1, 0, "", true)
+	if err != nil || len(emptyCtx.ReviewSkills) != 0 {
+		t.Fatalf("expected 0 skills for explicit empty filter, got %+v err=%v", emptyCtx.ReviewSkills, err)
+	}
+	unknownCtx, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 1, 0, "", true, "no-such-skill")
+	if err != nil || len(unknownCtx.ReviewSkills) != 0 {
+		t.Fatalf("expected 0 skills for unknown filter, got %+v err=%v", unknownCtx.ReviewSkills, err)
+	}
+	unfilteredCtx, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 1, 0, "", false)
+	if err != nil || len(unfilteredCtx.ReviewSkills) == 0 {
+		t.Fatalf("expected matched skills when filterSkills=false, got %+v err=%v", unfilteredCtx.ReviewSkills, err)
+	}
 
 	started, err := h.srv.Reviews().StartAudit(ctx, created.ReviewID, &api.StartReviewAuditRequest{
 		Revision: 1,
@@ -1380,11 +1392,27 @@ func TestServerReviewAuditGraphEndToEnd(t *testing.T) {
 	if !deltaGate.TinyDiff || deltaGate.NonDocFiles != 1 || deltaGate.ChangedLines != 2 || len(deltaGate.Bundles) != 2 {
 		t.Fatalf("expected delta tiny-diff (1 file, 2 lines, 2 bundles), got %+v", deltaGate)
 	}
+	if len(deltaGate.TouchedPaths) != 1 || deltaGate.TouchedPaths[0] != "internal/store/a.go" {
+		t.Fatalf("expected delta TouchedPaths=[internal/store/a.go], got %+v", deltaGate.TouchedPaths)
+	}
 	if err := h.srv.Reviews().SkipAuditSynthesizer(ctx, reviewwf.SkipSynthesizerInput{
 		ReviewID: created.ReviewID,
 		AuditID:  deltaAud.Audit.ID,
 		Reason:   "no raw findings",
 	}); err != nil {
 		t.Fatalf("SkipAuditSynthesizer: %v", err)
+	}
+
+	// Verify ApplyAuditPlan returns nil without ErrConflict when the audit was cancelled mid-plan.
+	if _, err := h.srv.Reviews().CancelAudit(ctx, created.ReviewID, deltaAud.Audit.ID, "superseded"); err != nil {
+		t.Fatalf("CancelAudit: %v", err)
+	}
+	if err := h.srv.Reviews().ApplyAuditPlan(ctx, reviewwf.ApplyAuditPlanInput{
+		ReviewID: created.ReviewID,
+		AuditID:  deltaAud.Audit.ID,
+		Gate:     gate,
+		Plan:     plan,
+	}); err != nil {
+		t.Fatalf("ApplyAuditPlan on cancelled audit returned error: %v", err)
 	}
 }
