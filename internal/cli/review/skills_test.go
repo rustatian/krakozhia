@@ -2,9 +2,11 @@ package review
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,6 +15,7 @@ import (
 
 type fakeSkillsSyncClient struct {
 	remote  map[string]store.ReviewSkill
+	aliases []store.ProjectAlias
 	upserts []*store.UpsertReviewSkillInput
 	deletes []string
 }
@@ -25,20 +28,45 @@ func (f *fakeSkillsSyncClient) ListReviewSkills(context.Context, store.ReviewSki
 	return out, nil
 }
 
+func (f *fakeSkillsSyncClient) ListProjectAliases(context.Context) ([]store.ProjectAlias, error) {
+	return slices.Clone(f.aliases), nil
+}
+
 func (f *fakeSkillsSyncClient) UpsertReviewSkill(_ context.Context, in *store.UpsertReviewSkillInput) (store.ReviewSkill, error) {
-	f.upserts = append(f.upserts, in)
-	overlay := ""
-	if in.OverlayMD != nil {
-		overlay = *in.OverlayMD
-	} else if prev, ok := f.remote[in.Name]; ok {
-		overlay = prev.OverlayMD
-	}
+	cp := *in
+	f.upserts = append(f.upserts, &cp)
+	prev, exists := f.remote[in.Name]
 	sk := store.ReviewSkill{
-		Name:        in.Name,
-		OverlayMD:   overlay,
-		ContentHash: store.ComputeReviewSkillInputHash(in.Files, overlay),
-		Enabled:     true,
+		Name:      in.Name,
+		Languages: []string{},
+		Enabled:   true,
 	}
+	if exists {
+		sk = prev
+	}
+	if in.Project != nil {
+		proj := *in.Project
+		for i := range f.aliases {
+			if f.aliases[i].Alias == proj {
+				proj = f.aliases[i].Canonical
+				break
+			}
+		}
+		sk.Project = proj
+	}
+	if in.Languages != nil {
+		sk.Languages = slices.Clone(*in.Languages)
+		if sk.Languages == nil {
+			sk.Languages = []string{}
+		}
+	}
+	if in.OverlayMD != nil {
+		sk.OverlayMD = *in.OverlayMD
+	}
+	if in.Enabled != nil {
+		sk.Enabled = *in.Enabled
+	}
+	sk.ContentHash = store.ComputeReviewSkillInputHash(in.Files, sk.OverlayMD)
 	f.remote[in.Name] = sk
 	return sk, nil
 }
@@ -50,149 +78,318 @@ func (f *fakeSkillsSyncClient) DeleteReviewSkill(_ context.Context, name string)
 	return ok, nil
 }
 
+func writeTestSkillFile(t *testing.T, root, rel, content string, mode os.FileMode) string {
+	t.Helper()
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", p, err)
+	}
+	if err := os.WriteFile(p, []byte(content), mode); err != nil {
+		t.Fatalf("write %s: %v", p, err)
+	}
+	return p
+}
+
 func TestDiscoverLocalSkillPackagesValidation(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
-	writeFile := func(rel, content string) {
-		t.Helper()
-		p := filepath.Join(root, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", p, err)
-		}
-		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
-			t.Fatalf("write %s: %v", p, err)
-		}
-	}
+	writeTestSkillFile(t, root, "rust-review/SKILL.md", "---\nname: rust-review\ndescription: \"Audit Rust.\"\n---\n# Rust\n", 0o600)
+	writeTestSkillFile(t, root, "rust-review/scripts/check.sh", "#!/bin/sh\n", 0o700)
+	writeTestSkillFile(t, root, "rust-review/.DS_Store", "junk", 0o600)
+	writeTestSkillFile(t, root, "rust-review/.git/config", "ignore", 0o600)
+	writeTestSkillFile(t, root, "container-dir/nested/SKILL.md", "---\nname: nested\ndescription: \"Nested.\"\n---\n", 0o600)
+	writeTestSkillFile(t, root, "krakozhia/SKILL.md", "---\nname: krakozhia\ndescription: \"Bundled.\"\n---\n", 0o600)
 
-	writeFile("rust-review/SKILL.md", "---\nname: rust-review\ndescription: \"Audit Rust.\"\n---\n# Rust\n")
-	writeFile("rust-review/references/guide.md", "ref")
-	writeFile("rust-review/.DS_Store", "junk")
-	writeFile("rust-review/.git/config", "ignore")
-	writeFile("container-dir/nested/SKILL.md", "---\nname: nested\ndescription: \"Nested.\"\n---\n")
-	writeFile("krakozhia/SKILL.md", "---\nname: krakozhia\ndescription: \"Bundled.\"\n---\n")
-	writeFile("bad-name/SKILL.md", "---\nname: wrong\ndescription: \"Mismatch.\"\n---\n")
-	writeFile("no-desc/SKILL.md", "---\nname: no-desc\n---\n")
+	cleanRoot := t.TempDir()
+	writeTestSkillFile(t, cleanRoot, "rust-review/SKILL.md", "---\nname: rust-review\ndescription: \"Audit Rust.\"\n---\n# Rust\n", 0o600)
+	writeTestSkillFile(t, cleanRoot, "rust-review/scripts/check.sh", "#!/bin/sh\n", 0o700)
+	writeTestSkillFile(t, cleanRoot, "container-dir/nested/SKILL.md", "---\nname: nested\ndescription: \"Nested.\"\n---\n", 0o600)
+	writeTestSkillFile(t, cleanRoot, "krakozhia/SKILL.md", "---\nname: krakozhia\ndescription: \"Bundled.\"\n---\n", 0o600)
 
-	pkgs, single, err := discoverLocalSkillPackages(root, []string{"rust-review"})
-	if err != nil {
-		t.Fatalf("discoverLocalSkillPackages(rust-review): %v", err)
-	}
-	if single || len(pkgs) != 1 || len(pkgs[0].files) != 2 {
-		t.Fatalf("unexpected package discovery: single=%v pkgs=%+v", single, pkgs)
-	}
+	badNameRoot := t.TempDir()
+	writeTestSkillFile(t, badNameRoot, "bad-name/SKILL.md", "---\nname: wrong\ndescription: \"Mismatch.\"\n---\n", 0o600)
 
-	if _, _, err := discoverLocalSkillPackages(root, []string{"bad-name"}); err == nil || !strings.Contains(err.Error(), "does not match") {
-		t.Fatalf("expected name mismatch error, got %v", err)
+	invalidDirRoot := t.TempDir()
+	writeTestSkillFile(t, invalidDirRoot, "bad dir/SKILL.md", "---\nname: bad\ndescription: \"Invalid dir.\"\n---\n", 0o600)
+
+	noDescRoot := t.TempDir()
+	writeTestSkillFile(t, noDescRoot, "no-desc/SKILL.md", "---\nname: no-desc\n---\n", 0o600)
+
+	cases := []struct {
+		name       string
+		from       string
+		requested  []string
+		wantSingle bool
+		wantNames  []string
+		wantErrSub string
+	}{
+		{name: "full_root_skips_krakozhia_and_container", from: cleanRoot, wantNames: []string{"rust-review"}},
+		{name: "single_requested_skill", from: root, requested: []string{"rust-review"}, wantNames: []string{"rust-review"}},
+		{name: "single_dir_mode", from: filepath.Join(root, "rust-review"), wantSingle: true, wantNames: []string{"rust-review"}},
+		{name: "single_dir_rejects_extra_requested_name", from: filepath.Join(root, "rust-review"), requested: []string{"rust-review", "other"}, wantErrSub: "does not match requested skills"},
+		{name: "frontmatter_name_mismatch", from: badNameRoot, requested: []string{"bad-name"}, wantErrSub: "does not match"},
+		{name: "invalid_dir_name_with_skill_md", from: invalidDirRoot, wantErrSub: "invalid skill directory"},
+		{name: "missing_description", from: noDescRoot, requested: []string{"no-desc"}, wantErrSub: "description"},
+		{name: "container_dir_explicit_request", from: root, requested: []string{"container-dir"}, wantErrSub: "not found"},
 	}
-	if _, _, err := discoverLocalSkillPackages(root, []string{"no-desc"}); err == nil || !strings.Contains(err.Error(), "description") {
-		t.Fatalf("expected missing description error, got %v", err)
-	}
-	if _, _, err := discoverLocalSkillPackages(root, []string{"container-dir"}); err == nil {
-		t.Fatal("expected container-dir without top-level SKILL.md to fail when requested explicitly")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pkgs, single, err := discoverLocalSkillPackages(tc.from, tc.requested)
+			if tc.wantErrSub != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("error = %v, want substring %q", err, tc.wantErrSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("discoverLocalSkillPackages: %v", err)
+			}
+			if single != tc.wantSingle {
+				t.Fatalf("single = %v, want %v", single, tc.wantSingle)
+			}
+			gotNames := make([]string, len(pkgs))
+			for i := range pkgs {
+				gotNames[i] = pkgs[i].name
+			}
+			if !slices.Equal(gotNames, tc.wantNames) {
+				t.Fatalf("names = %v, want %v", gotNames, tc.wantNames)
+			}
+		})
 	}
 
 	if runtime.GOOS != "windows" {
-		symSingleDir := filepath.Join(t.TempDir(), "rust-review")
-		if err := os.Symlink(filepath.Join(root, "rust-review"), symSingleDir); err != nil {
-			t.Fatalf("symlink single skill dir: %v", err)
-		}
-		symPkgs, symSingle, err := discoverLocalSkillPackages(symSingleDir, nil)
-		if err != nil {
-			t.Fatalf("discoverLocalSkillPackages(symlink single): %v", err)
-		}
-		if !symSingle || len(symPkgs) != 1 || symPkgs[0].name != "rust-review" || len(symPkgs[0].files) != 2 {
-			t.Fatalf("unexpected symlink single discovery: single=%v pkgs=%+v", symSingle, symPkgs)
-		}
+		t.Run("executable_bit_propagated", func(t *testing.T) {
+			t.Parallel()
+			pkgs, _, err := discoverLocalSkillPackages(root, []string{"rust-review"})
+			if err != nil || len(pkgs) != 1 || len(pkgs[0].files) != 2 {
+				t.Fatalf("discoverLocalSkillPackages = (%+v, %v)", pkgs, err)
+			}
+			foundExec := false
+			for i := range pkgs[0].files {
+				if pkgs[0].files[i].RelPath == "scripts/check.sh" && pkgs[0].files[i].Executable {
+					foundExec = true
+				}
+			}
+			if !foundExec {
+				t.Fatalf("expected scripts/check.sh executable=true, got %+v", pkgs[0].files)
+			}
+		})
 
-		symDir := filepath.Join(root, "sym-skill")
-		writeFile("sym-skill/SKILL.md", "---\nname: sym-skill\ndescription: \"Has symlink.\"\n---\n")
-		if err := os.Symlink(filepath.Join(root, "rust-review", "SKILL.md"), filepath.Join(symDir, "escape.md")); err != nil {
-			t.Fatalf("symlink: %v", err)
-		}
-		if _, _, err := discoverLocalSkillPackages(root, []string{"sym-skill"}); err == nil || !strings.Contains(err.Error(), "symlink") {
-			t.Fatalf("expected nested symlink error, got %v", err)
-		}
+		t.Run("single_skill_symlink_root", func(t *testing.T) {
+			t.Parallel()
+			symSingleDir := filepath.Join(t.TempDir(), "rust-review")
+			if err := os.Symlink(filepath.Join(root, "rust-review"), symSingleDir); err != nil {
+				t.Fatalf("symlink: %v", err)
+			}
+			pkgs, single, err := discoverLocalSkillPackages(symSingleDir, nil)
+			if err != nil || !single || len(pkgs) != 1 || pkgs[0].name != "rust-review" || len(pkgs[0].files) != 2 {
+				t.Fatalf("unexpected symlink discovery: single=%v pkgs=%+v err=%v", single, pkgs, err)
+			}
+		})
+
+		t.Run("broken_symlink_fails_discovery", func(t *testing.T) {
+			t.Parallel()
+			brokenRoot := t.TempDir()
+			if err := os.Symlink(filepath.Join(brokenRoot, "missing-target"), filepath.Join(brokenRoot, "dangling")); err != nil {
+				t.Fatalf("symlink: %v", err)
+			}
+			if _, _, err := discoverLocalSkillPackages(brokenRoot, nil); err == nil || !strings.Contains(err.Error(), "resolve skill symlink") {
+				t.Fatalf("expected broken symlink error, got %v", err)
+			}
+		})
+
+		t.Run("nested_symlink_rejected", func(t *testing.T) {
+			t.Parallel()
+			symRoot := t.TempDir()
+			writeTestSkillFile(t, symRoot, "sym-skill/SKILL.md", "---\nname: sym-skill\ndescription: \"Has symlink.\"\n---\n", 0o600)
+			if err := os.Symlink(filepath.Join(root, "rust-review", "SKILL.md"), filepath.Join(symRoot, "sym-skill", "escape.md")); err != nil {
+				t.Fatalf("symlink: %v", err)
+			}
+			if _, _, err := discoverLocalSkillPackages(symRoot, []string{"sym-skill"}); err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("expected nested symlink error, got %v", err)
+			}
+		})
+
+		t.Run("case_collision_rejected", func(t *testing.T) {
+			t.Parallel()
+			colRoot := t.TempDir()
+			writeTestSkillFile(t, colRoot, "go-review/SKILL.md", "---\nname: go-review\ndescription: Lower.\n---\n", 0o600)
+			upperDir := filepath.Join(colRoot, "Go-Review")
+			if err := os.Mkdir(upperDir, 0o700); err != nil {
+				if os.IsExist(err) {
+					t.Skip("temp filesystem is case-insensitive")
+				}
+				t.Fatalf("mkdir Go-Review: %v", err)
+			}
+			writeTestSkillFile(t, colRoot, "Go-Review/SKILL.md", "---\nname: go-review\ndescription: Upper.\n---\n", 0o600)
+			if _, _, err := discoverLocalSkillPackages(colRoot, nil); err == nil || !strings.Contains(err.Error(), "duplicate skill name") {
+				t.Fatalf("expected case collision error, got %v", err)
+			}
+		})
 	}
 }
 
-func TestSyncLocalSkillsHashSkipDryRunAndPrune(t *testing.T) {
+func TestSyncLocalSkillsBehaviorTable(t *testing.T) {
 	t.Parallel()
 
 	skillFiles := []store.ReviewSkillFileInput{
 		{RelPath: "SKILL.md", Content: []byte("---\nname: go-review\ndescription: \"Go.\"\n---\n")},
 	}
 	pkgs := []localSkillPackage{{name: "go-review", files: skillFiles}}
-	client := &fakeSkillsSyncClient{remote: map[string]store.ReviewSkill{}}
+	goLangs := []string{"go"}
+	emptyLangs := []string{}
+	baseHash := store.ComputeReviewSkillInputHash(skillFiles, "Check ctx.")
 
-	// Dry run creates nothing.
-	dry, err := syncLocalSkills(t.Context(), client, pkgs, syncOptions{dryRun: true})
-	if err != nil {
-		t.Fatalf("sync dry-run: %v", err)
-	}
-	if dry.Created != 1 || len(client.upserts) != 0 {
-		t.Fatalf("unexpected dry-run summary=%+v upserts=%d", dry, len(client.upserts))
+	cases := []struct {
+		name          string
+		remote        map[string]store.ReviewSkill
+		aliases       []store.ProjectAlias
+		opts          syncOptions
+		wantCreated   int
+		wantUpdated   int
+		wantUnchanged int
+		wantDeleted   int
+		wantUpserts   int
+		wantDeletes   []string
+		checkFn       func(*testing.T, *fakeSkillsSyncClient)
+	}{
+		{
+			name:        "dry_run_creates_nothing",
+			remote:      map[string]store.ReviewSkill{},
+			opts:        syncOptions{dryRun: true},
+			wantCreated: 1,
+		},
+		{
+			name:        "initial_create_sets_metadata",
+			remote:      map[string]store.ReviewSkill{},
+			opts:        syncOptions{meta: store.UpsertReviewSkillInput{Project: new("rapira"), Languages: &goLangs, OverlayMD: new("Check ctx."), Enabled: new(false)}},
+			wantCreated: 1,
+			wantUpserts: 1,
+			checkFn: func(t *testing.T, c *fakeSkillsSyncClient) {
+				t.Helper()
+				got := c.remote["go-review"]
+				if got.Project != "rapira" || !slices.Equal(got.Languages, []string{"go"}) || got.OverlayMD != "Check ctx." || got.Enabled {
+					t.Fatalf("unexpected created metadata: %+v", got)
+				}
+			},
+		},
+		{
+			name: "omitted_metadata_preserves_and_skips_unchanged",
+			remote: map[string]store.ReviewSkill{
+				"go-review": {Name: "go-review", Project: "rapira", Languages: []string{"go"}, OverlayMD: "Check ctx.", ContentHash: baseHash, Enabled: false},
+			},
+			opts:          syncOptions{},
+			wantUnchanged: 1,
+		},
+		{
+			name: "project_alias_matches_canonical_as_unchanged",
+			remote: map[string]store.ReviewSkill{
+				"go-review": {Name: "go-review", Project: "rapira", Languages: []string{"go"}, OverlayMD: "Check ctx.", ContentHash: baseHash, Enabled: true},
+			},
+			aliases:       []store.ProjectAlias{{Alias: "core", Canonical: "rapira"}},
+			opts:          syncOptions{meta: store.UpsertReviewSkillInput{Project: new("core")}},
+			wantUnchanged: 1,
+		},
+		{
+			name: "metadata_only_change_updates_skill",
+			remote: map[string]store.ReviewSkill{
+				"go-review": {Name: "go-review", Project: "rapira", Languages: []string{"go"}, OverlayMD: "Check ctx.", ContentHash: baseHash, Enabled: true},
+			},
+			opts:        syncOptions{meta: store.UpsertReviewSkillInput{Enabled: new(false)}},
+			wantUpdated: 1,
+			wantUpserts: 1,
+		},
+		{
+			name: "explicit_empty_metadata_clears_fields",
+			remote: map[string]store.ReviewSkill{
+				"go-review": {Name: "go-review", Project: "rapira", Languages: []string{"go"}, OverlayMD: "Check ctx.", ContentHash: baseHash, Enabled: true},
+			},
+			opts:        syncOptions{meta: store.UpsertReviewSkillInput{Project: new(""), Languages: &emptyLangs, OverlayMD: new("")}},
+			wantUpdated: 1,
+			wantUpserts: 1,
+			checkFn: func(t *testing.T, c *fakeSkillsSyncClient) {
+				t.Helper()
+				got := c.remote["go-review"]
+				if got.Project != "" || len(got.Languages) != 0 || got.OverlayMD != "" {
+					t.Fatalf("expected cleared metadata, got %+v", got)
+				}
+			},
+		},
+		{
+			name: "prune_deletes_stale_remote_skill",
+			remote: map[string]store.ReviewSkill{
+				"go-review":   {Name: "go-review", OverlayMD: "Check ctx.", ContentHash: baseHash, Enabled: true},
+				"stale-skill": {Name: "stale-skill", ContentHash: strings.Repeat("a", 64), Enabled: true},
+			},
+			opts:          syncOptions{prune: true},
+			wantUnchanged: 1,
+			wantDeleted:   1,
+			wantDeletes:   []string{"stale-skill"},
+		},
 	}
 
-	// First real sync creates skill.
-	first, err := syncLocalSkills(t.Context(), client, pkgs, syncOptions{overlayMD: "Check ctx.", overlaySet: true})
-	if err != nil {
-		t.Fatalf("first sync: %v", err)
-	}
-	if first.Created != 1 || len(client.upserts) != 1 {
-		t.Fatalf("unexpected first sync summary=%+v upserts=%d", first, len(client.upserts))
-	}
-
-	// Second sync without --overlay preserves remote overlay and skips unchanged upload.
-	second, err := syncLocalSkills(t.Context(), client, pkgs, syncOptions{})
-	if err != nil {
-		t.Fatalf("second sync: %v", err)
-	}
-	if second.Unchanged != 1 || len(client.upserts) != 1 {
-		t.Fatalf("expected unchanged skip, got summary=%+v upserts=%d", second, len(client.upserts))
-	}
-
-	// Sync with explicit empty overlay clears overlay_md.
-	cleared, err := syncLocalSkills(t.Context(), client, pkgs, syncOptions{overlayMD: "", overlaySet: true})
-	if err != nil {
-		t.Fatalf("clear overlay sync: %v", err)
-	}
-	if cleared.Updated != 1 || len(client.upserts) != 2 || client.upserts[1].OverlayMD == nil || *client.upserts[1].OverlayMD != "" {
-		t.Fatalf("expected overlay clear update, got summary=%+v upserts=%+v", cleared, client.upserts)
-	}
-
-	// Add stale remote skill and verify prune deletes it.
-	client.remote["stale-skill"] = store.ReviewSkill{Name: "stale-skill", ContentHash: strings.Repeat("a", 64)}
-	pruned, err := syncLocalSkills(t.Context(), client, pkgs, syncOptions{prune: true})
-	if err != nil {
-		t.Fatalf("prune sync: %v", err)
-	}
-	if pruned.Deleted != 1 || len(client.deletes) != 1 || client.deletes[0] != "stale-skill" {
-		t.Fatalf("unexpected prune result summary=%+v deletes=%v", pruned, client.deletes)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := &fakeSkillsSyncClient{remote: tc.remote, aliases: tc.aliases}
+			got, err := syncLocalSkills(t.Context(), client, pkgs, tc.opts)
+			if err != nil {
+				t.Fatalf("syncLocalSkills: %v", err)
+			}
+			if got.Created != tc.wantCreated || got.Updated != tc.wantUpdated || got.Unchanged != tc.wantUnchanged || got.Deleted != tc.wantDeleted {
+				t.Fatalf("summary = %+v, want created=%d updated=%d unchanged=%d deleted=%d",
+					got, tc.wantCreated, tc.wantUpdated, tc.wantUnchanged, tc.wantDeleted)
+			}
+			if len(client.upserts) != tc.wantUpserts {
+				t.Fatalf("upserts = %d, want %d", len(client.upserts), tc.wantUpserts)
+			}
+			if !slices.Equal(client.deletes, tc.wantDeletes) {
+				t.Fatalf("deletes = %v, want %v", client.deletes, tc.wantDeletes)
+			}
+			if tc.checkFn != nil {
+				tc.checkFn(t, client)
+			}
+		})
 	}
 }
 
-func TestSkillsSyncPruneGuard(t *testing.T) {
+func TestSkillsSyncSelectionAndPruneGuards(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
 	skillDir := filepath.Join(root, "go-review")
-	if err := os.MkdirAll(skillDir, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: go-review\ndescription: \"Go.\"\n---\n"), 0o600); err != nil {
-		t.Fatalf("write: %v", err)
+	writeTestSkillFile(t, root, "go-review/SKILL.md", "---\nname: go-review\ndescription: \"Go.\"\n---\n", 0o600)
+	emptyRoot := t.TempDir()
+
+	cases := []struct {
+		name       string
+		args       []string
+		wantErrSub string
+	}{
+		{name: "empty_only_rejected", args: []string{"--from", root, "--only", ""}, wantErrSub: "selection cannot be empty"},
+		{name: "whitespace_only_rejected", args: []string{"--from", root, "--only", " , , "}, wantErrSub: "selection cannot be empty"},
+		{name: "prune_with_only", args: []string{"--from", root, "--only", "go-review", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
+		{name: "prune_with_positional_arg", args: []string{"--from", root, "--prune", "go-review"}, wantErrSub: "--prune requires an unscoped full root sync"},
+		{name: "prune_with_project", args: []string{"--from", root, "--project", "rapira", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
+		{name: "prune_with_languages", args: []string{"--from", root, "--languages", "go", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
+		{name: "prune_with_overlay", args: []string{"--from", root, "--overlay", "", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
+		{name: "prune_with_enabled", args: []string{"--from", root, "--enabled=false", "--prune"}, wantErrSub: "--prune requires an unscoped full root sync"},
+		{name: "prune_with_single_skill_dir", args: []string{"--from", skillDir, "--prune"}, wantErrSub: "at least 1 local skill"},
+		{name: "prune_with_empty_root", args: []string{"--from", emptyRoot, "--prune"}, wantErrSub: "at least 1 local skill"},
 	}
 
-	cmd := newSkillsSyncCmd(nil)
-	cmd.SetArgs([]string{"--from", root, "--only", "go-review", "--prune"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "--prune cannot be combined") {
-		t.Fatalf("expected --prune guard error, got %v", err)
-	}
-
-	singleCmd := newSkillsSyncCmd(nil)
-	singleCmd.SetArgs([]string{"--from", skillDir, "--prune"})
-	if err := singleCmd.Execute(); err == nil || !strings.Contains(err.Error(), "--prune cannot be combined") {
-		t.Fatalf("expected single-skill --prune guard error, got %v", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := newSkillsSyncCmd(nil)
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(tc.args)
+			if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("args=%v error = %v, want substring %q", tc.args, err, tc.wantErrSub)
+			}
+		})
 	}
 }

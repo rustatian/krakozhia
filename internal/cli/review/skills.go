@@ -87,10 +87,20 @@ Existing project, languages, overlay_md, and enabled values are preserved unless
 		Example: `  krakozhia skills sync --only rust-review,use-modern-go --dry-run
   krakozhia skills sync --from ~/.agents/skills/rust-review --languages rust --overlay rust-overlay.md`,
 		RunE: func(c *cobra.Command, args []string) error {
-			requested, err := parseRequestedSkillNames(args, onlyRaw)
+			onlyChanged := c.Flags().Changed("only")
+			requested, explicitSelection, err := parseRequestedSkillNames(args, onlyRaw, onlyChanged)
 			if err != nil {
 				return err
 			}
+
+			projectSet := c.Flags().Changed("project")
+			langsSet := c.Flags().Changed("languages")
+			overlaySet := c.Flags().Changed("overlay")
+			enabledSet := c.Flags().Changed("enabled")
+			if prune && (explicitSelection || projectSet || langsSet || overlaySet || enabledSet) {
+				return errors.New("--prune requires an unscoped full root sync and cannot be combined with skill names, --only, --project, --languages, --overlay, or --enabled")
+			}
+
 			srcDir := strings.TrimSpace(fromDir)
 			if srcDir == "" {
 				srcDir, err = defaultSkillsSourceDir()
@@ -102,40 +112,31 @@ Existing project, languages, overlay_md, and enabled values are preserved unless
 			if err != nil {
 				return err
 			}
-			if prune && (len(requested) > 0 || singleSkillMode) {
-				return errors.New("--prune cannot be combined with positional skill names, --only, or a single-skill --from directory")
+			if prune && (singleSkillMode || len(pkgs) == 0) {
+				return errors.New("--prune requires a skills root directory containing at least 1 local skill")
 			}
 
-			projectSet := c.Flags().Changed("project")
-			langsSet := c.Flags().Changed("languages")
-			overlaySet := c.Flags().Changed("overlay")
-			enabledSet := c.Flags().Changed("enabled")
-
-			var (
-				normProject string
-				normLangs   []string
-				overlayMD   string
-			)
+			var meta store.UpsertReviewSkillInput
 			if projectSet {
-				normProject, err = store.NormalizeLearningProject(project)
-				if err != nil {
-					return err
+				normProject, normErr := store.NormalizeLearningProject(project)
+				if normErr != nil {
+					return normErr
 				}
+				meta.Project = new(normProject)
 			}
 			if langsSet {
-				normLangs, err = store.ParseLearningLanguages(languagesRaw)
-				if err != nil {
-					return err
+				normLangs, parseErr := store.ParseLearningLanguages(languagesRaw)
+				if parseErr != nil {
+					return parseErr
 				}
+				meta.Languages = &normLangs
 			}
 			if overlaySet {
 				if len(pkgs) != 1 {
 					return fmt.Errorf("--overlay requires exactly 1 selected skill (matched %d)", len(pkgs))
 				}
-				trimmedOverlayPath := strings.TrimSpace(overlayPath)
-				if trimmedOverlayPath == "" {
-					overlayMD = ""
-				} else {
+				overlayMD := ""
+				if trimmedOverlayPath := strings.TrimSpace(overlayPath); trimmedOverlayPath != "" {
 					rawOverlay, readErr := os.ReadFile(trimmedOverlayPath)
 					if readErr != nil {
 						return fmt.Errorf("read --overlay: %w", readErr)
@@ -145,6 +146,10 @@ Existing project, languages, overlay_md, and enabled values are preserved unless
 						return fmt.Errorf("overlay exceeds %d bytes", store.MaxReviewSkillOverlayBytes)
 					}
 				}
+				meta.OverlayMD = new(overlayMD)
+			}
+			if enabledSet {
+				meta.Enabled = new(enabled)
 			}
 
 			client, _, err := env.LoadClient()
@@ -153,19 +158,11 @@ Existing project, languages, overlay_md, and enabled values are preserved unless
 			}
 			defer func() { _ = client.Close() }()
 
-			opts := syncOptions{
-				project:    normProject,
-				projectSet: projectSet,
-				langs:      normLangs,
-				langsSet:   langsSet,
-				overlayMD:  overlayMD,
-				overlaySet: overlaySet,
-				enabled:    enabled,
-				enabledSet: enabledSet,
-				prune:      prune,
-				dryRun:     dryRun,
-			}
-			summary, err := syncLocalSkills(c.Context(), client, pkgs, opts)
+			summary, err := syncLocalSkills(c.Context(), client, pkgs, syncOptions{
+				meta:   meta,
+				prune:  prune,
+				dryRun: dryRun,
+			})
 			if err != nil {
 				return err
 			}
@@ -196,24 +193,42 @@ Existing project, languages, overlay_md, and enabled values are preserved unless
 
 type skillsSyncClient interface {
 	ListReviewSkills(ctx context.Context, filter store.ReviewSkillFilter) ([]store.ReviewSkill, error)
+	ListProjectAliases(ctx context.Context) ([]store.ProjectAlias, error)
 	UpsertReviewSkill(ctx context.Context, in *store.UpsertReviewSkillInput) (store.ReviewSkill, error)
 	DeleteReviewSkill(ctx context.Context, name string) (bool, error)
 }
 
 type syncOptions struct {
-	project    string
-	projectSet bool
-	langs      []string
-	langsSet   bool
-	overlayMD  string
-	overlaySet bool
-	enabled    bool
-	enabledSet bool
-	prune      bool
-	dryRun     bool
+	meta   store.UpsertReviewSkillInput
+	prune  bool
+	dryRun bool
+}
+
+func resolveProjectAliasWithClient(ctx context.Context, client skillsSyncClient, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	aliases, err := client.ListProjectAliases(ctx)
+	if err != nil {
+		return "", fmt.Errorf("list project aliases: %w", err)
+	}
+	for i := range aliases {
+		if aliases[i].Alias == raw {
+			return aliases[i].Canonical, nil
+		}
+	}
+	return raw, nil
 }
 
 func syncLocalSkills(ctx context.Context, client skillsSyncClient, pkgs []localSkillPackage, opts syncOptions) (skillsSyncSummary, error) {
+	wantProject := ""
+	if opts.meta.Project != nil {
+		var err error
+		wantProject, err = resolveProjectAliasWithClient(ctx, client, *opts.meta.Project)
+		if err != nil {
+			return skillsSyncSummary{}, err
+		}
+	}
 	existingList, err := client.ListReviewSkills(ctx, store.ReviewSkillFilter{IncludeDisabled: true})
 	if err != nil {
 		return skillsSyncSummary{}, err
@@ -234,13 +249,15 @@ func syncLocalSkills(ctx context.Context, client skillsSyncClient, pkgs []localS
 		summary.Skills = append(summary.Skills, pkg.name)
 
 		existing, exists := existingByName[pkg.name]
-		effectiveOverlay := opts.overlayMD
-		if !opts.overlaySet && exists {
+		effectiveOverlay := ""
+		if opts.meta.OverlayMD != nil {
+			effectiveOverlay = *opts.meta.OverlayMD
+		} else if exists {
 			effectiveOverlay = existing.OverlayMD
 		}
-		metaChanged := exists && ((opts.projectSet && opts.project != existing.Project) ||
-			(opts.langsSet && !slices.Equal(opts.langs, existing.Languages)) ||
-			(opts.enabledSet && opts.enabled != existing.Enabled))
+		metaChanged := exists && ((opts.meta.Project != nil && wantProject != existing.Project) ||
+			(opts.meta.Languages != nil && !slices.Equal(*opts.meta.Languages, existing.Languages)) ||
+			(opts.meta.Enabled != nil && *opts.meta.Enabled != existing.Enabled))
 		localHash := store.ComputeReviewSkillInputHash(pkg.files, effectiveOverlay)
 		if exists && localHash == existing.ContentHash && !metaChanged {
 			summary.Unchanged++
@@ -256,24 +273,10 @@ func syncLocalSkills(ctx context.Context, client skillsSyncClient, pkgs []localS
 			continue
 		}
 
-		in := &store.UpsertReviewSkillInput{
-			Name:  pkg.name,
-			Files: pkg.files,
-		}
-		if opts.projectSet {
-			in.Project = new(opts.project)
-		}
-		if opts.langsSet {
-			langs := opts.langs
-			in.Languages = &langs
-		}
-		if opts.overlaySet {
-			in.OverlayMD = new(opts.overlayMD)
-		}
-		if opts.enabledSet {
-			in.Enabled = new(opts.enabled)
-		}
-		if _, err := client.UpsertReviewSkill(ctx, in); err != nil {
+		in := opts.meta
+		in.Name = pkg.name
+		in.Files = pkg.files
+		if _, err := client.UpsertReviewSkill(ctx, &in); err != nil {
 			return skillsSyncSummary{}, fmt.Errorf("sync skill %q: %w", pkg.name, err)
 		}
 	}
@@ -296,7 +299,7 @@ func syncLocalSkills(ctx context.Context, client skillsSyncClient, pkgs []localS
 	return summary, nil
 }
 
-func parseRequestedSkillNames(args []string, onlyRaw string) ([]string, error) {
+func parseRequestedSkillNames(args []string, onlyRaw string, onlyChanged bool) ([]string, bool, error) {
 	seen := make(map[string]struct{})
 	var out []string
 	add := func(raw string) error {
@@ -317,16 +320,20 @@ func parseRequestedSkillNames(args []string, onlyRaw string) ([]string, error) {
 	}
 	for _, arg := range args {
 		if err := add(arg); err != nil {
-			return nil, err
+			return nil, true, err
 		}
 	}
 	for item := range strings.SplitSeq(onlyRaw, ",") {
 		if err := add(item); err != nil {
-			return nil, err
+			return nil, true, err
 		}
 	}
+	explicit := len(args) > 0 || onlyChanged
+	if explicit && len(out) == 0 {
+		return nil, true, errors.New("skill selection cannot be empty; omit --only and positional arguments to sync all skills")
+	}
 	slices.Sort(out)
-	return out, nil
+	return out, explicit, nil
 }
 
 func discoverLocalSkillPackages(rawFrom string, requested []string) ([]localSkillPackage, bool, error) {
@@ -339,23 +346,32 @@ func discoverLocalSkillPackages(rawFrom string, requested []string) ([]localSkil
 		return nil, false, fmt.Errorf("skills path %q is not a readable directory", rawFrom)
 	}
 
-	if skillInfo, err := os.Stat(filepath.Join(absFrom, store.ReviewSkillMainFile)); err == nil && !skillInfo.IsDir() {
+	singleSkillFile := filepath.Join(absFrom, store.ReviewSkillMainFile)
+	skillInfo, skillStatErr := os.Stat(singleSkillFile)
+	switch {
+	case skillStatErr == nil:
+		if skillInfo.IsDir() {
+			return nil, false, fmt.Errorf("%s at %q is a directory, want regular file", store.ReviewSkillMainFile, singleSkillFile)
+		}
 		name, err := store.NormalizeReviewSkillName(filepath.Base(absFrom))
 		if err != nil {
 			return nil, false, err
 		}
-		if len(requested) > 0 && !slices.Contains(requested, name) {
+		if len(requested) > 0 && (len(requested) != 1 || requested[0] != name) {
 			return nil, false, fmt.Errorf("single skill directory %q does not match requested skills %v", name, requested)
 		}
-		walkDir := absFrom
-		if r, rErr := filepath.EvalSymlinks(absFrom); rErr == nil {
-			walkDir = r
+		walkDir, err := filepath.EvalSymlinks(absFrom)
+		if err != nil {
+			return nil, false, fmt.Errorf("resolve skill directory %q: %w", absFrom, err)
 		}
 		pkg, err := loadLocalSkillPackage(name, walkDir)
 		if err != nil {
 			return nil, false, err
 		}
 		return []localSkillPackage{pkg}, true, nil
+	case errors.Is(skillStatErr, os.ErrNotExist):
+	default:
+		return nil, false, fmt.Errorf("stat %s: %w", singleSkillFile, skillStatErr)
 	}
 
 	entries, err := os.ReadDir(absFrom)
@@ -369,20 +385,41 @@ func discoverLocalSkillPackages(rawFrom string, requested []string) ([]localSkil
 			continue
 		}
 		entryPath := filepath.Join(absFrom, dirName)
-		entryInfo, statErr := os.Stat(entryPath)
-		if statErr != nil || !entryInfo.IsDir() {
+		linfo, lerr := os.Lstat(entryPath)
+		if lerr != nil {
+			return nil, false, fmt.Errorf("lstat %q: %w", entryPath, lerr)
+		}
+		resolved := entryPath
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			resolved, err = filepath.EvalSymlinks(entryPath)
+			if err != nil {
+				return nil, false, fmt.Errorf("resolve skill symlink %q: %w", entryPath, err)
+			}
+		}
+		entryInfo, statErr := os.Stat(resolved)
+		if statErr != nil {
+			return nil, false, fmt.Errorf("stat skill directory %q: %w", resolved, statErr)
+		}
+		if !entryInfo.IsDir() {
 			continue
 		}
-		if skillInfo, err := os.Stat(filepath.Join(entryPath, store.ReviewSkillMainFile)); err != nil || skillInfo.IsDir() {
+		entrySkillFile := filepath.Join(resolved, store.ReviewSkillMainFile)
+		entrySkillInfo, entrySkillErr := os.Stat(entrySkillFile)
+		if errors.Is(entrySkillErr, os.ErrNotExist) {
 			continue
+		}
+		if entrySkillErr != nil {
+			return nil, false, fmt.Errorf("stat %s: %w", entrySkillFile, entrySkillErr)
+		}
+		if entrySkillInfo.IsDir() {
+			return nil, false, fmt.Errorf("%s at %q is a directory, want regular file", store.ReviewSkillMainFile, entrySkillFile)
 		}
 		norm, normErr := store.NormalizeReviewSkillName(dirName)
 		if normErr != nil {
-			continue
+			return nil, false, fmt.Errorf("invalid skill directory %q: %w", dirName, normErr)
 		}
-		resolved := entryPath
-		if r, rErr := filepath.EvalSymlinks(entryPath); rErr == nil {
-			resolved = r
+		if prev, dup := foundDirs[norm]; dup {
+			return nil, false, fmt.Errorf("duplicate skill name %q: %q collides with %q", norm, resolved, prev)
 		}
 		foundDirs[norm] = resolved
 	}
@@ -479,9 +516,6 @@ func loadLocalSkillPackage(name, skillDir string) (localSkillPackage, error) {
 	if _, err := store.ValidateSkillFrontmatter(name, skillMD); err != nil {
 		return localSkillPackage{}, err
 	}
-	slices.SortFunc(files, func(a, b store.ReviewSkillFileInput) int {
-		return cmp.Compare(a.RelPath, b.RelPath)
-	})
 	return localSkillPackage{name: name, files: files}, nil
 }
 

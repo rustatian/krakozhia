@@ -2065,6 +2065,12 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	if _, err := os.Stat(cachedDirV1); err != nil {
 		t.Fatalf("expected v1 cache dir %s to remain while ws1 and ws2 are open, err=%v", cachedDirV1, err)
 	}
+	if runtime.GOOS != "windows" {
+		linkTargetV2, err := os.Readlink(filepath.Join(ws3.workDir, ".agents", "skills", "rust-review"))
+		if err != nil || !strings.Contains(linkTargetV2, skV2.ContentHash) {
+			t.Fatalf("ws3 codex symlink = %q err=%v, want hash %s", linkTargetV2, err, skV2.ContentHash)
+		}
+	}
 	_ = ws1.Close()
 	if _, err := os.Stat(cachedDirV1); err != nil {
 		t.Fatalf("expected v1 cache dir %s to remain while ws2 is open, err=%v", cachedDirV1, err)
@@ -2078,16 +2084,293 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 		t.Fatalf("unexpected cached SKILL.md v2: %q err=%v", string(rawSkillV2), err)
 	}
 
-	// Corrupted sha256 fails without writing .complete.
-	badResp, badSkill := makeSkillResp("Bad.", "#!/bin/sh\necho bad\n", true)
-	mu.Lock()
-	activeResp, activeSkill = badResp, badSkill
-	mu.Unlock()
-	if _, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, "rev_skills", 1, store.AuditModeFull, 0); err == nil {
-		t.Fatal("expected sha256 mismatch error, got nil")
+	// Removing DB skill prunes stale Codex symlink on next audit.
+	if runtime.GOOS != "windows" {
+		emptyClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+			getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+				return &pb.GetReviewAuditContextResponse{
+					ReviewDetail: &pb.ReviewAuditDetailPayload{
+						Review:   &pb.Review{Id: "rev_skills", Project: "krakozhia", Title: "Skills", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+						Revision: &pb.ReviewRevision{ReviewId: "rev_skills", Revision: 1},
+						Files:    []*pb.ReviewFile{{Path: "lib.rs", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "rust", AfterContent: "pub fn f() {}\n"}},
+					},
+				}, nil
+			},
+		})
+		ws4, _, err := materializeReviewAuditWorkspace(t.Context(), emptyClient, workRoot, nil, nil, "rev_skills", 1, store.AuditModeFull, 0)
+		if err != nil {
+			t.Fatalf("fourth materializeReviewAuditWorkspace: %v", err)
+		}
+		t.Cleanup(func() { _ = ws4.Close() })
+		if _, err := os.Lstat(filepath.Join(ws4.workDir, ".agents", "skills", "rust-review")); !os.IsNotExist(err) {
+			t.Fatalf("expected stale codex symlink removed when DB skill disappeared, err=%v", err)
+		}
 	}
-	if _, err := os.Stat(filepath.Join(workRoot, skillCacheDirName, "rust-review", badSkill.ContentHash, skillCacheCompleteMarker)); !os.IsNotExist(err) {
-		t.Fatalf("corrupted skill must not leave .complete marker, err=%v", err)
+
+	// Per-file sha256 mismatch (mutate file bytes, keep original sha256) fails without writing .complete.
+	fileBadResp, fileBadSkill := makeSkillResp("FileBad.", "#!/bin/sh\necho bad\n", false)
+	fileBadResp.Files[1].Content = []byte("#!/bin/sh\necho tampered\n")
+	mu.Lock()
+	activeResp, activeSkill = fileBadResp, fileBadSkill
+	mu.Unlock()
+	if _, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, "rev_skills", 1, store.AuditModeFull, 0); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("expected file sha256 mismatch error, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workRoot, skillCacheDirName, "rust-review", fileBadSkill.ContentHash, skillCacheCompleteMarker)); !os.IsNotExist(err) {
+		t.Fatalf("file-corrupted skill must not leave .complete marker, err=%v", err)
+	}
+
+	// Bundle hash mismatch (valid per-file sha256, mutate overlay_md) fails without writing .complete.
+	bundleBadResp, bundleBadSkill := makeSkillResp("BundleBad.", "#!/bin/sh\necho ok\n", false)
+	bundleBadResp.Skill.OverlayMd = "Tampered overlay."
+	mu.Lock()
+	activeResp, activeSkill = bundleBadResp, bundleBadSkill
+	mu.Unlock()
+	if _, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, "rev_skills", 1, store.AuditModeFull, 0); err == nil || !strings.Contains(err.Error(), "content hash mismatch") {
+		t.Fatalf("expected bundle content hash mismatch error, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workRoot, skillCacheDirName, "rust-review", bundleBadSkill.ContentHash, skillCacheCompleteMarker)); !os.IsNotExist(err) {
+		t.Fatalf("bundle-corrupted skill must not leave .complete marker, err=%v", err)
+	}
+}
+
+func makeTestSkillBundle(name, overlay string, enabled bool) (*pb.GetReviewSkillResponse, store.ReviewSkill) {
+	mainBytes := []byte("---\nname: " + name + "\ndescription: DB " + name + ".\n---\n# " + name + "\n")
+	files := []store.ReviewSkillFile{
+		{SkillName: name, RelPath: "SKILL.md", Content: mainBytes, SHA256: store.SHA256Hex(mainBytes)},
+	}
+	hash := store.ComputeReviewSkillContentHash(files, overlay)
+	sk := store.ReviewSkill{Name: name, Description: "DB " + name + ".", OverlayMD: overlay, ContentHash: hash, Enabled: enabled}
+	return &pb.GetReviewSkillResponse{
+		Skill: &pb.ReviewSkill{Name: sk.Name, Description: sk.Description, OverlayMd: sk.OverlayMD, ContentHash: sk.ContentHash, Enabled: enabled},
+		Files: []*pb.ReviewSkillFile{{RelPath: "SKILL.md", Content: mainBytes, Sha256: files[0].SHA256}},
+	}, sk
+}
+
+func TestMaterializeDBSkillsRefreshesOnSkillChange(t *testing.T) {
+	t.Parallel()
+
+	workRoot := filepath.Join(t.TempDir(), "work")
+	respV1, skV1 := makeTestSkillBundle("refresh-skill", "v1", true)
+	respV2, skV2 := makeTestSkillBundle("refresh-skill", "v2", true)
+	var ctxCalls atomic.Int32
+	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+			sk := skV1
+			if ctxCalls.Add(1) > 1 {
+				sk = skV2
+			}
+			return &pb.GetReviewAuditContextResponse{
+				ReviewDetail: &pb.ReviewAuditDetailPayload{
+					Review:   &pb.Review{Id: "rev_refresh", Project: "krakozhia", Title: "Refresh", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+					Revision: &pb.ReviewRevision{ReviewId: "rev_refresh", Revision: 1},
+					Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "go", AfterContent: "package main\n"}},
+				},
+				ReviewSkills: []*pb.ReviewSkill{{Name: sk.Name, Description: sk.Description, ContentHash: sk.ContentHash, Enabled: true}},
+			}, nil
+		},
+		getSkill: func(_ context.Context, _ *pb.GetReviewSkillRequest) (*pb.GetReviewSkillResponse, error) {
+			if ctxCalls.Load() == 1 {
+				return respV2, nil
+			}
+			return respV2, nil
+		},
+	})
+	_ = respV1
+
+	ws, _, err := materializeReviewAuditWorkspace(t.Context(), apiClient, workRoot, nil, nil, "rev_refresh", 1, store.AuditModeFull, 0)
+	if err != nil {
+		t.Fatalf("materializeReviewAuditWorkspace: %v", err)
+	}
+	t.Cleanup(func() { _ = ws.Close() })
+	if ctxCalls.Load() != 2 {
+		t.Fatalf("ctxCalls = %d, want 2 (1 refresh after skill changed)", ctxCalls.Load())
+	}
+	raw, err := os.ReadFile(filepath.Join(workRoot, skillCacheDirName, "refresh-skill", skV2.ContentHash, "SKILL.md"))
+	if err != nil || !strings.Contains(string(raw), "v2") {
+		t.Fatalf("expected v2 cached SKILL.md, got %q err=%v", string(raw), err)
+	}
+}
+
+func TestMaterializeDBSkillsStaleCacheHitDoesNotEvictNewer(t *testing.T) {
+	t.Parallel()
+
+	workRoot := filepath.Join(t.TempDir(), "work")
+	respV1, skV1 := makeTestSkillBundle("stale-hit-skill", "v1", true)
+	respV2, skV2 := makeTestSkillBundle("stale-hit-skill", "v2", true)
+	cacheRoot := filepath.Join(workRoot, skillCacheDirName)
+
+	var (
+		mu      sync.Mutex
+		curResp = respV1
+	)
+	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getSkill: func(_ context.Context, _ *pb.GetReviewSkillRequest) (*pb.GetReviewSkillResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return curResp, nil
+		},
+	})
+
+	pins1, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{skV1})
+	if err != nil {
+		t.Fatalf("materialize v1: %v", err)
+	}
+	defer releaseDBSkillPins(pins1)
+
+	mu.Lock()
+	curResp = respV2
+	mu.Unlock()
+	pins2, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{skV2})
+	if err != nil {
+		t.Fatalf("materialize v2: %v", err)
+	}
+
+	// Second audit hits H1 on disk after H2 became latest.
+	pins3, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{skV1})
+	if err != nil {
+		t.Fatalf("stale cache hit v1: %v", err)
+	}
+	defer releaseDBSkillPins(pins3)
+
+	releaseDBSkillPins(pins2)
+	if _, err := os.Stat(filepath.Join(cacheRoot, "stale-hit-skill", skV2.ContentHash)); err != nil {
+		t.Fatalf("expected latest H2 cache dir to survive after stale H1 hit and H2 close, err=%v", err)
+	}
+}
+
+func TestMaterializeDBSkillsExternalLeaseAndOrphanCleanup(t *testing.T) {
+	t.Parallel()
+
+	workRoot := filepath.Join(t.TempDir(), "work")
+	respV1, skV1 := makeTestSkillBundle("lease-skill", "v1", true)
+	respV2, skV2 := makeTestSkillBundle("lease-skill", "v2", true)
+	skillParent := filepath.Join(workRoot, skillCacheDirName, "lease-skill")
+
+	var (
+		mu      sync.Mutex
+		curResp = respV1
+	)
+	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getSkill: func(_ context.Context, _ *pb.GetReviewSkillRequest) (*pb.GetReviewSkillResponse, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return curResp, nil
+		},
+	})
+
+	pins1, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{skV1})
+	if err != nil {
+		t.Fatalf("materialize v1: %v", err)
+	}
+	extLease := filepath.Join(skillParent, skillCacheLeasePrefix+skV1.ContentHash+"-external")
+	if err := os.WriteFile(extLease, nil, 0o600); err != nil {
+		t.Fatalf("write external lease: %v", err)
+	}
+	orphanTmp := filepath.Join(skillParent, skillCacheTmpPrefix+"orphan")
+	if err := os.MkdirAll(orphanTmp, 0o700); err != nil {
+		t.Fatalf("mkdir orphan tmp: %v", err)
+	}
+	oldTime := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(orphanTmp, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes orphan tmp: %v", err)
+	}
+
+	mu.Lock()
+	curResp = respV2
+	mu.Unlock()
+	pins2, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{skV2})
+	if err != nil {
+		t.Fatalf("materialize v2: %v", err)
+	}
+	t.Cleanup(func() { releaseDBSkillPins(pins2) })
+	releaseDBSkillPins(pins1)
+
+	if _, err := os.Stat(filepath.Join(skillParent, skV1.ContentHash)); err != nil {
+		t.Fatalf("expected external lease to protect H1 dir, err=%v", err)
+	}
+	if _, err := os.Stat(orphanTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected old orphan .tmp dir removed, err=%v", err)
+	}
+
+	expired := time.Now().Add(-(skillCacheLeaseMaxAge + time.Minute))
+	if err := os.Chtimes(extLease, expired, expired); err != nil {
+		t.Fatalf("chtimes ext lease: %v", err)
+	}
+	skillCacheMu.Lock()
+	trash := stageStaleSkillTrashLocked(skillParent, skV2.ContentHash)
+	skillCacheMu.Unlock()
+	for _, p := range trash {
+		removeReadOnlyTree(p)
+	}
+	if _, err := os.Stat(filepath.Join(skillParent, skV1.ContentHash)); !os.IsNotExist(err) {
+		t.Fatalf("expected H1 removed after external lease expired, err=%v", err)
+	}
+	if _, err := os.Stat(extLease); !os.IsNotExist(err) {
+		t.Fatalf("expected expired lease file removed, err=%v", err)
+	}
+}
+
+func TestMaterializeDBSkillsDoesNotBlockConcurrentCacheHitOrClose(t *testing.T) {
+	t.Parallel()
+
+	workRoot := filepath.Join(t.TempDir(), "work")
+	fastResp, fastSk := makeTestSkillBundle("fast-skill", "fast", true)
+	slowResp, slowSk := makeTestSkillBundle("slow-skill", "slow", true)
+	slowEntered := make(chan struct{})
+	releaseSlow := make(chan struct{})
+
+	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getSkill: func(_ context.Context, req *pb.GetReviewSkillRequest) (*pb.GetReviewSkillResponse, error) {
+			if req.GetName() == "slow-skill" {
+				close(slowEntered)
+				<-releaseSlow
+				return slowResp, nil
+			}
+			return fastResp, nil
+		},
+	})
+
+	// Warm fast-skill.
+	warmPins, _, err := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{fastSk})
+	if err != nil {
+		t.Fatalf("warm fast-skill: %v", err)
+	}
+	releaseDBSkillPins(warmPins)
+
+	slowDone := make(chan error, 1)
+	go func() {
+		pins, _, fetchErr := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{slowSk})
+		if fetchErr == nil {
+			releaseDBSkillPins(pins)
+		}
+		slowDone <- fetchErr
+	}()
+	<-slowEntered
+
+	fastDone := make(chan error, 1)
+	go func() {
+		pins, _, fetchErr := materializeDBSkills(t.Context(), apiClient, workRoot, []store.ReviewSkill{fastSk})
+		if fetchErr == nil {
+			releaseDBSkillPins(pins)
+		}
+		fastDone <- fetchErr
+	}()
+
+	select {
+	case err := <-fastDone:
+		if err != nil {
+			close(releaseSlow)
+			t.Fatalf("concurrent fast-skill hit failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseSlow)
+		t.Fatal("fast-skill cache hit and release blocked on slow-skill RPC")
+	}
+
+	close(releaseSlow)
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow-skill fetch failed: %v", err)
 	}
 }
 

@@ -1024,7 +1024,7 @@ type auditWorkspace struct {
 	workDir            string
 	refDir             string
 	repoMapDir         string
-	dbSkillDirs        []string
+	dbSkillPins        []pinnedSkillDir
 	skillDirs          []string
 	hostSkillCount     int
 	globalInstructions string
@@ -1039,8 +1039,8 @@ func (ws *auditWorkspace) Close() error {
 	if ws == nil {
 		return nil
 	}
-	releaseDBSkillDirs(ws.dbSkillDirs)
-	ws.dbSkillDirs = nil
+	releaseDBSkillPins(ws.dbSkillPins)
+	ws.dbSkillPins = nil
 	if ws.jobDir != "" {
 		return os.RemoveAll(ws.jobDir)
 	}
@@ -1066,21 +1066,39 @@ func materializeReviewAuditWorkspace(
 	if mode == store.AuditModeDelta && baseRevision > 0 {
 		reqBaseRev = baseRevision
 	}
-	bundle, err := apiClient.GetReviewAuditContext(ctx, reviewID, revision, reqBaseRev)
-	if err != nil {
+	// Keep a stable per-review root so resumed Codex threads keep a valid working directory across turns.
+	baseRoot := cmp.Or(strings.TrimSpace(workRoot), filepath.Join(os.TempDir(), "krakozhia-review-work"))
+	var (
+		bundle      api.ReviewAuditContextResponse
+		dbSkillPins []pinnedSkillDir
+		dbSkills    []hostSkillEntry
+		err         error
+	)
+	for attempt := range 2 {
+		bundle, err = apiClient.GetReviewAuditContext(ctx, reviewID, revision, reqBaseRev)
+		if err != nil {
+			return nil, api.ReviewDetailResponse{}, err
+		}
+		dbSkillPins, dbSkills, err = materializeDBSkills(ctx, apiClient, baseRoot, bundle.ReviewSkills)
+		if err == nil {
+			break
+		}
+		if attempt == 0 && errors.Is(err, errReviewSkillChanged) {
+			continue
+		}
 		return nil, api.ReviewDetailResponse{}, err
 	}
 	detail := bundle.ReviewDetail
 
-	// Keep a stable per-review root so resumed Codex threads keep a valid working directory across turns.
-	baseRoot := cmp.Or(strings.TrimSpace(workRoot), filepath.Join(os.TempDir(), "krakozhia-review-work"))
 	stableReviewDir := filepath.Join(baseRoot, sanitizePathToken(reviewID))
 	if err := os.MkdirAll(stableReviewDir, 0o700); err != nil {
+		releaseDBSkillPins(dbSkillPins)
 		return nil, api.ReviewDetailResponse{}, err
 	}
 
 	jobDir, err := os.MkdirTemp(stableReviewDir, "job-*")
 	if err != nil {
+		releaseDBSkillPins(dbSkillPins)
 		return nil, api.ReviewDetailResponse{}, err
 	}
 
@@ -1105,10 +1123,9 @@ func materializeReviewAuditWorkspace(
 			designDocID = strings.TrimSpace(bundle.DesignDoc.ID)
 		}
 	}
-	dbSkillDirs, dbSkills, err := materializeDBSkills(ctx, apiClient, baseRoot, bundle.ReviewSkills)
-	if err != nil {
-		_ = os.RemoveAll(jobDir)
-		return nil, api.ReviewDetailResponse{}, err
+	dbSkillDirs := make([]string, len(dbSkillPins))
+	for i := range dbSkillPins {
+		dbSkillDirs[i] = dbSkillPins[i].dir
 	}
 	hostDirs, hostOnlySkills := discoverHostSkills(defaultHostSkillRoots(extraSkillDirs))
 	skillDirs, hostSkills := mergeSkillEntries(dbSkillDirs, dbSkills, hostDirs, hostOnlySkills)
@@ -1182,7 +1199,7 @@ func materializeReviewAuditWorkspace(
 		workDir:            stableReviewDir,
 		refDir:             refDir,
 		repoMapDir:         repoMapDir,
-		dbSkillDirs:        dbSkillDirs,
+		dbSkillPins:        dbSkillPins,
 		skillDirs:          skillDirs,
 		hostSkillCount:     len(hostSkills) + 1,
 		globalInstructions: globalInstructions,
