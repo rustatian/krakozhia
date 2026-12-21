@@ -845,8 +845,16 @@ func TestWorkerHelperProcess(t *testing.T) {
 		_, _ = os.Stdout.WriteString(`{"conversation_id":"fresh-conv-88"}` + "\n")
 		os.Exit(0)
 	case "dump_env":
-		for _, kv := range os.Environ() {
-			_, _ = os.Stdout.WriteString(kv + "\n")
+		for _, key := range []string{
+			"KRAKOZHIA_TUTORIAL_CLAIM_TOKEN",
+			"GOPATH",
+			"KRAKOZHIA_WORKER_GITHUB_TOKEN",
+			"GITHUB_TOKEN",
+			"AWS_SECRET_ACCESS_KEY",
+		} {
+			if val, ok := os.LookupEnv(key); ok {
+				_, _ = os.Stdout.WriteString(key + "=" + val + "\n")
+			}
 		}
 		os.Exit(0)
 	default:
@@ -857,6 +865,7 @@ func TestWorkerHelperProcess(t *testing.T) {
 func TestRunExternalAgentScrubsEnv(t *testing.T) {
 	agent := writeHelperAgentScript(t, map[string]string{"KRK_HELPER_MODE": "dump_env"})
 	gopath := t.TempDir()
+	t.Setenv("KRAKOZHIA_API_TOKEN", "")
 	t.Setenv("KRAKOZHIA_WORKER_GITHUB_TOKEN", "ghp_worker_secret")
 	t.Setenv("GITHUB_TOKEN", "ghp_host_secret")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws_secret")

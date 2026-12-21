@@ -251,8 +251,8 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 			args: []string{"review", "worker", "--help"},
 			wantContains: []string{
 				"--workflow-worker",
-				"KRAKOZHIA_WORKER_GITHUB_TOKEN",
-				"KRAKOZHIA_WORKER_GITHUB_TOKENS",
+				"KRAKOZHIA_WORKER_GITHUB_TOKEN ",
+				"KRAKOZHIA_WORKER_GITHUB_TOKENS ",
 			},
 		},
 		{

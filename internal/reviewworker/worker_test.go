@@ -2486,7 +2486,16 @@ func TestRunReviewerCLIScrubsEnv(t *testing.T) {
 	t.Setenv("KRAKOZHIA_API_TOKEN", "krk_keep_token")
 
 	bin := filepath.Join(t.TempDir(), "fake-agy")
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\nenv\n"), 0o700); err != nil {
+	probeScript := "#!/bin/sh\n" +
+		"printf 'KRAKOZHIA_API_TOKEN=%s\\n' \"${KRAKOZHIA_API_TOKEN-}\"\n" +
+		"[ -n \"${HOME+x}\" ] && printf 'HOME=\\n'\n" +
+		"[ -n \"${PATH+x}\" ] && printf 'PATH=\\n'\n" +
+		"[ -n \"${KRAKOZHIA_WORKER_GITHUB_TOKEN+x}\" ] && printf 'KRAKOZHIA_WORKER_GITHUB_TOKEN\\n'\n" +
+		"[ -n \"${GITHUB_TOKEN+x}\" ] && printf 'GITHUB_TOKEN\\n'\n" +
+		"[ -n \"${AWS_SECRET_ACCESS_KEY+x}\" ] && printf 'AWS_SECRET_ACCESS_KEY\\n'\n" +
+		"[ -n \"${OPENAI_API_KEY+x}\" ] && printf 'OPENAI_API_KEY\\n'\n" +
+		"exit 0\n"
+	if err := os.WriteFile(bin, []byte(probeScript), 0o700); err != nil {
 		t.Fatalf("write fake-agy: %v", err)
 	}
 	res, err := runReviewerCLI(t.Context(), &reviewerRunOptions{

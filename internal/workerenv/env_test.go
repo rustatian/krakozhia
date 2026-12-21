@@ -2,6 +2,7 @@ package workerenv
 
 import (
 	"os"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -13,6 +14,7 @@ func TestFilterAllowlistAndOverrides(t *testing.T) {
 		"PATH=/usr/local/bin:/usr/bin",
 		"HOME=/home/worker",
 		"CODEX_HOME=/home/worker/.codex",
+		"CLAUDE_CONFIG_DIR=/home/worker/.claude",
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 		"KRAKOZHIA_API_TOKEN=krk-tok",
 		"KRAKOZHIA_GRPC_URL=grpc://krakozhia:9091",
@@ -33,7 +35,10 @@ func TestFilterAllowlistAndOverrides(t *testing.T) {
 		"TEMPORAL_ADDRESS=temporal:7233",
 		"GOPATH=/go",
 		"CARGO_HOME=/cargo",
+		"ALL_PROXY=socks5://proxy:1080",
+		"all_proxy=socks5://proxy-lower:1080",
 		"http_proxy=http://old-proxy:8080",
+		"HTTP_PROXY=http://old-upper-proxy:8080",
 	}
 
 	cases := []struct {
@@ -51,9 +56,11 @@ func TestFilterAllowlistAndOverrides(t *testing.T) {
 				"PATH=/usr/local/bin:/usr/bin",
 				"HOME=/home/worker",
 				"CODEX_HOME=/home/worker/.codex",
+				"CLAUDE_CONFIG_DIR=/home/worker/.claude",
 				"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 				"KRAKOZHIA_API_TOKEN=krk-tok",
 				"KRAKOZHIA_GRPC_URL=grpc://krakozhia:9091",
+				"ALL_PROXY=socks5://proxy:1080",
 				"HTTP_PROXY=http://new-proxy:8080",
 			},
 			wantLack: []string{
@@ -75,6 +82,7 @@ func TestFilterAllowlistAndOverrides(t *testing.T) {
 				"GOPATH=/go",
 				"CARGO_HOME=/cargo",
 				"http_proxy=http://old-proxy:8080",
+				"HTTP_PROXY=http://old-upper-proxy:8080",
 			},
 		},
 		{
@@ -127,6 +135,10 @@ func TestFilterGitEnv(t *testing.T) {
 		"GIT_CONFIG_NOSYSTEM=0",
 		"GIT_ASKPASS=/evil",
 		"CODEX_HOME=/home/worker/.codex",
+		"CLAUDE_CONFIG_DIR=/home/worker/.claude",
+		"http_proxy=http://proxy-lower:8080",
+		"HTTP_PROXY=http://proxy-upper:8080",
+		"ALL_PROXY=socks5://proxy:1080",
 	}
 
 	got := FilterGitEnv(sampleEnv, "GIT_ASKPASS=/safe/askpass.sh")
@@ -137,6 +149,11 @@ func TestFilterGitEnv(t *testing.T) {
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=" + os.DevNull,
 		"GIT_ASKPASS=/safe/askpass.sh",
+		"HTTP_PROXY=http://proxy-upper:8080",
+		"ALL_PROXY=socks5://proxy:1080",
+	}
+	if runtime.GOOS != "windows" {
+		wantHas = append(wantHas, "http_proxy=http://proxy-lower:8080")
 	}
 	wantLack := []string{
 		"KRAKOZHIA_API_TOKEN=krk-secret",
@@ -144,6 +161,7 @@ func TestFilterGitEnv(t *testing.T) {
 		"GIT_CONFIG_NOSYSTEM=0",
 		"GIT_ASKPASS=/evil",
 		"CODEX_HOME=/home/worker/.codex",
+		"CLAUDE_CONFIG_DIR=/home/worker/.claude",
 	}
 	for _, w := range wantHas {
 		if !slices.Contains(got, w) {

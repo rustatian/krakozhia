@@ -36,7 +36,7 @@ RUN apt-get update \
 
 COPY --from=go-build /out/krakozhia /usr/local/bin/krakozhia
 COPY --from=go-build /out/go-modern-guidelines/go-modern-guidelines /usr/local/bin/go-modern-guidelines
-COPY --from=go-build --chown=65532:65532 /out/go-modern-guidelines/go-modern-guidelines "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines"
+RUN ln -s /usr/local/bin/go-modern-guidelines "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines"
 COPY --from=cli-fetch /out/codex /usr/local/bin/codex
 
 ENV HOME=/home/worker \
@@ -49,6 +49,8 @@ WORKDIR /work
 RUN krakozhia help >/dev/null \
  && codex --version \
  && go-modern-guidelines --version \
+ && test -x "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines" \
+ && "/home/worker/.cache/go-modern-guidelines/${GO_MODERN_GUIDELINES_VERSION}/go-modern-guidelines" --version \
  && git --version \
  && rg --version
 

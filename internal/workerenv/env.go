@@ -3,6 +3,8 @@ package workerenv
 
 import (
 	"os"
+	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -59,6 +61,7 @@ var baseAllowedEnvKeys = map[string]struct{}{
 	"NODE_EXTRA_CA_CERTS":         {},
 	"HTTP_PROXY":                  {},
 	"HTTPS_PROXY":                 {},
+	"ALL_PROXY":                   {},
 	"NO_PROXY":                    {},
 	"KRAKOZHIA_CONFIG":            {},
 	"KRAKOZHIA_GRPC_URL":          {},
@@ -67,6 +70,7 @@ var baseAllowedEnvKeys = map[string]struct{}{
 	"KRAKOZHIA_STATE_DIR":         {},
 	"AGY_CLI_DISABLE_AUTO_UPDATE": {},
 	"ANTIGRAVITY_HOME":            {},
+	"CLAUDE_CONFIG_DIR":           {},
 	"CODEX_HOME":                  {},
 }
 
@@ -101,6 +105,7 @@ var gitAllowedEnvKeys = map[string]struct{}{
 	"CURL_CA_BUNDLE": {},
 	"HTTP_PROXY":     {},
 	"HTTPS_PROXY":    {},
+	"ALL_PROXY":      {},
 	"NO_PROXY":       {},
 }
 
@@ -137,30 +142,40 @@ func FilterGitEnv(environ []string, extra ...string) []string {
 
 func filterEntries(environ []string, allow func(upperKey string) bool, extra []string) []string {
 	out := make([]string, 0, len(extra)+16)
-	indexByUpperKey := make(map[string]int, len(extra)+16)
+	indexByKey := make(map[string]int, len(extra)+16)
+	caseInsensitive := runtime.GOOS == "windows"
 
-	appendEntry := func(entry string, force bool) {
+	for _, entry := range environ {
 		key, _, ok := strings.Cut(entry, "=")
 		if !ok || key == "" {
-			return
+			continue
 		}
 		upper := strings.ToUpper(key)
-		if !force && !allow(upper) {
-			return
+		if !allow(upper) {
+			continue
 		}
-		if idx, exists := indexByUpperKey[upper]; exists {
+		dedupKey := key
+		if caseInsensitive {
+			dedupKey = upper
+		}
+		if idx, exists := indexByKey[dedupKey]; exists {
 			out[idx] = entry
-			return
+			continue
 		}
-		indexByUpperKey[upper] = len(out)
+		indexByKey[dedupKey] = len(out)
 		out = append(out, entry)
 	}
 
-	for _, entry := range environ {
-		appendEntry(entry, false)
-	}
 	for _, entry := range extra {
-		appendEntry(entry, true)
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			continue
+		}
+		out = slices.DeleteFunc(out, func(existing string) bool {
+			k, _, _ := strings.Cut(existing, "=")
+			return strings.EqualFold(k, key)
+		})
+		out = append(out, entry)
 	}
 	return out
 }
