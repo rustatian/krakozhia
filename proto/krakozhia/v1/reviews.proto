@@ -27,6 +27,7 @@ service ReviewService {
   rpc GetReviewAudit(GetReviewAuditRequest) returns (GetReviewAuditResponse);
   rpc CancelReviewAudit(CancelReviewAuditRequest) returns (CancelReviewAuditResponse);
   rpc GetReviewAuditPrompts(GetReviewAuditPromptsRequest) returns (GetReviewAuditPromptsResponse);
+  rpc RecordReviewAuditPrompt(RecordReviewAuditPromptRequest) returns (RecordReviewAuditPromptResponse);
   rpc UpdateReviewAuditRunStatus(UpdateReviewAuditRunStatusRequest) returns (UpdateReviewAuditRunStatusResponse);
   rpc CompleteReviewAuditRun(CompleteReviewAuditRunRequest) returns (CompleteReviewAuditRunResponse);
   rpc FailReviewAuditRun(FailReviewAuditRunRequest) returns (FailReviewAuditRunResponse);
@@ -539,8 +540,45 @@ message GetReviewAuditPromptsRequest {
   string audit_id = 2;
 }
 
+enum ReviewAuditPromptPhase {
+  REVIEW_AUDIT_PROMPT_PHASE_UNSPECIFIED = 0;
+  REVIEW_AUDIT_PROMPT_PHASE_PASS1 = 1;
+  REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP = 2;
+  REVIEW_AUDIT_PROMPT_PHASE_PLANNER = 3;
+  REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER = 4;
+}
+
+message ReviewAuditPromptHistoryEntry {
+  int64 id = 1;
+  string audit_id = 2;
+  string node_key = 3;
+  int32 attempt = 4;
+  ReviewAuditPromptPhase phase = 5;
+  optional int64 finding_id = 6;
+  optional int64 message_id = 7;
+  string prompt_md = 8;
+  repeated InjectedContextItem injected_context = 9;
+  google.protobuf.Timestamp created_at = 10;
+}
+
+message RecordReviewAuditPromptRequest {
+  string review_id = 1;
+  string audit_id = 2;
+  string node_key = 3;
+  ReviewAuditPromptPhase phase = 4;
+  optional int64 finding_id = 5;
+  optional int64 message_id = 6;
+  string prompt_md = 7;
+  repeated InjectedContextItem injected_context = 8;
+}
+
+message RecordReviewAuditPromptResponse {
+  ReviewAuditPromptHistoryEntry entry = 1;
+}
+
 message GetReviewAuditPromptsResponse {
   repeated ReviewAuditRunPrompt prompts = 1;
+  repeated ReviewAuditPromptHistoryEntry history = 2;
 }
 
 message UpdateReviewAuditRunStatusRequest {
@@ -740,6 +778,8 @@ message ReviewSkill {
   int64 total_bytes = 9;
   google.protobuf.Timestamp created_at = 10;
   google.protobuf.Timestamp updated_at = 11;
+  repeated string path_patterns = 12;
+  repeated string lenses = 13;
 }
 
 message ReviewSkillFile {
@@ -762,6 +802,8 @@ message ListReviewSkillsRequest {
   bool include_language_agnostic = 4;
   bool language_agnostic_only = 5;
   bool include_disabled = 6;
+  repeated string file_paths = 7;
+  string lens = 8;
 }
 
 message ListReviewSkillsResponse {
@@ -781,6 +823,10 @@ message ReviewSkillLanguages {
   repeated string values = 1;
 }
 
+message ReviewSkillStringList {
+  repeated string values = 1;
+}
+
 message UpsertReviewSkillRequest {
   string name = 1;
   optional string project = 2;
@@ -788,6 +834,8 @@ message UpsertReviewSkillRequest {
   optional string overlay_md = 4;
   optional bool enabled = 5;
   repeated ReviewSkillFileInput files = 6;
+  ReviewSkillStringList path_patterns = 7;
+  ReviewSkillStringList lenses = 8;
 }
 
 message UpsertReviewSkillResponse {

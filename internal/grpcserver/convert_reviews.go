@@ -831,22 +831,72 @@ func injectedContextItemsFromProto(items []*pb.InjectedContextItem) []store.Inje
 	return out
 }
 
+func reviewAuditPromptPhaseToProto(phase string) pb.ReviewAuditPromptPhase {
+	switch phase {
+	case store.ReviewAuditPromptPhasePass1:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PASS1
+	case store.ReviewAuditPromptPhaseFollowup:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP
+	case store.ReviewAuditPromptPhasePlanner:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PLANNER
+	case store.ReviewAuditPromptPhaseSynthesizer:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER
+	default:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_UNSPECIFIED
+	}
+}
+
+func reviewAuditPromptPhaseFromProto(phase pb.ReviewAuditPromptPhase) (string, error) {
+	switch phase {
+	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PASS1:
+		return store.ReviewAuditPromptPhasePass1, nil
+	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP:
+		return store.ReviewAuditPromptPhaseFollowup, nil
+	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PLANNER:
+		return store.ReviewAuditPromptPhasePlanner, nil
+	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER:
+		return store.ReviewAuditPromptPhaseSynthesizer, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported prompt phase %s", store.ErrInvalidInput, phase.String())
+	}
+}
+
+func reviewAuditPromptHistoryEntryToProto(e *store.ReviewAuditPromptHistoryEntry) *pb.ReviewAuditPromptHistoryEntry {
+	if e == nil {
+		return nil
+	}
+	return &pb.ReviewAuditPromptHistoryEntry{
+		Id:              e.ID,
+		AuditId:         e.AuditID,
+		NodeKey:         e.NodeKey,
+		Attempt:         clampInt32(e.Attempt),
+		Phase:           reviewAuditPromptPhaseToProto(e.Phase),
+		FindingId:       e.FindingID,
+		MessageId:       e.MessageID,
+		PromptMd:        e.PromptMD,
+		InjectedContext: injectedContextItemsToProto(e.InjectedContext),
+		CreatedAt:       toTimestamp(e.CreatedAt),
+	}
+}
+
 func reviewSkillToProto(sk *store.ReviewSkill) *pb.ReviewSkill {
 	if sk == nil {
 		return nil
 	}
 	return &pb.ReviewSkill{
-		Name:        sk.Name,
-		Description: sk.Description,
-		Project:     sk.Project,
-		Languages:   sk.Languages,
-		OverlayMd:   sk.OverlayMD,
-		ContentHash: sk.ContentHash,
-		Enabled:     sk.Enabled,
-		FileCount:   clampInt32(sk.FileCount),
-		TotalBytes:  sk.TotalBytes,
-		CreatedAt:   toTimestamp(sk.CreatedAt),
-		UpdatedAt:   toTimestamp(sk.UpdatedAt),
+		Name:         sk.Name,
+		Description:  sk.Description,
+		Project:      sk.Project,
+		Languages:    sk.Languages,
+		PathPatterns: sk.PathPatterns,
+		Lenses:       sk.Lenses,
+		OverlayMd:    sk.OverlayMD,
+		ContentHash:  sk.ContentHash,
+		Enabled:      sk.Enabled,
+		FileCount:    clampInt32(sk.FileCount),
+		TotalBytes:   sk.TotalBytes,
+		CreatedAt:    toTimestamp(sk.CreatedAt),
+		UpdatedAt:    toTimestamp(sk.UpdatedAt),
 	}
 }
 

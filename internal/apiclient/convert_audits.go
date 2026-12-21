@@ -490,26 +490,104 @@ func injectedContextItemsToProto(items []store.InjectedContextItem) []*pb.Inject
 	return out
 }
 
+func injectedContextItemsFromProto(items []*pb.InjectedContextItem) []store.InjectedContextItem {
+	out := make([]store.InjectedContextItem, 0, len(items))
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		out = append(out, store.InjectedContextItem{
+			Name:        it.GetName(),
+			Kind:        it.GetKind(),
+			Description: it.GetDescription(),
+			ContentMD:   it.GetContentMd(),
+		})
+	}
+	return out
+}
+
+func reviewAuditPromptPhaseToProto(phase string) (pb.ReviewAuditPromptPhase, error) {
+	switch phase {
+	case store.ReviewAuditPromptPhasePass1:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PASS1, nil
+	case store.ReviewAuditPromptPhaseFollowup:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP, nil
+	case store.ReviewAuditPromptPhasePlanner:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PLANNER, nil
+	case store.ReviewAuditPromptPhaseSynthesizer:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER, nil
+	default:
+		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_UNSPECIFIED, invalidArgError("unsupported prompt phase " + phase)
+	}
+}
+
+func reviewAuditPromptPhaseFromProto(phase pb.ReviewAuditPromptPhase) string {
+	switch phase {
+	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PASS1:
+		return store.ReviewAuditPromptPhasePass1
+	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP:
+		return store.ReviewAuditPromptPhaseFollowup
+	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PLANNER:
+		return store.ReviewAuditPromptPhasePlanner
+	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER:
+		return store.ReviewAuditPromptPhaseSynthesizer
+	default:
+		return ""
+	}
+}
+
+func reviewAuditPromptHistoryEntryFromProto(e *pb.ReviewAuditPromptHistoryEntry) store.ReviewAuditPromptHistoryEntry {
+	if e == nil {
+		return store.ReviewAuditPromptHistoryEntry{InjectedContext: []store.InjectedContextItem{}}
+	}
+	return store.ReviewAuditPromptHistoryEntry{
+		ID:              e.GetId(),
+		AuditID:         e.GetAuditId(),
+		NodeKey:         e.GetNodeKey(),
+		Attempt:         int(e.GetAttempt()),
+		Phase:           reviewAuditPromptPhaseFromProto(e.GetPhase()),
+		FindingID:       e.FindingId,
+		MessageID:       e.MessageId,
+		PromptMD:        e.GetPromptMd(),
+		InjectedContext: injectedContextItemsFromProto(e.GetInjectedContext()),
+		CreatedAt:       fromTimestamp(e.GetCreatedAt()),
+	}
+}
+
 func reviewSkillFromProto(sk *pb.ReviewSkill) store.ReviewSkill {
 	if sk == nil {
-		return store.ReviewSkill{Languages: []string{}}
+		return store.ReviewSkill{
+			Languages:    []string{},
+			PathPatterns: []string{},
+			Lenses:       []string{},
+		}
 	}
 	langs := sk.GetLanguages()
 	if langs == nil {
 		langs = []string{}
 	}
+	paths := sk.GetPathPatterns()
+	if paths == nil {
+		paths = []string{}
+	}
+	lenses := sk.GetLenses()
+	if lenses == nil {
+		lenses = []string{}
+	}
 	return store.ReviewSkill{
-		Name:        sk.GetName(),
-		Description: sk.GetDescription(),
-		Project:     sk.GetProject(),
-		Languages:   langs,
-		OverlayMD:   sk.GetOverlayMd(),
-		ContentHash: sk.GetContentHash(),
-		Enabled:     sk.GetEnabled(),
-		FileCount:   int(sk.GetFileCount()),
-		TotalBytes:  sk.GetTotalBytes(),
-		CreatedAt:   fromTimestamp(sk.GetCreatedAt()),
-		UpdatedAt:   fromTimestamp(sk.GetUpdatedAt()),
+		Name:         sk.GetName(),
+		Description:  sk.GetDescription(),
+		Project:      sk.GetProject(),
+		Languages:    langs,
+		PathPatterns: paths,
+		Lenses:       lenses,
+		OverlayMD:    sk.GetOverlayMd(),
+		ContentHash:  sk.GetContentHash(),
+		Enabled:      sk.GetEnabled(),
+		FileCount:    int(sk.GetFileCount()),
+		TotalBytes:   sk.GetTotalBytes(),
+		CreatedAt:    fromTimestamp(sk.GetCreatedAt()),
+		UpdatedAt:    fromTimestamp(sk.GetUpdatedAt()),
 	}
 }
 

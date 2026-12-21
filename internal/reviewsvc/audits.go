@@ -318,6 +318,31 @@ func (s *Service) GetAuditPrompts(ctx context.Context, reviewID, auditID string)
 	return s.store.ListReviewAuditRunPrompts(ctx, reviewID, auditID)
 }
 
+// RecordAuditPrompt appends one immutable prompt attempt to review_audit_prompt_history.
+func (s *Service) RecordAuditPrompt(ctx context.Context, in *store.RecordReviewAuditPromptInput) (store.ReviewAuditPromptHistoryEntry, error) {
+	return s.store.RecordReviewAuditPrompt(ctx, in)
+}
+
+// ListAuditPromptHistory returns all immutable prompt attempts recorded for an audit.
+func (s *Service) ListAuditPromptHistory(ctx context.Context, reviewID, auditID string) ([]store.ReviewAuditPromptHistoryEntry, error) {
+	return s.store.ListReviewAuditPromptHistory(ctx, reviewID, auditID)
+}
+
+func collectReviewFilePaths(files []store.ReviewFile) []string {
+	out := make([]string, 0, len(files))
+	for i := range files {
+		f := &files[i]
+		if f.ChangeType == store.FileChangeContext || strings.TrimSpace(f.OmittedReason) != "" || store.IsReviewLockfile(f.Path) {
+			continue
+		}
+		if p := strings.TrimSpace(f.Path); p != "" {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 func collectReviewLanguages(files []store.ReviewFile) []string {
 	var langs []string
 	addToken := func(raw string) {
@@ -446,6 +471,7 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 	skillFilter := store.ReviewSkillFilter{
 		Project:        detail.Review.Project,
 		IncludeGeneral: true,
+		FilePaths:      collectReviewFilePaths(detail.Files),
 	}
 	if len(langs) > 0 {
 		skillFilter.Languages = langs
