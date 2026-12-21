@@ -656,13 +656,18 @@ func (s *reviewServer) GetReviewSkill(ctx context.Context, req *pb.GetReviewSkil
 
 func (s *reviewServer) UpsertReviewSkill(ctx context.Context, req *pb.UpsertReviewSkillRequest) (*pb.UpsertReviewSkillResponse, error) {
 	in := &store.UpsertReviewSkillInput{
-		Name:            req.GetName(),
-		Project:         req.Project,
-		Languages:       req.GetLanguages(),
-		UpdateLanguages: req.GetUpdateLanguages(),
-		OverlayMD:       req.OverlayMd,
-		Enabled:         req.Enabled,
-		Files:           reviewSkillFileInputsFromProto(req.GetFiles()),
+		Name:      req.GetName(),
+		Project:   req.Project,
+		OverlayMD: req.OverlayMd,
+		Enabled:   req.Enabled,
+		Files:     reviewSkillFileInputsFromProto(req.GetFiles()),
+	}
+	if req.GetLanguages() != nil {
+		vals := req.GetLanguages().GetValues()
+		if vals == nil {
+			vals = []string{}
+		}
+		in.Languages = &vals
 	}
 	skill, err := s.srv.Reviews().UpsertSkill(ctx, in)
 	if err != nil {

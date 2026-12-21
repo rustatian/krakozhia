@@ -72,13 +72,12 @@ type ReviewSkillFileInput struct {
 
 // UpsertReviewSkillInput configures creating or replacing a review skill's files and optional metadata fields.
 type UpsertReviewSkillInput struct {
-	Name            string
-	Project         *string
-	Languages       []string
-	UpdateLanguages bool
-	OverlayMD       *string
-	Enabled         *bool
-	Files           []ReviewSkillFileInput
+	Name      string
+	Project   *string
+	Languages *[]string
+	OverlayMD *string
+	Enabled   *bool
+	Files     []ReviewSkillFileInput
 }
 
 // ReviewSkillFilter filters listed review skills by project, languages, and enabled status.
@@ -225,16 +224,15 @@ func ComputeReviewSkillInputHash(files []ReviewSkillFileInput, overlayMD string)
 }
 
 func hashSkillEntries(entries []skillHashEntry, overlayMD string) string {
-	sorted := slices.Clone(entries)
-	slices.SortFunc(sorted, func(a, b skillHashEntry) int {
+	slices.SortFunc(entries, func(a, b skillHashEntry) int {
 		return cmp.Compare(a.relPath, b.relPath)
 	})
 	h := sha256.New()
 	_, _ = h.Write([]byte("review-skill-v1\n"))
 	overlaySum := SHA256Hex([]byte(strings.TrimSpace(overlayMD)))
 	_, _ = fmt.Fprintf(h, "overlay:%s\n", overlaySum)
-	for i := range sorted {
-		e := &sorted[i]
+	for i := range entries {
+		e := &entries[i]
 		_, _ = fmt.Fprintf(h, "%s\x00%t\x00%s\n", e.relPath, e.executable, e.sha256Hex)
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -266,6 +264,9 @@ func prepareReviewSkillFiles(name string, inputs []ReviewSkillFileInput) ([]Revi
 		seen[cleanPath] = struct{}{}
 
 		content := inputs[i].Content
+		if content == nil {
+			content = []byte{}
+		}
 		if len(content) > MaxReviewSkillFileBytes {
 			return nil, "", 0, fmt.Errorf("%w: skill file %q exceeds %d bytes", ErrInvalidInput, cleanPath, MaxReviewSkillFileBytes)
 		}
@@ -312,11 +313,35 @@ func (s *Store) UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillInpu
 		return ReviewSkill{}, err
 	}
 
+	var (
+		hasProject  bool
+		normProject string
+	)
+	if in.Project != nil {
+		normProject, err = NormalizeLearningProject(*in.Project)
+		if err != nil {
+			return ReviewSkill{}, err
+		}
+		hasProject = true
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return ReviewSkill{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Lock project_aliases before review_skills to match MergeProject lock order.
+	if hasProject && normProject != "" {
+		normProject, err = resolveProjectForWriteTx(ctx, tx, normProject)
+		if err != nil {
+			return ReviewSkill{}, err
+		}
+	}
+	// Serialize concurrent first inserts per skill name because SELECT ... FOR UPDATE locks nothing on pgx.ErrNoRows.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('review_skill:' || $1, 0))`, name); err != nil {
+		return ReviewSkill{}, err
+	}
 
 	project := ""
 	languages := []string{}
@@ -347,21 +372,11 @@ func (s *Store) UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillInpu
 		return ReviewSkill{}, scanErr
 	}
 
-	if in.Project != nil {
-		normProj, err := NormalizeLearningProject(*in.Project)
-		if err != nil {
-			return ReviewSkill{}, err
-		}
-		if normProj != "" {
-			normProj, err = resolveProjectForWriteTx(ctx, tx, normProj)
-			if err != nil {
-				return ReviewSkill{}, err
-			}
-		}
-		project = normProj
+	if hasProject {
+		project = normProject
 	}
-	if in.UpdateLanguages {
-		normLangs, err := NormalizeLearningLanguages(in.Languages)
+	if in.Languages != nil {
+		normLangs, err := NormalizeLearningLanguages(*in.Languages)
 		if err != nil {
 			return ReviewSkill{}, err
 		}
@@ -412,15 +427,24 @@ func (s *Store) UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillInpu
 	if _, err := tx.Exec(ctx, `DELETE FROM review_skill_files WHERE skill_name = $1`, name); err != nil {
 		return ReviewSkill{}, err
 	}
+	var batch pgx.Batch
 	for i := range files {
 		f := &files[i]
-		if _, err := tx.Exec(ctx, `
+		batch.Queue(`
 			INSERT INTO review_skill_files (skill_name, rel_path, content, executable, sha256)
 			VALUES ($1, $2, $3, $4, $5)`,
 			name, f.RelPath, f.Content, f.Executable, f.SHA256,
-		); err != nil {
+		)
+	}
+	br := tx.SendBatch(ctx, &batch)
+	for range files {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
 			return ReviewSkill{}, err
 		}
+	}
+	if err := br.Close(); err != nil {
+		return ReviewSkill{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -553,8 +577,14 @@ func (s *Store) GetReviewSkill(ctx context.Context, rawName string) (ReviewSkill
 	if err != nil {
 		return ReviewSkillDetail{}, err
 	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return ReviewSkillDetail{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
 	var sk ReviewSkill
-	err = s.pool.QueryRow(ctx, `
+	err = tx.QueryRow(ctx, `
 		SELECT name, description, project, languages, overlay_md, content_hash, enabled, created_at, updated_at
 		FROM review_skills
 		WHERE name = $1`, name).Scan(
@@ -578,11 +608,11 @@ func (s *Store) GetReviewSkill(ctx context.Context, rawName string) (ReviewSkill
 		sk.Languages = []string{}
 	}
 
-	rows, err := s.pool.Query(ctx, `
+	rows, err := tx.Query(ctx, `
 		SELECT skill_name, rel_path, content, executable, sha256
 		FROM review_skill_files
 		WHERE skill_name = $1
-		ORDER BY rel_path ASC`, name)
+		ORDER BY rel_path COLLATE "C" ASC`, name)
 	if err != nil {
 		return ReviewSkillDetail{}, err
 	}
@@ -599,6 +629,9 @@ func (s *Store) GetReviewSkill(ctx context.Context, rawName string) (ReviewSkill
 		files = append(files, f)
 	}
 	if err := rows.Err(); err != nil {
+		return ReviewSkillDetail{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return ReviewSkillDetail{}, err
 	}
 	sk.FileCount = len(files)

@@ -102,15 +102,17 @@ func (c *Client) UpsertReviewSkill(ctx context.Context, in *store.UpsertReviewSk
 	callCtx, cancel := c.unaryCtx(ctx)
 	defer cancel()
 
-	resp, err := c.reviews.UpsertReviewSkill(callCtx, &pb.UpsertReviewSkillRequest{
-		Name:            in.Name,
-		Project:         in.Project,
-		Languages:       in.Languages,
-		UpdateLanguages: in.UpdateLanguages,
-		OverlayMd:       in.OverlayMD,
-		Enabled:         in.Enabled,
-		Files:           reviewSkillFileInputsToProto(in.Files),
-	})
+	pbReq := &pb.UpsertReviewSkillRequest{
+		Name:      in.Name,
+		Project:   in.Project,
+		OverlayMd: in.OverlayMD,
+		Enabled:   in.Enabled,
+		Files:     reviewSkillFileInputsToProto(in.Files),
+	}
+	if in.Languages != nil {
+		pbReq.Languages = &pb.ReviewSkillLanguages{Values: *in.Languages}
+	}
+	resp, err := c.reviews.UpsertReviewSkill(callCtx, pbReq)
 	if err != nil {
 		return store.ReviewSkill{}, wrapGRPCError(callCtx, err)
 	}

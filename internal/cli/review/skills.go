@@ -264,8 +264,8 @@ func syncLocalSkills(ctx context.Context, client skillsSyncClient, pkgs []localS
 			in.Project = new(opts.project)
 		}
 		if opts.langsSet {
-			in.Languages = opts.langs
-			in.UpdateLanguages = true
+			langs := opts.langs
+			in.Languages = &langs
 		}
 		if opts.overlaySet {
 			in.OverlayMD = new(opts.overlayMD)

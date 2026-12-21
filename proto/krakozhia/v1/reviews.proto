@@ -775,14 +775,17 @@ message GetReviewSkillResponse {
   repeated ReviewSkillFile files = 2;
 }
 
+message ReviewSkillLanguages {
+  repeated string values = 1;
+}
+
 message UpsertReviewSkillRequest {
   string name = 1;
   optional string project = 2;
-  repeated string languages = 3;
-  bool update_languages = 4;
-  optional string overlay_md = 5;
-  optional bool enabled = 6;
-  repeated ReviewSkillFileInput files = 7;
+  ReviewSkillLanguages languages = 3;
+  optional string overlay_md = 4;
+  optional bool enabled = 5;
+  repeated ReviewSkillFileInput files = 6;
 }
 
 message UpsertReviewSkillResponse {

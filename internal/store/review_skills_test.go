@@ -151,6 +151,13 @@ func TestComputeReviewSkillContentHash(t *testing.T) {
 	if hA != hB {
 		t.Fatalf("expected order-independent trimmed hash match, got %s vs %s", hA, hB)
 	}
+	storedFiles := []store.ReviewSkillFile{
+		{RelPath: f1.RelPath, Content: f1.Content, Executable: f1.Executable, SHA256: store.SHA256Hex(f1.Content)},
+		{RelPath: f2.RelPath, Content: f2.Content, Executable: f2.Executable, SHA256: store.SHA256Hex(f2.Content)},
+	}
+	if hStored := store.ComputeReviewSkillContentHash(storedFiles, "overlay"); hStored != hA {
+		t.Fatalf("ComputeReviewSkillContentHash = %s, want parity with input hash %s", hStored, hA)
+	}
 	if hExec := store.ComputeReviewSkillInputHash([]store.ReviewSkillFileInput{f1, {RelPath: f2.RelPath, Content: f2.Content, Executable: false}}, "overlay"); hExec == hA {
 		t.Fatal("expected executable flag change to alter content hash")
 	}
@@ -170,22 +177,24 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 	png := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}
 	skillMD := []byte("---\nname: rust-audit\ndescription: \"Audit Rust crates.\"\n---\n# Rust Audit\n")
 
+	rsGoLangs := []string{"rs", "go"}
 	created, err := st.UpsertReviewSkill(ctx, &store.UpsertReviewSkillInput{
-		Name:            "rust-audit",
-		Project:         new("old-proj"),
-		Languages:       []string{"rs", "go"},
-		UpdateLanguages: true,
-		OverlayMD:       new(overlay),
+		Name:      "rust-audit",
+		Project:   new("old-proj"),
+		Languages: &rsGoLangs,
+		OverlayMD: new(overlay),
 		Files: []store.ReviewSkillFileInput{
 			{RelPath: "SKILL.md", Content: skillMD},
 			{RelPath: "scripts/check.sh", Content: []byte("#!/bin/sh\necho ok\n"), Executable: true},
+			{RelPath: "scripts/nil.py", Content: nil},
+			{RelPath: "scripts/empty.py", Content: []byte{}},
 			{RelPath: "assets/icon.png", Content: png},
 		},
 	})
 	if err != nil {
 		t.Fatalf("UpsertReviewSkill(create): %v", err)
 	}
-	if created.Project != "old-proj" || !slices.Equal(created.Languages, []string{"go", "rust"}) || created.OverlayMD != overlay || created.FileCount != 3 || !created.Enabled {
+	if created.Project != "old-proj" || !slices.Equal(created.Languages, []string{"go", "rust"}) || created.OverlayMD != overlay || created.FileCount != 5 || !created.Enabled {
 		t.Fatalf("unexpected created skill: %+v", created)
 	}
 
@@ -195,6 +204,8 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 		Files: []store.ReviewSkillFileInput{
 			{RelPath: "SKILL.md", Content: skillMD},
 			{RelPath: "scripts/check.sh", Content: []byte("#!/bin/sh\necho ok\n"), Executable: true},
+			{RelPath: "scripts/nil.py", Content: nil},
+			{RelPath: "scripts/empty.py", Content: []byte{}},
 			{RelPath: "assets/icon.png", Content: png},
 		},
 	})
@@ -205,30 +216,7 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 		t.Fatalf("resync did not preserve metadata/hash: got %+v want %+v", resynced, created)
 	}
 
-	updated, err := st.UpsertReviewSkill(ctx, &store.UpsertReviewSkillInput{
-		Name:      "rust-audit",
-		OverlayMD: new("Check unsafe SAFETY comments."),
-		Files: []store.ReviewSkillFileInput{
-			{RelPath: "SKILL.md", Content: skillMD},
-		},
-	})
-	if err != nil {
-		t.Fatalf("UpsertReviewSkill(update): %v", err)
-	}
-	if updated.ContentHash == created.ContentHash || updated.FileCount != 1 {
-		t.Fatalf("expected updated hash and file count 1, got %+v", updated)
-	}
-
-	// Add a general language-agnostic disabled skill.
-	if _, err := st.UpsertReviewSkill(ctx, &store.UpsertReviewSkillInput{
-		Name:    "general-check",
-		Enabled: new(false),
-		Files:   []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: general-check\ndescription: General checks.\n---\n")}},
-	}); err != nil {
-		t.Fatalf("UpsertReviewSkill(general-check): %v", err)
-	}
-
-	// Merge old-proj into new-proj and confirm project-scoped skill moves.
+	// Merge old-proj into new-proj and confirm project-scoped skill moves and 0-byte files survive as non-nil [].
 	if _, err := st.MergeProject(ctx, "old-proj", "new-proj"); err != nil {
 		t.Fatalf("MergeProject: %v", err)
 	}
@@ -236,34 +224,92 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetReviewSkill: %v", err)
 	}
-	if got.Skill.Project != "new-proj" || len(got.Files) != 1 || !bytes.Equal(got.Files[0].Content, skillMD) {
+	if got.Skill.Project != "new-proj" || len(got.Files) != 5 {
 		t.Fatalf("unexpected GetReviewSkill result: %+v", got)
 	}
+	wantOrder := []string{"SKILL.md", "assets/icon.png", "scripts/check.sh", "scripts/empty.py", "scripts/nil.py"}
+	gotOrder := make([]string, len(got.Files))
+	for i := range got.Files {
+		gotOrder[i] = got.Files[i].RelPath
+		if got.Files[i].RelPath == "SKILL.md" && !bytes.Equal(got.Files[i].Content, skillMD) {
+			t.Fatalf("SKILL.md content mismatch: got %q want %q", got.Files[i].Content, skillMD)
+		}
+		if (got.Files[i].RelPath == "scripts/empty.py" || got.Files[i].RelPath == "scripts/nil.py") && (got.Files[i].Content == nil || len(got.Files[i].Content) != 0) {
+			t.Fatalf("expected non-nil empty bytes for %s, got %#v", got.Files[i].RelPath, got.Files[i].Content)
+		}
+	}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("file order = %v, want COLLATE C order %v", gotOrder, wantOrder)
+	}
 
-	list, err := st.ListReviewSkills(ctx, store.ReviewSkillFilter{
-		Project:                 "new-proj",
-		IncludeGeneral:          true,
-		Languages:               []string{"rust"},
-		IncludeLanguageAgnostic: true,
+	// Verify clearing project, languages, and overlay_md works via explicit empty pointers.
+	emptyLangs := []string{}
+	cleared, err := st.UpsertReviewSkill(ctx, &store.UpsertReviewSkillInput{
+		Name:      "rust-audit",
+		Project:   new(""),
+		Languages: &emptyLangs,
+		OverlayMD: new(""),
+		Files:     []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: skillMD}},
 	})
 	if err != nil {
-		t.Fatalf("ListReviewSkills: %v", err)
+		t.Fatalf("UpsertReviewSkill(clear): %v", err)
 	}
-	if len(list) != 1 || list[0].Name != "rust-audit" {
-		t.Fatalf("unexpected filtered skills: %+v", list)
+	if cleared.Project != "" || len(cleared.Languages) != 0 || cleared.OverlayMD != "" || cleared.ContentHash == created.ContentHash || cleared.FileCount != 1 {
+		t.Fatalf("expected cleared metadata and updated hash, got %+v", cleared)
 	}
 
-	allList, err := st.ListReviewSkills(ctx, store.ReviewSkillFilter{IncludeDisabled: true})
-	if err != nil {
-		t.Fatalf("ListReviewSkills(all): %v", err)
+	// Seed enabled/disabled skills across projects and languages for flat filter matrix.
+	seedSkills := []store.UpsertReviewSkillInput{
+		{Name: "proj-rust", Project: new("new-proj"), Languages: new([]string{"rust"}), Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: proj-rust\ndescription: Proj Rust.\n---\n")}}},
+		{Name: "proj-any", Project: new("new-proj"), Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: proj-any\ndescription: Proj Any.\n---\n")}}},
+		{Name: "gen-go", Languages: new([]string{"go"}), Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: gen-go\ndescription: Gen Go.\n---\n")}}},
+		{Name: "gen-disabled", Enabled: new(false), Files: []store.ReviewSkillFileInput{{RelPath: "SKILL.md", Content: []byte("---\nname: gen-disabled\ndescription: Disabled.\n---\n")}}},
 	}
-	if len(allList) != 2 {
-		t.Fatalf("expected 2 skills including disabled, got %+v", allList)
+	for i := range seedSkills {
+		if _, err := st.UpsertReviewSkill(ctx, &seedSkills[i]); err != nil {
+			t.Fatalf("UpsertReviewSkill(%s): %v", seedSkills[i].Name, err)
+		}
+	}
+	if _, err := st.SetProjectAlias(ctx, "alias-proj", "new-proj"); err != nil {
+		t.Fatalf("SetProjectAlias: %v", err)
+	}
+
+	filterCases := []struct {
+		name   string
+		filter store.ReviewSkillFilter
+		want   []string
+	}{
+		{name: "enabled_all", filter: store.ReviewSkillFilter{}, want: []string{"gen-go", "proj-any", "proj-rust", "rust-audit"}},
+		{name: "general_only", filter: store.ReviewSkillFilter{Project: "general"}, want: []string{"gen-go", "rust-audit"}},
+		{name: "project_only_via_alias", filter: store.ReviewSkillFilter{Project: "alias-proj"}, want: []string{"proj-any", "proj-rust"}},
+		{name: "project_and_general_rust_or_agnostic", filter: store.ReviewSkillFilter{Project: "new-proj", IncludeGeneral: true, Languages: []string{"rust"}, IncludeLanguageAgnostic: true}, want: []string{"proj-any", "proj-rust", "rust-audit"}},
+		{name: "language_go_only", filter: store.ReviewSkillFilter{Languages: []string{"go"}}, want: []string{"gen-go"}},
+		{name: "language_agnostic_only", filter: store.ReviewSkillFilter{LanguageAgnosticOnly: true}, want: []string{"proj-any", "rust-audit"}},
+		{name: "include_disabled", filter: store.ReviewSkillFilter{IncludeDisabled: true}, want: []string{"gen-disabled", "gen-go", "proj-any", "proj-rust", "rust-audit"}},
+	}
+	for _, tc := range filterCases {
+		t.Run(tc.name, func(t *testing.T) {
+			list, err := st.ListReviewSkills(ctx, tc.filter)
+			if err != nil {
+				t.Fatalf("ListReviewSkills: %v", err)
+			}
+			gotNames := make([]string, len(list))
+			for i := range list {
+				gotNames[i] = list[i].Name
+			}
+			if !slices.Equal(gotNames, tc.want) {
+				t.Fatalf("ListReviewSkills(%+v) = %v, want %v", tc.filter, gotNames, tc.want)
+			}
+		})
 	}
 
 	deleted, err := st.DeleteReviewSkill(ctx, "rust-audit")
 	if err != nil || !deleted {
 		t.Fatalf("DeleteReviewSkill = %v, %v; want true, nil", deleted, err)
+	}
+	deletedAgain, err := st.DeleteReviewSkill(ctx, "rust-audit")
+	if err != nil || deletedAgain {
+		t.Fatalf("DeleteReviewSkill(missing) = %v, %v; want false, nil", deletedAgain, err)
 	}
 	if _, err := st.GetReviewSkill(ctx, "rust-audit"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
