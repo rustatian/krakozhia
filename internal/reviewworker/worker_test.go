@@ -2468,7 +2468,7 @@ func TestActivityHeartbeaterSkipsPerEventHeartbeatDuringDrain(t *testing.T) {
 		}
 	}
 	actFn := func(ctx context.Context) error {
-		hb := startActivityHeartbeater(ctx, nil, "rev_1", "aud_1", store.ReviewerAgy, "sess-1", "start")
+		hb := startActivityHeartbeater(ctx, nil, "rev_1", "aud_1", store.ReviewerAgy, store.ReviewerAgy, "sess-1", "start")
 		defer hb.Close()
 		close(stopCh)
 		hb.Update(ctx, "sess-2", "step-1")
@@ -2844,5 +2844,271 @@ func TestRunReviewerCLIScrubsEnv(t *testing.T) {
 		if strings.Contains(res.FinalText, bad) {
 			t.Errorf("reviewer env leaked %q\noutput:\n%s", bad, res.FinalText)
 		}
+	}
+}
+
+func TestBuildReviewerCommandArgsModelProfileAndResume(t *testing.T) {
+	t.Parallel()
+
+	freshCodex := buildReviewerCommandArgs(&reviewerRunOptions{
+		Reviewer:        store.ReviewerCodex,
+		Binary:          "codex",
+		Model:           reviewwf.ModelCodexAstra,
+		EnableSubagents: true,
+		CodexProfile:    reviewwf.CodexProfileUltra,
+		WorkDir:         "/work/codex",
+		Prompt:          "review",
+	})
+	for _, want := range []string{"-m", reviewwf.ModelCodexAstra, "--subagents", "-p", reviewwf.CodexProfileUltra, "-C", "/work/codex"} {
+		if !slices.Contains(freshCodex, want) {
+			t.Fatalf("fresh codex args missing %q: %v", want, freshCodex)
+		}
+	}
+
+	resumeCodex := buildReviewerCommandArgs(&reviewerRunOptions{
+		Reviewer:        store.ReviewerCodex,
+		Binary:          "codex",
+		Model:           reviewwf.ModelCodexAstra,
+		EnableSubagents: true,
+		CodexProfile:    reviewwf.CodexProfileUltra,
+		WorkDir:         "/work/codex",
+		ResumeSessionID: "thread-1",
+		Prompt:          "followup",
+	})
+	if !slices.Contains(resumeCodex, "-m") || !slices.Contains(resumeCodex, reviewwf.ModelCodexAstra) {
+		t.Fatalf("resume codex args missing -m %s: %v", reviewwf.ModelCodexAstra, resumeCodex)
+	}
+	for _, forbidden := range []string{"-p", "--subagents", "-C"} {
+		if slices.Contains(resumeCodex, forbidden) {
+			t.Fatalf("resume codex args must not contain %q: %v", forbidden, resumeCodex)
+		}
+	}
+
+	agyArgs := buildReviewerCommandArgs(&reviewerRunOptions{
+		Reviewer: store.ReviewerAgy,
+		Binary:   "agy",
+		Model:    reviewwf.ModelGeminiNeonHigh,
+		RefDir:   "/ref",
+		Prompt:   "plan",
+	})
+	if !slices.Contains(agyArgs, "--model") || !slices.Contains(agyArgs, reviewwf.ModelGeminiNeonHigh) {
+		t.Fatalf("agy args missing --model %s: %v", reviewwf.ModelGeminiNeonHigh, agyArgs)
+	}
+}
+
+func TestEnsureCodexEffortProfile(t *testing.T) {
+	codexHome := filepath.Join(t.TempDir(), "codex-home")
+	t.Setenv("CODEX_HOME", codexHome)
+
+	if _, err := ensureCodexEffortProfile("../bad"); err == nil {
+		t.Fatal("expected error for invalid reasoning effort")
+	}
+
+	profile, err := ensureCodexEffortProfile(" ULTRA ")
+	if err != nil {
+		t.Fatalf("ensureCodexEffortProfile: %v", err)
+	}
+	if profile != reviewwf.CodexProfileUltra {
+		t.Fatalf("profile = %q, want %q", profile, reviewwf.CodexProfileUltra)
+	}
+	target := filepath.Join(codexHome, profile+".config.toml")
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read profile: %v", err)
+	}
+	if string(raw) != "model_reasoning_effort = \"ultra\"\n" {
+		t.Fatalf("unexpected profile content: %q", string(raw))
+	}
+	if info, statErr := os.Stat(target); statErr != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("unexpected profile mode: info=%v err=%v", info, statErr)
+	}
+	// Second call is idempotent.
+	if again, err := ensureCodexEffortProfile("ultra"); err != nil || again != profile {
+		t.Fatalf("second ensureCodexEffortProfile = (%q, %v)", again, err)
+	}
+}
+
+func TestNodeWorkspaceIsolationAndSnapshotMarker(t *testing.T) {
+	t.Parallel()
+
+	workRoot := t.TempDir()
+	var seenSkills [][]string
+	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+			seenSkills = append(seenSkills, slices.Clone(req.GetSkillNames()))
+			return &pb.GetReviewAuditContextResponse{
+				ReviewDetail: &pb.ReviewAuditDetailPayload{
+					Review: &pb.Review{
+						Id:      "rev_marker",
+						Project: "krakozhia",
+						Title:   "Marker test",
+						Branch:  "feat/marker",
+						BaseRef: "main",
+						Status:  pb.ReviewStatus_REVIEW_STATUS_OPEN,
+					},
+					Revision: &pb.ReviewRevision{ReviewId: "rev_marker", Revision: 1},
+					Files: []*pb.ReviewFile{
+						{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AddedLines: 2, AfterContent: "package main\nfunc main() {}\n"},
+					},
+				},
+			}, nil
+		},
+	})
+
+	ws1, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{
+		auditID:    "aud_m1",
+		reviewer:   store.ReviewerAgy,
+		nodeKey:    "agy:correctness-security",
+		lens:       reviewwf.LensCorrectnessSecurity,
+		skillNames: []string{"code-security"},
+		reviewID:   "rev_marker",
+		revision:   1,
+		mode:       store.AuditModeFull,
+	})
+	if err != nil {
+		t.Fatalf("ws1: %v", err)
+	}
+	t.Cleanup(func() { _ = ws1.Close() })
+
+	manifestPath := filepath.Join(ws1.refDir, "review", "manifest.md")
+	markerPath := filepath.Join(ws1.refDir, ".snapshot-complete-aud_m1")
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("expected snapshot marker %s: %v", markerPath, err)
+	}
+	if err := os.Chmod(manifestPath, 0o600); err != nil {
+		t.Fatalf("chmod manifest: %v", err)
+	}
+	if err := os.WriteFile(manifestPath, []byte("sentinel"), 0o400); err != nil {
+		t.Fatalf("write sentinel manifest: %v", err)
+	}
+
+	ws2, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{
+		auditID:    "aud_m1",
+		reviewer:   store.ReviewerAgy,
+		nodeKey:    "agy:standards-simplification",
+		lens:       reviewwf.LensStandardsSimplification,
+		skillNames: []string{"use-modern-go"},
+		reviewID:   "rev_marker",
+		revision:   1,
+		mode:       store.AuditModeFull,
+	})
+	if err != nil {
+		t.Fatalf("ws2: %v", err)
+	}
+	t.Cleanup(func() { _ = ws2.Close() })
+
+	if ws1.workDir == ws2.workDir || ws1.hostSkillsPath == ws2.hostSkillsPath {
+		t.Fatalf("expected isolated node dirs: ws1=%s ws2=%s", ws1.workDir, ws2.workDir)
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil || string(raw) != "sentinel" {
+		t.Fatalf("second node overwrote snapshot manifest: got=%q err=%v", string(raw), err)
+	}
+	if len(seenSkills) != 2 || !slices.Equal(seenSkills[0], []string{"code-security"}) || !slices.Equal(seenSkills[1], []string{"use-modern-go"}) {
+		t.Fatalf("unexpected skillNames sent to GetReviewAuditContext: %+v", seenSkills)
+	}
+}
+
+func TestPlanAuditAndSynthesizeAuditActivities(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub runs on unix")
+	}
+	tmpDir := t.TempDir()
+	argsLog := filepath.Join(tmpDir, "args.log")
+	planJSON := `{"type":"result","session_id":"plan-s1","response":"{\"summary\":\"ok\",\"selected\":[{\"lens\":\"correctness-security\",\"node_key\":\"agy:correctness-security\",\"model\":\"gemini-helium-high\",\"focus_bullets\":[\"check auth\"],\"target_bundles\":[\"B1\"],\"assigned_skills\":[]}],\"skipped\":[{\"lens\":\"infra-ops\",\"node_key\":\"agy:infra-ops\",\"reason\":\"no infra\"}]}"}`
+	synthJSON := `{"type":"result","session_id":"synth-s1","response":"{\"summary_md\":\"Merged 1\",\"clusters\":[{\"canonical_finding_id\":1,\"duplicate_ids\":[2],\"found_by_nodes\":[\"codex:full\",\"agy:correctness-security\"]}],\"dismissals\":[{\"finding_id\":3,\"reason\":\"missing\"}]}"}`
+
+	bin := filepath.Join(tmpDir, "fake-agy")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" >> " + argsLog + "\n" +
+		"case \"$*\" in\n" +
+		"  *gemini-4-neon-high*) printf '%s\\n' '" + planJSON + "' ;;\n" +
+		"  *) printf '%s\\n' '" + synthJSON + "' ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake-agy: %v", err)
+	}
+
+	var recordedPhases []pb.ReviewAuditPromptPhase
+	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+			return &pb.GetReviewAuditContextResponse{
+				ReviewDetail: &pb.ReviewAuditDetailPayload{
+					Review:   &pb.Review{Id: "rev_ps", Project: "krakozhia", Title: "Plan synth", Branch: "feat/ps", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+					Revision: &pb.ReviewRevision{ReviewId: "rev_ps", Revision: 1},
+					Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AddedLines: 5, AfterContent: "package main\n"}},
+				},
+			}, nil
+		},
+		getAudit: func(_ context.Context, _ *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error) {
+			return &pb.GetReviewAuditResponse{
+				Audit: &pb.ReviewAuditDetail{
+					Audit: &pb.ReviewAudit{Id: "aud_ps", ReviewId: "rev_ps", Revision: 1, Mode: pb.AuditMode_AUDIT_MODE_FULL},
+					Findings: []*pb.ReviewFinding{
+						{Id: 1, Reviewer: "codex", NodeKey: "codex:full", Severity: pb.FindingSeverity_FINDING_SEVERITY_HIGH, Title: "Bug", BodyMd: "desc"},
+					},
+				},
+			}, nil
+		},
+		recordAuditPrompt: func(_ context.Context, req *pb.RecordReviewAuditPromptRequest) (*pb.RecordReviewAuditPromptResponse, error) {
+			recordedPhases = append(recordedPhases, req.GetPhase())
+			return &pb.RecordReviewAuditPromptResponse{Id: 1, Attempt: 1}, nil
+		},
+		updateRunStatus: func(_ context.Context, _ *pb.UpdateReviewAuditRunStatusRequest) (*pb.UpdateReviewAuditRunStatusResponse, error) {
+			return &pb.UpdateReviewAuditRunStatusResponse{Run: &pb.ReviewAuditRun{}}, nil
+		},
+	})
+
+	acts := &reviewWorkerActivities{
+		client:       apiClient,
+		cfg:          &Config{WorkRoot: filepath.Join(tmpDir, "work"), AgyMode: DefaultAgyMode},
+		resolvedBins: map[string]string{store.ReviewerAgy: bin},
+	}
+
+	planRes, err := acts.PlanAudit(t.Context(), reviewwf.PlanAuditTaskInput{
+		ReviewID:        "rev_ps",
+		AuditID:         "aud_ps",
+		Revision:        1,
+		Mode:            reviewwf.AuditModeFull,
+		Model:           reviewwf.ModelGeminiNeonHigh,
+		ReasoningEffort: reviewwf.EffortHigh,
+		Gate: reviewwf.AuditGateResult{
+			NonDocFiles:  3,
+			ChangedLines: 100,
+			Bundles:      []reviewwf.AuditBundleSummary{{ID: "B1", Name: "root", Files: []string{"main.go"}}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PlanAudit: %v", err)
+	}
+	if planRes.SessionID != "plan-s1" || len(planRes.Plan.Selected) != 1 || planRes.Plan.Selected[0].Lens != reviewwf.LensCorrectnessSecurity {
+		t.Fatalf("unexpected planRes: %+v", planRes)
+	}
+
+	synthRes, err := acts.SynthesizeAudit(t.Context(), reviewwf.SynthesizeAuditTaskInput{
+		ReviewID:        "rev_ps",
+		AuditID:         "aud_ps",
+		Revision:        1,
+		Mode:            reviewwf.AuditModeFull,
+		Model:           reviewwf.ModelGeminiHeliumMedium,
+		ReasoningEffort: reviewwf.EffortMedium,
+	})
+	if err != nil {
+		t.Fatalf("SynthesizeAudit: %v", err)
+	}
+	if synthRes.SessionID != "synth-s1" || len(synthRes.Clusters) != 1 || len(synthRes.Dismissals) != 1 || synthRes.FailedMessage != "" {
+		t.Fatalf("unexpected synthRes: %+v", synthRes)
+	}
+
+	if !slices.Equal(recordedPhases, []pb.ReviewAuditPromptPhase{
+		pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PLANNER,
+		pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER,
+	}) {
+		t.Fatalf("recordedPhases = %v, want [PLANNER SYNTHESIZER]", recordedPhases)
+	}
+	loggedArgs, _ := os.ReadFile(argsLog)
+	if !strings.Contains(string(loggedArgs), "--model "+reviewwf.ModelGeminiNeonHigh) ||
+		!strings.Contains(string(loggedArgs), "--model "+reviewwf.ModelGeminiHeliumMedium) {
+		t.Fatalf("expected --model flags in fake-agy invocations:\n%s", string(loggedArgs))
 	}
 }
