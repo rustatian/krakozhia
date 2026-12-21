@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, Temporal review and tutorial workers, and the macOS GPUI desktop client in desktop/ talking over gRPC on port 9090 (or optional internal plaintext port 9091) and MCP on port 8080 to krakozhia serve (with an optional in-process review workflow worker), backed by PostgreSQL 19 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, Vertex AI inference and Discovery Engine reranking, and GitHub GraphQL.</desc>
+  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, Temporal review graph and tutorial workers, and the macOS GPUI desktop client in desktop/ talking over gRPC on port 9090 (or optional internal plaintext port 9091) and MCP on port 8080 to krakozhia serve (with an in-process review workflow worker running Stage 0 Gate, anchor validation, and synthesis callbacks), backed by PostgreSQL 19 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, Vertex AI inference and Discovery Engine reranking, and GitHub GraphQL.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -104,7 +104,7 @@
   <text x="422" y="193" class="mono code">Parallel HNSW + cov FTS + graph boost + rerank</text>
   <text x="422" y="210" class="mono code">gRPC :9090 (TLS), :9091 (ClusterIP plaintext)</text>
   <text x="422" y="227" class="mono code">HTTP :8080  /mcp  /healthz  /metrics</text>
-  <text x="422" y="246" class="sans muted">Optional in-process review workflow worker,</text>
+  <text x="422" y="246" class="sans muted">In-process Review Graph workflow worker,</text>
   <text x="422" y="262" class="sans muted">eventbus deltas, WorkspaceService, WatchJobs</text>
   <text x="422" y="280" class="mono code">Buf image: proto/krakozhia.binpb</text>
 
@@ -150,8 +150,8 @@
   <path d="M 778 316 Q 778 306 788 306 L 1082 306 Q 1092 306 1092 316 L 1092 334 L 778 334 Z" fill="#efe9f9"/>
   <text x="792" y="324" class="sans card-title" fill="#5b3491">Temporal Server</text>
   <text x="1078" y="324" text-anchor="end" class="mono" font-size="9.5" fill="#5b3491">gRPC</text>
-  <text x="792" y="354" class="mono code">ReviewAuditWorkflow + 3 task queues</text>
-  <text x="792" y="372" class="sans muted">Pass 1 parallel audits, rebuttals, follow-ups</text>
+  <text x="792" y="354" class="mono code">ReviewAuditWorkflow (Graph + 3 queues)</text>
+  <text x="792" y="372" class="sans muted">Gate, Planner + Codex ultra, Lenses, Synthesizer</text>
 
   <!-- Card 3C: Vertex AI Inference -->
   <rect x="778" y="402" width="314" height="100" rx="10" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.6"/>
