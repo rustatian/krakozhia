@@ -315,7 +315,7 @@ pub struct ReviewDetailView {
     pub(super) graph_canvas_scroll_handle: ScrollHandle,
     pub(super) discussion_scroll_handle: ScrollHandle,
     pub(super) findings_node_filter: Option<String>,
-    graph_elapsed_tick_task: Option<Task<()>>,
+    pub(super) graph_elapsed_tick_task: Option<Task<()>>,
     pub(super) expanded_code_refs: HashSet<String>,
     pub(super) dismissed_expanded: bool,
     last_tree_paths: Vec<String>,
@@ -960,8 +960,6 @@ impl ReviewDetailView {
         self.discussion_scroll_handle
             .set_offset(cp.discussion_scroll_offset);
         self.findings_node_filter = cp.findings_node_filter;
-        self.prune_stale_findings_node_filter();
-        self.sync_graph_elapsed_ticker(cx);
         self.clear_pending_diff_scroll_targets();
         if cp.active_tab == ReviewTab::Changes
             && let Some(target) = cp.diff_target
@@ -1832,6 +1830,8 @@ impl ReviewDetailView {
             let target_rev = cp.viewed_revision;
             let target_compare = cp.compare_revision;
             self.apply_nav_checkpoint_fields(cp, window, cx);
+            self.prune_stale_findings_node_filter();
+            self.sync_graph_elapsed_ticker(cx);
             let should_cancel_load = self.pending_load_target.as_ref().is_some_and(|t| {
                 t.is_switching() || t.revision != target_rev || t.compare_revision != target_compare
             });
@@ -2101,6 +2101,7 @@ impl ReviewDetailView {
 
         self.clear_active_pane_drags(cx);
         self.active_tab = ReviewTab::Changes;
+        self.sync_graph_elapsed_ticker(cx);
         if prep.needs_clear_filter {
             self.findings_only = false;
             self.file_filter_input.update(cx, |input, cx| {

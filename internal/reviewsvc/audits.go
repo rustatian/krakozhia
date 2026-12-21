@@ -454,7 +454,7 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 		return api.ReviewAuditContextResponse{}, err
 	}
 	if strings.TrimSpace(detail.Review.RepoFullName) == "" {
-		if repo, repoErr := s.store.ResolveReviewRepo(ctx, detail.Review.Project, ""); repoErr == nil {
+		if repo, repoErr := s.store.ResolveReviewRepo(ctx, detail.Review.Project); repoErr == nil {
 			detail.Review.RepoFullName = repo
 		}
 	}

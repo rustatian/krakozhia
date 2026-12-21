@@ -1821,7 +1821,7 @@ func TestStoreResolveReviewRepo(t *testing.T) {
 			t.Fatalf("UpsertProjectRepo(%s): %v", fullName, err)
 		}
 	}
-	if _, err := s.ResolveReviewRepo(ctx, "ambigproj", ""); !errors.Is(err, store.ErrInvalidInput) {
+	if _, err := s.ResolveReviewRepo(ctx, "ambigproj"); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("ResolveReviewRepo ambiguous err = %v, want ErrInvalidInput", err)
 	}
 }

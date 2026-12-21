@@ -65,9 +65,9 @@ fn graph_node_order_rank(run: &ReviewAuditRun) -> u8 {
 }
 
 fn ordered_graph_runs(runs: &[ReviewAuditRun]) -> Vec<&ReviewAuditRun> {
-    let mut indexed: Vec<(usize, &ReviewAuditRun)> = runs.iter().enumerate().collect();
-    indexed.sort_by_key(|(idx, run)| (graph_node_order_rank(run), *idx));
-    indexed.into_iter().map(|(_, run)| run).collect()
+    let mut ordered: Vec<&ReviewAuditRun> = runs.iter().collect();
+    ordered.sort_by_key(|run| graph_node_order_rank(run));
+    ordered
 }
 
 fn effective_raw_finding_count(run: &ReviewAuditRun, audit_detail: &ReviewAuditDetail) -> i32 {

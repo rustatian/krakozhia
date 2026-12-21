@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -40,8 +40,7 @@ fn collect_producing_nodes(
     runs: &[ReviewAuditRun],
     findings: &[ReviewFinding],
 ) -> Vec<ProducingNodePill> {
-    let mut active_counts: HashMap<&str, usize> = HashMap::new();
-    let mut remaining: BTreeSet<&str> = BTreeSet::new();
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
 
     for finding in findings {
         let actionable = is_actionable_finding(finding);
@@ -57,28 +56,27 @@ fn collect_producing_nodes(
             }
         }
         for key in per_finding {
-            remaining.insert(key);
-            let count = active_counts.entry(key).or_insert(0);
+            let count = counts.entry(key).or_insert(0);
             if actionable {
                 *count += 1;
             }
         }
     }
 
-    let mut pills = Vec::with_capacity(remaining.len());
+    let mut pills = Vec::with_capacity(counts.len());
     for run in runs {
         let key = run.effective_node_key();
-        if remaining.remove(key) {
+        if let Some((node_key, active_count)) = counts.remove_entry(key) {
             pills.push(ProducingNodePill {
-                node_key: key.to_string(),
-                active_count: active_counts.get(key).copied().unwrap_or(0),
+                node_key: node_key.to_string(),
+                active_count,
             });
         }
     }
-    for key in remaining {
+    for (node_key, active_count) in counts {
         pills.push(ProducingNodePill {
-            node_key: key.to_string(),
-            active_count: active_counts.get(key).copied().unwrap_or(0),
+            node_key: node_key.to_string(),
+            active_count,
         });
     }
     pills

@@ -852,11 +852,8 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 	}, nil
 }
 
-// ResolveReviewRepo returns the "owner/repo" GitHub repository for a review, falling back to project mappings.
-func (s *Store) ResolveReviewRepo(ctx context.Context, project, storedRepo string) (string, error) {
-	if clean := NormalizeRepoFullName(storedRepo); clean != "" {
-		return clean, nil
-	}
+// ResolveReviewRepo returns the "owner/repo" GitHub repository mapped for a project.
+func (s *Store) ResolveReviewRepo(ctx context.Context, project string) (string, error) {
 	resolvedProject, err := resolveProjectName(ctx, s.pool, project)
 	if err != nil {
 		return "", err
