@@ -512,6 +512,26 @@ impl From<pb::ReviewCommentThread> for ReviewCommentThread {
     }
 }
 
+/// Directed edge in a Review Graph execution DAG.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewGraphEdge {
+    pub from_node: String,
+    pub to_node: String,
+    pub label: String,
+    pub style: String,
+}
+
+impl From<pb::ReviewGraphEdge> for ReviewGraphEdge {
+    fn from(e: pb::ReviewGraphEdge) -> Self {
+        Self {
+            from_node: e.from_node,
+            to_node: e.to_node,
+            label: e.label,
+            style: e.style,
+        }
+    }
+}
+
 /// Top-level Temporal audit metadata for a review revision.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewAudit {
@@ -525,6 +545,7 @@ pub struct ReviewAudit {
     pub status: pb::AuditStatus,
     pub triage_summary_md: String,
     pub error_message: String,
+    pub graph_edges: Vec<ReviewGraphEdge>,
     pub created_at: Option<i64>,
     pub updated_at: Option<i64>,
 }
@@ -542,6 +563,7 @@ impl From<pb::ReviewAudit> for ReviewAudit {
             status: proto_enum(a.status),
             triage_summary_md: a.triage_summary_md,
             error_message: a.error_message,
+            graph_edges: a.graph_edges.into_iter().map(Into::into).collect(),
             created_at: ts_seconds(a.created_at),
             updated_at: ts_seconds(a.updated_at),
         }
@@ -557,6 +579,13 @@ pub struct ReviewAuditRun {
     pub node_key: String,
     pub node_kind: String,
     pub label: String,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub focus_md: String,
+    pub target_bundles: Vec<String>,
+    pub assigned_skills: Vec<String>,
+    pub raw_finding_count: i32,
+    pub skip_reason: String,
     pub status: pb::AuditRunStatus,
     pub stage_message: String,
     pub session_id: String,
@@ -568,6 +597,44 @@ pub struct ReviewAuditRun {
     pub updated_at: Option<i64>,
 }
 
+impl ReviewAuditRun {
+    /// Returns the trimmed `node_key`, falling back to `reviewer` for legacy runs.
+    pub fn effective_node_key(&self) -> &str {
+        let key = self.node_key.trim();
+        if key.is_empty() {
+            self.reviewer.trim()
+        } else {
+            key
+        }
+    }
+
+    /// Returns the trimmed display `label`, falling back to `effective_node_key`.
+    pub fn display_label(&self) -> &str {
+        let lbl = self.label.trim();
+        if lbl.is_empty() {
+            self.effective_node_key()
+        } else {
+            lbl
+        }
+    }
+
+    /// Returns true when the backend accepts retries for this node kind and key.
+    pub fn is_retryable_node(&self) -> bool {
+        !matches!(self.node_kind.as_str(), "gate" | "planner")
+            && !matches!(self.effective_node_key(), "gate" | "planner")
+    }
+
+    /// Returns true when clicking this node should open `Findings` filtered to it.
+    pub fn can_filter_findings(&self) -> bool {
+        self.status == pb::AuditRunStatus::Completed
+            && matches!(self.node_kind.as_str(), "reviewer" | "specialist" | "")
+            && !matches!(
+                self.effective_node_key(),
+                "gate" | "planner" | "synthesizer"
+            )
+    }
+}
+
 impl From<pb::ReviewAuditRun> for ReviewAuditRun {
     fn from(r: pb::ReviewAuditRun) -> Self {
         Self {
@@ -577,6 +644,13 @@ impl From<pb::ReviewAuditRun> for ReviewAuditRun {
             node_key: r.node_key,
             node_kind: r.node_kind,
             label: r.label,
+            model: r.model,
+            reasoning_effort: r.reasoning_effort,
+            focus_md: r.focus_md,
+            target_bundles: r.target_bundles,
+            assigned_skills: r.assigned_skills,
+            raw_finding_count: r.raw_finding_count,
+            skip_reason: r.skip_reason,
             status: proto_enum(r.status),
             stage_message: r.stage_message,
             session_id: r.session_id,
@@ -628,6 +702,9 @@ pub struct ReviewFinding {
     pub review_id: String,
     pub revision: i32,
     pub reviewer: String,
+    pub node_key: String,
+    pub found_by_nodes: Vec<String>,
+    pub anchor_verified: Option<bool>,
     pub duplicate_of_id: Option<i64>,
     pub severity: pb::FindingSeverity,
     pub likelihood: pb::FindingLikelihood,
@@ -652,6 +729,27 @@ pub struct ReviewFinding {
     pub updated_at: Option<i64>,
 }
 
+impl ReviewFinding {
+    /// Returns the trimmed `node_key`, falling back to `reviewer` for legacy findings.
+    pub fn effective_node_key(&self) -> &str {
+        let key = self.node_key.trim();
+        if key.is_empty() {
+            self.reviewer.trim()
+        } else {
+            key
+        }
+    }
+
+    /// Returns true when the finding originates from `filter_node_key` or lists it in `found_by_nodes`.
+    pub fn matches_node_filter(&self, filter_node_key: &str) -> bool {
+        self.effective_node_key() == filter_node_key
+            || self
+                .found_by_nodes
+                .iter()
+                .any(|node| node.trim() == filter_node_key)
+    }
+}
+
 impl From<pb::ReviewFinding> for ReviewFinding {
     fn from(f: pb::ReviewFinding) -> Self {
         Self {
@@ -660,6 +758,9 @@ impl From<pb::ReviewFinding> for ReviewFinding {
             review_id: f.review_id,
             revision: f.revision,
             reviewer: f.reviewer,
+            node_key: f.node_key,
+            found_by_nodes: f.found_by_nodes,
+            anchor_verified: f.anchor_verified,
             duplicate_of_id: f.duplicate_of_id,
             severity: proto_enum(f.severity),
             likelihood: proto_enum(f.likelihood),
@@ -2363,5 +2464,252 @@ mod tests {
         });
         assert_eq!(info.updated_at, Some(1_700_000_000));
         assert_eq!(info.updated_at_nanos, 123_456_789);
+    }
+
+    #[test]
+    fn review_audit_detail_decodes_graph_and_legacy_payloads() {
+        struct Case {
+            name: &'static str,
+            proto: pb::ReviewAuditDetail,
+            expected_edges: Vec<ReviewGraphEdge>,
+            expected_run_model: &'static str,
+            expected_run_effort: &'static str,
+            expected_run_skills: Vec<&'static str>,
+            expected_run_raw: i32,
+            expected_run_skip: &'static str,
+            expected_finding_key: &'static str,
+            expected_found_by: Vec<&'static str>,
+            expected_anchor: Option<bool>,
+        }
+
+        let cases = [
+            Case {
+                name: "full review graph audit",
+                proto: pb::ReviewAuditDetail {
+                    audit: Some(pb::ReviewAudit {
+                        id: "aud_graph".to_string(),
+                        graph_edges: vec![pb::ReviewGraphEdge {
+                            from_node: "planner".to_string(),
+                            to_node: "agy:infra-ops".to_string(),
+                            label: "skipped".to_string(),
+                            style: "dashed".to_string(),
+                        }],
+                        ..Default::default()
+                    }),
+                    runs: vec![pb::ReviewAuditRun {
+                        reviewer: "agy".to_string(),
+                        node_key: "agy:correctness-security".to_string(),
+                        node_kind: "specialist".to_string(),
+                        label: "Correctness & Security".to_string(),
+                        model: "gemini-helium-high".to_string(),
+                        reasoning_effort: "high".to_string(),
+                        focus_md: "Check lock ordering".to_string(),
+                        target_bundles: vec!["b1".to_string()],
+                        assigned_skills: vec!["code-security".to_string(), "rust-async-patterns".to_string()],
+                        raw_finding_count: 3,
+                        skip_reason: "no infra files".to_string(),
+                        status: pb::AuditRunStatus::Completed as i32,
+                        ..Default::default()
+                    }],
+                    findings: vec![pb::ReviewFinding {
+                        id: 10,
+                        reviewer: "codex".to_string(),
+                        node_key: "codex:full".to_string(),
+                        found_by_nodes: vec![
+                            "agy:correctness-security".to_string(),
+                            "codex:full".to_string(),
+                        ],
+                        anchor_verified: Some(true),
+                        ..Default::default()
+                    }],
+                    workflow_url: String::new(),
+                },
+                expected_edges: vec![ReviewGraphEdge {
+                    from_node: "planner".to_string(),
+                    to_node: "agy:infra-ops".to_string(),
+                    label: "skipped".to_string(),
+                    style: "dashed".to_string(),
+                }],
+                expected_run_model: "gemini-helium-high",
+                expected_run_effort: "high",
+                expected_run_skills: vec!["code-security", "rust-async-patterns"],
+                expected_run_raw: 3,
+                expected_run_skip: "no infra files",
+                expected_finding_key: "codex:full",
+                expected_found_by: vec!["agy:correctness-security", "codex:full"],
+                expected_anchor: Some(true),
+            },
+            Case {
+                name: "legacy pre-039 audit",
+                proto: pb::ReviewAuditDetail {
+                    audit: Some(pb::ReviewAudit {
+                        id: "aud_legacy".to_string(),
+                        ..Default::default()
+                    }),
+                    runs: vec![pb::ReviewAuditRun {
+                        reviewer: "codex".to_string(),
+                        status: pb::AuditRunStatus::Completed as i32,
+                        ..Default::default()
+                    }],
+                    findings: vec![pb::ReviewFinding {
+                        id: 11,
+                        reviewer: "agy".to_string(),
+                        anchor_verified: None,
+                        ..Default::default()
+                    }],
+                    workflow_url: String::new(),
+                },
+                expected_edges: Vec::new(),
+                expected_run_model: "",
+                expected_run_effort: "",
+                expected_run_skills: Vec::new(),
+                expected_run_raw: 0,
+                expected_run_skip: "",
+                expected_finding_key: "agy",
+                expected_found_by: Vec::new(),
+                expected_anchor: None,
+            },
+        ];
+
+        for case in cases {
+            let detail = ReviewAuditDetail::from(case.proto);
+            assert_eq!(detail.audit.graph_edges, case.expected_edges, "{}", case.name);
+            let run = &detail.runs[0];
+            assert_eq!(run.model, case.expected_run_model, "{}", case.name);
+            assert_eq!(run.reasoning_effort, case.expected_run_effort, "{}", case.name);
+            assert_eq!(run.assigned_skills, case.expected_run_skills, "{}", case.name);
+            assert_eq!(run.raw_finding_count, case.expected_run_raw, "{}", case.name);
+            assert_eq!(run.skip_reason, case.expected_run_skip, "{}", case.name);
+            let finding = &detail.findings[0];
+            assert_eq!(finding.effective_node_key(), case.expected_finding_key, "{}", case.name);
+            assert_eq!(finding.found_by_nodes, case.expected_found_by, "{}", case.name);
+            assert_eq!(finding.anchor_verified, case.expected_anchor, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn review_audit_run_and_finding_helpers_match_graph_rules() {
+        struct RunCase {
+            name: &'static str,
+            reviewer: &'static str,
+            node_key: &'static str,
+            node_kind: &'static str,
+            label: &'static str,
+            status: pb::AuditRunStatus,
+            expected_key: &'static str,
+            expected_label: &'static str,
+            expected_retryable: bool,
+            expected_filterable: bool,
+        }
+
+        let run_cases = [
+            RunCase {
+                name: "gate cannot retry or filter",
+                reviewer: "gate",
+                node_key: "gate",
+                node_kind: "gate",
+                label: "Stage 0 Gate",
+                status: pb::AuditRunStatus::Completed,
+                expected_key: "gate",
+                expected_label: "Stage 0 Gate",
+                expected_retryable: false,
+                expected_filterable: false,
+            },
+            RunCase {
+                name: "planner cannot retry or filter",
+                reviewer: "agy",
+                node_key: "planner",
+                node_kind: "planner",
+                label: "Planner",
+                status: pb::AuditRunStatus::Failed,
+                expected_key: "planner",
+                expected_label: "Planner",
+                expected_retryable: false,
+                expected_filterable: false,
+            },
+            RunCase {
+                name: "completed specialist can retry on failure and filter findings",
+                reviewer: "agy",
+                node_key: "agy:correctness-security",
+                node_kind: "specialist",
+                label: "",
+                status: pb::AuditRunStatus::Completed,
+                expected_key: "agy:correctness-security",
+                expected_label: "agy:correctness-security",
+                expected_retryable: true,
+                expected_filterable: true,
+            },
+            RunCase {
+                name: "running specialist cannot filter findings yet",
+                reviewer: "agy",
+                node_key: "agy:infra-ops",
+                node_kind: "specialist",
+                label: "Infra & Ops",
+                status: pb::AuditRunStatus::Running,
+                expected_key: "agy:infra-ops",
+                expected_label: "Infra & Ops",
+                expected_retryable: true,
+                expected_filterable: false,
+            },
+            RunCase {
+                name: "synthesizer can retry but cannot filter findings",
+                reviewer: "agy",
+                node_key: "synthesizer",
+                node_kind: "synthesizer",
+                label: "Synthesizer",
+                status: pb::AuditRunStatus::Completed,
+                expected_key: "synthesizer",
+                expected_label: "Synthesizer",
+                expected_retryable: true,
+                expected_filterable: false,
+            },
+            RunCase {
+                name: "legacy empty node_key falls back to reviewer",
+                reviewer: "codex",
+                node_key: "",
+                node_kind: "",
+                label: "",
+                status: pb::AuditRunStatus::Completed,
+                expected_key: "codex",
+                expected_label: "codex",
+                expected_retryable: true,
+                expected_filterable: true,
+            },
+        ];
+
+        for case in run_cases {
+            let run = ReviewAuditRun {
+                reviewer: case.reviewer.to_string(),
+                node_key: case.node_key.to_string(),
+                node_kind: case.node_kind.to_string(),
+                label: case.label.to_string(),
+                status: case.status,
+                ..Default::default()
+            };
+            assert_eq!(run.effective_node_key(), case.expected_key, "{}", case.name);
+            assert_eq!(run.display_label(), case.expected_label, "{}", case.name);
+            assert_eq!(run.is_retryable_node(), case.expected_retryable, "{}", case.name);
+            assert_eq!(run.can_filter_findings(), case.expected_filterable, "{}", case.name);
+        }
+
+        let finding = ReviewFinding {
+            reviewer: "codex".to_string(),
+            node_key: "codex:full".to_string(),
+            found_by_nodes: vec![
+                "agy:correctness-security".to_string(),
+                "codex:full".to_string(),
+            ],
+            ..Default::default()
+        };
+        assert!(finding.matches_node_filter("codex:full"));
+        assert!(finding.matches_node_filter("agy:correctness-security"));
+        assert!(!finding.matches_node_filter("agy:infra-ops"));
+
+        let legacy_finding = ReviewFinding {
+            reviewer: "agy".to_string(),
+            ..Default::default()
+        };
+        assert!(legacy_finding.matches_node_filter("agy"));
+        assert!(!legacy_finding.matches_node_filter("codex"));
     }
 }
