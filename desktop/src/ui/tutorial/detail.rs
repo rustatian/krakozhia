@@ -340,7 +340,11 @@ impl TutorialDetailView {
         cx: &mut Context<Self>,
     ) -> Self {
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx));
-        let diff_obs = cx.observe(&diff_state, |_, _, cx| cx.notify());
+        let diff_obs = cx.observe(&diff_state, |this, _, cx| {
+            if this.showing_step_code_panes() {
+                cx.notify();
+            }
+        });
         let tree_state = cx.new(|cx| TreeState::new(cx));
         let file_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1645,6 +1649,38 @@ impl TutorialDetailView {
         );
     }
 
+    fn ensure_guided_diff(
+        guided_diffs: &mut HashMap<GuidedDiffKey, CachedGuidedDiff>,
+        key: GuidedDiffKey,
+        file: &TutorialFile,
+        cx: &mut Context<Self>,
+    ) {
+        if guided_diffs.contains_key(&key) {
+            return;
+        }
+        let Some(df) = build_excerpt_file_for_tutorial(file, key.start_line, key.end_line) else {
+            return;
+        };
+        let step_index = key.step_index;
+        let line_count = df.source_lines().count();
+        let state = cx.new(|cx| DiffState::new(vec![df], cx));
+        let _subscription = cx.observe(&state, move |this, _, cx| {
+            if this.code_mode == TutorialCodeMode::Guided
+                && this.selection == TutorialSelection::Step(step_index)
+            {
+                cx.notify();
+            }
+        });
+        guided_diffs.insert(
+            key,
+            CachedGuidedDiff {
+                diff_state: state,
+                line_count,
+                _subscription,
+            },
+        );
+    }
+
     pub(super) fn sync_step_views(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(detail) = self.detail.clone() else {
             self.last_diff_signature = None;
@@ -1737,22 +1773,8 @@ impl TutorialDetailView {
                         start_line: sec.start_line,
                         end_line: sec.end_line,
                     };
-                    if !self.guided_diffs.contains_key(&key)
-                        && let Some(file) = files.iter().find(|f| f.path == sec.file_path)
-                        && let Some(df) =
-                            build_excerpt_file_for_tutorial(file, sec.start_line, sec.end_line)
-                    {
-                        let line_count = df.source_lines().count();
-                        let state = cx.new(|cx| DiffState::new(vec![df], cx));
-                        let _subscription = cx.observe(&state, |_, _, cx| cx.notify());
-                        self.guided_diffs.insert(
-                            key,
-                            CachedGuidedDiff {
-                                diff_state: state,
-                                line_count,
-                                _subscription,
-                            },
-                        );
+                    if let Some(file) = files.iter().find(|f| f.path == sec.file_path) {
+                        Self::ensure_guided_diff(&mut self.guided_diffs, key, file, cx);
                     }
                 }
                 for (idx, file) in files
@@ -1766,21 +1788,7 @@ impl TutorialDetailView {
                         start_line: 0,
                         end_line: 0,
                     };
-                    if !self.guided_diffs.contains_key(&key)
-                        && let Some(df) = build_excerpt_file_for_tutorial(file, 0, 0)
-                    {
-                        let line_count = df.source_lines().count();
-                        let state = cx.new(|cx| DiffState::new(vec![df], cx));
-                        let _subscription = cx.observe(&state, |_, _, cx| cx.notify());
-                        self.guided_diffs.insert(
-                            key,
-                            CachedGuidedDiff {
-                                diff_state: state,
-                                line_count,
-                                _subscription,
-                            },
-                        );
-                    }
+                    Self::ensure_guided_diff(&mut self.guided_diffs, key, file, cx);
                 }
             }
             return;

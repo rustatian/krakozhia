@@ -9887,3 +9887,68 @@ fn review_cross_revision_back_preserves_findings_node_filter(cx: &mut TestAppCon
         assert_eq!(view.findings_node_filter.as_deref(), Some("agy:infra-ops"));
     });
 }
+
+#[gpui::test]
+fn review_diff_observer_gates_on_changes_tab(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "review rev_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .review_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let detail_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
+        .expect("detail entity");
+    let diff_state = visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.active_tab, ReviewTab::Changes);
+        view.diff_state.clone()
+    });
+
+    let notify_count = Rc::new(std::cell::Cell::new(0usize));
+    let notify_ref = Rc::clone(&notify_count);
+    let _obs = visual_cx.update(|_, cx| {
+        cx.observe(&detail_entity, move |_, _| {
+            notify_ref.set(notify_ref.get() + 1);
+        })
+    });
+
+    // Active Changes tab notifies immediately before drawing frames.
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        diff_state.update(cx, |s, cx| s.set_context_lines(Some(5), cx));
+    });
+    assert!(
+        notify_count.get() > before,
+        "ReviewDetailView diff_obs must notify immediately on Changes tab"
+    );
+
+    // Inactive Overview tab does not trigger full view re-render.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_tab(ReviewTab::Overview, window, cx);
+        });
+    });
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        diff_state.update(cx, |s, cx| s.set_context_lines(Some(8), cx));
+    });
+    assert_eq!(
+        notify_count.get(),
+        before,
+        "ReviewDetailView diff_obs must not notify on Overview tab"
+    );
+}

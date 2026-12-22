@@ -1214,21 +1214,15 @@ impl TutorialDetailView {
                         false,
                         palette,
                     );
-                    let has_composer = self
-                        .inline_composer
-                        .as_ref()
-                        .is_some_and(|c| c.target_key == sec_key);
-                    let extra_px = overlays.annotations.len() as f32 * 96.0
-                        + if has_composer { 140.0 } else { 0.0 };
                     let diff_height = if cached.diff_state.read(cx).is_file_collapsed_at(0) {
-                        let file_ann_px = overlays
-                            .annotations
-                            .iter()
-                            .filter(|a| a.position().is_none())
-                            .count() as f32
-                            * 96.0;
-                        (40.0 + file_ann_px).clamp(40.0, 560.0)
+                        40.0
                     } else {
+                        let has_composer = self
+                            .inline_composer
+                            .as_ref()
+                            .is_some_and(|c| c.target_key == sec_key);
+                        let extra_px = overlays.annotations.len() as f32 * 96.0
+                            + if has_composer { 140.0 } else { 0.0 };
                         (56.0 + cached.line_count as f32 * 22.0 + extra_px).clamp(160.0, 560.0)
                     };
 

@@ -365,7 +365,11 @@ impl ReviewDetailView {
         cx: &mut Context<Self>,
     ) -> Self {
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx));
-        let diff_obs = cx.observe(&diff_state, |_, _, cx| cx.notify());
+        let diff_obs = cx.observe(&diff_state, |this, _, cx| {
+            if this.active_tab == ReviewTab::Changes {
+                cx.notify();
+            }
+        });
         let tree_state = cx.new(|cx| TreeState::new(cx));
         let file_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
