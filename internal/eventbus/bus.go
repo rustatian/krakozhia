@@ -1,4 +1,4 @@
-// Package eventbus provides an in-process monotonic sequence hub for workspace and job events.
+// Package eventbus provides an in-process monotonic sequence hub for review workspace events.
 package eventbus
 
 import (
@@ -18,18 +18,9 @@ const (
 type Topic string
 
 const (
-	TopicReview    Topic = "review"
-	TopicAudit     Topic = "audit"
-	TopicLearning  Topic = "learning"
-	TopicTutorial  Topic = "tutorial"
-	TopicDocument  Topic = "document"
-	TopicNote      Topic = "note"
-	TopicResource  Topic = "resource"
-	TopicBenchmark Topic = "benchmark"
-	TopicJob       Topic = "job"
-	TopicProject   Topic = "project"
-	TopicHealth    Topic = "health"
-	TopicGitHub    Topic = "github"
+	TopicReview Topic = "review"
+	TopicAudit  Topic = "audit"
+	TopicHealth Topic = "health"
 )
 
 // Activity describes one user-visible milestone in the recent workspace timeline.
@@ -44,7 +35,7 @@ type Activity struct {
 	OccurredAt time.Time
 }
 
-// Event carries one domain mutation signal distributed to workspace and job streams.
+// Event carries one domain mutation signal distributed to workspace streams.
 type Event struct {
 	Seq             uint64
 	Topic           Topic
@@ -52,10 +43,8 @@ type Event struct {
 	Project         string
 	TargetID        string
 	Deleted         bool
-	AffectsJobs     bool
 	AffectsStats    bool
 	AffectsProjects bool
-	WakeJobs        bool
 	Activity        *Activity
 	OccurredAt      time.Time
 }
@@ -109,21 +98,19 @@ func (s *Subscription) closeChan() {
 	})
 }
 
-// Bus coordinates non-blocking event fan-out, worker wakeup signals, and recent activity history.
+// Bus coordinates non-blocking event fan-out and recent activity history.
 type Bus struct {
-	mu        sync.Mutex
-	seq       uint64
-	closed    bool
-	subs      map[*Subscription]struct{}
-	recent    []Activity // stored oldest-to-newest
-	jobWakeCh chan struct{}
+	mu     sync.Mutex
+	seq    uint64
+	closed bool
+	subs   map[*Subscription]struct{}
+	recent []Activity // stored oldest-to-newest
 }
 
 // New constructs an initialized event Bus.
 func New() *Bus {
 	return &Bus{
-		subs:      map[*Subscription]struct{}{},
-		jobWakeCh: make(chan struct{}, 1),
+		subs: map[*Subscription]struct{}{},
 	}
 }
 
@@ -147,14 +134,6 @@ func (b *Bus) Subscribe() *Subscription {
 	b.subs[sub] = struct{}{}
 	b.mu.Unlock()
 	return sub
-}
-
-// JobWake returns a coalesced signal channel that receives when new jobs become ready to claim.
-func (b *Bus) JobWake() <-chan struct{} {
-	if b == nil {
-		return nil
-	}
-	return b.jobWakeCh
 }
 
 // Seq returns the latest assigned monotonic sequence number.
@@ -248,7 +227,6 @@ func (b *Bus) Publish(ev Event) uint64 {
 		ev.Activity = &act
 		b.recent = append(b.recent, act)
 		if len(b.recent) > MaxRecentActivity {
-			// Compact to release older slice backing memory.
 			b.recent = slices.Clone(b.recent[len(b.recent)-MaxRecentActivity:])
 		}
 	}
@@ -260,13 +238,6 @@ func (b *Bus) Publish(ev Event) uint64 {
 		}
 	}
 	b.mu.Unlock()
-
-	if ev.WakeJobs && b.jobWakeCh != nil {
-		select {
-		case b.jobWakeCh <- struct{}{}:
-		default:
-		}
-	}
 	return seq
 }
 

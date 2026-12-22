@@ -83,10 +83,8 @@ func renderPriorTriageMD(prior *store.ReviewAuditDetail) string {
 
 func materializeAuditKBContext(
 	reviewSnapshotDir string,
-	project string,
 	designDocMD string,
 	bundlesMD string,
-	learnings []store.Learning,
 	priorAudit *store.ReviewAuditDetail,
 ) error {
 	writeOrRemove := func(name, content string) error {
@@ -101,9 +99,6 @@ func materializeAuditKBContext(
 		return err
 	}
 	if err := writeOrRemove("BUNDLES.md", bundlesMD); err != nil {
-		return err
-	}
-	if err := writeOrRemove("LEARNINGS.md", workerskills.RenderActiveLearningsMD(project, learnings, workerskills.DefaultReviewLearningsIntro)); err != nil {
 		return err
 	}
 	return writeOrRemove("PRIOR_TRIAGE.md", renderPriorTriageMD(priorAudit))

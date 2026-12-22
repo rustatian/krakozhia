@@ -469,7 +469,7 @@ func reviewToProto(r *store.Review) *pb.Review {
 		Branch:          r.Branch,
 		BaseRef:         r.BaseRef,
 		BaseSha:         r.BaseSHA,
-		DesignDocId:     r.DesignDocID,
+		DesignDocMd:     r.DesignDocMD,
 		Status:          reviewStatusToProto(r.Status),
 		CurrentRevision: clampInt32(r.CurrentRevision),
 		CreatedAt:       toTimestamp(r.CreatedAt),
@@ -613,28 +613,6 @@ func reviewFilesMetaToProto(files []store.ReviewFileMeta) []*pb.ReviewFileMeta {
 	return out
 }
 
-func reviewWhyNotesToProto(notes []store.ReviewWhyNote) []*pb.ReviewWhyNote {
-	out := make([]*pb.ReviewWhyNote, 0, len(notes))
-	for i := range notes {
-		n := &notes[i]
-		out = append(out, &pb.ReviewWhyNote{
-			Id:         n.ID,
-			ReviewId:   n.ReviewID,
-			Revision:   clampInt32(n.Revision),
-			FilePath:   n.FilePath,
-			Side:       commentSideToProto(n.Side),
-			StartLine:  clampInt32(n.StartLine),
-			EndLine:    clampInt32(n.EndLine),
-			OrderIndex: clampInt32(n.OrderIndex),
-			Category:   n.Category,
-			BodyMd:     n.BodyMD,
-			References: codeReferencesToProto(n.References),
-			CreatedAt:  toTimestamp(n.CreatedAt),
-		})
-	}
-	return out
-}
-
 func reviewCommentToProto(c *store.ReviewComment) *pb.ReviewComment {
 	if c == nil {
 		return nil
@@ -667,9 +645,8 @@ func reviewCommentThreadsToProto(threads []store.ReviewCommentThread) []*pb.Revi
 			replies = append(replies, reviewCommentToProto(&th.Replies[j]))
 		}
 		out = append(out, &pb.ReviewCommentThread{
-			Root:           reviewCommentToProto(&th.Root),
-			Replies:        replies,
-			NearbyWhyNotes: reviewWhyNotesToProto(th.NearbyWhyNotes),
+			Root:    reviewCommentToProto(&th.Root),
+			Replies: replies,
 		})
 	}
 	return out
@@ -827,7 +804,6 @@ func reviewAuditDetailPayloadToProto(svc *reviewsvc.Service, d *api.ReviewDetail
 		Revisions:        reviewRevisionInfosToProto(d.Revisions),
 		Revision:         reviewRevisionToProto(&d.Revision),
 		Files:            reviewFilesToProto(d.Files),
-		WhyNotes:         reviewWhyNotesToProto(d.WhyNotes),
 		Comments:         reviewCommentThreadsToProto(d.Comments),
 		LatestAudit:      reviewAuditDetailToProto(svc, d.LatestAudit, d.AuditWorkflowURL),
 	}

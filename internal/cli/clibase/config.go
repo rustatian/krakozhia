@@ -2,12 +2,10 @@
 package clibase
 
 import (
-	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,42 +13,20 @@ import (
 	"github.com/rustatian/krakozhia/internal/apiclient"
 )
 
-// Default configuration values for krakozhia CLI clients.
-const (
-	DefaultURL            = "https://kb.lab.rustatian.me"
-	DefaultMaxDistance    = 0.42
-	DefaultMinTextScore   = 0.75
-	DefaultMinRerankScore = 0.0
-	DefaultMaxPointers    = 3
-	defaultSourceAgent    = ""
-)
+// DefaultURL is the default server URL when omitted from client config.
+const DefaultURL = "https://kb.lab.rustatian.me"
 
-// Config configures the krakozhia CLI gRPC client and recall gate.
+// Config configures the krakozhia CLI gRPC client.
 type Config struct {
-	URL            string  `json:"url"`
-	GRPCURL        string  `json:"grpc_url"`
-	Token          string  `json:"token"`
-	MaxDistance    float64 `json:"max_distance"`
-	MinTextScore   float64 `json:"min_text_score"`
-	MinRerankScore float64 `json:"min_rerank_score"`
-	MaxPointers    int     `json:"max_pointers"`
-	SourceAgent    string  `json:"source_agent"`
+	URL         string `json:"url"`
+	GRPCURL     string `json:"grpc_url"`
+	Token       string `json:"token"`
+	SourceAgent string `json:"source_agent"`
 }
 
 // EffectiveGRPCURL returns the configured gRPC target URL, falling back to URL.
 func (c Config) EffectiveGRPCURL() string {
 	return cmp.Or(strings.TrimSpace(c.GRPCURL), strings.TrimSpace(c.URL))
-}
-
-func defaultConfig() Config {
-	return Config{
-		URL:            DefaultURL,
-		MaxDistance:    DefaultMaxDistance,
-		MinTextScore:   DefaultMinTextScore,
-		MinRerankScore: DefaultMinRerankScore,
-		MaxPointers:    DefaultMaxPointers,
-		SourceAgent:    defaultSourceAgent,
-	}
 }
 
 func configPath() (string, error) {
@@ -64,9 +40,9 @@ func configPath() (string, error) {
 	return filepath.Join(dir, "krakozhia", "config.json"), nil
 }
 
-// LoadConfig reads ~/.config/krakozhia/config.json, applies defaults, and validates fields.
+// LoadConfig reads ~/.config/krakozhia/config.json, ignores legacy unknown keys, applies defaults, and validates fields.
 func LoadConfig() (Config, error) {
-	cfg := defaultConfig()
+	cfg := Config{URL: DefaultURL}
 	path, err := configPath()
 	if err != nil {
 		return Config{}, err
@@ -83,14 +59,8 @@ func LoadConfig() (Config, error) {
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
+	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, fmt.Errorf("decode config %s: %w", path, err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return Config{}, fmt.Errorf("decode config %s: trailing data", path)
 	}
 	cfg.URL = strings.TrimSpace(cfg.URL)
 	cfg.GRPCURL = cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_URL")), strings.TrimSpace(cfg.GRPCURL))
@@ -122,15 +92,6 @@ func validateConfig(cfg Config) error {
 	if cfg.Token == "" {
 		return errors.New("config token or KRAKOZHIA_API_TOKEN is required")
 	}
-	if cfg.MaxPointers <= 0 {
-		return errors.New("config max_pointers must be positive")
-	}
-	if cfg.MaxDistance <= 0 {
-		return errors.New("config max_distance must be positive")
-	}
-	if cfg.MinTextScore < 0 {
-		return errors.New("config min_text_score must be non-negative")
-	}
 	return nil
 }
 
@@ -147,28 +108,4 @@ func StateDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".local", "state", "krakozhia"), nil
-}
-
-// ProjectsDir returns the Claude Code projects root (~/.claude/projects).
-func ProjectsDir() (string, error) {
-	if p := os.Getenv("KRAKOZHIA_PROJECTS_DIR"); p != "" {
-		return p, nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".claude", "projects"), nil
-}
-
-// DefaultInstructionsPath returns the default local global instructions file (~/.gemini/AGENTS.md).
-func DefaultInstructionsPath() (string, error) {
-	if p := strings.TrimSpace(os.Getenv("KRAKOZHIA_INSTRUCTIONS_FILE")); p != "" {
-		return p, nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, ".gemini", "AGENTS.md"), nil
 }

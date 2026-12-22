@@ -21,7 +21,6 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	ReviewService_CreateReview_FullMethodName               = "/krakozhia.v1.ReviewService/CreateReview"
 	ReviewService_AddReviewRevision_FullMethodName          = "/krakozhia.v1.ReviewService/AddReviewRevision"
-	ReviewService_SyncReviewBranch_FullMethodName           = "/krakozhia.v1.ReviewService/SyncReviewBranch"
 	ReviewService_ListReviews_FullMethodName                = "/krakozhia.v1.ReviewService/ListReviews"
 	ReviewService_GetReview_FullMethodName                  = "/krakozhia.v1.ReviewService/GetReview"
 	ReviewService_GetReviewFile_FullMethodName              = "/krakozhia.v1.ReviewService/GetReviewFile"
@@ -61,8 +60,6 @@ const (
 type ReviewServiceClient interface {
 	CreateReview(ctx context.Context, in *CreateReviewRequest, opts ...grpc.CallOption) (*CreateReviewResponse, error)
 	AddReviewRevision(ctx context.Context, in *AddReviewRevisionRequest, opts ...grpc.CallOption) (*AddReviewRevisionResponse, error)
-	// Deprecated: Do not use.
-	SyncReviewBranch(ctx context.Context, in *SyncReviewBranchRequest, opts ...grpc.CallOption) (*SyncReviewBranchResponse, error)
 	ListReviews(ctx context.Context, in *ListReviewsRequest, opts ...grpc.CallOption) (*ListReviewsResponse, error)
 	GetReview(ctx context.Context, in *GetReviewRequest, opts ...grpc.CallOption) (*GetReviewResponse, error)
 	GetReviewFile(ctx context.Context, in *GetReviewFileRequest, opts ...grpc.CallOption) (*GetReviewFileResponse, error)
@@ -118,17 +115,6 @@ func (c *reviewServiceClient) AddReviewRevision(ctx context.Context, in *AddRevi
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(AddReviewRevisionResponse)
 	err := c.cc.Invoke(ctx, ReviewService_AddReviewRevision_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// Deprecated: Do not use.
-func (c *reviewServiceClient) SyncReviewBranch(ctx context.Context, in *SyncReviewBranchRequest, opts ...grpc.CallOption) (*SyncReviewBranchResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SyncReviewBranchResponse)
-	err := c.cc.Invoke(ctx, ReviewService_SyncReviewBranch_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -460,8 +446,6 @@ type ReviewService_WatchReviewEventsClient = grpc.ServerStreamingClient[WatchRev
 type ReviewServiceServer interface {
 	CreateReview(context.Context, *CreateReviewRequest) (*CreateReviewResponse, error)
 	AddReviewRevision(context.Context, *AddReviewRevisionRequest) (*AddReviewRevisionResponse, error)
-	// Deprecated: Do not use.
-	SyncReviewBranch(context.Context, *SyncReviewBranchRequest) (*SyncReviewBranchResponse, error)
 	ListReviews(context.Context, *ListReviewsRequest) (*ListReviewsResponse, error)
 	GetReview(context.Context, *GetReviewRequest) (*GetReviewResponse, error)
 	GetReviewFile(context.Context, *GetReviewFileRequest) (*GetReviewFileResponse, error)
@@ -508,9 +492,6 @@ func (UnimplementedReviewServiceServer) CreateReview(context.Context, *CreateRev
 }
 func (UnimplementedReviewServiceServer) AddReviewRevision(context.Context, *AddReviewRevisionRequest) (*AddReviewRevisionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AddReviewRevision not implemented")
-}
-func (UnimplementedReviewServiceServer) SyncReviewBranch(context.Context, *SyncReviewBranchRequest) (*SyncReviewBranchResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method SyncReviewBranch not implemented")
 }
 func (UnimplementedReviewServiceServer) ListReviews(context.Context, *ListReviewsRequest) (*ListReviewsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListReviews not implemented")
@@ -658,24 +639,6 @@ func _ReviewService_AddReviewRevision_Handler(srv interface{}, ctx context.Conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ReviewServiceServer).AddReviewRevision(ctx, req.(*AddReviewRevisionRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _ReviewService_SyncReviewBranch_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(SyncReviewBranchRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ReviewServiceServer).SyncReviewBranch(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: ReviewService_SyncReviewBranch_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ReviewServiceServer).SyncReviewBranch(ctx, req.(*SyncReviewBranchRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1245,10 +1208,6 @@ var ReviewService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AddReviewRevision",
 			Handler:    _ReviewService_AddReviewRevision_Handler,
-		},
-		{
-			MethodName: "SyncReviewBranch",
-			Handler:    _ReviewService_SyncReviewBranch_Handler,
 		},
 		{
 			MethodName: "ListReviews",

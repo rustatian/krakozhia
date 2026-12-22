@@ -75,7 +75,7 @@ var specialistLensCatalog = []SpecialistLensSpec{
 		Label:          "Standards & Simplification",
 		DefaultModel:   ModelGeminiHeliumXHigh,
 		DefaultEffort:  EffortXHigh,
-		FocusRules:     "Focus strictly on Go/Rust/Swift idioms, dead code, unused helpers, unnecessary wrappers, overengineering, net-less-code simplification, and compliance with active krakozhia learnings.",
+		FocusRules:     "Focus strictly on Go/Rust/Swift idioms, dead code, unused helpers, unnecessary wrappers, overengineering, net-less-code simplification, and compliance with active review skills.",
 		DefaultTrigger: "Active on non-trivial code diffs.",
 	},
 	{

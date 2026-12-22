@@ -21,8 +21,6 @@ const _ = grpc.SupportPackageIsVersion9
 const (
 	OpsService_GetMeta_FullMethodName    = "/krakozhia.v1.OpsService/GetMeta"
 	OpsService_GetPrompts_FullMethodName = "/krakozhia.v1.OpsService/GetPrompts"
-	OpsService_ListJobs_FullMethodName   = "/krakozhia.v1.OpsService/ListJobs"
-	OpsService_WatchJobs_FullMethodName  = "/krakozhia.v1.OpsService/WatchJobs"
 )
 
 // OpsServiceClient is the client API for OpsService service.
@@ -31,8 +29,6 @@ const (
 type OpsServiceClient interface {
 	GetMeta(ctx context.Context, in *GetMetaRequest, opts ...grpc.CallOption) (*GetMetaResponse, error)
 	GetPrompts(ctx context.Context, in *GetPromptsRequest, opts ...grpc.CallOption) (*GetPromptsResponse, error)
-	ListJobs(ctx context.Context, in *ListJobsRequest, opts ...grpc.CallOption) (*ListJobsResponse, error)
-	WatchJobs(ctx context.Context, in *WatchJobsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WatchJobsResponse], error)
 }
 
 type opsServiceClient struct {
@@ -63,43 +59,12 @@ func (c *opsServiceClient) GetPrompts(ctx context.Context, in *GetPromptsRequest
 	return out, nil
 }
 
-func (c *opsServiceClient) ListJobs(ctx context.Context, in *ListJobsRequest, opts ...grpc.CallOption) (*ListJobsResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(ListJobsResponse)
-	err := c.cc.Invoke(ctx, OpsService_ListJobs_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *opsServiceClient) WatchJobs(ctx context.Context, in *WatchJobsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WatchJobsResponse], error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &OpsService_ServiceDesc.Streams[0], OpsService_WatchJobs_FullMethodName, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	x := &grpc.GenericClientStream[WatchJobsRequest, WatchJobsResponse]{ClientStream: stream}
-	if err := x.ClientStream.SendMsg(in); err != nil {
-		return nil, err
-	}
-	if err := x.ClientStream.CloseSend(); err != nil {
-		return nil, err
-	}
-	return x, nil
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type OpsService_WatchJobsClient = grpc.ServerStreamingClient[WatchJobsResponse]
-
 // OpsServiceServer is the server API for OpsService service.
 // All implementations must embed UnimplementedOpsServiceServer
 // for forward compatibility.
 type OpsServiceServer interface {
 	GetMeta(context.Context, *GetMetaRequest) (*GetMetaResponse, error)
 	GetPrompts(context.Context, *GetPromptsRequest) (*GetPromptsResponse, error)
-	ListJobs(context.Context, *ListJobsRequest) (*ListJobsResponse, error)
-	WatchJobs(*WatchJobsRequest, grpc.ServerStreamingServer[WatchJobsResponse]) error
 	mustEmbedUnimplementedOpsServiceServer()
 }
 
@@ -115,12 +80,6 @@ func (UnimplementedOpsServiceServer) GetMeta(context.Context, *GetMetaRequest) (
 }
 func (UnimplementedOpsServiceServer) GetPrompts(context.Context, *GetPromptsRequest) (*GetPromptsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetPrompts not implemented")
-}
-func (UnimplementedOpsServiceServer) ListJobs(context.Context, *ListJobsRequest) (*ListJobsResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method ListJobs not implemented")
-}
-func (UnimplementedOpsServiceServer) WatchJobs(*WatchJobsRequest, grpc.ServerStreamingServer[WatchJobsResponse]) error {
-	return status.Error(codes.Unimplemented, "method WatchJobs not implemented")
 }
 func (UnimplementedOpsServiceServer) mustEmbedUnimplementedOpsServiceServer() {}
 func (UnimplementedOpsServiceServer) testEmbeddedByValue()                    {}
@@ -179,35 +138,6 @@ func _OpsService_GetPrompts_Handler(srv interface{}, ctx context.Context, dec fu
 	return interceptor(ctx, in, info, handler)
 }
 
-func _OpsService_ListJobs_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(ListJobsRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(OpsServiceServer).ListJobs(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: OpsService_ListJobs_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(OpsServiceServer).ListJobs(ctx, req.(*ListJobsRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _OpsService_WatchJobs_Handler(srv interface{}, stream grpc.ServerStream) error {
-	m := new(WatchJobsRequest)
-	if err := stream.RecvMsg(m); err != nil {
-		return err
-	}
-	return srv.(OpsServiceServer).WatchJobs(m, &grpc.GenericServerStream[WatchJobsRequest, WatchJobsResponse]{ServerStream: stream})
-}
-
-// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type OpsService_WatchJobsServer = grpc.ServerStreamingServer[WatchJobsResponse]
-
 // OpsService_ServiceDesc is the grpc.ServiceDesc for OpsService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -223,17 +153,7 @@ var OpsService_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "GetPrompts",
 			Handler:    _OpsService_GetPrompts_Handler,
 		},
-		{
-			MethodName: "ListJobs",
-			Handler:    _OpsService_ListJobs_Handler,
-		},
 	},
-	Streams: []grpc.StreamDesc{
-		{
-			StreamName:    "WatchJobs",
-			Handler:       _OpsService_WatchJobs_Handler,
-			ServerStreams: true,
-		},
-	},
+	Streams:  []grpc.StreamDesc{},
 	Metadata: "krakozhia/v1/ops.proto",
 }

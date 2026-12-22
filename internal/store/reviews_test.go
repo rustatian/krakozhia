@@ -145,86 +145,6 @@ func TestParseUnifiedDiffHunks(t *testing.T) {
 	}
 }
 
-func TestComputeReviewCoverage(t *testing.T) {
-	t.Parallel()
-
-	modDiff := strings.Join([]string{
-		"--- a/a.go",
-		"+++ b/a.go",
-		"@@ -1,4 +1,5 @@",
-		" line1",
-		"+added2",
-		" line2",
-		" line3",
-		"@@ -20,4 +21,3 @@",
-		" top",
-		"-removed21",
-		" mid",
-		" bot",
-	}, "\n")
-
-	files := []store.ReviewFile{
-		{Path: "a.go", ChangeType: store.FileChangeModified, UnifiedDiff: modDiff},
-		{Path: "ref.go", ChangeType: store.FileChangeContext, UnifiedDiff: "@@ -1,1 +1,1 @@\n-a\n+b"},
-		{Path: "go.sum", ChangeType: store.FileChangeModified, OmittedReason: "lockfile", UnifiedDiff: "@@ -1,1 +1,1 @@\n-a\n+b"},
-	}
-
-	cases := []struct {
-		name         string
-		notes        []store.ReviewWhyNote
-		wantTotal    int
-		wantCovered  int
-		wantUncovLen int
-	}{
-		{
-			name:         "no notes leaves both hunks uncovered",
-			notes:        nil,
-			wantTotal:    2,
-			wantCovered:  0,
-			wantUncovLen: 2,
-		},
-		{
-			name: "after note covers only first hunk",
-			notes: []store.ReviewWhyNote{
-				{FilePath: "a.go", Side: store.SideAfter, StartLine: 2, EndLine: 2},
-			},
-			wantTotal:    2,
-			wantCovered:  1,
-			wantUncovLen: 1,
-		},
-		{
-			name: "after and before notes cover both hunks",
-			notes: []store.ReviewWhyNote{
-				{FilePath: "a.go", Side: store.SideAfter, StartLine: 2, EndLine: 2},
-				{FilePath: "a.go", Side: store.SideBefore, StartLine: 21, EndLine: 21},
-			},
-			wantTotal:    2,
-			wantCovered:  2,
-			wantUncovLen: 0,
-		},
-		{
-			name: "file-level note covers all hunks in file",
-			notes: []store.ReviewWhyNote{
-				{FilePath: "a.go", Side: store.SideFile, StartLine: 0, EndLine: 0},
-			},
-			wantTotal:    2,
-			wantCovered:  2,
-			wantUncovLen: 0,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			cov := store.ComputeReviewCoverage(files, tc.notes)
-			if cov.TotalHunks != tc.wantTotal || cov.CoveredHunks != tc.wantCovered || len(cov.Uncovered) != tc.wantUncovLen {
-				t.Fatalf("ComputeReviewCoverage() = %+v, want total=%d covered=%d uncovered=%d",
-					cov, tc.wantTotal, tc.wantCovered, tc.wantUncovLen)
-			}
-		})
-	}
-}
-
 func TestCountLinesAndExtractLineSnippet(t *testing.T) {
 	t.Parallel()
 
@@ -260,11 +180,6 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
 
-	// Seed an alias so CreateReview resolves project aliases inside its transaction.
-	if _, err := s.SetProjectAlias(ctx, "krakozhia-alias", "krakozhia"); err != nil {
-		t.Fatalf("SetProjectAlias: %v", err)
-	}
-
 	// Secret scanner blocks leaked credentials in uploaded files.
 	_, err := s.CreateReview(ctx, &store.CreateReviewInput{
 		Project: "krakozhia",
@@ -290,7 +205,7 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	}, "\n")
 
 	created, err := s.CreateReview(ctx, &store.CreateReviewInput{
-		Project:     "krakozhia-alias",
+		Project:     "krakozhia",
 		Title:       "feat: add helper",
 		Branch:      "feat/helper",
 		BaseRef:     "main",
@@ -326,76 +241,6 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	if len(created.Files) != 2 || len(created.Files[0].Hunks) != 1 || created.Files[0].Hunks[0].StartLine != 3 {
 		t.Fatalf("unexpected manifest: %+v", created.Files)
 	}
-
-	// Out-of-bounds WHY line range and invalid WHY references must be rejected.
-	badWhyRefCases := []struct {
-		name string
-		note store.ReviewWhyNoteInput
-	}{
-		{
-			name: "out_of_bounds_line_range",
-			note: store.ReviewWhyNoteInput{FilePath: "main.go", Side: store.SideAfter, StartLine: 99, EndLine: 100, BodyMD: "bad range"},
-		},
-		{
-			name: "why_ref_empty_snippet",
-			note: store.ReviewWhyNoteInput{
-				FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, BodyMD: "Extract helper.",
-				References: []store.ReviewCodeReference{{FilePath: "other.go", Snippet: "   "}},
-			},
-		},
-		{
-			name: "why_ref_bad_path",
-			note: store.ReviewWhyNoteInput{
-				FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, BodyMD: "Extract helper.",
-				References: []store.ReviewCodeReference{{FilePath: "../escape.go", Snippet: "package p"}},
-			},
-		},
-		{
-			name: "why_ref_nul_byte",
-			note: store.ReviewWhyNoteInput{
-				FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, BodyMD: "Extract helper.",
-				References: []store.ReviewCodeReference{{FilePath: "other.go", Snippet: "func x()\x00{}"}},
-			},
-		},
-		{
-			name: "why_ref_too_many",
-			note: store.ReviewWhyNoteInput{
-				FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, BodyMD: "Extract helper.",
-				References: func() []store.ReviewCodeReference {
-					refs := make([]store.ReviewCodeReference, 13)
-					for i := range refs {
-						refs[i] = store.ReviewCodeReference{FilePath: "other.go", Snippet: "func x() {}"}
-					}
-					return refs
-				}(),
-			},
-		},
-	}
-	for _, tc := range badWhyRefCases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
-				ReviewID: created.ID,
-				WhyNotes: []store.ReviewWhyNoteInput{tc.note},
-			})
-			if !errors.Is(err, store.ErrInvalidInput) {
-				t.Fatalf("expected ErrInvalidInput for %s, got %v", tc.name, err)
-			}
-		})
-	}
-	t.Run("why_ref_secret", func(t *testing.T) {
-		_, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
-			ReviewID: created.ID,
-			WhyNotes: []store.ReviewWhyNoteInput{
-				{
-					FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, BodyMD: "Extract helper.",
-					References: []store.ReviewCodeReference{{FilePath: "other.go", Snippet: "tok := \"" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\""}},
-				},
-			},
-		})
-		if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
-			t.Fatalf("expected FindingsError for why_ref_secret, got %v", err)
-		}
-	})
 
 	badDiagramCases := []struct {
 		name    string
@@ -559,7 +404,7 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 		}
 	})
 
-	// Save valid WHY note with attached code reference + structured diagram and promote revision to ready.
+	// Save structured diagram and promote revision to ready.
 	saved, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
 		ReviewID:     created.ID,
 		SummaryMD:    "Added helper function.",
@@ -594,30 +439,11 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 				{From: "start", To: "done", Label: "ok", Style: "solid"},
 			},
 		},
-		WhyNotes: []store.ReviewWhyNoteInput{
-			{
-				FilePath:  "main.go",
-				Side:      store.SideAfter,
-				StartLine: 3,
-				EndLine:   5,
-				Category:  "design",
-				BodyMD:    "Extract helper for reuse.",
-				References: []store.ReviewCodeReference{
-					{
-						FilePath:  "crates/sapi/module.c",
-						Symbol:    "rapira_take_had_fatal",
-						StartLine: 1290,
-						EndLine:   1294,
-						Snippet:   "bool rapira_take_had_fatal(void) {\n    bool v = rapira_had_fatal;\n    rapira_had_fatal = false;\n    return v;\n}",
-					},
-				},
-			},
-		},
 	})
 	if err != nil {
 		t.Fatalf("SaveReviewNotes: %v", err)
 	}
-	if saved.Status != store.ReviewStatusOpen || saved.Coverage.TotalHunks != 1 || saved.Coverage.CoveredHunks != 1 {
+	if saved.Status != store.ReviewStatusOpen {
 		t.Fatalf("unexpected SaveReviewNotes result: %+v", saved)
 	}
 	rev1Detail, err := s.GetReview(ctx, created.ID, 1)
@@ -627,14 +453,11 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	if len(rev1Detail.Files) != 2 || rev1Detail.Files[0].BeforeSHA != "1111111111111111111111111111111111111111" || rev1Detail.Files[0].AfterSHA != "2222222222222222222222222222222222222222" {
 		t.Fatalf("unexpected file SHAs on GetReview(rev 1): %+v", rev1Detail.Files)
 	}
-	if len(rev1Detail.WhyNotes) != 1 || len(rev1Detail.WhyNotes[0].References) != 1 || rev1Detail.WhyNotes[0].References[0].Symbol != "rapira_take_had_fatal" {
-		t.Fatalf("expected WHY note references on GetReview(rev 1), got %+v", rev1Detail.WhyNotes)
-	}
 	if rev1Detail.Revision.Diagram == nil || len(rev1Detail.Revision.Diagram.Nodes) != 2 || len(rev1Detail.Revision.Diagram.Nodes[0].References) != 1 || rev1Detail.Revision.Diagram.Nodes[0].References[0].Symbol != "PoolConfig" {
 		t.Fatalf("expected structured diagram with node reference on GetReview(rev 1), got %+v", rev1Detail.Revision.Diagram)
 	}
 
-	// Add human comment and verify snippet auto-extraction and nearby WHY context.
+	// Add human comment and verify snippet auto-extraction.
 	c1, err := s.AddReviewComment(ctx, &store.AddReviewCommentInput{
 		ReviewID:  created.ID,
 		FilePath:  "main.go",
@@ -655,8 +478,8 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListReviewComments: %v", err)
 	}
-	if len(threads) != 1 || len(threads[0].NearbyWhyNotes) != 1 || len(threads[0].NearbyWhyNotes[0].References) != 1 || threads[0].NearbyWhyNotes[0].References[0].Symbol != "rapira_take_had_fatal" {
-		t.Fatalf("expected 1 thread with 1 nearby WHY note carrying reference, got %+v", threads)
+	if len(threads) != 1 || threads[0].Root.ID != c1.ID {
+		t.Fatalf("expected 1 open comment thread, got %+v", threads)
 	}
 
 	// Upload Revision 2 and reply as agent marking parent thread addressed.
@@ -806,33 +629,8 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 		StepSummaryMD: "Replaced helper with const answer.",
 		Tests:         []store.ReviewTestEntry{{Command: "go test ./...", Scope: "unit", Passed: true}},
 		ReadingOrder:  []string{"main.go"},
-		WhyNotes: []store.ReviewWhyNoteInput{
-			{
-				FilePath:  "main.go",
-				Side:      store.SideAfter,
-				StartLine: 3,
-				EndLine:   3,
-				BodyMD:    "Use constant instead of helper.",
-				References: []store.ReviewCodeReference{
-					{FilePath: "ref.go", Symbol: "oldRef", Snippet: "package main"},
-				},
-			},
-		},
 	}); err != nil {
-		t.Fatalf("SaveReviewNotes rev2 initial: %v", err)
-	}
-	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
-		ReviewID:      created.ID,
-		Revision:      2,
-		SummaryMD:     "Simplified helper to const answer.",
-		StepSummaryMD: "Replaced helper with const answer.",
-		Tests:         []store.ReviewTestEntry{{Command: "go test ./...", Scope: "unit", Passed: true}},
-		ReadingOrder:  []string{"main.go"},
-		WhyNotes: []store.ReviewWhyNoteInput{
-			{FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 3, BodyMD: "Use constant instead of helper."},
-		},
-	}); err != nil {
-		t.Fatalf("SaveReviewNotes rev2 replacement: %v", err)
+		t.Fatalf("SaveReviewNotes rev2: %v", err)
 	}
 
 	if _, err := s.UpdateReviewCommentStatus(ctx, created.ID, c1.ID, store.CommentStatusResolved); err != nil {
@@ -855,14 +653,11 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	if detail.Revision.Diagram != nil {
 		t.Fatalf("expected rev2 without diagram to leave Revision.Diagram nil, got %+v", detail.Revision.Diagram)
 	}
-	if len(detail.WhyNotes) != 1 || len(detail.WhyNotes[0].References) != 0 {
-		t.Fatalf("expected replaced rev2 WHY note without references, got %+v", detail.WhyNotes)
-	}
 	if len(detail.Comments[0].Replies[0].References) != 1 || detail.Comments[0].Replies[0].References[0].Symbol != "PoolSettings" {
 		t.Fatalf("expected persisted reference on GetReview reply, got %+v", detail.Comments[0].Replies[0].References)
 	}
 
-	summaries, err := s.ListReviews(ctx, &store.ReviewFilter{Project: "krakozhia-alias"})
+	summaries, err := s.ListReviews(ctx, &store.ReviewFilter{Project: "krakozhia"})
 	if err != nil || len(summaries) != 1 || summaries[0].ID != created.ID {
 		t.Fatalf("ListReviews = %+v, err=%v", summaries, err)
 	}
@@ -870,11 +665,6 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	stats, err := s.Stats(ctx)
 	if err != nil || stats.Reviews != 1 {
 		t.Fatalf("Stats = %+v, err=%v", stats, err)
-	}
-
-	mergeRes, err := s.MergeProject(ctx, "krakozhia", "krakozhia-merged")
-	if err != nil || mergeRes.ReviewsMoved != 1 {
-		t.Fatalf("MergeProject = %+v, err=%v", mergeRes, err)
 	}
 
 	if err := s.DeleteReview(ctx, created.ID); err != nil {
@@ -1361,15 +1151,6 @@ func TestStoreReviewNamespaceNormalizationPersistence(t *testing.T) {
 				{ID: "rt", Group: "bridge", Label: `Temporal\\Internal\\Bridge\\Runtime`, Detail: "Throws `\\\\Error` on init failure."},
 			},
 		},
-		WhyNotes: []store.ReviewWhyNoteInput{
-			{
-				FilePath:  "runtime.php",
-				Side:      store.SideAfter,
-				StartLine: 1,
-				EndLine:   3,
-				BodyMD:    "Defines `Temporal\\\\Internal\\\\Bridge\\\\Runtime`.\n\n" + fencedBlock,
-			},
-		},
 	}
 
 	if _, err := s.SaveReviewNotes(ctx, inRev1); err != nil {
@@ -1436,10 +1217,6 @@ func TestStoreReviewNamespaceNormalizationPersistence(t *testing.T) {
 		rev1Detail.Revision.Diagram.Nodes[0].Label != `Temporal\Internal\Bridge\Runtime` ||
 		rev1Detail.Revision.Diagram.Nodes[0].Detail != "Throws `\\Error` on init failure." {
 		t.Fatalf("rev1 Diagram mismatch: %+v", rev1Detail.Revision.Diagram)
-	}
-	wantWhy1 := "Defines `Temporal\\Internal\\Bridge\\Runtime`.\n\n" + fencedBlock
-	if len(rev1Detail.WhyNotes) != 1 || rev1Detail.WhyNotes[0].BodyMD != wantWhy1 {
-		t.Fatalf("rev1 WhyNotes = %+v, want %q", rev1Detail.WhyNotes, wantWhy1)
 	}
 
 	rev2Detail, err := s.GetReview(ctx, created.ID, 2)
@@ -1511,7 +1288,6 @@ func TestStoreAddReviewRevisionResetsApprovalStatus(t *testing.T) {
 					Revision:     1,
 					SummaryMD:    "Initial summary.",
 					ReadingOrder: []string{"main.go"},
-					WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Package declaration."}},
 				}); err != nil {
 					t.Fatalf("SaveReviewNotes rev1: %v", err)
 				}
@@ -1560,7 +1336,6 @@ func TestStoreAddReviewRevisionResetsApprovalStatus(t *testing.T) {
 			Revision:     1,
 			SummaryMD:    "Initial summary.",
 			ReadingOrder: []string{"main.go"},
-			WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Package declaration."}},
 		}); err != nil {
 			t.Fatalf("SaveReviewNotes rev1: %v", err)
 		}
@@ -1582,7 +1357,6 @@ func TestStoreAddReviewRevisionResetsApprovalStatus(t *testing.T) {
 			SummaryMD:     "Updated summary.",
 			StepSummaryMD: "Fix linter warning.",
 			ReadingOrder:  []string{"main.go"},
-			WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Updated package."}},
 		})
 		if err != nil || notesRes.Status != store.ReviewStatusOpen {
 			t.Fatalf("SaveReviewNotes rev2 = %+v, err=%v", notesRes, err)
@@ -1649,7 +1423,6 @@ func TestUpdateReviewStatusRequiresCurrentReadyRevision(t *testing.T) {
 		Revision:     1,
 		SummaryMD:    "Rev 1 ready.",
 		ReadingOrder: []string{"main.go"},
-		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v1"}},
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes rev1: %v", err)
 	}
@@ -1678,7 +1451,6 @@ func TestUpdateReviewStatusRequiresCurrentReadyRevision(t *testing.T) {
 		SummaryMD:     "Rev 2 ready.",
 		StepSummaryMD: "Promote rev 2 to ready.",
 		ReadingOrder:  []string{"main.go"},
-		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v2"}},
 	})
 	if err != nil {
 		t.Fatalf("SaveReviewNotes rev2: %v", err)
@@ -1811,162 +1583,52 @@ func TestStoreReviewRevisionBaseSHA(t *testing.T) {
 	}
 }
 
-func TestStoreResolveReviewRepo(t *testing.T) {
+func TestStoreReviewDesignDocMDLifecycle(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
 
-	cases := []struct {
-		name     string
-		project  string
-		repos    []string
-		rawRepos []string
-		want     string
-		wantErr  error
-	}{
-		{
-			name:    "missing mapping returns ErrInvalidInput",
-			project: "unmappedproj",
-			wantErr: store.ErrInvalidInput,
-		},
-		{
-			name:     "single raw mapping is normalized by ResolveReviewRepo",
-			project:  "singleproj",
-			rawRepos: []string{" Rustatian/SingleRepo.git "},
-			want:     "Rustatian/SingleRepo",
-		},
-		{
-			name:     "invalid raw mapping is ignored and returns ErrInvalidInput",
-			project:  "invalidproj",
-			rawRepos: []string{"owner/bad?repo"},
-			wantErr:  store.ErrInvalidInput,
-		},
-		{
-			name:    "multiple candidates disambiguate case-insensitively by project name",
-			project: "matchproj",
-			repos:   []string{"alice/other-repo", "bob/MatchProj"},
-			want:    "bob/MatchProj",
-		},
-		{
-			name:    "ambiguous multi-owner mappings with identical repo names return ErrInvalidInput",
-			project: "ambigproj",
-			repos:   []string{"alice/ambigproj", "bob/ambigproj"},
-			wantErr: store.ErrInvalidInput,
-		},
-	}
+	const (
+		docV1 = "# KV Design v1\n\n## Architecture\n\nInitial design."
+		docV2 = "# KV Design v2\n\n## Architecture\n\nUpdated via notes."
+		docV3 = "# KV Design v3\n\n## Architecture\n\nUpdated via revision."
+	)
+	leaked := "token=" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+	file := []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, fullName := range tc.repos {
-				if err := s.UpsertProjectRepo(ctx, tc.project, fullName); err != nil {
-					t.Fatalf("UpsertProjectRepo(%s): %v", fullName, err)
-				}
-			}
-			for _, raw := range tc.rawRepos {
-				if err := s.Exec(ctx, `INSERT INTO project_repos (project, repo_full_name, owner) VALUES ($1, $2, $3)`, tc.project, raw, "owner"); err != nil {
-					t.Fatalf("INSERT project_repos(%q): %v", raw, err)
-				}
-			}
-			got, err := s.ResolveReviewRepo(ctx, tc.project)
-			if tc.wantErr != nil {
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("ResolveReviewRepo(%q) err = %v, want %v", tc.project, err, tc.wantErr)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("ResolveReviewRepo(%q) unexpected err = %v", tc.project, err)
-			}
-			if got != tc.want {
-				t.Fatalf("ResolveReviewRepo(%q) = %q, want %q", tc.project, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestStoreReviewDesignDocLinkLifecycle(t *testing.T) {
-	s := openTestStore(t)
-	ctx := t.Context()
-
-	docA, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:       "rapira",
-		Name:          "kv-design",
-		DocType:       "spec",
-		Title:         "KV Plugin Design",
-		Content:       "# KV Design v1\n\n## Architecture\n\nInitial design.",
-		SourceAgent:   "test",
-		SkipEnrichDoc: true,
-	})
-	if err != nil {
-		t.Fatalf("SaveDocument docA: %v", err)
-	}
-	docB, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:       "rapira",
-		Name:          "kv-design-v2",
-		DocType:       "spec",
-		Title:         "KV Plugin Design Replacement",
-		Content:       "# Replacement Spec\n\n## Details\n\nReplacement content.",
-		SourceAgent:   "test",
-		SkipEnrichDoc: true,
-	})
-	if err != nil {
-		t.Fatalf("SaveDocument docB: %v", err)
-	}
-
-	// Unknown design_doc_id must fail with ErrNotFound.
+	// Secret scanner blocks leaked credentials in inline design_doc_md on create.
 	if _, err := s.CreateReview(ctx, &store.CreateReviewInput{
 		Project:     "rapira",
-		Title:       "feat: missing doc",
-		DesignDocID: "rapira/does-not-exist",
-		Files:       []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
-	}); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("CreateReview unknown design_doc_id err = %v, want ErrNotFound", err)
+		Title:       "feat: leaked doc",
+		DesignDocMD: leaked,
+		Files:       file,
+	}); err == nil {
+		t.Fatal("expected FindingsError for leaked secret on CreateReview")
+	} else if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+		t.Fatalf("CreateReview secret err = %v, want *secrets.FindingsError", err)
 	}
 
-	// CreateReview with valid design_doc_id links it and exposes it on GetReview, GetReviewPageData, and ListReviews.
+	// CreateReview stores trimmed inline DesignDocMD and returns it on GetReview and ListReviews.
 	created, err := s.CreateReview(ctx, &store.CreateReviewInput{
 		Project:     "rapira",
 		Title:       "feat: kv plugin",
 		Branch:      "feat/kv",
 		BaseRef:     "main",
-		DesignDocID: docA.ID,
-		Files:       []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+		DesignDocMD: "  " + docV1 + "\n  ",
+		Files:       file,
 	})
 	if err != nil {
-		t.Fatalf("CreateReview with design_doc_id: %v", err)
+		t.Fatalf("CreateReview with design_doc_md: %v", err)
 	}
 
-	page, err := s.GetReviewPageData(ctx, created.ID, 1)
+	r1Detail, err := s.GetReview(ctx, created.ID, 1)
 	if err != nil {
-		t.Fatalf("GetReviewPageData r1: %v", err)
+		t.Fatalf("GetReview r1: %v", err)
 	}
-	if page.Review.DesignDocID != docA.ID {
-		t.Fatalf("Review.DesignDocID = %q, want %q", page.Review.DesignDocID, docA.ID)
-	}
-	if page.DesignDoc == nil || page.DesignDoc.ID != docA.ID || page.DesignDoc.Revision != 1 || !strings.Contains(page.DesignDoc.ContentMD, "Initial design.") {
-		t.Fatalf("unexpected DesignDoc on r1: %+v", page.DesignDoc)
+	if r1Detail.Review.DesignDocMD != docV1 {
+		t.Fatalf("Review.DesignDocMD = %q, want %q", r1Detail.Review.DesignDocMD, docV1)
 	}
 
-	// Updating the linked document automatically serves the newer revision on GetReviewPageData.
-	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:       "rapira",
-		Name:          "kv-design",
-		DocType:       "spec",
-		Title:         "KV Plugin Design",
-		Content:       "# KV Design v2\n\n## Architecture\n\nUpdated design.",
-		SourceAgent:   "test",
-		SkipEnrichDoc: true,
-	}); err != nil {
-		t.Fatalf("SaveDocument docA rev 2: %v", err)
-	}
-	pageAfterDocEdit, err := s.GetReviewPageData(ctx, created.ID, 1)
-	if err != nil {
-		t.Fatalf("GetReviewPageData after doc edit: %v", err)
-	}
-	if pageAfterDocEdit.DesignDoc == nil || pageAfterDocEdit.DesignDoc.Revision != 2 || !strings.Contains(pageAfterDocEdit.DesignDoc.ContentMD, "Updated design.") {
-		t.Fatalf("expected live revision 2 of linked design doc, got %+v", pageAfterDocEdit.DesignDoc)
-	}
-
-	// Omitting design_doc_id on SaveReviewNotes and AddReviewRevision preserves the existing link.
+	// Omitting DesignDocMD on SaveReviewNotes and AddReviewRevision preserves the existing text.
 	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
 		ReviewID:     created.ID,
 		Revision:     1,
@@ -1985,60 +1647,64 @@ func TestStoreReviewDesignDocLinkLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetReview r2: %v", err)
 	}
-	if r2Detail.Review.DesignDocID != docA.ID {
-		t.Fatalf("DesignDocID lost after AddReviewRevision: got %q, want %q", r2Detail.Review.DesignDocID, docA.ID)
+	if r2Detail.Review.DesignDocMD != docV1 {
+		t.Fatalf("DesignDocMD lost after AddReviewRevision: got %q, want %q", r2Detail.Review.DesignDocMD, docV1)
 	}
 
-	// Passing an unknown design_doc_id to SaveReviewNotes returns ErrNotFound and keeps the prior link.
+	// Secret scanner blocks leaked credentials in SaveReviewNotes and preserves previous text.
 	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
 		ReviewID:      created.ID,
 		Revision:      2,
-		DesignDocID:   "rapira/missing-doc",
+		DesignDocMD:   leaked,
 		SummaryMD:     "Summary.",
 		StepSummaryMD: "Changes.",
 		ReadingOrder:  []string{"main.go"},
-	}); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("SaveReviewNotes unknown design_doc_id err = %v, want ErrNotFound", err)
+	}); err == nil {
+		t.Fatal("expected FindingsError for leaked secret on SaveReviewNotes")
+	} else if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+		t.Fatalf("SaveReviewNotes secret err = %v, want *secrets.FindingsError", err)
 	}
 
-	// Passing a new valid design_doc_id updates the link across the review.
+	// Passing a new DesignDocMD to SaveReviewNotes updates the review inline.
 	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
 		ReviewID:      created.ID,
 		Revision:      2,
-		DesignDocID:   docB.ID,
+		DesignDocMD:   docV2,
 		SummaryMD:     "Summary.",
-		StepSummaryMD: "Switched design doc.",
+		StepSummaryMD: "Updated design doc.",
 		ReadingOrder:  []string{"main.go"},
 	}); err != nil {
-		t.Fatalf("SaveReviewNotes switch design_doc_id: %v", err)
+		t.Fatalf("SaveReviewNotes update design_doc_md: %v", err)
 	}
 	listed, err := s.ListReviews(ctx, &store.ReviewFilter{Project: "rapira"})
-	if err != nil || len(listed) != 1 || listed[0].DesignDocID != docB.ID {
-		t.Fatalf("ListReviews design_doc_id mismatch: err=%v listed=%+v", err, listed)
+	if err != nil || len(listed) != 1 || listed[0].DesignDocMD != docV2 {
+		t.Fatalf("ListReviews design_doc_md mismatch: err=%v listed=%+v", err, listed)
 	}
 
-	// MergeProject repoints reviews.design_doc_id to the target project document ID.
-	if _, err := s.MergeProject(ctx, "rapira", "rapira-merged"); err != nil {
-		t.Fatalf("MergeProject: %v", err)
-	}
-	afterMerge, err := s.GetReviewPageData(ctx, created.ID, 2)
-	if err != nil {
-		t.Fatalf("GetReviewPageData after merge: %v", err)
-	}
-	wantMergedDocID := "rapira-merged/kv-design-v2"
-	if afterMerge.Review.DesignDocID != wantMergedDocID || afterMerge.DesignDoc == nil || afterMerge.DesignDoc.ID != wantMergedDocID {
-		t.Fatalf("expected repointed design_doc_id %q after merge, got id=%q doc=%+v", wantMergedDocID, afterMerge.Review.DesignDocID, afterMerge.DesignDoc)
+	// Secret scanner blocks leaked credentials on AddReviewRevision and preserves docV2.
+	if _, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID:    created.ID,
+		DesignDocMD: leaked,
+		Files:       []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n// r3\n"}},
+	}); err == nil {
+		t.Fatal("expected FindingsError for leaked secret on AddReviewRevision")
+	} else if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+		t.Fatalf("AddReviewRevision secret err = %v, want *secrets.FindingsError", err)
 	}
 
-	// Deleting the linked document clears reviews.design_doc_id via ON DELETE SET NULL without breaking the review.
-	if _, err := s.DeleteDocument(ctx, wantMergedDocID); err != nil {
-		t.Fatalf("DeleteDocument: %v", err)
+	// Passing a new DesignDocMD on AddReviewRevision updates the review inline.
+	if _, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID:    created.ID,
+		DesignDocMD: docV3,
+		Files:       []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n// r3\n"}},
+	}); err != nil {
+		t.Fatalf("AddReviewRevision update design_doc_md: %v", err)
 	}
-	afterDelete, err := s.GetReviewPageData(ctx, created.ID, 2)
+	r3Detail, err := s.GetReview(ctx, created.ID, 3)
 	if err != nil {
-		t.Fatalf("GetReviewPageData after doc delete: %v", err)
+		t.Fatalf("GetReview r3: %v", err)
 	}
-	if afterDelete.Review.DesignDocID != "" || afterDelete.DesignDoc != nil {
-		t.Fatalf("expected cleared design_doc_id after document delete, got id=%q doc=%+v", afterDelete.Review.DesignDocID, afterDelete.DesignDoc)
+	if r3Detail.Review.DesignDocMD != docV3 {
+		t.Fatalf("Review.DesignDocMD after r3 = %q, want %q", r3Detail.Review.DesignDocMD, docV3)
 	}
 }

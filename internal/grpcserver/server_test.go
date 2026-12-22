@@ -27,7 +27,6 @@ import (
 	"github.com/rustatian/krakozhia/internal/api"
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/httpx"
-	"github.com/rustatian/krakozhia/internal/inference"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -39,70 +38,8 @@ type grpcTestEnv struct {
 	grpcSrv   *Server
 	ops       pb.OpsServiceClient
 	workspace pb.WorkspaceServiceClient
-	kb        pb.KnowledgeServiceClient
 	reviews   pb.ReviewServiceClient
-	tuts      pb.TutorialServiceClient
-	github    pb.GitHubServiceClient
 	health    healthpb.HealthClient
-}
-
-type stubInference struct {
-	healthErr    error
-	vec          []float32
-	chatJSONResp string
-	embedFn      func(string) []float32
-}
-
-func (s *stubInference) Health(context.Context) error { return s.healthErr }
-
-func (s *stubInference) EmbedQuery(_ context.Context, text string) ([]float32, error) {
-	if s.embedFn != nil {
-		return s.embedFn(text), nil
-	}
-	return s.defaultVec(), nil
-}
-
-func (s *stubInference) EmbedDocument(_ context.Context, text string) ([]float32, error) {
-	if s.embedFn != nil {
-		return s.embedFn(text), nil
-	}
-	return s.defaultVec(), nil
-}
-
-func (s *stubInference) EmbedDocuments(_ context.Context, texts []string) ([][]float32, error) {
-	out := make([][]float32, len(texts))
-	for i, text := range texts {
-		if s.embedFn != nil {
-			out[i] = s.embedFn(text)
-		} else {
-			out[i] = s.defaultVec()
-		}
-	}
-	return out, nil
-}
-
-func (s *stubInference) ChatJSON(context.Context, string, string, int) (string, error) {
-	if s.chatJSONResp != "" {
-		return s.chatJSONResp, nil
-	}
-	return `{}`, nil
-}
-
-func (s *stubInference) Rerank(_ context.Context, _ string, docs []string) ([]inference.RerankResult, error) {
-	out := make([]inference.RerankResult, 0, len(docs))
-	for i := range docs {
-		out = append(out, inference.RerankResult{Index: i, Score: float64(len(docs) - i)})
-	}
-	return out, nil
-}
-
-func (s *stubInference) defaultVec() []float32 {
-	if len(s.vec) > 0 {
-		return s.vec
-	}
-	vec := make([]float32, 1024)
-	vec[0] = 1
-	return vec
 }
 
 func newGRPCTestEnv(t *testing.T, cfg server.Config, token string) *grpcTestEnv {
@@ -151,10 +88,7 @@ func newGRPCTestEnv(t *testing.T, cfg server.Config, token string) *grpcTestEnv 
 		grpcSrv:   grpcSrv,
 		ops:       pb.NewOpsServiceClient(conn),
 		workspace: pb.NewWorkspaceServiceClient(conn),
-		kb:        pb.NewKnowledgeServiceClient(conn),
 		reviews:   pb.NewReviewServiceClient(conn),
-		tuts:      pb.NewTutorialServiceClient(conn),
-		github:    pb.NewGitHubServiceClient(conn),
 		health:    healthpb.NewHealthClient(conn),
 	}
 }
@@ -310,10 +244,8 @@ func TestHealthUnauthenticatedAndShutdown(t *testing.T) {
 	}{
 		{name: "overall server health", service: ""},
 		{name: "OpsService", service: pb.OpsService_ServiceDesc.ServiceName},
-		{name: "KnowledgeService", service: pb.KnowledgeService_ServiceDesc.ServiceName},
+		{name: "WorkspaceService", service: pb.WorkspaceService_ServiceDesc.ServiceName},
 		{name: "ReviewService", service: pb.ReviewService_ServiceDesc.ServiceName},
-		{name: "TutorialService", service: pb.TutorialService_ServiceDesc.ServiceName},
-		{name: "GitHubService", service: pb.GitHubService_ServiceDesc.ServiceName},
 	}
 
 	for _, tc := range serviceCases {
@@ -444,11 +376,12 @@ func TestGzipCompressionRoundTrip(t *testing.T) {
 	}
 
 	// Send a large repetitive request payload so request compression shrinks wire bytes and reaches handler.
-	_, listErr := ops.ListJobs(ctx, &pb.ListJobsRequest{
-		Project: strings.Repeat("krakozhia-", 40),
+	reviews := pb.NewReviewServiceClient(conn)
+	_, delErr := reviews.DeleteReview(ctx, &pb.DeleteReviewRequest{
+		ReviewId: strings.Repeat(" ", 400),
 	}, grpc.UseCompressor("gzip"))
-	if status.Code(listErr) != codes.Unavailable {
-		t.Fatalf("ListJobs gzip code = %s (%v), want Unavailable", status.Code(listErr), listErr)
+	if status.Code(delErr) != codes.InvalidArgument {
+		t.Fatalf("DeleteReview gzip code = %s (%v), want InvalidArgument", status.Code(delErr), delErr)
 	}
 
 	recorder.mu.Lock()
@@ -463,7 +396,7 @@ func TestGzipCompressionRoundTrip(t *testing.T) {
 		t.Fatalf("expected compressed response payload, got %+v", recorder.inPayloads)
 	}
 	if len(recorder.outPayloads) < 2 || recorder.outPayloads[1].CompressedLength <= 0 || recorder.outPayloads[1].CompressedLength >= recorder.outPayloads[1].Length {
-		t.Fatalf("expected compressed ListJobs request payload, got %+v", recorder.outPayloads)
+		t.Fatalf("expected compressed DeleteReview request payload, got %+v", recorder.outPayloads)
 	}
 }
 
@@ -492,11 +425,6 @@ func TestGRPCErrorMapping(t *testing.T) {
 			err:          &secrets.FindingsError{Findings: []secrets.Finding{{Line: 12, Rule: "aws-access-key"}}},
 			wantCode:     codes.InvalidArgument,
 			wantFindings: 1,
-		},
-		{
-			name:     "learning conflict maps to AlreadyExists",
-			err:      &store.LearningConflictError{Reason: "protected_status", Existing: store.Learning{ID: "rule-1", Status: store.LearningStatusRejected}},
-			wantCode: codes.AlreadyExists,
 		},
 		{
 			name:     "httpx BadRequestError maps to InvalidArgument",
@@ -627,96 +555,6 @@ func TestClampInt32AndTimestamps(t *testing.T) {
 func TestEnumConversionsAndInvalidRejections(t *testing.T) {
 	t.Parallel()
 
-	t.Run("search form", func(t *testing.T) {
-		t.Parallel()
-		cases := []struct {
-			name    string
-			in      pb.SearchForm
-			want    string
-			wantErr bool
-		}{
-			{name: "unspecified", in: pb.SearchForm_SEARCH_FORM_UNSPECIFIED, want: store.FormHybrid},
-			{name: "hybrid", in: pb.SearchForm_SEARCH_FORM_HYBRID, want: store.FormHybrid},
-			{name: "vector", in: pb.SearchForm_SEARCH_FORM_VECTOR, want: store.FormVector},
-			{name: "text", in: pb.SearchForm_SEARCH_FORM_TEXT, want: store.FormText},
-			{name: "invalid", in: pb.SearchForm(99), wantErr: true},
-		}
-		for _, tc := range cases {
-			got, err := searchFormFromProto(tc.in)
-			if tc.wantErr {
-				if !errors.Is(err, store.ErrInvalidInput) {
-					t.Fatalf("%s err = %v, want ErrInvalidInput", tc.name, err)
-				}
-				continue
-			}
-			if err != nil || got != tc.want {
-				t.Fatalf("%s got (%q, %v), want %q", tc.name, got, err, tc.want)
-			}
-		}
-	})
-
-	t.Run("record kind", func(t *testing.T) {
-		t.Parallel()
-		cases := []struct {
-			name    string
-			in      pb.RecordKind
-			want    string
-			wantErr bool
-		}{
-			{name: "unspecified", in: pb.RecordKind_RECORD_KIND_UNSPECIFIED, want: ""},
-			{name: "doc", in: pb.RecordKind_RECORD_KIND_DOC, want: "doc"},
-			{name: "note", in: pb.RecordKind_RECORD_KIND_NOTE, want: "note"},
-			{name: "github", in: pb.RecordKind_RECORD_KIND_GITHUB, want: "github"},
-			{name: "learning", in: pb.RecordKind_RECORD_KIND_LEARNING, want: "learning"},
-			{name: "resource", in: pb.RecordKind_RECORD_KIND_RESOURCE, want: "resource"},
-			{name: "invalid", in: pb.RecordKind(99), wantErr: true},
-		}
-		for _, tc := range cases {
-			got, err := recordKindFromProto(tc.in)
-			if tc.wantErr {
-				if !errors.Is(err, store.ErrInvalidInput) {
-					t.Fatalf("%s err = %v, want ErrInvalidInput", tc.name, err)
-				}
-				continue
-			}
-			if err != nil || got != tc.want {
-				t.Fatalf("%s got (%q, %v), want %q", tc.name, got, err, tc.want)
-			}
-		}
-	})
-
-	t.Run("job status", func(t *testing.T) {
-		t.Parallel()
-		cases := []struct {
-			name      string
-			protoVal  pb.JobStatus
-			domainVal string
-			wantErr   bool
-		}{
-			{name: "unspecified", protoVal: pb.JobStatus_JOB_STATUS_UNSPECIFIED, domainVal: ""},
-			{name: "pending", protoVal: pb.JobStatus_JOB_STATUS_PENDING, domainVal: "pending"},
-			{name: "running", protoVal: pb.JobStatus_JOB_STATUS_RUNNING, domainVal: "running"},
-			{name: "done", protoVal: pb.JobStatus_JOB_STATUS_DONE, domainVal: "done"},
-			{name: "failed", protoVal: pb.JobStatus_JOB_STATUS_FAILED, domainVal: "failed"},
-			{name: "invalid", protoVal: pb.JobStatus(99), wantErr: true},
-		}
-		for _, tc := range cases {
-			got, err := jobStatusFromProto(tc.protoVal)
-			if tc.wantErr {
-				if !errors.Is(err, store.ErrInvalidInput) {
-					t.Fatalf("%s from err = %v, want ErrInvalidInput", tc.name, err)
-				}
-				continue
-			}
-			if err != nil || got != tc.domainVal {
-				t.Fatalf("%s from = (%q, %v), want %q", tc.name, got, err, tc.domainVal)
-			}
-			if gotProto := jobStatusToProto(tc.domainVal); gotProto != tc.protoVal {
-				t.Fatalf("%s to = %v, want %v", tc.name, gotProto, tc.protoVal)
-			}
-		}
-	})
-
 	t.Run("comment author", func(t *testing.T) {
 		t.Parallel()
 		cases := []struct {
@@ -827,139 +665,6 @@ func TestEnumConversionsAndInvalidRejections(t *testing.T) {
 			}
 			if gotProto := fileChangeTypeToProto(tc.domainVal); gotProto != tc.protoVal {
 				t.Fatalf("%s to = %v, want %v", tc.name, gotProto, tc.protoVal)
-			}
-		}
-	})
-
-	t.Run("benchmark status", func(t *testing.T) {
-		t.Parallel()
-		cases := []struct {
-			name      string
-			protoVal  pb.BenchmarkStatus
-			domainVal string
-			wantErr   bool
-		}{
-			{name: "unspecified", protoVal: pb.BenchmarkStatus_BENCHMARK_STATUS_UNSPECIFIED, domainVal: ""},
-			{name: "baseline", protoVal: pb.BenchmarkStatus_BENCHMARK_STATUS_BASELINE, domainVal: "baseline"},
-			{name: "kept", protoVal: pb.BenchmarkStatus_BENCHMARK_STATUS_KEPT, domainVal: "kept"},
-			{name: "reverted", protoVal: pb.BenchmarkStatus_BENCHMARK_STATUS_REVERTED, domainVal: "reverted"},
-			{name: "info", protoVal: pb.BenchmarkStatus_BENCHMARK_STATUS_INFO, domainVal: "info"},
-			{name: "invalid", protoVal: pb.BenchmarkStatus(99), wantErr: true},
-		}
-		for _, tc := range cases {
-			got, err := benchmarkStatusFromProto(tc.protoVal)
-			if tc.wantErr {
-				if !errors.Is(err, store.ErrInvalidInput) {
-					t.Fatalf("%s err = %v, want ErrInvalidInput", tc.name, err)
-				}
-				continue
-			}
-			if err != nil || got != tc.domainVal {
-				t.Fatalf("%s from = (%q, %v), want %q", tc.name, got, err, tc.domainVal)
-			}
-			if gotProto := benchmarkStatusToProto(tc.domainVal); gotProto != tc.protoVal {
-				t.Fatalf("%s to = %v, want %v", tc.name, gotProto, tc.protoVal)
-			}
-		}
-	})
-
-	t.Run("learning category", func(t *testing.T) {
-		t.Parallel()
-		cases := []struct {
-			name      string
-			protoVal  pb.LearningCategory
-			domainVal string
-			wantErr   bool
-		}{
-			{name: "unspecified", protoVal: pb.LearningCategory_LEARNING_CATEGORY_UNSPECIFIED, domainVal: ""},
-			{name: "style", protoVal: pb.LearningCategory_LEARNING_CATEGORY_STYLE, domainVal: "style"},
-			{name: "discussion", protoVal: pb.LearningCategory_LEARNING_CATEGORY_DISCUSSION, domainVal: "discussion"},
-			{name: "workflow", protoVal: pb.LearningCategory_LEARNING_CATEGORY_WORKFLOW, domainVal: "workflow"},
-			{name: "engineering", protoVal: pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING, domainVal: "engineering"},
-			{name: "communication", protoVal: pb.LearningCategory_LEARNING_CATEGORY_COMMUNICATION, domainVal: "communication"},
-			{name: "invalid", protoVal: pb.LearningCategory(99), wantErr: true},
-		}
-		for _, tc := range cases {
-			got, err := learningCategoryFromProto(tc.protoVal)
-			if tc.wantErr {
-				if !errors.Is(err, store.ErrInvalidInput) {
-					t.Fatalf("%s err = %v, want ErrInvalidInput", tc.name, err)
-				}
-				continue
-			}
-			if err != nil || got != tc.domainVal {
-				t.Fatalf("%s from = (%q, %v), want %q", tc.name, got, err, tc.domainVal)
-			}
-			if gotProto := learningCategoryToProto(tc.domainVal); gotProto != tc.protoVal {
-				t.Fatalf("%s to = %v, want %v", tc.name, gotProto, tc.protoVal)
-			}
-		}
-	})
-
-	t.Run("learning status", func(t *testing.T) {
-		t.Parallel()
-		cases := []struct {
-			name      string
-			protoVal  pb.LearningStatus
-			domainVal store.LearningStatus
-			wantErr   bool
-		}{
-			{name: "unspecified", protoVal: pb.LearningStatus_LEARNING_STATUS_UNSPECIFIED, domainVal: ""},
-			{name: "active", protoVal: pb.LearningStatus_LEARNING_STATUS_ACTIVE, domainVal: store.LearningStatusActive},
-			{name: "candidate", protoVal: pb.LearningStatus_LEARNING_STATUS_CANDIDATE, domainVal: store.LearningStatusCandidate},
-			{name: "promoted", protoVal: pb.LearningStatus_LEARNING_STATUS_PROMOTED, domainVal: store.LearningStatusPromoted},
-			{name: "archived", protoVal: pb.LearningStatus_LEARNING_STATUS_ARCHIVED, domainVal: store.LearningStatusArchived},
-			{name: "rejected", protoVal: pb.LearningStatus_LEARNING_STATUS_REJECTED, domainVal: store.LearningStatusRejected},
-			{name: "invalid", protoVal: pb.LearningStatus(99), wantErr: true},
-		}
-		for _, tc := range cases {
-			got, err := learningStatusFromProto(tc.protoVal)
-			if tc.wantErr {
-				if !errors.Is(err, store.ErrInvalidInput) {
-					t.Fatalf("%s err = %v, want ErrInvalidInput", tc.name, err)
-				}
-				continue
-			}
-			if err != nil || got != tc.domainVal {
-				t.Fatalf("%s from = (%q, %v), want %q", tc.name, got, err, tc.domainVal)
-			}
-			if gotProto := learningStatusToProto(tc.domainVal); gotProto != tc.protoVal {
-				t.Fatalf("%s to = %v, want %v", tc.name, gotProto, tc.protoVal)
-			}
-		}
-	})
-
-	t.Run("reembed target", func(t *testing.T) {
-		t.Parallel()
-		cases := []struct {
-			name      string
-			protoVal  pb.ReembedTarget
-			domainVal api.ReembedTarget
-			toProto   pb.ReembedTarget
-			wantErr   bool
-		}{
-			{name: "unspecified", protoVal: pb.ReembedTarget_REEMBED_TARGET_UNSPECIFIED, domainVal: "", toProto: pb.ReembedTarget_REEMBED_TARGET_UNSPECIFIED},
-			{name: "all", protoVal: pb.ReembedTarget_REEMBED_TARGET_ALL, domainVal: "", toProto: pb.ReembedTarget_REEMBED_TARGET_UNSPECIFIED},
-			{name: "chunks", protoVal: pb.ReembedTarget_REEMBED_TARGET_CHUNKS, domainVal: api.ReembedTargetChunks, toProto: pb.ReembedTarget_REEMBED_TARGET_CHUNKS},
-			{name: "notes", protoVal: pb.ReembedTarget_REEMBED_TARGET_NOTES, domainVal: api.ReembedTargetNotes, toProto: pb.ReembedTarget_REEMBED_TARGET_NOTES},
-			{name: "github", protoVal: pb.ReembedTarget_REEMBED_TARGET_GITHUB, domainVal: api.ReembedTargetGitHub, toProto: pb.ReembedTarget_REEMBED_TARGET_GITHUB},
-			{name: "learnings", protoVal: pb.ReembedTarget_REEMBED_TARGET_LEARNINGS, domainVal: api.ReembedTargetLearnings, toProto: pb.ReembedTarget_REEMBED_TARGET_LEARNINGS},
-			{name: "resources", protoVal: pb.ReembedTarget_REEMBED_TARGET_RESOURCES, domainVal: api.ReembedTargetResources, toProto: pb.ReembedTarget_REEMBED_TARGET_RESOURCES},
-			{name: "invalid", protoVal: pb.ReembedTarget(99), wantErr: true},
-		}
-		for _, tc := range cases {
-			got, err := reembedTargetFromProto(tc.protoVal)
-			if tc.wantErr {
-				if !errors.Is(err, store.ErrInvalidInput) {
-					t.Fatalf("%s err = %v, want ErrInvalidInput", tc.name, err)
-				}
-				continue
-			}
-			if err != nil || got != tc.domainVal {
-				t.Fatalf("%s from = (%q, %v), want %q", tc.name, got, err, tc.domainVal)
-			}
-			if gotProto := reembedTargetToProto(tc.domainVal); gotProto != tc.toProto {
-				t.Fatalf("%s to = %v, want %v", tc.name, gotProto, tc.toProto)
 			}
 		}
 	})
@@ -1337,38 +1042,8 @@ func TestEnumConversionsAndInvalidRejections(t *testing.T) {
 		}
 	})
 
-	t.Run("presence, tutorial, and callout enums", func(t *testing.T) {
+	t.Run("agent presence", func(t *testing.T) {
 		t.Parallel()
-		tutCases := []struct {
-			name      string
-			protoVal  pb.TutorialStatus
-			domainVal string
-			wantErr   bool
-		}{
-			{name: "unspecified", protoVal: pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED, domainVal: ""},
-			{name: "requested", protoVal: pb.TutorialStatus_TUTORIAL_STATUS_REQUESTED, domainVal: store.TutorialStatusRequested},
-			{name: "generating", protoVal: pb.TutorialStatus_TUTORIAL_STATUS_GENERATING, domainVal: store.TutorialStatusGenerating},
-			{name: "ready", protoVal: pb.TutorialStatus_TUTORIAL_STATUS_READY, domainVal: store.TutorialStatusReady},
-			{name: "failed", protoVal: pb.TutorialStatus_TUTORIAL_STATUS_FAILED, domainVal: store.TutorialStatusFailed},
-			{name: "cancelled", protoVal: pb.TutorialStatus_TUTORIAL_STATUS_CANCELLED, domainVal: store.TutorialStatusCancelled},
-			{name: "invalid", protoVal: pb.TutorialStatus(99), wantErr: true},
-		}
-		for _, tc := range tutCases {
-			got, err := tutorialStatusFromProto(tc.protoVal)
-			if tc.wantErr {
-				if !errors.Is(err, store.ErrInvalidInput) {
-					t.Fatalf("%s err = %v, want ErrInvalidInput", tc.name, err)
-				}
-				continue
-			}
-			if err != nil || got != tc.domainVal {
-				t.Fatalf("%s from = (%q, %v), want %q", tc.name, got, err, tc.domainVal)
-			}
-			if gotProto := tutorialStatusToProto(tc.domainVal); gotProto != tc.protoVal {
-				t.Fatalf("%s to = %v, want %v", tc.name, gotProto, tc.protoVal)
-			}
-		}
-
 		agentPresenceCases := []struct {
 			name string
 			in   string
@@ -1384,161 +1059,5 @@ func TestEnumConversionsAndInvalidRejections(t *testing.T) {
 				t.Fatalf("agentPresenceToProto(%q) = %v, want %v", tc.in, got, tc.want)
 			}
 		}
-
-		workerPresenceCases := []struct {
-			name string
-			in   string
-			want pb.WorkerPresenceStatus
-		}{
-			{name: "online", in: api.WorkerStatusOnline, want: pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_ONLINE},
-			{name: "replying", in: api.WorkerStatusReplying, want: pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_REPLYING},
-			{name: "offline", in: api.WorkerStatusOffline, want: pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_OFFLINE},
-			{name: "unknown", in: "other", want: pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_UNSPECIFIED},
-		}
-		for _, tc := range workerPresenceCases {
-			if got := workerPresenceToProto(tc.in); got != tc.want {
-				t.Fatalf("workerPresenceToProto(%q) = %v, want %v", tc.in, got, tc.want)
-			}
-		}
-
-		noteCategoryCases := []struct {
-			name string
-			in   string
-			want pb.TutorialNoteCategory
-		}{
-			{name: "why", in: store.TutorialNoteCategoryWhy, want: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_WHY},
-			{name: "invariant", in: store.TutorialNoteCategoryInvariant, want: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_INVARIANT},
-			{name: "gotcha", in: store.TutorialNoteCategoryGotcha, want: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_GOTCHA},
-			{name: "skip_risk", in: store.TutorialNoteCategorySkipRisk, want: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_SKIP_RISK},
-			{name: "unknown", in: "other", want: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_UNSPECIFIED},
-		}
-		for _, tc := range noteCategoryCases {
-			if got := tutorialNoteCategoryToProto(tc.in); got != tc.want {
-				t.Fatalf("tutorialNoteCategoryToProto(%q) = %v, want %v", tc.in, got, tc.want)
-			}
-		}
-
-		visualKindCases := []struct {
-			name string
-			in   string
-			want pb.TutorialVisualKind
-		}{
-			{name: "diagram", in: store.TutorialVisualKindDiagram, want: pb.TutorialVisualKind_TUTORIAL_VISUAL_KIND_DIAGRAM},
-			{name: "comparison", in: store.TutorialVisualKindComparison, want: pb.TutorialVisualKind_TUTORIAL_VISUAL_KIND_COMPARISON},
-			{name: "explorer", in: store.TutorialVisualKindExplorer, want: pb.TutorialVisualKind_TUTORIAL_VISUAL_KIND_EXPLORER},
-			{name: "unknown", in: "other", want: pb.TutorialVisualKind_TUTORIAL_VISUAL_KIND_UNSPECIFIED},
-		}
-		for _, tc := range visualKindCases {
-			if got := tutorialVisualKindToProto(tc.in); got != tc.want {
-				t.Fatalf("tutorialVisualKindToProto(%q) = %v, want %v", tc.in, got, tc.want)
-			}
-		}
-
-		explorerModeCases := []struct {
-			name string
-			in   string
-			want pb.TutorialExplorerMode
-		}{
-			{name: "layout", in: store.TutorialExplorerModeLayout, want: pb.TutorialExplorerMode_TUTORIAL_EXPLORER_MODE_LAYOUT},
-			{name: "matrix", in: store.TutorialExplorerModeMatrix, want: pb.TutorialExplorerMode_TUTORIAL_EXPLORER_MODE_MATRIX},
-			{name: "presets", in: store.TutorialExplorerModePresets, want: pb.TutorialExplorerMode_TUTORIAL_EXPLORER_MODE_PRESETS},
-			{name: "unknown", in: "other", want: pb.TutorialExplorerMode_TUTORIAL_EXPLORER_MODE_UNSPECIFIED},
-		}
-		for _, tc := range explorerModeCases {
-			if got := tutorialExplorerModeToProto(tc.in); got != tc.want {
-				t.Fatalf("tutorialExplorerModeToProto(%q) = %v, want %v", tc.in, got, tc.want)
-			}
-		}
-
-		calloutKindCases := []struct {
-			name string
-			in   string
-			want pb.TutorialCalloutKind
-		}{
-			{name: "breaks_if_skipped", in: store.TutorialCalloutKindBreaksIfSkipped, want: pb.TutorialCalloutKind_TUTORIAL_CALLOUT_KIND_BREAKS_IF_SKIPPED},
-			{name: "invariant", in: store.TutorialCalloutKindInvariant, want: pb.TutorialCalloutKind_TUTORIAL_CALLOUT_KIND_INVARIANT},
-			{name: "gotcha", in: store.TutorialCalloutKindGotcha, want: pb.TutorialCalloutKind_TUTORIAL_CALLOUT_KIND_GOTCHA},
-			{name: "tip", in: store.TutorialCalloutKindTip, want: pb.TutorialCalloutKind_TUTORIAL_CALLOUT_KIND_TIP},
-			{name: "unknown", in: "other", want: pb.TutorialCalloutKind_TUTORIAL_CALLOUT_KIND_UNSPECIFIED},
-		}
-		for _, tc := range calloutKindCases {
-			if got := tutorialCalloutKindToProto(tc.in); got != tc.want {
-				t.Fatalf("tutorialCalloutKindToProto(%q) = %v, want %v", tc.in, got, tc.want)
-			}
-		}
 	})
-}
-
-func TestTutorialEventToProto(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name              string
-		ev                api.TutorialEvent
-		wantTutStatus     pb.TutorialStatus
-		wantCommentStatus pb.CommentStatus
-	}{
-		{
-			name: "tutorial.status maps to TutorialEvent.Status",
-			ev: api.TutorialEvent{
-				Event:      "tutorial.status",
-				TutorialID: "tut_1",
-				Status:     store.TutorialStatusReady,
-			},
-			wantTutStatus:     pb.TutorialStatus_TUTORIAL_STATUS_READY,
-			wantCommentStatus: pb.CommentStatus_COMMENT_STATUS_UNSPECIFIED,
-		},
-		{
-			name: "tutorial.steps leaves statuses unspecified",
-			ev: api.TutorialEvent{
-				Event:      "tutorial.steps",
-				TutorialID: "tut_1",
-			},
-			wantTutStatus:     pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED,
-			wantCommentStatus: pb.CommentStatus_COMMENT_STATUS_UNSPECIFIED,
-		},
-		{
-			name: "comment.status maps to CommentStatus",
-			ev: api.TutorialEvent{
-				Event:      "comment.status",
-				TutorialID: "tut_1",
-				Status:     store.CommentStatusResolved,
-			},
-			wantTutStatus:     pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED,
-			wantCommentStatus: pb.CommentStatus_COMMENT_STATUS_RESOLVED,
-		},
-		{
-			name: "comment.replied maps human reopen to CommentStatus",
-			ev: api.TutorialEvent{
-				Event:      "comment.replied",
-				TutorialID: "tut_1",
-				Status:     store.CommentStatusOpen,
-			},
-			wantTutStatus:     pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED,
-			wantCommentStatus: pb.CommentStatus_COMMENT_STATUS_OPEN,
-		},
-		{
-			name: "comment.replied maps agent addressed to CommentStatus",
-			ev: api.TutorialEvent{
-				Event:      "comment.replied",
-				TutorialID: "tut_1",
-				Status:     store.CommentStatusAddressed,
-			},
-			wantTutStatus:     pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED,
-			wantCommentStatus: pb.CommentStatus_COMMENT_STATUS_ADDRESSED,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got := tutorialEventToProto(nil, &tc.ev)
-			if got.GetStatus() != tc.wantTutStatus {
-				t.Fatalf("Status = %v, want %v", got.GetStatus(), tc.wantTutStatus)
-			}
-			if got.GetCommentStatus() != tc.wantCommentStatus {
-				t.Fatalf("CommentStatus = %v, want %v", got.GetCommentStatus(), tc.wantCommentStatus)
-			}
-		})
-	}
 }

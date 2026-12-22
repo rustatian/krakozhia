@@ -37,7 +37,7 @@ func (s *reviewServer) CreateReview(ctx context.Context, req *pb.CreateReviewReq
 		BaseRef:        req.GetBaseRef(),
 		BaseSHA:        req.GetBaseSha(),
 		HeadSHA:        req.GetHeadSha(),
-		DesignDocID:    req.GetDesignDocId(),
+		DesignDocMD:    req.GetDesignDocMd(),
 		SnapshotOrigin: origin,
 		SourceAgent:    req.GetSourceAgent(),
 		Files:          files,
@@ -70,7 +70,7 @@ func (s *reviewServer) AddReviewRevision(ctx context.Context, req *pb.AddReviewR
 		Title:          req.GetTitle(),
 		BaseSHA:        req.GetBaseSha(),
 		HeadSHA:        req.GetHeadSha(),
-		DesignDocID:    req.GetDesignDocId(),
+		DesignDocMD:    req.GetDesignDocMd(),
 		SnapshotOrigin: origin,
 		SourceAgent:    req.GetSourceAgent(),
 		Files:          files,
@@ -131,7 +131,6 @@ func (s *reviewServer) GetReview(ctx context.Context, req *pb.GetReviewRequest) 
 			TemporalUiUrl:    payload.TemporalUIURL,
 			AgentOnline:      payload.AgentOnline,
 			Review:           reviewToProto(&payload.Page.Review),
-			DesignDoc:        documentToProto(payload.Page.DesignDoc),
 			Revisions:        reviewRevisionInfosToProto(payload.Page.Revisions),
 			Revision:         reviewRevisionToProto(&payload.Page.Revision),
 			FilesMeta:        reviewFilesMetaToProto(payload.Page.Files),
@@ -154,12 +153,10 @@ func (s *reviewServer) GetReview(ctx context.Context, req *pb.GetReviewRequest) 
 		TemporalUiUrl:    payload.TemporalUIURL,
 		AgentOnline:      payload.AgentOnline,
 		Review:           reviewToProto(&payload.Detail.Review),
-		DesignDoc:        documentToProto(payload.DesignDoc),
 		Revisions:        reviewRevisionInfosToProto(payload.Detail.Revisions),
 		Revision:         reviewRevisionToProto(&payload.Detail.Revision),
 		Files:            reviewFilesToProto(payload.Detail.Files),
 		CompareFilesMeta: reviewFilesMetaToProto(payload.CompareFilesMeta),
-		WhyNotes:         reviewWhyNotesToProto(payload.Detail.WhyNotes),
 		Comments:         reviewCommentThreadsToProto(payload.Detail.Comments),
 		LatestAudit:      reviewAuditDetailToProto(svc, payload.Detail.LatestAudit, payload.Detail.AuditWorkflowURL),
 	}, nil
@@ -286,18 +283,11 @@ func (s *reviewServer) GetReviewAuditContext(ctx context.Context, req *pb.GetRev
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	learnings := make([]*pb.Learning, 0, len(res.Learnings))
-	for i := range res.Learnings {
-		learnings = append(learnings, learningToProto(&res.Learnings[i]))
-	}
 	return &pb.GetReviewAuditContextResponse{
-		ReviewDetail:       reviewAuditDetailPayloadToProto(svc, &res.ReviewDetail),
-		BaseDetail:         reviewAuditDetailPayloadToProto(svc, res.BaseDetail),
-		DesignDoc:          documentToProto(res.DesignDoc),
-		GlobalInstructions: globalInstructionsToProto(res.GlobalInstructions),
-		Learnings:          learnings,
-		PriorAudit:         reviewAuditDetailToProto(svc, res.PriorAudit, ""),
-		ReviewSkills:       reviewSkillsToProto(res.ReviewSkills),
+		ReviewDetail: reviewAuditDetailPayloadToProto(svc, &res.ReviewDetail),
+		BaseDetail:   reviewAuditDetailPayloadToProto(svc, res.BaseDetail),
+		PriorAudit:   reviewAuditDetailToProto(svc, res.PriorAudit, ""),
+		ReviewSkills: reviewSkillsToProto(res.ReviewSkills),
 	}, nil
 }
 

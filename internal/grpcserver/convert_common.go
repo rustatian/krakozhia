@@ -42,84 +42,12 @@ func fromTimestampPtr(ts *timestamppb.Timestamp) *time.Time {
 	return new(ts.AsTime())
 }
 
-func jobStatusToProto(raw string) pb.JobStatus {
-	switch raw {
-	case "pending":
-		return pb.JobStatus_JOB_STATUS_PENDING
-	case "running":
-		return pb.JobStatus_JOB_STATUS_RUNNING
-	case "done":
-		return pb.JobStatus_JOB_STATUS_DONE
-	case "failed":
-		return pb.JobStatus_JOB_STATUS_FAILED
-	default:
-		return pb.JobStatus_JOB_STATUS_UNSPECIFIED
-	}
-}
-
-func jobStatusFromProto(st pb.JobStatus) (string, error) {
-	switch st {
-	case pb.JobStatus_JOB_STATUS_UNSPECIFIED:
-		return "", nil
-	case pb.JobStatus_JOB_STATUS_PENDING:
-		return "pending", nil
-	case pb.JobStatus_JOB_STATUS_RUNNING:
-		return "running", nil
-	case pb.JobStatus_JOB_STATUS_DONE:
-		return "done", nil
-	case pb.JobStatus_JOB_STATUS_FAILED:
-		return "failed", nil
-	default:
-		return "", fmt.Errorf("%w: invalid job status %d", store.ErrInvalidInput, st)
-	}
-}
-
-func enrichmentJobToProto(j *store.EnrichmentJob) *pb.EnrichmentJob {
-	if j == nil {
-		return nil
-	}
-	return &pb.EnrichmentJob{
-		Id:             j.ID,
-		JobType:        j.JobType,
-		TargetKind:     j.TargetKind,
-		TargetId:       j.TargetID,
-		Project:        j.Project,
-		Status:         jobStatusToProto(j.Status),
-		Attempts:       clampInt32(j.Attempts),
-		LastError:      j.LastError,
-		LeaseOwner:     j.LeaseOwner,
-		LeaseExpiresAt: toTimestampPtr(j.LeaseExpiresAt),
-		CreatedAt:      toTimestamp(j.CreatedAt),
-		RunAfter:       toTimestamp(j.RunAfter),
-		UpdatedAt:      toTimestamp(j.UpdatedAt),
-	}
-}
-
-func enrichmentJobsToProto(jobs []store.EnrichmentJob) []*pb.EnrichmentJob {
-	out := make([]*pb.EnrichmentJob, 0, len(jobs))
-	for i := range jobs {
-		out = append(out, enrichmentJobToProto(&jobs[i]))
-	}
-	return out
-}
-
 func storeStatsToProto(st *store.StoreStats) *pb.StoreStats {
 	if st == nil {
 		return nil
 	}
 	return &pb.StoreStats{
-		Documents:          st.Documents,
-		Chunks:             st.Chunks,
-		Notes:              st.Notes,
-		Benchmarks:         st.Benchmarks,
-		GithubRepos:        st.GitHubRepos,
-		GithubItems:        st.GitHubItems,
-		OpenGithubPrs:      st.OpenGitHubPRs,
-		Learnings:          st.Learnings,
-		CandidateLearnings: st.CandidateLearnings,
-		Resources:          st.Resources,
-		Reviews:            st.Reviews,
-		JobsByStatus:       st.JobsByStatus,
+		Reviews: int64(st.Reviews),
 	}
 }
 

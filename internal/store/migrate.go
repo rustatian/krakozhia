@@ -1,4 +1,4 @@
-// Package store persists documents, memory notes, benchmarks, vectors, and enrichment jobs in PostgreSQL.
+// Package store persists code reviews, multi-agent audits, and review skills in PostgreSQL.
 package store
 
 import (
@@ -9,20 +9,18 @@ import (
 	"slices"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	pgxvec "github.com/pgvector/pgvector-go/pgx"
 )
 
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
-// Store wraps a pgxpool connection pool with pgvector and pg_trgm support.
+// Store wraps a pgxpool connection pool.
 type Store struct {
 	pool *pgxpool.Pool
 }
 
-// Open connects to PostgreSQL and registers pgvector types on each connection.
+// Open connects to PostgreSQL.
 func Open(ctx context.Context, dsn string) (*Store, error) {
 	return OpenWithSearchPath(ctx, dsn, "")
 }
@@ -38,24 +36,6 @@ func OpenWithSearchPath(ctx context.Context, dsn, searchPath string) (*Store, er
 			cfg.ConnConfig.RuntimeParams = map[string]string{}
 		}
 		cfg.ConnConfig.RuntimeParams["search_path"] = searchPath
-	}
-	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
-		var hasVector bool
-		if err := conn.QueryRow(ctx, "SELECT to_regtype('vector') IS NOT NULL").Scan(&hasVector); err != nil {
-			return err
-		}
-		if !hasVector {
-			return nil
-		}
-		if err := pgxvec.RegisterTypes(ctx, conn); err != nil {
-			return err
-		}
-		// Enable pgvector iterative HNSW scans so filtered vector queries expand until LIMIT is satisfied
-		// (https://github.com/pgvector/pgvector/tree/v0.8.7#iterative-index-scans).
-		if _, err := conn.Exec(ctx, "SET hnsw.iterative_scan = 'relaxed_order'"); err != nil {
-			return err
-		}
-		return nil
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -82,10 +62,6 @@ func (s *Store) Ping(ctx context.Context) error {
 
 // Migrate applies any unapplied embedded SQL migrations in filename order.
 func (s *Store) Migrate(ctx context.Context) error {
-	if err := s.ensureExtensions(ctx); err != nil {
-		return err
-	}
-
 	conn, err := s.pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire migration connection: %w", err)
@@ -148,47 +124,6 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("commit migration %s: %w", name, err)
 		}
-	}
-	return nil
-}
-
-func (s *Store) ensureExtensions(ctx context.Context) error {
-	var hasVector, hasTrgm bool
-	if err := s.pool.QueryRow(ctx, "SELECT to_regtype('vector') IS NOT NULL, to_regprocedure('word_similarity(text,text)') IS NOT NULL").Scan(&hasVector, &hasTrgm); err != nil {
-		return fmt.Errorf("check extensions: %w", err)
-	}
-	if hasVector && hasTrgm {
-		return nil
-	}
-	needPoolReset := !hasVector
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return fmt.Errorf("begin extension setup: %w", err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('krakozhia_extensions'))"); err != nil {
-		return fmt.Errorf("lock extension setup: %w", err)
-	}
-	if err := tx.QueryRow(ctx, "SELECT to_regtype('vector') IS NOT NULL, to_regprocedure('word_similarity(text,text)') IS NOT NULL").Scan(&hasVector, &hasTrgm); err != nil {
-		return fmt.Errorf("recheck extensions: %w", err)
-	}
-	if !hasVector {
-		if _, err := tx.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vector SCHEMA public"); err != nil {
-			return fmt.Errorf("create vector extension: %w", err)
-		}
-	}
-	if !hasTrgm {
-		if _, err := tx.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public"); err != nil {
-			return fmt.Errorf("create pg_trgm extension: %w", err)
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("commit extension setup: %w", err)
-	}
-	if needPoolReset {
-		s.pool.Reset()
 	}
 	return nil
 }

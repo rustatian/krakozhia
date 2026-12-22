@@ -38,7 +38,7 @@ type localSkillPackage struct {
 func NewSkillsCmd(env *clibase.Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "skills",
-		GroupID: clibase.GroupWriting,
+		GroupID: clibase.GroupReviews,
 		Short:   "Sync and manage database-backed code review skills",
 		Long: `Upload, list, inspect, and delete multi-file review skills stored in PostgreSQL (review_skills and review_skill_files).
 Synced skills validate SKILL.md YAML frontmatter, preserve per-skill overlay_md and scope metadata across file syncs, and materialize into review workers via a content-hash cache.`,
@@ -122,14 +122,14 @@ Existing project, languages, path_patterns, lenses, overlay_md, and enabled valu
 
 			var meta store.UpsertReviewSkillInput
 			if projectSet {
-				normProject, normErr := store.NormalizeLearningProject(project)
+				normProject, normErr := store.NormalizeProject(project)
 				if normErr != nil {
 					return normErr
 				}
 				meta.Project = new(normProject)
 			}
 			if langsSet {
-				normLangs, parseErr := store.ParseLearningLanguages(languagesRaw)
+				normLangs, parseErr := store.ParseLanguages(languagesRaw)
 				if parseErr != nil {
 					return parseErr
 				}
@@ -236,7 +236,6 @@ func parseSkillScopeFlag(raw []string, flagName string) ([]string, error) {
 
 type skillsSyncClient interface {
 	ListReviewSkills(ctx context.Context, filter store.ReviewSkillFilter) ([]store.ReviewSkill, error)
-	ListProjectAliases(ctx context.Context) ([]store.ProjectAlias, error)
 	UpsertReviewSkill(ctx context.Context, in *store.UpsertReviewSkillInput) (store.ReviewSkill, error)
 	DeleteReviewSkill(ctx context.Context, name string) (bool, error)
 }
@@ -247,30 +246,10 @@ type syncOptions struct {
 	dryRun bool
 }
 
-func resolveProjectAliasWithClient(ctx context.Context, client skillsSyncClient, raw string) (string, error) {
-	if raw == "" {
-		return "", nil
-	}
-	aliases, err := client.ListProjectAliases(ctx)
-	if err != nil {
-		return "", fmt.Errorf("list project aliases: %w", err)
-	}
-	for i := range aliases {
-		if aliases[i].Alias == raw {
-			return aliases[i].Canonical, nil
-		}
-	}
-	return raw, nil
-}
-
 func syncLocalSkills(ctx context.Context, client skillsSyncClient, pkgs []localSkillPackage, opts syncOptions) (skillsSyncSummary, error) {
 	wantProject := ""
 	if opts.meta.Project != nil {
-		var err error
-		wantProject, err = resolveProjectAliasWithClient(ctx, client, *opts.meta.Project)
-		if err != nil {
-			return skillsSyncSummary{}, err
-		}
+		wantProject = *opts.meta.Project
 	}
 	existingList, err := client.ListReviewSkills(ctx, store.ReviewSkillFilter{IncludeDisabled: true})
 	if err != nil {
@@ -591,7 +570,7 @@ func newSkillsListCmd(env *clibase.Env) *cobra.Command {
 			if strings.EqualFold(strings.TrimSpace(languagesRaw), "none") {
 				agnosticOnly = true
 			} else {
-				langs, err = store.ParseLearningLanguages(languagesRaw)
+				langs, err = store.ParseLanguages(languagesRaw)
 				if err != nil {
 					return err
 				}

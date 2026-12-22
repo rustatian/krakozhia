@@ -504,7 +504,6 @@ func reviewAuditDetailPayloadFromProto(urlResolver func(string) string, p *pb.Re
 		Revisions:        reviewRevisionInfosFromProto(p.GetRevisions()),
 		Revision:         reviewRevisionFromProto(p.GetRevision()),
 		Files:            reviewFilesFromProto(p.GetFiles()),
-		WhyNotes:         reviewWhyNotesFromProto(p.GetWhyNotes()),
 		Comments:         reviewCommentThreadsFromProto(p.GetComments()),
 		LatestAudit:      reviewAuditDetailFromProto(p.GetLatestAudit()),
 	}

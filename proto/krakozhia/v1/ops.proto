@@ -2,7 +2,6 @@ syntax = "proto3";
 
 package krakozhia.v1;
 
-import "google/protobuf/timestamp.proto";
 import "krakozhia/v1/common.proto";
 
 option go_package = "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1;krakozhiav1";
@@ -10,25 +9,18 @@ option go_package = "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1;kr
 service OpsService {
   rpc GetMeta(GetMetaRequest) returns (GetMetaResponse);
   rpc GetPrompts(GetPromptsRequest) returns (GetPromptsResponse);
-  rpc ListJobs(ListJobsRequest) returns (ListJobsResponse);
-  rpc WatchJobs(WatchJobsRequest) returns (stream WatchJobsResponse);
 }
 
 message GetMetaRequest {}
 
 message GetMetaResponse {
+  reserved 4, 5, 7, 9, 11, 12;
   string version = 1;
   string public_url = 2;
   string temporal_ui_url = 3;
-  bool inference_enabled = 4;
-  bool github_sync_enabled = 5;
   bool temporal_enabled = 6;
-  bool branch_sync_enabled = 7 [deprecated = true];
   string database_status = 8;
-  string inference_status = 9;
   StoreStats stats = 10;
-  bool github_webhook_enabled = 11;
-  google.protobuf.Timestamp last_github_webhook_at = 12;
 }
 
 message GetPromptsRequest {}
@@ -64,28 +56,4 @@ message GetPromptsResponse {
   repeated PromptTemplate templates = 1;
   repeated BuiltinInjectedSkill skills = 2;
   repeated ReviewSkillSummary review_skills = 3;
-}
-
-message ListJobsRequest {
-  string project = 1;
-  JobStatus status = 2;
-  int32 limit = 3;
-}
-
-message ListJobsResponse {
-  repeated EnrichmentJob jobs = 1;
-  map<string, int64> counts_by_status = 2;
-}
-
-message WatchJobsRequest {
-  string project = 1;
-  JobStatus status = 2;
-  int32 limit = 3;
-  int32 poll_interval_seconds = 4;
-}
-
-message WatchJobsResponse {
-  repeated EnrichmentJob jobs = 1;
-  map<string, int64> counts_by_status = 2;
-  google.protobuf.Timestamp sampled_at = 3;
 }

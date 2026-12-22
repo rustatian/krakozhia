@@ -9,7 +9,6 @@ package krakozhiav1
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
-	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
 	unsafe "unsafe"
@@ -59,22 +58,15 @@ func (*GetMetaRequest) Descriptor() ([]byte, []int) {
 }
 
 type GetMetaResponse struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	Version           string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
-	PublicUrl         string                 `protobuf:"bytes,2,opt,name=public_url,json=publicUrl,proto3" json:"public_url,omitempty"`
-	TemporalUiUrl     string                 `protobuf:"bytes,3,opt,name=temporal_ui_url,json=temporalUiUrl,proto3" json:"temporal_ui_url,omitempty"`
-	InferenceEnabled  bool                   `protobuf:"varint,4,opt,name=inference_enabled,json=inferenceEnabled,proto3" json:"inference_enabled,omitempty"`
-	GithubSyncEnabled bool                   `protobuf:"varint,5,opt,name=github_sync_enabled,json=githubSyncEnabled,proto3" json:"github_sync_enabled,omitempty"`
-	TemporalEnabled   bool                   `protobuf:"varint,6,opt,name=temporal_enabled,json=temporalEnabled,proto3" json:"temporal_enabled,omitempty"`
-	// Deprecated: Marked as deprecated in krakozhia/v1/ops.proto.
-	BranchSyncEnabled    bool                   `protobuf:"varint,7,opt,name=branch_sync_enabled,json=branchSyncEnabled,proto3" json:"branch_sync_enabled,omitempty"`
-	DatabaseStatus       string                 `protobuf:"bytes,8,opt,name=database_status,json=databaseStatus,proto3" json:"database_status,omitempty"`
-	InferenceStatus      string                 `protobuf:"bytes,9,opt,name=inference_status,json=inferenceStatus,proto3" json:"inference_status,omitempty"`
-	Stats                *StoreStats            `protobuf:"bytes,10,opt,name=stats,proto3" json:"stats,omitempty"`
-	GithubWebhookEnabled bool                   `protobuf:"varint,11,opt,name=github_webhook_enabled,json=githubWebhookEnabled,proto3" json:"github_webhook_enabled,omitempty"`
-	LastGithubWebhookAt  *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=last_github_webhook_at,json=lastGithubWebhookAt,proto3" json:"last_github_webhook_at,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Version         string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
+	PublicUrl       string                 `protobuf:"bytes,2,opt,name=public_url,json=publicUrl,proto3" json:"public_url,omitempty"`
+	TemporalUiUrl   string                 `protobuf:"bytes,3,opt,name=temporal_ui_url,json=temporalUiUrl,proto3" json:"temporal_ui_url,omitempty"`
+	TemporalEnabled bool                   `protobuf:"varint,6,opt,name=temporal_enabled,json=temporalEnabled,proto3" json:"temporal_enabled,omitempty"`
+	DatabaseStatus  string                 `protobuf:"bytes,8,opt,name=database_status,json=databaseStatus,proto3" json:"database_status,omitempty"`
+	Stats           *StoreStats            `protobuf:"bytes,10,opt,name=stats,proto3" json:"stats,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *GetMetaResponse) Reset() {
@@ -128,31 +120,9 @@ func (x *GetMetaResponse) GetTemporalUiUrl() string {
 	return ""
 }
 
-func (x *GetMetaResponse) GetInferenceEnabled() bool {
-	if x != nil {
-		return x.InferenceEnabled
-	}
-	return false
-}
-
-func (x *GetMetaResponse) GetGithubSyncEnabled() bool {
-	if x != nil {
-		return x.GithubSyncEnabled
-	}
-	return false
-}
-
 func (x *GetMetaResponse) GetTemporalEnabled() bool {
 	if x != nil {
 		return x.TemporalEnabled
-	}
-	return false
-}
-
-// Deprecated: Marked as deprecated in krakozhia/v1/ops.proto.
-func (x *GetMetaResponse) GetBranchSyncEnabled() bool {
-	if x != nil {
-		return x.BranchSyncEnabled
 	}
 	return false
 }
@@ -164,30 +134,9 @@ func (x *GetMetaResponse) GetDatabaseStatus() string {
 	return ""
 }
 
-func (x *GetMetaResponse) GetInferenceStatus() string {
-	if x != nil {
-		return x.InferenceStatus
-	}
-	return ""
-}
-
 func (x *GetMetaResponse) GetStats() *StoreStats {
 	if x != nil {
 		return x.Stats
-	}
-	return nil
-}
-
-func (x *GetMetaResponse) GetGithubWebhookEnabled() bool {
-	if x != nil {
-		return x.GithubWebhookEnabled
-	}
-	return false
-}
-
-func (x *GetMetaResponse) GetLastGithubWebhookAt() *timestamppb.Timestamp {
-	if x != nil {
-		return x.LastGithubWebhookAt
 	}
 	return nil
 }
@@ -540,267 +489,22 @@ func (x *GetPromptsResponse) GetReviewSkills() []*ReviewSkillSummary {
 	return nil
 }
 
-type ListJobsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Project       string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
-	Status        JobStatus              `protobuf:"varint,2,opt,name=status,proto3,enum=krakozhia.v1.JobStatus" json:"status,omitempty"`
-	Limit         int32                  `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ListJobsRequest) Reset() {
-	*x = ListJobsRequest{}
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[7]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ListJobsRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ListJobsRequest) ProtoMessage() {}
-
-func (x *ListJobsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[7]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ListJobsRequest.ProtoReflect.Descriptor instead.
-func (*ListJobsRequest) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{7}
-}
-
-func (x *ListJobsRequest) GetProject() string {
-	if x != nil {
-		return x.Project
-	}
-	return ""
-}
-
-func (x *ListJobsRequest) GetStatus() JobStatus {
-	if x != nil {
-		return x.Status
-	}
-	return JobStatus_JOB_STATUS_UNSPECIFIED
-}
-
-func (x *ListJobsRequest) GetLimit() int32 {
-	if x != nil {
-		return x.Limit
-	}
-	return 0
-}
-
-type ListJobsResponse struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Jobs           []*EnrichmentJob       `protobuf:"bytes,1,rep,name=jobs,proto3" json:"jobs,omitempty"`
-	CountsByStatus map[string]int64       `protobuf:"bytes,2,rep,name=counts_by_status,json=countsByStatus,proto3" json:"counts_by_status,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
-}
-
-func (x *ListJobsResponse) Reset() {
-	*x = ListJobsResponse{}
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[8]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ListJobsResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ListJobsResponse) ProtoMessage() {}
-
-func (x *ListJobsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[8]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ListJobsResponse.ProtoReflect.Descriptor instead.
-func (*ListJobsResponse) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{8}
-}
-
-func (x *ListJobsResponse) GetJobs() []*EnrichmentJob {
-	if x != nil {
-		return x.Jobs
-	}
-	return nil
-}
-
-func (x *ListJobsResponse) GetCountsByStatus() map[string]int64 {
-	if x != nil {
-		return x.CountsByStatus
-	}
-	return nil
-}
-
-type WatchJobsRequest struct {
-	state               protoimpl.MessageState `protogen:"open.v1"`
-	Project             string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
-	Status              JobStatus              `protobuf:"varint,2,opt,name=status,proto3,enum=krakozhia.v1.JobStatus" json:"status,omitempty"`
-	Limit               int32                  `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
-	PollIntervalSeconds int32                  `protobuf:"varint,4,opt,name=poll_interval_seconds,json=pollIntervalSeconds,proto3" json:"poll_interval_seconds,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
-}
-
-func (x *WatchJobsRequest) Reset() {
-	*x = WatchJobsRequest{}
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[9]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *WatchJobsRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*WatchJobsRequest) ProtoMessage() {}
-
-func (x *WatchJobsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[9]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use WatchJobsRequest.ProtoReflect.Descriptor instead.
-func (*WatchJobsRequest) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{9}
-}
-
-func (x *WatchJobsRequest) GetProject() string {
-	if x != nil {
-		return x.Project
-	}
-	return ""
-}
-
-func (x *WatchJobsRequest) GetStatus() JobStatus {
-	if x != nil {
-		return x.Status
-	}
-	return JobStatus_JOB_STATUS_UNSPECIFIED
-}
-
-func (x *WatchJobsRequest) GetLimit() int32 {
-	if x != nil {
-		return x.Limit
-	}
-	return 0
-}
-
-func (x *WatchJobsRequest) GetPollIntervalSeconds() int32 {
-	if x != nil {
-		return x.PollIntervalSeconds
-	}
-	return 0
-}
-
-type WatchJobsResponse struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Jobs           []*EnrichmentJob       `protobuf:"bytes,1,rep,name=jobs,proto3" json:"jobs,omitempty"`
-	CountsByStatus map[string]int64       `protobuf:"bytes,2,rep,name=counts_by_status,json=countsByStatus,proto3" json:"counts_by_status,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
-	SampledAt      *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=sampled_at,json=sampledAt,proto3" json:"sampled_at,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
-}
-
-func (x *WatchJobsResponse) Reset() {
-	*x = WatchJobsResponse{}
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[10]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *WatchJobsResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*WatchJobsResponse) ProtoMessage() {}
-
-func (x *WatchJobsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_ops_proto_msgTypes[10]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use WatchJobsResponse.ProtoReflect.Descriptor instead.
-func (*WatchJobsResponse) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_ops_proto_rawDescGZIP(), []int{10}
-}
-
-func (x *WatchJobsResponse) GetJobs() []*EnrichmentJob {
-	if x != nil {
-		return x.Jobs
-	}
-	return nil
-}
-
-func (x *WatchJobsResponse) GetCountsByStatus() map[string]int64 {
-	if x != nil {
-		return x.CountsByStatus
-	}
-	return nil
-}
-
-func (x *WatchJobsResponse) GetSampledAt() *timestamppb.Timestamp {
-	if x != nil {
-		return x.SampledAt
-	}
-	return nil
-}
-
 var File_krakozhia_v1_ops_proto protoreflect.FileDescriptor
 
 const file_krakozhia_v1_ops_proto_rawDesc = "" +
 	"\n" +
-	"\x16krakozhia/v1/ops.proto\x12\fkrakozhia.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x19krakozhia/v1/common.proto\"\x10\n" +
-	"\x0eGetMetaRequest\"\xb9\x04\n" +
+	"\x16krakozhia/v1/ops.proto\x12\fkrakozhia.v1\x1a\x19krakozhia/v1/common.proto\"\x10\n" +
+	"\x0eGetMetaRequest\"\x9a\x02\n" +
 	"\x0fGetMetaResponse\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x1d\n" +
 	"\n" +
 	"public_url\x18\x02 \x01(\tR\tpublicUrl\x12&\n" +
-	"\x0ftemporal_ui_url\x18\x03 \x01(\tR\rtemporalUiUrl\x12+\n" +
-	"\x11inference_enabled\x18\x04 \x01(\bR\x10inferenceEnabled\x12.\n" +
-	"\x13github_sync_enabled\x18\x05 \x01(\bR\x11githubSyncEnabled\x12)\n" +
-	"\x10temporal_enabled\x18\x06 \x01(\bR\x0ftemporalEnabled\x122\n" +
-	"\x13branch_sync_enabled\x18\a \x01(\bB\x02\x18\x01R\x11branchSyncEnabled\x12'\n" +
-	"\x0fdatabase_status\x18\b \x01(\tR\x0edatabaseStatus\x12)\n" +
-	"\x10inference_status\x18\t \x01(\tR\x0finferenceStatus\x12.\n" +
+	"\x0ftemporal_ui_url\x18\x03 \x01(\tR\rtemporalUiUrl\x12)\n" +
+	"\x10temporal_enabled\x18\x06 \x01(\bR\x0ftemporalEnabled\x12'\n" +
+	"\x0fdatabase_status\x18\b \x01(\tR\x0edatabaseStatus\x12.\n" +
 	"\x05stats\x18\n" +
-	" \x01(\v2\x18.krakozhia.v1.StoreStatsR\x05stats\x124\n" +
-	"\x16github_webhook_enabled\x18\v \x01(\bR\x14githubWebhookEnabled\x12O\n" +
-	"\x16last_github_webhook_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\x13lastGithubWebhookAt\"\x13\n" +
+	" \x01(\v2\x18.krakozhia.v1.StoreStatsR\x05statsJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\a\x10\bJ\x04\b\t\x10\n" +
+	"J\x04\b\v\x10\fJ\x04\b\f\x10\r\"\x13\n" +
 	"\x11GetPromptsRequest\"\x8d\x01\n" +
 	"\x0ePromptTemplate\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
@@ -831,37 +535,12 @@ const file_krakozhia_v1_ops_proto_rawDesc = "" +
 	"\x12GetPromptsResponse\x12:\n" +
 	"\ttemplates\x18\x01 \x03(\v2\x1c.krakozhia.v1.PromptTemplateR\ttemplates\x12:\n" +
 	"\x06skills\x18\x02 \x03(\v2\".krakozhia.v1.BuiltinInjectedSkillR\x06skills\x12E\n" +
-	"\rreview_skills\x18\x03 \x03(\v2 .krakozhia.v1.ReviewSkillSummaryR\freviewSkills\"r\n" +
-	"\x0fListJobsRequest\x12\x18\n" +
-	"\aproject\x18\x01 \x01(\tR\aproject\x12/\n" +
-	"\x06status\x18\x02 \x01(\x0e2\x17.krakozhia.v1.JobStatusR\x06status\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\x05R\x05limit\"\xe4\x01\n" +
-	"\x10ListJobsResponse\x12/\n" +
-	"\x04jobs\x18\x01 \x03(\v2\x1b.krakozhia.v1.EnrichmentJobR\x04jobs\x12\\\n" +
-	"\x10counts_by_status\x18\x02 \x03(\v22.krakozhia.v1.ListJobsResponse.CountsByStatusEntryR\x0ecountsByStatus\x1aA\n" +
-	"\x13CountsByStatusEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"\xa7\x01\n" +
-	"\x10WatchJobsRequest\x12\x18\n" +
-	"\aproject\x18\x01 \x01(\tR\aproject\x12/\n" +
-	"\x06status\x18\x02 \x01(\x0e2\x17.krakozhia.v1.JobStatusR\x06status\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\x05R\x05limit\x122\n" +
-	"\x15poll_interval_seconds\x18\x04 \x01(\x05R\x13pollIntervalSeconds\"\xa1\x02\n" +
-	"\x11WatchJobsResponse\x12/\n" +
-	"\x04jobs\x18\x01 \x03(\v2\x1b.krakozhia.v1.EnrichmentJobR\x04jobs\x12]\n" +
-	"\x10counts_by_status\x18\x02 \x03(\v23.krakozhia.v1.WatchJobsResponse.CountsByStatusEntryR\x0ecountsByStatus\x129\n" +
-	"\n" +
-	"sampled_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tsampledAt\x1aA\n" +
-	"\x13CountsByStatusEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x012\xc0\x02\n" +
+	"\rreview_skills\x18\x03 \x03(\v2 .krakozhia.v1.ReviewSkillSummaryR\freviewSkills2\xa5\x01\n" +
 	"\n" +
 	"OpsService\x12F\n" +
 	"\aGetMeta\x12\x1c.krakozhia.v1.GetMetaRequest\x1a\x1d.krakozhia.v1.GetMetaResponse\x12O\n" +
 	"\n" +
-	"GetPrompts\x12\x1f.krakozhia.v1.GetPromptsRequest\x1a .krakozhia.v1.GetPromptsResponse\x12I\n" +
-	"\bListJobs\x12\x1d.krakozhia.v1.ListJobsRequest\x1a\x1e.krakozhia.v1.ListJobsResponse\x12N\n" +
-	"\tWatchJobs\x12\x1e.krakozhia.v1.WatchJobsRequest\x1a\x1f.krakozhia.v1.WatchJobsResponse0\x01BFZDgithub.com/rustatian/krakozhia/internal/gen/krakozhia/v1;krakozhiav1b\x06proto3"
+	"GetPrompts\x12\x1f.krakozhia.v1.GetPromptsRequest\x1a .krakozhia.v1.GetPromptsResponseBFZDgithub.com/rustatian/krakozhia/internal/gen/krakozhia/v1;krakozhiav1b\x06proto3"
 
 var (
 	file_krakozhia_v1_ops_proto_rawDescOnce sync.Once
@@ -875,52 +554,31 @@ func file_krakozhia_v1_ops_proto_rawDescGZIP() []byte {
 	return file_krakozhia_v1_ops_proto_rawDescData
 }
 
-var file_krakozhia_v1_ops_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_krakozhia_v1_ops_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_krakozhia_v1_ops_proto_goTypes = []any{
-	(*GetMetaRequest)(nil),        // 0: krakozhia.v1.GetMetaRequest
-	(*GetMetaResponse)(nil),       // 1: krakozhia.v1.GetMetaResponse
-	(*GetPromptsRequest)(nil),     // 2: krakozhia.v1.GetPromptsRequest
-	(*PromptTemplate)(nil),        // 3: krakozhia.v1.PromptTemplate
-	(*BuiltinInjectedSkill)(nil),  // 4: krakozhia.v1.BuiltinInjectedSkill
-	(*ReviewSkillSummary)(nil),    // 5: krakozhia.v1.ReviewSkillSummary
-	(*GetPromptsResponse)(nil),    // 6: krakozhia.v1.GetPromptsResponse
-	(*ListJobsRequest)(nil),       // 7: krakozhia.v1.ListJobsRequest
-	(*ListJobsResponse)(nil),      // 8: krakozhia.v1.ListJobsResponse
-	(*WatchJobsRequest)(nil),      // 9: krakozhia.v1.WatchJobsRequest
-	(*WatchJobsResponse)(nil),     // 10: krakozhia.v1.WatchJobsResponse
-	nil,                           // 11: krakozhia.v1.ListJobsResponse.CountsByStatusEntry
-	nil,                           // 12: krakozhia.v1.WatchJobsResponse.CountsByStatusEntry
-	(*StoreStats)(nil),            // 13: krakozhia.v1.StoreStats
-	(*timestamppb.Timestamp)(nil), // 14: google.protobuf.Timestamp
-	(JobStatus)(0),                // 15: krakozhia.v1.JobStatus
-	(*EnrichmentJob)(nil),         // 16: krakozhia.v1.EnrichmentJob
+	(*GetMetaRequest)(nil),       // 0: krakozhia.v1.GetMetaRequest
+	(*GetMetaResponse)(nil),      // 1: krakozhia.v1.GetMetaResponse
+	(*GetPromptsRequest)(nil),    // 2: krakozhia.v1.GetPromptsRequest
+	(*PromptTemplate)(nil),       // 3: krakozhia.v1.PromptTemplate
+	(*BuiltinInjectedSkill)(nil), // 4: krakozhia.v1.BuiltinInjectedSkill
+	(*ReviewSkillSummary)(nil),   // 5: krakozhia.v1.ReviewSkillSummary
+	(*GetPromptsResponse)(nil),   // 6: krakozhia.v1.GetPromptsResponse
+	(*StoreStats)(nil),           // 7: krakozhia.v1.StoreStats
 }
 var file_krakozhia_v1_ops_proto_depIdxs = []int32{
-	13, // 0: krakozhia.v1.GetMetaResponse.stats:type_name -> krakozhia.v1.StoreStats
-	14, // 1: krakozhia.v1.GetMetaResponse.last_github_webhook_at:type_name -> google.protobuf.Timestamp
-	3,  // 2: krakozhia.v1.GetPromptsResponse.templates:type_name -> krakozhia.v1.PromptTemplate
-	4,  // 3: krakozhia.v1.GetPromptsResponse.skills:type_name -> krakozhia.v1.BuiltinInjectedSkill
-	5,  // 4: krakozhia.v1.GetPromptsResponse.review_skills:type_name -> krakozhia.v1.ReviewSkillSummary
-	15, // 5: krakozhia.v1.ListJobsRequest.status:type_name -> krakozhia.v1.JobStatus
-	16, // 6: krakozhia.v1.ListJobsResponse.jobs:type_name -> krakozhia.v1.EnrichmentJob
-	11, // 7: krakozhia.v1.ListJobsResponse.counts_by_status:type_name -> krakozhia.v1.ListJobsResponse.CountsByStatusEntry
-	15, // 8: krakozhia.v1.WatchJobsRequest.status:type_name -> krakozhia.v1.JobStatus
-	16, // 9: krakozhia.v1.WatchJobsResponse.jobs:type_name -> krakozhia.v1.EnrichmentJob
-	12, // 10: krakozhia.v1.WatchJobsResponse.counts_by_status:type_name -> krakozhia.v1.WatchJobsResponse.CountsByStatusEntry
-	14, // 11: krakozhia.v1.WatchJobsResponse.sampled_at:type_name -> google.protobuf.Timestamp
-	0,  // 12: krakozhia.v1.OpsService.GetMeta:input_type -> krakozhia.v1.GetMetaRequest
-	2,  // 13: krakozhia.v1.OpsService.GetPrompts:input_type -> krakozhia.v1.GetPromptsRequest
-	7,  // 14: krakozhia.v1.OpsService.ListJobs:input_type -> krakozhia.v1.ListJobsRequest
-	9,  // 15: krakozhia.v1.OpsService.WatchJobs:input_type -> krakozhia.v1.WatchJobsRequest
-	1,  // 16: krakozhia.v1.OpsService.GetMeta:output_type -> krakozhia.v1.GetMetaResponse
-	6,  // 17: krakozhia.v1.OpsService.GetPrompts:output_type -> krakozhia.v1.GetPromptsResponse
-	8,  // 18: krakozhia.v1.OpsService.ListJobs:output_type -> krakozhia.v1.ListJobsResponse
-	10, // 19: krakozhia.v1.OpsService.WatchJobs:output_type -> krakozhia.v1.WatchJobsResponse
-	16, // [16:20] is the sub-list for method output_type
-	12, // [12:16] is the sub-list for method input_type
-	12, // [12:12] is the sub-list for extension type_name
-	12, // [12:12] is the sub-list for extension extendee
-	0,  // [0:12] is the sub-list for field type_name
+	7, // 0: krakozhia.v1.GetMetaResponse.stats:type_name -> krakozhia.v1.StoreStats
+	3, // 1: krakozhia.v1.GetPromptsResponse.templates:type_name -> krakozhia.v1.PromptTemplate
+	4, // 2: krakozhia.v1.GetPromptsResponse.skills:type_name -> krakozhia.v1.BuiltinInjectedSkill
+	5, // 3: krakozhia.v1.GetPromptsResponse.review_skills:type_name -> krakozhia.v1.ReviewSkillSummary
+	0, // 4: krakozhia.v1.OpsService.GetMeta:input_type -> krakozhia.v1.GetMetaRequest
+	2, // 5: krakozhia.v1.OpsService.GetPrompts:input_type -> krakozhia.v1.GetPromptsRequest
+	1, // 6: krakozhia.v1.OpsService.GetMeta:output_type -> krakozhia.v1.GetMetaResponse
+	6, // 7: krakozhia.v1.OpsService.GetPrompts:output_type -> krakozhia.v1.GetPromptsResponse
+	6, // [6:8] is the sub-list for method output_type
+	4, // [4:6] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_krakozhia_v1_ops_proto_init() }
@@ -935,7 +593,7 @@ func file_krakozhia_v1_ops_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_krakozhia_v1_ops_proto_rawDesc), len(file_krakozhia_v1_ops_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   13,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

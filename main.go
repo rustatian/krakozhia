@@ -1,4 +1,4 @@
-// Command krakozhia provides the self-hosted knowledge base server and CLI.
+// Command krakozhia provides the pre-push code review server, Temporal workers, and CLI.
 package main
 
 import (
@@ -23,12 +23,9 @@ import (
 	"google.golang.org/grpc/credentials"
 
 	"github.com/rustatian/krakozhia/internal/cli"
-	"github.com/rustatian/krakozhia/internal/enrich"
 	"github.com/rustatian/krakozhia/internal/eventbus"
-	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/grpcserver"
 	"github.com/rustatian/krakozhia/internal/httpx"
-	"github.com/rustatian/krakozhia/internal/inference"
 	"github.com/rustatian/krakozhia/internal/reviewsvc"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/reviewworker"
@@ -41,7 +38,6 @@ func main() {
 }
 
 func mainExitCode() (code int) {
-	// Recover panics with exit code 1 so Claude Code hooks never exit with code 2.
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintln(os.Stderr, "krakozhia: panic:", r)
@@ -88,19 +84,6 @@ func runServe() error {
 	if err != nil {
 		return err
 	}
-	vertexProject := strings.TrimSpace(os.Getenv("KRAKOZHIA_VERTEX_PROJECT"))
-	vertexLocation := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_VERTEX_LOCATION")), inference.DefaultLocation)
-	embedModel := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_EMBED_MODEL")), inference.DefaultEmbedModel)
-	chatModel := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_CHAT_MODEL")), inference.DefaultChatModel)
-	rerankModel := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_RERANK_MODEL")), inference.DefaultRerankModel)
-	infTimeout := 60 * time.Second
-	if raw := os.Getenv("KRAKOZHIA_INFERENCE_TIMEOUT"); raw != "" {
-		d, err := time.ParseDuration(raw)
-		if err != nil || d <= 0 {
-			return fmt.Errorf("invalid KRAKOZHIA_INFERENCE_TIMEOUT %q", raw)
-		}
-		infTimeout = d
-	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -114,40 +97,10 @@ func runServe() error {
 	if err := st.Migrate(ctx); err != nil {
 		return fmt.Errorf("migrate: %w", err)
 	}
-	if err := st.ReclaimRunningJobs(ctx); err != nil {
-		return fmt.Errorf("reclaim running jobs: %w", err)
-	}
 
 	bus := eventbus.New()
 	defer bus.Close()
 	seedWorkspaceActivity(ctx, st, bus)
-
-	var inf *inference.Client
-	if vertexProject != "" {
-		inf, err = inference.New(ctx, inference.Config{
-			Project:     vertexProject,
-			Location:    vertexLocation,
-			EmbedModel:  embedModel,
-			ChatModel:   chatModel,
-			RerankModel: rerankModel,
-			Timeout:     infTimeout,
-		})
-		if err != nil {
-			return fmt.Errorf("init vertex AI inference: %w", err)
-		}
-	}
-
-	var srv *server.Server
-	ghSyncer, err := buildGitHubSyncer(st, bus, func(result string) {
-		if srv != nil {
-			srv.IncGitHubReconcile(result)
-		}
-	})
-	if err != nil {
-		return err
-	}
-
-	globalRules := store.NewGlobalRuleCache()
 
 	auditWF, err := buildReviewAuditClient()
 	if err != nil {
@@ -158,39 +111,15 @@ func runServe() error {
 	}
 
 	srvCfg := server.Config{
-		Store:        st,
-		GitHubSyncer: ghSyncer,
-		GlobalRules:  globalRules,
-		Token:        token,
-		Version:      "0.1.0",
-		PublicURL:    publicURL,
-		EventBus:     bus,
+		Store:     st,
+		Token:     token,
+		Version:   "0.1.0",
+		PublicURL: publicURL,
+		EventBus:  bus,
 	}
 	setOptionalReviewDeps(&srvCfg, auditWF)
-	if inf != nil {
-		srvCfg.Inference = inf
-	}
-	srv = server.New(srvCfg)
+	srv := server.New(srvCfg)
 	defer srv.Close()
-
-	var webhookSrv *http.Server
-	var hydration *githubsync.HydrationQueue
-	if webhookListen := strings.TrimSpace(os.Getenv("KRAKOZHIA_WEBHOOK_LISTEN")); webhookListen != "" {
-		webhookSrv, hydration, err = buildWebhookServer(webhookListen, st, ghSyncer, srv, bus)
-		if err != nil {
-			return err
-		}
-		srv.SetGitHubWebhookEnabled(true)
-	}
-
-	workers := 1
-	if raw := os.Getenv("KRAKOZHIA_ENRICH_WORKERS"); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 0 {
-			return fmt.Errorf("invalid KRAKOZHIA_ENRICH_WORKERS %q", raw)
-		}
-		workers = n
-	}
 
 	grpcPair, err := newGRPCListenerPair(ctx, srv, token, grpcListen, grpcInternalListen, grpcTLSCreds)
 	if err != nil {
@@ -209,30 +138,6 @@ func runServe() error {
 			}
 		})
 	}
-	if inf != nil {
-		for range workers {
-			w := enrich.New(enrich.Config{
-				Store:       st,
-				Inference:   inf,
-				GlobalRules: globalRules,
-				Logger:      slog.Default(),
-				EventBus:    bus,
-			})
-			wg.Go(func() {
-				w.Run(ctx)
-			})
-		}
-	}
-	if ghSyncer != nil {
-		wg.Go(func() {
-			ghSyncer.Run(ctx)
-		})
-	}
-	if hydration != nil {
-		wg.Go(func() {
-			hydration.Run(ctx)
-		})
-	}
 
 	httpSrv := &http.Server{
 		Addr:              listen,
@@ -241,21 +146,13 @@ func runServe() error {
 	}
 	httpSrv.RegisterOnShutdown(srv.CloseStreams)
 
-	errCh := make(chan error, 4)
+	errCh := make(chan error, 3)
 	wg.Go(func() {
 		_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve http listening on %s\n", listen)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http serve: %w", err)
 		}
 	})
-	if webhookSrv != nil {
-		wg.Go(func() {
-			_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve webhook listening on %s\n", webhookSrv.Addr)
-			if err := webhookSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- fmt.Errorf("webhook serve: %w", err)
-			}
-		})
-	}
 	grpcPair.serve(&wg, errCh, os.Stderr)
 
 	shutdownAll := func() error {
@@ -264,22 +161,17 @@ func runServe() error {
 		defer cancel()
 		srv.CloseStreams()
 		var shutWG sync.WaitGroup
-		var httpErr, webhookErr error
+		var httpErr error
 		shutWG.Go(func() {
 			httpErr = httpSrv.Shutdown(shutCtx)
 		})
-		if webhookSrv != nil {
-			shutWG.Go(func() {
-				webhookErr = webhookSrv.Shutdown(shutCtx)
-			})
-		}
 		shutWG.Go(func() {
 			grpcPair.shutdown(shutCtx)
 		})
 		shutWG.Wait()
 		wg.Wait()
 		srv.Close()
-		return errors.Join(httpErr, webhookErr)
+		return httpErr
 	}
 
 	select {
@@ -466,189 +358,6 @@ func seedWorkspaceActivity(ctx context.Context, st *store.Store, bus *eventbus.B
 		})
 	}
 	bus.SeedActivity(items)
-}
-
-func newWebhookHTTPServer(addr string, handler http.Handler) *http.Server {
-	return &http.Server{
-		Addr:              addr,
-		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       10 * time.Second,
-		WriteTimeout:      10 * time.Second,
-		MaxHeaderBytes:    1 << 16,
-	}
-}
-
-func hydrationSyncFunc(syncRepo func(context.Context, string) (githubsync.SyncSummary, error)) func(context.Context, string) error {
-	return func(ctx context.Context, repo string) error {
-		if syncRepo == nil {
-			return nil
-		}
-		sum, syncErr := syncRepo(ctx, repo)
-		if syncErr != nil {
-			return syncErr
-		}
-		if len(sum.Errors) > 0 {
-			return errors.New(strings.Join(sum.Errors, "; "))
-		}
-		return nil
-	}
-}
-
-func hydrationReconcileFunc(syncAll func(context.Context) (githubsync.SyncSummary, error)) func(context.Context) error {
-	return func(ctx context.Context) error {
-		if syncAll == nil {
-			return nil
-		}
-		sum, syncErr := syncAll(ctx)
-		if syncErr != nil {
-			return syncErr
-		}
-		if len(sum.Errors) > 0 {
-			return errors.New(strings.Join(sum.Errors, "; "))
-		}
-		return nil
-	}
-}
-
-func buildWebhookServer(
-	listenAddr string,
-	st *store.Store,
-	ghSyncer *githubsync.Syncer,
-	srv *server.Server,
-	bus *eventbus.Bus,
-) (*http.Server, *githubsync.HydrationQueue, error) {
-	secret := strings.TrimSpace(os.Getenv("KRAKOZHIA_GITHUB_WEBHOOK_SECRET"))
-	if secret == "" {
-		return nil, nil, errors.New("KRAKOZHIA_WEBHOOK_LISTEN requires KRAKOZHIA_GITHUB_WEBHOOK_SECRET")
-	}
-	allowlist, err := githubsync.ParseAllowlist(
-		os.Getenv("KRAKOZHIA_GITHUB_ALLOWED_OWNERS"),
-		os.Getenv("KRAKOZHIA_GITHUB_ALLOWED_REPOS"),
-		true,
-	)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid GitHub webhook allowlist: %w", err)
-	}
-	trustedProxies, err := githubsync.ParseTrustedProxyCIDRs(os.Getenv("KRAKOZHIA_WEBHOOK_TRUSTED_PROXY_CIDRS"))
-	if err != nil {
-		return nil, nil, err
-	}
-	var syncRepo func(context.Context, string) (githubsync.SyncSummary, error)
-	if ghSyncer != nil {
-		syncRepo = ghSyncer.SyncRepo
-	}
-	hydration := githubsync.NewHydrationQueue(hydrationSyncFunc(syncRepo), slog.Default())
-	if ghSyncer != nil {
-		hydration.SetReconcileFunc(hydrationReconcileFunc(ghSyncer.SyncAll))
-	}
-	processor := githubsync.NewEventProcessor(githubsync.EventProcessorConfig{
-		Store:          st,
-		Allowlist:      allowlist,
-		HydrationQueue: hydration,
-		EventBus:       bus,
-		Logger:         slog.Default(),
-	})
-	handler, err := githubsync.NewWebhookHandler(githubsync.WebhookConfig{
-		Secret:            secret,
-		Allowlist:         allowlist,
-		TrustedProxyCIDRs: trustedProxies,
-		DeliveryStore:     st,
-		Processor:         processor,
-		OnMetric:          srv.IncGitHubWebhook,
-		Logger:            slog.Default(),
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	return newWebhookHTTPServer(listenAddr, handler), hydration, nil
-}
-
-func buildGitHubSyncer(st *store.Store, bus *eventbus.Bus, onReconcile func(string)) (*githubsync.Syncer, error) {
-	closedLookback := 90 * 24 * time.Hour
-	if raw := os.Getenv("KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS"); raw != "" {
-		days, err := strconv.Atoi(raw)
-		if err != nil || days <= 0 {
-			return nil, fmt.Errorf("invalid KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS %q", raw)
-		}
-		closedLookback = time.Duration(days) * 24 * time.Hour
-	}
-
-	appIDRaw := strings.TrimSpace(os.Getenv("KRAKOZHIA_GITHUB_APP_ID"))
-	appKeyPEM := strings.TrimSpace(os.Getenv("KRAKOZHIA_GITHUB_APP_PRIVATE_KEY"))
-	if appIDRaw != "" || appKeyPEM != "" {
-		if appIDRaw == "" || appKeyPEM == "" {
-			return nil, errors.New("KRAKOZHIA_GITHUB_APP_ID and KRAKOZHIA_GITHUB_APP_PRIVATE_KEY must both be set")
-		}
-		appID, err := strconv.ParseInt(appIDRaw, 10, 64)
-		if err != nil || appID <= 0 {
-			return nil, fmt.Errorf("invalid KRAKOZHIA_GITHUB_APP_ID %q", appIDRaw)
-		}
-		allowlist, err := githubsync.ParseAllowlist(
-			os.Getenv("KRAKOZHIA_GITHUB_ALLOWED_OWNERS"),
-			os.Getenv("KRAKOZHIA_GITHUB_ALLOWED_REPOS"),
-			true,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("github app allowlist: %w", err)
-		}
-		reconcileInterval := 30 * time.Minute
-		if raw := strings.TrimSpace(os.Getenv("KRAKOZHIA_GITHUB_RECONCILE_INTERVAL")); raw != "" {
-			d, err := time.ParseDuration(raw)
-			if err != nil || d <= 0 {
-				return nil, fmt.Errorf("invalid KRAKOZHIA_GITHUB_RECONCILE_INTERVAL %q", raw)
-			}
-			reconcileInterval = d
-		}
-		appAuth, err := githubsync.NewAppTokenProvider(githubsync.AppAuthConfig{
-			AppID:         appID,
-			PrivateKeyPEM: appKeyPEM,
-		})
-		if err != nil {
-			return nil, err
-		}
-		return githubsync.New(githubsync.Config{
-			Store:             st,
-			AppAuth:           appAuth,
-			Allowlist:         allowlist,
-			ReconcileInterval: reconcileInterval,
-			ClosedLookback:    closedLookback,
-			Logger:            slog.Default(),
-			EventBus:          bus,
-			OnReconcile:       onReconcile,
-		}), nil
-	}
-
-	owners := githubsync.ParseOwners(os.Getenv("KRAKOZHIA_GITHUB_OWNERS"))
-	repos := githubsync.ParseRepos(os.Getenv("KRAKOZHIA_GITHUB_REPOS"))
-	if len(owners) == 0 && len(repos) == 0 {
-		return nil, nil
-	}
-	ghToken := os.Getenv("KRAKOZHIA_GITHUB_TOKEN")
-	ghTokens := githubsync.ParseOwnerTokens(os.Getenv("KRAKOZHIA_GITHUB_TOKENS"))
-	if ghToken == "" && len(ghTokens) == 0 {
-		return nil, nil
-	}
-	syncInterval := 2 * time.Hour
-	if raw := os.Getenv("KRAKOZHIA_GITHUB_SYNC_INTERVAL"); raw != "" {
-		d, err := time.ParseDuration(raw)
-		if err != nil || d <= 0 {
-			return nil, fmt.Errorf("invalid KRAKOZHIA_GITHUB_SYNC_INTERVAL %q", raw)
-		}
-		syncInterval = d
-	}
-	return githubsync.New(githubsync.Config{
-		Store:          st,
-		Owners:         owners,
-		Repos:          repos,
-		DefaultToken:   ghToken,
-		OwnerTokens:    ghTokens,
-		SyncInterval:   syncInterval,
-		ClosedLookback: closedLookback,
-		Logger:         slog.Default(),
-		EventBus:       bus,
-		OnReconcile:    onReconcile,
-	}), nil
 }
 
 func buildReviewAuditClient() (*reviewwf.Client, error) {

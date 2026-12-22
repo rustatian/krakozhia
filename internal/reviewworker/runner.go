@@ -764,7 +764,6 @@ func isAuthExpiredOutput(err error, stderr, output string) bool {
 }
 
 func buildAuditPromptInput(
-	reviewer string,
 	detail *api.ReviewDetailResponse,
 	mode string,
 	baseRevision int,
@@ -796,16 +795,8 @@ func buildAuditPromptInput(
 	if ws.bundleCount > 0 {
 		in.BundleCountLabel = strconv.Itoa(ws.bundleCount)
 	}
-	if ws.globalInstructions != "" {
-		in.GlobalInstructionsPath = filepath.Join(reviewSnapshotDir, "GLOBAL_AGENTS.md")
-	}
-	if ws.designDocID != "" {
-		in.DesignDocID = ws.designDocID
+	if ws.hasDesignDoc {
 		in.DesignDocPath = filepath.Join(reviewSnapshotDir, "DESIGN_DOC.md")
-	}
-	if ws.learningCount > 0 {
-		in.LearningCountLabel = strconv.Itoa(ws.learningCount)
-		in.LearningsPath = filepath.Join(reviewSnapshotDir, "LEARNINGS.md")
 	}
 	if ws.hasPriorTriage {
 		in.PriorTriagePath = filepath.Join(reviewSnapshotDir, "PRIOR_TRIAGE.md")
@@ -813,21 +804,16 @@ func buildAuditPromptInput(
 	if ws.repoOverlayDir != "" {
 		in.RepoOverlayShortSHA = detail.Revision.BaseSHA[:min(12, len(detail.Revision.BaseSHA))]
 	}
-	// Codex loads <WorkDir>/AGENTS.md automatically on every turn; avoid duplicating it in Turn 1.
-	if ws.globalInstructions != "" && normalizeAgentKind(reviewer, "") != store.ReviewerCodex {
-		in.InlineGlobalInstructions = ws.globalInstructions
-	}
 	return in
 }
 
 func buildReviewerAuditPrompt(
-	reviewer string,
 	detail *api.ReviewDetailResponse,
 	mode string,
 	baseRevision int,
 	ws *auditWorkspace,
 ) string {
-	in := buildAuditPromptInput(reviewer, detail, mode, baseRevision, ws)
+	in := buildAuditPromptInput(detail, mode, baseRevision, ws)
 	return reviewwf.BuildAuditPrompt(&in)
 }
 
@@ -838,7 +824,7 @@ func buildSpecialistAuditPrompt(
 ) string {
 	spec, _ := reviewwf.LookupSpecialistLens(task.Lens)
 	return reviewwf.BuildSpecialistAuditPrompt(&reviewwf.SpecialistAuditPromptInput{
-		Audit:          buildAuditPromptInput(string(task.Reviewer), detail, string(task.Mode), task.BaseRevision, ws),
+		Audit:          buildAuditPromptInput(detail, string(task.Mode), task.BaseRevision, ws),
 		Lens:           task.Lens,
 		LensLabel:      cmp.Or(spec.Label, task.Lens),
 		LensFocusRules: spec.FocusRules,
@@ -854,7 +840,7 @@ func buildPlannerPrompt(
 	ws *auditWorkspace,
 ) string {
 	return reviewwf.BuildPlannerPrompt(&reviewwf.PlannerPromptInput{
-		Audit:             buildAuditPromptInput(store.ReviewerAgy, detail, string(task.Mode), task.BaseRevision, ws),
+		Audit:             buildAuditPromptInput(detail, string(task.Mode), task.BaseRevision, ws),
 		CandidateSkills:   task.Gate.CandidateSkills,
 		Bundles:           task.Gate.Bundles,
 		DocsOnly:          task.Gate.DocsOnly,
@@ -873,7 +859,7 @@ func buildSynthesizerPrompt(
 	rawCount int,
 ) string {
 	return reviewwf.BuildSynthesizerPrompt(&reviewwf.SynthesizerPromptInput{
-		Audit:           buildAuditPromptInput(store.ReviewerAgy, detail, mode, baseRevision, ws),
+		Audit:           buildAuditPromptInput(detail, mode, baseRevision, ws),
 		RawFindingsPath: rawPath,
 		RawFindingCount: rawCount,
 	})
@@ -940,7 +926,6 @@ func buildReviewerFollowupPrompt(
 	messageID int64,
 	question string,
 	ws *auditWorkspace,
-	inlineGlobal bool,
 ) string {
 	reviewSnapshotDir := filepath.Join(ws.refDir, "review")
 	prior := make([]reviewwf.FollowupMessageInput, 0, len(finding.Messages))
@@ -978,25 +963,14 @@ func buildReviewerFollowupPrompt(
 		RepoMapDir:          ws.repoMapDir,
 		RepoOverlayDir:      ws.repoOverlayDir,
 	}
-	if ws.globalInstructions != "" {
-		in.GlobalInstructionsPath = filepath.Join(reviewSnapshotDir, "GLOBAL_AGENTS.md")
-	}
-	if ws.designDocID != "" {
-		in.DesignDocID = ws.designDocID
+	if ws.hasDesignDoc {
 		in.DesignDocPath = filepath.Join(reviewSnapshotDir, "DESIGN_DOC.md")
-	}
-	if ws.learningCount > 0 {
-		in.LearningCountLabel = strconv.Itoa(ws.learningCount)
-		in.LearningsPath = filepath.Join(reviewSnapshotDir, "LEARNINGS.md")
 	}
 	if ws.hasPriorTriage {
 		in.PriorTriagePath = filepath.Join(reviewSnapshotDir, "PRIOR_TRIAGE.md")
 	}
 	if ws.repoOverlayDir != "" {
 		in.RepoOverlayShortSHA = detail.Revision.BaseSHA[:min(12, len(detail.Revision.BaseSHA))]
-	}
-	if inlineGlobal && ws.globalInstructions != "" {
-		in.InlineGlobalInstructions = ws.globalInstructions
 	}
 	return reviewwf.BuildFollowupPrompt(&in)
 }

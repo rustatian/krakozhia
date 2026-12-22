@@ -1,3 +1,0 @@
-ALTER TABLE enrichment_jobs
-    ADD COLUMN IF NOT EXISTS lease_owner TEXT NOT NULL DEFAULT '',
-    ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;

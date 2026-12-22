@@ -15,14 +15,9 @@ import (
 
 // Root command group identifiers shared across CLI subpackages.
 const (
-	GroupReading = "reading"
-	GroupWriting = "writing"
 	GroupReviews = "reviews"
 	GroupOps     = "ops"
 )
-
-// SessionRetention is the maximum age for local recall and hook session state files.
-const SessionRetention = 7 * 24 * time.Hour
 
 // Env holds the I/O streams and optional server callback shared by all CLI commands.
 type Env struct {

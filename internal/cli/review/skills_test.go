@@ -15,7 +15,6 @@ import (
 
 type fakeSkillsSyncClient struct {
 	remote  map[string]store.ReviewSkill
-	aliases []store.ProjectAlias
 	upserts []*store.UpsertReviewSkillInput
 	deletes []string
 }
@@ -26,10 +25,6 @@ func (f *fakeSkillsSyncClient) ListReviewSkills(context.Context, store.ReviewSki
 		out = append(out, sk)
 	}
 	return out, nil
-}
-
-func (f *fakeSkillsSyncClient) ListProjectAliases(context.Context) ([]store.ProjectAlias, error) {
-	return slices.Clone(f.aliases), nil
 }
 
 func (f *fakeSkillsSyncClient) UpsertReviewSkill(_ context.Context, in *store.UpsertReviewSkillInput) (store.ReviewSkill, error) {
@@ -45,14 +40,7 @@ func (f *fakeSkillsSyncClient) UpsertReviewSkill(_ context.Context, in *store.Up
 		sk = prev
 	}
 	if in.Project != nil {
-		proj := *in.Project
-		for i := range f.aliases {
-			if f.aliases[i].Alias == proj {
-				proj = f.aliases[i].Canonical
-				break
-			}
-		}
-		sk.Project = proj
+		sk.Project = *in.Project
 	}
 	if in.Languages != nil {
 		sk.Languages = slices.Clone(*in.Languages)
@@ -257,7 +245,6 @@ func TestSyncLocalSkillsBehaviorTable(t *testing.T) {
 	cases := []struct {
 		name          string
 		remote        map[string]store.ReviewSkill
-		aliases       []store.ProjectAlias
 		opts          syncOptions
 		wantCreated   int
 		wantUpdated   int
@@ -293,15 +280,6 @@ func TestSyncLocalSkillsBehaviorTable(t *testing.T) {
 				"go-review": {Name: "go-review", Project: "rapira", Languages: []string{"go"}, OverlayMD: "Check ctx.", ContentHash: baseHash, Enabled: false},
 			},
 			opts:          syncOptions{},
-			wantUnchanged: 1,
-		},
-		{
-			name: "project_alias_matches_canonical_as_unchanged",
-			remote: map[string]store.ReviewSkill{
-				"go-review": {Name: "go-review", Project: "rapira", Languages: []string{"go"}, OverlayMD: "Check ctx.", ContentHash: baseHash, Enabled: true},
-			},
-			aliases:       []store.ProjectAlias{{Alias: "core", Canonical: "rapira"}},
-			opts:          syncOptions{meta: store.UpsertReviewSkillInput{Project: new("core")}},
 			wantUnchanged: 1,
 		},
 		{
@@ -361,7 +339,7 @@ func TestSyncLocalSkillsBehaviorTable(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			client := &fakeSkillsSyncClient{remote: tc.remote, aliases: tc.aliases}
+			client := &fakeSkillsSyncClient{remote: tc.remote}
 			got, err := syncLocalSkills(t.Context(), client, pkgs, tc.opts)
 			if err != nil {
 				t.Fatalf("syncLocalSkills: %v", err)
