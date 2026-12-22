@@ -25,16 +25,25 @@ type searchMetricKey struct {
 	degraded bool
 }
 
+type githubWebhookKey struct {
+	event  string
+	result string
+}
+
 type metricsRegistry struct {
-	mu           sync.Mutex
-	httpRequests map[httpMetricKey]int64
-	searches     map[searchMetricKey]int64
+	mu              sync.Mutex
+	httpRequests    map[httpMetricKey]int64
+	searches        map[searchMetricKey]int64
+	githubWebhooks  map[githubWebhookKey]int64
+	githubReconcile map[string]int64
 }
 
 func newMetricsRegistry() *metricsRegistry {
 	return &metricsRegistry{
-		httpRequests: map[httpMetricKey]int64{},
-		searches:     map[searchMetricKey]int64{},
+		httpRequests:    map[httpMetricKey]int64{},
+		searches:        map[searchMetricKey]int64{},
+		githubWebhooks:  map[githubWebhookKey]int64{},
+		githubReconcile: map[string]int64{},
 	}
 }
 
@@ -49,6 +58,19 @@ func (m *metricsRegistry) incSearch(form string, degraded bool) {
 	key := searchMetricKey{form: form, degraded: degraded}
 	m.mu.Lock()
 	m.searches[key]++
+	m.mu.Unlock()
+}
+
+func (m *metricsRegistry) incGitHubWebhook(event, result string) {
+	key := githubWebhookKey{event: event, result: result}
+	m.mu.Lock()
+	m.githubWebhooks[key]++
+	m.mu.Unlock()
+}
+
+func (m *metricsRegistry) incGitHubReconcile(result string) {
+	m.mu.Lock()
+	m.githubReconcile[result]++
 	m.mu.Unlock()
 }
 
@@ -106,6 +128,22 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	})
 	for _, k := range searchKeys {
 		fmt.Fprintf(&b, "krakozhia_search_requests_total{form=%q,degraded=\"%t\"} %d\n", k.form, k.degraded, s.metrics.searches[k])
+	}
+
+	b.WriteString("# HELP krakozhia_github_webhooks_total Total GitHub webhook deliveries handled by event and result.\n")
+	b.WriteString("# TYPE krakozhia_github_webhooks_total counter\n")
+	webhookKeys := slices.Collect(maps.Keys(s.metrics.githubWebhooks))
+	slices.SortFunc(webhookKeys, func(a, b githubWebhookKey) int {
+		return cmp.Or(strings.Compare(a.event, b.event), strings.Compare(a.result, b.result))
+	})
+	for _, k := range webhookKeys {
+		fmt.Fprintf(&b, "krakozhia_github_webhooks_total{event=%q,result=%q} %d\n", k.event, k.result, s.metrics.githubWebhooks[k])
+	}
+
+	b.WriteString("# HELP krakozhia_github_reconcile_total Total GitHub reconciliation runs by result.\n")
+	b.WriteString("# TYPE krakozhia_github_reconcile_total counter\n")
+	for _, k := range slices.Sorted(maps.Keys(s.metrics.githubReconcile)) {
+		fmt.Fprintf(&b, "krakozhia_github_reconcile_total{result=%q} %d\n", k, s.metrics.githubReconcile[k])
 	}
 	s.metrics.mu.Unlock()
 
