@@ -47,15 +47,18 @@ var (
 	_ WebhookProcessor = (*EventProcessor)(nil)
 )
 
-// HydrationQueue coalesces repository sync requests into at most one queued sync per repository.
+// HydrationQueue coalesces repository sync requests into at most one queued sync per repository
+// and coalesces full-reconciliation requests into a single pending sweep.
 type HydrationQueue struct {
 	syncFn  func(context.Context, string) error
 	log     *slog.Logger
 	maxSize int
 
-	mu      sync.Mutex
-	pending map[string]struct{}
-	wake    chan struct{}
+	mu               sync.Mutex
+	reconcileFn      func(context.Context) error
+	pendingReconcile bool
+	pending          map[string]struct{}
+	wake             chan struct{}
 }
 
 // NewHydrationQueue creates a bounded coalescing HydrationQueue that invokes syncFn sequentially.
@@ -69,6 +72,31 @@ func NewHydrationQueue(syncFn func(context.Context, string) error, logger *slog.
 		maxSize: maxHydrationQueueSize,
 		pending: make(map[string]struct{}),
 		wake:    make(chan struct{}, 1),
+	}
+}
+
+// SetReconcileFunc configures the callback invoked for coalesced full reconciliation sweeps.
+func (q *HydrationQueue) SetReconcileFunc(fn func(context.Context) error) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.reconcileFn = fn
+	q.mu.Unlock()
+}
+
+// EnqueueReconcileAll schedules a coalesced full reconciliation sweep across all allowlisted installations.
+func (q *HydrationQueue) EnqueueReconcileAll() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.pendingReconcile = true
+	q.mu.Unlock()
+
+	select {
+	case q.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -102,19 +130,36 @@ func (q *HydrationQueue) Enqueue(repoFullName string) {
 	}
 }
 
-// Run drains queued repositories until ctx is canceled.
+// Run drains queued reconciliations and repositories until ctx is canceled.
 func (q *HydrationQueue) Run(ctx context.Context) {
-	if q == nil || q.syncFn == nil {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	hasWorkFn := q.syncFn != nil || q.reconcileFn != nil
+	q.mu.Unlock()
+	if !hasWorkFn {
 		return
 	}
 	for {
 		for {
+			if ctx.Err() != nil {
+				return
+			}
+			if reconcileFn, ok := q.popReconcile(); ok {
+				if reconcileFn != nil {
+					if err := reconcileFn(ctx); err != nil && ctx.Err() == nil {
+						q.log.Warn("github reconciliation sweep failed", "err", err)
+					}
+				}
+				continue
+			}
 			repo, ok := q.popOne()
 			if !ok {
 				break
 			}
-			if ctx.Err() != nil {
-				return
+			if q.syncFn == nil {
+				continue
 			}
 			if err := q.syncFn(ctx, repo); err != nil && ctx.Err() == nil {
 				q.log.Warn("github hydration sync failed", "repo", repo, "err", err)
@@ -126,6 +171,17 @@ func (q *HydrationQueue) Run(ctx context.Context) {
 		case <-q.wake:
 		}
 	}
+}
+
+func (q *HydrationQueue) popReconcile() (func(context.Context) error, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.pendingReconcile {
+		return nil, false
+	}
+	q.pendingReconcile = false
+	clear(q.pending)
+	return q.reconcileFn, true
 }
 
 func (q *HydrationQueue) popOne() (string, bool) {
@@ -248,9 +304,15 @@ func (p *EventProcessor) handleInstallation(ctx context.Context, payload []byte)
 		}); err != nil {
 			return "", "", err
 		}
-		for _, r := range ev.Repositories {
-			if p.allowlist.AllowsRepo(r.FullName) {
-				p.hydration.Enqueue(r.FullName)
+		if p.hydration != nil {
+			if strings.EqualFold(strings.TrimSpace(ev.Installation.RepositorySelection), "all") || len(ev.Repositories) == 0 {
+				p.hydration.EnqueueReconcileAll()
+			} else {
+				for _, r := range ev.Repositories {
+					if p.allowlist.AllowsRepo(r.FullName) {
+						p.hydration.Enqueue(r.FullName)
+					}
+				}
 			}
 		}
 	case "deleted":
@@ -1558,9 +1620,10 @@ type whGitRef struct {
 }
 
 type whInstallationRef struct {
-	ID          int64   `json:"id"`
-	Account     *whUser `json:"account"`
-	SuspendedAt *string `json:"suspended_at"`
+	ID                  int64   `json:"id"`
+	Account             *whUser `json:"account"`
+	RepositorySelection string  `json:"repository_selection"`
+	SuspendedAt         *string `json:"suspended_at"`
 }
 
 type whRepoRef struct {
