@@ -37,6 +37,7 @@ const (
 	defaultWebhookProcessTimeout = 3 * time.Second
 	defaultLimiterEntryTTL       = 10 * time.Minute
 	defaultLimiterPruneInterval  = 2 * time.Minute
+	capacityPruneCooldown        = time.Second
 	maxLimiterEntries            = 16384
 )
 
@@ -396,13 +397,18 @@ func (h *WebhookHandler) allowRequest(ip netip.Addr) bool {
 	if h.globalLimiter.TokensAt(now) < 1 {
 		return false
 	}
-	if now.Sub(h.lastPrune) >= h.pruneInterval || len(h.ipLimiters) >= maxLimiterEntries {
+	if now.Sub(h.lastPrune) >= h.pruneInterval {
 		h.pruneLocked(now)
 	}
 	entry, ok := h.ipLimiters[ip]
 	if !ok {
 		if len(h.ipLimiters) >= maxLimiterEntries {
-			return false
+			if now.Sub(h.lastPrune) >= capacityPruneCooldown {
+				h.pruneLocked(now)
+			}
+			if len(h.ipLimiters) >= maxLimiterEntries {
+				return false
+			}
 		}
 		entry = &ipLimiterEntry{
 			limiter: rate.NewLimiter(h.perIPRate, h.perIPBurst),

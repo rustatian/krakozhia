@@ -732,3 +732,91 @@ func TestWebhookRateLimitingPerIPAndGlobal(t *testing.T) {
 		}
 	})
 }
+
+func TestWebhookLimiterCapacityPruneCooldown(t *testing.T) {
+	allow, err := ParseAllowlist("rustatian", "", true)
+	if err != nil {
+		t.Fatalf("ParseAllowlist: %v", err)
+	}
+	h, err := NewWebhookHandler(WebhookConfig{
+		Secret:        testWebhookSecret,
+		Allowlist:     allow,
+		DeliveryStore: newFakeDeliveryStore(),
+		Processor:     &fakeWebhookProcessor{},
+	})
+	if err != nil {
+		t.Fatalf("NewWebhookHandler: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	now := t0
+	h.now = func() time.Time { return now }
+	h.lastPrune = t0
+
+	trackedIP := netip.MustParseAddr("198.51.100.1")
+	staleIP := netip.MustParseAddr("198.51.100.2")
+	newIP := netip.MustParseAddr("203.0.113.10")
+	anotherNewIP := netip.MustParseAddr("203.0.113.11")
+
+	h.ipLimiters[trackedIP] = &ipLimiterEntry{
+		limiter:  rate.NewLimiter(h.perIPRate, h.perIPBurst),
+		lastSeen: t0,
+	}
+	h.ipLimiters[staleIP] = &ipLimiterEntry{
+		limiter:  rate.NewLimiter(h.perIPRate, h.perIPBurst),
+		lastSeen: t0.Add(-h.ipTTL - time.Second),
+	}
+	for i := len(h.ipLimiters); i < maxLimiterEntries; i++ {
+		addr := netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), 1})
+		h.ipLimiters[addr] = &ipLimiterEntry{
+			limiter:  rate.NewLimiter(h.perIPRate, h.perIPBurst),
+			lastSeen: t0,
+		}
+	}
+
+	// Tracked IP at capacity must not trigger a full-map prune.
+	now = t0.Add(2 * time.Second)
+	if !h.allowRequest(trackedIP) {
+		t.Fatal("tracked IP request = false, want true")
+	}
+	if !h.lastPrune.Equal(t0) {
+		t.Fatalf("tracked IP triggered prune: lastPrune = %v, want %v", h.lastPrune, t0)
+	}
+	if _, exists := h.ipLimiters[staleIP]; !exists {
+		t.Fatal("tracked IP evicted stale entry unexpectedly")
+	}
+
+	// Unseen IP within 1s cooldown must not trigger a full-map prune.
+	now = t0.Add(500 * time.Millisecond)
+	if h.allowRequest(newIP) {
+		t.Fatal("unseen IP within cooldown = true, want false")
+	}
+	if !h.lastPrune.Equal(t0) {
+		t.Fatalf("unseen IP within cooldown triggered prune: lastPrune = %v, want %v", h.lastPrune, t0)
+	}
+	if _, exists := h.ipLimiters[staleIP]; !exists {
+		t.Fatal("unseen IP within cooldown evicted stale entry unexpectedly")
+	}
+
+	// Unseen IP after 1s cooldown prunes stale entry and succeeds.
+	t1 := t0.Add(time.Second)
+	now = t1
+	if !h.allowRequest(newIP) {
+		t.Fatal("unseen IP after cooldown = false, want true")
+	}
+	if !h.lastPrune.Equal(t1) {
+		t.Fatalf("lastPrune after cooldown prune = %v, want %v", h.lastPrune, t1)
+	}
+	if _, exists := h.ipLimiters[staleIP]; exists {
+		t.Fatal("stale entry remained after cooldown prune")
+	}
+
+	// Repeated unseen IP when full again within 1s cooldown does not re-prune.
+	now = t1.Add(500 * time.Millisecond)
+	if h.allowRequest(anotherNewIP) {
+		t.Fatal("second unseen IP within cooldown = true, want false")
+	}
+	if !h.lastPrune.Equal(t1) {
+		t.Fatalf("second unseen IP within cooldown triggered prune: lastPrune = %v, want %v", h.lastPrune, t1)
+	}
+}
