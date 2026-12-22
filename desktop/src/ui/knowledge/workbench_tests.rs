@@ -3732,3 +3732,124 @@ fn rev9_job_target_keyboard_activation_and_offscreen_form_focus(cx: &mut TestApp
         assert_eq!(v.scope_langs_input.read(cx).value().as_ref(), "go");
     });
 }
+
+#[gpui::test]
+fn project_detail_virtualizes_large_lists_with_visible_scrollbar(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+
+    let now_ts = ts(1_797_640_000);
+    let documents = (0..100)
+        .map(|i| pb::Document {
+            id: format!("big-doc-{i}"),
+            project: "bigproj".to_string(),
+            name: format!("doc-{i}"),
+            doc_type: "spec".to_string(),
+            title: format!("Document {i}"),
+            summary: format!("Summary for document {i}"),
+            tags: Vec::new(),
+            current_revision: 1,
+            revision: 1,
+            content_md: String::new(),
+            source_agent: "planner".to_string(),
+            created_at: Some(now_ts),
+            updated_at: Some(now_ts),
+        })
+        .collect();
+    let notes = (0..100)
+        .map(|i| pb::Note {
+            id: format!("big-note-{i}"),
+            project: "bigproj".to_string(),
+            note_type: "project".to_string(),
+            name: format!("note-{i}"),
+            description: format!("Description for note {i}"),
+            summary: String::new(),
+            tags: Vec::new(),
+            content: String::new(),
+            content_hash: format!("h-{i}"),
+            source_agent: "architect".to_string(),
+            updated_at: Some(now_ts),
+        })
+        .collect();
+
+    h.server
+        .state
+        .lock()
+        .expect("lock state")
+        .project_details
+        .insert(
+            "bigproj".to_string(),
+            pb::GetProjectDetailResponse {
+                project: "bigproj".to_string(),
+                documents,
+                notes,
+                ..Default::default()
+            },
+        );
+
+    navigate_shell(
+        &h.shell,
+        visual_cx,
+        AppRoute::Project {
+            name: "bigproj".to_string(),
+        },
+    );
+    pump_until(visual_cx, "bigproj project detail loaded", || {
+        visual_cx.read_entity(&h.shell, |this, cx| {
+            this.project_detail
+                .as_ref()
+                .is_some_and(|v| v.read(cx).detail.is_some())
+        })
+    });
+    draw_frames(visual_cx, 3);
+
+    assert!(
+        visual_cx.debug_bounds("project-detail-scroll").is_some(),
+        "project-detail-scroll container must render"
+    );
+    assert!(
+        visual_cx.debug_bounds("proj-doc-0").is_some(),
+        "top document row must render"
+    );
+    assert!(
+        visual_cx.debug_bounds("proj-note-99").is_none(),
+        "bottom note row must be virtualized away before scrolling"
+    );
+
+    let max_h = visual_cx.read_entity(&h.shell, |this, cx| {
+        this.project_detail
+            .as_ref()
+            .expect("project_detail")
+            .read(cx)
+            .list_state
+            .max_offset_for_scrollbar()
+            .y
+    });
+    assert!(
+        max_h > px(0.),
+        "project-detail list must overflow vertically (got {max_h:?})"
+    );
+
+    // Scroll to the final row (1 KPI + 1 docs header + 100 docs + 1 notes header + 100 notes = 203 rows).
+    visual_cx.update(|window, cx| {
+        let pd = h
+            .shell
+            .read(cx)
+            .project_detail
+            .clone()
+            .expect("project_detail");
+        pd.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 202,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.refresh();
+    });
+    draw_frames(visual_cx, 3);
+
+    assert!(
+        visual_cx.debug_bounds("proj-note-99").is_some(),
+        "scrolling to the bottom must render proj-note-99"
+    );
+}
