@@ -36,7 +36,7 @@ use super::actions::{
 };
 use super::command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
 use super::dashboard::{DashboardHandlers, DashboardProps, render_dashboard};
-use super::github::{GitHubView, GitHubViewEvent};
+use super::github::{GitHubItemDetailEvent, GitHubItemDetailView, GitHubView, GitHubViewEvent};
 use super::kit::{HistoryStepDirection, Metrics};
 use super::knowledge::{
     DocumentView, DocumentViewEvent, InstructionsView, JobsView, JobsViewEvent, LearningsView,
@@ -97,6 +97,8 @@ pub struct AppShell {
     pub(crate) tutorial_detail: Option<Entity<TutorialDetailView>>,
     tutorial_detail_sub: Option<Subscription>,
     pub(crate) github_view: Entity<GitHubView>,
+    pub(crate) github_item_detail: Option<Entity<GitHubItemDetailView>>,
+    github_item_detail_sub: Option<Subscription>,
     pub(crate) project_detail: Option<Entity<ProjectDetailView>>,
     project_detail_sub: Option<Subscription>,
     pub(crate) document_view: Option<Entity<DocumentView>>,
@@ -126,6 +128,7 @@ struct WindowBoundViews {
     review_detail: Option<Entity<ReviewDetailView>>,
     tutorial_detail: Option<Entity<TutorialDetailView>>,
     github: Entity<GitHubView>,
+    github_item_detail: Option<Entity<GitHubItemDetailView>>,
     instructions: Entity<InstructionsView>,
     learnings: Entity<LearningsView>,
     resources: Entity<ResourcesView>,
@@ -151,6 +154,11 @@ fn reset_window_bound_views(
     views.github.update(cx, |view, cx| {
         view.reset_with_connection(connected, clear_filters, window, cx);
     });
+    if let Some(detail) = views.github_item_detail {
+        detail.update(cx, |view, cx| {
+            view.reset_with_connection(connected, window, cx);
+        });
+    }
     views.instructions.update(cx, |view, cx| {
         view.reset_for_connection(connected, window, cx);
     });
@@ -363,6 +371,8 @@ impl AppShell {
             tutorial_detail: None,
             tutorial_detail_sub: None,
             github_view,
+            github_item_detail: None,
+            github_item_detail_sub: None,
             project_detail: None,
             project_detail_sub: None,
             document_view: None,
@@ -550,6 +560,7 @@ impl AppShell {
             review_detail: self.review_detail.clone(),
             tutorial_detail: self.tutorial_detail.clone(),
             github: self.github_view.clone(),
+            github_item_detail: self.github_item_detail.clone(),
             instructions: self.instructions_view.clone(),
             learnings: self.learnings_view.clone(),
             resources: self.resources_view.clone(),
@@ -688,6 +699,38 @@ impl AppShell {
         );
         self.tutorial_detail = Some(detail);
         self.tutorial_detail_sub = Some(sub);
+    }
+
+    fn ensure_github_item_detail(
+        &mut self,
+        item_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_item = self
+            .github_item_detail
+            .as_ref()
+            .is_some_and(|d| d.read(cx).item_id() == item_id);
+        if same_item {
+            return;
+        }
+        let connected = self.has_configured_client();
+        let id = item_id.to_string();
+        let detail = cx.new(|cx| GitHubItemDetailView::new(id, window, cx));
+        detail.update(cx, |view, cx| {
+            view.set_connected(connected, window, cx);
+        });
+        let sub = cx.subscribe_in(
+            &detail,
+            window,
+            |this, _, event: &GitHubItemDetailEvent, window, cx| match event {
+                GitHubItemDetailEvent::Navigate(next) => {
+                    this.navigate(next.clone(), window, cx);
+                }
+            },
+        );
+        self.github_item_detail = Some(detail);
+        self.github_item_detail_sub = Some(sub);
     }
 
     fn ensure_project_detail(
@@ -1136,6 +1179,10 @@ impl AppShell {
             self.tutorial_detail_sub = None;
             self.tutorial_detail = None;
         }
+        if !matches!(route, AppRoute::GitHubItem { .. }) {
+            self.github_item_detail_sub = None;
+            self.github_item_detail = None;
+        }
         if !matches!(route, AppRoute::Project { .. }) {
             self.project_detail_sub = None;
             self.project_detail = None;
@@ -1181,6 +1228,9 @@ impl AppShell {
             }
             AppRoute::TutorialDetail { id } => {
                 self.ensure_tutorial_detail(id, window, cx);
+            }
+            AppRoute::GitHubItem { id } => {
+                self.ensure_github_item_detail(id, window, cx);
             }
             AppRoute::Tutorials => {
                 self.tutorials_inbox.update(cx, |inbox, cx| {
@@ -1284,6 +1334,9 @@ impl AppShell {
         }
         self.github_view
             .update(cx, |view, cx| view.disconnect_for_connection(cx));
+        if let Some(detail) = &self.github_item_detail {
+            detail.update(cx, |view, cx| view.disconnect_for_connection(cx));
+        }
         self.instructions_view
             .update(cx, |view, cx| view.disconnect_for_connection(cx));
         self.prompts_view
@@ -1406,6 +1459,28 @@ impl AppShell {
                                     if let Some(note) = &this.note_view {
                                         note.update(cx, |view, cx| {
                                             view.reload_if_needed_on_recovery(cx);
+                                        });
+                                    }
+                                }
+                                AppRoute::GitHubItem { .. } => {
+                                    if let Some(detail) = this.github_item_detail.clone() {
+                                        let window_handle = this.window_handle;
+                                        let shell_weak = cx.entity().downgrade();
+                                        cx.defer(move |cx| {
+                                            let still_active = shell_weak
+                                                .read_with(cx, |s, _| {
+                                                    s.connection_generation == generation
+                                                        && s.has_configured_client()
+                                                })
+                                                .unwrap_or(false);
+                                            if !still_active {
+                                                return;
+                                            }
+                                            let _ = window_handle.update(cx, |_, window, cx| {
+                                                detail.update(cx, |view, cx| {
+                                                    view.reload_if_needed_on_recovery(window, cx);
+                                                });
+                                            });
                                         });
                                     }
                                 }
@@ -1726,7 +1801,11 @@ impl AppShell {
                 .note_view
                 .as_ref()
                 .and_then(|view| view.read(cx).note_name()),
-            AppRoute::GitHubItem { id } => Some(id.as_str()),
+            AppRoute::GitHubItem { id } => self
+                .github_item_detail
+                .as_ref()
+                .and_then(|view| view.read(cx).item_title())
+                .or(Some(id.as_str())),
             _ => None,
         }
     }
@@ -1784,11 +1863,10 @@ impl AppShell {
                 |v| v.clone().into_any_element(),
             ),
             AppRoute::GitHub => self.github_view.clone().into_any_element(),
-            AppRoute::GitHubItem { id } => div()
-                .p(px(Metrics::PAGE_EDGE))
-                .text_color(palette.fg_muted)
-                .child(format!("GitHub item {id}"))
-                .into_any_element(),
+            AppRoute::GitHubItem { .. } => self.github_item_detail.as_ref().map_or_else(
+                || div().into_any_element(),
+                |v| v.clone().into_any_element(),
+            ),
             AppRoute::Document { .. } => self.document_view.as_ref().map_or_else(
                 || div().into_any_element(),
                 |v| v.clone().into_any_element(),

@@ -1,5 +1,9 @@
+pub mod detail;
 pub mod inbox;
+#[cfg(test)]
+mod tests;
 
+pub use detail::{GitHubItemDetailEvent, GitHubItemDetailView};
 pub use inbox::{GitHubItemStateFilter, GitHubTab, GitHubView, GitHubViewEvent};
 
 use gpui::{

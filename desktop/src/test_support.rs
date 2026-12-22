@@ -124,16 +124,23 @@ pub(crate) fn default_store_stats() -> StoreStats {
     }
 }
 
+struct GitHubSubscriber {
+    item_id: String,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<WatchGitHubEventsResponse, Status>>,
+}
+
 struct MockState {
     config: MockServerConfig,
     searches: Mutex<Vec<RecordedSearch>>,
     learning_updates: Mutex<Vec<RecordedLearningUpdate>>,
     github_items: Mutex<Vec<GitHubItem>>,
+    github_comments: Mutex<Vec<GitHubComment>>,
+    github_check_runs: Mutex<Vec<GitHubCheckRun>>,
     github_item_requests: Mutex<Vec<RecordedGitHubItemsRequest>>,
+    github_watch_requests: Mutex<Vec<WatchGitHubEventsRequest>>,
     workspace_subscribers:
         Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Result<WatchWorkspaceResponse, Status>>>>,
-    github_subscribers:
-        Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Result<WatchGitHubEventsResponse, Status>>>>,
+    github_subscribers: Mutex<Vec<GitHubSubscriber>>,
     watch_attempt: AtomicU32,
     shutdown: watch::Receiver<bool>,
 }
@@ -710,20 +717,23 @@ impl GitHubService for MockGitHubService {
             .cloned();
         let comments = self
             .state
-            .config
             .github_comments
+            .lock()
+            .expect("lock mock github comments")
             .iter()
             .filter(|c| c.item_id == item.id)
             .cloned()
             .collect();
         let check_runs = self
             .state
-            .config
             .github_check_runs
+            .lock()
+            .expect("lock mock github check runs")
             .iter()
             .filter(|c| {
                 c.repo_full_name == item.repo_full_name
-                    && (item.head_sha.is_empty() || c.head_sha == item.head_sha)
+                    && !item.head_sha.is_empty()
+                    && c.head_sha == item.head_sha
             })
             .cloned()
             .collect();
@@ -741,6 +751,12 @@ impl GitHubService for MockGitHubService {
     ) -> Result<Response<BoxStream<WatchGitHubEventsResponse>>, Status> {
         require_bearer(&request)?;
         let req = request.into_inner();
+        let req_item_id = req.item_id.clone();
+        self.state
+            .github_watch_requests
+            .lock()
+            .expect("lock mock github watch requests")
+            .push(req.clone());
         let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel();
         let _ = push_tx.send(Ok(WatchGitHubEventsResponse {
             event: Some(GitHubEvent {
@@ -756,7 +772,10 @@ impl GitHubService for MockGitHubService {
             .github_subscribers
             .lock()
             .expect("lock mock github subscribers")
-            .push(push_tx);
+            .push(GitHubSubscriber {
+                item_id: req_item_id,
+                tx: push_tx,
+            });
 
         let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(32);
         let mut shutdown = self.state.shutdown.clone();
@@ -769,6 +788,9 @@ impl GitHubService for MockGitHubService {
                         if stream_tx.send(frame).await.is_err() {
                             break;
                         }
+                    }
+                    _ = stream_tx.closed() => {
+                        break;
                     }
                     changed = shutdown.changed() => {
                         if changed.is_err() || is_stopped(&shutdown) {
@@ -796,12 +818,17 @@ impl MockGrpcServer {
     pub(crate) fn start_with(config: MockServerConfig) -> Self {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let initial_github_items = config.github_items.clone();
+        let initial_github_comments = config.github_comments.clone();
+        let initial_github_check_runs = config.github_check_runs.clone();
         let state = Arc::new(MockState {
             config,
             searches: Mutex::new(Vec::new()),
             learning_updates: Mutex::new(Vec::new()),
             github_items: Mutex::new(initial_github_items),
+            github_comments: Mutex::new(initial_github_comments),
+            github_check_runs: Mutex::new(initial_github_check_runs),
             github_item_requests: Mutex::new(Vec::new()),
+            github_watch_requests: Mutex::new(Vec::new()),
             workspace_subscribers: Mutex::new(Vec::new()),
             github_subscribers: Mutex::new(Vec::new()),
             watch_attempt: AtomicU32::new(0),
@@ -919,17 +946,59 @@ impl MockGrpcServer {
     }
 
     #[allow(dead_code)]
+    pub(crate) fn set_github_comments(&self, comments: Vec<GitHubComment>) {
+        *self
+            .state
+            .github_comments
+            .lock()
+            .expect("lock mock github comments") = comments;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_github_check_runs(&self, check_runs: Vec<GitHubCheckRun>) {
+        *self
+            .state
+            .github_check_runs
+            .lock()
+            .expect("lock mock github check runs") = check_runs;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn recorded_github_watch_requests(&self) -> Vec<WatchGitHubEventsRequest> {
+        self.state
+            .github_watch_requests
+            .lock()
+            .expect("lock mock github watch requests")
+            .clone()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn active_github_subscribers_for_item(&self, item_id: &str) -> usize {
+        let mut subscribers = self
+            .state
+            .github_subscribers
+            .lock()
+            .expect("lock mock github subscribers");
+        subscribers.retain(|sub| !sub.tx.is_closed());
+        subscribers
+            .iter()
+            .filter(|sub| sub.item_id == item_id)
+            .count()
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn push_github_event(&self, event: GitHubEvent) {
         let mut subscribers = self
             .state
             .github_subscribers
             .lock()
             .expect("lock mock github subscribers");
-        subscribers.retain(|tx| {
-            tx.send(Ok(WatchGitHubEventsResponse {
-                event: Some(event.clone()),
-            }))
-            .is_ok()
+        subscribers.retain(|sub| {
+            sub.tx
+                .send(Ok(WatchGitHubEventsResponse {
+                    event: Some(event.clone()),
+                }))
+                .is_ok()
         });
     }
 }
