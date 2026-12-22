@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -47,18 +48,23 @@ type Store interface {
 
 // Config configures a GitHub Syncer.
 type Config struct {
-	Store          Store
-	Owners         []string
-	Repos          []string
-	DefaultToken   string
-	OwnerTokens    map[string]string
-	GraphQLURL     string
-	SyncInterval   time.Duration
-	ClosedLookback time.Duration
-	HTTPClient     *http.Client
-	Now            func() time.Time
-	Logger         *slog.Logger
-	EventBus       *eventbus.Bus
+	Store             Store
+	Owners            []string
+	Repos             []string
+	DefaultToken      string
+	OwnerTokens       map[string]string
+	AppAuth           TokenProvider
+	Allowlist         Allowlist
+	GraphQLURL        string
+	RESTBaseURL       string
+	SyncInterval      time.Duration
+	ReconcileInterval time.Duration
+	ClosedLookback    time.Duration
+	HTTPClient        *http.Client
+	Now               func() time.Time
+	Logger            *slog.Logger
+	EventBus          *eventbus.Bus
+	OnReconcile       func(result string)
 }
 
 // SyncSummary reports totals from one SyncAll pass.
@@ -72,19 +78,26 @@ type SyncSummary struct {
 
 // Syncer polls allowlisted GitHub owners and standalone repos and updates PostgreSQL GitHub tables.
 type Syncer struct {
-	store          Store
-	owners         []string
-	repos          []string
-	defaultToken   string
-	ownerTokens    map[string]string
-	graphqlURL     string
-	syncInterval   time.Duration
-	closedLookback time.Duration
-	httpClient     *http.Client
-	now            func() time.Time
-	log            *slog.Logger
-	bus            *eventbus.Bus
-	mu             sync.Mutex
+	store             Store
+	liveStore         LiveStore
+	owners            []string
+	repos             []string
+	defaultToken      string
+	ownerTokens       map[string]string
+	appAuth           TokenProvider
+	allowlist         Allowlist
+	graphqlURL        string
+	restBaseURL       string
+	parsedRESTBase    *url.URL
+	syncInterval      time.Duration
+	reconcileInterval time.Duration
+	closedLookback    time.Duration
+	httpClient        *http.Client
+	now               func() time.Time
+	log               *slog.Logger
+	bus               *eventbus.Bus
+	onReconcile       func(result string)
+	mu                sync.Mutex
 }
 
 // New creates a configured Syncer.
@@ -93,9 +106,21 @@ func New(cfg Config) *Syncer {
 	if gqlURL == "" {
 		gqlURL = defaultGraphQLURL
 	}
+	restBase := strings.TrimRight(strings.TrimSpace(cfg.RESTBaseURL), "/")
+	if restBase == "" {
+		restBase = defaultRESTBaseURL
+	}
+	parsedREST, err := url.Parse(restBase)
+	if err != nil || parsedREST.Scheme == "" || parsedREST.Host == "" {
+		parsedREST = nil
+	}
 	interval := cfg.SyncInterval
 	if interval <= 0 {
 		interval = defaultSyncInterval
+	}
+	reconcileInterval := cfg.ReconcileInterval
+	if reconcileInterval <= 0 {
+		reconcileInterval = defaultReconcileInterval
 	}
 	lookback := cfg.ClosedLookback
 	if lookback <= 0 {
@@ -119,19 +144,27 @@ func New(cfg Config) *Syncer {
 			tokens[lk] = strings.TrimSpace(v)
 		}
 	}
+	liveStore, _ := cfg.Store.(LiveStore)
 	return &Syncer{
-		store:          cfg.Store,
-		owners:         cfg.Owners,
-		repos:          cfg.Repos,
-		defaultToken:   strings.TrimSpace(cfg.DefaultToken),
-		ownerTokens:    tokens,
-		graphqlURL:     gqlURL,
-		syncInterval:   interval,
-		closedLookback: lookback,
-		httpClient:     httpClient,
-		now:            nowFn,
-		log:            logger,
-		bus:            cfg.EventBus,
+		store:             cfg.Store,
+		liveStore:         liveStore,
+		owners:            cfg.Owners,
+		repos:             cfg.Repos,
+		defaultToken:      strings.TrimSpace(cfg.DefaultToken),
+		ownerTokens:       tokens,
+		appAuth:           cfg.AppAuth,
+		allowlist:         cfg.Allowlist,
+		graphqlURL:        gqlURL,
+		restBaseURL:       restBase,
+		parsedRESTBase:    parsedREST,
+		syncInterval:      interval,
+		reconcileInterval: reconcileInterval,
+		closedLookback:    lookback,
+		httpClient:        httpClient,
+		now:               nowFn,
+		log:               logger,
+		bus:               cfg.EventBus,
+		onReconcile:       cfg.OnReconcile,
 	}
 }
 
@@ -193,9 +226,9 @@ func ParseOwnerTokens(raw string) map[string]string {
 	return out
 }
 
-// Run executes an initial delayed sync and then repeats on SyncInterval until ctx is canceled.
+// Run executes an initial delayed sync and then repeats on SyncInterval (or ReconcileInterval in App mode) until ctx is canceled.
 func (s *Syncer) Run(ctx context.Context) {
-	if len(s.owners) == 0 && len(s.repos) == 0 {
+	if s.appAuth == nil && len(s.owners) == 0 && len(s.repos) == 0 {
 		return
 	}
 	delay := time.NewTimer(startupSyncDelay)
@@ -207,7 +240,11 @@ func (s *Syncer) Run(ctx context.Context) {
 	}
 
 	s.runOnceLogged(ctx)
-	ticker := time.NewTicker(s.syncInterval)
+	interval := s.syncInterval
+	if s.appAuth != nil {
+		interval = s.reconcileInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -236,6 +273,9 @@ func (s *Syncer) runOnceLogged(ctx context.Context) {
 
 // SyncAll synchronizes allowlisted owners and standalone repos sequentially.
 func (s *Syncer) SyncAll(ctx context.Context) (SyncSummary, error) {
+	if s.appAuth != nil {
+		return s.reconcileAll(ctx)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -292,6 +332,9 @@ func (s *Syncer) SyncAll(ctx context.Context) (SyncSummary, error) {
 
 // TracksRepo reports whether fullName falls under an allowlisted owner or standalone repository.
 func (s *Syncer) TracksRepo(fullName string) bool {
+	if s.appAuth != nil {
+		return s.allowlist.AllowsRepo(fullName)
+	}
 	owner, name, ok := store.ParseGitHubRepo(fullName)
 	if !ok {
 		return false
@@ -308,8 +351,11 @@ func (s *Syncer) TracksRepo(fullName string) bool {
 	return false
 }
 
-// SyncRepo synchronizes one allowlisted GitHub repository when at least one mapped project has chat sessions.
+// SyncRepo synchronizes one allowlisted GitHub repository when at least one mapped project has chat sessions (or always in App mode).
 func (s *Syncer) SyncRepo(ctx context.Context, fullName string) (SyncSummary, error) {
+	if s.appAuth != nil {
+		return s.reconcileSingleRepo(ctx, fullName)
+	}
 	if !s.TracksRepo(fullName) {
 		return SyncSummary{}, nil
 	}

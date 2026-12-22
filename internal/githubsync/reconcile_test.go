@@ -1,0 +1,862 @@
+package githubsync_test
+
+import (
+	"context"
+	json "encoding/json/v2"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/rustatian/krakozhia/internal/eventbus"
+	"github.com/rustatian/krakozhia/internal/githubsync"
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+type fakeTokenProvider struct {
+	mu                sync.Mutex
+	installations     []githubsync.AppInstallation
+	reposByInstall    map[int64][]githubsync.AppRepo
+	tokensByInstall   map[int64]string
+	tokenCalls        []int64
+	listReposCalls    []int64
+	listInstallErr    error
+	tokenErrByInstall map[int64]error
+}
+
+func (p *fakeTokenProvider) ListInstallations(context.Context) ([]githubsync.AppInstallation, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.listInstallErr != nil {
+		return nil, p.listInstallErr
+	}
+	return slices.Clone(p.installations), nil
+}
+
+func (p *fakeTokenProvider) ListInstallationRepos(_ context.Context, installationID int64) ([]githubsync.AppRepo, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.listReposCalls = append(p.listReposCalls, installationID)
+	if err, ok := p.tokenErrByInstall[installationID]; ok && err != nil {
+		return nil, err
+	}
+	return slices.Clone(p.reposByInstall[installationID]), nil
+}
+
+func (p *fakeTokenProvider) TokenForInstallation(_ context.Context, installationID int64) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.tokenCalls = append(p.tokenCalls, installationID)
+	if err, ok := p.tokenErrByInstall[installationID]; ok && err != nil {
+		return "", err
+	}
+	tok, ok := p.tokensByInstall[installationID]
+	if !ok {
+		return "", errors.New("unexpected installation token request")
+	}
+	return tok, nil
+}
+
+func (p *fakeTokenProvider) TokenForOwner(_ context.Context, owner string) (string, int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, inst := range p.installations {
+		if strings.EqualFold(inst.AccountLogin, owner) {
+			p.tokenCalls = append(p.tokenCalls, inst.ID)
+			return p.tokensByInstall[inst.ID], inst.ID, nil
+		}
+	}
+	return "", 0, errors.New("installation not found")
+}
+
+type pruneCall struct {
+	deliveryBefore time.Time
+	checkBefore    time.Time
+}
+
+type fakeLiveSyncStore struct {
+	*fakeSyncStore
+	mu                 sync.Mutex
+	chatProjectsCalled bool
+	installations      map[int64]store.GitHubInstallation
+	liveItems          map[string]store.GitHubItem
+	comments           map[string]store.GitHubComment
+	checkRuns          map[string]store.GitHubCheckRun
+	preserveFlags      []bool
+	pruneCalls         []pruneCall
+}
+
+func newFakeLiveSyncStore() *fakeLiveSyncStore {
+	return &fakeLiveSyncStore{
+		fakeSyncStore: newFakeSyncStore(),
+		installations: map[int64]store.GitHubInstallation{},
+		liveItems:     map[string]store.GitHubItem{},
+		comments:      map[string]store.GitHubComment{},
+		checkRuns:     map[string]store.GitHubCheckRun{},
+	}
+}
+
+func (f *fakeLiveSyncStore) ListChatProjects(context.Context) (map[string]bool, error) {
+	f.mu.Lock()
+	f.chatProjectsCalled = true
+	f.mu.Unlock()
+	return map[string]bool{}, nil
+}
+
+func (f *fakeLiveSyncStore) UpsertGitHubInstallation(_ context.Context, inst store.GitHubInstallation) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.installations[inst.ID] = inst
+	return nil
+}
+
+func (f *fakeLiveSyncStore) UpsertGitHubRepoLive(_ context.Context, repo store.GitHubRepo) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if prev, ok := f.repos[repo.FullName]; ok && repo.SyncHash == "" {
+		repo.SyncHash = prev.SyncHash
+	}
+	f.repos[repo.FullName] = repo
+	return nil
+}
+
+func (f *fakeLiveSyncStore) UpsertGitHubItemFromWebhook(_ context.Context, item store.GitHubItem, preserveGraphQLFields bool) (store.UpsertGitHubItemResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.preserveFlags = append(f.preserveFlags, preserveGraphQLFields)
+	prev, exists := f.liveItems[item.ID]
+	if item.ContentHash == "" {
+		item.ContentHash = store.HashGitHubItem(item)
+	}
+	f.liveItems[item.ID] = item
+	f.items[item.ID] = item
+	return store.UpsertGitHubItemResult{
+		Changed: !exists || prev.ContentHash != item.ContentHash,
+		Item:    item,
+	}, nil
+}
+
+func (f *fakeLiveSyncStore) UpsertGitHubComment(_ context.Context, c store.GitHubComment) (bool, int, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, exists := f.comments[c.ID]
+	f.comments[c.ID] = c
+	count := 0
+	for _, existing := range f.comments {
+		if existing.ItemID == c.ItemID {
+			count++
+		}
+	}
+	return !exists, count, "", nil
+}
+
+func (f *fakeLiveSyncStore) UpsertGitHubCheckRun(_ context.Context, cr store.GitHubCheckRun) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.checkRuns[cr.ID] = cr
+	var affected []string
+	for id, it := range f.liveItems {
+		if it.RepoFullName == cr.RepoFullName && it.Kind == "pr" && it.HeadSHA == cr.HeadSHA {
+			affected = append(affected, id)
+		}
+	}
+	return affected, nil
+}
+
+func (f *fakeLiveSyncStore) PruneGitHubLiveData(_ context.Context, deliveryBefore, checkBefore time.Time) (int64, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pruneCalls = append(f.pruneCalls, pruneCall{
+		deliveryBefore: deliveryBefore,
+		checkBefore:    checkBefore,
+	})
+	return 3, 2, nil
+}
+
+func TestReconcileAppModeSkipsUnauthorizedInstallationsAndBackfills14Days(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	fiveDaysAgo := now.Add(-5 * 24 * time.Hour)
+	thirtyDaysAgo := now.Add(-30 * 24 * time.Hour)
+	releaseAt := now.Add(-48 * time.Hour)
+
+	const (
+		unauthInstallID = int64(101)
+		allowInstallID  = int64(202)
+		repoFull        = "rustatian/krakozhia"
+	)
+
+	var (
+		mu       sync.Mutex
+		restHits []string
+	)
+	recordREST := func(path string) {
+		mu.Lock()
+		restHits = append(restHits, path)
+		mu.Unlock()
+	}
+
+	gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer inst-202-token" {
+			http.Error(w, "unexpected token "+got, http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			Query string `json:"query"`
+		}
+		if err := json.UnmarshalRead(r.Body, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(req.Query, "repositoryTopics"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"name":                  "krakozhia",
+						"nameWithOwner":         repoFull,
+						"description":           "Knowledge server",
+						"url":                   "https://github.com/rustatian/krakozhia",
+						"isPrivate":             false,
+						"isArchived":            false,
+						"visibility":            "PUBLIC",
+						"hasDiscussionsEnabled": false,
+						"pushedAt":              now.Format(time.RFC3339),
+						"defaultBranchRef":      map[string]any{"name": "main"},
+						"primaryLanguage":       map[string]any{"name": "Go"},
+						"stargazerCount":        42,
+						"forkCount":             7,
+						"repositoryTopics": map[string]any{
+							"nodes": []map[string]any{
+								{"topic": map[string]any{"name": "go"}},
+								{"topic": map[string]any{"name": "mcp"}},
+							},
+						},
+						"latestRelease": map[string]any{
+							"tagName":     "v1.4.0",
+							"publishedAt": releaseAt.Format(time.RFC3339),
+						},
+						"issues":       map[string]any{"totalCount": 0},
+						"pullRequests": map[string]any{"totalCount": 1},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "milestones("):
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"milestones": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{
+								{
+									"number":       1,
+									"title":        "v1.5",
+									"description":  "Live GitHub",
+									"state":        "OPEN",
+									"updatedAt":    now.Format(time.RFC3339),
+									"openIssues":   map[string]any{"totalCount": 1},
+									"closedIssues": map[string]any{"totalCount": 2},
+								},
+							},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "pullRequests(states: [OPEN]"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{
+								{
+									"number":           10,
+									"state":            "OPEN",
+									"title":            "Open PR",
+									"body":             "Active work",
+									"isDraft":          false,
+									"url":              "https://github.com/rustatian/krakozhia/pull/10",
+									"createdAt":        fiveDaysAgo.Format(time.RFC3339),
+									"updatedAt":        now.Format(time.RFC3339),
+									"author":           map[string]any{"login": "alice"},
+									"assignees":        map[string]any{"nodes": []map[string]any{{"login": "bob"}}},
+									"reviewRequests":   map[string]any{"nodes": []map[string]any{{"requestedReviewer": map[string]any{"login": "carol"}}}},
+									"labels":           map[string]any{"nodes": []map[string]any{{"name": "enhancement"}}},
+									"milestone":        map[string]any{"title": "v1.5"},
+									"headRefName":      "feat/live",
+									"headRefOid":       "sha-open",
+									"baseRefName":      "main",
+									"baseRefOid":       "sha-base",
+									"additions":        120,
+									"deletions":        15,
+									"changedFiles":     4,
+									"mergeStateStatus": "CLEAN",
+									"reviewDecision":   "APPROVED",
+									"comments":         map[string]any{"totalCount": 1},
+								},
+							},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "pullRequests(states: [CLOSED, MERGED]"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{
+								{
+									"number":           9,
+									"state":            "MERGED",
+									"title":            "Merged 5d ago",
+									"body":             "Recent merge",
+									"isDraft":          false,
+									"url":              "https://github.com/rustatian/krakozhia/pull/9",
+									"createdAt":        thirtyDaysAgo.Format(time.RFC3339),
+									"updatedAt":        fiveDaysAgo.Format(time.RFC3339),
+									"closedAt":         fiveDaysAgo.Format(time.RFC3339),
+									"mergedAt":         fiveDaysAgo.Format(time.RFC3339),
+									"author":           map[string]any{"login": "bob"},
+									"labels":           map[string]any{"nodes": []map[string]any{}},
+									"headRefName":      "feat/5d",
+									"headRefOid":       "sha-5d",
+									"baseRefName":      "main",
+									"baseRefOid":       "sha-base",
+									"additions":        10,
+									"deletions":        2,
+									"changedFiles":     1,
+									"mergeStateStatus": "UNKNOWN",
+									"reviewDecision":   "APPROVED",
+									"comments":         map[string]any{"totalCount": 1},
+								},
+								{
+									"number":           8,
+									"state":            "CLOSED",
+									"title":            "Closed 30d ago",
+									"body":             "Summary only",
+									"isDraft":          false,
+									"url":              "https://github.com/rustatian/krakozhia/pull/8",
+									"createdAt":        thirtyDaysAgo.Add(-24 * time.Hour).Format(time.RFC3339),
+									"updatedAt":        thirtyDaysAgo.Format(time.RFC3339),
+									"closedAt":         thirtyDaysAgo.Format(time.RFC3339),
+									"author":           map[string]any{"login": "carol"},
+									"labels":           map[string]any{"nodes": []map[string]any{}},
+									"headRefName":      "feat/30d",
+									"headRefOid":       "sha-30d",
+									"baseRefName":      "main",
+									"baseRefOid":       "sha-base",
+									"additions":        5,
+									"deletions":        5,
+									"changedFiles":     1,
+									"mergeStateStatus": "UNKNOWN",
+									"comments":         map[string]any{"totalCount": 4},
+								},
+							},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "issues(states: [OPEN]"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"issues": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "issues(states: [CLOSED]"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"issues": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
+					},
+				},
+			})
+		default:
+			http.Error(w, "unexpected query: "+req.Query, http.StatusBadRequest)
+		}
+	}))
+	defer gqlSrv.Close()
+
+	restSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer inst-202-token" {
+			http.Error(w, "unexpected token "+got, http.StatusUnauthorized)
+			return
+		}
+		recordREST(r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/rustatian/krakozhia/issues/10/comments":
+			_ = json.MarshalWrite(w, []map[string]any{
+				{
+					"id":                 1001,
+					"user":               map[string]any{"login": "alice"},
+					"author_association": "MEMBER",
+					"body":               "Open PR comment",
+					"html_url":           "https://github.com/rustatian/krakozhia/pull/10#issuecomment-1001",
+					"created_at":         now.Format(time.RFC3339),
+					"updated_at":         now.Format(time.RFC3339),
+				},
+			})
+		case "/repos/rustatian/krakozhia/pulls/10/reviews":
+			_ = json.MarshalWrite(w, []map[string]any{
+				{
+					"id":                 2001,
+					"user":               map[string]any{"login": "carol"},
+					"author_association": "MEMBER",
+					"body":               "Looks great",
+					"state":              "APPROVED",
+					"commit_id":          "sha-open",
+					"html_url":           "https://github.com/rustatian/krakozhia/pull/10#pullrequestreview-2001",
+					"submitted_at":       now.Format(time.RFC3339),
+				},
+			})
+		case "/repos/rustatian/krakozhia/pulls/10/comments":
+			_ = json.MarshalWrite(w, []map[string]any{
+				{
+					"id":                 3001,
+					"user":               map[string]any{"login": "carol"},
+					"author_association": "MEMBER",
+					"body":               "Rename variable",
+					"path":               "main.go",
+					"line":               42,
+					"side":               "RIGHT",
+					"diff_hunk":          "@@ -40,4 +40,4 @@",
+					"commit_id":          "sha-open",
+					"html_url":           "https://github.com/rustatian/krakozhia/pull/10#discussion_r3001",
+					"created_at":         now.Format(time.RFC3339),
+					"updated_at":         now.Format(time.RFC3339),
+				},
+			})
+		case "/repos/rustatian/krakozhia/commits/sha-open/check-runs":
+			_ = json.MarshalWrite(w, map[string]any{
+				"total_count": 1,
+				"check_runs": []map[string]any{
+					{
+						"id":           5001,
+						"name":         "ci/test",
+						"status":       "completed",
+						"conclusion":   "success",
+						"details_url":  "https://github.com/rustatian/krakozhia/runs/5001",
+						"started_at":   now.Add(-2 * time.Minute).Format(time.RFC3339),
+						"completed_at": now.Add(-time.Minute).Format(time.RFC3339),
+						"app":          map[string]any{"name": "GitHub Actions"},
+						"output":       map[string]any{"summary": "All tests passed"},
+					},
+				},
+			})
+		case "/repos/rustatian/krakozhia/commits/sha-open/status":
+			_ = json.MarshalWrite(w, map[string]any{
+				"state": "success",
+				"sha":   "sha-open",
+				"statuses": []map[string]any{
+					{
+						"context":     "lint/golangci",
+						"state":       "success",
+						"description": "Zero issues",
+						"target_url":  "https://ci.example/lint",
+						"updated_at":  now.Format(time.RFC3339),
+					},
+				},
+			})
+		case "/repos/rustatian/krakozhia/issues/9/comments":
+			_ = json.MarshalWrite(w, []map[string]any{
+				{
+					"id":         1009,
+					"user":       map[string]any{"login": "bob"},
+					"body":       "5d merged comment",
+					"html_url":   "https://github.com/rustatian/krakozhia/pull/9#issuecomment-1009",
+					"created_at": fiveDaysAgo.Format(time.RFC3339),
+					"updated_at": fiveDaysAgo.Format(time.RFC3339),
+				},
+			})
+		case "/repos/rustatian/krakozhia/pulls/9/reviews":
+			_ = json.MarshalWrite(w, []map[string]any{})
+		case "/repos/rustatian/krakozhia/pulls/9/comments":
+			_ = json.MarshalWrite(w, []map[string]any{})
+		case "/repos/rustatian/krakozhia/commits/sha-5d/check-runs":
+			_ = json.MarshalWrite(w, map[string]any{
+				"total_count": 1,
+				"check_runs": []map[string]any{
+					{
+						"id":         5009,
+						"name":       "ci/build",
+						"status":     "completed",
+						"conclusion": "success",
+					},
+				},
+			})
+		case "/repos/rustatian/krakozhia/commits/sha-5d/status":
+			_ = json.MarshalWrite(w, map[string]any{"state": "pending", "sha": "sha-5d", "statuses": []map[string]any{}})
+		default:
+			http.Error(w, "unexpected REST path: "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	defer restSrv.Close()
+
+	allowlist, err := githubsync.ParseAllowlist("rustatian", "", true)
+	if err != nil {
+		t.Fatalf("ParseAllowlist: %v", err)
+	}
+	st := newFakeLiveSyncStore()
+	st.projByRepo[repoFull] = []string{"kb-alias"}
+	st.aliases["kb-alias"] = "krakozhia-kb"
+
+	provider := &fakeTokenProvider{
+		installations: []githubsync.AppInstallation{
+			{ID: unauthInstallID, AccountLogin: "evil-org", AccountType: "Organization"},
+			{ID: allowInstallID, AccountLogin: "rustatian", AccountType: "Organization"},
+		},
+		reposByInstall: map[int64][]githubsync.AppRepo{
+			allowInstallID: {
+				{FullName: repoFull, Owner: "rustatian", Name: "krakozhia", DefaultBranch: "main"},
+			},
+		},
+		tokensByInstall: map[int64]string{
+			allowInstallID: "inst-202-token",
+		},
+	}
+
+	bus := eventbus.New()
+	defer bus.Close()
+	sub := bus.Subscribe()
+	defer sub.Close()
+
+	var (
+		metricMu sync.Mutex
+		metrics  []string
+	)
+	syncer := githubsync.New(githubsync.Config{
+		Store:       st,
+		AppAuth:     provider,
+		Allowlist:   allowlist,
+		GraphQLURL:  gqlSrv.URL,
+		RESTBaseURL: restSrv.URL,
+		Now:         func() time.Time { return now },
+		EventBus:    bus,
+		OnReconcile: func(result string) {
+			metricMu.Lock()
+			metrics = append(metrics, result)
+			metricMu.Unlock()
+		},
+	})
+
+	sum, err := syncer.SyncAll(t.Context())
+	if err != nil {
+		t.Fatalf("SyncAll: %v", err)
+	}
+	if len(sum.Errors) != 0 {
+		t.Fatalf("SyncAll unexpected errors: %v", sum.Errors)
+	}
+	if sum.ReposScanned != 1 {
+		t.Fatalf("ReposScanned = %d, want 1", sum.ReposScanned)
+	}
+
+	if slices.Contains(provider.tokenCalls, unauthInstallID) {
+		t.Fatalf("TokenForInstallation called for unauthorized installation %d: %v", unauthInstallID, provider.tokenCalls)
+	}
+	if slices.Contains(provider.listReposCalls, unauthInstallID) {
+		t.Fatalf("ListInstallationRepos called for unauthorized installation %d: %v", unauthInstallID, provider.listReposCalls)
+	}
+	if _, exists := st.installations[unauthInstallID]; exists {
+		t.Fatalf("unauthorized installation %d was written to DB", unauthInstallID)
+	}
+	if _, exists := st.installations[allowInstallID]; !exists {
+		t.Fatalf("allowlisted installation %d was not written to DB", allowInstallID)
+	}
+	if st.chatProjectsCalled {
+		t.Fatal("ListChatProjects should be bypassed in App mode")
+	}
+
+	repo, ok := st.repos[repoFull]
+	if !ok {
+		t.Fatalf("repo %s not saved", repoFull)
+	}
+	if repo.Project != "krakozhia-kb" {
+		t.Fatalf("repo.Project = %q, want krakozhia-kb", repo.Project)
+	}
+	if repo.DefaultBranch != "main" || repo.PrimaryLanguage != "Go" || repo.StargazersCount != 42 || repo.ForksCount != 7 || repo.LatestReleaseTag != "v1.4.0" {
+		t.Fatalf("unexpected extended repo metadata: %+v", repo)
+	}
+	if !slices.Equal(repo.Topics, []string{"go", "mcp"}) {
+		t.Fatalf("repo.Topics = %v, want [go mcp]", repo.Topics)
+	}
+	if repo.InstallationID == nil || *repo.InstallationID != allowInstallID {
+		t.Fatalf("repo.InstallationID = %v, want %d", repo.InstallationID, allowInstallID)
+	}
+	if repo.LatestReleaseAt == nil || !repo.LatestReleaseAt.Equal(releaseAt) {
+		t.Fatalf("repo.LatestReleaseAt = %v, want %v", repo.LatestReleaseAt, releaseAt)
+	}
+
+	if len(st.milestones[repoFull]) != 1 {
+		t.Fatalf("milestones count = %d, want 1", len(st.milestones[repoFull]))
+	}
+	if len(st.liveItems) != 3 {
+		t.Fatalf("liveItems count = %d, want 3", len(st.liveItems))
+	}
+	for i, preserve := range st.preserveFlags {
+		if preserve {
+			t.Fatalf("preserveGraphQLFields[%d] = true, want false for reconciler", i)
+		}
+	}
+
+	openPR := st.liveItems[repoFull+"#pr:10"]
+	if openPR.AuthorLogin != "alice" || !slices.Equal(openPR.Assignees, []string{"bob"}) || !slices.Equal(openPR.RequestedReviewers, []string{"carol"}) {
+		t.Fatalf("unexpected open PR actors: %+v", openPR)
+	}
+	if openPR.HeadRef != "feat/live" || openPR.HeadSHA != "sha-open" || openPR.BaseRef != "main" || openPR.BaseSHA != "sha-base" {
+		t.Fatalf("unexpected open PR refs: %+v", openPR)
+	}
+	if openPR.Additions != 120 || openPR.Deletions != 15 || openPR.ChangedFiles != 4 || openPR.MergeableState != "clean" || openPR.ReviewDecision != "approved" {
+		t.Fatalf("unexpected open PR metrics: %+v", openPR)
+	}
+
+	closed30d := st.liveItems[repoFull+"#pr:8"]
+	if closed30d.ClosedAt == nil || !closed30d.ClosedAt.Equal(thirtyDaysAgo) {
+		t.Fatalf("closed 30d PR ClosedAt = %v, want %v", closed30d.ClosedAt, thirtyDaysAgo)
+	}
+
+	for _, hit := range restHits {
+		if strings.Contains(hit, "/8/") || strings.Contains(hit, "sha-30d") {
+			t.Fatalf("unexpected REST detail fetch for 30d-old closed PR: %s", hit)
+		}
+	}
+	if _, ok := st.comments[repoFull+"#issue:1001"]; !ok {
+		t.Fatal("missing open PR comment")
+	}
+	if _, ok := st.comments[repoFull+"#review:2001"]; !ok {
+		t.Fatal("missing open PR review")
+	}
+	if _, ok := st.comments[repoFull+"#review_inline:3001"]; !ok {
+		t.Fatal("missing open PR inline review comment")
+	}
+	if _, ok := st.comments[repoFull+"#issue:1009"]; !ok {
+		t.Fatal("missing 5d merged PR comment")
+	}
+	if _, ok := st.checkRuns[repoFull+"#check_run:5001"]; !ok {
+		t.Fatal("missing check_run 5001 for open PR")
+	}
+	if _, ok := st.checkRuns[repoFull+"#status:sha-open:lint/golangci"]; !ok {
+		t.Fatal("missing commit status lint/golangci for open PR")
+	}
+	if _, ok := st.checkRuns[repoFull+"#check_run:5009"]; !ok {
+		t.Fatal("missing check_run 5009 for 5d merged PR")
+	}
+
+	foundReconciled := false
+	deadline := time.After(time.Second)
+	for !foundReconciled {
+		select {
+		case ev := <-sub.Events():
+			if ev.Topic == eventbus.TopicGitHub && ev.Action == "reconciled" {
+				foundReconciled = true
+			}
+		case <-deadline:
+			t.Fatal("expected TopicGitHub reconciled event")
+		}
+	}
+	if !slices.Equal(metrics, []string{"ok"}) {
+		t.Fatalf("OnReconcile calls = %v, want [ok]", metrics)
+	}
+}
+
+func TestReconcilePrunesDeliveriesAndOrphanedChecks(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	allowlist, err := githubsync.ParseAllowlist("rustatian", "", true)
+	if err != nil {
+		t.Fatalf("ParseAllowlist: %v", err)
+	}
+	st := newFakeLiveSyncStore()
+	provider := &fakeTokenProvider{
+		installations: []githubsync.AppInstallation{},
+	}
+	syncer := githubsync.New(githubsync.Config{
+		Store:     st,
+		AppAuth:   provider,
+		Allowlist: allowlist,
+		Now:       func() time.Time { return now },
+	})
+
+	if _, err := syncer.SyncAll(t.Context()); err != nil {
+		t.Fatalf("SyncAll: %v", err)
+	}
+	if len(st.pruneCalls) != 1 {
+		t.Fatalf("PruneGitHubLiveData calls = %d, want 1", len(st.pruneCalls))
+	}
+	wantDeliveryBefore := now.Add(-14 * 24 * time.Hour)
+	wantCheckBefore := now.Add(-30 * 24 * time.Hour)
+	got := st.pruneCalls[0]
+	if !got.deliveryBefore.Equal(wantDeliveryBefore) {
+		t.Fatalf("deliveryBefore = %v, want %v", got.deliveryBefore, wantDeliveryBefore)
+	}
+	if !got.checkBefore.Equal(wantCheckBefore) {
+		t.Fatalf("checkBefore = %v, want %v", got.checkBefore, wantCheckBefore)
+	}
+}
+
+func TestReconcilePostgresLiveIntegration(t *testing.T) {
+	st := openGitHubSyncTestStore(t)
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	const repoFull = "rustatian/krakozhia"
+
+	gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		if err := json.UnmarshalRead(r.Body, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(req.Query, "repositoryTopics"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"name":             "krakozhia",
+						"nameWithOwner":    repoFull,
+						"description":      "KB",
+						"url":              "https://github.com/rustatian/krakozhia",
+						"visibility":       "PUBLIC",
+						"defaultBranchRef": map[string]any{"name": "main"},
+						"primaryLanguage":  map[string]any{"name": "Go"},
+						"stargazerCount":   10,
+						"forkCount":        2,
+						"repositoryTopics": map[string]any{"nodes": []map[string]any{}},
+						"issues":           map[string]any{"totalCount": 0},
+						"pullRequests":     map[string]any{"totalCount": 1},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "milestones("):
+			_ = json.MarshalWrite(w, map[string]any{"data": map[string]any{"repository": map[string]any{"milestones": map[string]any{"pageInfo": map[string]any{}, "nodes": []any{}}}}})
+		case strings.Contains(req.Query, "pullRequests(states: [OPEN]"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{},
+							"nodes": []map[string]any{
+								{
+									"number":     7,
+									"state":      "OPEN",
+									"title":      "Check rollup PR",
+									"body":       "Body",
+									"url":        "https://github.com/rustatian/krakozhia/pull/7",
+									"createdAt":  now.Format(time.RFC3339),
+									"updatedAt":  now.Format(time.RFC3339),
+									"author":     map[string]any{"login": "alice"},
+									"headRefOid": "sha-7",
+									"baseRefOid": "sha-main",
+								},
+							},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "pullRequests(states: [CLOSED, MERGED]"):
+			_ = json.MarshalWrite(w, map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequests": map[string]any{"pageInfo": map[string]any{}, "nodes": []any{}}}}})
+		case strings.Contains(req.Query, "issues(states: [OPEN]"):
+			_ = json.MarshalWrite(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issues": map[string]any{"pageInfo": map[string]any{}, "nodes": []any{}}}}})
+		case strings.Contains(req.Query, "issues(states: [CLOSED]"):
+			_ = json.MarshalWrite(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issues": map[string]any{"pageInfo": map[string]any{}, "nodes": []any{}}}}})
+		}
+	}))
+	defer gqlSrv.Close()
+
+	restSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/rustatian/krakozhia/issues/7/comments":
+			_ = json.MarshalWrite(w, []map[string]any{
+				{"id": 11, "user": map[string]any{"login": "alice"}, "body": "comment body", "created_at": now.Format(time.RFC3339), "updated_at": now.Format(time.RFC3339)},
+			})
+		case "/repos/rustatian/krakozhia/pulls/7/reviews":
+			_ = json.MarshalWrite(w, []map[string]any{
+				{"id": 22, "user": map[string]any{"login": "bob"}, "body": "lgtm", "state": "APPROVED", "submitted_at": now.Format(time.RFC3339)},
+			})
+		case "/repos/rustatian/krakozhia/pulls/7/comments":
+			_ = json.MarshalWrite(w, []any{})
+		case "/repos/rustatian/krakozhia/commits/sha-7/check-runs":
+			_ = json.MarshalWrite(w, map[string]any{
+				"check_runs": []map[string]any{
+					{"id": 33, "name": "ci", "status": "completed", "conclusion": "success"},
+				},
+			})
+		case "/repos/rustatian/krakozhia/commits/sha-7/status":
+			_ = json.MarshalWrite(w, map[string]any{"state": "success", "sha": "sha-7", "statuses": []any{}})
+		}
+	}))
+	defer restSrv.Close()
+
+	allowlist, err := githubsync.ParseAllowlist("rustatian", "", true)
+	if err != nil {
+		t.Fatalf("ParseAllowlist: %v", err)
+	}
+	provider := &fakeTokenProvider{
+		installations: []githubsync.AppInstallation{
+			{ID: 700, AccountLogin: "rustatian", AccountType: "Organization"},
+		},
+		reposByInstall: map[int64][]githubsync.AppRepo{
+			700: {{FullName: repoFull, Owner: "rustatian", Name: "krakozhia"}},
+		},
+		tokensByInstall: map[int64]string{700: "tok-700"},
+	}
+	syncer := githubsync.New(githubsync.Config{
+		Store:       st,
+		AppAuth:     provider,
+		Allowlist:   allowlist,
+		GraphQLURL:  gqlSrv.URL,
+		RESTBaseURL: restSrv.URL,
+		Now:         func() time.Time { return now },
+	})
+
+	sum, err := syncer.SyncAll(t.Context())
+	if err != nil || len(sum.Errors) != 0 {
+		t.Fatalf("SyncAll = (%+v, %v)", sum, err)
+	}
+	detail, err := st.GetGitHubItemDetail(t.Context(), repoFull+"#pr:7")
+	if err != nil {
+		t.Fatalf("GetGitHubItemDetail: %v", err)
+	}
+	if detail.Item.ChecksState != "success" || detail.Item.ChecksPassed != 1 || detail.Item.ReviewDecision != "approved" {
+		t.Fatalf("unexpected PR rollups: %+v", detail.Item)
+	}
+	if len(detail.Comments) != 2 || len(detail.CheckRuns) != 1 {
+		t.Fatalf("comments=%d checkRuns=%d, want 2 and 1", len(detail.Comments), len(detail.CheckRuns))
+	}
+
+	// Re-running with identical item content must enqueue zero additional embed_github_item jobs.
+	sum, err = syncer.SyncAll(t.Context())
+	if err != nil || len(sum.Errors) != 0 {
+		t.Fatalf("second SyncAll = (%+v, %v)", sum, err)
+	}
+	jobs, err := st.ListEnrichmentJobs(t.Context(), store.EnrichmentJobFilter{Limit: 100})
+	if err != nil {
+		t.Fatalf("ListEnrichmentJobs: %v", err)
+	}
+	embedJobs := 0
+	for _, j := range jobs {
+		if j.JobType == "embed_github_item" && j.TargetID == repoFull+"#pr:7" {
+			embedJobs++
+		}
+	}
+	if embedJobs != 1 {
+		t.Fatalf("embed_github_item jobs = %d, want 1 (all=%+v)", embedJobs, jobs)
+	}
+}

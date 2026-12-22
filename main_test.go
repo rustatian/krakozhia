@@ -1,17 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -27,8 +33,10 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
+	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
+	"github.com/rustatian/krakozhia/internal/store"
 )
 
 func TestHooksManifest(t *testing.T) {
@@ -404,5 +412,212 @@ func TestDualGRPCListenersTLSAndInternalPlaintext(t *testing.T) {
 		for sErr := range errCh {
 			t.Errorf("grpc Serve error: %v", sErr)
 		}
+	})
+}
+
+type noopDeliveryStore struct{}
+
+func (noopDeliveryStore) InsertWebhookDelivery(context.Context, store.GitHubWebhookDelivery) (bool, error) {
+	return true, nil
+}
+
+func (noopDeliveryStore) FinishWebhookDelivery(context.Context, string, string) error {
+	return nil
+}
+
+type noopWebhookProcessor struct{}
+
+func (noopWebhookProcessor) Process(context.Context, string, string, []byte) (string, string, error) {
+	return "ok", "", nil
+}
+
+func generateMainTestRSAKeyPEM(t *testing.T) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	}))
+}
+
+func TestMainWebhookServerStartupFailClosedAndShutdown(t *testing.T) {
+	keyPEM := generateMainTestRSAKeyPEM(t)
+
+	t.Run("buildGitHubSyncer_validation", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			appID       string
+			appKey      string
+			owners      string
+			repos       string
+			interval    string
+			wantErr     bool
+			wantNilSync bool
+		}{
+			{
+				name:    "app_creds_without_allowed_owners_fails_closed",
+				appID:   "12345",
+				appKey:  keyPEM,
+				owners:  "",
+				wantErr: true,
+			},
+			{
+				name:    "app_id_without_private_key_fails",
+				appID:   "12345",
+				appKey:  "",
+				owners:  "rustatian",
+				wantErr: true,
+			},
+			{
+				name:    "private_key_without_app_id_fails",
+				appID:   "",
+				appKey:  keyPEM,
+				owners:  "rustatian",
+				wantErr: true,
+			},
+			{
+				name:    "invalid_app_id_fails",
+				appID:   "abc",
+				appKey:  keyPEM,
+				owners:  "rustatian",
+				wantErr: true,
+			},
+			{
+				name:     "invalid_reconcile_interval_fails",
+				appID:    "12345",
+				appKey:   keyPEM,
+				owners:   "rustatian",
+				interval: "0s",
+				wantErr:  true,
+			},
+			{
+				name:     "valid_app_config_succeeds",
+				appID:    "12345",
+				appKey:   keyPEM,
+				owners:   "rustatian",
+				repos:    "rustatian/krakozhia",
+				interval: "15m",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("KRAKOZHIA_GITHUB_APP_ID", tc.appID)
+				t.Setenv("KRAKOZHIA_GITHUB_APP_PRIVATE_KEY", tc.appKey)
+				t.Setenv("KRAKOZHIA_GITHUB_ALLOWED_OWNERS", tc.owners)
+				t.Setenv("KRAKOZHIA_GITHUB_ALLOWED_REPOS", tc.repos)
+				t.Setenv("KRAKOZHIA_GITHUB_RECONCILE_INTERVAL", tc.interval)
+				t.Setenv("KRAKOZHIA_GITHUB_OWNERS", "")
+				t.Setenv("KRAKOZHIA_GITHUB_REPOS", "")
+				t.Setenv("KRAKOZHIA_GITHUB_TOKEN", "")
+				t.Setenv("KRAKOZHIA_GITHUB_TOKENS", "")
+
+				syncer, err := buildGitHubSyncer(nil, nil, nil)
+				if (err != nil) != tc.wantErr {
+					t.Fatalf("buildGitHubSyncer() err = %v, wantErr %v", err, tc.wantErr)
+				}
+				if tc.wantErr {
+					return
+				}
+				if (syncer == nil) != tc.wantNilSync {
+					t.Fatalf("syncer == nil is %v, want %v", syncer == nil, tc.wantNilSync)
+				}
+			})
+		}
+	})
+
+	t.Run("webhook_http_server_isolation_and_shutdown", func(t *testing.T) {
+		const secret = "test-webhook-secret"
+		allowlist, err := githubsync.ParseAllowlist("rustatian", "", true)
+		if err != nil {
+			t.Fatalf("ParseAllowlist: %v", err)
+		}
+		wh, err := githubsync.NewWebhookHandler(githubsync.WebhookConfig{
+			Secret:        secret,
+			Allowlist:     allowlist,
+			DeliveryStore: noopDeliveryStore{},
+			Processor:     noopWebhookProcessor{},
+		})
+		if err != nil {
+			t.Fatalf("NewWebhookHandler: %v", err)
+		}
+
+		srv := newWebhookHTTPServer("127.0.0.1:0", wh)
+		if srv.ReadHeaderTimeout != 5*time.Second {
+			t.Fatalf("ReadHeaderTimeout = %v, want 5s", srv.ReadHeaderTimeout)
+		}
+		if srv.ReadTimeout != 10*time.Second {
+			t.Fatalf("ReadTimeout = %v, want 10s", srv.ReadTimeout)
+		}
+		if srv.WriteTimeout != 10*time.Second {
+			t.Fatalf("WriteTimeout = %v, want 10s", srv.WriteTimeout)
+		}
+		if srv.MaxHeaderBytes != 1<<16 {
+			t.Fatalf("MaxHeaderBytes = %d, want %d", srv.MaxHeaderBytes, 1<<16)
+		}
+
+		lis, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", srv.Addr)
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			_ = srv.Serve(lis)
+		})
+		baseURL := "http://" + lis.Addr().String()
+		client := &http.Client{Timeout: 5 * time.Second}
+
+		payload := []byte(`{"zen":"Keep it logically awesome."}`)
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(payload)
+		sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL+"/webhooks/github", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("X-Github-Event", "ping")
+		req.Header.Set("X-Github-Delivery", "deliv-1")
+		req.Header.Set("X-Hub-Signature-256", sig)
+		req.Header.Set("Accept-Encoding", "gzip")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST /webhooks/github: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST /webhooks/github status = %d, want 200", resp.StatusCode)
+		}
+		if resp.Header.Get("Content-Encoding") == "gzip" {
+			t.Fatal("webhook server must not apply gzip middleware")
+		}
+
+		for _, path := range []string{"/mcp", "/healthz", "/metrics"} {
+			getReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+path, http.NoBody)
+			if err != nil {
+				t.Fatalf("new GET %s: %v", path, err)
+			}
+			getResp, err := client.Do(getReq)
+			if err != nil {
+				t.Fatalf("GET %s: %v", path, err)
+			}
+			_, _ = io.Copy(io.Discard, getResp.Body)
+			_ = getResp.Body.Close()
+			if getResp.StatusCode != http.StatusNotFound {
+				t.Fatalf("GET %s status = %d, want 404", path, getResp.StatusCode)
+			}
+		}
+		client.CloseIdleConnections()
+
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
+			t.Fatalf("Shutdown: %v", err)
+		}
+		wg.Wait()
 	})
 }
