@@ -230,9 +230,14 @@ impl AppRoute {
                 [] => Some(Self::GitHub),
                 [owner, repo, kind, number_str]
                     if !owner.contains('/')
+                        && !owner.contains('#')
+                        && !owner.contains(':')
                         && !repo.contains('/')
+                        && !repo.contains('#')
+                        && !repo.contains(':')
                         && matches!(kind.as_str(), "pr" | "issue" | "discussion")
                         && !number_str.is_empty()
+                        && !number_str.starts_with('0')
                         && number_str.bytes().all(|b| b.is_ascii_digit()) =>
                 {
                     let number = number_str.parse::<i32>().ok()?;
@@ -781,6 +786,21 @@ mod tests {
             DeepLinkCase {
                 name: "unknown kind rejected",
                 input: "krakozhia://github/rapira-rs/rapira/commit/42",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "encoded hash in owner rejected",
+                input: "krakozhia://github/a%23b/repo/pr/1",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "encoded colon in repo rejected",
+                input: "krakozhia://github/owner/c%3Ad/pr/1",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "leading zeros in number rejected",
+                input: "krakozhia://github/owner/repo/pr/0042",
                 expected: None,
             },
             DeepLinkCase {

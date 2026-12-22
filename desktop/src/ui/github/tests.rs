@@ -8,7 +8,8 @@ use gpui_component::Root;
 use super::GitHubItemDetailView;
 use super::detail::{CheckGroupKind, classify_check_run, group_checks};
 use crate::api::{
-    ApiError, ConnectionConfig, ConnectionState, GitHubCheckRunRecord, GrpcClient, StreamEvent,
+    ApiError, ConnectionConfig, ConnectionState, GitHubCheckRunRecord, GitHubEventKind,
+    GitHubEventRecord, GrpcClient, StreamEvent,
 };
 use crate::pb;
 use crate::state::{AppRoute, DesktopSettings, WorkspaceStore, WorkspaceStoreGlobal};
@@ -662,7 +663,15 @@ fn github_item_detail_live_stream_updates_and_cancels_on_leave(cx: &mut TestAppC
             .is_some()
     );
 
-    // ItemDeleted shows unavailable notice cleanly.
+    visual_cx.read_entity(&shell, |this, cx| {
+        assert!(
+            this.github_item_detail
+                .as_ref()
+                .is_some_and(|v| v.read(cx).item_title().is_some())
+        );
+    });
+
+    // ItemDeleted clears cached detail and shows unavailable notice cleanly.
     server.push_github_event(pb::GitHubEvent {
         seq: 4,
         kind: pb::GitHubEventKind::ItemDeleted as i32,
@@ -675,7 +684,7 @@ fn github_item_detail_live_stream_updates_and_cancels_on_leave(cx: &mut TestAppC
         visual_cx.read_entity(&shell, |this, cx| {
             this.github_item_detail
                 .as_ref()
-                .is_some_and(|v| v.read(cx).is_deleted())
+                .is_some_and(|v| v.read(cx).is_deleted() && v.read(cx).item_title().is_none())
         })
     });
     draw_frames(visual_cx, 2);
@@ -910,4 +919,94 @@ fn github_item_detail_retry_after_stream_failure_restarts_watch(cx: &mut TestApp
             })
         },
     );
+}
+
+#[gpui::test]
+fn github_item_detail_wide_diff_hunk_overflows_horizontally(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let item_id = "rustatian/krakozhia#pr:403";
+    let pr = sample_pr(item_id, 403, "sha-wide-hunk-123");
+    let wide_line = "very_long_diff_token_".repeat(20);
+    let server = MockGrpcServer::start_with(MockServerConfig {
+        github_repos: vec![sample_repo()],
+        github_items: vec![pr],
+        github_comments: vec![pb::GitHubComment {
+            id: "c-wide-root".to_string(),
+            item_id: item_id.to_string(),
+            repo_full_name: "rustatian/krakozhia".to_string(),
+            comment_kind: "review_inline".to_string(),
+            github_id: 50,
+            thread_id: "thread-wide".to_string(),
+            author_login: "alice".to_string(),
+            body: "Wide hunk comment.".to_string(),
+            path: "src/wide.rs".to_string(),
+            line: Some(1),
+            side: "RIGHT".to_string(),
+            diff_hunk: format!("@@ -1,1 +1,1 @@\n+{wide_line}"),
+            commit_sha: "sha-wide-hunk-123".to_string(),
+            is_resolved: false,
+            github_created_at: ts(1_760_000_100),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+
+    let (view, visual_cx) = open_detail_view(cx, &server.grpc_url, item_id);
+    pump_until(visual_cx, "wide diff hunk detail loaded", || {
+        visual_cx.read_entity(&view, |this, _| this.detail().is_some())
+    });
+    draw_frames(visual_cx, 2);
+
+    let hunk_bounds = visual_cx
+        .debug_bounds("github-thread-hunk-thread-wide")
+        .expect("wide diff hunk bounds");
+    let viewport_bounds = visual_cx
+        .debug_bounds("github-thread-hunk-scroll-thread-wide")
+        .expect("wide diff hunk viewport bounds");
+    assert!(
+        hunk_bounds.size.width > viewport_bounds.size.width,
+        "wide diff hunk must overflow horizontally (content={:?}, viewport={:?})",
+        hunk_bounds.size.width,
+        viewport_bounds.size.width
+    );
+}
+
+#[gpui::test]
+fn github_item_detail_reconciled_event_scopes_by_repo(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let item_id = "rustatian/krakozhia#pr:404";
+    let server = MockGrpcServer::start_with(MockServerConfig {
+        github_repos: vec![sample_repo()],
+        github_items: vec![sample_pr(item_id, 404, "sha-reconcile-1")],
+        ..Default::default()
+    });
+
+    let (view, visual_cx) = open_detail_view(cx, &server.grpc_url, item_id);
+    pump_until(visual_cx, "detail loaded", || {
+        visual_cx.read_entity(&view, |this, _| this.detail().is_some())
+    });
+
+    visual_cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.handle_watch_event(
+                StreamEvent::Item(GitHubEventRecord {
+                    kind: GitHubEventKind::Reconciled,
+                    repo_full_name: "other/repo".to_string(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            assert!(!this.has_pending_live_reload());
+
+            this.handle_watch_event(
+                StreamEvent::Item(GitHubEventRecord {
+                    kind: GitHubEventKind::Reconciled,
+                    repo_full_name: "Rustatian/Krakozhia".to_string(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            assert!(this.has_pending_live_reload());
+        });
+    });
 }

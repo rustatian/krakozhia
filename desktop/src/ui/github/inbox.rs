@@ -284,6 +284,7 @@ pub struct GitHubView {
     stale: bool,
     pending_scroll_to_top: bool,
     pending_reload_repos: bool,
+    pending_reload_items: bool,
     stream_had_connected: bool,
     load_generation: u64,
     repos_generation: u64,
@@ -350,6 +351,7 @@ impl GitHubView {
             stale: false,
             pending_scroll_to_top: false,
             pending_reload_repos: false,
+            pending_reload_items: false,
             stream_had_connected: false,
             load_generation: 0,
             repos_generation: 0,
@@ -425,6 +427,7 @@ impl GitHubView {
         self.error = None;
         self.stale = connected && !self.is_active;
         self.pending_reload_repos = false;
+        self.pending_reload_items = false;
         self.stream_had_connected = false;
         self.last_webhook_health = read_webhook_health(self.workspace_store.as_ref(), cx);
         if clear_filters {
@@ -466,8 +469,10 @@ impl GitHubView {
             let dropped_live = self.watch_subscription.is_some() || self.live_reload_task.is_some();
             self.watch_pump_task = None;
             self.watch_subscription = None;
+            self.query_debounce_task = None;
             self.live_reload_task = None;
             self.pending_reload_repos = false;
+            self.pending_reload_items = false;
             if self.connected || dropped_live {
                 self.stale = true;
             }
@@ -487,9 +492,12 @@ impl GitHubView {
     }
 
     /// Reloads repositories and active tab items immediately when connected.
-    pub fn reload(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.connected {
             return;
+        }
+        if self.is_active && self.watch_subscription.is_none() {
+            self.start_watch_stream(window, cx);
         }
         self.fetch_repos(cx);
         if self.active_tab != GitHubTab::Repositories {
@@ -604,7 +612,11 @@ impl GitHubView {
                             NotificationType::Warning
                         };
                         push_toast(window, kind, msg, cx);
-                        this.reload(window, cx);
+                        if this.is_active {
+                            this.reload(window, cx);
+                        } else {
+                            this.stale = true;
+                        }
                     }
                     Err(err) => {
                         push_toast(window, NotificationType::Error, err.to_string(), cx);
@@ -628,6 +640,7 @@ impl GitHubView {
         self.repos_task = None;
         self.sync_task = None;
         self.pending_reload_repos = false;
+        self.pending_reload_items = false;
     }
 
     fn start_watch_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -670,6 +683,7 @@ impl GitHubView {
                 if self.stream_had_connected {
                     self.live_reload_task = None;
                     self.pending_reload_repos = false;
+                    self.pending_reload_items = false;
                     self.reload(window, cx);
                 } else {
                     self.stream_had_connected = true;
@@ -694,16 +708,19 @@ impl GitHubView {
                 GitHubEventKind::ResyncRequired => {
                     self.live_reload_task = None;
                     self.pending_reload_repos = false;
+                    self.pending_reload_items = false;
                     self.reload(window, cx);
                 }
                 GitHubEventKind::RepoUpdated | GitHubEventKind::Reconciled => {
                     self.pending_reload_repos = true;
+                    self.pending_reload_items = true;
                     self.schedule_live_reload(cx);
                 }
                 GitHubEventKind::ItemUpdated
                 | GitHubEventKind::CommentUpdated
                 | GitHubEventKind::CommentDeleted
                 | GitHubEventKind::ChecksUpdated => {
+                    self.pending_reload_items = true;
                     self.schedule_live_reload(cx);
                 }
             },
@@ -721,6 +738,11 @@ impl GitHubView {
             self.sync_list_rows();
             cx.notify();
         }
+        self.pending_reload_repos = true;
+        if self.items_truncated {
+            self.pending_reload_items = true;
+        }
+        self.schedule_live_reload(cx);
     }
 
     fn schedule_live_reload(&mut self, cx: &mut Context<Self>) {
@@ -736,10 +758,11 @@ impl GitHubView {
                 }
                 this.live_reload_task = None;
                 let reload_repos = std::mem::take(&mut this.pending_reload_repos);
+                let reload_items = std::mem::take(&mut this.pending_reload_items);
                 if reload_repos || this.active_tab == GitHubTab::Repositories {
                     this.fetch_repos(cx);
                 }
-                if this.active_tab != GitHubTab::Repositories {
+                if reload_items && this.active_tab != GitHubTab::Repositories {
                     this.fetch_items(false, cx);
                 }
             });
@@ -841,7 +864,7 @@ impl GitHubView {
                     Ok(page) => {
                         this.items_truncated = !page.next_cursor.is_empty();
                         this.items = page.items;
-                        this.stale = false;
+                        this.stale = !(this.is_active && this.watch_subscription.is_some());
                         this.error = None;
                         this.rebuild_visible_rows();
                         let changed = this.sync_list_rows_with_scroll(force_top);
@@ -881,7 +904,7 @@ impl GitHubView {
         self.query_debounce_task = Some(cx.spawn(async move |view, cx| {
             cx.background_executor().timer(QUERY_DEBOUNCE).await;
             let _ = view.update(cx, |this, cx| {
-                if this.connection_generation != conn_gen {
+                if this.connection_generation != conn_gen || !this.is_active {
                     return;
                 }
                 this.query_debounce_task = None;
@@ -1159,7 +1182,17 @@ impl GitHubView {
         if let Some(prefix) = self.list_sync.prefix_rows.get(ix).copied() {
             return match prefix {
                 GitHubListRow::Error => match &self.error {
-                    Some(err) => error_panel("github-view-error", err.clone(), palette, None),
+                    Some(err) => {
+                        let view = view.clone();
+                        error_panel(
+                            "github-view-error",
+                            err.clone(),
+                            palette,
+                            Some(Box::new(move |window, cx| {
+                                view.update(cx, |this, cx| this.reload(window, cx));
+                            })),
+                        )
+                    }
                     None => div().into_any_element(),
                 },
             };
@@ -1792,11 +1825,11 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
+    use gpui::{Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext};
     use gpui_component::Root;
 
     use super::*;
-    use crate::api::{ConnectionConfig, GrpcClient};
+    use crate::api::{ApiError, ConnectionConfig, GrpcClient};
     use crate::pb;
     use crate::state::{WorkspaceStore, WorkspaceStoreGlobal};
     use crate::test_support::{
@@ -2176,5 +2209,143 @@ mod tests {
             before_repos,
             "switching to Repositories must cancel pending item search debounce"
         );
+    }
+
+    #[gpui::test]
+    fn github_view_retry_after_stream_failure_restarts_watch(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let item_id = "rustatian/krakozhia#pr:501";
+        let server = MockGrpcServer::start_with(MockServerConfig {
+            github_repos: vec![sample_repo()],
+            github_items: vec![sample_pr(
+                item_id,
+                501,
+                "open",
+                "Initial inbox PR",
+                "pending",
+            )],
+            ..Default::default()
+        });
+        let (view, visual_cx) = open_github_view(cx, &server.grpc_url);
+
+        pump_until(
+            visual_cx,
+            "initial inbox item loaded and watch stream active",
+            || {
+                visual_cx.read_entity(&view, |this, _| {
+                    !this.items().is_empty() && this.watch_subscription.is_some()
+                }) && server.active_github_subscribers_for_item("") == 1
+            },
+        );
+
+        visual_cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.handle_watch_event(
+                    StreamEvent::Failed(ApiError::Transport("stream reset".to_string())),
+                    window,
+                    cx,
+                );
+                assert!(this.watch_subscription.is_none());
+                assert!(this.error.is_some());
+            });
+        });
+        pump_until(visual_cx, "failed watch stream dropped on server", || {
+            server.active_github_subscribers_for_item("") == 0
+        });
+        draw_frames(visual_cx, 2);
+
+        let retry = visual_cx
+            .debug_bounds("github-view-error-retry")
+            .expect("retry button bounds");
+        visual_cx.simulate_click(retry.center(), Modifiers::none());
+        pump_until(
+            visual_cx,
+            "watch stream restarted after retry click",
+            || {
+                visual_cx.read_entity(&view, |this, _| {
+                    this.watch_subscription.is_some() && this.error.is_none()
+                }) && server.active_github_subscribers_for_item("") == 1
+            },
+        );
+
+        server.set_github_items(vec![sample_pr(
+            item_id,
+            501,
+            "open",
+            "Updated after retry",
+            "success",
+        )]);
+        server.push_github_event(pb::GitHubEvent {
+            seq: 2,
+            kind: pb::GitHubEventKind::ItemUpdated as i32,
+            repo_full_name: "rustatian/krakozhia".to_string(),
+            item_id: item_id.to_string(),
+            ..Default::default()
+        });
+        pump_until(visual_cx, "restarted stream armed live reload", || {
+            visual_cx.read_entity(&view, |this, _| this.live_reload_task.is_some())
+        });
+        visual_cx
+            .executor()
+            .advance_clock(Duration::from_millis(150));
+        pump_until(visual_cx, "restarted stream applied live delta", || {
+            visual_cx.read_entity(&view, |this, _| {
+                this.items()
+                    .iter()
+                    .any(|it| it.id == item_id && it.title == "Updated after retry")
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn github_view_inactive_cancels_query_debounce_and_preserves_stale(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let server = MockGrpcServer::start_with(MockServerConfig {
+            github_repos: vec![sample_repo()],
+            github_items: vec![sample_pr(
+                "rustatian/krakozhia#pr:502",
+                502,
+                "open",
+                "Visible PR",
+                "success",
+            )],
+            ..Default::default()
+        });
+        let (view, visual_cx) = open_github_view(cx, &server.grpc_url);
+
+        pump_until(visual_cx, "initial PR loaded with active watch", || {
+            visual_cx.read_entity(&view, |this, _| {
+                !this.items().is_empty() && this.watch_subscription.is_some() && !this.stale
+            })
+        });
+
+        let before_search = server.recorded_github_item_requests().len();
+        visual_cx.update(|window, cx| {
+            view.read(cx).query_input.focus_handle(cx).focus(window, cx);
+        });
+        visual_cx.simulate_input("hidden");
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                assert!(this.query_debounce_task.is_some());
+                this.set_active(false, window, cx);
+                assert!(this.query_debounce_task.is_none());
+                assert!(this.watch_subscription.is_none());
+                assert!(this.stale);
+            });
+        });
+        visual_cx
+            .executor()
+            .advance_clock(Duration::from_millis(180));
+        visual_cx.run_until_parked();
+
+        assert_eq!(
+            server.recorded_github_item_requests().len(),
+            before_search,
+            "deactivating GitHubView must cancel pending query debounce"
+        );
+        visual_cx.read_entity(&view, |this, _| {
+            assert!(this.stale);
+        });
     }
 }

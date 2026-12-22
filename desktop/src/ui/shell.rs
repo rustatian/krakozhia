@@ -1471,6 +1471,9 @@ impl AppShell {
                                                 .read_with(cx, |s, _| {
                                                     s.connection_generation == generation
                                                         && s.has_configured_client()
+                                                        && s.github_item_detail
+                                                            .as_ref()
+                                                            .is_some_and(|v| v == &detail)
                                                 })
                                                 .unwrap_or(false);
                                             if !still_active {
@@ -2468,7 +2471,7 @@ mod tests {
             );
         });
 
-        // Reopen, search a GitHub hit, and assert real 'enter' triggers OpenExternalUrl once.
+        // Reopen, search a GitHub hit, and assert real 'enter' navigates in-app.
         visual_cx.simulate_keystrokes("cmd-k");
         draw_frames(visual_cx, 2);
         visual_cx.simulate_keystrokes("cmd-a");
@@ -2478,16 +2481,28 @@ mod tests {
             .advance_clock(Duration::from_millis(180));
         pump_until(visual_cx, "github hit loaded", || {
             visual_cx.read_entity(&search, |s, _| {
-                s.result.hits.iter().any(|h| h.id == "gh-115")
+                s.result
+                    .hits
+                    .iter()
+                    .any(|h| h.id == "rustatian/krakozhia#pr:115")
             })
         });
         external_url_events.store(0, Ordering::SeqCst);
         visual_cx.simulate_keystrokes("enter");
         draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert!(!this.is_search_open());
+            assert_eq!(
+                this.route(),
+                &AppRoute::GitHubItem {
+                    id: "rustatian/krakozhia#pr:115".to_string(),
+                }
+            );
+        });
         assert_eq!(
             external_url_events.load(Ordering::SeqCst),
-            1,
-            "Enter inside CommandSearch > Input must confirm exactly once"
+            0,
+            "Enter on a GitHub hit must navigate in-app instead of opening an external URL"
         );
 
         // Cancel a pending debounced query with Escape, then reopen to re-run it immediately.

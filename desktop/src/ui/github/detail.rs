@@ -631,18 +631,20 @@ impl GitHubItemDetailView {
     }
 
     fn matches_repo(&self, repo_full_name: &str) -> bool {
-        if repo_full_name.trim().is_empty() {
+        let target = repo_full_name.trim();
+        if target.is_empty() {
             return false;
         }
-        self.detail
-            .as_ref()
-            .is_some_and(|d| d.item.repo_full_name.eq_ignore_ascii_case(repo_full_name))
+        self.item_id
+            .split_once('#')
+            .is_some_and(|(repo, _)| repo.eq_ignore_ascii_case(target))
     }
 
     fn mark_deleted(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.load_task = None;
         self.live_reload_task = None;
+        self.detail = None;
         self.loading = false;
         self.error = None;
         self.deleted = true;
@@ -686,7 +688,11 @@ impl GitHubItemDetailView {
                     self.reload_internal(false, cx);
                 }
                 GitHubEventKind::Reconciled => {
-                    if ev.item_id.is_empty() || ev.item_id == self.item_id {
+                    if ev.item_id == self.item_id
+                        || (ev.item_id.is_empty()
+                            && (ev.repo_full_name.is_empty()
+                                || self.matches_repo(&ev.repo_full_name)))
+                    {
                         self.schedule_live_reload(cx);
                     }
                 }
@@ -1189,14 +1195,16 @@ impl GitHubItemDetailView {
                                     .flex_wrap()
                                     .items_center()
                                     .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(Metrics::TYPE_META))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.fg)
-                                            .child(format!("@{}", comment.author_login)),
-                                    )
+                                    .when(!comment.author_login.trim().is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(Metrics::TYPE_META))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.fg)
+                                                .child(format!("@{}", comment.author_login)),
+                                        )
+                                    })
                                     .when(!comment.author_association.trim().is_empty(), |el| {
                                         el.child(neutral_badge(
                                             comment.author_association.to_ascii_lowercase(),
@@ -1379,14 +1387,16 @@ impl GitHubItemDetailView {
                                     .flex_wrap()
                                     .items_center()
                                     .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(Metrics::TYPE_META))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.fg)
-                                            .child(format!("@{}", comment.author_login)),
-                                    )
+                                    .when(!comment.author_login.trim().is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(Metrics::TYPE_META))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(palette.fg)
+                                                .child(format!("@{}", comment.author_login)),
+                                        )
+                                    })
                                     .when(idx > 0, |el| el.child(neutral_badge("reply", palette)))
                                     .when(comment.github_created_at.is_some(), |el| {
                                         el.child(
@@ -1545,8 +1555,7 @@ fn render_diff_hunk(thread_key: &str, diff_hunk: &str, palette: ThemePalette) ->
     let dbg_hunk = thread_key.to_string();
     let dbg_scroll = thread_key.to_string();
     let mut lines_col = v_flex()
-        .w_full()
-        .min_w_0()
+        .min_w_full()
         .debug_selector(move || format!("github-thread-hunk-{dbg_hunk}"));
     for line in diff_hunk.lines() {
         let colors = if line.starts_with("@@") {

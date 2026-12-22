@@ -391,7 +391,7 @@ impl KnowledgeService for MockKnowledgeService {
         let hits = if req.query.contains("github") {
             vec![build_hit(
                 "github",
-                "gh-115",
+                "rustatian/krakozhia#pr:115",
                 "",
                 "rustatian/krakozhia",
                 &format!("{tag}PR 115"),
