@@ -16,7 +16,7 @@ pub use error::ApiError;
 pub use github::{
     GitHubCheckRunRecord, GitHubCommentRecord, GitHubEventKind, GitHubEventRecord,
     GitHubEventSubscription, GitHubItemDetailData, GitHubItemsPage, GitHubListFilter,
-    GitHubWatchFilter, SyncGitHubResult,
+    GitHubWatchFilter,
 };
 pub use knowledge::{
     ApplyLearningMergeParams, ApplyLearningMergeResult, BenchmarkItem, DocumentFetchResult,

@@ -9,7 +9,6 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, list, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::notification::NotificationType;
 use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -28,7 +27,6 @@ use crate::ui::kit::{
     segmented_control, select_menu, status_pill, surface_card, tone_badge,
 };
 use crate::ui::knowledge::{VirtualizedListSync, VirtualizedListSyncRequest};
-use crate::ui::push_toast;
 use crate::ui::review::badges::now_unix_secs;
 use crate::ui::review::valid_http_url;
 
@@ -277,7 +275,6 @@ pub struct GitHubView {
     list_state: ListState,
     list_sync: VirtualizedListSync<GitHubListRow>,
     loading: bool,
-    syncing: bool,
     error: Option<String>,
     connected: bool,
     is_active: bool,
@@ -297,7 +294,6 @@ pub struct GitHubView {
     live_reload_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     repos_task: Option<Task<()>>,
-    sync_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -344,7 +340,6 @@ impl GitHubView {
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
             list_sync: VirtualizedListSync::new(px(ROW_HEIGHT_HINT_PX)),
             loading: false,
-            syncing: false,
             error: None,
             connected: false,
             is_active: false,
@@ -364,7 +359,6 @@ impl GitHubView {
             live_reload_task: None,
             load_task: None,
             repos_task: None,
-            sync_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -388,7 +382,6 @@ impl GitHubView {
         if !connected {
             self.stop_live_and_tasks();
             self.loading = false;
-            self.syncing = false;
             cx.notify();
             return;
         }
@@ -423,7 +416,6 @@ impl GitHubView {
         self.repos.clear();
         self.visible_rows.clear();
         self.loading = false;
-        self.syncing = false;
         self.error = None;
         self.stale = connected && !self.is_active;
         self.pending_reload_repos = false;
@@ -453,7 +445,6 @@ impl GitHubView {
     pub fn disconnect_for_connection(&mut self, cx: &mut Context<Self>) {
         self.stop_live_and_tasks();
         self.loading = false;
-        self.syncing = false;
         self.connected = false;
         self.pending_scroll_to_top = false;
         cx.notify();
@@ -576,58 +567,6 @@ impl GitHubView {
         self.reload_active_from_top(true, cx);
     }
 
-    /// Triggers manual repository synchronization via `KnowledgeService.SyncGitHub`.
-    pub fn sync_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.connected || self.syncing {
-            return;
-        }
-        self.syncing = true;
-        let conn_gen = self.connection_generation;
-        let call = cx.read_global::<GrpcClient, _>(|client, _| client.sync_github());
-        self.sync_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                if this.connection_generation != conn_gen {
-                    return;
-                }
-                this.syncing = false;
-                this.sync_task = None;
-                match outcome {
-                    Ok(res) => {
-                        let msg = if res.errors.is_empty() {
-                            format!(
-                                "Synced {} repos ({} updated)",
-                                res.repos_scanned, res.items_changed
-                            )
-                        } else {
-                            format!(
-                                "Synced {} repos with {} errors",
-                                res.repos_scanned,
-                                res.errors.len()
-                            )
-                        };
-                        let kind = if res.errors.is_empty() {
-                            NotificationType::Success
-                        } else {
-                            NotificationType::Warning
-                        };
-                        push_toast(window, kind, msg, cx);
-                        if this.is_active {
-                            this.reload(window, cx);
-                        } else {
-                            this.stale = true;
-                        }
-                    }
-                    Err(err) => {
-                        push_toast(window, NotificationType::Error, err.to_string(), cx);
-                    }
-                }
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
     fn stop_live_and_tasks(&mut self) {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.repos_generation = self.repos_generation.wrapping_add(1);
@@ -638,7 +577,6 @@ impl GitHubView {
         self.live_reload_task = None;
         self.load_task = None;
         self.repos_task = None;
-        self.sync_task = None;
         self.pending_reload_repos = false;
         self.pending_reload_items = false;
     }
@@ -1623,33 +1561,10 @@ impl Render for GitHubView {
             || self.state_filter != GitHubItemStateFilter::Open
             || !self.query.is_empty();
 
-        let view_sync = cx.entity();
         let right_actions = h_flex()
             .items_center()
             .gap(px(8.))
             .child(render_webhook_pill(self.last_webhook_health, now, palette))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: "github-sync-now".into(),
-                    label: Some(
-                        if self.syncing {
-                            "Syncing..."
-                        } else {
-                            "Sync now"
-                        }
-                        .into(),
-                    ),
-                    icon: Some(IconName::RefreshCw),
-                    variant: ActionVariant::Primary,
-                    size: ActionSize::Standard,
-                    disabled: !self.connected || self.syncing,
-                    tooltip: None,
-                    palette,
-                },
-                move |window, cx| {
-                    view_sync.update(cx, |this, cx| this.sync_now(window, cx));
-                },
-            ))
             .into_any_element();
 
         let subtitle = match self.active_tab {
