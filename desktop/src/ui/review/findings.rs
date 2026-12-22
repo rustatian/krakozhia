@@ -1,15 +1,18 @@
+use std::collections::{BTreeMap, HashSet};
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
-    CodeReference, ReviewDetail, ReviewFinding, can_interact_with_fix_queue, is_actionable_finding,
-    is_terminal_audit_status, relative_time_label,
+    CodeReference, ReviewAuditRun, ReviewDetail, ReviewFinding, can_interact_with_fix_queue,
+    is_actionable_finding, is_terminal_audit_status, relative_time_label,
 };
 use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
@@ -22,10 +25,123 @@ use crate::ui::kit::{
 
 use super::badges::{
     finding_category_label, finding_severity_style, finding_stance_style, finding_triage_style,
-    now_unix_secs,
+    now_unix_secs, short_node_badge_label,
 };
 use super::changes::comment_side_to_diff;
 use super::detail::ReviewDetailView;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProducingNodePill {
+    node_key: String,
+    active_count: usize,
+}
+
+fn collect_producing_nodes(
+    runs: &[ReviewAuditRun],
+    findings: &[ReviewFinding],
+) -> Vec<ProducingNodePill> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+
+    for finding in findings {
+        let actionable = is_actionable_finding(finding);
+        let mut per_finding: HashSet<&str> = HashSet::new();
+        let primary = finding.effective_node_key();
+        if !primary.is_empty() {
+            per_finding.insert(primary);
+        }
+        for node in &finding.found_by_nodes {
+            let trimmed = node.trim();
+            if !trimmed.is_empty() {
+                per_finding.insert(trimmed);
+            }
+        }
+        for key in per_finding {
+            let count = counts.entry(key).or_insert(0);
+            if actionable {
+                *count += 1;
+            }
+        }
+    }
+
+    let mut pills = Vec::with_capacity(counts.len());
+    for run in runs {
+        let key = run.effective_node_key();
+        if let Some((node_key, active_count)) = counts.remove_entry(key) {
+            pills.push(ProducingNodePill {
+                node_key: node_key.to_string(),
+                active_count,
+            });
+        }
+    }
+    for (node_key, active_count) in counts {
+        pills.push(ProducingNodePill {
+            node_key: node_key.to_string(),
+            active_count,
+        });
+    }
+    pills
+}
+
+fn unique_agreement_nodes(found_by_nodes: &[String]) -> Vec<&str> {
+    let mut nodes: Vec<&str> = found_by_nodes
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    nodes.sort_by(|a, b| {
+        let a_codex = a.starts_with("codex");
+        let b_codex = b.starts_with("codex");
+        b_codex.cmp(&a_codex).then_with(|| a.cmp(b))
+    });
+    nodes.dedup();
+    nodes
+}
+
+fn format_agreement_nodes(nodes: &[&str]) -> String {
+    nodes
+        .iter()
+        .copied()
+        .map(short_node_badge_label)
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+fn render_filter_pill(
+    id: SharedString,
+    label: String,
+    selected: bool,
+    palette: ThemePalette,
+    on_click: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let (bg, border, fg) = if selected {
+        (palette.ai_bg, palette.ai_border, palette.ai)
+    } else {
+        (palette.surface_2, palette.border, palette.fg_muted)
+    };
+    let selector_id = id.to_string();
+    div()
+        .id(id)
+        .debug_selector(move || selector_id)
+        .flex_shrink_0()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(Metrics::RADIUS_SM))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(Metrics::TYPE_META))
+        .font_weight(if selected {
+            gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
+        })
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(move |s| s.border_color(palette.border_strong).text_color(palette.fg))
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(label)
+        .into_any_element()
+}
 
 #[derive(Clone, Copy)]
 struct FindingCardContext<'a> {
@@ -87,9 +203,11 @@ impl ReviewDetailView {
 
         let mut active: Vec<&ReviewFinding> = Vec::new();
         let mut hidden: Vec<&ReviewFinding> = Vec::new();
+        let mut total_active = 0usize;
         let mut confirmed_count = 0usize;
         let mut approved_count = 0usize;
         let mut eligible_count = 0usize;
+        let active_filter = self.findings_node_filter.as_deref();
 
         for finding in &audit_detail.findings {
             if finding.duplicate_of_id.is_none() && finding.fixed_in_revision == 0 {
@@ -101,12 +219,21 @@ impl ReviewDetailView {
                     approved_count += 1;
                 }
             }
-            if is_actionable_finding(finding) {
+            let actionable = is_actionable_finding(finding);
+            if actionable {
+                total_active += 1;
+            }
+            if active_filter.is_some_and(|key| !finding.matches_node_filter(key)) {
+                continue;
+            }
+            if actionable {
                 active.push(finding);
             } else {
                 hidden.push(finding);
             }
         }
+
+        let producing_nodes = collect_producing_nodes(&audit_detail.runs, &audit_detail.findings);
 
         let fix_queue_active = can_interact_with_fix_queue(
             detail.review.status,
@@ -143,14 +270,107 @@ impl ReviewDetailView {
             );
         }
 
+        if !producing_nodes.is_empty() || active_filter.is_some() {
+            let view_all = view.clone();
+            let mut pills = h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(render_filter_pill(
+                    "findings-node-filter-all".into(),
+                    format!("All ({total_active})"),
+                    active_filter.is_none(),
+                    palette,
+                    move |_, cx| {
+                        view_all.update(cx, |this, cx| {
+                            this.set_findings_node_filter(None, cx);
+                        });
+                    },
+                ));
+
+            let mut filter_listed = false;
+            for pill in &producing_nodes {
+                let selected = active_filter == Some(pill.node_key.as_str());
+                if selected {
+                    filter_listed = true;
+                }
+                let key_for_click = pill.node_key.clone();
+                let view_pill = view.clone();
+                pills = pills.child(render_filter_pill(
+                    SharedString::from(format!("findings-node-filter-{}", pill.node_key)),
+                    format!(
+                        "{} ({})",
+                        short_node_badge_label(&pill.node_key),
+                        pill.active_count
+                    ),
+                    selected,
+                    palette,
+                    move |_, cx| {
+                        view_pill.update(cx, |this, cx| {
+                            this.set_findings_node_filter(Some(key_for_click.clone()), cx);
+                        });
+                    },
+                ));
+            }
+            if let Some(filter_key) = active_filter
+                && !filter_listed
+            {
+                let key_for_click = filter_key.to_string();
+                let view_pill = view.clone();
+                pills = pills.child(render_filter_pill(
+                    SharedString::from(format!("findings-node-filter-{filter_key}")),
+                    format!("{} (0)", short_node_badge_label(filter_key)),
+                    true,
+                    palette,
+                    move |_, cx| {
+                        view_pill.update(cx, |this, cx| {
+                            this.set_findings_node_filter(Some(key_for_click.clone()), cx);
+                        });
+                    },
+                ));
+            }
+            list = list.child(pills);
+        }
+
         if active.is_empty() {
-            list = list.child(surface_card(palette).child(empty_state(
-                IconName::Check,
-                "No active findings",
-                "No active findings were reported in this audit.",
-                None,
-                palette,
-            )));
+            if let Some(filter_key) = active_filter {
+                let label = short_node_badge_label(filter_key);
+                let view_clear = view.clone();
+                let clear_btn = action_button(
+                    ActionButtonSpec {
+                        id: "findings-clear-node-filter".into(),
+                        label: Some("Show all findings".into()),
+                        icon: Some(IconName::X),
+                        variant: ActionVariant::Secondary,
+                        size: ActionSize::Row,
+                        disabled: false,
+                        tooltip: None,
+                        palette,
+                    },
+                    move |_, cx| {
+                        view_clear.update(cx, |this, cx| {
+                            this.set_findings_node_filter(None, cx);
+                        });
+                    },
+                );
+                list = list.child(surface_card(palette).child(empty_state(
+                    IconName::Check,
+                    format!("No findings for {label}"),
+                    "This node did not report any active findings.",
+                    Some(clear_btn),
+                    palette,
+                )));
+            } else {
+                list = list.child(surface_card(palette).child(empty_state(
+                    IconName::Check,
+                    "No active findings",
+                    "No active findings were reported in this audit.",
+                    None,
+                    palette,
+                )));
+            }
         } else {
             for finding in &active {
                 list = list.child(self.render_finding_card(finding, card_ctx, window, cx));
@@ -263,12 +483,18 @@ impl ReviewDetailView {
                             .child(tone_badge(format!("{approved_count} queued"), ok_tone))
                             .child(
                                 div()
+                                    .debug_selector(|| "fix-queue-summary".to_string())
                                     .text_size(px(Metrics::TYPE_DESC))
                                     .text_color(palette.fg_muted)
-                                    .child(format!(
-                                        "{confirmed_count} confirmed / {} actionable",
-                                        active.len()
-                                    )),
+                                    .child(if active_filter.is_some() {
+                                        format!(
+                                            "All nodes: {confirmed_count} confirmed / {total_active} actionable"
+                                        )
+                                    } else {
+                                        format!(
+                                            "{confirmed_count} confirmed / {total_active} actionable"
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -373,9 +599,49 @@ impl ReviewDetailView {
             && !is_terminal_audit_status(audit_status);
         let ask_open = self.ask_composers.get(&fid).is_some_and(|e| e.open);
         let ok_tone = palette.ok_tone();
+        let warn_tone = palette.warn_tone();
         let ai_tone = palette.ai_tone();
+        let agreeing_nodes = unique_agreement_nodes(&finding.found_by_nodes);
+        let attribution_badge = if agreeing_nodes.len() > 1 {
+            let label = format_agreement_nodes(&agreeing_nodes);
+            let tooltip_text = format!("Agreed by: {}", agreeing_nodes.join(", "));
+            Some(
+                tone_badge(label, ai_tone)
+                    .id(SharedString::from(format!("finding-agreement-{fid}")))
+                    .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                    .into_any_element(),
+            )
+        } else if !finding.effective_node_key().is_empty() {
+            Some(
+                tone_badge(
+                    short_node_badge_label(finding.effective_node_key()).to_string(),
+                    ai_tone,
+                )
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let anchor_badge = match finding.anchor_verified {
+            Some(true) => Some(
+                tone_badge("anchor verified", ok_tone)
+                    .id(SharedString::from(format!("finding-anchor-{fid}")))
+                    .into_any_element(),
+            ),
+            Some(false) => Some(
+                tone_badge("anchor unverified", warn_tone)
+                    .id(SharedString::from(format!("finding-anchor-{fid}")))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new("Raw line or snippet did not match the snapshot.")
+                            .build(window, cx)
+                    })
+                    .into_any_element(),
+            ),
+            None => None,
+        };
 
         let mut card = v_flex()
+            .debug_selector(move || format!("finding-card-{fid}"))
             .w_full()
             .min_w_0()
             .p(px(14.))
@@ -396,9 +662,8 @@ impl ReviewDetailView {
                             .gap(px(6.))
                             .child(tone_badge(sev.label, sev.into()))
                             .child(neutral_badge(category, palette))
-                            .when(!finding.reviewer.is_empty(), |el| {
-                                el.child(tone_badge(finding.reviewer.clone(), ai_tone))
-                            })
+                            .when_some(attribution_badge, |el, badge| el.child(badge))
+                            .when_some(anchor_badge, |el, badge| el.child(badge))
                             .child(tone_badge(triage.label, triage.into()))
                             .when_some(finding.duplicate_of_id, |el, dup| {
                                 el.child(neutral_badge(format!("duplicate of #{dup}"), palette))
@@ -1005,5 +1270,176 @@ pub(super) fn code_ref_can_jump(
     match source_revision {
         Some(rev) if rev > 0 && rev != detail.revision.revision => true,
         _ => detail.files_meta.iter().any(|f| f.path == file_path),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_agreement_label_orders_codex_first_and_dedups() {
+        struct Case {
+            name: &'static str,
+            input: Vec<&'static str>,
+            expected: &'static str,
+        }
+
+        let cases = [
+            Case {
+                name: "codex and specialist sort codex first",
+                input: vec!["agy:correctness-security", "codex:full"],
+                expected: "codex + correctness-security",
+            },
+            Case {
+                name: "multiple specialists sort alphabetically and deduplicate",
+                input: vec![
+                    "agy:tests-verification",
+                    " agy:correctness-security ",
+                    " agy:tests-verification ",
+                    "",
+                ],
+                expected: "correctness-security + tests-verification",
+            },
+            Case {
+                name: "empty and whitespace only yield empty string",
+                input: vec!["", "   "],
+                expected: "",
+            },
+            Case {
+                name: "single node stays unjoined",
+                input: vec!["agy:general"],
+                expected: "agy",
+            },
+        ];
+
+        for case in cases {
+            let nodes: Vec<String> = case.input.into_iter().map(str::to_string).collect();
+            let unique = unique_agreement_nodes(&nodes);
+            assert_eq!(
+                format_agreement_nodes(&unique),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn collect_producing_nodes_table() {
+        struct Case {
+            name: &'static str,
+            runs: Vec<ReviewAuditRun>,
+            findings: Vec<ReviewFinding>,
+            expected: Vec<ProducingNodePill>,
+        }
+
+        let runs = vec![
+            ReviewAuditRun {
+                node_key: "codex:full".to_string(),
+                reviewer: "codex".to_string(),
+                ..Default::default()
+            },
+            ReviewAuditRun {
+                node_key: "agy:infra-ops".to_string(),
+                reviewer: "agy".to_string(),
+                ..Default::default()
+            },
+            ReviewAuditRun {
+                node_key: "agy:correctness-security".to_string(),
+                reviewer: "agy".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let cases = [
+            Case {
+                name: "empty findings yield no pills",
+                runs: runs.clone(),
+                findings: Vec::new(),
+                expected: Vec::new(),
+            },
+            Case {
+                name: "orders by runs counts agreed active findings and keeps zero-active pill",
+                runs,
+                findings: vec![
+                    ReviewFinding {
+                        id: 1,
+                        reviewer: "codex".to_string(),
+                        node_key: "codex:full".to_string(),
+                        found_by_nodes: vec![
+                            "agy:correctness-security".to_string(),
+                            "codex:full".to_string(),
+                            " codex:full ".to_string(),
+                        ],
+                        triage_status: pb::FindingTriageStatus::Confirmed,
+                        ..Default::default()
+                    },
+                    ReviewFinding {
+                        id: 2,
+                        reviewer: "codex".to_string(),
+                        node_key: "codex:full".to_string(),
+                        duplicate_of_id: Some(1),
+                        triage_status: pb::FindingTriageStatus::Confirmed,
+                        ..Default::default()
+                    },
+                    ReviewFinding {
+                        id: 3,
+                        reviewer: "agy".to_string(),
+                        node_key: "agy:infra-ops".to_string(),
+                        triage_status: pb::FindingTriageStatus::Dismissed,
+                        ..Default::default()
+                    },
+                    ReviewFinding {
+                        id: 4,
+                        reviewer: "agy".to_string(),
+                        node_key: "agy:extra".to_string(),
+                        triage_status: pb::FindingTriageStatus::Pending,
+                        ..Default::default()
+                    },
+                ],
+                expected: vec![
+                    ProducingNodePill {
+                        node_key: "codex:full".to_string(),
+                        active_count: 1,
+                    },
+                    ProducingNodePill {
+                        node_key: "agy:infra-ops".to_string(),
+                        active_count: 0,
+                    },
+                    ProducingNodePill {
+                        node_key: "agy:correctness-security".to_string(),
+                        active_count: 1,
+                    },
+                    ProducingNodePill {
+                        node_key: "agy:extra".to_string(),
+                        active_count: 1,
+                    },
+                ],
+            },
+            Case {
+                name: "legacy empty node_key falls back to reviewer",
+                runs: Vec::new(),
+                findings: vec![ReviewFinding {
+                    id: 5,
+                    reviewer: "codex".to_string(),
+                    triage_status: pb::FindingTriageStatus::Pending,
+                    ..Default::default()
+                }],
+                expected: vec![ProducingNodePill {
+                    node_key: "codex".to_string(),
+                    active_count: 1,
+                }],
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                collect_producing_nodes(&case.runs, &case.findings),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
     }
 }

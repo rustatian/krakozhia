@@ -10,7 +10,6 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/eventbus"
-	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -573,93 +572,6 @@ func (s *Service) UpdateStatus(ctx context.Context, reviewID, status string, exp
 		activityDetail:  fmt.Sprintf("rev %d · %s", updated.CurrentRevision, updated.Status),
 	})
 	return updated, nil
-}
-
-// SyncBranchResult reports the outcome of syncing a review with its remote GitHub branch.
-type SyncBranchResult struct {
-	store.SyncReviewRevisionResult
-	CommitCount int
-	Message     string
-}
-
-// SyncBranch fetches the latest branch snapshot from GitHub, creates a synced revision if changed, and broadcasts SSE updates.
-func (s *Service) SyncBranch(ctx context.Context, reviewID string) (SyncBranchResult, error) {
-	if s.store == nil || s.branchSyncer == nil {
-		return SyncBranchResult{}, httpx.ServiceUnavailableError{Msg: "branch sync is not configured"}
-	}
-	state, err := s.store.GetReviewSyncState(ctx, reviewID)
-	if err != nil {
-		return SyncBranchResult{}, err
-	}
-	if state.Review.Status == store.ReviewStatusArchived {
-		return SyncBranchResult{}, fmt.Errorf("%w: review is archived, reopen it before syncing", store.ErrConflict)
-	}
-	repoFullName, err := s.store.ResolveReviewRepo(ctx, state.Review.Project, state.Review.RepoFullName)
-	if err != nil {
-		return SyncBranchResult{}, err
-	}
-	prevBaseSHA := state.BaseSHA
-	if strings.TrimSpace(state.Review.BaseRef) == "" {
-		prevBaseSHA = cmp.Or(state.BaseSHA, state.Review.BaseSHA)
-	}
-	snap, err := s.branchSyncer.FetchBranchSnapshot(ctx, &githubsync.BranchSnapshotRequest{
-		RepoFullName:       repoFullName,
-		Branch:             state.Review.Branch,
-		BaseRef:            state.Review.BaseRef,
-		BaseSHA:            prevBaseSHA,
-		PrevHeadSHA:        state.HeadSHA,
-		PrevSnapshotOrigin: state.SnapshotOrigin,
-		PrevFiles:          state.Files,
-	})
-	if err != nil {
-		return SyncBranchResult{}, err
-	}
-	if snap.UpToDate {
-		return SyncBranchResult{
-			ID:       reviewID,
-			Revision: state.Review.CurrentRevision,
-			HeadSHA:  snap.HeadSHA,
-			BaseSHA:  snap.BaseSHA,
-			Status:   state.Review.Status,
-			UpToDate: true,
-			Message:  fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(snap.HeadSHA)),
-		}, nil
-	}
-	res, err := s.store.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
-		ReviewID:      reviewID,
-		RepoFullName:  snap.RepoFullName,
-		BaseSHA:       snap.BaseSHA,
-		HeadSHA:       snap.HeadSHA,
-		StepSummaryMD: snap.StepSummaryMD,
-		SourceAgent:   "github-sync",
-		Files:         snap.Files,
-	})
-	if err != nil {
-		return SyncBranchResult{}, err
-	}
-	if res.Synced {
-		s.cancelActiveAuditsForReview(ctx, res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
-		s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
-			Event:    "revision.ready",
-			ReviewID: res.ID,
-			Revision: res.Revision,
-			Status:   res.Status,
-		}, state.Review.Project, reviewBusOpts{
-			affectsProjects: true,
-			activityAction:  "synced",
-			activityTitle:   state.Review.Title,
-			activityDetail:  fmt.Sprintf("rev %d ready (%s)", res.Revision, githubsync.ShortSHA(res.HeadSHA)),
-		})
-		return SyncBranchResult{
-			SyncReviewRevisionResult: res,
-			CommitCount:              snap.CommitCount,
-			Message:                  fmt.Sprintf("Synced Rev %d from branch %s (%s).", res.Revision, state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)),
-		}, nil
-	}
-	return SyncBranchResult{
-		SyncReviewRevisionResult: res,
-		Message:                  fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)),
-	}, nil
 }
 
 func (s *Service) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesRequest) (api.SaveReviewNotesResponse, error) {

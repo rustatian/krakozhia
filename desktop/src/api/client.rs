@@ -27,7 +27,6 @@ const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const EMBED_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const AI_MERGE_RPC_TIMEOUT: Duration = Duration::from_secs(95);
-pub(crate) const SYNC_BRANCH_RPC_TIMEOUT: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -94,7 +93,6 @@ pub struct ServerMeta {
     pub inference_enabled: bool,
     pub github_sync_enabled: bool,
     pub temporal_enabled: bool,
-    pub branch_sync_enabled: bool,
     pub database_status: String,
     pub inference_status: String,
     pub stats: Option<StoreSummary>,
@@ -110,7 +108,6 @@ impl From<GetMetaResponse> for ServerMeta {
             inference_enabled: resp.inference_enabled,
             github_sync_enabled: resp.github_sync_enabled,
             temporal_enabled: resp.temporal_enabled,
-            branch_sync_enabled: resp.branch_sync_enabled,
             database_status: resp.database_status,
             inference_status: resp.inference_status,
             stats,

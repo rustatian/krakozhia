@@ -1,7 +1,6 @@
 package store
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -313,38 +312,6 @@ type AddReviewRevisionInput struct {
 	Files          []ReviewFileInput `json:"files"`
 }
 
-// SyncReviewRevisionInput stores a synced branch snapshot directly as a ready revision.
-type SyncReviewRevisionInput struct {
-	ReviewID      string
-	RepoFullName  string
-	BaseSHA       string
-	HeadSHA       string
-	StepSummaryMD string
-	SourceAgent   string
-	Files         []ReviewFileInput
-}
-
-// SyncReviewRevisionResult describes the outcome of a server-side branch sync.
-type SyncReviewRevisionResult struct {
-	ID       string
-	Project  string
-	Revision int
-	HeadSHA  string
-	BaseSHA  string
-	Status   string
-	Synced   bool
-	UpToDate bool
-}
-
-// ReviewSyncState holds the review metadata and latest revision files needed to sync a branch.
-type ReviewSyncState struct {
-	Review         Review
-	BaseSHA        string
-	HeadSHA        string
-	SnapshotOrigin string
-	Files          []ReviewFile
-}
-
 // ReviewFileManifest summarizes one persisted file and its parsed diff hunks.
 type ReviewFileManifest struct {
 	ID            int64      `json:"id"`
@@ -609,13 +576,12 @@ func reviewFileUnchanged(a, b *reviewFileState) bool {
 	return a.BeforeContent == b.BeforeContent && a.AfterContent == b.AfterContent
 }
 
-func collectUnchangedReviewFiles(prevFiles []ReviewFile, files []ReviewFileInput) (carryViewed map[string]bool, unchangedPaths []string) {
+func collectUnchangedReviewFiles(prevFiles []ReviewFile, files []ReviewFileInput) map[string]bool {
 	prevByPath := make(map[string]*ReviewFile, len(prevFiles))
 	for i := range prevFiles {
 		prevByPath[prevFiles[i].Path] = &prevFiles[i]
 	}
-	carryViewed = make(map[string]bool, len(prevFiles))
-	unchangedPaths = make([]string, 0, len(files))
+	carryViewed := make(map[string]bool, len(prevFiles))
 	var prevState, nextState reviewFileState
 	for i := range files {
 		f := &files[i]
@@ -625,14 +591,11 @@ func collectUnchangedReviewFiles(prevFiles []ReviewFile, files []ReviewFileInput
 		}
 		setReviewFileState(&prevState, prev.OldPath, prev.ChangeType, prev.OmittedReason, prev.BeforeSHA, prev.AfterSHA, prev.BeforeContent, prev.AfterContent)
 		setReviewFileState(&nextState, f.OldPath, f.ChangeType, f.OmittedReason, f.BeforeSHA, f.AfterSHA, f.BeforeContent, f.AfterContent)
-		if reviewFileUnchanged(&prevState, &nextState) {
-			unchangedPaths = append(unchangedPaths, f.Path)
-			if prev.Viewed {
-				carryViewed[f.Path] = true
-			}
+		if reviewFileUnchanged(&prevState, &nextState) && prev.Viewed {
+			carryViewed[f.Path] = true
 		}
 	}
-	return carryViewed, unchangedPaths
+	return carryViewed
 }
 
 func normalizeSnapshotOrigin(raw string) (string, error) {
@@ -852,7 +815,7 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 	if err != nil {
 		return CreateReviewResult{}, err
 	}
-	carryViewed, _ := collectUnchangedReviewFiles(prevFiles, files)
+	carryViewed := collectUnchangedReviewFiles(prevFiles, files)
 
 	nextRev := currentRev + 1
 	baseSHA := strings.TrimSpace(in.BaseSHA)
@@ -889,49 +852,8 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 	}, nil
 }
 
-// GetReviewSyncState loads review metadata, latest head SHA, and latest files for branch sync.
-func (s *Store) GetReviewSyncState(ctx context.Context, reviewID string) (ReviewSyncState, error) {
-	id := strings.TrimSpace(reviewID)
-	if id == "" {
-		return ReviewSyncState{}, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
-	}
-	var out ReviewSyncState
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, COALESCE(design_doc_id, ''), status, current_revision, created_at, updated_at
-		FROM reviews
-		WHERE id = $1`, id).Scan(
-		&out.Review.ID, &out.Review.Project, &out.Review.RepoFullName, &out.Review.Title,
-		&out.Review.Branch, &out.Review.BaseRef, &out.Review.BaseSHA, &out.Review.DesignDocID, &out.Review.Status,
-		&out.Review.CurrentRevision, &out.Review.CreatedAt, &out.Review.UpdatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ReviewSyncState{}, ErrNotFound
-	}
-	if err != nil {
-		return ReviewSyncState{}, err
-	}
-	if out.Review.Status == ReviewStatusArchived {
-		return out, nil
-	}
-	err = s.pool.QueryRow(ctx, `
-		SELECT head_sha, base_sha, snapshot_origin
-		FROM review_revisions
-		WHERE review_id = $1 AND revision = $2`, id, out.Review.CurrentRevision).Scan(&out.HeadSHA, &out.BaseSHA, &out.SnapshotOrigin)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return ReviewSyncState{}, err
-	}
-	files, err := loadReviewFilesTx(ctx, s.pool, id, out.Review.CurrentRevision)
-	if err != nil {
-		return ReviewSyncState{}, err
-	}
-	out.Files = files
-	return out, nil
-}
-
-// ResolveReviewRepo returns the "owner/repo" GitHub repository for a review, falling back to project mappings.
-func (s *Store) ResolveReviewRepo(ctx context.Context, project, storedRepo string) (string, error) {
-	if clean := NormalizeRepoFullName(storedRepo); clean != "" {
-		return clean, nil
-	}
+// ResolveReviewRepo returns the "owner/repo" GitHub repository mapped for a project.
+func (s *Store) ResolveReviewRepo(ctx context.Context, project string) (string, error) {
 	resolvedProject, err := resolveProjectName(ctx, s.pool, project)
 	if err != nil {
 		return "", err
@@ -982,202 +904,6 @@ func (s *Store) ResolveReviewRepo(ctx context.Context, project, storedRepo strin
 		}
 		return "", fmt.Errorf("%w: multiple GitHub repositories mapped for project %q (%s); push a revision with krakozhia review push to bind the repository", ErrInvalidInput, resolvedProject, strings.Join(candidates, ", "))
 	}
-}
-
-// SyncReviewRevision records a remote branch snapshot directly as a ready revision.
-// It is idempotent when (headSHA, baseSHA) already match the latest revision, revokes prior approval,
-// and carries forward viewed flags, revision metadata, and WHY notes for unchanged files.
-func (s *Store) SyncReviewRevision(ctx context.Context, in *SyncReviewRevisionInput) (SyncReviewRevisionResult, error) {
-	if in == nil {
-		return SyncReviewRevisionResult{}, fmt.Errorf("%w: sync input is required", ErrInvalidInput)
-	}
-	reviewID := strings.TrimSpace(in.ReviewID)
-	if reviewID == "" {
-		return SyncReviewRevisionResult{}, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
-	}
-	headSHA := strings.TrimSpace(in.HeadSHA)
-	if headSHA == "" {
-		return SyncReviewRevisionResult{}, fmt.Errorf("%w: head_sha is required", ErrInvalidInput)
-	}
-	baseSHA := strings.TrimSpace(in.BaseSHA)
-	stepSummary := strings.TrimSpace(in.StepSummaryMD)
-	if stepSummary != "" {
-		if err := scanLabeledSecrets("step_summary_md", stepSummary); err != nil {
-			return SyncReviewRevisionResult{}, err
-		}
-	}
-	files, err := validateAndNormalizeReviewFiles(in.Files)
-	if err != nil {
-		return SyncReviewRevisionResult{}, err
-	}
-	if err := checkReviewFilesSecrets(files); err != nil {
-		return SyncReviewRevisionResult{}, err
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return SyncReviewRevisionResult{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	var project, currentBaseSHA, status string
-	var currentRev int
-	err = tx.QueryRow(ctx, `
-		SELECT project, base_sha, status, current_revision
-		FROM reviews
-		WHERE id = $1
-		FOR UPDATE`, reviewID).Scan(&project, &currentBaseSHA, &status, &currentRev)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return SyncReviewRevisionResult{}, ErrNotFound
-	}
-	if err != nil {
-		return SyncReviewRevisionResult{}, err
-	}
-	if status == ReviewStatusArchived {
-		return SyncReviewRevisionResult{}, fmt.Errorf("%w: review is archived, reopen it before syncing", ErrConflict)
-	}
-
-	var currentHeadSHA, currentRevBaseSHA, currentOrigin string
-	err = tx.QueryRow(ctx, `
-		SELECT head_sha, base_sha, snapshot_origin
-		FROM review_revisions
-		WHERE review_id = $1 AND revision = $2`, reviewID, currentRev).Scan(&currentHeadSHA, &currentRevBaseSHA, &currentOrigin)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return SyncReviewRevisionResult{}, err
-	}
-	if currentOrigin != SnapshotOriginWorkingTree && currentHeadSHA == headSHA && (baseSHA == "" || currentRevBaseSHA == baseSHA) {
-		return SyncReviewRevisionResult{
-			ID:       reviewID,
-			Project:  project,
-			Revision: currentRev,
-			HeadSHA:  currentHeadSHA,
-			BaseSHA:  cmp.Or(currentRevBaseSHA, currentBaseSHA),
-			Status:   status,
-			Synced:   false,
-			UpToDate: true,
-		}, nil
-	}
-
-	var metaRev, prevGuidanceFromRev int
-	var summaryMD, diagramMermaid string
-	var orderRaw, diagramRaw []byte
-	err = tx.QueryRow(ctx, `
-		SELECT revision, summary_md, reading_order, diagram_mermaid, diagram_json, guidance_from_revision
-		FROM review_revisions
-		WHERE review_id = $1
-		ORDER BY (status = $2) DESC, revision DESC
-		LIMIT 1`, reviewID, RevisionStatusReady).Scan(
-		&metaRev, &summaryMD, &orderRaw, &diagramMermaid, &diagramRaw, &prevGuidanceFromRev)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return SyncReviewRevisionResult{}, err
-	}
-
-	prevFiles, err := loadReviewFilesTx(ctx, tx, reviewID, currentRev)
-	if err != nil {
-		return SyncReviewRevisionResult{}, err
-	}
-	carryViewed, unchangedPaths := collectUnchangedReviewFiles(prevFiles, files)
-	nextPaths := make(map[string]struct{}, len(files))
-	for i := range files {
-		nextPaths[files[i].Path] = struct{}{}
-	}
-
-	var prevOrder []string
-	if len(orderRaw) > 0 {
-		_ = json.Unmarshal(orderRaw, &prevOrder)
-	}
-	filteredOrder := make([]string, 0, len(prevOrder))
-	for _, p := range prevOrder {
-		if _, ok := nextPaths[p]; ok {
-			filteredOrder = append(filteredOrder, p)
-		}
-	}
-	filteredOrderJSON, err := json.Marshal(filteredOrder)
-	if err != nil {
-		return SyncReviewRevisionResult{}, err
-	}
-	var diagramArg any
-	hasDiagram := len(diagramRaw) > 0 && string(diagramRaw) != "null"
-	if hasDiagram {
-		diagramArg = string(diagramRaw)
-	}
-	guidanceFromRev := 0
-	if summaryMD != "" || diagramMermaid != "" || hasDiagram {
-		guidanceFromRev = cmp.Or(prevGuidanceFromRev, metaRev)
-	}
-
-	nextRev := currentRev + 1
-	sourceAgent := cmp.Or(strings.TrimSpace(in.SourceAgent), "github-sync")
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO review_revisions (
-			review_id, revision, base_sha, head_sha, summary_md, step_summary_md,
-			tests_json, reading_order, diagram_mermaid, diagram_json, guidance_from_revision, status, source_agent
-		)
-		VALUES ($1, $2, $3, $4, $5, $6, '[]'::jsonb, $7, $8, $9::jsonb, $10, $11, $12)`,
-		reviewID, nextRev, baseSHA, headSHA, summaryMD, stepSummary,
-		filteredOrderJSON, diagramMermaid, diagramArg, guidanceFromRev, RevisionStatusReady, sourceAgent); err != nil {
-		return SyncReviewRevisionResult{}, err
-	}
-
-	for i := range files {
-		f := &files[i]
-		viewed := carryViewed[f.Path]
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO review_files (
-				review_id, revision, path, old_path, change_type, language,
-				added_lines, deleted_lines, before_content, after_content, before_sha, after_sha, unified_diff, omitted_reason, viewed
-			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
-			reviewID, nextRev, f.Path, f.OldPath, f.ChangeType, f.Language,
-			f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent, f.BeforeSHA, f.AfterSHA, f.UnifiedDiff, f.OmittedReason, viewed,
-		); err != nil {
-			return SyncReviewRevisionResult{}, err
-		}
-	}
-
-	if metaRev == currentRev && len(unchangedPaths) > 0 {
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO review_why_notes (
-				review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md, references_json
-			)
-			SELECT review_id, $2, file_path, side, start_line, end_line, order_index, category, body_md, references_json
-			FROM review_why_notes
-			WHERE review_id = $1 AND revision = $3 AND file_path = ANY($4)
-			ORDER BY order_index ASC, id ASC`,
-			reviewID, nextRev, currentRev, unchangedPaths); err != nil {
-			return SyncReviewRevisionResult{}, err
-		}
-	}
-
-	repoFullName := NormalizeRepoFullName(in.RepoFullName)
-	var finalStatus, finalBaseSHA string
-	err = tx.QueryRow(ctx, `
-		UPDATE reviews
-		SET current_revision = $2,
-		    base_sha = CASE WHEN $3 <> '' THEN $3 ELSE base_sha END,
-		    repo_full_name = CASE WHEN repo_full_name = '' AND $4 <> '' THEN $4 ELSE repo_full_name END,
-		    status = CASE WHEN status IN ('draft', 'approved', 'changes_requested') THEN 'open' ELSE status END,
-		    updated_at = NOW()
-		WHERE id = $1
-		RETURNING status, base_sha`,
-		reviewID, nextRev, baseSHA, repoFullName).Scan(&finalStatus, &finalBaseSHA)
-	if err != nil {
-		return SyncReviewRevisionResult{}, err
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return SyncReviewRevisionResult{}, err
-	}
-	return SyncReviewRevisionResult{
-		ID:       reviewID,
-		Project:  project,
-		Revision: nextRev,
-		HeadSHA:  headSHA,
-		BaseSHA:  finalBaseSHA,
-		Status:   finalStatus,
-		Synced:   true,
-		UpToDate: false,
-	}, nil
 }
 
 // SaveReviewNotes validates WHY annotations, promotes the revision to ready, and computes hunk coverage.

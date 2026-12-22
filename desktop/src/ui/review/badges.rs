@@ -222,6 +222,48 @@ pub fn audit_run_status_style(status: pb::AuditRunStatus, palette: ThemePalette)
     }
 }
 
+/// Shortens Review Graph node keys for compact badges (`codex:full` -> `codex`, `agy:<lens>` -> `<lens>`).
+pub(super) fn short_node_badge_label(node_key: &str) -> &str {
+    let key = node_key.trim();
+    match key {
+        "codex:full" => "codex",
+        "agy:general" => "agy",
+        _ => key.strip_prefix("agy:").unwrap_or(key),
+    }
+}
+
+/// Formats elapsed run duration from Unix seconds without producing negative values or overflow.
+pub(super) fn format_elapsed_duration(
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+    status: pb::AuditRunStatus,
+    now: i64,
+) -> Option<String> {
+    let start = started_at?;
+    let end = if status == pb::AuditRunStatus::Running {
+        now
+    } else if let Some(fin) = finished_at {
+        fin
+    } else {
+        start
+    };
+    let secs = end.saturating_sub(start).max(0);
+    if secs == 0 {
+        return Some(if status == pb::AuditRunStatus::Running {
+            "0s".to_string()
+        } else {
+            "<1s".to_string()
+        });
+    }
+    if secs < 60 {
+        return Some(format!("{secs}s"));
+    }
+    if secs < 3600 {
+        return Some(format!("{}m {:02}s", secs / 60, secs % 60));
+    }
+    Some(format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60))
+}
+
 /// Returns badge label and OpenCode colors for a `FindingSeverity`.
 pub fn finding_severity_style(severity: pb::FindingSeverity, palette: ThemePalette) -> BadgeColors {
     match severity {
@@ -677,6 +719,186 @@ mod tests {
             assert_eq!(tone.bg, badge.bg);
             assert_eq!(tone.border, badge.border);
             assert_eq!(tone.fg, badge.fg);
+        }
+    }
+
+    #[test]
+    fn short_node_badge_label_table() {
+        struct Case {
+            name: &'static str,
+            input: &'static str,
+            expected: &'static str,
+        }
+
+        let cases = [
+            Case {
+                name: "codex full shortened",
+                input: "codex:full",
+                expected: "codex",
+            },
+            Case {
+                name: "agy general shortened",
+                input: "agy:general",
+                expected: "agy",
+            },
+            Case {
+                name: "specialist prefix stripped",
+                input: " agy:correctness-security ",
+                expected: "correctness-security",
+            },
+            Case {
+                name: "bare agy prefix yields empty",
+                input: "agy:",
+                expected: "",
+            },
+            Case {
+                name: "whitespace yields empty",
+                input: "   ",
+                expected: "",
+            },
+            Case {
+                name: "non-prefixed key kept",
+                input: "planner",
+                expected: "planner",
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                short_node_badge_label(case.input),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn format_elapsed_duration_boundary_table() {
+        struct Case {
+            name: &'static str,
+            started_at: Option<i64>,
+            finished_at: Option<i64>,
+            status: pb::AuditRunStatus,
+            now: i64,
+            expected: Option<&'static str>,
+        }
+
+        let cases = [
+            Case {
+                name: "missing start returns none",
+                started_at: None,
+                finished_at: Some(100),
+                status: pb::AuditRunStatus::Completed,
+                now: 200,
+                expected: None,
+            },
+            Case {
+                name: "zero completed shows under one second",
+                started_at: Some(100),
+                finished_at: Some(100),
+                status: pb::AuditRunStatus::Completed,
+                now: 200,
+                expected: Some("<1s"),
+            },
+            Case {
+                name: "zero running shows 0s",
+                started_at: Some(100),
+                finished_at: None,
+                status: pb::AuditRunStatus::Running,
+                now: 100,
+                expected: Some("0s"),
+            },
+            Case {
+                name: "running ignores stale prior finished_at during resynthesis",
+                started_at: Some(100),
+                finished_at: Some(120),
+                status: pb::AuditRunStatus::Running,
+                now: 175,
+                expected: Some("1m 15s"),
+            },
+            Case {
+                name: "running with clock before start clamps to 0s",
+                started_at: Some(200),
+                finished_at: None,
+                status: pb::AuditRunStatus::Running,
+                now: 150,
+                expected: Some("0s"),
+            },
+            Case {
+                name: "non-running without finished_at uses start",
+                started_at: Some(100),
+                finished_at: None,
+                status: pb::AuditRunStatus::Failed,
+                now: 300,
+                expected: Some("<1s"),
+            },
+            Case {
+                name: "59s stays seconds",
+                started_at: Some(100),
+                finished_at: Some(159),
+                status: pb::AuditRunStatus::Completed,
+                now: 200,
+                expected: Some("59s"),
+            },
+            Case {
+                name: "60s rolls to minutes",
+                started_at: Some(100),
+                finished_at: Some(160),
+                status: pb::AuditRunStatus::Completed,
+                now: 200,
+                expected: Some("1m 00s"),
+            },
+            Case {
+                name: "3599s stays minutes",
+                started_at: Some(0),
+                finished_at: Some(3599),
+                status: pb::AuditRunStatus::Completed,
+                now: 4000,
+                expected: Some("59m 59s"),
+            },
+            Case {
+                name: "3600s rolls to hours",
+                started_at: Some(0),
+                finished_at: Some(3600),
+                status: pb::AuditRunStatus::Completed,
+                now: 4000,
+                expected: Some("1h 00m"),
+            },
+            Case {
+                name: "negative unix timestamps compute positive span",
+                started_at: Some(-100),
+                finished_at: Some(-55),
+                status: pb::AuditRunStatus::Completed,
+                now: 0,
+                expected: Some("45s"),
+            },
+            Case {
+                name: "i64 min start and positive end saturate without panic",
+                started_at: Some(i64::MIN),
+                finished_at: Some(1),
+                status: pb::AuditRunStatus::Completed,
+                now: 1,
+                expected: Some("2562047788015215h 30m"),
+            },
+            Case {
+                name: "i64 max start and min end clamp cleanly",
+                started_at: Some(i64::MAX),
+                finished_at: Some(i64::MIN),
+                status: pb::AuditRunStatus::Failed,
+                now: 0,
+                expected: Some("<1s"),
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                format_elapsed_duration(case.started_at, case.finished_at, case.status, case.now)
+                    .as_deref(),
+                case.expected,
+                "{}",
+                case.name
+            );
         }
     }
 }

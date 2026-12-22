@@ -398,13 +398,6 @@ func TestServiceUnavailableAndWatchValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "sync_branch_nil_syncer",
-			call: func() error {
-				_, err := svc.SyncBranch(ctx, "rev_1")
-				return err
-			},
-		},
-		{
 			name: "watch_nil_store",
 			call: func() error {
 				return svc.Watch(ctx, WatchOptions{ReviewID: "rev_1"}, nil, nil)

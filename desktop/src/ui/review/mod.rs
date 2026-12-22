@@ -4,6 +4,7 @@ pub mod detail;
 pub mod diagram;
 pub mod discussion;
 pub mod findings;
+pub mod graph;
 pub mod header;
 pub mod inbox;
 pub mod overview;

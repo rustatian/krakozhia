@@ -33,17 +33,16 @@ type InferenceClient interface {
 
 // Config configures a krakozhia Server.
 type Config struct {
-	Store              *store.Store
-	Inference          InferenceClient
-	GitHubSyncer       *githubsync.Syncer
-	ReviewBranchSyncer reviewsvc.BranchFetcher
-	AuditWorkflow      reviewsvc.AuditWorkflowClient
-	GlobalRules        *store.GlobalRuleCache
-	Token              string
-	Version            string
-	PublicURL          string
-	TutorialKeepalive  time.Duration
-	EventBus           *eventbus.Bus
+	Store             *store.Store
+	Inference         InferenceClient
+	GitHubSyncer      *githubsync.Syncer
+	AuditWorkflow     reviewsvc.AuditWorkflowClient
+	GlobalRules       *store.GlobalRuleCache
+	Token             string
+	Version           string
+	PublicURL         string
+	TutorialKeepalive time.Duration
+	EventBus          *eventbus.Bus
 }
 
 // Server coordinates krakozhia domain services, health/metrics endpoints, and the Streamable HTTP MCP server.
@@ -85,11 +84,10 @@ func New(cfg Config) *Server {
 		inf:      cfg.Inference,
 		ghSyncer: cfg.GitHubSyncer,
 		reviews: reviewsvc.New(reviewsvc.Config{
-			Store:        cfg.Store,
-			BranchSyncer: cfg.ReviewBranchSyncer,
-			AuditWF:      cfg.AuditWorkflow,
-			PublicURL:    publicURL,
-			EventBus:     bus,
+			Store:     cfg.Store,
+			AuditWF:   cfg.AuditWorkflow,
+			PublicURL: publicURL,
+			EventBus:  bus,
 		}),
 		tutorials: tutorialsvc.New(tutorialsvc.Config{
 			Store:     cfg.Store,

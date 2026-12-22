@@ -1683,6 +1683,7 @@ pub fn disclosure_button(
 pub struct SegmentOption {
     pub label: SharedString,
     pub count: Option<usize>,
+    pub indicator_color: Option<gpui::Hsla>,
 }
 
 impl SegmentOption {
@@ -1690,6 +1691,7 @@ impl SegmentOption {
         Self {
             label: label.into(),
             count: None,
+            indicator_color: None,
         }
     }
 
@@ -1702,6 +1704,12 @@ impl SegmentOption {
     /// Displays `count` beside the segment label only when greater than zero.
     pub fn with_nonzero_count(mut self, count: usize) -> Self {
         self.count = (count > 0).then_some(count);
+        self
+    }
+
+    /// Displays a `6px` status dot before the segment label when `active` is true.
+    pub fn with_indicator_if(mut self, active: bool, color: gpui::Hsla) -> Self {
+        self.indicator_color = active.then_some(color);
         self
     }
 
@@ -1741,6 +1749,7 @@ pub fn segmented_control(
         let selected = idx == selected_index;
         let handler = std::rc::Rc::clone(&on_select);
         let seg_id = SharedString::from(format!("{id_prefix}-{idx}"));
+        let indicator_color = opt.indicator_color;
         let text = opt.format_label();
         track = track.child(
             div()
@@ -1751,6 +1760,7 @@ pub fn segmented_control(
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap(px(5.))
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .text_size(px(Metrics::TYPE_DESC))
@@ -1775,6 +1785,16 @@ pub fn segmented_control(
                         .hover(move |s| s.text_color(palette.fg))
                 })
                 .on_click(move |_, window, cx| handler(idx, window, cx))
+                .when_some(indicator_color, |el, color| {
+                    el.child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(color)
+                            .flex_shrink_0(),
+                    )
+                })
                 .child(text),
         );
     }

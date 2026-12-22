@@ -23,11 +23,12 @@ const (
 	LensInfraOps                = "infra-ops"
 
 	ModelGeminiNeonHigh     = "gemini-4-neon-high"
-	ModelGeminiHeliumHigh   = "gemini-helium-high"
+	ModelGeminiHeliumXHigh  = "gemini-helium-xhigh"
 	ModelGeminiHeliumMedium = "gemini-helium-medium"
 	ModelCodexAstra         = "gpt-6.3-astra"
 
 	EffortUltra  = "ultra"
+	EffortXHigh  = "xhigh"
 	EffortHigh   = "high"
 	EffortMedium = "medium"
 
@@ -63,8 +64,8 @@ var specialistLensCatalog = []SpecialistLensSpec{
 		Lens:           LensCorrectnessSecurity,
 		NodeKey:        "agy:" + LensCorrectnessSecurity,
 		Label:          "Correctness & Security",
-		DefaultModel:   ModelGeminiHeliumHigh,
-		DefaultEffort:  EffortHigh,
+		DefaultModel:   ModelGeminiHeliumXHigh,
+		DefaultEffort:  EffortXHigh,
 		FocusRules:     "Focus strictly on logic bugs, concurrency races, state and data safety, authentication and secret handling, injection, unsafe/FFI soundness, and Kubernetes Pod Security Standards.",
 		DefaultTrigger: "Active on code or security-relevant infra diffs.",
 	},
@@ -72,8 +73,8 @@ var specialistLensCatalog = []SpecialistLensSpec{
 		Lens:           LensStandardsSimplification,
 		NodeKey:        "agy:" + LensStandardsSimplification,
 		Label:          "Standards & Simplification",
-		DefaultModel:   ModelGeminiHeliumMedium,
-		DefaultEffort:  EffortMedium,
+		DefaultModel:   ModelGeminiHeliumXHigh,
+		DefaultEffort:  EffortXHigh,
 		FocusRules:     "Focus strictly on Go/Rust/Swift idioms, dead code, unused helpers, unnecessary wrappers, overengineering, net-less-code simplification, and compliance with active krakozhia learnings.",
 		DefaultTrigger: "Active on non-trivial code diffs.",
 	},
@@ -81,8 +82,8 @@ var specialistLensCatalog = []SpecialistLensSpec{
 		Lens:           LensTestsVerification,
 		NodeKey:        "agy:" + LensTestsVerification,
 		Label:          "Tests & Verification",
-		DefaultModel:   ModelGeminiHeliumMedium,
-		DefaultEffort:  EffortMedium,
+		DefaultModel:   ModelGeminiHeliumXHigh,
+		DefaultEffort:  EffortXHigh,
 		FocusRules:     "Focus strictly on dead tests, trivial smoke tests, tautological or mock-only tests, missing edge cases, race/flaky/Windows traps, and accuracy of documented commands and claims.",
 		DefaultTrigger: "Active when test files or behavior-changing code changes.",
 	},
@@ -90,8 +91,8 @@ var specialistLensCatalog = []SpecialistLensSpec{
 		Lens:           LensPerformanceSystems,
 		NodeKey:        "agy:" + LensPerformanceSystems,
 		Label:          "Performance & Systems",
-		DefaultModel:   ModelGeminiHeliumHigh,
-		DefaultEffort:  EffortHigh,
+		DefaultModel:   ModelGeminiHeliumXHigh,
+		DefaultEffort:  EffortXHigh,
 		FocusRules:     "Focus strictly on C/Rust hot paths, CPU cache layout, locking and allocation overhead, unbounded loops or buffers, and SQL query plans or index usage.",
 		DefaultTrigger: "Conditional on C/Rust/SQL hot-path or store changes.",
 	},
@@ -99,8 +100,8 @@ var specialistLensCatalog = []SpecialistLensSpec{
 		Lens:           LensInfraOps,
 		NodeKey:        "agy:" + LensInfraOps,
 		Label:          "Infra & Ops",
-		DefaultModel:   ModelGeminiHeliumMedium,
-		DefaultEffort:  EffortMedium,
+		DefaultModel:   ModelGeminiHeliumXHigh,
+		DefaultEffort:  EffortXHigh,
 		FocusRules:     "Focus strictly on Kubernetes manifests, Helm charts, ArgoCD/GitOps config, Talos configs, GitHub Actions workflows, PromQL alerts, and Dockerfiles.",
 		DefaultTrigger: "Conditional on infra, CI, or Dockerfile changes.",
 	},
@@ -147,30 +148,6 @@ func NodeQueueReviewer(nodeKey string, fallback Reviewer) Reviewer {
 		return fallback
 	default:
 		return ReviewerAgy
-	}
-}
-
-// EffortForModel returns the canonical reasoning effort label for a known model ID.
-func EffortForModel(model string) string {
-	switch strings.ToLower(strings.TrimSpace(model)) {
-	case ModelCodexAstra:
-		return EffortUltra
-	case ModelGeminiNeonHigh, ModelGeminiHeliumHigh:
-		return EffortHigh
-	case ModelGeminiHeliumMedium:
-		return EffortMedium
-	default:
-		return ""
-	}
-}
-
-// AllowedSpecialistModel reports whether model is permitted for specialist lens nodes.
-func AllowedSpecialistModel(model string) bool {
-	switch strings.ToLower(strings.TrimSpace(model)) {
-	case ModelGeminiHeliumHigh, ModelGeminiHeliumMedium:
-		return true
-	default:
-		return false
 	}
 }
 
@@ -322,18 +299,14 @@ func ValidateAuditPlan(raw *AuditPlan, gate *AuditGateResult) (AuditPlan, error)
 			skipReasons[spec.Lens] = "capped at 4 active specialist lenses"
 			continue
 		}
-		model := strings.ToLower(strings.TrimSpace(item.Model))
-		if !AllowedSpecialistModel(model) {
-			model = spec.DefaultModel
-		}
 		bullets := cleanStringsLimit(item.FocusBullets, MaxFocusBulletsPerLens)
 		bundles := filterValidBundles(item.TargetBundles, validBundles)
 		skills := filterValidLensSkills(item.AssignedSkills, spec.Lens, skillLenses)
 		planned := PlannedLens{
 			Lens:            spec.Lens,
 			NodeKey:         spec.NodeKey,
-			Model:           model,
-			ReasoningEffort: EffortForModel(model),
+			Model:           spec.DefaultModel,
+			ReasoningEffort: spec.DefaultEffort,
 			FocusBullets:    bullets,
 			TargetBundles:   bundles,
 			AssignedSkills:  skills,
@@ -560,22 +533,21 @@ func AgyGeneralNodeSpec() NodeSpec {
 		NodeKey:         NodeKeyAgyGeneral,
 		Reviewer:        ReviewerAgy,
 		Label:           "Agy General",
-		Model:           ModelGeminiHeliumHigh,
-		ReasoningEffort: EffortHigh,
+		Model:           ModelGeminiHeliumXHigh,
+		ReasoningEffort: EffortXHigh,
 	}
 }
 
 // SpecialistNodeSpec converts one validated PlannedLens into an executable NodeSpec.
 func SpecialistNodeSpec(pl *PlannedLens) NodeSpec {
 	spec, _ := LookupSpecialistLens(pl.Lens)
-	model := cmp.Or(pl.Model, spec.DefaultModel, ModelGeminiHeliumMedium)
 	return NodeSpec{
-		NodeKey:         cmp.Or(pl.NodeKey, spec.NodeKey, "agy:"+pl.Lens),
+		NodeKey:         pl.NodeKey,
 		Reviewer:        ReviewerAgy,
 		Lens:            pl.Lens,
-		Label:           cmp.Or(spec.Label, pl.Lens),
-		Model:           model,
-		ReasoningEffort: cmp.Or(pl.ReasoningEffort, EffortForModel(model)),
+		Label:           spec.Label,
+		Model:           pl.Model,
+		ReasoningEffort: pl.ReasoningEffort,
 		FocusMD:         FormatFocusMD(pl.FocusBullets),
 		TargetBundles:   slices.Clone(pl.TargetBundles),
 		AssignedSkills:  slices.Clone(pl.AssignedSkills),

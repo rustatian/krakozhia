@@ -16,8 +16,8 @@ use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
-    GrpcClient, ReviewAuditDetail, ReviewAuditRunPrompt, ReviewDetail, can_interact_with_fix_queue,
-    is_actionable_finding, is_terminal_audit_status,
+    GrpcClient, ReviewAuditDetail, ReviewAuditRun, ReviewAuditRunPrompt, ReviewDetail,
+    can_interact_with_fix_queue, is_actionable_finding, is_terminal_audit_status,
 };
 use crate::pb;
 use crate::state::AppRoute;
@@ -61,6 +61,25 @@ pub(super) fn revision_workflow_url(
     })
 }
 
+fn header_strip_runs(runs: &[ReviewAuditRun]) -> Vec<&ReviewAuditRun> {
+    let active_or_failed: Vec<&ReviewAuditRun> = runs
+        .iter()
+        .filter(|run| {
+            matches!(
+                run.status,
+                pb::AuditRunStatus::Running | pb::AuditRunStatus::Failed
+            )
+        })
+        .collect();
+    if !active_or_failed.is_empty() {
+        return active_or_failed;
+    }
+    runs.iter()
+        .find(|run| run.status == pb::AuditRunStatus::Queued)
+        .into_iter()
+        .collect()
+}
+
 fn review_tab_has_primary_cta(
     active_tab: ReviewTab,
     inline_composer_visible: bool,
@@ -69,6 +88,7 @@ fn review_tab_has_primary_cta(
     match active_tab {
         ReviewTab::Changes => inline_composer_visible,
         ReviewTab::Findings => fix_queue_primary_active,
+        ReviewTab::Graph => false,
         ReviewTab::Overview => false,
         ReviewTab::Discussion => false,
     }
@@ -313,26 +333,6 @@ impl ReviewDetailView {
                     .when_some(compare_picker, |el, btn| el.child(btn))
                     .child(action_button(
                         ActionButtonSpec {
-                            id: "review-sync-branch".into(),
-                            label: Some("Sync branch".into()),
-                            icon: Some(IconName::RefreshCw),
-                            variant: ActionVariant::Secondary,
-                            size: ActionSize::Standard,
-                            disabled: self.busy || is_archived,
-                            tooltip: is_archived.then_some(
-                                "Reopen this archived review to sync the branch.".into(),
-                            ),
-                            palette,
-                        },
-                        {
-                            let view = view.clone();
-                            move |window, cx| {
-                                view.update(cx, |this, cx| this.sync_branch(window, cx));
-                            }
-                        },
-                    ))
-                    .child(action_button(
-                        ActionButtonSpec {
                             id: "review-learn-pr".into(),
                             label: Some("Learn PR".into()),
                             icon: Some(IconName::BookOpen),
@@ -442,11 +442,18 @@ impl ReviewDetailView {
                 .count()
         });
 
+        let graph_running = self.revision_audit(detail).is_some_and(|a| {
+            a.runs
+                .iter()
+                .any(|run| run.status == pb::AuditRunStatus::Running)
+        });
+
         let tab_bar = segmented_control(
             "review-detail-tabs",
             vec![
                 SegmentOption::new("Changes").with_count(self.active_files_meta(detail).len()),
                 SegmentOption::new("Findings").with_count(actionable_count),
+                SegmentOption::new("Graph").with_indicator_if(graph_running, palette.ai),
                 SegmentOption::new("Overview"),
                 SegmentOption::new("Discussion").with_count(detail.comments.len()),
             ],
@@ -685,25 +692,10 @@ impl ReviewDetailView {
                 st.into(),
             ));
 
-            let can_retry = matches!(
-                audit.status,
-                pb::AuditStatus::AwaitingTriage
-                    | pb::AuditStatus::AwaitingHuman
-                    | pb::AuditStatus::Failed
-            );
-
-            for run in &audit_detail.runs {
+            for run in header_strip_runs(&audit_detail.runs) {
                 let run_st = audit_run_status_style(run.status, palette);
-                let run_key = if run.node_key.trim().is_empty() {
-                    run.reviewer.as_str()
-                } else {
-                    run.node_key.as_str()
-                };
-                let run_label = if run.label.trim().is_empty() {
-                    run.reviewer.as_str()
-                } else {
-                    run.label.as_str()
-                };
+                let run_key = run.effective_node_key();
+                let run_label = run.display_label();
                 let mut badge = tone_badge(format!("{run_label}: {}", run_st.label), run_st.into())
                     .id(SharedString::from(format!("audit-run-pill-{run_key}")));
                 let tip = if !run.error_message.trim().is_empty() {
@@ -730,9 +722,9 @@ impl ReviewDetailView {
                 }
                 left = left.child(badge);
 
-                if can_retry && run.status == pb::AuditRunStatus::Failed {
+                if run.can_retry_in_audit(audit.status) {
                     let aid = audit.id.clone();
-                    let node_key = run.node_key.clone();
+                    let node_key = run_key.to_string();
                     let reviewer = run.reviewer.clone();
                     let view = view.clone();
                     left = left.child(action_button(
@@ -1197,6 +1189,13 @@ mod tests {
 
         let cases = [
             Case {
+                name: "graph tab has no body primary cta",
+                tab: ReviewTab::Graph,
+                composer_visible: true,
+                fix_queue_active: true,
+                expected: false,
+            },
+            Case {
                 name: "overview tab has no body primary cta",
                 tab: ReviewTab::Overview,
                 composer_visible: true,
@@ -1247,6 +1246,119 @@ mod tests {
                 "case '{}' mismatch",
                 case.name
             );
+        }
+    }
+
+    #[test]
+    fn header_strip_runs_selects_active_failed_or_first_queued_table() {
+        struct RunSpec {
+            node_key: &'static str,
+            status: pb::AuditRunStatus,
+        }
+        struct Case {
+            name: &'static str,
+            runs: Vec<RunSpec>,
+            expected: Vec<&'static str>,
+        }
+
+        let cases = [
+            Case {
+                name: "active graph shows only running nodes",
+                runs: vec![
+                    RunSpec {
+                        node_key: "gate",
+                        status: pb::AuditRunStatus::Completed,
+                    },
+                    RunSpec {
+                        node_key: "planner",
+                        status: pb::AuditRunStatus::Completed,
+                    },
+                    RunSpec {
+                        node_key: "codex:full",
+                        status: pb::AuditRunStatus::Running,
+                    },
+                    RunSpec {
+                        node_key: "synthesizer",
+                        status: pb::AuditRunStatus::Queued,
+                    },
+                    RunSpec {
+                        node_key: "agy:infra-ops",
+                        status: pb::AuditRunStatus::Skipped,
+                    },
+                ],
+                expected: vec!["codex:full"],
+            },
+            Case {
+                name: "running and failed nodes both stay visible",
+                runs: vec![
+                    RunSpec {
+                        node_key: "codex:full",
+                        status: pb::AuditRunStatus::Failed,
+                    },
+                    RunSpec {
+                        node_key: "agy:correctness-security",
+                        status: pb::AuditRunStatus::Running,
+                    },
+                    RunSpec {
+                        node_key: "synthesizer",
+                        status: pb::AuditRunStatus::Queued,
+                    },
+                ],
+                expected: vec!["codex:full", "agy:correctness-security"],
+            },
+            Case {
+                name: "only first queued node shown when none run or fail",
+                runs: vec![
+                    RunSpec {
+                        node_key: "gate",
+                        status: pb::AuditRunStatus::Completed,
+                    },
+                    RunSpec {
+                        node_key: "planner",
+                        status: pb::AuditRunStatus::Queued,
+                    },
+                    RunSpec {
+                        node_key: "codex:full",
+                        status: pb::AuditRunStatus::Queued,
+                    },
+                ],
+                expected: vec!["planner"],
+            },
+            Case {
+                name: "completed skipped and cancelled runs are omitted",
+                runs: vec![
+                    RunSpec {
+                        node_key: "gate",
+                        status: pb::AuditRunStatus::Completed,
+                    },
+                    RunSpec {
+                        node_key: "agy:infra-ops",
+                        status: pb::AuditRunStatus::Skipped,
+                    },
+                    RunSpec {
+                        node_key: "synthesizer",
+                        status: pb::AuditRunStatus::Cancelled,
+                    },
+                ],
+                expected: Vec::new(),
+            },
+        ];
+
+        for case in cases {
+            let runs: Vec<ReviewAuditRun> = case
+                .runs
+                .into_iter()
+                .map(|r| ReviewAuditRun {
+                    node_key: r.node_key.to_string(),
+                    status: r.status,
+                    ..Default::default()
+                })
+                .collect();
+            let got: Vec<&str> = header_strip_runs(&runs)
+                .into_iter()
+                .map(ReviewAuditRun::effective_node_key)
+                .collect();
+            assert_eq!(got, case.expected, "case '{}' mismatch", case.name);
         }
     }
 }

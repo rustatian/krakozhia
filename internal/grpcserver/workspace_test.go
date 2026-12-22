@@ -157,7 +157,6 @@ func TestWorkspaceConvertersAndHealthEqual(t *testing.T) {
 		InferenceEnabled:  true,
 		GithubSyncEnabled: true,
 		TemporalEnabled:   true,
-		BranchSyncEnabled: true,
 		DatabaseStatus:    "ok",
 		InferenceStatus:   "ok",
 	}

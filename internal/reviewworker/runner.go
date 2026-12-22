@@ -146,11 +146,10 @@ const plannerOutputSchemaJSON = `{
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["lens", "node_key", "model", "focus_bullets", "target_bundles", "assigned_skills"],
+        "required": ["lens", "node_key", "focus_bullets", "target_bundles", "assigned_skills"],
         "properties": {
           "lens": { "type": "string", "enum": ["correctness-security", "standards-simplification", "tests-verification", "performance-systems", "infra-ops"] },
           "node_key": { "type": "string" },
-          "model": { "type": "string", "enum": ["gemini-helium-high", "gemini-helium-medium"] },
           "focus_bullets": { "type": "array", "items": { "type": "string" } },
           "target_bundles": { "type": "array", "items": { "type": "string" } },
           "assigned_skills": { "type": "array", "items": { "type": "string" } }

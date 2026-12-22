@@ -24,7 +24,6 @@ func workspaceHealthToProto(
 		InferenceEnabled:      meta.GetInferenceEnabled(),
 		GithubSyncEnabled:     meta.GetGithubSyncEnabled(),
 		TemporalEnabled:       meta.GetTemporalEnabled(),
-		BranchSyncEnabled:     meta.GetBranchSyncEnabled(),
 		DatabaseStatus:        meta.GetDatabaseStatus(),
 		InferenceStatus:       meta.GetInferenceStatus(),
 		ActiveReviewAgents:    clampInt32(activeReviewAgents),
@@ -43,7 +42,6 @@ func workspaceHealthEqual(a, b *pb.WorkspaceHealth) bool {
 		a.GetInferenceEnabled() == b.GetInferenceEnabled() &&
 		a.GetGithubSyncEnabled() == b.GetGithubSyncEnabled() &&
 		a.GetTemporalEnabled() == b.GetTemporalEnabled() &&
-		a.GetBranchSyncEnabled() == b.GetBranchSyncEnabled() &&
 		a.GetDatabaseStatus() == b.GetDatabaseStatus() &&
 		a.GetInferenceStatus() == b.GetInferenceStatus() &&
 		a.GetActiveReviewAgents() == b.GetActiveReviewAgents() &&

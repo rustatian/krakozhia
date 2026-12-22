@@ -27,7 +27,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
-	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 )
@@ -70,10 +69,7 @@ func TestBuildReviewAuditClientDisabled(t *testing.T) {
 	}
 
 	var cfg server.Config
-	setOptionalReviewDeps(&cfg, nil, auditWF)
-	if cfg.ReviewBranchSyncer != nil {
-		t.Fatalf("expected nil ReviewBranchSyncer, got %+v", cfg.ReviewBranchSyncer)
-	}
+	setOptionalReviewDeps(&cfg, auditWF)
 	if cfg.AuditWorkflow != nil {
 		t.Fatalf("expected nil AuditWorkflow interface, got %+v", cfg.AuditWorkflow)
 	}
@@ -86,10 +82,7 @@ func TestBuildReviewAuditClientDisabled(t *testing.T) {
 	}
 
 	var enabledCfg server.Config
-	setOptionalReviewDeps(&enabledCfg, new(githubsync.BranchClient), new(reviewwf.Client))
-	if enabledCfg.ReviewBranchSyncer == nil {
-		t.Fatal("expected non-nil ReviewBranchSyncer when concrete client is non-nil")
-	}
+	setOptionalReviewDeps(&enabledCfg, new(reviewwf.Client))
 	if enabledCfg.AuditWorkflow == nil {
 		t.Fatal("expected non-nil AuditWorkflow when concrete client is non-nil")
 	}

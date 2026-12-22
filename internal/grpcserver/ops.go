@@ -36,12 +36,10 @@ func probeServerMeta(ctx context.Context, srv *server.Server) *pb.GetMetaRespons
 	var (
 		temporalUIURL   string
 		temporalEnabled bool
-		branchEnabled   bool
 	)
 	if rev := srv.Reviews(); rev != nil {
 		temporalUIURL = rev.TemporalUIURL()
 		temporalEnabled = rev.HasAuditWorkflow()
-		branchEnabled = rev.HasBranchSyncer()
 	}
 
 	return &pb.GetMetaResponse{
@@ -51,7 +49,6 @@ func probeServerMeta(ctx context.Context, srv *server.Server) *pb.GetMetaRespons
 		InferenceEnabled:  srv.HasInference(),
 		GithubSyncEnabled: srv.HasGitHubSync(),
 		TemporalEnabled:   temporalEnabled,
-		BranchSyncEnabled: branchEnabled,
 		DatabaseStatus:    dbStatus,
 		InferenceStatus:   infStatus,
 	}

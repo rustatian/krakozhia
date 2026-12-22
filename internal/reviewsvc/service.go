@@ -7,16 +7,10 @@ import (
 	"sync"
 
 	"github.com/rustatian/krakozhia/internal/eventbus"
-	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/store"
 )
-
-// BranchFetcher fetches updated branch snapshots from GitHub for existing reviews.
-type BranchFetcher interface {
-	FetchBranchSnapshot(ctx context.Context, req *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error)
-}
 
 // AuditWorkflowClient abstracts Temporal workflow orchestration so review handlers stay testable without a cluster.
 type AuditWorkflowClient interface {
@@ -30,21 +24,19 @@ type AuditWorkflowClient interface {
 
 // Config configures a review Service.
 type Config struct {
-	Store        *store.Store
-	BranchSyncer BranchFetcher
-	AuditWF      AuditWorkflowClient
-	PublicURL    string
-	EventBus     *eventbus.Bus
+	Store     *store.Store
+	AuditWF   AuditWorkflowClient
+	PublicURL string
+	EventBus  *eventbus.Bus
 }
 
 // Service manages code reviews, Temporal review audits, MCP review tools, and live review event streams.
 type Service struct {
-	store        *store.Store
-	branchSyncer BranchFetcher
-	auditWF      AuditWorkflowClient
-	publicURL    string
-	hub          *reviewEventHub
-	bus          *eventbus.Bus
+	store     *store.Store
+	auditWF   AuditWorkflowClient
+	publicURL string
+	hub       *reviewEventHub
+	bus       *eventbus.Bus
 
 	bgMu     sync.Mutex
 	bgClosed bool
@@ -59,14 +51,13 @@ func New(cfg Config) *Service {
 	hub := newReviewEventHub()
 	hub.bus = cfg.EventBus
 	return &Service{
-		store:        cfg.Store,
-		branchSyncer: cfg.BranchSyncer,
-		auditWF:      cfg.AuditWF,
-		publicURL:    httpx.NormalizePublicURL(cfg.PublicURL),
-		hub:          hub,
-		bus:          cfg.EventBus,
-		bgCtx:        bgCtx,
-		bgCancel:     bgCancel,
+		store:     cfg.Store,
+		auditWF:   cfg.AuditWF,
+		publicURL: httpx.NormalizePublicURL(cfg.PublicURL),
+		hub:       hub,
+		bus:       cfg.EventBus,
+		bgCtx:     bgCtx,
+		bgCancel:  bgCancel,
 	}
 }
 
@@ -167,9 +158,4 @@ func (s *Service) TemporalUIURL() string {
 // HasAuditWorkflow reports whether Temporal audit workflows are configured.
 func (s *Service) HasAuditWorkflow() bool {
 	return s != nil && s.auditWF != nil
-}
-
-// HasBranchSyncer reports whether GitHub branch syncing is configured for reviews.
-func (s *Service) HasBranchSyncer() bool {
-	return s != nil && s.branchSyncer != nil
 }

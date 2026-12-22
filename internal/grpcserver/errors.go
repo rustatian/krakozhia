@@ -8,7 +8,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
-	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -42,9 +41,6 @@ func toGRPCErrorWithConflict(err error, conflictCode codes.Code) error {
 	if _, ok := errors.AsType[*store.LearningConflictError](err); ok {
 		return status.Error(codes.AlreadyExists, err.Error())
 	}
-	if bErr, ok := errors.AsType[*githubsync.BranchSyncError](err); ok {
-		return status.Error(codeFromHTTPStatus(bErr.HTTPStatus()), err.Error())
-	}
 	if _, ok := errors.AsType[httpx.BadRequestError](err); ok {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -64,26 +60,5 @@ func toGRPCErrorWithConflict(err error, conflictCode codes.Code) error {
 		return status.Error(conflictCode, err.Error())
 	default:
 		return status.Error(codes.Internal, err.Error())
-	}
-}
-
-func codeFromHTTPStatus(code int) codes.Code {
-	switch code {
-	case 400, 422:
-		return codes.InvalidArgument
-	case 401:
-		return codes.Unauthenticated
-	case 403:
-		return codes.PermissionDenied
-	case 404:
-		return codes.NotFound
-	case 409:
-		return codes.FailedPrecondition
-	case 413:
-		return codes.ResourceExhausted
-	case 502, 503:
-		return codes.Unavailable
-	default:
-		return codes.Internal
 	}
 }

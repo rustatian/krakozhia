@@ -286,6 +286,7 @@ func (s *Service) PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateIn
 	}
 	if includeAgy {
 		if tinyDiff {
+			spec := reviewwf.AgyGeneralNodeSpec()
 			runs = append(runs,
 				store.AuditGraphRunSeed{
 					NodeKey:         reviewwf.NodeKeyPlanner,
@@ -298,13 +299,13 @@ func (s *Service) PlanAuditGate(ctx context.Context, in reviewwf.PlanAuditGateIn
 					SkipReason:      "tiny-diff fast path",
 				},
 				store.AuditGraphRunSeed{
-					NodeKey:         reviewwf.NodeKeyAgyGeneral,
+					NodeKey:         spec.NodeKey,
 					Reviewer:        store.ReviewerAgy,
 					NodeKind:        store.AuditNodeKindReviewer,
-					Label:           "Agy General",
+					Label:           spec.Label,
 					Status:          store.AuditRunStatusQueued,
-					Model:           reviewwf.ModelGeminiHeliumHigh,
-					ReasoningEffort: reviewwf.EffortHigh,
+					Model:           spec.Model,
+					ReasoningEffort: spec.ReasoningEffort,
 				},
 			)
 		} else {
@@ -345,14 +346,15 @@ func (s *Service) ApplyAuditPlan(ctx context.Context, in reviewwf.ApplyAuditPlan
 	var seeds []store.AuditGraphRunSeed
 	if includeAgy {
 		if in.Gate.TinyDiff {
+			spec := reviewwf.AgyGeneralNodeSpec()
 			seeds = append(seeds, store.AuditGraphRunSeed{
-				NodeKey:         reviewwf.NodeKeyAgyGeneral,
+				NodeKey:         spec.NodeKey,
 				Reviewer:        store.ReviewerAgy,
 				NodeKind:        store.AuditNodeKindReviewer,
-				Label:           "Agy General",
+				Label:           spec.Label,
 				Status:          store.AuditRunStatusQueued,
-				Model:           reviewwf.ModelGeminiHeliumHigh,
-				ReasoningEffort: reviewwf.EffortHigh,
+				Model:           spec.Model,
+				ReasoningEffort: spec.ReasoningEffort,
 			})
 		} else {
 			seeds = append(seeds, store.AuditGraphRunSeed{

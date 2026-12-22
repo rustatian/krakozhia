@@ -44,24 +44,24 @@ func TestValidateAuditPlanAndDeterministicFallback(t *testing.T) {
 		Selected: []PlannedLens{
 			{
 				Lens:           LensCorrectnessSecurity,
-				Model:          "gpt-6.3-astra", // disallowed for specialist -> reset to default helium-high
+				Model:          "gpt-6.3-astra", // overridden to fixed specialist model helium-xhigh
 				FocusBullets:   []string{"Check SQL injection", "Check PSS", "b3", "b4", "b5", "b6", "b7"},
 				TargetBundles:  []string{"b1", "B99", "B1"},
 				AssignedSkills: []string{"code-security", "use-modern-go", "nonexistent"},
 			},
 			{
 				Lens:           "invented-lens",
-				Model:          ModelGeminiHeliumMedium,
+				Model:          ModelGeminiHeliumXHigh,
 				TargetBundles:  []string{"B1"},
 				AssignedSkills: []string{"code-security"},
 			},
 			{
 				Lens:  LensCorrectnessSecurity, // duplicate
-				Model: ModelGeminiHeliumMedium,
+				Model: ModelGeminiHeliumXHigh,
 			},
 			{
 				Lens:           LensInfraOps,
-				Model:          ModelGeminiHeliumHigh,
+				Model:          ModelGeminiHeliumMedium,
 				TargetBundles:  []string{"B2"},
 				AssignedSkills: []string{"kubernetes-skill"},
 			},
@@ -79,8 +79,12 @@ func TestValidateAuditPlanAndDeterministicFallback(t *testing.T) {
 		t.Fatalf("expected 2 selected lenses, got %+v", got.Selected)
 	}
 	sec := got.Selected[0]
-	if sec.Model != ModelGeminiHeliumHigh || sec.ReasoningEffort != EffortHigh {
+	if sec.Model != ModelGeminiHeliumXHigh || sec.ReasoningEffort != EffortXHigh {
 		t.Fatalf("unexpected sanitized model/effort: %+v", sec)
+	}
+	infra := got.Selected[1]
+	if infra.Model != ModelGeminiHeliumXHigh || infra.ReasoningEffort != EffortXHigh {
+		t.Fatalf("unexpected infra model/effort: %+v", infra)
 	}
 	if len(sec.FocusBullets) != MaxFocusBulletsPerLens {
 		t.Fatalf("expected %d focus bullets, got %d", MaxFocusBulletsPerLens, len(sec.FocusBullets))
@@ -94,6 +98,18 @@ func TestValidateAuditPlanAndDeterministicFallback(t *testing.T) {
 	if len(got.Skipped) != 3 {
 		t.Fatalf("expected 3 skipped lenses, got %+v", got.Skipped)
 	}
+	secSpec := SpecialistNodeSpec(&sec)
+	if secSpec.NodeKey != "agy:correctness-security" ||
+		secSpec.Reviewer != ReviewerAgy ||
+		secSpec.Lens != LensCorrectnessSecurity ||
+		secSpec.Label != "Correctness & Security" ||
+		secSpec.Model != ModelGeminiHeliumXHigh ||
+		secSpec.ReasoningEffort != EffortXHigh ||
+		secSpec.FocusMD != FormatFocusMD(sec.FocusBullets) ||
+		!slices.Equal(secSpec.TargetBundles, []string{"B1"}) ||
+		!slices.Equal(secSpec.AssignedSkills, []string{"code-security"}) {
+		t.Fatalf("unexpected SpecialistNodeSpec(sec): %+v", secSpec)
+	}
 
 	// Docs-only gate rejects tests-verification and performance-systems.
 	docsGate := &AuditGateResult{DocsOnly: true, TouchedPaths: []string{"README.md"}}
@@ -106,6 +122,12 @@ func TestValidateAuditPlanAndDeterministicFallback(t *testing.T) {
 	fb := BuildDeterministicFallbackPlan(gate, "planner timeout")
 	if !fb.PlannerUsedFallback || len(fb.Selected) != 4 {
 		t.Fatalf("unexpected fallback plan: %+v", fb)
+	}
+	for i := range fb.Selected {
+		spec := SpecialistNodeSpec(&fb.Selected[i])
+		if spec.NodeKey == "" || spec.Label == "" || spec.Model != ModelGeminiHeliumXHigh || spec.ReasoningEffort != EffortXHigh {
+			t.Fatalf("unexpected fallback SpecialistNodeSpec(%d): %+v", i, spec)
+		}
 	}
 	edges := BuildGraphEdges(false, true, true, fb.Selected, fb.Skipped)
 	if len(edges) == 0 {
@@ -155,6 +177,7 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		ranNodes       []string
+		ranInputs      = make(map[string]ReviewerTaskInput)
 		synthCalled    bool
 		skipCalled     bool
 		appliedPlan    ApplyAuditPlanInput
@@ -180,8 +203,8 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 			SessionID: "planner-sess-1",
 			Plan: AuditPlan{
 				Selected: []PlannedLens{
-					{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumHigh, TargetBundles: []string{"B1"}},
-					{Lens: LensStandardsSimplification, Model: ModelGeminiHeliumMedium, TargetBundles: []string{"B1"}},
+					{Lens: LensCorrectnessSecurity, TargetBundles: []string{"B1"}},
+					{Lens: LensStandardsSimplification, TargetBundles: []string{"B1"}},
 				},
 			},
 		}, nil
@@ -197,6 +220,7 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
 		mu.Lock()
 		ranNodes = append(ranNodes, in.NodeKey)
+		ranInputs[in.NodeKey] = in
 		mu.Unlock()
 		return ReviewerTaskResult{
 			Reviewer:  in.Reviewer,
@@ -296,6 +320,26 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 	if len(ranNodes) != 3 {
 		t.Fatalf("expected 3 executed reviewer nodes, got %v", ranNodes)
 	}
+	wantInputs := []struct {
+		nodeKey string
+		lens    string
+		model   string
+		effort  string
+	}{
+		{nodeKey: "agy:correctness-security", lens: LensCorrectnessSecurity, model: ModelGeminiHeliumXHigh, effort: EffortXHigh},
+		{nodeKey: "agy:standards-simplification", lens: LensStandardsSimplification, model: ModelGeminiHeliumXHigh, effort: EffortXHigh},
+		{nodeKey: NodeKeyCodexFull, lens: string(ReviewerCodex), model: ModelCodexAstra, effort: EffortUltra},
+	}
+	for _, want := range wantInputs {
+		in, ok := ranInputs[want.nodeKey]
+		if !ok {
+			t.Fatalf("missing ReviewerTaskInput for %s in %+v", want.nodeKey, ranInputs)
+		}
+		if in.Lens != want.lens || in.Model != want.model || in.ReasoningEffort != want.effort {
+			t.Fatalf("%s input = {lens:%q model:%q effort:%q}, want {lens:%q model:%q effort:%q}",
+				want.nodeKey, in.Lens, in.Model, in.ReasoningEffort, want.lens, want.model, want.effort)
+		}
+	}
 	if len(followupInputs) != 1 || followupInputs[0].SessionID != "agy:correctness-security-sess" || followupInputs[0].Lens != LensCorrectnessSecurity {
 		t.Fatalf("followup did not resume specialist session: %+v", followupInputs)
 	}
@@ -313,6 +357,7 @@ func TestReviewAuditWorkflowTinyDiffSkipsPlannerAndEmptySynthesizer(t *testing.T
 		synthCalled   bool
 		skipReason    string
 		ranNodes      []string
+		agyInput      ReviewerTaskInput
 	)
 
 	env.RegisterActivityWithOptions(func(_ context.Context, _ PlanAuditGateInput) (AuditGateResult, error) {
@@ -333,6 +378,9 @@ func TestReviewAuditWorkflowTinyDiffSkipsPlannerAndEmptySynthesizer(t *testing.T
 	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
 		mu.Lock()
 		ranNodes = append(ranNodes, in.NodeKey)
+		if in.NodeKey == NodeKeyAgyGeneral {
+			agyInput = in
+		}
 		mu.Unlock()
 		return ReviewerTaskResult{Reviewer: in.Reviewer, NodeKey: in.NodeKey, SessionID: in.NodeKey + "-s"}, nil
 	}, activity.RegisterOptions{Name: ActivityRunReviewer})
@@ -381,6 +429,9 @@ func TestReviewAuditWorkflowTinyDiffSkipsPlannerAndEmptySynthesizer(t *testing.T
 	slices.Sort(ranNodes)
 	if !slices.Equal(ranNodes, []string{NodeKeyAgyGeneral, NodeKeyCodexFull}) {
 		t.Fatalf("ranNodes = %v, want [agy:general codex:full]", ranNodes)
+	}
+	if agyInput.Model != ModelGeminiHeliumXHigh || agyInput.ReasoningEffort != EffortXHigh {
+		t.Fatalf("agy:general input model=%q effort=%q, want %q/%q", agyInput.Model, agyInput.ReasoningEffort, ModelGeminiHeliumXHigh, EffortXHigh)
 	}
 }
 
@@ -550,7 +601,7 @@ func TestReviewAuditWorkflowSpecialistAndSynthesizerRetry(t *testing.T) {
 		return PlanAuditTaskResult{
 			SessionID: "planner-1",
 			Plan: AuditPlan{
-				Selected: []PlannedLens{{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumHigh}},
+				Selected: []PlannedLens{{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumXHigh}},
 			},
 		}, nil
 	}, activity.RegisterOptions{Name: ActivityPlanAudit})
@@ -627,7 +678,7 @@ func TestReviewAuditWorkflowSpecialistAndSynthesizerRetry(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if secAttempts != 2 || synthAttempts != 3 || !slices.Equal(retryModels, []string{ModelGeminiHeliumHigh, ModelGeminiHeliumHigh}) {
+	if secAttempts != 2 || synthAttempts != 3 || !slices.Equal(retryModels, []string{ModelGeminiHeliumXHigh, ModelGeminiHeliumXHigh}) {
 		t.Fatalf("secAttempts=%d synthAttempts=%d retryModels=%v", secAttempts, synthAttempts, retryModels)
 	}
 }
@@ -727,8 +778,8 @@ func TestConcurrentNodeRetriesSerializeSynthesis(t *testing.T) {
 		return PlanAuditTaskResult{
 			Plan: AuditPlan{
 				Selected: []PlannedLens{
-					{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumHigh},
-					{Lens: LensStandardsSimplification, Model: ModelGeminiHeliumMedium},
+					{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumXHigh},
+					{Lens: LensStandardsSimplification, Model: ModelGeminiHeliumXHigh},
 				},
 			},
 		}, nil
@@ -917,7 +968,7 @@ func TestReviewAuditWorkflowReplayStandardGraphSkippedSynthesizer(t *testing.T) 
 	planRes := PlanAuditTaskResult{
 		SessionID: "planner-1",
 		Plan: AuditPlan{
-			Selected: []PlannedLens{{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumHigh}},
+			Selected: []PlannedLens{{Lens: LensCorrectnessSecurity, Model: ModelGeminiHeliumXHigh}},
 		},
 	}
 

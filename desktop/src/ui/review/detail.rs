@@ -54,25 +54,30 @@ pub enum ReviewTab {
     #[default]
     Changes,
     Findings,
+    Graph,
     Overview,
     Discussion,
 }
 
 impl ReviewTab {
+    pub(super) const COUNT: usize = 5;
+
     pub(super) fn index(self) -> usize {
         match self {
             Self::Changes => 0,
             Self::Findings => 1,
-            Self::Overview => 2,
-            Self::Discussion => 3,
+            Self::Graph => 2,
+            Self::Overview => 3,
+            Self::Discussion => 4,
         }
     }
 
     pub(super) fn from_index(idx: usize) -> Self {
         match idx {
             1 => Self::Findings,
-            2 => Self::Overview,
-            3 => Self::Discussion,
+            2 => Self::Graph,
+            3 => Self::Overview,
+            4 => Self::Discussion,
             _ => Self::Changes,
         }
     }
@@ -106,7 +111,10 @@ pub(super) struct ReviewJumpCheckpoint {
     overview_scroll_offset: Point<Pixels>,
     overview_rail_scroll_offset: Point<Pixels>,
     findings_scroll_offset: Point<Pixels>,
+    graph_scroll_offset: Point<Pixels>,
+    graph_canvas_scroll_offset: Point<Pixels>,
     discussion_scroll_offset: Point<Pixels>,
+    findings_node_filter: Option<String>,
     diff_target: Option<DiffCheckpointTarget>,
 }
 
@@ -303,7 +311,11 @@ pub struct ReviewDetailView {
     pub(super) overview_rail_width: f32,
     pub(super) resizing_overview_rail: Option<PaneResizeDrag>,
     pub(super) findings_scroll_handle: ScrollHandle,
+    pub(super) graph_scroll_handle: ScrollHandle,
+    pub(super) graph_canvas_scroll_handle: ScrollHandle,
     pub(super) discussion_scroll_handle: ScrollHandle,
+    pub(super) findings_node_filter: Option<String>,
+    pub(super) graph_elapsed_tick_task: Option<Task<()>>,
     pub(super) expanded_code_refs: HashSet<String>,
     pub(super) dismissed_expanded: bool,
     last_tree_paths: Vec<String>,
@@ -448,7 +460,11 @@ impl ReviewDetailView {
             overview_rail_width: OVERVIEW_RAIL_DEFAULT_W,
             resizing_overview_rail: None,
             findings_scroll_handle: ScrollHandle::new(),
+            graph_scroll_handle: ScrollHandle::new(),
+            graph_canvas_scroll_handle: ScrollHandle::new(),
             discussion_scroll_handle: ScrollHandle::new(),
+            findings_node_filter: None,
+            graph_elapsed_tick_task: None,
             expanded_code_refs: HashSet::new(),
             dismissed_expanded: false,
             last_tree_paths: Vec::new(),
@@ -501,6 +517,7 @@ impl ReviewDetailView {
         self.watch_pump_task = None;
         self.debounced_refresh_task = None;
         self.stream_sync_task = None;
+        self.graph_elapsed_tick_task = None;
         self.load_task = None;
         self.action_task = None;
         self.file_load_tasks.clear();
@@ -530,7 +547,10 @@ impl ReviewDetailView {
         self.overview_rail_scroll_handle
             .set_offset(Point::default());
         self.findings_scroll_handle.set_offset(Point::default());
+        self.graph_scroll_handle.set_offset(Point::default());
+        self.graph_canvas_scroll_handle.set_offset(Point::default());
         self.discussion_scroll_handle.set_offset(Point::default());
+        self.findings_node_filter = None;
         self.clear_pending_diff_scroll_targets();
         self.pending_jump = None;
         self.pending_load_target = None;
@@ -934,8 +954,12 @@ impl ReviewDetailView {
             .set_offset(cp.overview_rail_scroll_offset);
         self.findings_scroll_handle
             .set_offset(cp.findings_scroll_offset);
+        self.graph_scroll_handle.set_offset(cp.graph_scroll_offset);
+        self.graph_canvas_scroll_handle
+            .set_offset(cp.graph_canvas_scroll_offset);
         self.discussion_scroll_handle
             .set_offset(cp.discussion_scroll_offset);
+        self.findings_node_filter = cp.findings_node_filter;
         self.clear_pending_diff_scroll_targets();
         if cp.active_tab == ReviewTab::Changes
             && let Some(target) = cp.diff_target
@@ -1008,7 +1032,10 @@ impl ReviewDetailView {
             self.overview_rail_scroll_handle
                 .set_offset(Point::default());
             self.findings_scroll_handle.set_offset(Point::default());
+            self.graph_scroll_handle.set_offset(Point::default());
+            self.graph_canvas_scroll_handle.set_offset(Point::default());
             self.discussion_scroll_handle.set_offset(Point::default());
+            self.findings_node_filter = None;
             self.clear_pending_diff_scroll_targets();
             self.inline_composer = None;
             self.last_diff_keys.clear();
@@ -1047,6 +1074,8 @@ impl ReviewDetailView {
             .map(|(ix, m)| (m.path.clone(), ix))
             .collect();
         self.detail = Some(detail);
+        self.prune_stale_findings_node_filter();
+        self.sync_graph_elapsed_ticker(cx);
         self.prune_inaccessible_ask_composers();
         self.error = None;
         if let Some(jump) = target_jump.or_else(|| self.pending_jump.take()) {
@@ -1752,7 +1781,10 @@ impl ReviewDetailView {
             overview_scroll_offset: self.overview_scroll_handle.offset(),
             overview_rail_scroll_offset: self.overview_rail_scroll_handle.offset(),
             findings_scroll_offset: self.findings_scroll_handle.offset(),
+            graph_scroll_offset: self.graph_scroll_handle.offset(),
+            graph_canvas_scroll_offset: self.graph_canvas_scroll_handle.offset(),
             discussion_scroll_offset: self.discussion_scroll_handle.offset(),
+            findings_node_filter: self.findings_node_filter.clone(),
             diff_target,
         }
     }
@@ -1798,6 +1830,8 @@ impl ReviewDetailView {
             let target_rev = cp.viewed_revision;
             let target_compare = cp.compare_revision;
             self.apply_nav_checkpoint_fields(cp, window, cx);
+            self.prune_stale_findings_node_filter();
+            self.sync_graph_elapsed_ticker(cx);
             let should_cancel_load = self.pending_load_target.as_ref().is_some_and(|t| {
                 t.is_switching() || t.revision != target_rev || t.compare_revision != target_compare
             });
@@ -1972,6 +2006,7 @@ impl ReviewDetailView {
         match self.nav_back.back()?.active_tab {
             ReviewTab::Overview => Some("Overview"),
             ReviewTab::Findings => Some("Findings"),
+            ReviewTab::Graph => Some("Graph"),
             ReviewTab::Discussion => Some("Discussion"),
             ReviewTab::Changes => None,
         }
@@ -2066,6 +2101,7 @@ impl ReviewDetailView {
 
         self.clear_active_pane_drags(cx);
         self.active_tab = ReviewTab::Changes;
+        self.sync_graph_elapsed_ticker(cx);
         if prep.needs_clear_filter {
             self.findings_only = false;
             self.file_filter_input.update(cx, |input, cx| {
@@ -2148,7 +2184,113 @@ impl ReviewDetailView {
         self.push_nav_checkpoint(cx);
         self.clear_pending_diff_restore_targets();
         self.active_tab = tab;
+        self.sync_graph_elapsed_ticker(cx);
         cx.notify();
+    }
+
+    pub(super) fn open_findings_for_node(
+        &mut self,
+        node_key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab(ReviewTab::Findings, window, cx);
+        self.findings_node_filter = Some(node_key);
+        self.findings_scroll_handle.set_offset(Point::default());
+        cx.notify();
+    }
+
+    pub(super) fn open_finding_in_findings_tab(
+        &mut self,
+        finding_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab(ReviewTab::Findings, window, cx);
+        if let Some(filter_key) = self.findings_node_filter.as_deref()
+            && let Some(detail) = self.detail.as_ref()
+            && let Some(audit) = self.revision_audit(detail)
+            && audit
+                .findings
+                .iter()
+                .find(|f| f.id == finding_id)
+                .is_some_and(|f| !f.matches_node_filter(filter_key))
+        {
+            self.findings_node_filter = None;
+            self.findings_scroll_handle.set_offset(Point::default());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_findings_node_filter(
+        &mut self,
+        node_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.findings_node_filter == node_key {
+            return;
+        }
+        self.findings_node_filter = node_key;
+        self.findings_scroll_handle.set_offset(Point::default());
+        cx.notify();
+    }
+
+    fn prune_stale_findings_node_filter(&mut self) {
+        let Some(filter_key) = self.findings_node_filter.as_deref() else {
+            return;
+        };
+        let Some(detail) = self.detail.as_ref() else {
+            return;
+        };
+        let exists = self
+            .revision_audit(detail)
+            .is_some_and(|audit| audit_contains_node_filter(audit, filter_key));
+        if !exists {
+            self.findings_node_filter = None;
+        }
+    }
+
+    fn graph_has_running_node(&self) -> bool {
+        self.active_tab == ReviewTab::Graph
+            && self
+                .detail
+                .as_ref()
+                .and_then(|detail| self.revision_audit(detail))
+                .is_some_and(|audit| {
+                    audit
+                        .runs
+                        .iter()
+                        .any(|run| run.status == pb::AuditRunStatus::Running)
+                })
+    }
+
+    fn sync_graph_elapsed_ticker(&mut self, cx: &mut Context<Self>) {
+        if !self.graph_has_running_node() {
+            self.graph_elapsed_tick_task = None;
+            return;
+        }
+        if self.graph_elapsed_tick_task.is_some() {
+            return;
+        }
+        self.graph_elapsed_tick_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_running = this
+                    .update(cx, |view, cx| {
+                        let active = view.graph_has_running_node();
+                        if active {
+                            cx.notify();
+                        } else {
+                            view.graph_elapsed_tick_task = None;
+                        }
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        }));
     }
 
     pub fn set_focused_mode(&mut self, focused: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2381,7 +2523,11 @@ impl ReviewDetailView {
         }
     }
 
-    pub(super) fn apply_audit_detail(&mut self, audit_detail: ReviewAuditDetail) -> bool {
+    pub(super) fn apply_audit_detail(
+        &mut self,
+        audit_detail: ReviewAuditDetail,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let mut applied = false;
         if let Some(detail) = &mut self.detail
             && (audit_detail.audit.revision == detail.revision.revision
@@ -2396,7 +2542,9 @@ impl ReviewDetailView {
         {
             detail.latest_audit = Some(audit_detail);
             applied = true;
+            self.prune_stale_findings_node_filter();
         }
+        self.sync_graph_elapsed_ticker(cx);
         self.prune_inaccessible_ask_composers();
         applied
     }
@@ -2965,7 +3113,7 @@ impl ReviewDetailView {
                     entry.open = false;
                     entry.input.update(cx, |s, cx| s.set_value("", window, cx));
                 }
-                this.apply_audit_detail(audit_detail);
+                this.apply_audit_detail(audit_detail, cx);
                 cx.notify();
             },
         );
@@ -2994,7 +3142,7 @@ impl ReviewDetailView {
             window,
             cx,
             |this, audit_detail, _, cx| {
-                this.apply_audit_detail(audit_detail);
+                this.apply_audit_detail(audit_detail, cx);
                 cx.notify();
             },
         );
@@ -3018,7 +3166,7 @@ impl ReviewDetailView {
             window,
             cx,
             |this, audit_detail, _, cx| {
-                this.apply_audit_detail(audit_detail);
+                this.apply_audit_detail(audit_detail, cx);
                 cx.notify();
             },
         );
@@ -3048,7 +3196,7 @@ impl ReviewDetailView {
             window,
             cx,
             |this, audit_detail, window, cx| {
-                this.apply_audit_detail(audit_detail);
+                this.apply_audit_detail(audit_detail, cx);
                 this.reload(window, cx);
             },
         );
@@ -3127,7 +3275,7 @@ impl ReviewDetailView {
             window,
             cx,
             |this, audit_detail, window, cx| {
-                this.apply_audit_detail(audit_detail);
+                this.apply_audit_detail(audit_detail, cx);
                 this.reload(window, cx);
             },
         );
@@ -3148,7 +3296,7 @@ impl ReviewDetailView {
             window,
             cx,
             |this, audit_detail, window, cx| {
-                this.apply_audit_detail(audit_detail);
+                this.apply_audit_detail(audit_detail, cx);
                 this.reload(window, cx);
             },
         );
@@ -3177,7 +3325,7 @@ impl ReviewDetailView {
             window,
             cx,
             |this, audit_detail, window, cx| {
-                this.apply_audit_detail(audit_detail);
+                this.apply_audit_detail(audit_detail, cx);
                 this.reload(window, cx);
             },
         );
@@ -3207,32 +3355,6 @@ impl ReviewDetailView {
             window,
             cx,
             |this, _, window, cx| {
-                this.reload(window, cx);
-            },
-        );
-    }
-
-    pub fn sync_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.is_archived() {
-            return;
-        }
-        let call = cx
-            .global::<GrpcClient>()
-            .sync_review_branch(self.review_id.clone());
-        self.run_action(
-            call,
-            "Branch sync failed",
-            window,
-            cx,
-            |this, res, window, cx| {
-                let msg = if !res.message.trim().is_empty() {
-                    res.message
-                } else if res.up_to_date {
-                    "Branch already up to date.".to_string()
-                } else {
-                    format!("Synced revision r{}.", res.revision)
-                };
-                push_toast(window, NotificationType::Success, msg, cx);
                 this.reload(window, cx);
             },
         );
@@ -3458,7 +3580,7 @@ impl ReviewDetailView {
                 }
                 if let Some(audit_detail) = ev.audit_detail.clone()
                     && !audit_detail.audit.id.is_empty()
-                    && self.apply_audit_detail(audit_detail)
+                    && self.apply_audit_detail(audit_detail, cx)
                 {
                     if ev
                         .review_summary
@@ -3574,8 +3696,10 @@ impl ReviewDetailView {
             return;
         }
         let next = match ev.keystroke.key.as_str() {
-            "left" => ReviewTab::from_index((self.active_tab.index() + 3) % 4),
-            "right" => ReviewTab::from_index((self.active_tab.index() + 1) % 4),
+            "left" => ReviewTab::from_index(
+                (self.active_tab.index() + ReviewTab::COUNT - 1) % ReviewTab::COUNT,
+            ),
+            "right" => ReviewTab::from_index((self.active_tab.index() + 1) % ReviewTab::COUNT),
             _ => return,
         };
         self.set_tab(next, window, cx);
@@ -3684,6 +3808,7 @@ impl Render for ReviewDetailView {
             let tab_body = match self.active_tab {
                 ReviewTab::Changes => self.render_changes_tab(detail, palette, window, cx),
                 ReviewTab::Findings => self.render_findings_tab(detail, palette, window, cx),
+                ReviewTab::Graph => self.render_graph_tab(detail, palette, window, cx),
                 ReviewTab::Overview => self.render_overview_tab(detail, palette, window, cx),
                 ReviewTab::Discussion => self.render_discussion_tab(detail, palette, window, cx),
             };
@@ -3729,5 +3854,86 @@ impl Render for ReviewDetailView {
             .flex()
             .flex_col()
             .child(body)
+    }
+}
+
+fn audit_contains_node_filter(audit: &ReviewAuditDetail, filter_key: &str) -> bool {
+    audit
+        .runs
+        .iter()
+        .any(|run| run.effective_node_key() == filter_key)
+        || audit
+            .findings
+            .iter()
+            .any(|finding| finding.matches_node_filter(filter_key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{ReviewAuditRun, ReviewFinding};
+
+    #[test]
+    fn audit_contains_node_filter_table() {
+        struct Case {
+            name: &'static str,
+            runs: Vec<ReviewAuditRun>,
+            findings: Vec<ReviewFinding>,
+            filter_key: &'static str,
+            expected: bool,
+        }
+
+        let cases = [
+            Case {
+                name: "matches run key with zero findings",
+                runs: vec![ReviewAuditRun {
+                    node_key: "agy:infra-ops".to_string(),
+                    reviewer: "agy".to_string(),
+                    ..Default::default()
+                }],
+                findings: Vec::new(),
+                filter_key: "agy:infra-ops",
+                expected: true,
+            },
+            Case {
+                name: "matches finding found_by_nodes even when run list omits node",
+                runs: Vec::new(),
+                findings: vec![ReviewFinding {
+                    node_key: "codex:full".to_string(),
+                    found_by_nodes: vec!["agy:correctness-security".to_string()],
+                    ..Default::default()
+                }],
+                filter_key: "agy:correctness-security",
+                expected: true,
+            },
+            Case {
+                name: "returns false when absent from both runs and findings",
+                runs: vec![ReviewAuditRun {
+                    node_key: "agy:general".to_string(),
+                    reviewer: "agy".to_string(),
+                    ..Default::default()
+                }],
+                findings: vec![ReviewFinding {
+                    node_key: "codex:full".to_string(),
+                    ..Default::default()
+                }],
+                filter_key: "agy:infra-ops",
+                expected: false,
+            },
+        ];
+
+        for case in cases {
+            let audit = ReviewAuditDetail {
+                runs: case.runs,
+                findings: case.findings,
+                ..Default::default()
+            };
+            assert_eq!(
+                audit_contains_node_filter(&audit, case.filter_key),
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
     }
 }
