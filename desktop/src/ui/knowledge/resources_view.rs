@@ -1160,14 +1160,11 @@ impl gpui::Render for ResourcesView {
                     .overflow_hidden()
                     .child(tracked_list)
                     .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .child(
-                                Scrollbar::vertical(&self.list_state)
-                                    .viewport_from_layout()
-                                    .mode(ScrollbarMode::Always),
-                            ),
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(&self.list_state)
+                                .viewport_from_layout()
+                                .mode(ScrollbarMode::Always),
+                        ),
                     ),
             )
     }

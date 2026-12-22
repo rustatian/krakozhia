@@ -723,13 +723,15 @@ impl ReviewDetailView {
             );
         }
 
-        let scroll_pane =
-            crate::ui::kit::VerticalScrollViewport::with_children("review-overview-scroll", sections)
-                .track_scroll(self.overview_scroll_handle.clone())
-                .flex_1()
-                .h_full()
-                .content_gap(px(14.))
-                .content_pr(px(14.));
+        let scroll_pane = crate::ui::kit::VerticalScrollViewport::with_children(
+            "review-overview-scroll",
+            sections,
+        )
+        .track_scroll(self.overview_scroll_handle.clone())
+        .flex_1()
+        .h_full()
+        .content_gap(px(14.))
+        .content_pr(px(14.));
 
         let view_drag_move = cx.entity();
         let view_drag_up = cx.entity();
@@ -944,26 +946,26 @@ impl ReviewDetailView {
                         .content_pr(px(14.)),
                 )
                 .child(vertical_resize_handle(
-                "review-overview-rail-resize-handle",
-                ResizeHandleAnchor::Right(Metrics::PAGE_EDGE + overview_rail_w + 8.0),
-                rail_dragging,
-                palette,
-                move |start_x, window, cx| {
-                    view_drag_start.update(cx, |this, cx| {
-                        this.resizing_overview_rail = Some(PaneResizeDrag {
-                            start_x,
-                            start_width: this.effective_overview_rail_width(window),
+                    "review-overview-rail-resize-handle",
+                    ResizeHandleAnchor::Right(Metrics::PAGE_EDGE + overview_rail_w + 8.0),
+                    rail_dragging,
+                    palette,
+                    move |start_x, window, cx| {
+                        view_drag_start.update(cx, |this, cx| {
+                            this.resizing_overview_rail = Some(PaneResizeDrag {
+                                start_x,
+                                start_width: this.effective_overview_rail_width(window),
+                            });
+                            cx.notify();
                         });
-                        cx.notify();
-                    });
-                },
-                move |_, cx| {
-                    view_drag_reset.update(cx, |this, cx| {
-                        this.overview_rail_width = OVERVIEW_RAIL_DEFAULT_W;
-                        cx.notify();
-                    });
-                },
-            ));
+                    },
+                    move |_, cx| {
+                        view_drag_reset.update(cx, |this, cx| {
+                            this.overview_rail_width = OVERVIEW_RAIL_DEFAULT_W;
+                            cx.notify();
+                        });
+                    },
+                ));
         }
 
         outer.into_any_element()

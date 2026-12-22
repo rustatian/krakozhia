@@ -1876,14 +1876,13 @@ impl Render for AppShell {
 
         let content = self.render_content(palette, cx);
         let workspace_body = match &self.route {
-            AppRoute::Home | AppRoute::Settings => crate::ui::kit::VerticalScrollViewport::new(
-                "krakozhia-workspace-scroll",
-                content,
-            )
-            .flex_1()
-            .size_full()
-            .content_p(px(Metrics::PAGE_EDGE))
-            .into_any_element(),
+            AppRoute::Home | AppRoute::Settings => {
+                crate::ui::kit::VerticalScrollViewport::new("krakozhia-workspace-scroll", content)
+                    .flex_1()
+                    .size_full()
+                    .content_p(px(Metrics::PAGE_EDGE))
+                    .into_any_element()
+            }
             _ => div()
                 .id("krakozhia-workspace-fixed")
                 .flex_1()

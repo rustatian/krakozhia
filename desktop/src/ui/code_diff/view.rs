@@ -803,14 +803,11 @@ impl RenderOnce for Diff {
                 },
             )
             .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(
-                        Scrollbar::vertical(&vertical_list)
-                            .viewport_from_layout()
-                            .mode(ScrollbarMode::Always),
-                    ),
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&vertical_list)
+                        .viewport_from_layout()
+                        .mode(ScrollbarMode::Always),
+                ),
             )
             .when(!soft_wrap && !is_split && snapshot.has_rows, |el| {
                 let reserve_right = unified_overflow > 0.0 && unified_w > reserve;
@@ -1404,7 +1401,12 @@ fn render_fold_row(
             .border_b_1()
             .border_color(palette.border_subtle)
             .cursor_pointer()
-            .hover(move |s| s.bg(resolve_hover_bg(palette.diff_hunk_bg.opacity(0.55), palette)))
+            .hover(move |s| {
+                s.bg(resolve_hover_bg(
+                    palette.diff_hunk_bg.opacity(0.55),
+                    palette,
+                ))
+            })
             .on_click(move |_, _window, cx| {
                 entity_expand.update(cx, |s, cx| {
                     s.expand_fold(fold_key, cx);

@@ -474,9 +474,7 @@ impl TutorialDetailView {
                             .border_color(palette.border_subtle)
                             .child(
                                 crate::ui::kit::HorizontalScrollViewport::new(
-                                    SharedString::from(format!(
-                                        "{id_prefix}-snippet-scroll-{cid}"
-                                    )),
+                                    SharedString::from(format!("{id_prefix}-snippet-scroll-{cid}")),
                                     div()
                                         .text_size(px(Metrics::TYPE_DESC))
                                         .font_family(MONO_FONT)

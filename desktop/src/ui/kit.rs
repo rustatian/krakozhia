@@ -4196,7 +4196,11 @@ mod tests {
         }
 
         impl gpui::Render for ViewportHarness {
-            fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
                 let modal_h = if self.modal_tall { 600. } else { 80. };
                 v_flex()
                     .size_full()
@@ -4260,7 +4264,10 @@ mod tests {
             let h = view.read(cx);
             (h.v_handle.clone(), h.modal_handle.clone())
         });
-        assert!(v_handle.max_offset().y > px(0.), "flex vertical viewport must overflow");
+        assert!(
+            v_handle.max_offset().y > px(0.),
+            "flex vertical viewport must overflow"
+        );
         assert!(
             modal_handle.max_offset().y > px(0.),
             "tall max_h_viewport modal must overflow"

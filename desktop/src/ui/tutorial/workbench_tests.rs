@@ -4904,8 +4904,8 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
 
 #[gpui::test]
 fn tutorial_guided_diff_scroll_isolation_and_fold_shrink(cx: &mut TestAppContext) {
-    use std::cell::Cell;
     use gpui::{Modifiers, MouseButton, px};
+    use std::cell::Cell;
 
     let (h, visual_cx) = open_connected_shell(cx);
 
@@ -5008,10 +5008,7 @@ fn tutorial_guided_diff_scroll_isolation_and_fold_shrink(cx: &mut TestAppContext
         expanded_viewport_h > px(400.),
         "expected tall guided diff viewport, got {expanded_viewport_h:?}"
     );
-    let inside_diff = gpui::point(
-        vp_bounds.origin.x + px(120.),
-        vp_bounds.origin.y + px(160.),
-    );
+    let inside_diff = gpui::point(vp_bounds.origin.x + px(120.), vp_bounds.origin.y + px(160.));
     assert!(
         inside_diff.y < px(1000.),
         "expected inside_diff to be visible in window, got {inside_diff:?} (vp={vp_bounds:?})"
@@ -5109,7 +5106,10 @@ fn tutorial_guided_diff_scroll_isolation_and_fold_shrink(cx: &mut TestAppContext
     let (collapsed, collapsed_viewport_h) = visual_cx.read_entity(&guided_diff_state, |s, _| {
         (s.is_file_collapsed_at(0), s.viewport_bounds().size.height)
     });
-    assert!(collapsed, "guided diff file 0 must be collapsed after click");
+    assert!(
+        collapsed,
+        "guided diff file 0 must be collapsed after click"
+    );
     assert!(
         collapsed_viewport_h < px(80.),
         "collapsed guided diff viewport must shrink below 80px (expanded={expanded_viewport_h:?}, collapsed={collapsed_viewport_h:?})"
