@@ -33,6 +33,7 @@ type LiveStore interface {
 	UpsertGitHubRepoLive(ctx context.Context, repo store.GitHubRepo) error
 	UpsertGitHubItemFromWebhook(ctx context.Context, item store.GitHubItem, preserveGraphQLFields bool) (store.UpsertGitHubItemResult, error)
 	UpsertGitHubComment(ctx context.Context, c store.GitHubComment) (created bool, commentCount int, reviewDecision string, err error)
+	SetReviewThreadResolved(ctx context.Context, threadID string, commentIDs []string, resolved bool) (itemID string, updated int64, err error)
 	UpsertGitHubCheckRun(ctx context.Context, cr store.GitHubCheckRun) ([]string, error)
 	PruneGitHubLiveData(ctx context.Context, deliveryBefore, checkBefore time.Time) (deliveriesDeleted, checksDeleted int64, err error)
 }
@@ -205,6 +206,37 @@ query($owner: String!, $name: String!, $cursor: String) {
         parent { number }
         subIssuesSummary { total completed }
         comments { totalCount }
+      }
+    }
+  }
+}`
+
+const reconcilePRReviewThreadsQuery = `
+query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          isResolved
+          comments(first: 100) {
+            pageInfo { hasNextPage endCursor }
+            nodes { databaseId }
+          }
+        }
+      }
+    }
+  }
+}`
+
+const reconcileReviewThreadCommentsQuery = `
+query($id: ID!, $cursor: String) {
+  node(id: $id) {
+    ... on PullRequestReviewThread {
+      comments(first: 100, after: $cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { databaseId }
       }
     }
   }
@@ -537,6 +569,8 @@ func (s *Syncer) reconcileAll(ctx context.Context) (SyncSummary, error) {
 			Action:          "reconciled",
 			AffectsProjects: true,
 			AffectsStats:    true,
+			AffectsJobs:     sum.ItemsChanged > 0,
+			WakeJobs:        sum.ItemsChanged > 0,
 			OccurredAt:      now,
 		})
 	}
@@ -566,7 +600,7 @@ func (s *Syncer) reconcileSingleRepo(ctx context.Context, fullName string) (Sync
 	if !ok {
 		return sum, nil
 	}
-	tok, instID, err := s.appAuth.TokenForOwner(ctx, owner)
+	installations, err := s.appAuth.ListInstallations(ctx)
 	if err != nil {
 		if ctx.Err() != nil {
 			return sum, ctx.Err()
@@ -574,8 +608,48 @@ func (s *Syncer) reconcileSingleRepo(ctx context.Context, fullName string) (Sync
 		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: %v", owner+"/"+name, err))
 		return sum, nil
 	}
+	var matched *AppInstallation
+	for i := range installations {
+		if strings.EqualFold(installations[i].AccountLogin, owner) {
+			matched = &installations[i]
+			break
+		}
+	}
+	if matched == nil {
+		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: no github app installation found for owner %q", owner+"/"+name, owner))
+		return sum, nil
+	}
+	if matched.SuspendedAt != nil {
+		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: github app installation %d for owner %q is suspended", owner+"/"+name, matched.ID, owner))
+		return sum, nil
+	}
+	accountType, ok := normalizeAccountType(matched.AccountType)
+	if !ok {
+		sum.Errors = append(sum.Errors, fmt.Sprintf("installation %d: unsupported account type %q", matched.ID, matched.AccountType))
+		return sum, nil
+	}
+	if err := s.liveStore.UpsertGitHubInstallation(ctx, store.GitHubInstallation{
+		ID:           matched.ID,
+		AccountLogin: strings.TrimSpace(matched.AccountLogin),
+		AccountType:  accountType,
+		SuspendedAt:  matched.SuspendedAt,
+	}); err != nil {
+		if ctx.Err() != nil {
+			return sum, ctx.Err()
+		}
+		sum.Errors = append(sum.Errors, fmt.Sprintf("installation %d: upsert: %v", matched.ID, err))
+		return sum, nil
+	}
+	tok, err := s.appAuth.TokenForInstallation(ctx, matched.ID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return sum, ctx.Err()
+		}
+		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: token: %v", owner+"/"+name, err))
+		return sum, nil
+	}
 	now := s.now().UTC()
-	return s.reconcileRepo(ctx, instID, owner, name, owner+"/"+name, tok, now, now.Add(-s.closedLookback), now.Add(-detailBackfillLookback)), ctx.Err()
+	return s.reconcileRepo(ctx, matched.ID, owner, name, owner+"/"+name, tok, now, now.Add(-s.closedLookback), now.Add(-detailBackfillLookback)), ctx.Err()
 }
 
 func (s *Syncer) reconcileRepo(
@@ -689,7 +763,7 @@ func (s *Syncer) reconcileRepo(
 		}
 	}
 
-	if len(fetched.errs) == 0 && !writeFailed {
+	if len(sum.Errors) == 0 && !writeFailed {
 		repoRecord.SyncHash = computeRepoSyncHash(repoRecord.Description, fetched.milestones, fetched.items)
 		if err := s.liveStore.UpsertGitHubRepoLive(ctx, repoRecord); err != nil {
 			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: save sync hash: %v", canonicalFull, err))
@@ -977,7 +1051,7 @@ func livePRNodeToItem(owner, fullName, project string, pr *gqlLivePRNode, now ti
 		authorLogin = strings.TrimSpace(pr.Author.Login)
 	}
 	if pr.Milestone != nil {
-		msTitle = pr.Milestone.Title
+		msTitle = strings.TrimSpace(pr.Milestone.Title)
 	}
 	return sanitizeItem(store.GitHubItem{
 		ID:                 fmt.Sprintf("%s#pr:%d", fullName, pr.Number),
@@ -997,7 +1071,7 @@ func livePRNodeToItem(owner, fullName, project string, pr *gqlLivePRNode, now ti
 		AuthorLogin:        authorLogin,
 		Assignees:          assignees,
 		RequestedReviewers: reviewers,
-		IsDraft:            pr.IsDraft,
+		IsDraft:            state == "draft",
 		HeadRef:            strings.TrimSpace(pr.HeadRefName),
 		HeadSHA:            strings.TrimSpace(pr.HeadRefOid),
 		BaseRef:            strings.TrimSpace(pr.BaseRefName),
@@ -1032,7 +1106,7 @@ func liveIssueNodeToItem(owner, fullName, project string, is *gqlLiveIssueNode, 
 		issueType = is.IssueType.Name
 	}
 	if is.Milestone != nil {
-		msTitle = is.Milestone.Title
+		msTitle = strings.TrimSpace(is.Milestone.Title)
 	}
 	var parentNum *int
 	if is.Parent != nil && is.Parent.Number > 0 {
@@ -1107,6 +1181,9 @@ func (s *Syncer) backfillItemDetails(
 	}
 	if err := s.syncPRReviewComments(ctx, repoPath, fullName, item.ID, item.Number, token, now); err != nil {
 		errs = append(errs, fmt.Sprintf("%s#%d review comments: %v", fullName, item.Number, err))
+	}
+	if err := s.syncPRReviewThreads(ctx, owner, name, fullName, item.Number, token); err != nil {
+		errs = append(errs, fmt.Sprintf("%s#%d review threads: %v", fullName, item.Number, err))
 	}
 	if item.HeadSHA == "" || seenSHAs[item.HeadSHA] {
 		return errs
@@ -1246,6 +1323,101 @@ func (s *Syncer) syncPRReviewComments(ctx context.Context, repoPath, fullName, i
 	return fmt.Errorf("exceeded %d pages", maxRESTPages)
 }
 
+func (s *Syncer) syncPRReviewThreads(ctx context.Context, owner, name, fullName string, number int, token string) error {
+	var cursor any
+	for range maxSyncPages {
+		var resp struct {
+			Repository *struct {
+				PullRequest *struct {
+					ReviewThreads struct {
+						PageInfo gqlPageInfo `json:"pageInfo"`
+						Nodes    []struct {
+							ID         string `json:"id"`
+							IsResolved bool   `json:"isResolved"`
+							Comments   struct {
+								PageInfo gqlPageInfo `json:"pageInfo"`
+								Nodes    []struct {
+									DatabaseID int64 `json:"databaseId"`
+								} `json:"nodes"`
+							} `json:"comments"`
+						} `json:"nodes"`
+					} `json:"reviewThreads"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		}
+		vars := map[string]any{"owner": owner, "name": name, "number": number, "cursor": cursor}
+		if err := s.doGraphQL(ctx, token, reconcilePRReviewThreadsQuery, vars, &resp); err != nil {
+			return err
+		}
+		if resp.Repository == nil || resp.Repository.PullRequest == nil {
+			return nil
+		}
+		rt := &resp.Repository.PullRequest.ReviewThreads
+		for i := range rt.Nodes {
+			th := &rt.Nodes[i]
+			threadID := strings.TrimSpace(th.ID)
+			if threadID == "" {
+				continue
+			}
+			commentIDs := make([]string, 0, len(th.Comments.Nodes))
+			for _, c := range th.Comments.Nodes {
+				if c.DatabaseID > 0 {
+					commentIDs = append(commentIDs, fmt.Sprintf("%s#review_inline:%d", fullName, c.DatabaseID))
+				}
+			}
+			if th.Comments.PageInfo.HasNextPage && th.Comments.PageInfo.EndCursor != "" {
+				more, err := s.fetchRemainingReviewThreadCommentIDs(ctx, fullName, threadID, th.Comments.PageInfo.EndCursor, token)
+				if err != nil {
+					return err
+				}
+				commentIDs = append(commentIDs, more...)
+			}
+			if _, _, err := s.liveStore.SetReviewThreadResolved(ctx, threadID, commentIDs, th.IsResolved); err != nil {
+				return err
+			}
+		}
+		if !rt.PageInfo.HasNextPage || rt.PageInfo.EndCursor == "" {
+			return nil
+		}
+		cursor = rt.PageInfo.EndCursor
+	}
+	return fmt.Errorf("exceeded %d pages", maxSyncPages)
+}
+
+func (s *Syncer) fetchRemainingReviewThreadCommentIDs(ctx context.Context, fullName, threadID, cursor, token string) ([]string, error) {
+	var out []string
+	nextCursor := cursor
+	for range maxSyncPages {
+		var resp struct {
+			Node *struct {
+				Comments struct {
+					PageInfo gqlPageInfo `json:"pageInfo"`
+					Nodes    []struct {
+						DatabaseID int64 `json:"databaseId"`
+					} `json:"nodes"`
+				} `json:"comments"`
+			} `json:"node"`
+		}
+		vars := map[string]any{"id": threadID, "cursor": nextCursor}
+		if err := s.doGraphQL(ctx, token, reconcileReviewThreadCommentsQuery, vars, &resp); err != nil {
+			return nil, err
+		}
+		if resp.Node == nil {
+			return out, nil
+		}
+		for _, c := range resp.Node.Comments.Nodes {
+			if c.DatabaseID > 0 {
+				out = append(out, fmt.Sprintf("%s#review_inline:%d", fullName, c.DatabaseID))
+			}
+		}
+		if !resp.Node.Comments.PageInfo.HasNextPage || resp.Node.Comments.PageInfo.EndCursor == "" {
+			return out, nil
+		}
+		nextCursor = resp.Node.Comments.PageInfo.EndCursor
+	}
+	return nil, fmt.Errorf("review thread %s comments exceeded %d pages", threadID, maxSyncPages)
+}
+
 func (s *Syncer) syncCommitCheckRuns(ctx context.Context, repoPath, fullName, headSHA, token string, now time.Time) error {
 	nextURL := fmt.Sprintf("%s/commits/%s/check-runs?per_page=100", repoPath, url.PathEscape(headSHA))
 	for range maxRESTPages {
@@ -1267,6 +1439,15 @@ func (s *Syncer) syncCommitCheckRuns(ctx context.Context, repoPath, fullName, he
 			if cr.Output != nil {
 				summary = cmp.Or(cr.Output.Summary, cr.Output.Title)
 			}
+			startedAt := parseOptionalTime(cr.StartedAt)
+			completedAt := parseOptionalTime(cr.CompletedAt)
+			updatedAt := now
+			switch {
+			case completedAt != nil:
+				updatedAt = *completedAt
+			case startedAt != nil:
+				updatedAt = *startedAt
+			}
 			if _, err := s.liveStore.UpsertGitHubCheckRun(ctx, store.GitHubCheckRun{
 				ID:           fmt.Sprintf("%s#check_run:%d", fullName, cr.ID),
 				RepoFullName: fullName,
@@ -1278,9 +1459,9 @@ func (s *Syncer) syncCommitCheckRuns(ctx context.Context, repoPath, fullName, he
 				Conclusion:   strings.ToLower(strings.TrimSpace(cr.Conclusion)),
 				DetailsURL:   cmp.Or(strings.TrimSpace(cr.DetailsURL), strings.TrimSpace(cr.HTMLURL)),
 				Summary:      redactAndTruncate(summary, maxSummaryRunes),
-				StartedAt:    parseOptionalTime(cr.StartedAt),
-				CompletedAt:  parseOptionalTime(cr.CompletedAt),
-				UpdatedAt:    now,
+				StartedAt:    startedAt,
+				CompletedAt:  completedAt,
+				UpdatedAt:    updatedAt,
 			}); err != nil {
 				return err
 			}
@@ -1359,40 +1540,5 @@ func (s *Syncer) doRESTGet(ctx context.Context, token, rawURL string, out any) (
 	if err := json.Unmarshal(body, out); err != nil {
 		return "", fmt.Errorf("decode github REST response: %w", err)
 	}
-	return parseRESTNextLink(resp.Header.Values("Link"), s.parsedRESTBase)
-}
-
-func parseRESTNextLink(values []string, allowedBase *url.URL) (string, error) {
-	for _, header := range values {
-		for entry := range strings.SplitSeq(header, ",") {
-			linkPart, params, ok := strings.Cut(entry, ";")
-			if !ok {
-				continue
-			}
-			isNext := false
-			for param := range strings.SplitSeq(params, ";") {
-				key, val, hasEq := strings.Cut(strings.TrimSpace(param), "=")
-				if !hasEq || !strings.EqualFold(strings.TrimSpace(key), "rel") {
-					continue
-				}
-				if strings.EqualFold(strings.Trim(strings.TrimSpace(val), `"`), "next") {
-					isNext = true
-					break
-				}
-			}
-			if !isNext {
-				continue
-			}
-			raw := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(linkPart), "<"), ">")
-			nextParsed, err := url.Parse(raw)
-			if err != nil || nextParsed.Scheme == "" || nextParsed.Host == "" {
-				return "", errors.New("github pagination next link is invalid")
-			}
-			if !strings.EqualFold(nextParsed.Scheme, allowedBase.Scheme) || !strings.EqualFold(nextParsed.Host, allowedBase.Host) {
-				return "", errors.New("github pagination next link points outside configured base URL")
-			}
-			return raw, nil
-		}
-	}
-	return "", nil
+	return parseNextLink(resp.Header.Values("Link"), s.parsedRESTBase)
 }

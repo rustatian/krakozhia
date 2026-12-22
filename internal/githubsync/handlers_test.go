@@ -178,12 +178,17 @@ func (f *fakeEventStore) UpsertGitHubItemFromWebhook(_ context.Context, it store
 	}
 	prev, exists := f.items[it.ID]
 	if exists && preserveGraphQLFields {
-		it.IssueType = prev.IssueType
+		if it.IssueType == "" {
+			it.IssueType = prev.IssueType
+		}
 		it.ParentNumber = prev.ParentNumber
 		it.SubIssuesTotal = prev.SubIssuesTotal
 		it.SubIssuesCompleted = prev.SubIssuesCompleted
 	}
-	if exists && it.CommentCount == 0 {
+	if exists && it.ReviewDecision == "" && (preserveGraphQLFields || prev.ReviewDecision != "review_required") {
+		it.ReviewDecision = prev.ReviewDecision
+	}
+	if exists && prev.CommentCount > 0 {
 		it.CommentCount = prev.CommentCount
 	}
 	if it.Kind == "pr" && it.HeadSHA != "" {
@@ -194,12 +199,14 @@ func (f *fakeEventStore) UpsertGitHubItemFromWebhook(_ context.Context, it store
 		it.ChecksPending = pending
 	}
 	it.ContentHash = store.HashGitHubItem(it)
-	changed := !exists || prev.ContentHash != it.ContentHash || prev.State != it.State || prev.HeadSHA != it.HeadSHA || prev.ChecksState != it.ChecksState
+	contentChanged := !exists || prev.ContentHash != it.ContentHash
+	changed := contentChanged || prev.State != it.State || prev.HeadSHA != it.HeadSHA || prev.ChecksState != it.ChecksState
 	rollupChanged := !exists && it.ChecksState != "" || (exists && prev.ChecksState != it.ChecksState)
 	openChanged := !exists || (prev.State == "open" || prev.State == "draft") != (it.State == "open" || it.State == "draft")
 	f.items[it.ID] = it
 	return store.UpsertGitHubItemResult{
 		Changed:            changed,
+		ContentChanged:     contentChanged,
 		Item:               it,
 		CheckRollupChanged: rollupChanged,
 		OpenCountsChanged:  openChanged,
@@ -215,7 +222,11 @@ func (f *fakeEventStore) UpsertGitHubComment(_ context.Context, c store.GitHubCo
 	if c.ID == "" {
 		c.ID = fmt.Sprintf("%s#%s:%d", c.RepoFullName, c.CommentKind, c.GitHubID)
 	}
-	_, exists := f.comments[c.ID]
+	prev, exists := f.comments[c.ID]
+	if exists && c.ThreadID == "" {
+		c.ThreadID = prev.ThreadID
+		c.IsResolved = prev.IsResolved
+	}
 	f.comments[c.ID] = c
 	count := f.recomputeCommentsLocked(c.ItemID)
 	return !exists, count, f.items[c.ItemID].ReviewDecision, nil
@@ -268,22 +279,30 @@ func (f *fakeEventStore) recomputeCommentsLocked(itemID string) int {
 	return count
 }
 
-func (f *fakeEventStore) SetReviewThreadResolved(_ context.Context, threadID string, resolved bool) (string, int64, error) {
+func (f *fakeEventStore) SetReviewThreadResolved(_ context.Context, threadID string, commentIDs []string, resolved bool) (string, int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastThreadID = threadID
 	f.lastThreadResolved = resolved
+	idSet := make(map[string]bool, len(commentIDs))
+	for _, cid := range commentIDs {
+		if cid != "" {
+			idSet[cid] = true
+		}
+	}
 	var itemID string
 	var updated int64
 	for id, c := range f.comments {
-		if c.ThreadID == threadID {
-			c.IsResolved = resolved
-			f.comments[id] = c
-			if itemID == "" {
-				itemID = c.ItemID
-			}
-			updated++
+		if c.ThreadID != threadID && !idSet[id] {
+			continue
 		}
+		c.ThreadID = threadID
+		c.IsResolved = resolved
+		f.comments[id] = c
+		if itemID == "" {
+			itemID = c.ItemID
+		}
+		updated++
 	}
 	f.threadUpdatedCount = updated
 	return itemID, updated, nil
@@ -410,14 +429,18 @@ func TestEventProcessorPullRequestAndIssueLifecycle(t *testing.T) {
 	proc := newTestEventProcessor(t, st, bus, nil, "rustatian", "")
 
 	steps := []struct {
-		name        string
-		event       string
-		payload     string
-		wantID      string
-		wantState   string
-		wantDraft   bool
-		wantProject string
-		wantHeadSHA string
+		name            string
+		event           string
+		payload         string
+		wantID          string
+		wantState       string
+		wantDraft       bool
+		wantProject     string
+		wantHeadSHA     string
+		wantActivity    bool
+		wantAffectsProj bool
+		wantAffectsJobs bool
+		wantWakeJobs    bool
 	}{
 		{
 			name:  "pr opened uses project_repos",
@@ -436,19 +459,24 @@ func TestEventProcessorPullRequestAndIssueLifecycle(t *testing.T) {
 					"created_at": "2026-12-22T10:00:00Z", "updated_at": "2026-12-22T10:00:00Z"
 				}
 			}`,
-			wantID:      "rustatian/krakozhia#pr:42",
-			wantState:   "open",
-			wantProject: "kb-main",
-			wantHeadSHA: "sha1",
+			wantID:          "rustatian/krakozhia#pr:42",
+			wantState:       "open",
+			wantProject:     "kb-main",
+			wantHeadSHA:     "sha1",
+			wantActivity:    true,
+			wantAffectsProj: true,
+			wantAffectsJobs: true,
+			wantWakeJobs:    true,
 		},
 		{
-			name:  "pr synchronize updates head_sha",
+			name:  "pr synchronize updates head_sha without activity or job wake",
 			event: "pull_request",
 			payload: `{
 				"action": "synchronize",
 				"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
 				"pull_request": {
 					"number": 42, "state": "open", "draft": false, "title": "Add webhooks", "body": "Live stream",
+					"labels": [{"name": "Feature"}],
 					"head": {"ref": "feat/hooks", "sha": "sha2"},
 					"base": {"ref": "main", "sha": "base1"},
 					"updated_at": "2026-12-22T10:05:00Z"
@@ -460,58 +488,90 @@ func TestEventProcessorPullRequestAndIssueLifecycle(t *testing.T) {
 			wantHeadSHA: "sha2",
 		},
 		{
-			name:  "pr converted_to_draft sets draft state",
+			name:  "pr labeled suppresses activity",
+			event: "pull_request",
+			payload: `{
+				"action": "labeled",
+				"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
+				"pull_request": {
+					"number": 42, "state": "open", "draft": false, "title": "Add webhooks", "body": "Live stream",
+					"labels": [{"name": "Feature"}, {"name": "size/m"}],
+					"head": {"ref": "feat/hooks", "sha": "sha2"},
+					"base": {"ref": "main", "sha": "base1"},
+					"updated_at": "2026-12-22T10:05:30Z"
+				}
+			}`,
+			wantID:          "rustatian/krakozhia#pr:42",
+			wantState:       "open",
+			wantProject:     "kb-main",
+			wantHeadSHA:     "sha2",
+			wantAffectsJobs: true,
+			wantWakeJobs:    true,
+		},
+		{
+			name:  "pr converted_to_draft sets draft state without activity",
 			event: "pull_request",
 			payload: `{
 				"action": "converted_to_draft",
 				"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
 				"pull_request": {
 					"number": 42, "state": "open", "draft": true, "title": "Add webhooks", "body": "Live stream",
+					"labels": [{"name": "Feature"}, {"name": "size/m"}],
 					"head": {"ref": "feat/hooks", "sha": "sha2"},
 					"updated_at": "2026-12-22T10:06:00Z"
 				}
 			}`,
-			wantID:      "rustatian/krakozhia#pr:42",
-			wantState:   "draft",
-			wantDraft:   true,
-			wantProject: "kb-main",
-			wantHeadSHA: "sha2",
+			wantID:          "rustatian/krakozhia#pr:42",
+			wantState:       "draft",
+			wantDraft:       true,
+			wantProject:     "kb-main",
+			wantHeadSHA:     "sha2",
+			wantAffectsJobs: true,
+			wantWakeJobs:    true,
 		},
 		{
-			name:  "pr ready_for_review clears draft state",
+			name:  "pr ready_for_review clears draft state without activity",
 			event: "pull_request",
 			payload: `{
 				"action": "ready_for_review",
 				"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
 				"pull_request": {
 					"number": 42, "state": "open", "draft": false, "title": "Add webhooks", "body": "Live stream",
+					"labels": [{"name": "Feature"}, {"name": "size/m"}],
 					"head": {"ref": "feat/hooks", "sha": "sha2"},
 					"updated_at": "2026-12-22T10:07:00Z"
 				}
 			}`,
-			wantID:      "rustatian/krakozhia#pr:42",
-			wantState:   "open",
-			wantDraft:   false,
-			wantProject: "kb-main",
-			wantHeadSHA: "sha2",
+			wantID:          "rustatian/krakozhia#pr:42",
+			wantState:       "open",
+			wantDraft:       false,
+			wantProject:     "kb-main",
+			wantHeadSHA:     "sha2",
+			wantAffectsJobs: true,
+			wantWakeJobs:    true,
 		},
 		{
-			name:  "pr closed merged sets merged state",
+			name:  "pr closed merged sets merged state with activity",
 			event: "pull_request",
 			payload: `{
 				"action": "closed",
 				"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
 				"pull_request": {
 					"number": 42, "state": "closed", "merged": true, "title": "Add webhooks", "body": "Live stream",
+					"labels": [{"name": "Feature"}, {"name": "size/m"}],
 					"head": {"ref": "feat/hooks", "sha": "sha2"},
 					"closed_at": "2026-12-22T10:10:00Z", "merged_at": "2026-12-22T10:10:00Z",
 					"updated_at": "2026-12-22T10:10:00Z"
 				}
 			}`,
-			wantID:      "rustatian/krakozhia#pr:42",
-			wantState:   "merged",
-			wantProject: "kb-main",
-			wantHeadSHA: "sha2",
+			wantID:          "rustatian/krakozhia#pr:42",
+			wantState:       "merged",
+			wantProject:     "kb-main",
+			wantHeadSHA:     "sha2",
+			wantActivity:    true,
+			wantAffectsProj: true,
+			wantAffectsJobs: true,
+			wantWakeJobs:    true,
 		},
 		{
 			name:  "issue opened resolves short repo alias",
@@ -525,12 +585,16 @@ func TestEventProcessorPullRequestAndIssueLifecycle(t *testing.T) {
 					"created_at": "2026-12-22T11:00:00Z", "updated_at": "2026-12-22T11:00:00Z"
 				}
 			}`,
-			wantID:      "rustatian/short-app#issue:7",
-			wantState:   "open",
-			wantProject: "canonical-app",
+			wantID:          "rustatian/short-app#issue:7",
+			wantState:       "open",
+			wantProject:     "canonical-app",
+			wantActivity:    true,
+			wantAffectsProj: true,
+			wantAffectsJobs: true,
+			wantWakeJobs:    true,
 		},
 		{
-			name:  "issue edited updates title and body",
+			name:  "issue edited updates title and body without activity",
 			event: "issues",
 			payload: `{
 				"action": "edited",
@@ -541,12 +605,14 @@ func TestEventProcessorPullRequestAndIssueLifecycle(t *testing.T) {
 					"updated_at": "2026-12-22T11:05:00Z"
 				}
 			}`,
-			wantID:      "rustatian/short-app#issue:7",
-			wantState:   "open",
-			wantProject: "canonical-app",
+			wantID:          "rustatian/short-app#issue:7",
+			wantState:       "open",
+			wantProject:     "canonical-app",
+			wantAffectsJobs: true,
+			wantWakeJobs:    true,
 		},
 		{
-			name:  "issue closed sets closed state",
+			name:  "issue closed sets closed state with activity",
 			event: "issues",
 			payload: `{
 				"action": "closed",
@@ -556,9 +622,13 @@ func TestEventProcessorPullRequestAndIssueLifecycle(t *testing.T) {
 					"closed_at": "2026-12-22T11:10:00Z", "updated_at": "2026-12-22T11:10:00Z"
 				}
 			}`,
-			wantID:      "rustatian/short-app#issue:7",
-			wantState:   "closed",
-			wantProject: "canonical-app",
+			wantID:          "rustatian/short-app#issue:7",
+			wantState:       "closed",
+			wantProject:     "canonical-app",
+			wantActivity:    true,
+			wantAffectsProj: true,
+			wantAffectsJobs: true,
+			wantWakeJobs:    true,
 		},
 	}
 
@@ -583,8 +653,17 @@ func TestEventProcessorPullRequestAndIssueLifecycle(t *testing.T) {
 			if len(evs) != 1 {
 				t.Fatalf("events len = %d, want 1: %+v", len(evs), evs)
 			}
-			if evs[0].Topic != eventbus.TopicGitHub || evs[0].Action != "item.upserted" || evs[0].Activity == nil {
-				t.Fatalf("event = %+v, want TopicGitHub item.upserted with Activity", evs[0])
+			ev := evs[0]
+			if ev.Topic != eventbus.TopicGitHub || ev.Action != "item.upserted" {
+				t.Fatalf("event = %+v, want TopicGitHub item.upserted", ev)
+			}
+			if (ev.Activity != nil) != tc.wantActivity {
+				t.Fatalf("event.Activity present = %v, want %v (ev=%+v)", ev.Activity != nil, tc.wantActivity, ev)
+			}
+			if ev.AffectsProjects != tc.wantAffectsProj || ev.AffectsJobs != tc.wantAffectsJobs || ev.WakeJobs != tc.wantWakeJobs {
+				t.Fatalf("event flags = (proj=%v jobs=%v wake=%v), want (%v %v %v)",
+					ev.AffectsProjects, ev.AffectsJobs, ev.WakeJobs,
+					tc.wantAffectsProj, tc.wantAffectsJobs, tc.wantWakeJobs)
 			}
 		})
 	}
@@ -743,31 +822,42 @@ func TestEventProcessorCommentsReviewsAndThreads(t *testing.T) {
 		})
 	}
 
-	// Verify pull_request_review_thread resolved and unresolved.
+	// Verify pull_request_review_thread binds comment IDs when thread_id starts empty,
+	// and preserves thread_id/is_resolved across inline comment edits.
 	c := st.comments["rustatian/krakozhia#review_inline:301"]
-	c.ThreadID = "PRRT_thread1"
-	st.comments[c.ID] = c
-
-	for _, action := range []string{"resolved", "unresolved"} {
+	for _, action := range []string{"resolved", "unresolved", "resolved"} {
 		payload := fmt.Sprintf(`{
 			"action": %q,
 			"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
 			"pull_request": {"number": 9},
-			"thread": {"node_id": "PRRT_thread1"}
+			"thread": {"node_id": "PRRT_thread1", "comments": [{"id": 301}]}
 		}`, action)
 		res, _, err := proc.Process(t.Context(), "pull_request_review_thread", "thread-"+action, []byte(payload))
 		if err != nil || res != "ok" {
 			t.Fatalf("thread %s = (%q, %v), want (ok, nil)", action, res, err)
 		}
 		want := action == "resolved"
-		if st.comments[c.ID].IsResolved != want {
-			t.Fatalf("IsResolved after %s = %v, want %v", action, st.comments[c.ID].IsResolved, want)
+		got := st.comments[c.ID]
+		if got.ThreadID != "PRRT_thread1" || got.IsResolved != want {
+			t.Fatalf("after %s got thread=%q resolved=%v, want (PRRT_thread1, %v)", action, got.ThreadID, got.IsResolved, want)
 		}
 		evs := collectEvents(sub)
 		if len(evs) != 1 || evs[0].Action != "comment.updated" || evs[0].Activity != nil {
 			t.Fatalf("thread %s events = %+v, want single comment.updated without Activity", action, evs)
 		}
 	}
+	if res, _, err := proc.Process(t.Context(), "pull_request_review_comment", "inline-edit", []byte(`{
+		"action": "edited",
+		"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
+		"pull_request": {"number": 9, "title": "PR 9", "state": "open"},
+		"comment": {"id": 301, "body": "Edited inline", "path": "a.go", "line": 12, "side": "right", "user": {"login": "carol"}}
+	}`)); err != nil || res != "ok" {
+		t.Fatalf("inline comment edit = (%q, %v), want (ok, nil)", res, err)
+	}
+	if got := st.comments[c.ID]; got.ThreadID != "PRRT_thread1" || !got.IsResolved {
+		t.Fatalf("inline edit lost thread state: %+v", got)
+	}
+	_ = collectEvents(sub)
 
 	// Unknown thread enqueues hydration.
 	res, _, err := proc.Process(t.Context(), "pull_request_review_thread", "thread-miss", []byte(`{
@@ -1169,6 +1259,28 @@ func TestEventProcessorPartialRepoEventsAndRemainingHandlers(t *testing.T) {
 		t.Fatalf("release repo = %+v", st.repos["rustatian/krakozhia"])
 	}
 
+	// prereleased action and prerelease=true releases are ignored.
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "prereleased action",
+			payload: `{"action":"prereleased","repository":{"full_name":"rustatian/krakozhia","name":"krakozhia"},"release":{"tag_name":"v1.2.4-rc1","draft":false,"prerelease":true}}`,
+		},
+		{
+			name:    "published prerelease",
+			payload: `{"action":"published","repository":{"full_name":"rustatian/krakozhia","name":"krakozhia"},"release":{"tag_name":"v1.2.4-rc2","draft":false,"prerelease":true}}`,
+		},
+	} {
+		if res, _, err := proc.Process(t.Context(), "release", "rel-"+tc.name, []byte(tc.payload)); err != nil || res != "ignored" {
+			t.Fatalf("%s = (%q, %v), want (ignored, nil)", tc.name, res, err)
+		}
+	}
+	if st.repos["rustatian/krakozhia"].LatestReleaseTag != "v1.2.3" {
+		t.Fatalf("prerelease overwrote latest_release_tag: %q", st.repos["rustatian/krakozhia"].LatestReleaseTag)
+	}
+
 	// milestone created truncates description to 2000 runes and redacts secret.
 	msPayload := fmt.Sprintf(`{
 		"action": "created",
@@ -1183,7 +1295,8 @@ func TestEventProcessorPartialRepoEventsAndRemainingHandlers(t *testing.T) {
 		t.Fatalf("milestone = %+v", ms)
 	}
 
-	// discussion created and deleted.
+	// discussion created, category_changed, and deleted (propagating AffectsProjects).
+	_ = collectEvents(sub)
 	discPayload := `{
 		"action": "created",
 		"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
@@ -1195,6 +1308,18 @@ func TestEventProcessorPartialRepoEventsAndRemainingHandlers(t *testing.T) {
 	if st.items["rustatian/krakozhia#discussion:12"].IssueType != "Ideas" {
 		t.Fatalf("discussion item = %+v", st.items["rustatian/krakozhia#discussion:12"])
 	}
+	discCat := `{
+		"action": "category_changed",
+		"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
+		"discussion": {"number": 12, "state": "open", "title": "RFC", "body": "Proposal", "category": {"name": "Q&A"}}
+	}`
+	if res, _, err := proc.Process(t.Context(), "discussion", "disc-cat", []byte(discCat)); err != nil || res != "ok" {
+		t.Fatalf("discussion.category_changed = (%q, %v), want (ok, nil)", res, err)
+	}
+	if st.items["rustatian/krakozhia#discussion:12"].IssueType != "Q&A" {
+		t.Fatalf("discussion category after category_changed = %q, want Q&A", st.items["rustatian/krakozhia#discussion:12"].IssueType)
+	}
+	_ = collectEvents(sub)
 	discDel := `{
 		"action": "deleted",
 		"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
@@ -1205,6 +1330,10 @@ func TestEventProcessorPartialRepoEventsAndRemainingHandlers(t *testing.T) {
 	}
 	if st.items["rustatian/krakozhia#discussion:12"].State != "closed" {
 		t.Fatalf("deleted discussion state = %q, want closed", st.items["rustatian/krakozhia#discussion:12"].State)
+	}
+	delEvs := collectEvents(sub)
+	if len(delEvs) != 1 || delEvs[0].Action != "item.deleted" || !delEvs[0].AffectsProjects {
+		t.Fatalf("discussion.deleted events = %+v, want single item.deleted with AffectsProjects=true", delEvs)
 	}
 
 	// check_suite emits checks.updated without Activity and does not insert synthetic check_run.

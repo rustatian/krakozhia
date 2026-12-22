@@ -390,7 +390,7 @@ func TestGitHubLiveRollupsAndPreservation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("inline comment upsert: %v", err)
 	}
-	itemID, resolvedRows, err := s.SetReviewThreadResolved(ctx, "PRRT_1", true)
+	itemID, resolvedRows, err := s.SetReviewThreadResolved(ctx, "PRRT_1", nil, true)
 	if err != nil || itemID != prRes.Item.ID || resolvedRows != 1 {
 		t.Fatalf("SetReviewThreadResolved = (%q, %d, %v), want (%q, 1, nil)", itemID, resolvedRows, err, prRes.Item.ID)
 	}
@@ -1005,6 +1005,261 @@ func TestUpsertGitHubRepoLiveUnknownInstallationAndMilestones(t *testing.T) {
 	}
 	if len(ms) != 1 || ms[0].Number != 1 || ms[0].Title != "v1.0 final" || ms[0].State != "closed" {
 		t.Fatalf("milestones = %+v, want single closed milestone #1 v1.0 final", ms)
+	}
+}
+
+func TestGitHubLiveThreadBindingOscillationAndFilters(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	if err := s.UpsertGitHubRepoLive(ctx, store.GitHubRepo{
+		FullName: "rustatian/krakozhia",
+		Owner:    "rustatian",
+		Name:     "krakozhia",
+		Project:  "krakozhia",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepoLive: %v", err)
+	}
+
+	// Missing repo FK on UpsertGitHubCheckRun maps to ErrNotFound.
+	if _, err := s.UpsertGitHubCheckRun(ctx, store.GitHubCheckRun{
+		ID:           "missing/repo#check_run:1",
+		RepoFullName: "missing/repo",
+		HeadSHA:      "sha-missing",
+		SourceKind:   "check_run",
+		Name:         "ci",
+		Status:       "queued",
+		UpdatedAt:    now,
+	}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("UpsertGitHubCheckRun missing repo err = %v, want ErrNotFound", err)
+	}
+
+	// Insert PR and verify ContentChanged vs metadata-only change.
+	prRes, err := s.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "rustatian/krakozhia",
+		Owner:           "rustatian",
+		Project:         "krakozhia",
+		Kind:            "pr",
+		Number:          90,
+		State:           "open",
+		Title:           "Thread persistence",
+		Body:            "Initial body",
+		HeadSHA:         "sha-1",
+		ReviewDecision:  "review_required",
+		CommentCount:    3,
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now,
+	}, false)
+	if err != nil {
+		t.Fatalf("insert PR: %v", err)
+	}
+	if !prRes.Changed || !prRes.ContentChanged {
+		t.Fatalf("insert PR result = %+v, want Changed=true ContentChanged=true", prRes)
+	}
+
+	// Metadata-only update (head_sha) keeps ContentChanged=false and preserves review_required + comment_count=3 on webhook.
+	metaRes, err := s.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "rustatian/krakozhia",
+		Owner:           "rustatian",
+		Project:         "krakozhia",
+		Kind:            "pr",
+		Number:          90,
+		State:           "open",
+		Title:           "Thread persistence",
+		Body:            "Initial body",
+		HeadSHA:         "sha-2",
+		CommentCount:    1,
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now.Add(time.Minute),
+	}, true)
+	if err != nil {
+		t.Fatalf("webhook meta update: %v", err)
+	}
+	if !metaRes.Changed || metaRes.ContentChanged {
+		t.Fatalf("meta update result = %+v, want Changed=true ContentChanged=false", metaRes)
+	}
+	if metaRes.Item.ReviewDecision != "review_required" || metaRes.Item.CommentCount != 3 {
+		t.Fatalf("webhook meta update lost review_decision/comment_count: %+v", metaRes.Item)
+	}
+
+	// Reconciler (preserveGraphQLFields=false) clears review_required when incoming ReviewDecision is empty,
+	// while still preserving stored CommentCount > 0.
+	recRes, err := s.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "rustatian/krakozhia",
+		Owner:           "rustatian",
+		Project:         "krakozhia",
+		Kind:            "pr",
+		Number:          90,
+		State:           "open",
+		Title:           "Thread persistence",
+		Body:            "Initial body",
+		HeadSHA:         "sha-2",
+		CommentCount:    1,
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now.Add(2 * time.Minute),
+	}, false)
+	if err != nil {
+		t.Fatalf("reconciler review_required clear: %v", err)
+	}
+	if recRes.Item.ReviewDecision != "" || recRes.Item.CommentCount != 3 {
+		t.Fatalf("reconciler item = %+v, want review_decision=\"\" and comment_count=3", recRes.Item)
+	}
+
+	// Reconciler preserves non-review_required decision (approved) when incoming ReviewDecision is empty.
+	if _, err := s.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "rustatian/krakozhia",
+		Owner:           "rustatian",
+		Project:         "krakozhia",
+		Kind:            "pr",
+		Number:          90,
+		State:           "open",
+		Title:           "Thread persistence",
+		Body:            "Initial body",
+		HeadSHA:         "sha-2",
+		ReviewDecision:  "approved",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now.Add(3 * time.Minute),
+	}, false); err != nil {
+		t.Fatalf("set approved: %v", err)
+	}
+	keepApproved, err := s.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "rustatian/krakozhia",
+		Owner:           "rustatian",
+		Project:         "krakozhia",
+		Kind:            "pr",
+		Number:          90,
+		State:           "open",
+		Title:           "Thread persistence",
+		Body:            "Initial body",
+		HeadSHA:         "sha-2",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now.Add(4 * time.Minute),
+	}, false)
+	if err != nil || keepApproved.Item.ReviewDecision != "approved" {
+		t.Fatalf("expected approved preserved, got (%+v, %v)", keepApproved.Item, err)
+	}
+
+	// Discussion category_changed updates IssueType even with preserveGraphQLFields=true,
+	// while empty IssueType preserves the stored category.
+	if _, err := s.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "rustatian/krakozhia",
+		Owner:           "rustatian",
+		Project:         "krakozhia",
+		Kind:            "discussion",
+		Number:          12,
+		State:           "open",
+		IssueType:       "Ideas",
+		Title:           "Category test",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now,
+	}, true); err != nil {
+		t.Fatalf("insert discussion: %v", err)
+	}
+	catChanged, err := s.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "rustatian/krakozhia",
+		Owner:           "rustatian",
+		Project:         "krakozhia",
+		Kind:            "discussion",
+		Number:          12,
+		State:           "open",
+		IssueType:       "Q&A",
+		Title:           "Category test",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now.Add(time.Minute),
+	}, true)
+	if err != nil || catChanged.Item.IssueType != "Q&A" {
+		t.Fatalf("category_changed = (%q, %v), want Q&A", catChanged.Item.IssueType, err)
+	}
+	catKeep, err := s.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "rustatian/krakozhia",
+		Owner:           "rustatian",
+		Project:         "krakozhia",
+		Kind:            "discussion",
+		Number:          12,
+		State:           "open",
+		IssueType:       "",
+		Title:           "Category test",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now.Add(2 * time.Minute),
+	}, true)
+	if err != nil || catKeep.Item.IssueType != "Q&A" {
+		t.Fatalf("empty IssueType overwrite = (%q, %v), want Q&A", catKeep.Item.IssueType, err)
+	}
+
+	// Inline comment starts with empty thread_id and is_resolved=false.
+	inlineID := "rustatian/krakozhia#review_inline:901"
+	if _, _, _, err := s.UpsertGitHubComment(ctx, store.GitHubComment{
+		ID:              inlineID,
+		ItemID:          prRes.Item.ID,
+		RepoFullName:    "rustatian/krakozhia",
+		CommentKind:     "review_inline",
+		GitHubID:        901,
+		AuthorLogin:     "alice",
+		Body:            "Original inline note",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("insert inline comment: %v", err)
+	}
+
+	// SetReviewThreadResolved binds by commentIDs and sets is_resolved=true.
+	itemID, updated, err := s.SetReviewThreadResolved(ctx, "PRRT_bound", []string{inlineID}, true)
+	if err != nil || itemID != prRes.Item.ID || updated != 1 {
+		t.Fatalf("SetReviewThreadResolved bind = (%q, %d, %v), want (%q, 1, nil)", itemID, updated, err, prRes.Item.ID)
+	}
+
+	// Editing the inline comment without thread_id preserves both thread_id and is_resolved.
+	if _, _, _, err := s.UpsertGitHubComment(ctx, store.GitHubComment{
+		ID:              inlineID,
+		ItemID:          prRes.Item.ID,
+		RepoFullName:    "rustatian/krakozhia",
+		CommentKind:     "review_inline",
+		GitHubID:        901,
+		AuthorLogin:     "alice",
+		Body:            "Edited inline note",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("edit inline comment: %v", err)
+	}
+	detail, err := s.GetGitHubItemDetail(ctx, prRes.Item.ID)
+	if err != nil || len(detail.Comments) != 1 {
+		t.Fatalf("GetGitHubItemDetail comments = (%+v, %v), want 1 comment", detail.Comments, err)
+	}
+	if detail.Comments[0].ThreadID != "PRRT_bound" || !detail.Comments[0].IsResolved || detail.Comments[0].Body != "Edited inline note" {
+		t.Fatalf("comment after edit lost thread state: %+v", detail.Comments[0])
+	}
+
+	// Explicitly providing thread_id updates is_resolved.
+	if _, _, _, err := s.UpsertGitHubComment(ctx, store.GitHubComment{
+		ID:              inlineID,
+		ItemID:          prRes.Item.ID,
+		RepoFullName:    "rustatian/krakozhia",
+		CommentKind:     "review_inline",
+		GitHubID:        901,
+		ThreadID:        "PRRT_bound",
+		IsResolved:      false,
+		AuthorLogin:     "alice",
+		Body:            "Edited with thread",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now.Add(2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("edit inline comment with thread_id: %v", err)
+	}
+	detail, err = s.GetGitHubItemDetail(ctx, prRes.Item.ID)
+	if err != nil || detail.Comments[0].IsResolved {
+		t.Fatalf("expected is_resolved=false when thread_id supplied, got (%+v, %v)", detail.Comments, err)
+	}
+
+	// Case-insensitive Owner and RepoFullName filtering on ListGitHubItemsPage.
+	filtered, _, err := s.ListGitHubItemsPage(ctx, store.GitHubItemFilter{
+		Owner:        "RUSTATIAN",
+		RepoFullName: "RUSTATIAN/KRAKOZHIA",
+		State:        "all",
+	})
+	if err != nil || len(filtered) != 2 {
+		t.Fatalf("case-insensitive ListGitHubItemsPage = (len=%d, err=%v), want 2", len(filtered), err)
 	}
 }
 

@@ -34,7 +34,7 @@ type EventStore interface {
 	UpsertGitHubItemFromWebhook(ctx context.Context, item store.GitHubItem, preserveGraphQLFields bool) (store.UpsertGitHubItemResult, error)
 	UpsertGitHubComment(ctx context.Context, c store.GitHubComment) (created bool, commentCount int, reviewDecision string, err error)
 	DeleteGitHubComment(ctx context.Context, id string) (itemID string, commentCount int, reviewDecision string, err error)
-	SetReviewThreadResolved(ctx context.Context, threadID string, resolved bool) (itemID string, updated int64, err error)
+	SetReviewThreadResolved(ctx context.Context, threadID string, commentIDs []string, resolved bool) (itemID string, updated int64, err error)
 	UpsertGitHubCheckRun(ctx context.Context, cr store.GitHubCheckRun) ([]string, error)
 	UpsertGitHubMilestone(ctx context.Context, m store.GitHubMilestone) error
 	DeleteGitHubMilestone(ctx context.Context, repoFullName string, number int) error
@@ -382,11 +382,11 @@ func (p *EventProcessor) handleRelease(ctx context.Context, payload []byte) (str
 		return "ignored", full, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(ev.Action)) {
-	case "published", "released", "prereleased":
+	case "published", "released":
 	default:
 		return "ignored", full, nil
 	}
-	if ev.Release == nil || ev.Release.Draft {
+	if ev.Release == nil || ev.Release.Draft || ev.Release.Prerelease {
 		return "ignored", full, nil
 	}
 	tag := strings.TrimSpace(ev.Release.TagName)
@@ -699,26 +699,30 @@ func (p *EventProcessor) handleItemDeleted(ctx context.Context, repoFullName, ki
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return "", repoFullName, err
 	}
+	var openCountsChanged bool
 	if err == nil {
 		existing.State = "closed"
 		existing.ClosedAt = &now
 		existing.GitHubUpdatedAt = now
-		if _, err := p.store.UpsertGitHubItemFromWebhook(ctx, existing, true); err != nil {
+		res, err := p.store.UpsertGitHubItemFromWebhook(ctx, existing, true)
+		if err != nil {
 			return "", repoFullName, err
 		}
+		openCountsChanged = res.OpenCountsChanged
 		if existing.Project != "" {
 			project = existing.Project
 		}
 	}
 	title, _ := secrets.Redact(strings.TrimSpace(cmp.Or(rawTitle, existing.Title)))
 	p.bus.Publish(eventbus.Event{
-		Topic:        eventbus.TopicGitHub,
-		Action:       "item.deleted",
-		Project:      project,
-		TargetID:     itemID,
-		Deleted:      true,
-		AffectsStats: true,
-		OccurredAt:   now,
+		Topic:           eventbus.TopicGitHub,
+		Action:          "item.deleted",
+		Project:         project,
+		TargetID:        itemID,
+		Deleted:         true,
+		AffectsProjects: openCountsChanged,
+		AffectsStats:    true,
+		OccurredAt:      now,
 		Activity: &eventbus.Activity{
 			Topic:      eventbus.TopicGitHub,
 			Action:     "item.deleted",
@@ -742,14 +746,17 @@ func (p *EventProcessor) upsertItemAndPublish(ctx context.Context, repoFullName,
 		return "", repoFullName, err
 	}
 	ev := eventbus.Event{
-		Topic:        eventbus.TopicGitHub,
-		Action:       "item.upserted",
-		Project:      res.Item.Project,
-		TargetID:     res.Item.ID,
-		AffectsStats: res.OpenCountsChanged,
-		OccurredAt:   now,
+		Topic:           eventbus.TopicGitHub,
+		Action:          "item.upserted",
+		Project:         res.Item.Project,
+		TargetID:        res.Item.ID,
+		AffectsProjects: res.OpenCountsChanged,
+		AffectsStats:    res.OpenCountsChanged,
+		AffectsJobs:     res.ContentChanged,
+		WakeJobs:        res.ContentChanged,
+		OccurredAt:      now,
 	}
-	if res.Changed {
+	if res.Changed && isLifecycleItemAction(action) {
 		ev.Activity = &eventbus.Activity{
 			Topic:      eventbus.TopicGitHub,
 			Action:     "item.upserted",
@@ -762,6 +769,15 @@ func (p *EventProcessor) upsertItemAndPublish(ctx context.Context, repoFullName,
 	}
 	p.bus.Publish(ev)
 	return "ok", repoFullName, nil
+}
+
+func isLifecycleItemAction(action string) bool {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "opened", "reopened", "closed", "created":
+		return true
+	default:
+		return false
+	}
 }
 
 func (p *EventProcessor) ensureParentItem(ctx context.Context, repoFullName string, item store.GitHubItem) (ok bool, err error) {
@@ -985,7 +1001,13 @@ func (p *EventProcessor) handlePullRequestReviewThread(ctx context.Context, payl
 	if threadID == "" {
 		return "ignored", full, nil
 	}
-	itemID, updated, err := p.store.SetReviewThreadResolved(ctx, threadID, resolved)
+	commentIDs := make([]string, 0, len(ev.Thread.Comments))
+	for _, c := range ev.Thread.Comments {
+		if c.ID > 0 {
+			commentIDs = append(commentIDs, fmt.Sprintf("%s#review_inline:%d", full, c.ID))
+		}
+	}
+	itemID, updated, err := p.store.SetReviewThreadResolved(ctx, threadID, commentIDs, resolved)
 	if err != nil {
 		return "", full, err
 	}
@@ -1658,7 +1680,10 @@ type whReviewComment struct {
 }
 
 type whReviewThread struct {
-	NodeID string `json:"node_id"`
+	NodeID   string `json:"node_id"`
+	Comments []struct {
+		ID int64 `json:"id"`
+	} `json:"comments"`
 }
 
 type whDiscussionComment struct {
@@ -1714,6 +1739,7 @@ type whRelease struct {
 	PublishedAt *string `json:"published_at"`
 	CreatedAt   *string `json:"created_at"`
 	Draft       bool    `json:"draft"`
+	Prerelease  bool    `json:"prerelease"`
 }
 
 type whInstallationEvent struct {

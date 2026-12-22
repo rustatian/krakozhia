@@ -18,14 +18,15 @@ import (
 )
 
 type fakeTokenProvider struct {
-	mu                sync.Mutex
-	installations     []githubsync.AppInstallation
-	reposByInstall    map[int64][]githubsync.AppRepo
-	tokensByInstall   map[int64]string
-	tokenCalls        []int64
-	listReposCalls    []int64
-	listInstallErr    error
-	tokenErrByInstall map[int64]error
+	mu                 sync.Mutex
+	installations      []githubsync.AppInstallation
+	reposByInstall     map[int64][]githubsync.AppRepo
+	tokensByInstall    map[int64]string
+	tokenCalls         []int64
+	tokenForOwnerCalls int
+	listReposCalls     []int64
+	listInstallErr     error
+	tokenErrByInstall  map[int64]error
 }
 
 func (p *fakeTokenProvider) ListInstallations(context.Context) ([]githubsync.AppInstallation, error) {
@@ -64,6 +65,7 @@ func (p *fakeTokenProvider) TokenForInstallation(_ context.Context, installation
 func (p *fakeTokenProvider) TokenForOwner(_ context.Context, owner string) (string, int64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.tokenForOwnerCalls++
 	for _, inst := range p.installations {
 		if strings.EqualFold(inst.AccountLogin, owner) {
 			p.tokenCalls = append(p.tokenCalls, inst.ID)
@@ -134,16 +136,22 @@ func (f *fakeLiveSyncStore) UpsertGitHubItemFromWebhook(_ context.Context, item 
 	}
 	f.liveItems[item.ID] = item
 	f.items[item.ID] = item
+	contentChanged := !exists || prev.ContentHash != item.ContentHash
 	return store.UpsertGitHubItemResult{
-		Changed: !exists || prev.ContentHash != item.ContentHash,
-		Item:    item,
+		Changed:        contentChanged,
+		ContentChanged: contentChanged,
+		Item:           item,
 	}, nil
 }
 
 func (f *fakeLiveSyncStore) UpsertGitHubComment(_ context.Context, c store.GitHubComment) (bool, int, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	_, exists := f.comments[c.ID]
+	prev, exists := f.comments[c.ID]
+	if exists && c.ThreadID == "" {
+		c.ThreadID = prev.ThreadID
+		c.IsResolved = prev.IsResolved
+	}
 	f.comments[c.ID] = c
 	count := 0
 	for _, existing := range f.comments {
@@ -152,6 +160,32 @@ func (f *fakeLiveSyncStore) UpsertGitHubComment(_ context.Context, c store.GitHu
 		}
 	}
 	return !exists, count, "", nil
+}
+
+func (f *fakeLiveSyncStore) SetReviewThreadResolved(_ context.Context, threadID string, commentIDs []string, resolved bool) (string, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idSet := make(map[string]bool, len(commentIDs))
+	for _, cid := range commentIDs {
+		if cid != "" {
+			idSet[cid] = true
+		}
+	}
+	var itemID string
+	var updated int64
+	for id, c := range f.comments {
+		if c.ThreadID != threadID && !idSet[id] {
+			continue
+		}
+		c.ThreadID = threadID
+		c.IsResolved = resolved
+		f.comments[id] = c
+		if itemID == "" {
+			itemID = c.ItemID
+		}
+		updated++
+	}
+	return itemID, updated, nil
 }
 
 func (f *fakeLiveSyncStore) UpsertGitHubCheckRun(_ context.Context, cr store.GitHubCheckRun) ([]string, error) {
@@ -207,7 +241,8 @@ func TestReconcileAppModeSkipsUnauthorizedInstallationsAndBackfills14Days(t *tes
 			return
 		}
 		var req struct {
-			Query string `json:"query"`
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
 		}
 		if err := json.UnmarshalRead(r.Body, &req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -288,7 +323,7 @@ func TestReconcileAppModeSkipsUnauthorizedInstallationsAndBackfills14Days(t *tes
 									"assignees":        map[string]any{"nodes": []map[string]any{{"login": "bob"}}},
 									"reviewRequests":   map[string]any{"nodes": []map[string]any{{"requestedReviewer": map[string]any{"login": "carol"}}}},
 									"labels":           map[string]any{"nodes": []map[string]any{{"name": "enhancement"}}},
-									"milestone":        map[string]any{"title": "v1.5"},
+									"milestone":        map[string]any{"title": "  v1.5  "},
 									"headRefName":      "feat/live",
 									"headRefOid":       "sha-open",
 									"baseRefName":      "main",
@@ -317,7 +352,7 @@ func TestReconcileAppModeSkipsUnauthorizedInstallationsAndBackfills14Days(t *tes
 									"state":            "MERGED",
 									"title":            "Merged 5d ago",
 									"body":             "Recent merge",
-									"isDraft":          false,
+									"isDraft":          true,
 									"url":              "https://github.com/rustatian/krakozhia/pull/9",
 									"createdAt":        thirtyDaysAgo.Format(time.RFC3339),
 									"updatedAt":        fiveDaysAgo.Format(time.RFC3339),
@@ -381,6 +416,32 @@ func TestReconcileAppModeSkipsUnauthorizedInstallationsAndBackfills14Days(t *tes
 						"issues": map[string]any{
 							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
 							"nodes":    []map[string]any{},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "reviewThreads("):
+			var nodes []map[string]any
+			if num, ok := req.Variables["number"].(float64); ok && int(num) == 10 {
+				nodes = []map[string]any{
+					{
+						"id":         "PRRT_open_1",
+						"isResolved": true,
+						"comments": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{{"databaseId": 3001}},
+						},
+					},
+				}
+			}
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"reviewThreads": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+								"nodes":    nodes,
+							},
 						},
 					},
 				},
@@ -623,6 +684,12 @@ func TestReconcileAppModeSkipsUnauthorizedInstallationsAndBackfills14Days(t *tes
 	if openPR.Additions != 120 || openPR.Deletions != 15 || openPR.ChangedFiles != 4 || openPR.MergeableState != "clean" || openPR.ReviewDecision != "approved" {
 		t.Fatalf("unexpected open PR metrics: %+v", openPR)
 	}
+	if openPR.MilestoneTitle != "v1.5" {
+		t.Fatalf("openPR.MilestoneTitle = %q, want trimmed v1.5", openPR.MilestoneTitle)
+	}
+	if mergedPR := st.liveItems[repoFull+"#pr:9"]; mergedPR.IsDraft {
+		t.Fatalf("merged PR IsDraft = true, want false")
+	}
 
 	closed30d := st.liveItems[repoFull+"#pr:8"]
 	if closed30d.ClosedAt == nil || !closed30d.ClosedAt.Equal(thirtyDaysAgo) {
@@ -640,20 +707,20 @@ func TestReconcileAppModeSkipsUnauthorizedInstallationsAndBackfills14Days(t *tes
 	if _, ok := st.comments[repoFull+"#review:2001"]; !ok {
 		t.Fatal("missing open PR review")
 	}
-	if _, ok := st.comments[repoFull+"#review_inline:3001"]; !ok {
-		t.Fatal("missing open PR inline review comment")
+	if inline, ok := st.comments[repoFull+"#review_inline:3001"]; !ok || inline.ThreadID != "PRRT_open_1" || !inline.IsResolved {
+		t.Fatalf("expected inline comment bound to resolved thread PRRT_open_1, got (%+v, %v)", inline, ok)
 	}
 	if _, ok := st.comments[repoFull+"#issue:1009"]; !ok {
 		t.Fatal("missing 5d merged PR comment")
 	}
-	if _, ok := st.checkRuns[repoFull+"#check_run:5001"]; !ok {
-		t.Fatal("missing check_run 5001 for open PR")
+	if cr, ok := st.checkRuns[repoFull+"#check_run:5001"]; !ok || !cr.UpdatedAt.Equal(now.Add(-time.Minute)) {
+		t.Fatalf("expected check_run 5001 UpdatedAt=%v (completedAt), got (%+v, %v)", now.Add(-time.Minute), cr, ok)
 	}
 	if _, ok := st.checkRuns[repoFull+"#status:sha-open:lint/golangci"]; !ok {
 		t.Fatal("missing commit status lint/golangci for open PR")
 	}
-	if _, ok := st.checkRuns[repoFull+"#check_run:5009"]; !ok {
-		t.Fatal("missing check_run 5009 for 5d merged PR")
+	if cr, ok := st.checkRuns[repoFull+"#check_run:5009"]; !ok || !cr.UpdatedAt.Equal(now) {
+		t.Fatalf("expected check_run 5009 UpdatedAt=%v (fallback now), got (%+v, %v)", now, cr, ok)
 	}
 
 	foundReconciled := false
@@ -662,6 +729,9 @@ func TestReconcileAppModeSkipsUnauthorizedInstallationsAndBackfills14Days(t *tes
 		select {
 		case ev := <-sub.Events():
 			if ev.Topic == eventbus.TopicGitHub && ev.Action == "reconciled" {
+				if !ev.AffectsJobs || !ev.WakeJobs {
+					t.Fatalf("reconciled event flags = (jobs=%v wake=%v), want (true, true)", ev.AffectsJobs, ev.WakeJobs)
+				}
 				foundReconciled = true
 			}
 		case <-deadline:
@@ -716,7 +786,8 @@ func TestReconcilePostgresLiveIntegration(t *testing.T) {
 
 	gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Query string `json:"query"`
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
 		}
 		if err := json.UnmarshalRead(r.Body, &req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -775,10 +846,34 @@ func TestReconcilePostgresLiveIntegration(t *testing.T) {
 			_ = json.MarshalWrite(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issues": map[string]any{"pageInfo": map[string]any{}, "nodes": []any{}}}}})
 		case strings.Contains(req.Query, "issues(states: [CLOSED]"):
 			_ = json.MarshalWrite(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issues": map[string]any{"pageInfo": map[string]any{}, "nodes": []any{}}}}})
+		case strings.Contains(req.Query, "reviewThreads("):
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequest": map[string]any{
+							"reviewThreads": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+								"nodes": []map[string]any{
+									{
+										"id":         "PRRT_live_7",
+										"isResolved": true,
+										"comments": map[string]any{
+											"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+											"nodes":    []map[string]any{{"databaseId": 301}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
 		}
 	}))
 	defer gqlSrv.Close()
 
+	var inlineBodyMu sync.Mutex
+	inlineBody := "Original inline review note"
 	restSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -791,7 +886,12 @@ func TestReconcilePostgresLiveIntegration(t *testing.T) {
 				{"id": 22, "user": map[string]any{"login": "bob"}, "body": "lgtm", "state": "APPROVED", "submitted_at": now.Format(time.RFC3339)},
 			})
 		case "/repos/rustatian/krakozhia/pulls/7/comments":
-			_ = json.MarshalWrite(w, []any{})
+			inlineBodyMu.Lock()
+			body := inlineBody
+			inlineBodyMu.Unlock()
+			_ = json.MarshalWrite(w, []map[string]any{
+				{"id": 301, "user": map[string]any{"login": "bob"}, "body": body, "path": "a.go", "line": 10, "side": "RIGHT", "created_at": now.Format(time.RFC3339), "updated_at": now.Format(time.RFC3339)},
+			})
 		case "/repos/rustatian/krakozhia/commits/sha-7/check-runs":
 			_ = json.MarshalWrite(w, map[string]any{
 				"check_runs": []map[string]any{
@@ -837,14 +937,60 @@ func TestReconcilePostgresLiveIntegration(t *testing.T) {
 	if detail.Item.ChecksState != "success" || detail.Item.ChecksPassed != 1 || detail.Item.ReviewDecision != "approved" {
 		t.Fatalf("unexpected PR rollups: %+v", detail.Item)
 	}
-	if len(detail.Comments) != 2 || len(detail.CheckRuns) != 1 {
-		t.Fatalf("comments=%d checkRuns=%d, want 2 and 1", len(detail.Comments), len(detail.CheckRuns))
+	if len(detail.Comments) != 3 || len(detail.CheckRuns) != 1 {
+		t.Fatalf("comments=%d checkRuns=%d, want 3 and 1", len(detail.Comments), len(detail.CheckRuns))
 	}
+	var inlineComment store.GitHubComment
+	for _, c := range detail.Comments {
+		if c.ID == repoFull+"#review_inline:301" {
+			inlineComment = c
+		}
+	}
+	if inlineComment.ThreadID != "PRRT_live_7" || !inlineComment.IsResolved {
+		t.Fatalf("inline comment after initial sync = %+v, want thread PRRT_live_7 resolved=true", inlineComment)
+	}
+
+	// Simulate an inline comment edit arriving without thread_id/is_resolved, then re-run SyncAll.
+	if _, _, _, err := st.UpsertGitHubComment(t.Context(), store.GitHubComment{
+		ID:              repoFull + "#review_inline:301",
+		ItemID:          repoFull + "#pr:7",
+		RepoFullName:    repoFull,
+		CommentKind:     "review_inline",
+		GitHubID:        301,
+		AuthorLogin:     "bob",
+		Body:            "Edited via webhook",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertGitHubComment webhook edit: %v", err)
+	}
+	afterWebhook, err := st.GetGitHubItemDetail(t.Context(), repoFull+"#pr:7")
+	if err != nil {
+		t.Fatalf("GetGitHubItemDetail after webhook edit: %v", err)
+	}
+	for _, c := range afterWebhook.Comments {
+		if c.ID == repoFull+"#review_inline:301" && (c.ThreadID != "PRRT_live_7" || !c.IsResolved) {
+			t.Fatalf("webhook edit lost thread state: %+v", c)
+		}
+	}
+
+	inlineBodyMu.Lock()
+	inlineBody = "Edited via REST"
+	inlineBodyMu.Unlock()
 
 	// Re-running with identical item content must enqueue zero additional embed_github_item jobs.
 	sum, err = syncer.SyncAll(t.Context())
 	if err != nil || len(sum.Errors) != 0 {
 		t.Fatalf("second SyncAll = (%+v, %v)", sum, err)
+	}
+	afterSecond, err := st.GetGitHubItemDetail(t.Context(), repoFull+"#pr:7")
+	if err != nil {
+		t.Fatalf("GetGitHubItemDetail after second SyncAll: %v", err)
+	}
+	for _, c := range afterSecond.Comments {
+		if c.ID == repoFull+"#review_inline:301" && (c.ThreadID != "PRRT_live_7" || !c.IsResolved) {
+			t.Fatalf("second SyncAll lost thread state: %+v", c)
+		}
 	}
 	jobs, err := st.ListEnrichmentJobs(t.Context(), store.EnrichmentJobFilter{Limit: 100})
 	if err != nil {
@@ -859,4 +1005,198 @@ func TestReconcilePostgresLiveIntegration(t *testing.T) {
 	if embedJobs != 1 {
 		t.Fatalf("embed_github_item jobs = %d, want 1 (all=%+v)", embedJobs, jobs)
 	}
+}
+
+func TestReconcileSingleRepoUpsertsInstallationAndRedactsBoundarySecret(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	const (
+		repoFull  = "rustatian/krakozhia"
+		installID = int64(303)
+		maxRunes  = 6000
+	)
+	fakeToken := "ghp_1234567890abcdefghij1234567890"
+	boundaryBody := strings.Repeat("a", maxRunes-11) + " " + fakeToken
+
+	gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		if err := json.UnmarshalRead(r.Body, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(req.Query, "repositoryTopics"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"name":             "krakozhia",
+						"nameWithOwner":    repoFull,
+						"description":      "KB",
+						"url":              "https://github.com/rustatian/krakozhia",
+						"visibility":       "PUBLIC",
+						"defaultBranchRef": map[string]any{"name": "main"},
+						"repositoryTopics": map[string]any{"nodes": []any{}},
+						"issues":           map[string]any{"totalCount": 0},
+						"pullRequests":     map[string]any{"totalCount": 1},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "milestones("):
+			_ = json.MarshalWrite(w, map[string]any{"data": map[string]any{"repository": map[string]any{"milestones": map[string]any{"pageInfo": map[string]any{}, "nodes": []any{}}}}})
+		case strings.Contains(req.Query, "pullRequests(states: [OPEN]"):
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{},
+							"nodes": []map[string]any{
+								{
+									"number":     1,
+									"state":      "OPEN",
+									"title":      "Boundary secret PR",
+									"body":       boundaryBody,
+									"url":        "https://github.com/rustatian/krakozhia/pull/1",
+									"createdAt":  now.Format(time.RFC3339),
+									"updatedAt":  now.Format(time.RFC3339),
+									"headRefOid": "sha-1",
+								},
+							},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "pullRequests(states: [CLOSED, MERGED]"):
+			_ = json.MarshalWrite(w, map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequests": map[string]any{"pageInfo": map[string]any{}, "nodes": []any{}}}}})
+		case strings.Contains(req.Query, "issues(states: [OPEN]"):
+			_ = json.MarshalWrite(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issues": map[string]any{"pageInfo": map[string]any{}, "nodes": []any{}}}}})
+		case strings.Contains(req.Query, "issues(states: [CLOSED]"):
+			_ = json.MarshalWrite(w, map[string]any{"data": map[string]any{"repository": map[string]any{"issues": map[string]any{"pageInfo": map[string]any{}, "nodes": []any{}}}}})
+		case strings.Contains(req.Query, "reviewThreads("):
+			_ = json.MarshalWrite(w, map[string]any{"data": map[string]any{"repository": map[string]any{"pullRequest": map[string]any{"reviewThreads": map[string]any{"pageInfo": map[string]any{}, "nodes": []any{}}}}}})
+		}
+	}))
+	defer gqlSrv.Close()
+
+	restSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/rustatian/krakozhia/issues/1/comments",
+			"/repos/rustatian/krakozhia/pulls/1/reviews",
+			"/repos/rustatian/krakozhia/pulls/1/comments":
+			_ = json.MarshalWrite(w, []any{})
+		case "/repos/rustatian/krakozhia/commits/sha-1/check-runs":
+			http.Error(w, "backfill boom", http.StatusInternalServerError)
+		case "/repos/rustatian/krakozhia/commits/sha-1/status":
+			_ = json.MarshalWrite(w, map[string]any{"statuses": []any{}})
+		}
+	}))
+	defer restSrv.Close()
+
+	allowlist, err := githubsync.ParseAllowlist("rustatian", "", true)
+	if err != nil {
+		t.Fatalf("ParseAllowlist: %v", err)
+	}
+	st := newFakeLiveSyncStore()
+	provider := &fakeTokenProvider{
+		installations: []githubsync.AppInstallation{
+			{ID: installID, AccountLogin: "rustatian", AccountType: "Organization"},
+		},
+		tokensByInstall: map[int64]string{installID: "tok-303"},
+	}
+	syncer := githubsync.New(githubsync.Config{
+		Store:       st,
+		AppAuth:     provider,
+		Allowlist:   allowlist,
+		GraphQLURL:  gqlSrv.URL,
+		RESTBaseURL: restSrv.URL,
+		Now:         func() time.Time { return now },
+	})
+
+	sum, err := syncer.SyncRepo(t.Context(), repoFull)
+	if err != nil {
+		t.Fatalf("SyncRepo: %v", err)
+	}
+	if len(sum.Errors) == 0 {
+		t.Fatal("expected backfill error for check-runs 500")
+	}
+	// SyncHash must not be saved when backfill errors occurred.
+	if gotHash := st.repos[repoFull].SyncHash; gotHash != "" {
+		t.Fatalf("SyncHash = %q, want empty when sum.Errors is non-empty", gotHash)
+	}
+	if _, ok := st.installations[installID]; !ok {
+		t.Fatalf("reconcileSingleRepo did not upsert installation %d", installID)
+	}
+	if provider.tokenForOwnerCalls != 0 || !slices.Equal(provider.tokenCalls, []int64{installID}) {
+		t.Fatalf("token calls = (forOwner=%d, forInstall=%v), want (0, [%d])",
+			provider.tokenForOwnerCalls, provider.tokenCalls, installID)
+	}
+
+	reconciledBody := st.liveItems[repoFull+"#pr:1"].Body
+	if strings.Contains(reconciledBody, "ghp_") || !strings.Contains(reconciledBody, "[REDACTED:") {
+		t.Fatalf("reconciled PR leaked boundary secret: tail=%q", reconciledBody[max(0, len(reconciledBody)-40):])
+	}
+	if len([]rune(reconciledBody)) > maxRunes {
+		t.Fatalf("reconciled PR body rune len = %d, want <= %d", len([]rune(reconciledBody)), maxRunes)
+	}
+
+	// Verify reconciler redaction/truncation matches webhook EventProcessor byte-for-byte.
+	webhookStore := newFakeLiveSyncStore()
+	proc := githubsync.NewEventProcessor(githubsync.EventProcessorConfig{
+		Store:     &liveSyncToEventAdapter{webhookStore},
+		Allowlist: allowlist,
+		Now:       func() time.Time { return now },
+	})
+	payload, _ := json.Marshal(map[string]any{
+		"action":     "opened",
+		"repository": map[string]any{"full_name": repoFull, "name": "krakozhia"},
+		"pull_request": map[string]any{
+			"number":     1,
+			"state":      "open",
+			"title":      "Boundary secret PR",
+			"body":       boundaryBody,
+			"created_at": now.Format(time.RFC3339),
+			"updated_at": now.Format(time.RFC3339),
+		},
+	})
+	if res, _, err := proc.Process(t.Context(), "pull_request", "del-boundary", payload); err != nil || res != "ok" {
+		t.Fatalf("webhook Process = (%q, %v), want (ok, nil)", res, err)
+	}
+	webhookBody := webhookStore.liveItems[repoFull+"#pr:1"].Body
+	if reconciledBody != webhookBody {
+		t.Fatalf("reconciled body != webhook body:\nreconciled tail=%q\nwebhook    tail=%q",
+			reconciledBody[max(0, len(reconciledBody)-40):], webhookBody[max(0, len(webhookBody)-40):])
+	}
+}
+
+type liveSyncToEventAdapter struct {
+	*fakeLiveSyncStore
+}
+
+func (a *liveSyncToEventAdapter) MarkGitHubInstallationRemoved(context.Context, int64, *time.Time, *time.Time) error {
+	return nil
+}
+func (a *liveSyncToEventAdapter) ClearRepoInstallation(context.Context, string, int64) error {
+	return nil
+}
+func (a *liveSyncToEventAdapter) GetGitHubItem(_ context.Context, id string) (store.GitHubItem, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	it, ok := a.liveItems[id]
+	if !ok {
+		return store.GitHubItem{}, store.ErrNotFound
+	}
+	return it, nil
+}
+func (a *liveSyncToEventAdapter) DeleteGitHubComment(context.Context, string) (string, int, string, error) {
+	return "", 0, "", store.ErrNotFound
+}
+func (a *liveSyncToEventAdapter) UpsertGitHubMilestone(context.Context, store.GitHubMilestone) error {
+	return nil
+}
+func (a *liveSyncToEventAdapter) DeleteGitHubMilestone(context.Context, string, int) error {
+	return nil
 }

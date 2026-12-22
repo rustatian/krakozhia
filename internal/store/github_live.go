@@ -135,6 +135,7 @@ type GitHubItemDetail struct {
 // UpsertGitHubItemResult reports persistence changes from UpsertGitHubItemFromWebhook.
 type UpsertGitHubItemResult struct {
 	Changed            bool       `json:"changed"`
+	ContentChanged     bool       `json:"content_changed"`
 	Item               GitHubItem `json:"item"`
 	CheckRollupChanged bool       `json:"check_rollup_changed"`
 	OpenCountsChanged  bool       `json:"open_counts_changed"`
@@ -498,15 +499,17 @@ func (s *Store) UpsertGitHubItemFromWebhook(ctx context.Context, it GitHubItem, 
 			project = prev.project
 		}
 		if preserveGraphQLFields {
-			it.IssueType = prev.issueType
+			if it.IssueType == "" {
+				it.IssueType = prev.issueType
+			}
 			it.ParentNumber = prev.parentNumber
 			it.SubIssuesTotal = prev.subIssuesTotal
 			it.SubIssuesCompleted = prev.subIssuesCompleted
 		}
-		if it.ReviewDecision == "" {
+		if it.ReviewDecision == "" && (preserveGraphQLFields || prev.reviewDecision != "review_required") {
 			it.ReviewDecision = prev.reviewDecision
 		}
-		if it.CommentCount == 0 {
+		if prev.commentCount > 0 {
 			it.CommentCount = prev.commentCount
 		}
 	}
@@ -642,6 +645,7 @@ func (s *Store) UpsertGitHubItemFromWebhook(ctx context.Context, it GitHubItem, 
 	}
 	return UpsertGitHubItemResult{
 		Changed:            changed,
+		ContentChanged:     contentChanged,
 		Item:               it,
 		CheckRollupChanged: checkRollupChanged,
 		OpenCountsChanged:  openCountsChanged,
@@ -781,7 +785,7 @@ func (s *Store) UpsertGitHubComment(ctx context.Context, c GitHubComment) (creat
 			side = EXCLUDED.side,
 			diff_hunk = EXCLUDED.diff_hunk,
 			commit_sha = EXCLUDED.commit_sha,
-			is_resolved = EXCLUDED.is_resolved,
+			is_resolved = CASE WHEN EXCLUDED.thread_id <> '' THEN EXCLUDED.is_resolved ELSE github_comments.is_resolved END,
 			url = EXCLUDED.url,
 			github_updated_at = EXCLUDED.github_updated_at
 		RETURNING (xmax = 0)`,
@@ -899,18 +903,26 @@ func recomputeItemCommentRollupTx(ctx context.Context, tx pgx.Tx, itemID string)
 	return commentCount, reviewDecision, nil
 }
 
-// SetReviewThreadResolved marks all comments belonging to threadID resolved or unresolved.
-func (s *Store) SetReviewThreadResolved(ctx context.Context, threadID string, resolved bool) (string, int64, error) {
+// SetReviewThreadResolved binds commentIDs (when provided) to threadID and marks matching thread comments resolved or unresolved.
+func (s *Store) SetReviewThreadResolved(ctx context.Context, threadID string, commentIDs []string, resolved bool) (string, int64, error) {
 	trimmed := strings.TrimSpace(threadID)
 	if trimmed == "" {
 		return "", 0, fmt.Errorf("%w: thread_id is required", ErrInvalidInput)
 	}
+	ids := make([]string, 0, len(commentIDs))
+	for _, cid := range commentIDs {
+		if id := strings.TrimSpace(cid); id != "" {
+			ids = append(ids, id)
+		}
+	}
 	rows, err := s.pool.Query(ctx, `
 		UPDATE github_comments
-		SET is_resolved = $2,
+		SET thread_id = $1,
+		    is_resolved = $2,
 		    github_updated_at = NOW()
 		WHERE thread_id = $1
-		RETURNING item_id`, trimmed, resolved)
+		   OR (cardinality($3::text[]) > 0 AND id = ANY($3))
+		RETURNING item_id`, trimmed, resolved, ids)
 	if err != nil {
 		return "", 0, err
 	}
@@ -1048,6 +1060,9 @@ func (s *Store) UpsertGitHubCheckRun(ctx context.Context, cr GitHubCheckRun) ([]
 		id, full, headSHA, sourceKind, runName, cr.AppName, status,
 		strings.ToLower(strings.TrimSpace(cr.Conclusion)), cr.DetailsURL, cr.Summary,
 		cr.StartedAt, cr.CompletedAt, updatedAt.UTC()).Scan(&pinnedHeadSHA); err != nil {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23503" {
+			return nil, ErrNotFound
+		}
 		return nil, err
 	}
 
@@ -1273,10 +1288,10 @@ func (s *Store) ListGitHubItemsPage(ctx context.Context, f GitHubItemFilter) ([]
 	}
 
 	if owner := strings.TrimSpace(f.Owner); owner != "" {
-		conds = append(conds, "i.owner = "+addArg(owner))
+		conds = append(conds, "lower(i.owner) = lower("+addArg(owner)+")")
 	}
 	if repo := strings.TrimSpace(f.RepoFullName); repo != "" {
-		conds = append(conds, "i.repo_full_name = "+addArg(repo))
+		conds = append(conds, "lower(i.repo_full_name) = lower("+addArg(repo)+")")
 	}
 	if project != "" {
 		p := addArg(project)

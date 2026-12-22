@@ -1272,9 +1272,8 @@ func issueNodeToItem(owner, name, fullName string, is *gqlIssueNode, now time.Ti
 
 func sanitizeItem(it store.GitHubItem) store.GitHubItem {
 	title, _ := secrets.Redact(strings.TrimSpace(it.Title))
-	body, _ := secrets.Redact(truncateRunes(strings.TrimSpace(it.Body), maxItemBodyRunes))
 	it.Title = title
-	it.Body = body
+	it.Body = redactAndTruncate(it.Body, maxItemBodyRunes)
 	it.ContentHash = store.HashGitHubItem(it)
 	return it
 }

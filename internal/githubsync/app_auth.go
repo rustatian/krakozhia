@@ -360,18 +360,21 @@ func (p *AppTokenProvider) doJSON(ctx context.Context, method, rawURL, bearerTok
 		return "", formatGitHubStatusError(resp)
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRESTBodyBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(body) > maxRESTBodyBytes {
+		return "", fmt.Errorf("github response exceeded %d bytes", maxRESTBodyBytes)
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return "", fmt.Errorf("decode github response: %w", err)
 	}
 
-	return p.parseNextLink(resp.Header.Values("Link"))
+	return parseNextLink(resp.Header.Values("Link"), p.parsedBase)
 }
 
-func (p *AppTokenProvider) parseNextLink(values []string) (string, error) {
+func parseNextLink(values []string, allowedBase *url.URL) (string, error) {
 	for _, header := range values {
 		for entry := range strings.SplitSeq(header, ",") {
 			linkPart, params, ok := strings.Cut(entry, ";")
@@ -392,14 +395,12 @@ func (p *AppTokenProvider) parseNextLink(values []string) (string, error) {
 			if !isNext {
 				continue
 			}
-			raw := strings.TrimSpace(linkPart)
-			raw = strings.TrimPrefix(raw, "<")
-			raw = strings.TrimSuffix(raw, ">")
+			raw := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(linkPart), "<"), ">")
 			nextParsed, err := url.Parse(raw)
 			if err != nil || nextParsed.Scheme == "" || nextParsed.Host == "" {
 				return "", errors.New("github pagination next link is invalid")
 			}
-			if !strings.EqualFold(nextParsed.Scheme, p.parsedBase.Scheme) || !strings.EqualFold(nextParsed.Host, p.parsedBase.Host) {
+			if !strings.EqualFold(nextParsed.Scheme, allowedBase.Scheme) || !strings.EqualFold(nextParsed.Host, allowedBase.Host) {
 				return "", errors.New("github pagination next link points outside configured base URL")
 			}
 			return raw, nil

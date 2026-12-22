@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -275,12 +276,18 @@ func TestAppTokenProviderPaginationAndTokenForOwner(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	suspendedAt := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
 
+	var (
+		authMu  sync.Mutex
+		appAuth []string
+	)
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/app/installations":
-			verifyTestRS256JWT(t, r.Header.Get("Authorization"), &key.PublicKey, "77", now)
+			authMu.Lock()
+			appAuth = append(appAuth, r.Header.Get("Authorization"))
+			authMu.Unlock()
 			switch r.URL.Query().Get("page") {
 			case "", "1":
 				w.Header().Set("Link", fmt.Sprintf(`<%s/app/installations?per_page=100&page=2>; rel="next", <%s/app/installations?per_page=100&page=2>; rel="last"`, srv.URL, srv.URL))
@@ -291,7 +298,9 @@ func TestAppTokenProviderPaginationAndTokenForOwner(t *testing.T) {
 				http.Error(w, "unexpected page", http.StatusBadRequest)
 			}
 		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/101/access_tokens":
-			verifyTestRS256JWT(t, r.Header.Get("Authorization"), &key.PublicKey, "77", now)
+			authMu.Lock()
+			appAuth = append(appAuth, r.Header.Get("Authorization"))
+			authMu.Unlock()
 			fmt.Fprintf(w, `{"token":"owner-tok-101","expires_at":%q}`, now.Add(time.Hour).Format(time.RFC3339))
 		case r.Method == http.MethodGet && r.URL.Path == "/installation/repositories":
 			if got := r.Header.Get("Authorization"); got != "Bearer owner-tok-101" {
@@ -365,6 +374,16 @@ func TestAppTokenProviderPaginationAndTokenForOwner(t *testing.T) {
 	}
 	if _, _, err := provider.TokenForOwner(t.Context(), "missing-owner"); err == nil {
 		t.Errorf("TokenForOwner(missing-owner) succeeded, want error")
+	}
+
+	authMu.Lock()
+	captured := append([]string(nil), appAuth...)
+	authMu.Unlock()
+	if len(captured) == 0 {
+		t.Fatal("expected captured App JWT Authorization headers")
+	}
+	for _, header := range captured {
+		verifyTestRS256JWT(t, header, &key.PublicKey, "77", now)
 	}
 }
 

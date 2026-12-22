@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS github_comments (
 );
 CREATE INDEX IF NOT EXISTS github_comments_item_created_idx
     ON github_comments (item_id, github_created_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS github_comments_thread_id_idx
+    ON github_comments (thread_id) WHERE thread_id <> '';
 CREATE INDEX IF NOT EXISTS github_comments_tsv_en_idx
     ON github_comments USING gin (tsv_en);
 CREATE INDEX IF NOT EXISTS github_comments_tsv_simple_idx
