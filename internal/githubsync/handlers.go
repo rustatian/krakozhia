@@ -36,8 +36,8 @@ type EventStore interface {
 	DeleteGitHubComment(ctx context.Context, id string) (itemID string, commentCount int, reviewDecision string, err error)
 	SetReviewThreadResolved(ctx context.Context, threadID string, resolved bool) (itemID string, updated int64, err error)
 	UpsertGitHubCheckRun(ctx context.Context, cr store.GitHubCheckRun) ([]string, error)
-	ListGitHubMilestones(ctx context.Context, repoFullName string) ([]store.GitHubMilestone, error)
-	UpsertGitHubMilestones(ctx context.Context, repoFullName string, milestones []store.GitHubMilestone) error
+	UpsertGitHubMilestone(ctx context.Context, m store.GitHubMilestone) error
+	DeleteGitHubMilestone(ctx context.Context, repoFullName string, number int) error
 	ListProjectsForRepo(ctx context.Context, repoFullName string) ([]string, error)
 	ResolveProjectAlias(ctx context.Context, project string) (string, error)
 }
@@ -471,18 +471,12 @@ func (p *EventProcessor) handleMilestone(ctx context.Context, payload []byte) (s
 	if err != nil {
 		return "", full, err
 	}
-	existing, err := p.store.ListGitHubMilestones(ctx, full)
-	if err != nil {
-		return "", full, err
-	}
-	next := make([]store.GitHubMilestone, 0, len(existing)+1)
-	for _, m := range existing {
-		if m.Number != ev.Milestone.Number {
-			next = append(next, m)
-		}
-	}
 	action := strings.ToLower(strings.TrimSpace(ev.Action))
-	if action != "deleted" {
+	if action == "deleted" {
+		if err := p.store.DeleteGitHubMilestone(ctx, full, ev.Milestone.Number); err != nil {
+			return "", full, err
+		}
+	} else {
 		state := strings.ToLower(strings.TrimSpace(ev.Milestone.State))
 		if action == "closed" {
 			state = "closed"
@@ -490,7 +484,7 @@ func (p *EventProcessor) handleMilestone(ctx context.Context, payload []byte) (s
 			state = "open"
 		}
 		title, _ := secrets.Redact(strings.TrimSpace(ev.Milestone.Title))
-		next = append(next, store.GitHubMilestone{
+		if err := p.store.UpsertGitHubMilestone(ctx, store.GitHubMilestone{
 			RepoFullName: full,
 			Number:       ev.Milestone.Number,
 			Title:        title,
@@ -500,10 +494,9 @@ func (p *EventProcessor) handleMilestone(ctx context.Context, payload []byte) (s
 			OpenIssues:   ev.Milestone.OpenIssues,
 			ClosedIssues: ev.Milestone.ClosedIssues,
 			UpdatedAt:    parseTimeOrNow(ev.Milestone.UpdatedAt, now),
-		})
-	}
-	if err := p.store.UpsertGitHubMilestones(ctx, full, next); err != nil {
-		return "", full, err
+		}); err != nil {
+			return "", full, err
+		}
 	}
 	p.bus.Publish(eventbus.Event{
 		Topic:      eventbus.TopicGitHub,
@@ -554,6 +547,10 @@ func (p *EventProcessor) mergeAndUpsertRepo(
 		}
 	}
 
+	var prevInstID *int64
+	if !missing {
+		prevInstID = existing.InstallationID
+	}
 	applyRepoFields(&repo, in, installationID, lastWebhookAt)
 	if mutate != nil {
 		mutate(&repo)
@@ -561,7 +558,18 @@ func (p *EventProcessor) mergeAndUpsertRepo(
 	if err := p.store.UpsertGitHubRepoLive(ctx, repo); err != nil {
 		return store.GitHubRepo{}, err
 	}
-	if missing && isPartialRepoPayload(in) {
+	needHydration := missing && isPartialRepoPayload(in)
+	if installationID != nil && (prevInstID == nil || *prevInstID != *installationID) {
+		stored, getErr := p.store.GetGitHubRepo(ctx, full)
+		if getErr != nil {
+			return store.GitHubRepo{}, getErr
+		}
+		repo = stored
+		if stored.InstallationID == nil || *stored.InstallationID != *installationID {
+			needHydration = true
+		}
+	}
+	if needHydration {
 		p.hydration.Enqueue(full)
 	}
 	return repo, nil
@@ -628,17 +636,14 @@ func (p *EventProcessor) handlePullRequest(ctx context.Context, payload []byte) 
 	if !allowed || ev.PullRequest == nil || ev.PullRequest.Number <= 0 {
 		return "ignored", full, nil
 	}
-	owner, name, _ := store.ParseGitHubRepo(full)
+	owner, _, _ := store.ParseGitHubRepo(full)
 	now := p.now().UTC()
-	if _, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil); err != nil {
-		return "", full, err
-	}
-	project, err := p.resolveProject(ctx, full, name)
+	stored, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil)
 	if err != nil {
 		return "", full, err
 	}
 	action := strings.ToLower(strings.TrimSpace(ev.Action))
-	item := buildPRItem(owner, full, project, action, ev.PullRequest, now)
+	item := buildPRItem(owner, full, stored.Project, action, ev.PullRequest, now)
 	return p.upsertItemAndPublish(ctx, full, action, item, now)
 }
 
@@ -651,20 +656,17 @@ func (p *EventProcessor) handleIssues(ctx context.Context, payload []byte) (stri
 	if !allowed || ev.Issue == nil || ev.Issue.Number <= 0 || ev.Issue.PullRequest != nil {
 		return "ignored", full, nil
 	}
-	owner, name, _ := store.ParseGitHubRepo(full)
+	owner, _, _ := store.ParseGitHubRepo(full)
 	now := p.now().UTC()
-	if _, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil); err != nil {
-		return "", full, err
-	}
-	project, err := p.resolveProject(ctx, full, name)
+	stored, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil)
 	if err != nil {
 		return "", full, err
 	}
 	action := strings.ToLower(strings.TrimSpace(ev.Action))
 	if action == "deleted" {
-		return p.handleItemDeleted(ctx, full, "issue", ev.Issue.Number, project, ev.Issue.Title, now)
+		return p.handleItemDeleted(ctx, full, "issue", ev.Issue.Number, stored.Project, ev.Issue.Title, now)
 	}
-	item := buildIssueItem(owner, full, project, "issue", action, ev.Issue, now)
+	item := buildIssueItem(owner, full, stored.Project, "issue", action, ev.Issue, now)
 	return p.upsertItemAndPublish(ctx, full, action, item, now)
 }
 
@@ -677,20 +679,17 @@ func (p *EventProcessor) handleDiscussion(ctx context.Context, payload []byte) (
 	if !allowed || ev.Discussion == nil || ev.Discussion.Number <= 0 {
 		return "ignored", full, nil
 	}
-	owner, name, _ := store.ParseGitHubRepo(full)
+	owner, _, _ := store.ParseGitHubRepo(full)
 	now := p.now().UTC()
-	if _, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil); err != nil {
-		return "", full, err
-	}
-	project, err := p.resolveProject(ctx, full, name)
+	stored, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil)
 	if err != nil {
 		return "", full, err
 	}
 	action := strings.ToLower(strings.TrimSpace(ev.Action))
 	if action == "deleted" {
-		return p.handleItemDeleted(ctx, full, "discussion", ev.Discussion.Number, project, ev.Discussion.Title, now)
+		return p.handleItemDeleted(ctx, full, "discussion", ev.Discussion.Number, stored.Project, ev.Discussion.Title, now)
 	}
-	item := buildDiscussionItem(owner, full, project, action, ev.Discussion, now)
+	item := buildDiscussionItem(owner, full, stored.Project, action, ev.Discussion, now)
 	return p.upsertItemAndPublish(ctx, full, action, item, now)
 }
 
@@ -802,10 +801,7 @@ func (p *EventProcessor) handleIssueComment(ctx context.Context, payload []byte)
 		return p.deleteCommentAndPublish(ctx, full, name, commentID, now)
 	}
 
-	if _, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil); err != nil {
-		return "", full, err
-	}
-	project, err := p.resolveProject(ctx, full, name)
+	stored, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil)
 	if err != nil {
 		return "", full, err
 	}
@@ -813,7 +809,7 @@ func (p *EventProcessor) handleIssueComment(ctx context.Context, payload []byte)
 	if ev.Issue.PullRequest != nil {
 		parentKind = "pr"
 	}
-	parent := buildIssueItem(owner, full, project, parentKind, "", ev.Issue, now)
+	parent := buildIssueItem(owner, full, stored.Project, parentKind, "", ev.Issue, now)
 	ok, err := p.ensureParentItem(ctx, full, parent)
 	if err != nil {
 		return "", full, err
@@ -842,7 +838,7 @@ func (p *EventProcessor) handleIssueComment(ctx context.Context, payload []byte)
 	if err != nil {
 		return "", full, err
 	}
-	p.publishCommentEvent(project, full, parent.ID, parent.Number, action == "created" && created, "comment", now)
+	p.publishCommentEvent(stored.Project, full, parent.ID, parent.Number, action == "created" && created, "comment", now)
 	return "ok", full, nil
 }
 
@@ -855,16 +851,13 @@ func (p *EventProcessor) handlePullRequestReview(ctx context.Context, payload []
 	if !allowed || ev.PullRequest == nil || ev.PullRequest.Number <= 0 || ev.Review == nil || ev.Review.ID <= 0 {
 		return "ignored", full, nil
 	}
-	owner, name, _ := store.ParseGitHubRepo(full)
+	owner, _, _ := store.ParseGitHubRepo(full)
 	now := p.now().UTC()
-	if _, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil); err != nil {
-		return "", full, err
-	}
-	project, err := p.resolveProject(ctx, full, name)
+	stored, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil)
 	if err != nil {
 		return "", full, err
 	}
-	parent := buildPRItem(owner, full, project, "", ev.PullRequest, now)
+	parent := buildPRItem(owner, full, stored.Project, "", ev.PullRequest, now)
 	ok, err := p.ensureParentItem(ctx, full, parent)
 	if err != nil {
 		return "", full, err
@@ -901,7 +894,7 @@ func (p *EventProcessor) handlePullRequestReview(ctx context.Context, payload []
 	if err != nil {
 		return "", full, err
 	}
-	p.publishCommentEvent(project, full, parent.ID, parent.Number, action == "submitted" && created, "review", now)
+	p.publishCommentEvent(stored.Project, full, parent.ID, parent.Number, action == "submitted" && created, "review", now)
 	return "ok", full, nil
 }
 
@@ -922,14 +915,11 @@ func (p *EventProcessor) handlePullRequestReviewComment(ctx context.Context, pay
 		return p.deleteCommentAndPublish(ctx, full, name, commentID, now)
 	}
 
-	if _, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil); err != nil {
-		return "", full, err
-	}
-	project, err := p.resolveProject(ctx, full, name)
+	stored, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil)
 	if err != nil {
 		return "", full, err
 	}
-	parent := buildPRItem(owner, full, project, "", ev.PullRequest, now)
+	parent := buildPRItem(owner, full, stored.Project, "", ev.PullRequest, now)
 	ok, err := p.ensureParentItem(ctx, full, parent)
 	if err != nil {
 		return "", full, err
@@ -969,7 +959,7 @@ func (p *EventProcessor) handlePullRequestReviewComment(ctx context.Context, pay
 	if err != nil {
 		return "", full, err
 	}
-	p.publishCommentEvent(project, full, parent.ID, parent.Number, action == "created" && created, "inline comment", now)
+	p.publishCommentEvent(stored.Project, full, parent.ID, parent.Number, action == "created" && created, "inline comment", now)
 	return "ok", full, nil
 }
 
@@ -1035,14 +1025,11 @@ func (p *EventProcessor) handleDiscussionComment(ctx context.Context, payload []
 		return p.deleteCommentAndPublish(ctx, full, name, commentID, now)
 	}
 
-	if _, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil); err != nil {
-		return "", full, err
-	}
-	project, err := p.resolveProject(ctx, full, name)
+	stored, err := p.mergeAndUpsertRepo(ctx, ev.Repository, extractInstallationID(ev.Installation), &now, nil)
 	if err != nil {
 		return "", full, err
 	}
-	parent := buildDiscussionItem(owner, full, project, "", ev.Discussion, now)
+	parent := buildDiscussionItem(owner, full, stored.Project, "", ev.Discussion, now)
 	ok, err := p.ensureParentItem(ctx, full, parent)
 	if err != nil {
 		return "", full, err
@@ -1072,7 +1059,7 @@ func (p *EventProcessor) handleDiscussionComment(ctx context.Context, payload []
 	if err != nil {
 		return "", full, err
 	}
-	p.publishCommentEvent(project, full, parent.ID, parent.Number, action == "created" && created, "discussion comment", now)
+	p.publishCommentEvent(stored.Project, full, parent.ID, parent.Number, action == "created" && created, "discussion comment", now)
 	return "ok", full, nil
 }
 

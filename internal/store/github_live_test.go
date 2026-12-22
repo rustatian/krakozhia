@@ -906,6 +906,108 @@ func TestListGitHubItemsFiltersAndCommentFTS(t *testing.T) {
 	}
 }
 
+func TestUpsertGitHubRepoLiveUnknownInstallationAndMilestones(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	unknownInstID := int64(999999)
+	if err := s.UpsertGitHubRepoLive(ctx, store.GitHubRepo{
+		FullName:       "rustatian/out-of-order",
+		Owner:          "rustatian",
+		Name:           "out-of-order",
+		Project:        "out-of-order",
+		InstallationID: &unknownInstID,
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepoLive with unknown installation_id failed: %v", err)
+	}
+	repo, err := s.GetGitHubRepo(ctx, "rustatian/out-of-order")
+	if err != nil {
+		t.Fatalf("GetGitHubRepo: %v", err)
+	}
+	if repo.InstallationID != nil {
+		t.Fatalf("InstallationID = %v, want nil for unknown installation", *repo.InstallationID)
+	}
+
+	knownInstID := int64(42)
+	if err := s.UpsertGitHubInstallation(ctx, store.GitHubInstallation{
+		ID:           knownInstID,
+		AccountLogin: "rustatian",
+		AccountType:  "User",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubInstallation: %v", err)
+	}
+	if err := s.UpsertGitHubRepoLive(ctx, store.GitHubRepo{
+		FullName:       "rustatian/out-of-order",
+		Owner:          "rustatian",
+		Name:           "out-of-order",
+		Project:        "out-of-order",
+		InstallationID: &knownInstID,
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepoLive with known installation_id: %v", err)
+	}
+	// Updating with an unknown installation_id must preserve the existing valid installation_id.
+	if err := s.UpsertGitHubRepoLive(ctx, store.GitHubRepo{
+		FullName:       "rustatian/out-of-order",
+		Owner:          "rustatian",
+		Name:           "out-of-order",
+		Project:        "out-of-order",
+		InstallationID: &unknownInstID,
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepoLive with unknown installation_id on conflict: %v", err)
+	}
+	repo, err = s.GetGitHubRepo(ctx, "rustatian/out-of-order")
+	if err != nil {
+		t.Fatalf("GetGitHubRepo after conflict: %v", err)
+	}
+	if repo.InstallationID == nil || *repo.InstallationID != knownInstID {
+		t.Fatalf("InstallationID after conflict = %v, want %d", repo.InstallationID, knownInstID)
+	}
+
+	// Single-row milestone upsert and delete preserve sibling rows.
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	if err := s.UpsertGitHubMilestone(ctx, store.GitHubMilestone{
+		RepoFullName: "rustatian/out-of-order",
+		Number:       1,
+		Title:        "v1.0",
+		State:        "open",
+		UpdatedAt:    now,
+	}); err != nil {
+		t.Fatalf("UpsertGitHubMilestone 1: %v", err)
+	}
+	if err := s.UpsertGitHubMilestone(ctx, store.GitHubMilestone{
+		RepoFullName: "rustatian/out-of-order",
+		Number:       2,
+		Title:        "v2.0",
+		State:        "open",
+		UpdatedAt:    now,
+	}); err != nil {
+		t.Fatalf("UpsertGitHubMilestone 2: %v", err)
+	}
+	if err := s.UpsertGitHubMilestone(ctx, store.GitHubMilestone{
+		RepoFullName: "rustatian/out-of-order",
+		Number:       1,
+		Title:        "v1.0 final",
+		State:        "closed",
+		UpdatedAt:    now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("UpsertGitHubMilestone 1 update: %v", err)
+	}
+	if err := s.DeleteGitHubMilestone(ctx, "rustatian/out-of-order", 2); err != nil {
+		t.Fatalf("DeleteGitHubMilestone 2: %v", err)
+	}
+	// Deleting a missing milestone is idempotent.
+	if err := s.DeleteGitHubMilestone(ctx, "rustatian/out-of-order", 99); err != nil {
+		t.Fatalf("DeleteGitHubMilestone missing: %v", err)
+	}
+	ms, err := s.ListGitHubMilestones(ctx, "rustatian/out-of-order")
+	if err != nil {
+		t.Fatalf("ListGitHubMilestones: %v", err)
+	}
+	if len(ms) != 1 || ms[0].Number != 1 || ms[0].Title != "v1.0 final" || ms[0].State != "closed" {
+		t.Fatalf("milestones = %+v, want single closed milestone #1 v1.0 final", ms)
+	}
+}
+
 func drainAllJobs(t *testing.T, s *store.Store) {
 	t.Helper()
 	ctx := t.Context()

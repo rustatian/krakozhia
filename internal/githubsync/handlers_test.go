@@ -94,6 +94,12 @@ func (f *fakeEventStore) UpsertGitHubRepoLive(_ context.Context, repo store.GitH
 	} else {
 		repo.Topics = slices.Clone(repo.Topics)
 	}
+	// Match SQL subquery (SELECT id FROM github_installations WHERE id = $12).
+	if repo.InstallationID != nil {
+		if _, ok := f.installations[*repo.InstallationID]; !ok {
+			repo.InstallationID = nil
+		}
+	}
 	if prev, ok := f.repos[repo.FullName]; ok {
 		if repo.PushedAt == nil {
 			repo.PushedAt = prev.PushedAt
@@ -317,19 +323,34 @@ func (f *fakeEventStore) rollupLocked(repoFullName, headSHA string) (string, int
 	return store.RecomputeChecksRollup(runs)
 }
 
-func (f *fakeEventStore) ListGitHubMilestones(_ context.Context, repoFullName string) ([]store.GitHubMilestone, error) {
+func (f *fakeEventStore) UpsertGitHubMilestone(_ context.Context, m store.GitHubMilestone) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return slices.Clone(f.milestones[repoFullName]), nil
-}
-
-func (f *fakeEventStore) UpsertGitHubMilestones(_ context.Context, repoFullName string, milestones []store.GitHubMilestone) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if _, ok := f.repos[repoFullName]; !ok {
+	if _, ok := f.repos[m.RepoFullName]; !ok {
 		return errors.New("missing parent repo")
 	}
-	f.milestones[repoFullName] = slices.Clone(milestones)
+	list := f.milestones[m.RepoFullName]
+	for i := range list {
+		if list[i].Number == m.Number {
+			list[i] = m
+			return nil
+		}
+	}
+	f.milestones[m.RepoFullName] = append(list, m)
+	return nil
+}
+
+func (f *fakeEventStore) DeleteGitHubMilestone(_ context.Context, repoFullName string, number int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	list := f.milestones[repoFullName]
+	next := make([]store.GitHubMilestone, 0, len(list))
+	for _, m := range list {
+		if m.Number != number {
+			next = append(next, m)
+		}
+	}
+	f.milestones[repoFullName] = next
 	return nil
 }
 
@@ -833,6 +854,58 @@ func TestEventProcessorCheckRunsAndStatusesOutOfOrder(t *testing.T) {
 		t.Fatalf("rollup = (%q, %d, %d, %d), want (failure, 1, 1, 0)",
 			pr.ChecksState, pr.ChecksPassed, pr.ChecksFailed, pr.ChecksPending)
 	}
+
+	// Check run arrives for a future head_sha, then pull_request.synchronize picks it up.
+	_ = collectEvents(sub)
+	nextCR := `{
+		"action": "completed",
+		"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
+		"check_run": {
+			"id": 9002, "name": "unit", "head_sha": "sha-next",
+			"status": "completed", "conclusion": "success"
+		}
+	}`
+	if res, _, err := proc.Process(t.Context(), "check_run", "cr-next", []byte(nextCR)); err != nil || res != "ok" {
+		t.Fatalf("check_run next = (%q, %v), want (ok, nil)", res, err)
+	}
+	evs = collectEvents(sub)
+	if len(evs) != 1 || evs[0].Action != "checks.updated" || evs[0].TargetID != "rustatian/krakozhia#sha-next" || evs[0].Activity != nil {
+		t.Fatalf("pre-sync check event = %+v, want checks.updated targeting sha-next without Activity", evs)
+	}
+	syncPR := `{
+		"action": "synchronize",
+		"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
+		"pull_request": {
+			"number": 15, "state": "open", "title": "Late PR", "body": "Arrives after checks",
+			"head": {"ref": "feat/late", "sha": "sha-next"}
+		}
+	}`
+	if res, _, err := proc.Process(t.Context(), "pull_request", "pr-sync", []byte(syncPR)); err != nil || res != "ok" {
+		t.Fatalf("pull_request.synchronize = (%q, %v), want (ok, nil)", res, err)
+	}
+	pr = st.items["rustatian/krakozhia#pr:15"]
+	if pr.ChecksState != "success" || pr.ChecksPassed != 1 || pr.ChecksFailed != 0 || pr.ChecksPending != 0 {
+		t.Fatalf("post-sync rollup = (%q, %d, %d, %d), want (success, 1, 0, 0)",
+			pr.ChecksState, pr.ChecksPassed, pr.ChecksFailed, pr.ChecksPending)
+	}
+
+	// Check run arriving after PR exists emits checks.updated targeted at the PR ID without Activity.
+	_ = collectEvents(sub)
+	afterCR := `{
+		"action": "completed",
+		"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}},
+		"check_run": {
+			"id": 9003, "name": "lint", "head_sha": "sha-next",
+			"status": "completed", "conclusion": "failure"
+		}
+	}`
+	if res, _, err := proc.Process(t.Context(), "check_run", "cr-after", []byte(afterCR)); err != nil || res != "ok" {
+		t.Fatalf("check_run after = (%q, %v), want (ok, nil)", res, err)
+	}
+	evs = collectEvents(sub)
+	if len(evs) != 1 || evs[0].Action != "checks.updated" || evs[0].TargetID != "rustatian/krakozhia#pr:15" || evs[0].Activity != nil {
+		t.Fatalf("post-PR check event = %+v, want checks.updated targeting pr:15 without Activity", evs)
+	}
 }
 
 func TestEventProcessorRedactsSecretsAndNoReEmbed(t *testing.T) {
@@ -841,7 +914,8 @@ func TestEventProcessorRedactsSecretsAndNoReEmbed(t *testing.T) {
 
 	fakeToken := "ghp_1234567890abcdefghij1234567890"
 	fakePEM := "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----"
-	longBody := strings.Repeat("a", maxItemBodyRunes+100) + " " + fakeToken
+	// Place the token across the 6000-rune boundary so redaction must precede truncation.
+	longBody := strings.Repeat("a", maxItemBodyRunes-11) + " " + fakeToken
 
 	// PR with secrets and body exceeding maxItemBodyRunes.
 	prPayload := fmt.Sprintf(`{
@@ -858,14 +932,41 @@ func TestEventProcessorRedactsSecretsAndNoReEmbed(t *testing.T) {
 		t.Fatalf("pr Process: %v", err)
 	}
 	pr := st.items["rustatian/krakozhia#pr:88"]
-	if strings.Contains(pr.Title, fakeToken) || strings.Contains(pr.Body, fakeToken) {
-		t.Fatalf("PR leaked raw token: title=%q body_len=%d", pr.Title, len(pr.Body))
+	if strings.Contains(pr.Title, fakeToken) || strings.Contains(pr.Body, "ghp_") || !strings.Contains(pr.Body, "[REDACTED:") {
+		t.Fatalf("PR leaked raw or boundary token: title=%q tail=%q", pr.Title, pr.Body[max(0, len(pr.Body)-40):])
 	}
 	if len([]rune(pr.Body)) > maxItemBodyRunes {
 		t.Fatalf("PR body rune len = %d, want <= %d", len([]rune(pr.Body)), maxItemBodyRunes)
 	}
-	if len(st.preserveFlags) != 1 || !st.preserveFlags[0] {
-		t.Fatalf("preserveFlags = %v, want [true]", st.preserveFlags)
+
+	// Issue, issue delete, discussion, and discussion delete must all pass preserveGraphQLFields=true.
+	for _, tc := range []struct {
+		event   string
+		payload string
+	}{
+		{
+			event:   "issues",
+			payload: `{"action":"opened","repository":{"full_name":"rustatian/krakozhia","name":"krakozhia"},"issue":{"number":1,"state":"open","title":"I1"}}`,
+		},
+		{
+			event:   "issues",
+			payload: `{"action":"deleted","repository":{"full_name":"rustatian/krakozhia","name":"krakozhia"},"issue":{"number":1,"state":"open","title":"I1"}}`,
+		},
+		{
+			event:   "discussion",
+			payload: `{"action":"created","repository":{"full_name":"rustatian/krakozhia","name":"krakozhia"},"discussion":{"number":2,"state":"open","title":"D2"}}`,
+		},
+		{
+			event:   "discussion",
+			payload: `{"action":"deleted","repository":{"full_name":"rustatian/krakozhia","name":"krakozhia"},"discussion":{"number":2,"state":"open","title":"D2"}}`,
+		},
+	} {
+		if _, _, err := proc.Process(t.Context(), tc.event, "preserve-"+tc.event, []byte(tc.payload)); err != nil {
+			t.Fatalf("%s Process: %v", tc.event, err)
+		}
+	}
+	if len(st.preserveFlags) != 5 || slices.Contains(st.preserveFlags, false) {
+		t.Fatalf("preserveFlags = %v, want 5x true", st.preserveFlags)
 	}
 
 	// Inline review comment with PEM block and token in diff_hunk.
@@ -911,6 +1012,24 @@ func TestEventProcessorRedactsSecretsAndNoReEmbed(t *testing.T) {
 	}
 	if len([]rune(cr.Summary)) > 2000 {
 		t.Fatalf("check summary rune len = %d, want <= 2000", len([]rune(cr.Summary)))
+	}
+
+	// Commit status description with token crossing the 2000-rune boundary.
+	statusDesc := strings.Repeat("s", 1989) + " " + fakeToken
+	statusPayload := fmt.Sprintf(`{
+		"sha": "secsha",
+		"context": "ci/sec",
+		"state": "failure",
+		"description": %q,
+		"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "owner": {"login": "rustatian"}}
+	}`, statusDesc)
+	if _, _, err := proc.Process(t.Context(), "status", "sec-st", []byte(statusPayload)); err != nil {
+		t.Fatalf("status Process: %v", err)
+	}
+	stRun := st.checkRuns["rustatian/krakozhia#status:secsha:ci/sec"]
+	if strings.Contains(stRun.Summary, "ghp_") || !strings.Contains(stRun.Summary, "[REDACTED:") || len([]rune(stRun.Summary)) > 2000 {
+		t.Fatalf("status summary not redacted/truncated safely: len=%d tail=%q",
+			len([]rune(stRun.Summary)), stRun.Summary[max(0, len(stRun.Summary)-40):])
 	}
 }
 
@@ -1177,5 +1296,160 @@ func TestEventProcessorPartialRepoEventsAndRemainingHandlers(t *testing.T) {
 	}
 	if _, ok := hq.pending["rustatian/krakozhia"]; !ok {
 		t.Fatal("expected orphan comment to enqueue hydration")
+	}
+
+	// Out-of-order pull_request referencing an unknown installation_id succeeds with NULL installation_id and enqueues hydration.
+	clear(hq.pending)
+	oooPR := `{
+		"action": "opened",
+		"installation": {"id": 55},
+		"repository": {"full_name": "rustatian/new-repo", "name": "new-repo", "description": "desc", "private": false, "topics": [], "stargazers_count": 0},
+		"pull_request": {"number": 1, "state": "open", "title": "Before installation.created"}
+	}`
+	if res, _, err := proc.Process(t.Context(), "pull_request", "pr-ooo-inst", []byte(oooPR)); err != nil || res != "ok" {
+		t.Fatalf("out-of-order installation pull_request = (%q, %v), want (ok, nil)", res, err)
+	}
+	if st.repos["rustatian/new-repo"].InstallationID != nil {
+		t.Fatalf("InstallationID = %v, want nil before installation.created", st.repos["rustatian/new-repo"].InstallationID)
+	}
+	if _, ok := hq.pending["rustatian/new-repo"]; !ok {
+		t.Fatal("expected unknown installation_id to enqueue repo hydration")
+	}
+
+	// installation created, suspend, and unsuspend lifecycle.
+	clear(hq.pending)
+	if res, _, err := proc.Process(t.Context(), "installation", "inst-create", []byte(`{
+		"action": "created",
+		"installation": {"id": 77, "account": {"login": "rustatian", "type": "User"}},
+		"repositories": [{"full_name": "rustatian/krakozhia"}, {"full_name": "evil/repo"}]
+	}`)); err != nil || res != "ok" {
+		t.Fatalf("installation.created = (%q, %v), want (ok, nil)", res, err)
+	}
+	if _, ok := st.installations[77]; !ok {
+		t.Fatal("expected installation 77 stored")
+	}
+	if _, ok := hq.pending["rustatian/krakozhia"]; !ok || len(hq.pending) != 1 {
+		t.Fatalf("pending after installation.created = %v, want only rustatian/krakozhia", hq.pending)
+	}
+	if res, _, err := proc.Process(t.Context(), "installation", "inst-susp", []byte(`{
+		"action": "suspend",
+		"installation": {"id": 77, "account": {"login": "rustatian", "type": "User"}, "suspended_at": "2026-12-22T12:00:00Z"}
+	}`)); err != nil || res != "ok" {
+		t.Fatalf("installation.suspend = (%q, %v), want (ok, nil)", res, err)
+	}
+	if st.installations[77].SuspendedAt == nil {
+		t.Fatal("expected suspended_at set")
+	}
+	if res, _, err := proc.Process(t.Context(), "installation", "inst-unsusp", []byte(`{
+		"action": "unsuspend",
+		"installation": {"id": 77, "account": {"login": "rustatian", "type": "User"}}
+	}`)); err != nil || res != "ok" {
+		t.Fatalf("installation.unsuspend = (%q, %v), want (ok, nil)", res, err)
+	}
+	if st.installations[77].SuspendedAt != nil {
+		t.Fatalf("expected suspended_at cleared on unsuspend, got %v", st.installations[77].SuspendedAt)
+	}
+
+	// repository created and unarchived enqueue hydration.
+	for _, action := range []string{"created", "unarchived"} {
+		clear(hq.pending)
+		payload := fmt.Sprintf(`{"action": %q, "repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia", "archived": false}}`, action)
+		if res, _, err := proc.Process(t.Context(), "repository", "repo-"+action, []byte(payload)); err != nil || res != "ok" {
+			t.Fatalf("repository.%s = (%q, %v), want (ok, nil)", action, res, err)
+		}
+		if _, ok := hq.pending["rustatian/krakozhia"]; !ok {
+			t.Fatalf("expected repository.%s to enqueue hydration", action)
+		}
+	}
+
+	// milestone closed and deleted preserve sibling milestones.
+	if res, _, err := proc.Process(t.Context(), "milestone", "ms-2", []byte(`{
+		"action": "created",
+		"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia"},
+		"milestone": {"number": 2, "title": "v1.4", "state": "open"}
+	}`)); err != nil || res != "ok" {
+		t.Fatalf("milestone.created #2 = (%q, %v), want (ok, nil)", res, err)
+	}
+	if res, _, err := proc.Process(t.Context(), "milestone", "ms-1-close", []byte(`{
+		"action": "closed",
+		"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia"},
+		"milestone": {"number": 1, "title": "v1.3", "state": "open"}
+	}`)); err != nil || res != "ok" {
+		t.Fatalf("milestone.closed #1 = (%q, %v), want (ok, nil)", res, err)
+	}
+	if res, _, err := proc.Process(t.Context(), "milestone", "ms-2-del", []byte(`{
+		"action": "deleted",
+		"repository": {"full_name": "rustatian/krakozhia", "name": "krakozhia"},
+		"milestone": {"number": 2, "title": "v1.4"}
+	}`)); err != nil || res != "ok" {
+		t.Fatalf("milestone.deleted #2 = (%q, %v), want (ok, nil)", res, err)
+	}
+	ms = st.milestones["rustatian/krakozhia"]
+	if len(ms) != 1 || ms[0].Number != 1 || ms[0].State != "closed" {
+		t.Fatalf("milestones after close/delete = %+v, want single closed #1", ms)
+	}
+
+	// Invalid JSON returns an error; unknown event returns ignored.
+	if _, _, err := proc.Process(t.Context(), "pull_request", "bad-json", []byte(`{invalid`)); err == nil {
+		t.Fatal("expected error for invalid JSON")
+	}
+	if res, repo, err := proc.Process(t.Context(), "star", "unknown-ev", []byte(`{}`)); err != nil || res != "ignored" || repo != "" {
+		t.Fatalf("unknown event = (%q, %q, %v), want (ignored, \"\", nil)", res, repo, err)
+	}
+}
+
+func TestHydrationQueueSafetyBoundsAndErrorRecovery(t *testing.T) {
+	// Nil receiver must be safe.
+	var nilQ *HydrationQueue
+	nilQ.Enqueue("rustatian/krakozhia")
+	nilQ.Run(t.Context())
+
+	// Bounded queue caps pending entries at maxHydrationQueueSize.
+	bounded := NewHydrationQueue(func(context.Context, string) error { return nil }, nil)
+	for i := range maxHydrationQueueSize + 5 {
+		bounded.Enqueue(fmt.Sprintf("rustatian/repo-%d", i))
+	}
+	if len(bounded.pending) != maxHydrationQueueSize {
+		t.Fatalf("bounded pending len = %d, want %d", len(bounded.pending), maxHydrationQueueSize)
+	}
+
+	// Error from syncFn does not stop subsequent repositories from syncing.
+	var seenMu sync.Mutex
+	seen := map[string]int{}
+	doneCh := make(chan struct{}, 1)
+	recovery := NewHydrationQueue(func(_ context.Context, repo string) error {
+		seenMu.Lock()
+		seen[repo]++
+		total := len(seen)
+		seenMu.Unlock()
+		if total == 2 {
+			select {
+			case doneCh <- struct{}{}:
+			default:
+			}
+		}
+		if repo == "rustatian/fail-repo" {
+			return errors.New("boom")
+		}
+		return nil
+	}, nil)
+	recovery.Enqueue("rustatian/fail-repo")
+	recovery.Enqueue("rustatian/ok-repo")
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Go(func() { recovery.Run(ctx) })
+
+	select {
+	case <-doneCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for hydration recovery")
+	}
+	cancel()
+	wg.Wait()
+
+	if seen["rustatian/fail-repo"] != 1 || seen["rustatian/ok-repo"] != 1 {
+		t.Fatalf("seen = %v, want both repos synced once", seen)
 	}
 }

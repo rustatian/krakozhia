@@ -278,7 +278,7 @@ func (s *Store) UpsertGitHubRepoLive(ctx context.Context, r GitHubRepo) error {
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
 			$8, $9, $10, $11, NOW(),
-			$12, $13, $14, $15, $16,
+			(SELECT id FROM github_installations WHERE id = $12), $13, $14, $15, $16,
 			$17, $18, $19, $20,
 			$21, $22, $23, $24
 		)
@@ -357,6 +357,52 @@ func (s *Store) ClearRepoInstallation(ctx context.Context, repoFullName string, 
 		SET installation_id = NULL,
 		    updated_at = NOW()
 		WHERE full_name = $1 AND installation_id = $2`, strings.TrimSpace(repoFullName), installationID)
+	return err
+}
+
+// UpsertGitHubMilestone inserts or updates one repository milestone without touching sibling milestones.
+func (s *Store) UpsertGitHubMilestone(ctx context.Context, m GitHubMilestone) error {
+	owner, name, ok := ParseGitHubRepo(m.RepoFullName)
+	if !ok {
+		return fmt.Errorf("%w: invalid repo_full_name %q", ErrInvalidInput, m.RepoFullName)
+	}
+	title := strings.TrimSpace(m.Title)
+	if m.Number <= 0 || title == "" {
+		return fmt.Errorf("%w: positive milestone number and title are required", ErrInvalidInput)
+	}
+	full := owner + "/" + name
+	state := cmp.Or(strings.ToLower(strings.TrimSpace(m.State)), "open")
+	updated := m.UpdatedAt
+	if updated.IsZero() {
+		updated = time.Now().UTC()
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO github_milestones (
+			repo_full_name, number, title, description, state, due_on,
+			open_issues, closed_issues, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		ON CONFLICT (repo_full_name, number) DO UPDATE SET
+			title = EXCLUDED.title,
+			description = EXCLUDED.description,
+			state = EXCLUDED.state,
+			due_on = EXCLUDED.due_on,
+			open_issues = EXCLUDED.open_issues,
+			closed_issues = EXCLUDED.closed_issues,
+			updated_at = EXCLUDED.updated_at`,
+		full, m.Number, title, m.Description, state, m.DueOn,
+		m.OpenIssues, m.ClosedIssues, updated.UTC())
+	return err
+}
+
+// DeleteGitHubMilestone removes one repository milestone without touching sibling milestones.
+func (s *Store) DeleteGitHubMilestone(ctx context.Context, repoFullName string, number int) error {
+	owner, name, ok := ParseGitHubRepo(repoFullName)
+	if !ok || number <= 0 {
+		return fmt.Errorf("%w: valid repo_full_name and positive milestone number are required", ErrInvalidInput)
+	}
+	_, err := s.pool.Exec(ctx, `
+		DELETE FROM github_milestones
+		WHERE repo_full_name = $1 AND number = $2`, owner+"/"+name, number)
 	return err
 }
 
