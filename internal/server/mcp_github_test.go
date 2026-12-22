@@ -1,7 +1,7 @@
 package server_test
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -37,6 +37,13 @@ func TestMCPGitHubReadOnlyTools(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertGitHubRepoLive archived: %v", err)
 	}
+	if err := st.UpsertGitHubRepoLive(ctx, store.GitHubRepo{
+		FullName:    "other/repo",
+		Project:     "other-repo",
+		Description: "Other owner repo",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepoLive other: %v", err)
+	}
 	if _, err := st.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
 		RepoFullName:    "rustatian/krakozhia",
 		Project:         "krakozhia",
@@ -63,6 +70,19 @@ func TestMCPGitHubReadOnlyTools(t *testing.T) {
 		GitHubUpdatedAt: now.Add(-30 * time.Minute),
 	}, false); err != nil {
 		t.Fatalf("UpsertGitHubItemFromWebhook issue 12: %v", err)
+	}
+	if _, err := st.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "other/repo",
+		Project:         "other-repo",
+		Kind:            "issue",
+		Number:          5,
+		State:           "open",
+		Title:           "Other repo issue",
+		Body:            "Unrelated repo item.",
+		GitHubCreatedAt: now.Add(-3 * time.Hour),
+		GitHubUpdatedAt: now.Add(-15 * time.Minute),
+	}, false); err != nil {
+		t.Fatalf("UpsertGitHubItemFromWebhook other issue 5: %v", err)
 	}
 
 	longDiffHunk := strings.Repeat("é", 1500)
@@ -127,7 +147,10 @@ func TestMCPGitHubReadOnlyTools(t *testing.T) {
 	var reposOut struct {
 		Repos []store.GitHubRepo `json:"repos"`
 	}
-	rawRepos, _ := json.Marshal(reposRes.StructuredContent)
+	rawRepos, err := json.Marshal(reposRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal repos: %v", err)
+	}
 	if err := json.Unmarshal(rawRepos, &reposOut); err != nil {
 		t.Fatalf("unmarshal repos: %v (raw=%s)", err, rawRepos)
 	}
@@ -135,7 +158,7 @@ func TestMCPGitHubReadOnlyTools(t *testing.T) {
 		t.Fatalf("list_github_repos = %+v", reposOut.Repos)
 	}
 
-	// list_github_items finds PR via comment FTS query and supports pagination cursor.
+	// list_github_items finds PR via comment FTS query, filters by repo, and supports cursor pagination.
 	ftsRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "list_github_items",
 		Arguments: map[string]any{"query": "quasartoken"},
@@ -147,12 +170,61 @@ func TestMCPGitHubReadOnlyTools(t *testing.T) {
 		Items      []store.GitHubItem `json:"items"`
 		NextCursor string             `json:"next_cursor"`
 	}
-	rawFTS, _ := json.Marshal(ftsRes.StructuredContent)
+	rawFTS, err := json.Marshal(ftsRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal fts items: %v", err)
+	}
 	if err := json.Unmarshal(rawFTS, &itemsOut); err != nil {
 		t.Fatalf("unmarshal fts items: %v (raw=%s)", err, rawFTS)
 	}
 	if len(itemsOut.Items) != 1 || itemsOut.Items[0].ID != "rustatian/krakozhia#pr:77" {
 		t.Fatalf("list_github_items(fts) = %+v", itemsOut.Items)
+	}
+
+	repoRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "list_github_items",
+		Arguments: map[string]any{"repo": "rustatian/krakozhia"},
+	})
+	if err != nil || repoRes.IsError {
+		t.Fatalf("list_github_items(repo) = (%+v, %v)", repoRes, err)
+	}
+	rawRepoItems, err := json.Marshal(repoRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal repo items: %v", err)
+	}
+	itemsOut = struct {
+		Items      []store.GitHubItem `json:"items"`
+		NextCursor string             `json:"next_cursor"`
+	}{}
+	if err := json.Unmarshal(rawRepoItems, &itemsOut); err != nil {
+		t.Fatalf("unmarshal repo items: %v (raw=%s)", err, rawRepoItems)
+	}
+	if len(itemsOut.Items) != 2 ||
+		itemsOut.Items[0].RepoFullName != "rustatian/krakozhia" ||
+		itemsOut.Items[1].RepoFullName != "rustatian/krakozhia" {
+		t.Fatalf("list_github_items(repo=rustatian/krakozhia) = %+v", itemsOut.Items)
+	}
+
+	otherRepoRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "list_github_items",
+		Arguments: map[string]any{"repo": "other/repo"},
+	})
+	if err != nil || otherRepoRes.IsError {
+		t.Fatalf("list_github_items(other repo) = (%+v, %v)", otherRepoRes, err)
+	}
+	rawOtherRepoItems, err := json.Marshal(otherRepoRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal other repo items: %v", err)
+	}
+	itemsOut = struct {
+		Items      []store.GitHubItem `json:"items"`
+		NextCursor string             `json:"next_cursor"`
+	}{}
+	if err := json.Unmarshal(rawOtherRepoItems, &itemsOut); err != nil {
+		t.Fatalf("unmarshal other repo items: %v (raw=%s)", err, rawOtherRepoItems)
+	}
+	if len(itemsOut.Items) != 1 || itemsOut.Items[0].ID != "other/repo#issue:5" {
+		t.Fatalf("list_github_items(repo=other/repo) = %+v", itemsOut.Items)
 	}
 
 	page1Res, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -162,13 +234,37 @@ func TestMCPGitHubReadOnlyTools(t *testing.T) {
 	if err != nil || page1Res.IsError {
 		t.Fatalf("list_github_items(page1) = (%+v, %v)", page1Res, err)
 	}
-	rawPage1, _ := json.Marshal(page1Res.StructuredContent)
+	rawPage1, err := json.Marshal(page1Res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal page1: %v", err)
+	}
 	itemsOut = struct {
 		Items      []store.GitHubItem `json:"items"`
 		NextCursor string             `json:"next_cursor"`
 	}{}
 	if err := json.Unmarshal(rawPage1, &itemsOut); err != nil || len(itemsOut.Items) != 1 || itemsOut.NextCursor == "" {
 		t.Fatalf("page1 = (%s, %v)", rawPage1, err)
+	}
+	page1ID := itemsOut.Items[0].ID
+	page1Cursor := itemsOut.NextCursor
+
+	page2Res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "list_github_items",
+		Arguments: map[string]any{"owner": "rustatian", "limit": 1, "cursor": page1Cursor},
+	})
+	if err != nil || page2Res.IsError {
+		t.Fatalf("list_github_items(page2) = (%+v, %v)", page2Res, err)
+	}
+	rawPage2, err := json.Marshal(page2Res.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal page2: %v", err)
+	}
+	itemsOut = struct {
+		Items      []store.GitHubItem `json:"items"`
+		NextCursor string             `json:"next_cursor"`
+	}{}
+	if err := json.Unmarshal(rawPage2, &itemsOut); err != nil || len(itemsOut.Items) != 1 || itemsOut.Items[0].ID == page1ID || itemsOut.NextCursor != "" {
+		t.Fatalf("page2 = (%s, %v) page1ID=%s", rawPage2, err, page1ID)
 	}
 
 	// get_github_item by id truncates multi-byte diff_hunk to 1200 runes.
@@ -180,7 +276,10 @@ func TestMCPGitHubReadOnlyTools(t *testing.T) {
 		t.Fatalf("get_github_item(id) = (%+v, %v)", byIDRes, err)
 	}
 	var detailByID store.GitHubItemDetail
-	rawByID, _ := json.Marshal(byIDRes.StructuredContent)
+	rawByID, err := json.Marshal(byIDRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal detail by id: %v", err)
+	}
 	if err := json.Unmarshal(rawByID, &detailByID); err != nil {
 		t.Fatalf("unmarshal detail by id: %v (raw=%s)", err, rawByID)
 	}
@@ -204,7 +303,10 @@ func TestMCPGitHubReadOnlyTools(t *testing.T) {
 		t.Fatalf("get_github_item(repo, number) = (%+v, %v)", byRepoNumRes, err)
 	}
 	var detailByRepoNum store.GitHubItemDetail
-	rawByRepoNum, _ := json.Marshal(byRepoNumRes.StructuredContent)
+	rawByRepoNum, err := json.Marshal(byRepoNumRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal detail by repo+number: %v", err)
+	}
 	if err := json.Unmarshal(rawByRepoNum, &detailByRepoNum); err != nil {
 		t.Fatalf("unmarshal detail by repo+number: %v", err)
 	}
@@ -220,7 +322,10 @@ func TestMCPGitHubReadOnlyTools(t *testing.T) {
 		t.Fatalf("get_github_item(issue) = (%+v, %v)", issueRes, err)
 	}
 	var issueDetail store.GitHubItemDetail
-	rawIssue, _ := json.Marshal(issueRes.StructuredContent)
+	rawIssue, err := json.Marshal(issueRes.StructuredContent)
+	if err != nil {
+		t.Fatalf("marshal issue detail: %v", err)
+	}
 	if err := json.Unmarshal(rawIssue, &issueDetail); err != nil || issueDetail.Item.ID != "rustatian/krakozhia#issue:12" {
 		t.Fatalf("get_github_item(issue) = (%s, %v)", rawIssue, err)
 	}

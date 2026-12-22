@@ -26,14 +26,14 @@ type mcpListGitHubReposOutput struct {
 }
 
 type mcpListGitHubItemsInput struct {
-	Owner        string `json:"owner,omitempty" jsonschema:"Optional GitHub owner filter"`
-	RepoFullName string `json:"repo_full_name,omitempty" jsonschema:"Optional repository slug (<owner>/<repo>)"`
-	Project      string `json:"project,omitempty" jsonschema:"Optional project name or alias filter"`
-	Kind         string `json:"kind,omitempty" jsonschema:"Optional item kind filter: issue, pr, or discussion"`
-	State        string `json:"state,omitempty" jsonschema:"Optional state filter: open, draft, closed, merged, or all"`
-	Query        string `json:"query,omitempty" jsonschema:"Optional full-text query matching item text and synced comments"`
-	Limit        int    `json:"limit,omitzero" jsonschema:"Maximum items to return (default 50, max 200)"`
-	Cursor       string `json:"cursor,omitempty" jsonschema:"Optional pagination cursor from next_cursor"`
+	Owner   string `json:"owner,omitempty" jsonschema:"Optional GitHub owner filter"`
+	Repo    string `json:"repo,omitempty" jsonschema:"Optional repository slug (<owner>/<repo>)"`
+	Project string `json:"project,omitempty" jsonschema:"Optional project name or alias filter"`
+	Kind    string `json:"kind,omitempty" jsonschema:"Optional item kind filter: issue, pr, or discussion"`
+	State   string `json:"state,omitempty" jsonschema:"Optional state filter: open, draft, closed, merged, or all"`
+	Query   string `json:"query,omitempty" jsonschema:"Optional full-text query matching item text and synced comments"`
+	Limit   int    `json:"limit,omitzero" jsonschema:"Maximum items to return (default 50, max 200)"`
+	Cursor  string `json:"cursor,omitempty" jsonschema:"Optional pagination cursor from next_cursor"`
 }
 
 type mcpListGitHubItemsOutput struct {
@@ -76,7 +76,7 @@ func (s *Server) registerGitHubMCPTools(srv *mcp.Server) {
 		}
 		items, nextCursor, err := s.store.ListGitHubItemsPage(ctx, store.GitHubItemFilter{
 			Owner:        in.Owner,
-			RepoFullName: in.RepoFullName,
+			RepoFullName: in.Repo,
 			Project:      in.Project,
 			Kind:         in.Kind,
 			State:        in.State,

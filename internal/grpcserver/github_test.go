@@ -274,7 +274,7 @@ func TestGitHubServiceCRUDAndWatchStream(t *testing.T) {
 		t.Fatalf("unexpected check runs: %+v", detail.GetCheckRuns())
 	}
 
-	// WatchGitHubEvents: CONNECTED, filtered event delivery, ignores non-matching repo/item, exits on Shutdown.
+	// WatchGitHubEvents sends CONNECTED as the initial event on stream open.
 	watchCtx, cancelWatch := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelWatch()
 	stream, err := env.github.WatchGitHubEvents(watchCtx, &pb.WatchGitHubEventsRequest{
@@ -567,7 +567,7 @@ func TestGitHubMetaStatsAndWorkspaceConversions(t *testing.T) {
 			Title:    "PR #42",
 		},
 	})
-	if batch.seq != 12 || !batch.projectsDirty || !batch.statsDirty || !batch.jobsDirty || len(batch.activities) != 1 || batch.activities[0].Topic != eventbus.TopicGitHub {
+	if batch.seq != 12 || !batch.projectsDirty || !batch.statsDirty || !batch.jobsDirty || batch.healthDirty || len(batch.activities) != 1 || batch.activities[0].Topic != eventbus.TopicGitHub {
 		t.Fatalf("unexpected workspaceBatch after TopicGitHub: %+v", batch)
 	}
 }
