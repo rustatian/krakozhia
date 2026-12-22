@@ -350,6 +350,7 @@ message StoreStats {
   int64 resources = 9;
   int64 reviews = 10;
   map<string, int64> jobs_by_status = 11;
+  int64 open_github_prs = 12;
 }
 
 message Document {
@@ -458,6 +459,19 @@ message GitHubRepo {
   google.protobuf.Timestamp last_synced_at = 10;
   string sync_hash = 11;
   google.protobuf.Timestamp updated_at = 12;
+  optional int64 installation_id = 13;
+  string default_branch = 14;
+  string html_url = 15;
+  string visibility = 16;
+  repeated string topics = 17;
+  string primary_language = 18;
+  int32 stargazers_count = 19;
+  int32 forks_count = 20;
+  int32 open_issues_count = 21;
+  int32 open_prs_count = 22;
+  string latest_release_tag = 23;
+  google.protobuf.Timestamp latest_release_at = 24;
+  google.protobuf.Timestamp last_webhook_at = 25;
 }
 
 message GitHubItem {
@@ -481,6 +495,26 @@ message GitHubItem {
   google.protobuf.Timestamp github_created_at = 18;
   google.protobuf.Timestamp github_updated_at = 19;
   google.protobuf.Timestamp synced_at = 20;
+  string author_login = 21;
+  repeated string assignees = 22;
+  repeated string requested_reviewers = 23;
+  bool is_draft = 24;
+  string head_ref = 25;
+  string head_sha = 26;
+  string base_ref = 27;
+  string base_sha = 28;
+  int32 additions = 29;
+  int32 deletions = 30;
+  int32 changed_files = 31;
+  string mergeable_state = 32;
+  string review_decision = 33;
+  string checks_state = 34;
+  int32 checks_passed = 35;
+  int32 checks_failed = 36;
+  int32 checks_pending = 37;
+  int32 comment_count = 38;
+  google.protobuf.Timestamp closed_at = 39;
+  google.protobuf.Timestamp merged_at = 40;
 }
 
 message ReviewAuditSummary {

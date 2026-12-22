@@ -27,6 +27,8 @@ message GetMetaResponse {
   string database_status = 8;
   string inference_status = 9;
   StoreStats stats = 10;
+  bool github_webhook_enabled = 11;
+  google.protobuf.Timestamp last_github_webhook_at = 12;
 }
 
 message GetPromptsRequest {}

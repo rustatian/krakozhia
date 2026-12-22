@@ -67,12 +67,14 @@ type GetMetaResponse struct {
 	GithubSyncEnabled bool                   `protobuf:"varint,5,opt,name=github_sync_enabled,json=githubSyncEnabled,proto3" json:"github_sync_enabled,omitempty"`
 	TemporalEnabled   bool                   `protobuf:"varint,6,opt,name=temporal_enabled,json=temporalEnabled,proto3" json:"temporal_enabled,omitempty"`
 	// Deprecated: Marked as deprecated in krakozhia/v1/ops.proto.
-	BranchSyncEnabled bool        `protobuf:"varint,7,opt,name=branch_sync_enabled,json=branchSyncEnabled,proto3" json:"branch_sync_enabled,omitempty"`
-	DatabaseStatus    string      `protobuf:"bytes,8,opt,name=database_status,json=databaseStatus,proto3" json:"database_status,omitempty"`
-	InferenceStatus   string      `protobuf:"bytes,9,opt,name=inference_status,json=inferenceStatus,proto3" json:"inference_status,omitempty"`
-	Stats             *StoreStats `protobuf:"bytes,10,opt,name=stats,proto3" json:"stats,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	BranchSyncEnabled    bool                   `protobuf:"varint,7,opt,name=branch_sync_enabled,json=branchSyncEnabled,proto3" json:"branch_sync_enabled,omitempty"`
+	DatabaseStatus       string                 `protobuf:"bytes,8,opt,name=database_status,json=databaseStatus,proto3" json:"database_status,omitempty"`
+	InferenceStatus      string                 `protobuf:"bytes,9,opt,name=inference_status,json=inferenceStatus,proto3" json:"inference_status,omitempty"`
+	Stats                *StoreStats            `protobuf:"bytes,10,opt,name=stats,proto3" json:"stats,omitempty"`
+	GithubWebhookEnabled bool                   `protobuf:"varint,11,opt,name=github_webhook_enabled,json=githubWebhookEnabled,proto3" json:"github_webhook_enabled,omitempty"`
+	LastGithubWebhookAt  *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=last_github_webhook_at,json=lastGithubWebhookAt,proto3" json:"last_github_webhook_at,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *GetMetaResponse) Reset() {
@@ -172,6 +174,20 @@ func (x *GetMetaResponse) GetInferenceStatus() string {
 func (x *GetMetaResponse) GetStats() *StoreStats {
 	if x != nil {
 		return x.Stats
+	}
+	return nil
+}
+
+func (x *GetMetaResponse) GetGithubWebhookEnabled() bool {
+	if x != nil {
+		return x.GithubWebhookEnabled
+	}
+	return false
+}
+
+func (x *GetMetaResponse) GetLastGithubWebhookAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastGithubWebhookAt
 	}
 	return nil
 }
@@ -769,7 +785,7 @@ var File_krakozhia_v1_ops_proto protoreflect.FileDescriptor
 const file_krakozhia_v1_ops_proto_rawDesc = "" +
 	"\n" +
 	"\x16krakozhia/v1/ops.proto\x12\fkrakozhia.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x19krakozhia/v1/common.proto\"\x10\n" +
-	"\x0eGetMetaRequest\"\xb2\x03\n" +
+	"\x0eGetMetaRequest\"\xb9\x04\n" +
 	"\x0fGetMetaResponse\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x1d\n" +
 	"\n" +
@@ -782,7 +798,9 @@ const file_krakozhia_v1_ops_proto_rawDesc = "" +
 	"\x0fdatabase_status\x18\b \x01(\tR\x0edatabaseStatus\x12)\n" +
 	"\x10inference_status\x18\t \x01(\tR\x0finferenceStatus\x12.\n" +
 	"\x05stats\x18\n" +
-	" \x01(\v2\x18.krakozhia.v1.StoreStatsR\x05stats\"\x13\n" +
+	" \x01(\v2\x18.krakozhia.v1.StoreStatsR\x05stats\x124\n" +
+	"\x16github_webhook_enabled\x18\v \x01(\bR\x14githubWebhookEnabled\x12O\n" +
+	"\x16last_github_webhook_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\x13lastGithubWebhookAt\"\x13\n" +
 	"\x11GetPromptsRequest\"\x8d\x01\n" +
 	"\x0ePromptTemplate\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x14\n" +
@@ -873,35 +891,36 @@ var file_krakozhia_v1_ops_proto_goTypes = []any{
 	nil,                           // 11: krakozhia.v1.ListJobsResponse.CountsByStatusEntry
 	nil,                           // 12: krakozhia.v1.WatchJobsResponse.CountsByStatusEntry
 	(*StoreStats)(nil),            // 13: krakozhia.v1.StoreStats
-	(JobStatus)(0),                // 14: krakozhia.v1.JobStatus
-	(*EnrichmentJob)(nil),         // 15: krakozhia.v1.EnrichmentJob
-	(*timestamppb.Timestamp)(nil), // 16: google.protobuf.Timestamp
+	(*timestamppb.Timestamp)(nil), // 14: google.protobuf.Timestamp
+	(JobStatus)(0),                // 15: krakozhia.v1.JobStatus
+	(*EnrichmentJob)(nil),         // 16: krakozhia.v1.EnrichmentJob
 }
 var file_krakozhia_v1_ops_proto_depIdxs = []int32{
 	13, // 0: krakozhia.v1.GetMetaResponse.stats:type_name -> krakozhia.v1.StoreStats
-	3,  // 1: krakozhia.v1.GetPromptsResponse.templates:type_name -> krakozhia.v1.PromptTemplate
-	4,  // 2: krakozhia.v1.GetPromptsResponse.skills:type_name -> krakozhia.v1.BuiltinInjectedSkill
-	5,  // 3: krakozhia.v1.GetPromptsResponse.review_skills:type_name -> krakozhia.v1.ReviewSkillSummary
-	14, // 4: krakozhia.v1.ListJobsRequest.status:type_name -> krakozhia.v1.JobStatus
-	15, // 5: krakozhia.v1.ListJobsResponse.jobs:type_name -> krakozhia.v1.EnrichmentJob
-	11, // 6: krakozhia.v1.ListJobsResponse.counts_by_status:type_name -> krakozhia.v1.ListJobsResponse.CountsByStatusEntry
-	14, // 7: krakozhia.v1.WatchJobsRequest.status:type_name -> krakozhia.v1.JobStatus
-	15, // 8: krakozhia.v1.WatchJobsResponse.jobs:type_name -> krakozhia.v1.EnrichmentJob
-	12, // 9: krakozhia.v1.WatchJobsResponse.counts_by_status:type_name -> krakozhia.v1.WatchJobsResponse.CountsByStatusEntry
-	16, // 10: krakozhia.v1.WatchJobsResponse.sampled_at:type_name -> google.protobuf.Timestamp
-	0,  // 11: krakozhia.v1.OpsService.GetMeta:input_type -> krakozhia.v1.GetMetaRequest
-	2,  // 12: krakozhia.v1.OpsService.GetPrompts:input_type -> krakozhia.v1.GetPromptsRequest
-	7,  // 13: krakozhia.v1.OpsService.ListJobs:input_type -> krakozhia.v1.ListJobsRequest
-	9,  // 14: krakozhia.v1.OpsService.WatchJobs:input_type -> krakozhia.v1.WatchJobsRequest
-	1,  // 15: krakozhia.v1.OpsService.GetMeta:output_type -> krakozhia.v1.GetMetaResponse
-	6,  // 16: krakozhia.v1.OpsService.GetPrompts:output_type -> krakozhia.v1.GetPromptsResponse
-	8,  // 17: krakozhia.v1.OpsService.ListJobs:output_type -> krakozhia.v1.ListJobsResponse
-	10, // 18: krakozhia.v1.OpsService.WatchJobs:output_type -> krakozhia.v1.WatchJobsResponse
-	15, // [15:19] is the sub-list for method output_type
-	11, // [11:15] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	14, // 1: krakozhia.v1.GetMetaResponse.last_github_webhook_at:type_name -> google.protobuf.Timestamp
+	3,  // 2: krakozhia.v1.GetPromptsResponse.templates:type_name -> krakozhia.v1.PromptTemplate
+	4,  // 3: krakozhia.v1.GetPromptsResponse.skills:type_name -> krakozhia.v1.BuiltinInjectedSkill
+	5,  // 4: krakozhia.v1.GetPromptsResponse.review_skills:type_name -> krakozhia.v1.ReviewSkillSummary
+	15, // 5: krakozhia.v1.ListJobsRequest.status:type_name -> krakozhia.v1.JobStatus
+	16, // 6: krakozhia.v1.ListJobsResponse.jobs:type_name -> krakozhia.v1.EnrichmentJob
+	11, // 7: krakozhia.v1.ListJobsResponse.counts_by_status:type_name -> krakozhia.v1.ListJobsResponse.CountsByStatusEntry
+	15, // 8: krakozhia.v1.WatchJobsRequest.status:type_name -> krakozhia.v1.JobStatus
+	16, // 9: krakozhia.v1.WatchJobsResponse.jobs:type_name -> krakozhia.v1.EnrichmentJob
+	12, // 10: krakozhia.v1.WatchJobsResponse.counts_by_status:type_name -> krakozhia.v1.WatchJobsResponse.CountsByStatusEntry
+	14, // 11: krakozhia.v1.WatchJobsResponse.sampled_at:type_name -> google.protobuf.Timestamp
+	0,  // 12: krakozhia.v1.OpsService.GetMeta:input_type -> krakozhia.v1.GetMetaRequest
+	2,  // 13: krakozhia.v1.OpsService.GetPrompts:input_type -> krakozhia.v1.GetPromptsRequest
+	7,  // 14: krakozhia.v1.OpsService.ListJobs:input_type -> krakozhia.v1.ListJobsRequest
+	9,  // 15: krakozhia.v1.OpsService.WatchJobs:input_type -> krakozhia.v1.WatchJobsRequest
+	1,  // 16: krakozhia.v1.OpsService.GetMeta:output_type -> krakozhia.v1.GetMetaResponse
+	6,  // 17: krakozhia.v1.OpsService.GetPrompts:output_type -> krakozhia.v1.GetPromptsResponse
+	8,  // 18: krakozhia.v1.OpsService.ListJobs:output_type -> krakozhia.v1.ListJobsResponse
+	10, // 19: krakozhia.v1.OpsService.WatchJobs:output_type -> krakozhia.v1.WatchJobsResponse
+	16, // [16:20] is the sub-list for method output_type
+	12, // [12:16] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_krakozhia_v1_ops_proto_init() }
