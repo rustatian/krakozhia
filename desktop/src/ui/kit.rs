@@ -2195,7 +2195,6 @@ pub(crate) struct VerticalScrollViewport {
     id: SharedString,
     scroll_handle: Option<ScrollHandle>,
     max_height: Option<Pixels>,
-    flex_col: bool,
     content_gap: Option<Pixels>,
     outer_style: StyleRefinement,
     content_style: StyleRefinement,
@@ -2208,7 +2207,6 @@ impl VerticalScrollViewport {
             id: id.into(),
             scroll_handle: None,
             max_height: None,
-            flex_col: false,
             content_gap: None,
             outer_style: StyleRefinement::default(),
             content_style: StyleRefinement::default(),
@@ -2224,7 +2222,6 @@ impl VerticalScrollViewport {
             id: id.into(),
             scroll_handle: None,
             max_height: None,
-            flex_col: true,
             content_gap: None,
             outer_style: StyleRefinement::default(),
             content_style: StyleRefinement::default(),
@@ -2283,7 +2280,6 @@ impl RenderOnce for VerticalScrollViewport {
         let vbar_id = ElementId::NamedInteger(self.id.clone(), 2);
         let mut inner = div()
             .id(self.id)
-            .when(self.flex_col, |el| el.flex().flex_col())
             .when_some(self.content_gap, |el, gap| el.gap(gap))
             .w_full()
             .min_w_0()
@@ -2293,7 +2289,7 @@ impl RenderOnce for VerticalScrollViewport {
             .track_scroll(&handle);
         inner = match self.content {
             ScrollViewportContent::Single(child) => inner.child(child),
-            ScrollViewportContent::Children(children) => inner.children(children),
+            ScrollViewportContent::Children(children) => inner.flex().flex_col().children(children),
         };
         if let Some(max_h) = self.max_height {
             inner = inner.max_h(max_h);

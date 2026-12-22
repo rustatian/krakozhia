@@ -5211,7 +5211,7 @@ fn tutorial_diff_observers_gate_by_active_mode_and_step(cx: &mut TestAppContext)
         "inactive self.diff_state must not notify in Guided mode"
     );
 
-    // Active Diff mode on Step(1): self.diff_state notifies immediately.
+    // Active Diff mode on Step(1): self.diff_state notifies, Step(1) guided_diff_state stays quiet.
     visual_cx.update(|window, cx| {
         tut_entity.update(cx, |tut, cx| {
             tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
@@ -5224,6 +5224,56 @@ fn tutorial_diff_observers_gate_by_active_mode_and_step(cx: &mut TestAppContext)
     assert!(
         notify_count.get() > before,
         "active Diff-mode observer must notify immediately"
+    );
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        guided_diff_state.update(cx, |s, cx| s.set_context_lines(Some(8), cx));
+    });
+    assert_eq!(
+        notify_count.get(),
+        before,
+        "inactive guided_diff_state must not notify in Diff mode on Step(1)"
+    );
+
+    // Active Full mode on Step(1): self.diff_state notifies, Step(1) guided_diff_state stays quiet.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_code_mode(TutorialCodeMode::Full, window, cx);
+        });
+    });
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        diff_state.update(cx, |s, cx| s.set_context_lines(Some(6), cx));
+    });
+    assert!(
+        notify_count.get() > before,
+        "active Full-mode observer must notify immediately"
+    );
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        guided_diff_state.update(cx, |s, cx| s.set_context_lines(Some(6), cx));
+    });
+    assert_eq!(
+        notify_count.get(),
+        before,
+        "inactive guided_diff_state must not notify in Full mode on Step(1)"
+    );
+
+    // Guided mode on Step(2): Step(1)'s guided_diff_state stays quiet (isolates step check).
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_code_mode(TutorialCodeMode::Guided, window, cx);
+            tut.select_step(2, window, cx);
+        });
+    });
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        guided_diff_state.update(cx, |s, cx| s.set_context_lines(Some(4), cx));
+    });
+    assert_eq!(
+        notify_count.get(),
+        before,
+        "Step(1) guided_diff_state must not notify while viewing Step(2) in Guided mode"
     );
 
     // Overview: both diff_state and cached guided_diffs stay quiet.

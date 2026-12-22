@@ -4118,17 +4118,31 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
     let pd = visual_cx
         .read_entity(&h.shell, |this, _| this.project_detail.clone())
         .expect("project_detail");
+    let hinted_before = visual_cx.read_entity(&pd, |v, _| v.hinted_width);
+    assert!(
+        hinted_before.is_some_and(|w| w > px(0.)),
+        "expected positive hinted_width before resize, got {hinted_before:?}"
+    );
     visual_cx.simulate_resize(gpui::size(px(900.), px(700.)));
     draw_frames(visual_cx, 3);
-    let (hinted_w, repeated_rehint) = visual_cx.update_entity(&pd, |v, _| {
+    let (hinted_w, repeated_rehint, max_scroll_y) = visual_cx.update_entity(&pd, |v, _| {
         let w = v.hinted_width;
         let repeat = v.keep_row_height_hint();
-        (w, repeat)
+        let max_y = v.list_state.max_offset_for_scrollbar().y;
+        (w, repeat, max_y)
     });
     assert!(hinted_w.is_some_and(|w| w > px(0.)));
+    assert_ne!(
+        hinted_w, hinted_before,
+        "resize must update hinted_width (before={hinted_before:?}, after={hinted_w:?})"
+    );
     assert!(
         !repeated_rehint,
         "repeat keep_row_height_hint must return false"
+    );
+    assert!(
+        max_scroll_y > px(0.),
+        "resized project detail list must still overflow vertically (got {max_scroll_y:?})"
     );
 
     // Push a workspace delta keyed by route slug (different from canonical detail.project).
@@ -4159,7 +4173,25 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
         })
     });
 
-    // Disconnect clears cached summary and displays DisconnectedState.
+    // Scroll to item_ix 5 before disconnect/reconnect to exercise status-row +1/-1 index shifts.
+    visual_cx.update(|window, cx| {
+        pd.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 5,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.refresh();
+    });
+    draw_frames(visual_cx, 2);
+    assert_eq!(
+        visual_cx.read_entity(&pd, |v, _| v.list_state.logical_scroll_top().item_ix),
+        5,
+        "precondition scroll must sit at item_ix 5 before disconnect"
+    );
+
+    // Disconnect clears cached summary, inserts DisconnectedState, and shifts scroll anchor +1.
     visual_cx.update_entity(&pd, |v, cx| v.disconnect_for_connection(cx));
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&pd, |v, _| {
@@ -4171,9 +4203,14 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
             v.rows.contains(&ProjectRow::DisconnectedState),
             "disconnect must insert DisconnectedState row"
         );
+        assert_eq!(
+            v.list_state.logical_scroll_top().item_ix,
+            6,
+            "inserting DisconnectedState at index 1 must shift scroll anchor from 5 to 6"
+        );
     });
 
-    // Reconnect with cached detail and no error clears DisconnectedState and restores summary.
+    // Reconnect with cached detail and no error removes DisconnectedState, restores summary, and shifts anchor -1.
     visual_cx.update_entity(&pd, |v, cx| v.reload_if_needed_on_recovery(cx));
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&pd, |v, _| {
@@ -4186,9 +4223,14 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
             Some(7),
             "reconnect recovery must restore cached summary"
         );
+        assert_eq!(
+            v.list_state.logical_scroll_top().item_ix,
+            5,
+            "removing DisconnectedState at index 1 must shift scroll anchor from 6 back to 5"
+        );
     });
 
-    // Scroll to bottom, shrink payload to 2 docs, reload via workspace delta, and verify clamping.
+    // Scroll to bottom, shrink payload to 25 overflowing docs, reload via workspace delta, and verify clamping.
     let initial_len = visual_cx.read_entity(&pd, |v, _| v.rows.len());
     visual_cx.update(|window, cx| {
         pd.update(cx, |v, cx| {
@@ -4210,7 +4252,7 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
             "dyn-route".to_string(),
             pb::GetProjectDetailResponse {
                 project: "dyn-canonical".to_string(),
-                documents: docs_40.into_iter().take(2).collect(),
+                documents: docs_40.into_iter().take(25).collect(),
                 ..Default::default()
             },
         );
@@ -4219,7 +4261,7 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
             pb::WorkspaceProjectsUpdated {
                 projects: vec![pb::WorkspaceProjectSummary {
                     project: "dyn-route".to_string(),
-                    documents: 2,
+                    documents: 25,
                     notes: 0,
                     active_learnings: 2,
                     candidate_learnings: 0,
@@ -4237,7 +4279,7 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
             v.last_signature
                 .summary
                 .as_ref()
-                .is_some_and(|s| s.documents == 2)
+                .is_some_and(|s| s.documents == 25)
         })
     });
     visual_cx
@@ -4245,18 +4287,21 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
         .advance_clock(Duration::from_millis(250));
     pump_until(visual_cx, "shrunk project detail reloaded", || {
         visual_cx.read_entity(&pd, |v, _| {
-            v.detail.as_ref().is_some_and(|d| d.documents.len() == 2)
+            v.detail.as_ref().is_some_and(|d| d.documents.len() == 25)
         })
     });
+    assert_eq!(
+        visual_cx.read_entity(&pd, |v, _| v.hinted_width),
+        hinted_w,
+        "rebuild_rows during reload must preserve hinted_width before prepaint"
+    );
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&pd, |v, _| {
+        let top_ix = v.list_state.logical_scroll_top().item_ix;
         assert!(
-            v.list_state.logical_scroll_top().item_ix < v.rows.len(),
-            "scroll position must clamp inside shrunk rows"
-        );
-        assert_eq!(
-            v.hinted_width, hinted_w,
-            "rebuild_rows during reload must preserve hinted_width"
+            top_ix > 0 && top_ix < v.rows.len(),
+            "scroll position must clamp to a non-zero row inside shrunk overflowing list (top_ix={top_ix}, len={})",
+            v.rows.len()
         );
     });
 

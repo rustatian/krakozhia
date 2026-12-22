@@ -751,103 +751,102 @@ impl ProjectDetailView {
             return div().into_any_element();
         };
 
-        if let ProjectRow::Card { kind, index } = *row {
-            let is_first = index == 0;
-            let is_last = !matches!(
-                self.rows.get(ix + 1),
-                Some(ProjectRow::Card { kind: next, .. }) if *next == kind
-            );
-            let Some(detail) = &self.detail else {
-                return div().into_any_element();
-            };
-            let content = match kind {
-                ProjectCardKind::Document => {
-                    let Some(doc) = detail.documents.get(index) else {
-                        return div().into_any_element();
-                    };
-                    render_document_row(
-                        index,
-                        doc,
-                        self.section_layout.doc_show_type,
-                        now,
-                        palette,
-                        Rc::clone(nav_handler),
-                    )
-                }
-                ProjectCardKind::Note => {
-                    let Some(note) = detail.notes.get(index) else {
-                        return div().into_any_element();
-                    };
-                    render_note_row(
-                        index,
-                        note,
-                        self.section_layout.note_show_type,
-                        now,
-                        palette,
-                        Rc::clone(nav_handler),
-                    )
-                }
-                ProjectCardKind::Benchmark => {
-                    let Some(bench) = detail.benchmarks.get(index) else {
-                        return div().into_any_element();
-                    };
-                    render_benchmark_row(index, bench, now, palette, Rc::clone(nav_handler))
-                }
-                ProjectCardKind::GitHubItem => {
-                    let Some(item) = detail.github_items.get(index) else {
-                        return div().into_any_element();
-                    };
-                    render_github_item_row(
-                        index,
-                        item,
-                        self.section_layout.gh_show_kind,
-                        self.section_layout.gh_show_state,
-                        now,
-                        palette,
-                    )
-                }
-                ProjectCardKind::Review => {
-                    let Some(summary) = detail.reviews.get(index) else {
-                        return div().into_any_element();
-                    };
-                    let status_w = if self.section_layout.review_status_wide {
-                        PROJ_COL_REVIEW_STATUS_WIDE_W
-                    } else {
-                        PROJ_COL_REVIEW_STATUS_COMPACT_W
-                    };
-                    render_review_row(
-                        index,
-                        summary,
-                        status_w,
-                        now,
-                        palette,
-                        Rc::clone(nav_handler),
-                    )
-                }
-                ProjectCardKind::Tutorial => {
-                    let Some(item) = detail.tutorials.get(index) else {
-                        return div().into_any_element();
-                    };
-                    render_tutorial_row(index, item, now, palette, Rc::clone(nav_handler))
-                }
-                ProjectCardKind::Resource => {
-                    let Some(res) = detail.resources.get(index) else {
-                        return div().into_any_element();
-                    };
-                    render_resource_row(index, res, palette)
-                }
-                ProjectCardKind::Job => {
-                    let Some(job) = detail.jobs.get(index) else {
-                        return div().into_any_element();
-                    };
-                    render_job_row(index, job, now, palette, Rc::clone(nav_handler))
-                }
-            };
-            return wrap_card_row(content, is_first, is_last, palette);
-        }
-
         let is_section_header = matches!(row, ProjectRow::SectionHeader { .. });
         let body = match *row {
+            ProjectRow::Card { kind, index } => {
+                let is_first = index == 0;
+                let is_last = !matches!(
+                    self.rows.get(ix + 1),
+                    Some(ProjectRow::Card { kind: next, .. }) if *next == kind
+                );
+                let Some(detail) = &self.detail else {
+                    return div().into_any_element();
+                };
+                let content = match kind {
+                    ProjectCardKind::Document => {
+                        let Some(doc) = detail.documents.get(index) else {
+                            return div().into_any_element();
+                        };
+                        render_document_row(
+                            index,
+                            doc,
+                            self.section_layout.doc_show_type,
+                            now,
+                            palette,
+                            Rc::clone(nav_handler),
+                        )
+                    }
+                    ProjectCardKind::Note => {
+                        let Some(note) = detail.notes.get(index) else {
+                            return div().into_any_element();
+                        };
+                        render_note_row(
+                            index,
+                            note,
+                            self.section_layout.note_show_type,
+                            now,
+                            palette,
+                            Rc::clone(nav_handler),
+                        )
+                    }
+                    ProjectCardKind::Benchmark => {
+                        let Some(bench) = detail.benchmarks.get(index) else {
+                            return div().into_any_element();
+                        };
+                        render_benchmark_row(index, bench, now, palette, Rc::clone(nav_handler))
+                    }
+                    ProjectCardKind::GitHubItem => {
+                        let Some(item) = detail.github_items.get(index) else {
+                            return div().into_any_element();
+                        };
+                        render_github_item_row(
+                            index,
+                            item,
+                            self.section_layout.gh_show_kind,
+                            self.section_layout.gh_show_state,
+                            now,
+                            palette,
+                        )
+                    }
+                    ProjectCardKind::Review => {
+                        let Some(summary) = detail.reviews.get(index) else {
+                            return div().into_any_element();
+                        };
+                        let status_w = if self.section_layout.review_status_wide {
+                            PROJ_COL_REVIEW_STATUS_WIDE_W
+                        } else {
+                            PROJ_COL_REVIEW_STATUS_COMPACT_W
+                        };
+                        render_review_row(
+                            index,
+                            summary,
+                            status_w,
+                            now,
+                            palette,
+                            Rc::clone(nav_handler),
+                        )
+                    }
+                    ProjectCardKind::Tutorial => {
+                        let Some(item) = detail.tutorials.get(index) else {
+                            return div().into_any_element();
+                        };
+                        render_tutorial_row(index, item, now, palette, Rc::clone(nav_handler))
+                    }
+                    ProjectCardKind::Resource => {
+                        let Some(res) = detail.resources.get(index) else {
+                            return div().into_any_element();
+                        };
+                        render_resource_row(index, res, palette)
+                    }
+                    ProjectCardKind::Job => {
+                        let Some(job) = detail.jobs.get(index) else {
+                            return div().into_any_element();
+                        };
+                        render_job_row(index, job, now, palette, Rc::clone(nav_handler))
+                    }
+                };
+                return wrap_card_row(content, is_first, is_last, palette);
+            }
             ProjectRow::Kpis => {
                 let fallback = WorkspaceProjectItem::default();
                 let summary = self.last_signature.summary.as_ref().unwrap_or(&fallback);
@@ -929,7 +928,6 @@ impl ProjectDetailView {
                 };
                 render_repos_card(&detail.github_repos, palette)
             }
-            ProjectRow::Card { .. } => unreachable!("handled above"),
         };
 
         let bottom_gap = if is_section_header {
