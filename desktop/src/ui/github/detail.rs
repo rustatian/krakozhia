@@ -74,7 +74,7 @@ struct TimelineItem {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CheckGroupKind {
+pub(super) enum CheckGroupKind {
     Failed,
     Pending,
     Passed,
@@ -82,11 +82,11 @@ enum CheckGroupKind {
 }
 
 #[derive(Debug, Default)]
-struct GroupedChecks {
-    failed: Vec<GitHubCheckRunRecord>,
-    pending: Vec<GitHubCheckRunRecord>,
-    passed: Vec<GitHubCheckRunRecord>,
-    neutral: Vec<GitHubCheckRunRecord>,
+pub(super) struct GroupedChecks {
+    pub(super) failed: Vec<GitHubCheckRunRecord>,
+    pub(super) pending: Vec<GitHubCheckRunRecord>,
+    pub(super) passed: Vec<GitHubCheckRunRecord>,
+    pub(super) neutral: Vec<GitHubCheckRunRecord>,
 }
 
 struct ReviewStateBadge {
@@ -114,7 +114,7 @@ fn comment_sort_key(comment: &GitHubCommentRecord) -> TimelineSortKey {
     }
 }
 
-fn classify_check_run(run: &GitHubCheckRunRecord) -> CheckGroupKind {
+pub(super) fn classify_check_run(run: &GitHubCheckRunRecord) -> CheckGroupKind {
     let conclusion = run.conclusion.trim().to_ascii_lowercase();
     let status = run.status.trim().to_ascii_lowercase();
     if matches!(
@@ -127,13 +127,15 @@ fn classify_check_run(run: &GitHubCheckRunRecord) -> CheckGroupKind {
     if conclusion.is_empty() && matches!(status.as_str(), "queued" | "in_progress" | "pending") {
         return CheckGroupKind::Pending;
     }
-    if conclusion == "success" {
+    if matches!(conclusion.as_str(), "success" | "neutral" | "skipped")
+        || (conclusion.is_empty() && status == "success")
+    {
         return CheckGroupKind::Passed;
     }
     CheckGroupKind::Neutral
 }
 
-fn group_checks(check_runs: &[GitHubCheckRunRecord]) -> GroupedChecks {
+pub(super) fn group_checks(check_runs: &[GitHubCheckRunRecord]) -> GroupedChecks {
     let mut grouped = GroupedChecks::default();
     for run in check_runs {
         match classify_check_run(run) {
@@ -379,16 +381,17 @@ pub struct GitHubItemDetailView {
     item_id: String,
     detail: Option<GitHubItemDetailData>,
     loading: bool,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     deleted: bool,
     connected: bool,
+    pub(super) stale: bool,
     stream_had_connected: bool,
     checks_expanded_override: Option<bool>,
     thread_expanded_overrides: HashMap<String, bool>,
     load_generation: u64,
     connection_generation: u64,
     mermaid_plugin: MermaidMarkdownPlugin,
-    watch_subscription: Option<GitHubEventSubscription>,
+    pub(super) watch_subscription: Option<GitHubEventSubscription>,
     watch_pump_task: Option<Task<()>>,
     live_reload_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
@@ -404,6 +407,7 @@ impl GitHubItemDetailView {
             error: None,
             deleted: false,
             connected: false,
+            stale: false,
             stream_had_connected: false,
             checks_expanded_override: None,
             thread_expanded_overrides: HashMap::new(),
@@ -480,12 +484,15 @@ impl GitHubItemDetailView {
         if !connected {
             self.stop_live_and_tasks();
             self.loading = false;
+            if self.detail.is_some() {
+                self.stale = true;
+            }
             cx.notify();
             return;
         }
         self.start_watch_stream(window, cx);
-        if self.detail.is_none() || self.error.is_some() {
-            self.reload_internal(true, cx);
+        if self.detail.is_none() || self.error.is_some() || self.stale {
+            self.reload_internal(self.detail.is_none(), cx);
         }
     }
 
@@ -506,6 +513,7 @@ impl GitHubItemDetailView {
         self.loading = false;
         self.error = None;
         self.deleted = false;
+        self.stale = false;
         self.stream_had_connected = false;
         self.checks_expanded_override = None;
         self.thread_expanded_overrides.clear();
@@ -522,21 +530,28 @@ impl GitHubItemDetailView {
         self.stop_live_and_tasks();
         self.loading = false;
         self.connected = false;
+        if self.detail.is_some() {
+            self.stale = true;
+        }
         cx.notify();
     }
 
-    /// Reloads item details immediately when connected.
-    pub fn reload(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    /// Reloads item details immediately when connected, restarting the watch stream if stopped.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connected && self.watch_subscription.is_none() {
+            self.start_watch_stream(window, cx);
+        }
         self.reload_internal(self.detail.is_none(), cx);
     }
 
-    /// Reloads item details after connection recovery when missing or errored.
+    /// Reloads item details after connection recovery when missing, stale, or errored.
     pub fn reload_if_needed_on_recovery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.connected = true;
         if self.watch_subscription.is_none() {
             self.start_watch_stream(window, cx);
         }
-        if self.load_task.is_none() && (self.error.is_some() || self.detail.is_none()) {
+        if self.load_task.is_none() && (self.error.is_some() || self.detail.is_none() || self.stale)
+        {
             self.reload_internal(self.detail.is_none(), cx);
         }
     }
@@ -634,7 +649,7 @@ impl GitHubItemDetailView {
         cx.notify();
     }
 
-    fn handle_watch_event(
+    pub(super) fn handle_watch_event(
         &mut self,
         stream_ev: StreamEvent<GitHubEventRecord>,
         cx: &mut Context<Self>,
@@ -732,6 +747,7 @@ impl GitHubItemDetailView {
                         this.detail = Some(data);
                         this.error = None;
                         this.deleted = false;
+                        this.stale = false;
                     }
                     Err(ApiError::Status {
                         code: tonic::Code::NotFound,
@@ -740,6 +756,7 @@ impl GitHubItemDetailView {
                         this.detail = None;
                         this.error = None;
                         this.deleted = true;
+                        this.stale = false;
                     }
                     Err(err) => {
                         this.error = Some(err.to_string());

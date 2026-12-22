@@ -6,7 +6,10 @@ use gpui::{AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext
 use gpui_component::Root;
 
 use super::GitHubItemDetailView;
-use crate::api::{ConnectionConfig, ConnectionState, GrpcClient};
+use super::detail::{CheckGroupKind, classify_check_run, group_checks};
+use crate::api::{
+    ApiError, ConnectionConfig, ConnectionState, GitHubCheckRunRecord, GrpcClient, StreamEvent,
+};
 use crate::pb;
 use crate::state::{AppRoute, DesktopSettings, WorkspaceStore, WorkspaceStoreGlobal};
 use crate::test_support::{
@@ -692,5 +695,219 @@ fn github_item_detail_live_stream_updates_and_cancels_on_leave(cx: &mut TestAppC
         visual_cx,
         "watch stream cancelled after leaving route",
         || server.active_github_subscribers_for_item(item_id) == 0,
+    );
+}
+
+#[test]
+fn github_item_detail_classifies_commit_status_neutral_and_skipped_as_passed() {
+    let commit_status_ok = GitHubCheckRunRecord {
+        id: "status-ok".to_string(),
+        source_kind: "commit_status".to_string(),
+        name: "ci/legacy".to_string(),
+        status: "success".to_string(),
+        conclusion: String::new(),
+        ..Default::default()
+    };
+    let neutral_check = GitHubCheckRunRecord {
+        id: "chk-neutral".to_string(),
+        source_kind: "check_run".to_string(),
+        name: "optional-check".to_string(),
+        status: "completed".to_string(),
+        conclusion: "neutral".to_string(),
+        ..Default::default()
+    };
+    let skipped_check = GitHubCheckRunRecord {
+        id: "chk-skipped".to_string(),
+        source_kind: "check_run".to_string(),
+        name: "docs-only".to_string(),
+        status: "completed".to_string(),
+        conclusion: "skipped".to_string(),
+        ..Default::default()
+    };
+    let status_error = GitHubCheckRunRecord {
+        id: "status-err".to_string(),
+        source_kind: "commit_status".to_string(),
+        name: "ci/error".to_string(),
+        status: "error".to_string(),
+        conclusion: String::new(),
+        ..Default::default()
+    };
+    let other_check = GitHubCheckRunRecord {
+        id: "chk-stale".to_string(),
+        source_kind: "check_run".to_string(),
+        name: "old-run".to_string(),
+        status: "completed".to_string(),
+        conclusion: "stale".to_string(),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        classify_check_run(&commit_status_ok),
+        CheckGroupKind::Passed
+    );
+    assert_eq!(classify_check_run(&neutral_check), CheckGroupKind::Passed);
+    assert_eq!(classify_check_run(&skipped_check), CheckGroupKind::Passed);
+    assert_eq!(classify_check_run(&status_error), CheckGroupKind::Failed);
+    assert_eq!(classify_check_run(&other_check), CheckGroupKind::Neutral);
+
+    let grouped = group_checks(&[
+        commit_status_ok,
+        neutral_check,
+        skipped_check,
+        status_error,
+        other_check,
+    ]);
+    assert_eq!(grouped.passed.len(), 3);
+    assert_eq!(grouped.failed.len(), 1);
+    assert_eq!(grouped.pending.len(), 0);
+    assert_eq!(grouped.neutral.len(), 1);
+    assert_eq!(grouped.neutral[0].id, "chk-stale");
+}
+
+#[gpui::test]
+fn github_item_detail_disconnect_marks_stale_and_reconnect_reloads(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let item_id = "rustatian/krakozhia#pr:401";
+    let mut pr = sample_pr(item_id, 401, "sha-stale-12345");
+    pr.title = "Initial title".to_string();
+    let server = MockGrpcServer::start_with(MockServerConfig {
+        github_repos: vec![sample_repo()],
+        github_items: vec![pr.clone()],
+        ..Default::default()
+    });
+
+    let (view, visual_cx) = open_detail_view(cx, &server.grpc_url, item_id);
+    pump_until(visual_cx, "initial item loaded", || {
+        visual_cx.read_entity(&view, |this, _| {
+            this.detail()
+                .is_some_and(|d| d.item.title == "Initial title")
+                && !this.stale
+        })
+    });
+
+    // set_connected(false) -> set_connected(true) refreshes stale detail.
+    visual_cx.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.set_connected(false, window, cx);
+            assert!(this.stale);
+            assert!(this.watch_subscription.is_none());
+        });
+    });
+    pr.title = "Updated after disconnect".to_string();
+    server.set_github_items(vec![pr.clone()]);
+    visual_cx.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.set_connected(true, window, cx);
+        });
+    });
+    pump_until(visual_cx, "reconnect reloaded stale item", || {
+        visual_cx.read_entity(&view, |this, _| {
+            this.detail()
+                .is_some_and(|d| d.item.title == "Updated after disconnect")
+                && !this.stale
+        })
+    });
+
+    // disconnect_for_connection -> reload_if_needed_on_recovery refreshes stale detail.
+    visual_cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.disconnect_for_connection(cx);
+            assert!(this.stale);
+            assert!(this.watch_subscription.is_none());
+        });
+    });
+    pr.title = "Updated after recovery".to_string();
+    server.set_github_items(vec![pr]);
+    visual_cx.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.reload_if_needed_on_recovery(window, cx);
+        });
+    });
+    pump_until(visual_cx, "recovery reloaded stale item", || {
+        visual_cx.read_entity(&view, |this, _| {
+            this.detail()
+                .is_some_and(|d| d.item.title == "Updated after recovery")
+                && !this.stale
+        })
+    });
+}
+
+#[gpui::test]
+fn github_item_detail_retry_after_stream_failure_restarts_watch(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let item_id = "rustatian/krakozhia#pr:402";
+    let pr = sample_pr(item_id, 402, "sha-retry-12345");
+    let server = MockGrpcServer::start_with(MockServerConfig {
+        github_repos: vec![sample_repo()],
+        github_items: vec![pr],
+        ..Default::default()
+    });
+
+    let (view, visual_cx) = open_detail_view(cx, &server.grpc_url, item_id);
+    pump_until(visual_cx, "initial load and watch stream active", || {
+        visual_cx.read_entity(&view, |this, _| this.detail().is_some())
+            && server.active_github_subscribers_for_item(item_id) == 1
+    });
+
+    // Simulate stream failure; subscription and pump task drop.
+    visual_cx.update(|_, cx| {
+        view.update(cx, |this, cx| {
+            this.handle_watch_event(
+                StreamEvent::Failed(ApiError::Transport("stream reset".to_string())),
+                cx,
+            );
+            assert!(this.watch_subscription.is_none());
+            assert!(this.error.is_some());
+        });
+    });
+    pump_until(visual_cx, "failed watch stream dropped on server", || {
+        server.active_github_subscribers_for_item(item_id) == 0
+    });
+
+    // Retry (reload) clears error and restarts the live watch stream.
+    visual_cx.update(|window, cx| {
+        view.update(cx, |this, cx| {
+            this.reload(window, cx);
+        });
+    });
+    pump_until(visual_cx, "watch stream restarted after retry", || {
+        visual_cx.read_entity(&view, |this, _| {
+            this.watch_subscription.is_some() && this.error.is_none()
+        }) && server.active_github_subscribers_for_item(item_id) == 1
+    });
+
+    server.set_github_comments(vec![pb::GitHubComment {
+        id: "c-after-retry".to_string(),
+        item_id: item_id.to_string(),
+        repo_full_name: "rustatian/krakozhia".to_string(),
+        comment_kind: "issue".to_string(),
+        github_id: 99,
+        author_login: "alice".to_string(),
+        body: "Arrived after stream restart.".to_string(),
+        github_created_at: ts(1_760_000_300),
+        ..Default::default()
+    }]);
+    server.push_github_event(pb::GitHubEvent {
+        seq: 5,
+        kind: pb::GitHubEventKind::CommentUpdated as i32,
+        repo_full_name: "rustatian/krakozhia".to_string(),
+        item_id: item_id.to_string(),
+        ..Default::default()
+    });
+    pump_until(visual_cx, "restarted stream armed live reload", || {
+        visual_cx.read_entity(&view, |this, _| this.has_pending_live_reload())
+    });
+    visual_cx
+        .executor()
+        .advance_clock(Duration::from_millis(150));
+    pump_until(
+        visual_cx,
+        "restarted stream delivered comment update",
+        || {
+            visual_cx.read_entity(&view, |this, _| {
+                this.detail()
+                    .is_some_and(|d| d.comments.iter().any(|c| c.id == "c-after-retry"))
+            })
+        },
     );
 }
