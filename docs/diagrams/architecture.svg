@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620" role="img" aria-labelledby="arch-title arch-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 732" width="1120" height="732" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, Temporal review graph and tutorial workers, and the macOS GPUI desktop client in desktop/ talking over gRPC on port 9090 (or optional internal plaintext port 9091) and MCP on port 8080 to krakozhia serve (with an in-process review workflow worker running Stage 0 Gate, anchor validation, and synthesis callbacks), backed by PostgreSQL 19 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, Vertex AI inference and Discovery Engine reranking, and GitHub GraphQL.</desc>
+  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, Temporal review graph and tutorial workers, the macOS GPUI desktop client in desktop/ (including GitHubView and GitHubItemDetailView), and public read-only GitHub App webhook intake on hooks.rustatian.me (10.5.0.15:443 forwarding only POST /webhooks/github to port 8082), connected to krakozhia serve (gRPC on port 9090 or optional internal plaintext port 9091 with GitHubService and WatchGitHubEvents, MCP on port 8080, isolated webhook intake on port 8082, 30m GitHub App reconciler with fail-closed owner and repo allowlists, and in-process review workflow worker), backed by PostgreSQL 19 with pgvector, weighted tsvector, pg_trgm, and live GitHub tables (github_installations, github_webhook_deliveries, github_comments, github_check_runs), Temporal Server, Vertex AI inference and Discovery Engine reranking, and GitHub GraphQL and REST APIs.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -12,7 +12,7 @@
       .body { font-size: 11px; fill: #141918; }
       .muted { font-size: 10.2px; fill: #4a5552; }
       .code { font-size: 10px; fill: #141918; }
-      .edge-lbl { font-size: 9.8px; font-weight: 600; fill: #4a5552; }
+      .edge-lbl { font-size: 9.8px; font-weight: 600; fill: #4a5552; paint-order: stroke; stroke: #f6f7f5; stroke-width: 3px; stroke-linejoin: round; }
     </style>
     <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4a5552"/>
@@ -32,11 +32,11 @@
   </defs>
 
   <!-- Outer Canvas -->
-  <rect x="4" y="4" width="1112" height="612" rx="14" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1.5"/>
+  <rect x="4" y="4" width="1112" height="724" rx="14" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1.5"/>
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">System Architecture</text>
-  <text x="28" y="53" class="sans subtitle">MCP clients, CLI hooks, Temporal workers, and the macOS GPUI desktop client connect to krakozhia serve backed by PostgreSQL 19, Temporal, and Vertex AI.</text>
+  <text x="28" y="53" class="sans subtitle">MCP clients, CLI hooks, Temporal workers, the macOS GPUI app, and isolated :8082 GitHub webhooks connect to krakozhia serve.</text>
   <line x1="28" y1="66" x2="1092" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column 1 Header -->
@@ -44,152 +44,194 @@
   <text x="121" y="90.5" text-anchor="middle" class="sans col-label" fill="#185c56">CLIENTS &amp; WORKERS</text>
 
   <!-- Card 1A: AI Clients (MCP) -->
-  <rect x="28" y="106" width="314" height="114" rx="10" fill="#ffffff" stroke="#8fc4be" stroke-width="1.5"/>
+  <rect x="28" y="106" width="314" height="128" rx="10" fill="#ffffff" stroke="#8fc4be" stroke-width="1.5"/>
   <path d="M 28 116 Q 28 106 38 106 L 332 106 Q 342 106 342 116 L 342 134 L 28 134 Z" fill="#e4f1ef"/>
   <text x="42" y="124" class="sans card-title" fill="#185c56">AI Clients (MCP)</text>
   <text x="328" y="124" text-anchor="end" class="mono" font-size="10" fill="#185c56">/mcp</text>
-  <text x="42" y="153" class="sans body">Claude Code, Antigravity, Codex, OpenCode</text>
-  <text x="42" y="171" class="mono code">search_knowledge  find_related  get_learnings</text>
-  <text x="42" y="189" class="mono code">save_document(CAS)  save_learning/resource</text>
-  <text x="42" y="207" class="mono code">save_review_notes  triage_review_findings</text>
+  <text x="42" y="152" class="sans body">Claude Code, Antigravity, Codex, OpenCode</text>
+  <text x="42" y="169" class="mono code">search_knowledge  find_related  get_learnings</text>
+  <text x="42" y="186" class="mono code">save_document(CAS)  save_learning/resource</text>
+  <text x="42" y="203" class="mono code">save_review_notes  triage_review_findings</text>
+  <text x="42" y="220" class="mono code">list_github_repos  list/get_github_item</text>
 
   <!-- Card 1B: CLI, Hooks & Workers -->
-  <rect x="28" y="232" width="314" height="214" rx="10" fill="#ffffff" stroke="#96c7b1" stroke-width="1.5"/>
-  <path d="M 28 242 Q 28 232 38 232 L 332 232 Q 342 232 342 242 L 342 260 L 28 260 Z" fill="#e7f5ed"/>
-  <text x="42" y="250" class="sans card-title" fill="#1b6e42">CLI, Hooks &amp; Workers</text>
-  <text x="328" y="250" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">gRPC :9090/:9091</text>
+  <rect x="28" y="246" width="314" height="210" rx="10" fill="#ffffff" stroke="#96c7b1" stroke-width="1.5"/>
+  <path d="M 28 256 Q 28 246 38 246 L 332 246 Q 342 246 342 256 L 342 274 L 28 274 Z" fill="#e7f5ed"/>
+  <text x="42" y="264" class="sans card-title" fill="#1b6e42">CLI, Hooks &amp; Workers</text>
+  <text x="328" y="264" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">gRPC :9090/:9091</text>
 
-  <rect x="40" y="272" width="94" height="18" rx="4" fill="#e7f5ed" stroke="#96c7b1" stroke-width="0.9"/>
-  <text x="87" y="284.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#1b6e42">SessionStart</text>
-  <text x="142" y="284.5" class="mono code">learnings hook (&lt;=3s)</text>
-  <text x="42" y="303" class="sans muted">Injects scoped rules and reading resources</text>
+  <rect x="40" y="284" width="94" height="18" rx="4" fill="#e7f5ed" stroke="#96c7b1" stroke-width="0.9"/>
+  <text x="87" y="296.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#1b6e42">SessionStart</text>
+  <text x="142" y="296.5" class="mono code">learnings hook (&lt;=3s)</text>
+  <text x="42" y="314" class="sans muted">Injects scoped rules and reading resources</text>
 
-  <rect x="40" y="314" width="120" height="18" rx="4" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="0.9"/>
-  <text x="100" y="326.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#1c559c">UserPromptSubmit</text>
-  <text x="168" y="326.5" class="mono code">recall (&lt;=3s)</text>
-  <text x="42" y="345" class="sans muted">Hybrid search, &lt;=3 gated pointers per prompt</text>
+  <rect x="40" y="326" width="120" height="18" rx="4" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="0.9"/>
+  <text x="100" y="338.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#1c559c">UserPromptSubmit</text>
+  <text x="168" y="338.5" class="mono code">recall (&lt;=3s)</text>
+  <text x="42" y="356" class="sans muted">Hybrid search, &lt;=3 gated pointers per prompt</text>
 
-  <rect x="40" y="356" width="94" height="18" rx="4" fill="#fcf3e3" stroke="#ddb775" stroke-width="0.9"/>
-  <text x="87" y="368.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#8f5a0d">Stop / Timer</text>
-  <text x="142" y="368.5" class="mono code">sync &amp; sync-chats</text>
-  <text x="42" y="387" class="sans muted">Redacts secrets, ingests 4 agent histories</text>
+  <rect x="40" y="368" width="94" height="18" rx="4" fill="#fcf3e3" stroke="#ddb775" stroke-width="0.9"/>
+  <text x="87" y="380.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#8f5a0d">Stop / Timer</text>
+  <text x="142" y="380.5" class="mono code">sync &amp; sync-chats</text>
+  <text x="42" y="398" class="sans muted">Redacts secrets, ingests 4 agent histories</text>
 
-  <rect x="40" y="398" width="94" height="18" rx="4" fill="#efe9f9" stroke="#b69cd9" stroke-width="0.9"/>
-  <text x="87" y="410.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#5b3491">Workers</text>
-  <text x="142" y="410.5" class="mono code">review &amp; tutorial worker</text>
-  <text x="42" y="430" class="sans muted">Env-scrubbed workers, base_sha overlay, drain</text>
+  <rect x="40" y="410" width="94" height="18" rx="4" fill="#efe9f9" stroke="#b69cd9" stroke-width="0.9"/>
+  <text x="87" y="422.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#5b3491">Workers</text>
+  <text x="142" y="422.5" class="mono code">review &amp; tutorial worker</text>
+  <text x="42" y="441" class="sans muted">Env-scrubbed workers, base_sha overlay, drain</text>
 
   <!-- Card 1C: macOS Desktop App (GPUI) -->
-  <rect x="28" y="458" width="314" height="134" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
-  <path d="M 28 468 Q 28 458 38 458 L 332 458 Q 342 458 342 468 L 342 486 L 28 486 Z" fill="#e7f0fb"/>
-  <text x="42" y="476" class="sans card-title" fill="#1c559c">macOS Desktop App (GPUI)</text>
-  <text x="328" y="476" text-anchor="end" class="mono" font-size="10" fill="#1c559c">gRPC :9090</text>
-  <text x="42" y="506" class="mono code">krakozhia-desktop (Rust + GPUI + Tonic)</text>
-  <text x="42" y="524" class="mono code">krakozhia://reviews/{id}  tutorials/{id}</text>
-  <text x="42" y="544" class="sans muted">Dashboard, code reviews, Learn the PR tutorials,</text>
-  <text x="42" y="560" class="sans muted">projects, docs, notes, learnings, resources, jobs,</text>
-  <text x="42" y="576" class="sans muted">global instructions, prompts, Cmd+K, Keychain</text>
+  <rect x="28" y="468" width="314" height="140" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
+  <path d="M 28 478 Q 28 468 38 468 L 332 468 Q 342 468 342 478 L 342 496 L 28 496 Z" fill="#e7f0fb"/>
+  <text x="42" y="486" class="sans card-title" fill="#1c559c">macOS Desktop App (GPUI)</text>
+  <text x="328" y="486" text-anchor="end" class="mono" font-size="10" fill="#1c559c">gRPC :9090</text>
+  <text x="42" y="515" class="mono code">krakozhia-desktop (Rust + GPUI + Tonic)</text>
+  <text x="42" y="532" class="mono code">krakozhia://reviews|tutorials|github/...</text>
+  <text x="42" y="551" class="sans muted">Dashboard, code reviews, Learn the PR, GitHub</text>
+  <text x="42" y="567" class="sans muted">(GitHubView, GitHubItemDetailView), projects,</text>
+  <text x="42" y="583" class="sans muted">docs, notes, learnings, resources, jobs, Cmd+K</text>
+  <text x="42" y="598" class="sans muted">Live WatchGitHubEvents and Keychain auth</text>
+
+  <!-- Card 1D: GitHub App Webhooks (Public Intake) -->
+  <rect x="28" y="620" width="314" height="88" rx="10" fill="#ffffff" stroke="#ddb775" stroke-width="1.6"/>
+  <path d="M 28 630 Q 28 620 38 620 L 332 620 Q 342 620 342 630 L 342 648 L 28 648 Z" fill="#fcf3e3"/>
+  <text x="42" y="638" class="sans card-title" fill="#8f5a0d">GitHub App Webhooks</text>
+  <text x="328" y="638" text-anchor="end" class="mono" font-size="10" fill="#8f5a0d">PUBLIC :443</text>
+  <text x="42" y="667" class="mono code">POST /webhooks/github (read-only App)</text>
+  <text x="42" y="683" class="mono code">hooks.rustatian.me -&gt; 10.5.0.15:443 -&gt; :8082</text>
+  <text x="42" y="698" class="sans muted">Isolated from :8080, :9090, and :9091</text>
 
   <!-- Column 2 Container: krakozhia serve -->
-  <rect x="394" y="78" width="328" height="514" rx="12" fill="#edf4f2" stroke="#8fc4be" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <rect x="394" y="78" width="328" height="630" rx="12" fill="#edf4f2" stroke="#8fc4be" stroke-width="1.4" stroke-dasharray="6 4"/>
   <rect x="408" y="87" width="256" height="22" rx="11" fill="#185c56"/>
   <text x="536" y="101.5" text-anchor="middle" class="sans col-label" fill="#ffffff">KRAKOZHIA SERVE (GO 1.27)</text>
 
   <!-- Card 2A: API, MCP, Reviews & Retrieval -->
-  <rect x="408" y="116" width="300" height="176" rx="10" fill="#ffffff" stroke="#185c56" stroke-width="1.6"/>
+  <rect x="408" y="116" width="300" height="190" rx="10" fill="#ffffff" stroke="#185c56" stroke-width="1.6"/>
   <path d="M 408 126 Q 408 116 418 116 L 698 116 Q 708 116 708 126 L 708 144 L 408 144 Z" fill="#e4f1ef"/>
   <text x="422" y="134" class="sans card-title" fill="#185c56">gRPC (:9090/:9091) &amp; MCP (:8080)</text>
-  <text x="422" y="160" class="sans body">Bearer auth, secret scan, CAS, gzip</text>
-  <text x="422" y="176" class="sans body">Fence-aware chunks, alias merge, hot TLS</text>
-  <text x="422" y="193" class="mono code">Parallel HNSW + cov FTS + graph boost + rerank</text>
-  <text x="422" y="210" class="mono code">gRPC :9090 (TLS), :9091 (ClusterIP plaintext)</text>
-  <text x="422" y="227" class="mono code">HTTP :8080  /mcp  /healthz  /metrics</text>
-  <text x="422" y="246" class="sans muted">In-process Review Graph workflow worker,</text>
-  <text x="422" y="262" class="sans muted">eventbus deltas, WorkspaceService, WatchJobs</text>
-  <text x="422" y="280" class="mono code">Buf image: proto/krakozhia.binpb</text>
+  <text x="422" y="161" class="sans body">Bearer auth, secret scan, CAS, gzip</text>
+  <text x="422" y="177" class="sans body">Fence-aware chunks, alias merge, hot TLS</text>
+  <text x="422" y="194" class="mono code">Parallel HNSW + cov FTS + graph boost + rerank</text>
+  <text x="422" y="211" class="mono code">gRPC :9090 (TLS), :9091 (ClusterIP plaintext)</text>
+  <text x="422" y="228" class="mono code">HTTP :8080  /mcp  /healthz  /metrics</text>
+  <text x="422" y="246" class="mono code">GitHubService, WatchGitHubEvents (stream)</text>
+  <text x="422" y="263" class="sans muted">eventbus TopicGitHub, Review Graph worker,</text>
+  <text x="422" y="279" class="sans muted">WorkspaceService, WatchJobs, live metrics</text>
+  <text x="422" y="295" class="mono code">Buf image: proto/krakozhia.binpb</text>
 
   <!-- Card 2B: Async Enrichment Workers -->
-  <rect x="408" y="304" width="300" height="148" rx="10" fill="#ffffff" stroke="#ddb775" stroke-width="1.6"/>
-  <path d="M 408 314 Q 408 304 418 304 L 698 304 Q 708 304 708 314 L 708 332 L 408 332 Z" fill="#fcf3e3"/>
-  <text x="422" y="322" class="sans card-title" fill="#8f5a0d">Async Enrichment Workers</text>
-  <text x="694" y="322" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">SKIP LOCKED</text>
-  <text x="422" y="350" class="mono code">enrich_doc -&gt; meta, NN links, vec recovery</text>
-  <text x="422" y="368" class="mono code">enrich_note -&gt; summary, tags, embedding</text>
-  <text x="422" y="386" class="mono code">extract_learnings -&gt; 30m debounce + gate</text>
-  <text x="422" y="404" class="mono code">embed_github_item -&gt; GitHub vector sync</text>
-  <text x="422" y="424" class="sans muted">eventbus JobWake + backoff (30s..15m, 5x)</text>
+  <rect x="408" y="318" width="300" height="134" rx="10" fill="#ffffff" stroke="#ddb775" stroke-width="1.6"/>
+  <path d="M 408 328 Q 408 318 418 318 L 698 318 Q 708 318 708 328 L 708 346 L 408 346 Z" fill="#fcf3e3"/>
+  <text x="422" y="336" class="sans card-title" fill="#8f5a0d">Async Enrichment Workers</text>
+  <text x="694" y="336" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">SKIP LOCKED</text>
+  <text x="422" y="364" class="mono code">enrich_doc -&gt; meta, NN links, vec recovery</text>
+  <text x="422" y="381" class="mono code">enrich_note -&gt; summary, tags, embedding</text>
+  <text x="422" y="398" class="mono code">extract_learnings -&gt; 30m debounce + gate</text>
+  <text x="422" y="415" class="mono code">embed_github_item -&gt; GitHub vector sync</text>
+  <text x="422" y="436" class="sans muted">eventbus JobWake + backoff (30s..15m, 5x)</text>
 
-  <!-- Card 2C: GitHub GraphQL Syncer -->
-  <rect x="408" y="464" width="300" height="74" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
+  <!-- Card 2C: GitHub App Reconciler & Syncer -->
+  <rect x="408" y="464" width="300" height="114" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
   <path d="M 408 474 Q 408 464 418 464 L 698 464 Q 708 464 708 474 L 708 492 L 408 492 Z" fill="#e7f0fb"/>
-  <text x="422" y="482" class="sans card-title" fill="#1c559c">GitHub GraphQL Syncer</text>
-  <text x="694" y="482" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">every 2h</text>
-  <text x="422" y="512" class="sans body">Syncs org/repo issues, PRs, and discussions</text>
-  <text x="422" y="528" class="sans muted">Stores raw GitHub items and queues embeddings</text>
+  <text x="422" y="482" class="sans card-title" fill="#1c559c">GitHub App Reconciler &amp; Syncer</text>
+  <text x="694" y="482" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">30m / 2h</text>
+  <text x="422" y="510" class="sans body">Fail-closed allowlist (RS256 App JWT)</text>
+  <text x="422" y="527" class="sans muted">30m sweep: 14d backfill, 14d/30d pruning</text>
+  <text x="422" y="544" class="sans muted">Skips unauthorized installs before token mint</text>
+  <text x="422" y="562" class="sans muted">PAT fallback syncer (2h, 90d lookback)</text>
+
+  <!-- Card 2D: Webhook Intake (:8082) -->
+  <rect x="408" y="596" width="300" height="104" rx="10" fill="#ffffff" stroke="#ddb775" stroke-width="1.6"/>
+  <path d="M 408 606 Q 408 596 418 596 L 698 596 Q 708 596 708 606 L 708 624 L 408 624 Z" fill="#fcf3e3"/>
+  <text x="422" y="614" class="sans card-title" fill="#8f5a0d">Webhook Intake (:8082)</text>
+  <text x="694" y="614" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">POST only</text>
+  <text x="422" y="641" class="mono code">POST /webhooks/github (no /mcp, /metrics)</text>
+  <text x="422" y="657" class="mono code">HMAC-SHA256, 5 MiB cap, dedup, allowlist</text>
+  <text x="422" y="673" class="mono code">XFF limiter: 20/s IP, 50/s global (CIDR)</text>
+  <text x="422" y="689" class="sans muted">3s timeout, async hydration, TopicGitHub</text>
 
   <!-- Column 3 Header -->
   <rect x="778" y="76" width="256" height="22" rx="11" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="1"/>
   <text x="906" y="90.5" text-anchor="middle" class="sans col-label" fill="#1c559c">STORAGE, TEMPORAL &amp; INFERENCE</text>
 
   <!-- Card 3A: PostgreSQL 19 + Extensions -->
-  <rect x="778" y="106" width="314" height="190" rx="10" fill="#ffffff" stroke="#1c559c" stroke-width="1.6"/>
+  <rect x="778" y="106" width="314" height="218" rx="10" fill="#ffffff" stroke="#1c559c" stroke-width="1.6"/>
   <path d="M 778 116 Q 778 106 788 106 L 1082 106 Q 1092 106 1092 116 L 1092 134 L 778 134 Z" fill="#e7f0fb"/>
   <text x="792" y="124" class="sans card-title" fill="#1c559c">PostgreSQL 19 + Extensions</text>
   <text x="1078" y="124" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">pgvector/trgm</text>
   <text x="792" y="152" class="mono code">documents, chunks (vec + fts + trgm)</text>
-  <text x="792" y="170" class="mono code">notes, github_items, benchmarks, links</text>
-  <text x="792" y="188" class="mono code">learnings, resources, global_instructions</text>
-  <text x="792" y="206" class="mono code">reviews, review_audits, review_findings</text>
-  <text x="792" y="224" class="mono code">review_skills, review_skill_files</text>
-  <text x="792" y="242" class="mono code">tutorials, enrichment_jobs, chat_sessions</text>
-  <text x="792" y="264" class="sans muted">HNSW (&lt;=&gt;), cov tsvector, selective pg_trgm</text>
-  <text x="792" y="280" class="sans muted">Row locks for CAS, triage, and finding decisions</text>
+  <text x="792" y="169" class="mono code">notes, github_repos, github_items, links</text>
+  <text x="792" y="186" class="mono code">github_installations, github_comments</text>
+  <text x="792" y="203" class="mono code">github_webhook_deliveries, github_check_runs</text>
+  <text x="792" y="220" class="mono code">benchmarks, learnings, resources, tutorials</text>
+  <text x="792" y="237" class="mono code">reviews, review_audits, review_findings</text>
+  <text x="792" y="254" class="mono code">review_skills, review_skill_files, jobs</text>
+  <text x="792" y="271" class="mono code">global_instructions, chat_sessions</text>
+  <text x="792" y="292" class="sans muted">HNSW (&lt;=&gt;), cov tsvector, selective pg_trgm</text>
+  <text x="792" y="308" class="sans muted">Row locks for CAS, triage, and delivery dedup</text>
 
   <!-- Card 3B: Temporal Server -->
-  <rect x="778" y="306" width="314" height="86" rx="10" fill="#ffffff" stroke="#5b3491" stroke-width="1.6"/>
-  <path d="M 778 316 Q 778 306 788 306 L 1082 306 Q 1092 306 1092 316 L 1092 334 L 778 334 Z" fill="#efe9f9"/>
-  <text x="792" y="324" class="sans card-title" fill="#5b3491">Temporal Server</text>
-  <text x="1078" y="324" text-anchor="end" class="mono" font-size="9.5" fill="#5b3491">gRPC</text>
-  <text x="792" y="354" class="mono code">ReviewAuditWorkflow (Graph + 3 queues)</text>
-  <text x="792" y="372" class="sans muted">Gate, Planner + Codex ultra, Lenses, Synthesizer</text>
+  <rect x="778" y="336" width="314" height="84" rx="10" fill="#ffffff" stroke="#5b3491" stroke-width="1.6"/>
+  <path d="M 778 346 Q 778 336 788 336 L 1082 336 Q 1092 336 1092 346 L 1092 364 L 778 364 Z" fill="#efe9f9"/>
+  <text x="792" y="354" class="sans card-title" fill="#5b3491">Temporal Server</text>
+  <text x="1078" y="354" text-anchor="end" class="mono" font-size="9.5" fill="#5b3491">gRPC</text>
+  <text x="792" y="383" class="mono code">ReviewAuditWorkflow (Graph + 3 queues)</text>
+  <text x="792" y="401" class="sans muted">Gate, Planner + Codex ultra, Lenses, Synthesizer</text>
 
   <!-- Card 3C: Vertex AI Inference -->
-  <rect x="778" y="402" width="314" height="100" rx="10" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.6"/>
-  <path d="M 778 412 Q 778 402 788 402 L 1082 402 Q 1092 402 1092 412 L 1092 430 L 778 430 Z" fill="#fcf3e3"/>
-  <text x="792" y="420" class="sans card-title" fill="#8f5a0d">Vertex AI (locations/global)</text>
-  <text x="1078" y="420" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">GCP</text>
-  <text x="792" y="448" class="mono code">gemini-embedding-2</text>
-  <text x="954" y="448" class="sans muted">1024-dim MRL embed</text>
-  <text x="792" y="468" class="mono code">gemini-helium</text>
-  <text x="954" y="468" class="sans muted">enrich &amp; judge (low)</text>
-  <text x="792" y="488" class="mono code">semantic-ranker-default-004</text>
-  <text x="974" y="488" class="sans muted">Discovery rank</text>
+  <rect x="778" y="432" width="314" height="100" rx="10" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.6"/>
+  <path d="M 778 442 Q 778 432 788 432 L 1082 432 Q 1092 432 1092 442 L 1092 460 L 778 460 Z" fill="#fcf3e3"/>
+  <text x="792" y="450" class="sans card-title" fill="#8f5a0d">Vertex AI (locations/global)</text>
+  <text x="1078" y="450" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">GCP</text>
+  <text x="792" y="478" class="mono code">gemini-embedding-2</text>
+  <text x="954" y="478" class="sans muted">1024-dim MRL embed</text>
+  <text x="792" y="498" class="mono code">gemini-helium</text>
+  <text x="954" y="498" class="sans muted">enrich &amp; judge (low)</text>
+  <text x="792" y="518" class="mono code">semantic-ranker-default-004</text>
+  <text x="974" y="518" class="sans muted">Discovery rank</text>
 
-  <!-- Card 3D: GitHub GraphQL API -->
-  <rect x="778" y="512" width="314" height="58" rx="10" fill="#ffffff" stroke="#b8c3bc" stroke-width="1.4"/>
-  <path d="M 778 522 Q 778 512 788 512 L 1082 512 Q 1092 512 1092 522 L 1092 538 L 778 538 Z" fill="#edf0ec"/>
-  <text x="792" y="529" class="sans card-title" fill="#141918">GitHub GraphQL API</text>
-  <text x="792" y="556" class="sans muted">Read-only owner tokens, 90d closed lookback</text>
+  <!-- Card 3D: GitHub GraphQL & REST API -->
+  <rect x="778" y="544" width="314" height="78" rx="10" fill="#ffffff" stroke="#b8c3bc" stroke-width="1.4"/>
+  <path d="M 778 554 Q 778 544 788 544 L 1082 544 Q 1092 544 1092 554 L 1092 572 L 778 572 Z" fill="#edf0ec"/>
+  <text x="792" y="562" class="sans card-title" fill="#141918">GitHub GraphQL &amp; REST API</text>
+  <text x="792" y="591" class="sans muted">Read-only GitHub App (RS256 JWT + install token)</text>
+  <text x="792" y="608" class="sans muted">or owner PATs; 90d lookback, 14d detail backfill</text>
+
+  <!-- Card 3E: Public Exposure Boundary -->
+  <rect x="778" y="634" width="314" height="68" rx="10" fill="#ffffff" stroke="#b8c3bc" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <path d="M 778 644 Q 778 634 788 634 L 1082 634 Q 1092 634 1092 644 L 1092 660 L 778 660 Z" fill="#edf0ec"/>
+  <text x="792" y="651" class="sans card-title" fill="#141918">Public Exposure Boundary</text>
+  <text x="792" y="677" class="mono code">Public: hooks.rustatian.me -&gt; :8082 only</text>
+  <text x="792" y="693" class="sans muted">LAN/Cluster: /mcp, /healthz, /metrics, :9090/:9091</text>
 
   <!-- Left Gutter Arrows (Clients -> Serve) -->
-  <path d="M 342 162 L 406 162" fill="none" stroke="#185c56" stroke-width="1.6" marker-end="url(#arr-teal)"/>
-  <path d="M 342 340 L 368 340 L 368 196 L 406 196" fill="none" stroke="#1b6e42" stroke-width="1.5" marker-end="url(#arr-teal)"/>
-  <path d="M 342 524 L 378 524 L 378 232 L 406 232" fill="none" stroke="#1c559c" stroke-width="1.5" marker-end="url(#arr-blue)"/>
+  <path d="M 342 170 L 406 170" fill="none" stroke="#185c56" stroke-width="1.6" marker-end="url(#arr-teal)"/>
+  <path d="M 342 350 L 368 350 L 368 212 L 406 212" fill="none" stroke="#1b6e42" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+  <path d="M 344 538 L 380 538 L 380 252 L 406 252" fill="none" stroke="#1c559c" stroke-width="1.5" marker-start="url(#arr-blue)" marker-end="url(#arr-blue)"/>
+  <path d="M 342 664 L 406 664" fill="none" stroke="#8f5a0d" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+  <text x="374" y="657" text-anchor="middle" class="sans edge-lbl">POST</text>
+
+  <!-- Internal Hydration Arrow (Webhook Intake -> Reconciler) -->
+  <path d="M 558 596 L 558 580" fill="none" stroke="#4a5552" stroke-width="1.4" stroke-dasharray="3 2" marker-end="url(#arr-slate)"/>
+  <text x="566" y="590.5" class="sans edge-lbl">hydrate</text>
 
   <!-- Right Gutter Arrows (Serve -> Storage, Temporal & Inference) -->
-  <path d="M 708 176 L 776 176" fill="none" stroke="#1c559c" stroke-width="1.6" marker-end="url(#arr-blue)"/>
-  <text x="742" y="169" text-anchor="middle" class="sans edge-lbl">SQL</text>
+  <path d="M 708 178 L 776 178" fill="none" stroke="#1c559c" stroke-width="1.6" marker-end="url(#arr-blue)"/>
+  <text x="744" y="171" text-anchor="middle" class="sans edge-lbl">SQL</text>
 
-  <path d="M 708 324 L 736 324 L 736 226 L 776 226" fill="none" stroke="#1c559c" stroke-width="1.4" marker-end="url(#arr-blue)"/>
+  <path d="M 708 332 L 730 332 L 730 226 L 776 226" fill="none" stroke="#1c559c" stroke-width="1.4" marker-end="url(#arr-blue)"/>
+  <path d="M 708 492 L 736 492 L 736 264 L 776 264" fill="none" stroke="#1c559c" stroke-width="1.4" marker-end="url(#arr-blue)"/>
+  <path d="M 708 622 L 742 622 L 742 300 L 776 300" fill="none" stroke="#1c559c" stroke-width="1.4" marker-end="url(#arr-blue)"/>
 
-  <path d="M 708 242 L 748 242 L 748 350 L 776 350" fill="none" stroke="#5b3491" stroke-width="1.6" marker-end="url(#arr-purple)"/>
-  <text x="760" y="342" text-anchor="middle" class="sans edge-lbl">gRPC</text>
+  <path d="M 708 248 L 762 248 L 762 378 L 776 378" fill="none" stroke="#5b3491" stroke-width="1.6" marker-end="url(#arr-purple)"/>
+  <text x="752" y="342" text-anchor="middle" class="sans edge-lbl">gRPC</text>
 
-  <path d="M 708 398 L 742 398 L 742 452 L 776 452" fill="none" stroke="#8f5a0d" stroke-width="1.6" marker-end="url(#arr-amber)"/>
-  <text x="742" y="391" text-anchor="middle" class="sans edge-lbl">HTTPS</text>
+  <path d="M 708 416 L 748 416 L 748 482 L 776 482" fill="none" stroke="#8f5a0d" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+  <text x="732" y="408" text-anchor="middle" class="sans edge-lbl">HTTPS</text>
 
-  <path d="M 708 214 L 758 214 L 758 434 L 776 434" fill="none" stroke="#8f5a0d" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-amber)"/>
+  <path d="M 708 218 L 754 218 L 754 462 L 776 462" fill="none" stroke="#8f5a0d" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-amber)"/>
 
-  <path d="M 708 522 L 742 522 L 742 540 L 776 540" fill="none" stroke="#4a5552" stroke-width="1.5" marker-end="url(#arr-slate)"/>
-  <text x="725" y="515" text-anchor="middle" class="sans edge-lbl">GQL</text>
+  <path d="M 708 564 L 750 564 L 750 588 L 776 588" fill="none" stroke="#4a5552" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+  <text x="729" y="557" text-anchor="middle" class="sans edge-lbl">API</text>
 </svg>
