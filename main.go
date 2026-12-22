@@ -479,6 +479,22 @@ func newWebhookHTTPServer(addr string, handler http.Handler) *http.Server {
 	}
 }
 
+func hydrationSyncFunc(syncRepo func(context.Context, string) (githubsync.SyncSummary, error)) func(context.Context, string) error {
+	return func(ctx context.Context, repo string) error {
+		if syncRepo == nil {
+			return nil
+		}
+		sum, syncErr := syncRepo(ctx, repo)
+		if syncErr != nil {
+			return syncErr
+		}
+		if len(sum.Errors) > 0 {
+			return errors.New(strings.Join(sum.Errors, "; "))
+		}
+		return nil
+	}
+}
+
 func buildWebhookServer(
 	listenAddr string,
 	st *store.Store,
@@ -502,13 +518,11 @@ func buildWebhookServer(
 	if err != nil {
 		return nil, nil, err
 	}
-	hydration := githubsync.NewHydrationQueue(func(ctx context.Context, repo string) error {
-		if ghSyncer == nil {
-			return nil
-		}
-		_, syncErr := ghSyncer.SyncRepo(ctx, repo)
-		return syncErr
-	}, slog.Default())
+	var syncRepo func(context.Context, string) (githubsync.SyncSummary, error)
+	if ghSyncer != nil {
+		syncRepo = ghSyncer.SyncRepo
+	}
+	hydration := githubsync.NewHydrationQueue(hydrationSyncFunc(syncRepo), slog.Default())
 	processor := githubsync.NewEventProcessor(githubsync.EventProcessorConfig{
 		Store:          st,
 		Allowlist:      allowlist,

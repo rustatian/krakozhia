@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -620,4 +621,63 @@ func TestMainWebhookServerStartupFailClosedAndShutdown(t *testing.T) {
 		}
 		wg.Wait()
 	})
+}
+
+func TestHydrationSyncFunc(t *testing.T) {
+	t.Parallel()
+
+	sentinel := errors.New("sync failed")
+	cases := []struct {
+		name    string
+		syncFn  func(context.Context, string) (githubsync.SyncSummary, error)
+		wantErr string
+		wantIs  error
+	}{
+		{
+			name:   "nil_sync_fn_is_noop",
+			syncFn: nil,
+		},
+		{
+			name: "returns_direct_error",
+			syncFn: func(context.Context, string) (githubsync.SyncSummary, error) {
+				return githubsync.SyncSummary{Errors: []string{"ignored"}}, sentinel
+			},
+			wantIs: sentinel,
+		},
+		{
+			name: "returns_joined_summary_errors_when_err_is_nil",
+			syncFn: func(context.Context, string) (githubsync.SyncSummary, error) {
+				return githubsync.SyncSummary{Errors: []string{"owner: token missing", "repo: 502"}}, nil
+			},
+			wantErr: "owner: token missing; repo: 502",
+		},
+		{
+			name: "returns_nil_when_sync_succeeds_cleanly",
+			syncFn: func(context.Context, string) (githubsync.SyncSummary, error) {
+				return githubsync.SyncSummary{ReposScanned: 1}, nil
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fn := hydrationSyncFunc(tc.syncFn)
+			err := fn(t.Context(), "rustatian/krakozhia")
+			switch {
+			case tc.wantIs != nil:
+				if !errors.Is(err, tc.wantIs) {
+					t.Fatalf("err = %v, want errors.Is(%v)", err, tc.wantIs)
+				}
+			case tc.wantErr != "":
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+			default:
+				if err != nil {
+					t.Fatalf("unexpected err = %v", err)
+				}
+			}
+		})
+	}
 }
