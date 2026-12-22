@@ -230,44 +230,10 @@ pub struct GitHubWatchFilter {
     pub item_id: String,
 }
 
-/// Summary returned by `KnowledgeService.SyncGitHub`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SyncGitHubResult {
-    pub owners: i32,
-    pub repos_scanned: i32,
-    pub items_upserted: i32,
-    pub items_changed: i32,
-    pub errors: Vec<String>,
-}
-
-impl From<pb::SyncGitHubResponse> for SyncGitHubResult {
-    fn from(resp: pb::SyncGitHubResponse) -> Self {
-        Self {
-            owners: resp.owners,
-            repos_scanned: resp.repos_scanned,
-            items_upserted: resp.items_upserted,
-            items_changed: resp.items_changed,
-            errors: resp.errors,
-        }
-    }
-}
-
 /// Owns a `WatchGitHubEvents` stream task and aborts it on drop.
 pub type GitHubEventSubscription = StreamSubscription<GitHubEventRecord>;
 
 impl GrpcClient {
-    /// Triggers a manual GitHub synchronization via `KnowledgeService.SyncGitHub`.
-    pub fn sync_github(&self) -> RpcCall<SyncGitHubResult> {
-        self.spawn_unary(move |conn| async move {
-            let mut client = super::client::knowledge_client(&conn);
-            let resp = client
-                .sync_git_hub(rpc_request(pb::SyncGitHubRequest {}))
-                .await?
-                .into_inner();
-            Ok(SyncGitHubResult::from(resp))
-        })
-    }
-
     /// Lists synced GitHub repositories via `GitHubService.ListGitHubRepos`.
     pub fn list_github_repos(&self, filter: GitHubListFilter) -> RpcCall<Vec<GitHubRepoItem>> {
         self.spawn_unary(move |conn| async move {

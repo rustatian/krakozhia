@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/eventbus"
@@ -18,13 +19,14 @@ import (
 )
 
 const (
-	defaultReconcileInterval = 30 * time.Minute
-	defaultRESTBaseURL       = "https://api.github.com"
-	detailBackfillLookback   = 14 * 24 * time.Hour
-	deliveryRetention        = 14 * 24 * time.Hour
-	orphanCheckRetention     = 30 * 24 * time.Hour
-	maxRESTPages             = 50
-	maxRESTBodyBytes         = 8 << 20
+	defaultReconcileInterval    = 30 * time.Minute
+	defaultReconcileConcurrency = 4
+	defaultRESTBaseURL          = "https://api.github.com"
+	detailBackfillLookback      = 14 * 24 * time.Hour
+	deliveryRetention           = 14 * 24 * time.Hour
+	orphanCheckRetention        = 30 * 24 * time.Hour
+	maxRESTPages                = 50
+	maxRESTBodyBytes            = 8 << 20
 )
 
 // LiveStore abstracts live GitHub persistence methods required by App-mode reconciliation.
@@ -464,6 +466,14 @@ func (s *Syncer) recordReconcile(result string) {
 	}
 }
 
+type reconcileRepoTask struct {
+	installationID int64
+	owner          string
+	name           string
+	fullName       string
+	token          string
+}
+
 func (s *Syncer) reconcileAll(ctx context.Context) (SyncSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -492,6 +502,7 @@ func (s *Syncer) reconcileAll(ctx context.Context) (SyncSummary, error) {
 	closedCutoff := now.Add(-s.closedLookback)
 	detailCutoff := now.Add(-detailBackfillLookback)
 	syncedRepos := make(map[string]bool)
+	var tasks []reconcileRepoTask
 
 	for _, inst := range installations {
 		if ctx.Err() != nil {
@@ -548,7 +559,42 @@ func (s *Syncer) reconcileAll(ctx context.Context) (SyncSummary, error) {
 				continue
 			}
 			syncedRepos[key] = true
-			repoSum := s.reconcileRepo(ctx, inst.ID, repo.Owner, repo.Name, repo.FullName, tok, now, closedCutoff, detailCutoff)
+			tasks = append(tasks, reconcileRepoTask{
+				installationID: inst.ID,
+				owner:          repo.Owner,
+				name:           repo.Name,
+				fullName:       repo.FullName,
+				token:          tok,
+			})
+		}
+	}
+
+	if len(tasks) > 0 {
+		results := make([]SyncSummary, len(tasks))
+		jobs := make(chan int, len(tasks))
+		for i := range tasks {
+			jobs <- i
+		}
+		close(jobs)
+
+		workers := min(defaultReconcileConcurrency, len(tasks))
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for idx := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					t := tasks[idx]
+					results[idx] = s.reconcileRepo(ctx, t.installationID, t.owner, t.name, t.fullName, t.token, now, closedCutoff, detailCutoff)
+				}
+			})
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return sum, ctx.Err()
+		}
+		for _, repoSum := range results {
 			sum.ReposScanned += repoSum.ReposScanned
 			sum.ItemsUpserted += repoSum.ItemsUpserted
 			sum.ItemsChanged += repoSum.ItemsChanged

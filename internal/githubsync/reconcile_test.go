@@ -4,11 +4,13 @@ import (
 	"context"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -117,8 +119,8 @@ func (f *fakeLiveSyncStore) UpsertGitHubInstallation(_ context.Context, inst sto
 }
 
 func (f *fakeLiveSyncStore) UpsertGitHubRepoLive(_ context.Context, repo store.GitHubRepo) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.fakeSyncStore.mu.Lock()
+	defer f.fakeSyncStore.mu.Unlock()
 	if prev, ok := f.repos[repo.FullName]; ok && repo.SyncHash == "" {
 		repo.SyncHash = prev.SyncHash
 	}
@@ -129,6 +131,8 @@ func (f *fakeLiveSyncStore) UpsertGitHubRepoLive(_ context.Context, repo store.G
 func (f *fakeLiveSyncStore) UpsertGitHubItemFromWebhook(_ context.Context, item store.GitHubItem, preserveGraphQLFields bool) (store.UpsertGitHubItemResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.fakeSyncStore.mu.Lock()
+	defer f.fakeSyncStore.mu.Unlock()
 	f.preserveFlags = append(f.preserveFlags, preserveGraphQLFields)
 	prev, exists := f.liveItems[item.ID]
 	if item.ContentHash == "" {
@@ -1199,4 +1203,166 @@ func (a *liveSyncToEventAdapter) UpsertGitHubMilestone(context.Context, store.Gi
 }
 func (a *liveSyncToEventAdapter) DeleteGitHubMilestone(context.Context, string, int) error {
 	return nil
+}
+
+func TestReconcileAllBoundedConcurrencyAndCancellation(t *testing.T) {
+	t.Parallel()
+
+	const repoCount = 8
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	repos := make([]githubsync.AppRepo, 0, repoCount)
+	for i := range repoCount {
+		name := fmt.Sprintf("repo-%d", i)
+		repos = append(repos, githubsync.AppRepo{
+			Owner:    "rustatian",
+			Name:     name,
+			FullName: "rustatian/" + name,
+		})
+	}
+
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+	)
+	updateMax := func(cur int32) {
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				return
+			}
+		}
+	}
+
+	// Barrier releases once 2 workers enter meta queries concurrently, with a safety timeout.
+	twoEntered := make(chan struct{})
+	var closeTwo sync.Once
+
+	gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.UnmarshalRead(r.Body, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		repoName, _ := req.Variables["name"].(string)
+		if strings.Contains(req.Query, "defaultBranchRef") {
+			cur := inFlight.Add(1)
+			updateMax(cur)
+			if cur >= 2 {
+				closeTwo.Do(func() { close(twoEntered) })
+			}
+			select {
+			case <-twoEntered:
+			case <-time.After(1 * time.Second):
+			case <-r.Context().Done():
+				inFlight.Add(-1)
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+			inFlight.Add(-1)
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"nameWithOwner":    "rustatian/" + repoName,
+						"description":      "desc " + repoName,
+						"isPrivate":        false,
+						"isArchived":       false,
+						"hasDiscussions":   false,
+						"url":              "https://github.com/rustatian/" + repoName,
+						"visibility":       "PUBLIC",
+						"stargazerCount":   1,
+						"forkCount":        0,
+						"defaultBranchRef": map[string]any{"name": "main"},
+						"primaryLanguage":  map[string]any{"name": "Go"},
+						"repositoryTopics": map[string]any{"nodes": []any{}},
+						"openIssues":       map[string]any{"totalCount": 0},
+						"openPRs":          map[string]any{"totalCount": 0},
+					},
+				},
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.MarshalWrite(w, map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"milestones":   map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}},
+					"pullRequests": map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}},
+					"issues":       map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}},
+					"discussions":  map[string]any{"nodes": []any{}, "pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""}},
+				},
+			},
+		})
+	}))
+	defer gqlSrv.Close()
+
+	restSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer restSrv.Close()
+
+	st := newFakeLiveSyncStore()
+	allowlist, err := githubsync.ParseAllowlist("rustatian", "", true)
+	if err != nil {
+		t.Fatalf("ParseAllowlist: %v", err)
+	}
+	auth := &fakeTokenProvider{
+		installations: []githubsync.AppInstallation{{ID: 1, AccountLogin: "rustatian", AccountType: "User"}},
+		reposByInstall: map[int64][]githubsync.AppRepo{
+			1: repos,
+		},
+		tokensByInstall: map[int64]string{1: "tok-1"},
+	}
+
+	syncer := githubsync.New(githubsync.Config{
+		Store:       st,
+		AppAuth:     auth,
+		Allowlist:   allowlist,
+		GraphQLURL:  gqlSrv.URL,
+		RESTBaseURL: restSrv.URL,
+		Now:         func() time.Time { return now },
+	})
+
+	sum, err := syncer.SyncAll(t.Context())
+	if err != nil {
+		t.Fatalf("SyncAll: %v", err)
+	}
+	if sum.Owners != 1 || sum.ReposScanned != repoCount || len(sum.Errors) != 0 {
+		t.Fatalf("summary = %+v, want owners=1 repos=%d errors=0", sum, repoCount)
+	}
+	if maxSeen := maxInFlight.Load(); maxSeen < 2 || maxSeen > 4 {
+		t.Fatalf("maxInFlight = %d, want in [2, 4]", maxSeen)
+	}
+
+	// Verify context cancellation stops remaining tasks cleanly without hanging.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	var cancelHits atomic.Int32
+	cancelSrv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if cancelHits.Add(1) == 1 {
+			cancel()
+		}
+		select {
+		case <-cancelCtx.Done():
+		case <-r.Context().Done():
+		}
+	}))
+	defer cancelSrv.Close()
+
+	cancelSyncer := githubsync.New(githubsync.Config{
+		Store:       newFakeLiveSyncStore(),
+		AppAuth:     auth,
+		Allowlist:   allowlist,
+		GraphQLURL:  cancelSrv.URL,
+		RESTBaseURL: restSrv.URL,
+		Now:         func() time.Time { return now },
+	})
+	if _, err := cancelSyncer.SyncAll(cancelCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled SyncAll err = %v, want context.Canceled", err)
+	}
 }

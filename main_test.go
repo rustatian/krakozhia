@@ -681,3 +681,58 @@ func TestHydrationSyncFunc(t *testing.T) {
 		})
 	}
 }
+
+func TestHydrationReconcileFuncSurfacesSummaryErrors(t *testing.T) {
+	t.Parallel()
+
+	sentinel := errors.New("api unreachable")
+	cases := []struct {
+		name      string
+		syncAllFn func(context.Context) (githubsync.SyncSummary, error)
+		wantIs    error
+		wantErr   string
+	}{
+		{
+			name: "returns_direct_error",
+			syncAllFn: func(context.Context) (githubsync.SyncSummary, error) {
+				return githubsync.SyncSummary{Errors: []string{"ignored"}}, sentinel
+			},
+			wantIs: sentinel,
+		},
+		{
+			name: "returns_joined_summary_errors_when_err_is_nil",
+			syncAllFn: func(context.Context) (githubsync.SyncSummary, error) {
+				return githubsync.SyncSummary{Errors: []string{"org: rate limited", "repo: 500"}}, nil
+			},
+			wantErr: "org: rate limited; repo: 500",
+		},
+		{
+			name: "returns_nil_when_reconcile_succeeds",
+			syncAllFn: func(context.Context) (githubsync.SyncSummary, error) {
+				return githubsync.SyncSummary{ReposScanned: 3}, nil
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fn := hydrationReconcileFunc(tc.syncAllFn)
+			err := fn(t.Context())
+			switch {
+			case tc.wantIs != nil:
+				if !errors.Is(err, tc.wantIs) {
+					t.Fatalf("err = %v, want errors.Is(%v)", err, tc.wantIs)
+				}
+			case tc.wantErr != "":
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+			default:
+				if err != nil {
+					t.Fatalf("unexpected err = %v", err)
+				}
+			}
+		})
+	}
+}

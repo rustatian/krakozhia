@@ -108,6 +108,7 @@ func TestParseOwnerConfig(t *testing.T) {
 }
 
 type fakeSyncStore struct {
+	mu            sync.Mutex
 	repos         map[string]store.GitHubRepo
 	milestones    map[string][]store.GitHubMilestone
 	items         map[string]store.GitHubItem
@@ -129,6 +130,8 @@ func newFakeSyncStore() *fakeSyncStore {
 }
 
 func (f *fakeSyncStore) GetGitHubRepo(_ context.Context, fullName string) (store.GitHubRepo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	r, ok := f.repos[fullName]
 	if !ok {
 		return store.GitHubRepo{}, store.ErrNotFound
@@ -137,6 +140,8 @@ func (f *fakeSyncStore) GetGitHubRepo(_ context.Context, fullName string) (store
 }
 
 func (f *fakeSyncStore) UpsertGitHubRepo(_ context.Context, repo store.GitHubRepo) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if prev, ok := f.repos[repo.FullName]; ok && repo.SyncHash == "" {
 		repo.SyncHash = prev.SyncHash
 	}
@@ -145,11 +150,15 @@ func (f *fakeSyncStore) UpsertGitHubRepo(_ context.Context, repo store.GitHubRep
 }
 
 func (f *fakeSyncStore) UpsertGitHubMilestones(_ context.Context, repoFullName string, ms []store.GitHubMilestone) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.milestones[repoFullName] = ms
 	return nil
 }
 
 func (f *fakeSyncStore) UpsertGitHubItem(_ context.Context, item store.GitHubItem) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.failItemWrite {
 		return false, errors.New("simulated item write failure")
 	}
@@ -159,6 +168,8 @@ func (f *fakeSyncStore) UpsertGitHubItem(_ context.Context, item store.GitHubIte
 }
 
 func (f *fakeSyncStore) CloseMissingOpenGitHubItems(_ context.Context, repoFullName, kind string, openIDs []string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	openSet := make(map[string]bool, len(openIDs))
 	for _, id := range openIDs {
 		openSet[id] = true
@@ -176,8 +187,10 @@ func (f *fakeSyncStore) CloseMissingOpenGitHubItems(_ context.Context, repoFullN
 }
 
 func (f *fakeSyncStore) ListProjectsForRepo(_ context.Context, repoFullName string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if list, ok := f.projByRepo[repoFullName]; ok {
-		return list, nil
+		return slices.Clone(list), nil
 	}
 	_, name, ok := store.ParseGitHubRepo(repoFullName)
 	if !ok {
@@ -187,10 +200,14 @@ func (f *fakeSyncStore) ListProjectsForRepo(_ context.Context, repoFullName stri
 }
 
 func (f *fakeSyncStore) ListChatProjects(context.Context) (map[string]bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return maps.Clone(f.chatProjects), nil
 }
 
 func (f *fakeSyncStore) ResolveProjectAlias(_ context.Context, project string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	trimmed := strings.TrimSpace(project)
 	if canonical, ok := f.aliases[trimmed]; ok {
 		return canonical, nil

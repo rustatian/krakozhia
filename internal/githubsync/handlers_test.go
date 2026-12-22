@@ -1582,3 +1582,92 @@ func TestHydrationQueueSafetyBoundsAndErrorRecovery(t *testing.T) {
 		t.Fatalf("seen = %v, want both repos synced once", seen)
 	}
 }
+
+func TestHandleInstallationTriggersCoalescedReconcileAll(t *testing.T) {
+	t.Parallel()
+
+	allowlist, err := ParseAllowlist("rapira-rs,rustatian", "", true)
+	if err != nil {
+		t.Fatalf("ParseAllowlist: %v", err)
+	}
+	st := newFakeEventStore()
+	reconcileCalls := 0
+	reconcileDone := make(chan struct{}, 2)
+	hq := NewHydrationQueue(func(context.Context, string) error {
+		t.Error("unexpected single-repo syncFn call during full reconcile")
+		return nil
+	}, nil)
+	hq.SetReconcileFunc(func(context.Context) error {
+		reconcileCalls++
+		select {
+		case reconcileDone <- struct{}{}:
+		default:
+		}
+		return nil
+	})
+
+	proc := NewEventProcessor(EventProcessorConfig{
+		Store:          st,
+		Allowlist:      allowlist,
+		HydrationQueue: hq,
+		Now:            func() time.Time { return time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC) },
+	})
+
+	// Seed a pending single-repo entry; full reconcile clears redundant single-repo work.
+	hq.Enqueue("rustatian/krakozhia")
+
+	// installation.created with repository_selection="all" and partial repositories triggers full reconcile.
+	if res, _, err := proc.Process(t.Context(), "installation", "inst-all-1", []byte(`{
+		"action": "created",
+		"installation": {"id": 88, "repository_selection": "all", "account": {"login": "rapira-rs", "type": "Organization"}},
+		"repositories": [{"full_name": "rapira-rs/rapira"}]
+	}`)); err != nil || res != "ok" {
+		t.Fatalf("installation.created(all) = (%q, %v), want (ok, nil)", res, err)
+	}
+	if !hq.pendingReconcile {
+		t.Fatal("expected pendingReconcile=true for repository_selection=all")
+	}
+
+	// Second full-reconcile trigger (unsuspend with empty repositories) coalesces cleanly.
+	if res, _, err := proc.Process(t.Context(), "installation", "inst-unsusp-empty", []byte(`{
+		"action": "unsuspend",
+		"installation": {"id": 88, "repository_selection": "selected", "account": {"login": "rapira-rs", "type": "Organization"}}
+	}`)); err != nil || res != "ok" {
+		t.Fatalf("installation.unsuspend(empty) = (%q, %v), want (ok, nil)", res, err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Go(func() { hq.Run(ctx) })
+
+	select {
+	case <-reconcileDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for coalesced reconcile")
+	}
+	cancel()
+	wg.Wait()
+
+	if reconcileCalls != 1 {
+		t.Fatalf("reconcileCalls = %d, want 1 coalesced sweep", reconcileCalls)
+	}
+	if len(hq.pending) != 0 {
+		t.Fatalf("expected pending cleared by full reconcile, got %v", hq.pending)
+	}
+
+	// installation.created with repository_selection="selected" and explicit repositories keeps single-repo enqueue.
+	if res, _, err := proc.Process(t.Context(), "installation", "inst-sel-1", []byte(`{
+		"action": "created",
+		"installation": {"id": 89, "repository_selection": "selected", "account": {"login": "rustatian", "type": "User"}},
+		"repositories": [{"full_name": "rustatian/krakozhia"}]
+	}`)); err != nil || res != "ok" {
+		t.Fatalf("installation.created(selected) = (%q, %v), want (ok, nil)", res, err)
+	}
+	if hq.pendingReconcile {
+		t.Fatal("did not expect pendingReconcile=true for selected installation with repositories")
+	}
+	if _, ok := hq.pending["rustatian/krakozhia"]; !ok || len(hq.pending) != 1 {
+		t.Fatalf("pending = %v, want only rustatian/krakozhia", hq.pending)
+	}
+}
