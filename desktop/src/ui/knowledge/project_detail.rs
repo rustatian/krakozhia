@@ -23,6 +23,10 @@ use crate::state::{
     AppRoute, WorkspaceProjectItem, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal,
 };
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
+use crate::ui::github::{
+    format_pr_branch_label, github_checks_badge, github_item_state_style,
+    github_review_decision_style, render_checks_pill, render_external_link_icon,
+};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, StatTileSpec, action_button, empty_state,
     error_panel, neutral_badge, pane_header, section_header, stat_tile, surface_card, tone_badge,
@@ -806,6 +810,7 @@ impl ProjectDetailView {
                             self.section_layout.gh_show_state,
                             now,
                             palette,
+                            Rc::clone(nav_handler),
                         )
                     }
                     ProjectCardKind::Review => {
@@ -926,7 +931,7 @@ impl ProjectDetailView {
                 let Some(detail) = &self.detail else {
                     return div().into_any_element();
                 };
-                render_repos_card(&detail.github_repos, palette)
+                render_repos_card(&detail.github_repos, now, palette)
             }
         };
 
@@ -1372,28 +1377,111 @@ fn render_benchmark_row(
         .into_any_element()
 }
 
-fn render_repos_card(repos: &[GitHubRepoItem], palette: ThemePalette) -> AnyElement {
-    surface_card(palette)
-        .p(px(14.))
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .flex_wrap()
-                .gap(px(6.))
-                .children(repos.iter().map(|repo| {
-                    let suffix = if repo.is_archived {
-                        " (archived)"
-                    } else if repo.is_private {
-                        " (private)"
-                    } else {
-                        ""
-                    };
-                    neutral_badge(format!("{}{}", repo.full_name, suffix), palette)
-                        .font_family(MONO_FONT)
-                })),
-        )
-        .into_any_element()
+fn render_repos_card(repos: &[GitHubRepoItem], now: i64, palette: ThemePalette) -> AnyElement {
+    let mut rows = v_flex().w_full().min_w_0();
+    for (idx, repo) in repos.iter().enumerate() {
+        let safe_url = valid_http_url(&repo.html_url);
+        rows = rows
+            .when(idx > 0, |el| {
+                el.child(div().w_full().h(px(1.)).bg(palette.border_subtle))
+            })
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.fg)
+                                            .child(repo.full_name.clone()),
+                                    )
+                                    .when(repo.is_private, |el| {
+                                        el.child(neutral_badge("private", palette))
+                                    })
+                                    .when(repo.is_archived, |el| {
+                                        el.child(neutral_badge("archived", palette))
+                                    })
+                                    .when(!repo.primary_language.trim().is_empty(), |el| {
+                                        el.child(neutral_badge(
+                                            repo.primary_language.clone(),
+                                            palette,
+                                        ))
+                                    })
+                                    .when(!repo.latest_release_tag.trim().is_empty(), |el| {
+                                        el.child(
+                                            neutral_badge(repo.latest_release_tag.clone(), palette)
+                                                .font_family(MONO_FONT),
+                                        )
+                                    }),
+                            )
+                            .when_some(safe_url, |el, url| {
+                                el.child(render_external_link_icon(
+                                    format!("proj-repo-ext-{idx}"),
+                                    url,
+                                    palette,
+                                ))
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(10.))
+                            .font_family(MONO_FONT)
+                            .text_size(px(Metrics::TYPE_META))
+                            .text_color(palette.fg_subtle)
+                            .when(!repo.default_branch.trim().is_empty(), |el| {
+                                el.child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(crate::assets::lucide_icon(
+                                            IconName::GitBranch,
+                                            px(crate::assets::ICON_MICRO),
+                                            palette.fg_subtle,
+                                        ))
+                                        .child(repo.default_branch.clone()),
+                                )
+                            })
+                            .child(format!("{} PRs", repo.open_prs_count))
+                            .child(format!("{} issues", repo.open_issues_count))
+                            .when(repo.last_synced_at.is_some(), |el| {
+                                el.child(format!(
+                                    "synced {}",
+                                    relative_time_label(repo.last_synced_at, now)
+                                ))
+                            })
+                            .when(repo.last_webhook_at.is_some(), |el| {
+                                el.child(format!(
+                                    "webhook {}",
+                                    relative_time_label(repo.last_webhook_at, now)
+                                ))
+                            }),
+                    ),
+            );
+    }
+    surface_card(palette).child(rows).into_any_element()
 }
 
 fn render_github_item_row(
@@ -1403,9 +1491,26 @@ fn render_github_item_row(
     show_state: bool,
     now: i64,
     palette: ThemePalette,
+    on_navigate: NavigateHandler,
 ) -> AnyElement {
+    let item_id = item.id.clone();
     let safe_url = valid_http_url(&item.url);
+    let branch_chip = (item.kind == "pr")
+        .then(|| format_pr_branch_label(&item.head_ref, &item.base_ref))
+        .flatten();
+    let state_style = github_item_state_style(&item.state, item.is_draft, palette);
+    let review_badge = github_review_decision_style(&item.review_decision, palette);
+    let checks_badge = github_checks_badge(
+        &item.checks_state,
+        item.checks_passed,
+        item.checks_failed,
+        item.checks_pending,
+        palette,
+    );
+
     h_flex()
+        .id(SharedString::from(format!("proj-gh-{idx}")))
+        .debug_selector(move || format!("proj-gh-{idx}"))
         .w_full()
         .min_w_0()
         .flex_wrap()
@@ -1414,11 +1519,23 @@ fn render_github_item_row(
         .gap(px(8.))
         .px(px(14.))
         .py(px(9.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.hover))
+        .on_click(move |_, window, cx| {
+            on_navigate(
+                AppRoute::GitHubItem {
+                    id: item_id.clone(),
+                },
+                window,
+                cx,
+            );
+        })
         .child(
             h_flex()
                 .flex_1()
                 .min_w_0()
                 .items_center()
+                .flex_wrap()
                 .gap(px(8.))
                 .child(
                     div()
@@ -1428,24 +1545,17 @@ fn render_github_item_row(
                         .text_color(palette.fg_muted)
                         .child(format!("#{}", item.number)),
                 )
-                .child(match safe_url {
-                    Some(url) => Button::new(SharedString::from(format!("proj-gh-{idx}")))
-                        .link()
-                        .small()
-                        .icon(IconName::ExternalLink)
-                        .label(item.title.clone())
-                        .on_click(move |_, _, cx| {
-                            cx.open_url(&url);
-                        })
-                        .into_any_element(),
-                    None => div()
-                        .flex_1()
+                .child(
+                    div()
                         .min_w_0()
                         .text_size(px(Metrics::TYPE_DESC))
-                        .text_color(palette.fg)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(palette.accent)
                         .truncate()
-                        .child(item.title.clone())
-                        .into_any_element(),
+                        .child(item.title.clone()),
+                )
+                .when_some(branch_chip, |el, branch| {
+                    el.child(neutral_badge(branch, palette).font_family(MONO_FONT))
                 }),
         )
         .child(
@@ -1468,23 +1578,39 @@ fn render_github_item_row(
                 })
                 .when(show_state, |el| {
                     el.child(if !item.state.trim().is_empty() {
-                        tone_badge(
-                            item.state.clone(),
-                            ToneStyle {
-                                bg: palette.info_bg,
-                                border: palette.info_border,
-                                fg: palette.info,
-                            },
-                        )
-                        .w(px(PROJ_COL_GH_STATE_W))
-                        .justify_center()
-                        .into_any_element()
+                        tone_badge(state_style.label, state_style.into())
+                            .w(px(PROJ_COL_GH_STATE_W))
+                            .justify_center()
+                            .into_any_element()
                     } else {
                         div()
                             .w(px(PROJ_COL_GH_STATE_W))
                             .flex_shrink_0()
                             .into_any_element()
                     })
+                })
+                .when_some(review_badge, |el, badge| {
+                    el.child(tone_badge(badge.label, badge.into()))
+                })
+                .when_some(checks_badge, |el, badge| {
+                    el.child(render_checks_pill(badge))
+                })
+                .when(item.comment_count > 0, |el| {
+                    el.child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(3.))
+                            .font_family(MONO_FONT)
+                            .text_size(px(Metrics::TYPE_META))
+                            .text_color(palette.fg_muted)
+                            .child(crate::assets::lucide_icon(
+                                IconName::MessageSquare,
+                                px(crate::assets::ICON_MICRO),
+                                palette.fg_subtle,
+                            ))
+                            .child(item.comment_count.to_string()),
+                    )
                 })
                 .child(
                     div()
@@ -1496,7 +1622,14 @@ fn render_github_item_row(
                         .text_size(px(Metrics::TYPE_META))
                         .text_color(palette.fg_subtle)
                         .child(relative_time_label(item.github_updated_at, now)),
-                ),
+                )
+                .when_some(safe_url, |el, url| {
+                    el.child(render_external_link_icon(
+                        format!("proj-gh-ext-{idx}"),
+                        url,
+                        palette,
+                    ))
+                }),
         )
         .into_any_element()
 }

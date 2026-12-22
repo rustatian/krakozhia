@@ -291,12 +291,25 @@ pub fn render_sidebar_health_footer(
                                 .child(popover_endpoint.clone()),
                         )
                         .when_some(popover_health.as_ref(), |el, health| {
+                            let webhook_suffix = health
+                                .last_github_webhook_at
+                                .map(|ts| {
+                                    let now = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs() as i64)
+                                        .unwrap_or_default();
+                                    format!(
+                                        " · Webhook: {}",
+                                        crate::api::relative_time_label(Some(ts), now)
+                                    )
+                                })
+                                .unwrap_or_default();
                             el.child(
                                 div()
                                     .text_size(px(Metrics::TYPE_META))
                                     .text_color(palette.fg_muted)
                                     .child(format!(
-                                        "DB: {} · Inference: {} · Agents: {} · Workers: {}",
+                                        "DB: {} · Inference: {} · Agents: {} · Workers: {}{webhook_suffix}",
                                         health.database_status,
                                         health.inference_status,
                                         health.active_review_agents,
@@ -319,6 +332,11 @@ pub fn render_sidebar_health_footer(
                         .child(capability_chip(
                             "GitHub",
                             health.github_sync_enabled,
+                            palette,
+                        ))
+                        .child(capability_chip(
+                            "Webhooks",
+                            health.github_webhook_enabled,
                             palette,
                         ))
                         .child(capability_chip(

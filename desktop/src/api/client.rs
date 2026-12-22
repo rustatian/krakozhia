@@ -8,6 +8,7 @@ use tonic::codec::CompressionEncoding;
 use tonic::metadata::{Ascii, MetadataValue};
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
+use crate::pb::git_hub_service_client::GitHubServiceClient;
 use crate::pb::knowledge_service_client::KnowledgeServiceClient;
 use crate::pb::ops_service_client::OpsServiceClient;
 use crate::pb::review_service_client::ReviewServiceClient;
@@ -59,6 +60,7 @@ pub struct StoreSummary {
     pub benchmarks: i64,
     pub github_repos: i64,
     pub github_items: i64,
+    pub open_github_prs: i64,
     pub learnings: i64,
     pub candidate_learnings: i64,
     pub resources: i64,
@@ -75,6 +77,7 @@ impl From<StoreStats> for StoreSummary {
             benchmarks: s.benchmarks,
             github_repos: s.github_repos,
             github_items: s.github_items,
+            open_github_prs: s.open_github_prs,
             learnings: s.learnings,
             candidate_learnings: s.candidate_learnings,
             resources: s.resources,
@@ -578,6 +581,7 @@ configure_grpc_client!(pub(crate) fn tutorial_client -> TutorialServiceClient);
 configure_grpc_client!(pub(crate) fn workspace_client -> WorkspaceServiceClient);
 configure_grpc_client!(pub(crate) fn ops_client -> OpsServiceClient);
 configure_grpc_client!(pub(crate) fn knowledge_client -> KnowledgeServiceClient);
+configure_grpc_client!(pub(crate) fn github_client -> GitHubServiceClient);
 
 fn build_connection(
     cfg: &ConnectionConfig,

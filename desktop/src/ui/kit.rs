@@ -1751,11 +1751,13 @@ pub fn segmented_control(
         let selected = idx == selected_index;
         let handler = std::rc::Rc::clone(&on_select);
         let seg_id = SharedString::from(format!("{id_prefix}-{idx}"));
+        let seg_dbg_id = seg_id.clone();
         let indicator_color = opt.indicator_color;
         let text = opt.format_label();
         track = track.child(
             div()
                 .id(seg_id)
+                .debug_selector(move || seg_dbg_id.to_string())
                 .h(px(22.))
                 .px(px(10.))
                 .rounded(px(Metrics::RADIUS_SM))

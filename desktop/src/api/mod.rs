@@ -1,5 +1,6 @@
 pub mod client;
 pub mod error;
+pub mod github;
 pub mod knowledge;
 pub mod ops;
 pub mod reviews;
@@ -12,6 +13,11 @@ pub use client::{
     StreamSubscription, WorkspaceStreamItem, WorkspaceWatchSubscription,
 };
 pub use error::ApiError;
+pub use github::{
+    GitHubCheckRunRecord, GitHubCommentRecord, GitHubEventKind, GitHubEventRecord,
+    GitHubEventSubscription, GitHubItemDetailData, GitHubItemsPage, GitHubListFilter,
+    GitHubWatchFilter, SyncGitHubResult,
+};
 pub use knowledge::{
     ApplyLearningMergeParams, ApplyLearningMergeResult, BenchmarkItem, DocumentFetchResult,
     DocumentItem, DraftLearningMergeResult, GitHubItemRecord, GitHubRepoItem,

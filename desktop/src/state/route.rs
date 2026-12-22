@@ -10,6 +10,7 @@ pub enum NavSection {
     Home,
     Reviews,
     Tutorials,
+    GitHub,
     Learnings,
     Resources,
     Instructions,
@@ -89,6 +90,10 @@ pub enum AppRoute {
     },
     Tutorials,
     TutorialDetail {
+        id: String,
+    },
+    GitHub,
+    GitHubItem {
         id: String,
     },
     Document {
@@ -221,6 +226,27 @@ impl AppRoute {
                 [id] if !id.contains('/') => Some(Self::TutorialDetail { id: id.clone() }),
                 _ => None,
             },
+            "github" => match segments.as_slice() {
+                [] => Some(Self::GitHub),
+                [owner, repo, kind, number_str]
+                    if !owner.contains('/')
+                        && !owner.contains('#')
+                        && !owner.contains(':')
+                        && !repo.contains('/')
+                        && !repo.contains('#')
+                        && !repo.contains(':')
+                        && matches!(kind.as_str(), "pr" | "issue" | "discussion")
+                        && !number_str.is_empty()
+                        && !number_str.starts_with('0')
+                        && number_str.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    let number = number_str.parse::<i32>().ok()?;
+                    (number > 0).then(|| Self::GitHubItem {
+                        id: format!("{owner}/{repo}#{kind}:{number}"),
+                    })
+                }
+                _ => None,
+            },
             "documents" if !segments.is_empty() => {
                 let id = segments.join("/");
                 id.split('/')
@@ -255,6 +281,7 @@ impl AppRoute {
             }
             Self::Reviews | Self::ReviewDetail { .. } => NavSection::Reviews,
             Self::Tutorials | Self::TutorialDetail { .. } => NavSection::Tutorials,
+            Self::GitHub | Self::GitHubItem { .. } => NavSection::GitHub,
             Self::Learnings => NavSection::Learnings,
             Self::Resources => NavSection::Resources,
             Self::Instructions => NavSection::Instructions,
@@ -327,6 +354,24 @@ impl AppRoute {
                 BreadcrumbSegment {
                     label: "Tutorials".to_string(),
                     route: Some(Self::Tutorials),
+                },
+                BreadcrumbSegment {
+                    label: resolved_detail(id),
+                    route: None,
+                },
+            ],
+            Self::GitHub => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "GitHub".to_string(),
+                    route: None,
+                },
+            ],
+            Self::GitHubItem { id } => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "GitHub".to_string(),
+                    route: Some(Self::GitHub),
                 },
                 BreadcrumbSegment {
                     label: resolved_detail(id),
@@ -697,5 +742,111 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn parse_deep_link_github_valid_and_malformed() {
+        let cases = [
+            DeepLinkCase {
+                name: "github list",
+                input: "krakozhia://github",
+                expected: Some(AppRoute::GitHub),
+            },
+            DeepLinkCase {
+                name: "github pr item",
+                input: "krakozhia://github/rapira-rs/rapira/pr/42",
+                expected: Some(AppRoute::GitHubItem {
+                    id: "rapira-rs/rapira#pr:42".to_string(),
+                }),
+            },
+            DeepLinkCase {
+                name: "github issue item",
+                input: "krakozhia://github/rustatian/krakozhia/issue/7",
+                expected: Some(AppRoute::GitHubItem {
+                    id: "rustatian/krakozhia#issue:7".to_string(),
+                }),
+            },
+            DeepLinkCase {
+                name: "github discussion item",
+                input: "krakozhia://github/rustatian/krakozhia/discussion/12",
+                expected: Some(AppRoute::GitHubItem {
+                    id: "rustatian/krakozhia#discussion:12".to_string(),
+                }),
+            },
+            DeepLinkCase {
+                name: "missing segment rejected",
+                input: "krakozhia://github/rapira-rs/rapira/pr",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "extra segment rejected",
+                input: "krakozhia://github/rapira-rs/rapira/pr/42/comments",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "unknown kind rejected",
+                input: "krakozhia://github/rapira-rs/rapira/commit/42",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "encoded hash in owner rejected",
+                input: "krakozhia://github/a%23b/repo/pr/1",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "encoded colon in repo rejected",
+                input: "krakozhia://github/owner/c%3Ad/pr/1",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "leading zeros in number rejected",
+                input: "krakozhia://github/owner/repo/pr/0042",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "zero number rejected",
+                input: "krakozhia://github/rapira-rs/rapira/pr/0",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "negative number rejected",
+                input: "krakozhia://github/rapira-rs/rapira/pr/-3",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "plus-prefixed number rejected",
+                input: "krakozhia://github/rapira-rs/rapira/pr/+42",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "non-numeric number rejected",
+                input: "krakozhia://github/rapira-rs/rapira/pr/abc",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "query string rejected",
+                input: "krakozhia://github/rapira-rs/rapira/pr/42?tab=checks",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "dotdot traversal rejected",
+                input: "krakozhia://github/rapira-rs/../pr/42",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "non-krakozhia scheme rejected",
+                input: "https://github/rapira-rs/rapira/pr/42",
+                expected: None,
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                AppRoute::parse_deep_link(case.input),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
     }
 }

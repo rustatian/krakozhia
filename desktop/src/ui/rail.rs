@@ -32,7 +32,7 @@ struct NavGroup {
     entries: &'static [NavEntry],
 }
 
-const WORKSPACE_ENTRIES: [NavEntry; 3] = [
+const WORKSPACE_ENTRIES: [NavEntry; 4] = [
     NavEntry {
         id: "nav-home",
         section: NavSection::Home,
@@ -50,6 +50,12 @@ const WORKSPACE_ENTRIES: [NavEntry; 3] = [
         section: NavSection::Tutorials,
         label: "Tutorials",
         icon: IconName::BookOpen,
+    },
+    NavEntry {
+        id: "nav-github",
+        section: NavSection::GitHub,
+        label: "GitHub",
+        icon: IconName::FolderGit2,
     },
 ];
 
@@ -115,6 +121,7 @@ fn route_for_section(section: NavSection) -> AppRoute {
         NavSection::Home => AppRoute::Home,
         NavSection::Reviews => AppRoute::Reviews,
         NavSection::Tutorials => AppRoute::Tutorials,
+        NavSection::GitHub => AppRoute::GitHub,
         NavSection::Learnings => AppRoute::Learnings,
         NavSection::Resources => AppRoute::Resources,
         NavSection::Instructions => AppRoute::Instructions,
@@ -150,6 +157,14 @@ fn nav_badge(
                 text: count.to_string(),
                 fg: palette.aqua,
                 bg: palette.surface_3,
+            })
+        }
+        NavSection::GitHub => {
+            let count = workspace.open_github_pr_count();
+            (count > 0).then(|| NavBadge {
+                text: count.to_string(),
+                fg: palette.info,
+                bg: palette.info_bg,
             })
         }
         NavSection::Learnings => {
@@ -690,5 +705,26 @@ mod tests {
             expanded_w > collapsed_w,
             "expanded sidebar nav row must be wider than collapsed row (expanded={expanded_w:?}, collapsed={collapsed_w:?})"
         );
+    }
+
+    #[test]
+    fn rail_github_open_pr_badge() {
+        let palette = ThemePalette::for_mode(gpui_component::ThemeMode::Dark);
+        let mut workspace = WorkspaceState::default();
+        assert!(nav_badge(NavSection::GitHub, &workspace, palette).is_none());
+
+        workspace.stats = Some(crate::api::StoreSummary {
+            open_github_prs: 0,
+            ..Default::default()
+        });
+        assert!(nav_badge(NavSection::GitHub, &workspace, palette).is_none());
+
+        workspace.stats = Some(crate::api::StoreSummary {
+            open_github_prs: 7,
+            ..Default::default()
+        });
+        let badge = nav_badge(NavSection::GitHub, &workspace, palette)
+            .expect("open_github_prs > 0 must show GitHub rail badge");
+        assert_eq!(badge.text, "7");
     }
 }

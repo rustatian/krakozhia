@@ -30,12 +30,13 @@ use crate::theme::{
 };
 
 use super::actions::{
-    CycleTheme, NavigateBack, NavigateForward, NavigateHome, NavigateInstructions, NavigateJobs,
-    NavigateLearnings, NavigatePrompts, NavigateResources, NavigateReviews, NavigateTutorials,
-    OpenCommandSearch, OpenSettings, QuitApp, SHELL_CONTEXT, ToggleRail,
+    CycleTheme, NavigateBack, NavigateForward, NavigateGitHub, NavigateHome, NavigateInstructions,
+    NavigateJobs, NavigateLearnings, NavigatePrompts, NavigateResources, NavigateReviews,
+    NavigateTutorials, OpenCommandSearch, OpenSettings, QuitApp, SHELL_CONTEXT, ToggleRail,
 };
 use super::command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
 use super::dashboard::{DashboardHandlers, DashboardProps, render_dashboard};
+use super::github::{GitHubItemDetailEvent, GitHubItemDetailView, GitHubView, GitHubViewEvent};
 use super::kit::{HistoryStepDirection, Metrics};
 use super::knowledge::{
     DocumentView, DocumentViewEvent, InstructionsView, JobsView, JobsViewEvent, LearningsView,
@@ -95,6 +96,9 @@ pub struct AppShell {
     pub(crate) tutorials_inbox: Entity<TutorialsInboxView>,
     pub(crate) tutorial_detail: Option<Entity<TutorialDetailView>>,
     tutorial_detail_sub: Option<Subscription>,
+    pub(crate) github_view: Entity<GitHubView>,
+    pub(crate) github_item_detail: Option<Entity<GitHubItemDetailView>>,
+    github_item_detail_sub: Option<Subscription>,
     pub(crate) project_detail: Option<Entity<ProjectDetailView>>,
     project_detail_sub: Option<Subscription>,
     pub(crate) document_view: Option<Entity<DocumentView>>,
@@ -123,6 +127,8 @@ impl Focusable for AppShell {
 struct WindowBoundViews {
     review_detail: Option<Entity<ReviewDetailView>>,
     tutorial_detail: Option<Entity<TutorialDetailView>>,
+    github: Entity<GitHubView>,
+    github_item_detail: Option<Entity<GitHubItemDetailView>>,
     instructions: Entity<InstructionsView>,
     learnings: Entity<LearningsView>,
     resources: Entity<ResourcesView>,
@@ -143,6 +149,14 @@ fn reset_window_bound_views(
     if let Some(detail) = views.tutorial_detail {
         detail.update(cx, |view, cx| {
             view.reset_for_connection(connected, clear_filters, window, cx)
+        });
+    }
+    views.github.update(cx, |view, cx| {
+        view.reset_with_connection(connected, clear_filters, window, cx);
+    });
+    if let Some(detail) = views.github_item_detail {
+        detail.update(cx, |view, cx| {
+            view.reset_with_connection(connected, window, cx);
         });
     }
     views.instructions.update(cx, |view, cx| {
@@ -176,6 +190,7 @@ impl AppShell {
         let command_search = cx.new(|cx| CommandSearch::new(window, cx));
         let reviews_inbox = cx.new(|cx| ReviewsInboxView::new(false, cx));
         let tutorials_inbox = cx.new(|cx| TutorialsInboxView::new(false, cx));
+        let github_view = cx.new(|cx| GitHubView::new(window, cx));
         let instructions_view = cx.new(|cx| InstructionsView::new(false, window, cx));
         let prompts_view = cx.new(|cx| PromptsView::new(false, window, cx));
         let jobs_view = cx.new(|cx| JobsView::new(false, cx));
@@ -241,6 +256,16 @@ impl AppShell {
             |this, _, event: &TutorialsInboxEvent, window, cx| match event {
                 TutorialsInboxEvent::OpenTutorial { id } => {
                     this.navigate(AppRoute::TutorialDetail { id: id.clone() }, window, cx);
+                }
+            },
+        );
+
+        let github_sub = cx.subscribe_in(
+            &github_view,
+            window,
+            |this, _, event: &GitHubViewEvent, window, cx| match event {
+                GitHubViewEvent::Navigate(route) => {
+                    this.navigate(route.clone(), window, cx);
                 }
             },
         );
@@ -345,6 +370,9 @@ impl AppShell {
             tutorials_inbox,
             tutorial_detail: None,
             tutorial_detail_sub: None,
+            github_view,
+            github_item_detail: None,
+            github_item_detail_sub: None,
             project_detail: None,
             project_detail_sub: None,
             document_view: None,
@@ -367,6 +395,7 @@ impl AppShell {
                 search_sub,
                 reviews_sub,
                 tutorials_sub,
+                github_sub,
                 prompts_sub,
                 jobs_sub,
                 learnings_sub,
@@ -530,6 +559,8 @@ impl AppShell {
         WindowBoundViews {
             review_detail: self.review_detail.clone(),
             tutorial_detail: self.tutorial_detail.clone(),
+            github: self.github_view.clone(),
+            github_item_detail: self.github_item_detail.clone(),
             instructions: self.instructions_view.clone(),
             learnings: self.learnings_view.clone(),
             resources: self.resources_view.clone(),
@@ -668,6 +699,38 @@ impl AppShell {
         );
         self.tutorial_detail = Some(detail);
         self.tutorial_detail_sub = Some(sub);
+    }
+
+    fn ensure_github_item_detail(
+        &mut self,
+        item_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_item = self
+            .github_item_detail
+            .as_ref()
+            .is_some_and(|d| d.read(cx).item_id() == item_id);
+        if same_item {
+            return;
+        }
+        let connected = self.has_configured_client();
+        let id = item_id.to_string();
+        let detail = cx.new(|cx| GitHubItemDetailView::new(id, window, cx));
+        detail.update(cx, |view, cx| {
+            view.set_connected(connected, window, cx);
+        });
+        let sub = cx.subscribe_in(
+            &detail,
+            window,
+            |this, _, event: &GitHubItemDetailEvent, window, cx| match event {
+                GitHubItemDetailEvent::Navigate(next) => {
+                    this.navigate(next.clone(), window, cx);
+                }
+            },
+        );
+        self.github_item_detail = Some(detail);
+        self.github_item_detail_sub = Some(sub);
     }
 
     fn ensure_project_detail(
@@ -1116,6 +1179,10 @@ impl AppShell {
             self.tutorial_detail_sub = None;
             self.tutorial_detail = None;
         }
+        if !matches!(route, AppRoute::GitHubItem { .. }) {
+            self.github_item_detail_sub = None;
+            self.github_item_detail = None;
+        }
         if !matches!(route, AppRoute::Project { .. }) {
             self.project_detail_sub = None;
             self.project_detail = None;
@@ -1129,11 +1196,14 @@ impl AppShell {
             self.note_view = None;
         }
 
+        let is_github = matches!(route, AppRoute::GitHub);
         let is_instructions = matches!(route, AppRoute::Instructions);
         let is_prompts = matches!(route, AppRoute::Prompts);
         let is_jobs = matches!(route, AppRoute::Jobs);
         let is_learnings = matches!(route, AppRoute::Learnings);
         let is_resources = matches!(route, AppRoute::Resources);
+        self.github_view
+            .update(cx, |view, cx| view.set_active(is_github, window, cx));
         self.instructions_view
             .update(cx, |view, cx| view.set_active(is_instructions, window, cx));
         self.prompts_view
@@ -1158,6 +1228,9 @@ impl AppShell {
             }
             AppRoute::TutorialDetail { id } => {
                 self.ensure_tutorial_detail(id, window, cx);
+            }
+            AppRoute::GitHubItem { id } => {
+                self.ensure_github_item_detail(id, window, cx);
             }
             AppRoute::Tutorials => {
                 self.tutorials_inbox.update(cx, |inbox, cx| {
@@ -1258,6 +1331,11 @@ impl AppShell {
         }
         if let Some(note) = &self.note_view {
             note.update(cx, |view, cx| view.disconnect_for_connection(cx));
+        }
+        self.github_view
+            .update(cx, |view, cx| view.disconnect_for_connection(cx));
+        if let Some(detail) = &self.github_item_detail {
+            detail.update(cx, |view, cx| view.disconnect_for_connection(cx));
         }
         self.instructions_view
             .update(cx, |view, cx| view.disconnect_for_connection(cx));
@@ -1383,6 +1461,52 @@ impl AppShell {
                                             view.reload_if_needed_on_recovery(cx);
                                         });
                                     }
+                                }
+                                AppRoute::GitHubItem { .. } => {
+                                    if let Some(detail) = this.github_item_detail.clone() {
+                                        let window_handle = this.window_handle;
+                                        let shell_weak = cx.entity().downgrade();
+                                        cx.defer(move |cx| {
+                                            let still_active = shell_weak
+                                                .read_with(cx, |s, _| {
+                                                    s.connection_generation == generation
+                                                        && s.has_configured_client()
+                                                        && s.github_item_detail
+                                                            .as_ref()
+                                                            .is_some_and(|v| v == &detail)
+                                                })
+                                                .unwrap_or(false);
+                                            if !still_active {
+                                                return;
+                                            }
+                                            let _ = window_handle.update(cx, |_, window, cx| {
+                                                detail.update(cx, |view, cx| {
+                                                    view.reload_if_needed_on_recovery(window, cx);
+                                                });
+                                            });
+                                        });
+                                    }
+                                }
+                                AppRoute::GitHub => {
+                                    let window_handle = this.window_handle;
+                                    let github = this.github_view.clone();
+                                    let shell_weak = cx.entity().downgrade();
+                                    cx.defer(move |cx| {
+                                        let still_active = shell_weak
+                                            .read_with(cx, |s, _| {
+                                                s.connection_generation == generation
+                                                    && s.has_configured_client()
+                                            })
+                                            .unwrap_or(false);
+                                        if !still_active {
+                                            return;
+                                        }
+                                        let _ = window_handle.update(cx, |_, window, cx| {
+                                            github.update(cx, |view, cx| {
+                                                view.reload_if_needed_on_recovery(window, cx);
+                                            });
+                                        });
+                                    });
                                 }
                                 AppRoute::Instructions => {
                                     let window_handle = this.window_handle;
@@ -1680,6 +1804,11 @@ impl AppShell {
                 .note_view
                 .as_ref()
                 .and_then(|view| view.read(cx).note_name()),
+            AppRoute::GitHubItem { id } => self
+                .github_item_detail
+                .as_ref()
+                .and_then(|view| view.read(cx).item_title())
+                .or(Some(id.as_str())),
             _ => None,
         }
     }
@@ -1733,6 +1862,11 @@ impl AppShell {
             ),
             AppRoute::Tutorials => self.tutorials_inbox.clone().into_any_element(),
             AppRoute::TutorialDetail { .. } => self.tutorial_detail.as_ref().map_or_else(
+                || div().into_any_element(),
+                |v| v.clone().into_any_element(),
+            ),
+            AppRoute::GitHub => self.github_view.clone().into_any_element(),
+            AppRoute::GitHubItem { .. } => self.github_item_detail.as_ref().map_or_else(
                 || div().into_any_element(),
                 |v| v.clone().into_any_element(),
             ),
@@ -2054,6 +2188,9 @@ impl Render for AppShell {
             .on_action(cx.listener(|this, _: &NavigateTutorials, window, cx| {
                 this.navigate(AppRoute::Tutorials, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NavigateGitHub, window, cx| {
+                this.navigate(AppRoute::GitHub, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NavigateLearnings, window, cx| {
                 this.navigate(AppRoute::Learnings, window, cx);
             }))
@@ -2334,7 +2471,7 @@ mod tests {
             );
         });
 
-        // Reopen, search a GitHub hit, and assert real 'enter' triggers OpenExternalUrl once.
+        // Reopen, search a GitHub hit, and assert real 'enter' navigates in-app.
         visual_cx.simulate_keystrokes("cmd-k");
         draw_frames(visual_cx, 2);
         visual_cx.simulate_keystrokes("cmd-a");
@@ -2344,16 +2481,28 @@ mod tests {
             .advance_clock(Duration::from_millis(180));
         pump_until(visual_cx, "github hit loaded", || {
             visual_cx.read_entity(&search, |s, _| {
-                s.result.hits.iter().any(|h| h.id == "gh-115")
+                s.result
+                    .hits
+                    .iter()
+                    .any(|h| h.id == "rustatian/krakozhia#pr:115")
             })
         });
         external_url_events.store(0, Ordering::SeqCst);
         visual_cx.simulate_keystrokes("enter");
         draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert!(!this.is_search_open());
+            assert_eq!(
+                this.route(),
+                &AppRoute::GitHubItem {
+                    id: "rustatian/krakozhia#pr:115".to_string(),
+                }
+            );
+        });
         assert_eq!(
             external_url_events.load(Ordering::SeqCst),
-            1,
-            "Enter inside CommandSearch > Input must confirm exactly once"
+            0,
+            "Enter on a GitHub hit must navigate in-app instead of opening an external URL"
         );
 
         // Cancel a pending debounced query with Escape, then reopen to re-run it immediately.

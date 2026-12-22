@@ -73,6 +73,8 @@ pub struct WorkspaceHealthState {
     pub temporal_ui_url: String,
     pub inference_enabled: bool,
     pub github_sync_enabled: bool,
+    pub github_webhook_enabled: bool,
+    pub last_github_webhook_at: Option<i64>,
     pub temporal_enabled: bool,
     pub database_status: String,
     pub inference_status: String,
@@ -89,6 +91,8 @@ impl From<pb::WorkspaceHealth> for WorkspaceHealthState {
             temporal_ui_url: h.temporal_ui_url,
             inference_enabled: h.inference_enabled,
             github_sync_enabled: h.github_sync_enabled,
+            github_webhook_enabled: h.github_webhook_enabled,
+            last_github_webhook_at: ts_seconds(h.last_github_webhook_at),
             temporal_enabled: h.temporal_enabled,
             database_status: h.database_status,
             inference_status: h.inference_status,
@@ -109,6 +113,8 @@ pub struct WorkspaceProjectItem {
     pub candidate_learnings: i64,
     pub open_reviews: i64,
     pub active_tutorials: i64,
+    pub open_prs: i64,
+    pub open_issues: i64,
     pub active_jobs: i64,
     pub failed_jobs: i64,
     pub benchmarks: i64,
@@ -125,6 +131,8 @@ impl From<pb::WorkspaceProjectSummary> for WorkspaceProjectItem {
             candidate_learnings: p.candidate_learnings,
             open_reviews: p.open_reviews,
             active_tutorials: p.active_tutorials,
+            open_prs: p.open_prs,
+            open_issues: p.open_issues,
             active_jobs: p.active_jobs,
             failed_jobs: p.failed_jobs,
             benchmarks: p.benchmarks,
@@ -588,6 +596,14 @@ impl WorkspaceState {
     /// Returns the number of active tutorials currently stored in state.
     pub fn active_tutorial_count(&self) -> usize {
         self.tutorials.len()
+    }
+
+    /// Returns the count of open synced GitHub pull requests from `StoreSummary`.
+    pub fn open_github_pr_count(&self) -> i64 {
+        self.stats
+            .as_ref()
+            .map(|s| s.open_github_prs.max(0))
+            .unwrap_or(0)
     }
 
     /// Returns the live candidate learning count, preferring detailed queue size when synced.
@@ -1322,5 +1338,43 @@ mod tests {
         sort_tutorials(&mut tutorials);
         let tutorial_ids: Vec<&str> = tutorials.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(tutorial_ids, vec!["tut_m_tie", "tut_a_new", "tut_z_old"]);
+    }
+
+    #[test]
+    fn workspace_state_maps_github_health_and_project_counts() {
+        let mut state = WorkspaceState::default();
+        state.apply_snapshot(pb::WorkspaceSnapshot {
+            seq: 5,
+            health: Some(pb::WorkspaceHealth {
+                github_sync_enabled: true,
+                github_webhook_enabled: true,
+                last_github_webhook_at: ts(1_760_000_123),
+                ..Default::default()
+            }),
+            stats: Some(pb::StoreStats {
+                github_repos: 3,
+                github_items: 40,
+                open_github_prs: 6,
+                ..Default::default()
+            }),
+            projects: vec![pb::WorkspaceProjectSummary {
+                project: "krakozhia".to_string(),
+                open_prs: 4,
+                open_issues: 9,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let health = state.health.as_ref().expect("health mapped");
+        assert!(health.github_webhook_enabled);
+        assert_eq!(health.last_github_webhook_at, Some(1_760_000_123));
+
+        assert_eq!(state.open_github_pr_count(), 6);
+        assert_eq!(state.stats.as_ref().map(|s| s.open_github_prs), Some(6));
+
+        let project = state.project_summary("krakozhia").expect("project mapped");
+        assert_eq!(project.open_prs, 4);
+        assert_eq!(project.open_issues, 9);
     }
 }

@@ -4320,3 +4320,87 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
         assert_eq!(v.list_state.logical_scroll_top().item_ix, 0);
     });
 }
+
+#[gpui::test]
+fn project_detail_github_row_navigates_internally_and_keeps_external_link(cx: &mut TestAppContext) {
+    use super::project_detail::{ProjectCardKind, ProjectDetailEvent, ProjectRow};
+
+    let (h, visual_cx) = open_kb_shell(cx);
+    navigate_shell(
+        &h.shell,
+        visual_cx,
+        AppRoute::Project {
+            name: "alpha".to_string(),
+        },
+    );
+    pump_until(visual_cx, "alpha project detail loaded", || {
+        visual_cx.read_entity(&h.shell, |this, cx| {
+            this.project_detail
+                .as_ref()
+                .is_some_and(|v| v.read(cx).detail.is_some())
+        })
+    });
+    draw_frames(visual_cx, 2);
+
+    let (pd, gh_row_ix) = visual_cx.read_entity(&h.shell, |this, cx| {
+        let pd = this.project_detail.clone().expect("project_detail");
+        let ix = pd
+            .read(cx)
+            .rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r,
+                    ProjectRow::Card {
+                        kind: ProjectCardKind::GitHubItem,
+                        index: 0
+                    }
+                )
+            })
+            .expect("github item row");
+        (pd, ix)
+    });
+
+    let emitted: Rc<RefCell<Vec<ProjectDetailEvent>>> = Rc::new(RefCell::new(Vec::new()));
+    let emitted_ref = Rc::clone(&emitted);
+    visual_cx.update(|_, cx| {
+        cx.subscribe(&pd, move |_, event: &ProjectDetailEvent, _| {
+            emitted_ref.borrow_mut().push(event.clone());
+        })
+        .detach();
+    });
+
+    visual_cx.update(|window, cx| {
+        pd.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: gh_row_ix,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.refresh();
+    });
+    draw_frames(visual_cx, 2);
+
+    let ext_bounds = visual_cx
+        .debug_bounds("proj-gh-ext-0")
+        .expect("trailing external link icon bounds");
+    visual_cx.simulate_click(ext_bounds.center(), Modifiers::none());
+    draw_frames(visual_cx, 1);
+    assert!(
+        emitted.borrow().is_empty(),
+        "clicking external link icon must not navigate internally"
+    );
+
+    let row_bounds = visual_cx
+        .debug_bounds("proj-gh-0")
+        .expect("github row debug bounds");
+    visual_cx.simulate_click(row_bounds.center(), Modifiers::none());
+    draw_frames(visual_cx, 1);
+    assert_eq!(
+        *emitted.borrow(),
+        vec![ProjectDetailEvent::Navigate(AppRoute::GitHubItem {
+            id: "gh-1".to_string(),
+        })]
+    );
+}
