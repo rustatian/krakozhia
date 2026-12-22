@@ -17,18 +17,31 @@ import (
 
 // GitHubRepo represents one tracked repository under an allowlisted GitHub owner.
 type GitHubRepo struct {
-	FullName       string     `json:"full_name"`
-	Owner          string     `json:"owner"`
-	Name           string     `json:"name"`
-	Project        string     `json:"project"`
-	Description    string     `json:"description"`
-	IsPrivate      bool       `json:"is_private"`
-	IsArchived     bool       `json:"is_archived"`
-	HasDiscussions bool       `json:"has_discussions"`
-	PushedAt       *time.Time `json:"pushed_at,omitempty"`
-	LastSyncedAt   *time.Time `json:"last_synced_at,omitempty"`
-	SyncHash       string     `json:"sync_hash"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	FullName         string     `json:"full_name"`
+	Owner            string     `json:"owner"`
+	Name             string     `json:"name"`
+	Project          string     `json:"project"`
+	Description      string     `json:"description"`
+	IsPrivate        bool       `json:"is_private"`
+	IsArchived       bool       `json:"is_archived"`
+	HasDiscussions   bool       `json:"has_discussions"`
+	PushedAt         *time.Time `json:"pushed_at,omitempty"`
+	LastSyncedAt     *time.Time `json:"last_synced_at,omitempty"`
+	SyncHash         string     `json:"sync_hash"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+	InstallationID   *int64     `json:"installation_id,omitempty"`
+	DefaultBranch    string     `json:"default_branch"`
+	HTMLURL          string     `json:"html_url"`
+	Visibility       string     `json:"visibility"`
+	Topics           []string   `json:"topics"`
+	PrimaryLanguage  string     `json:"primary_language"`
+	StargazersCount  int        `json:"stargazers_count"`
+	ForksCount       int        `json:"forks_count"`
+	OpenIssuesCount  int        `json:"open_issues_count"`
+	OpenPRsCount     int        `json:"open_prs_count"`
+	LatestReleaseTag string     `json:"latest_release_tag"`
+	LatestReleaseAt  *time.Time `json:"latest_release_at,omitempty"`
+	LastWebhookAt    *time.Time `json:"last_webhook_at,omitempty"`
 }
 
 // ProjectRepoInput binds a local krakozhia project name to a GitHub owner/repo slug.
@@ -52,36 +65,60 @@ type GitHubMilestone struct {
 
 // GitHubItem represents a synced GitHub issue, pull request, or discussion.
 type GitHubItem struct {
-	ID                 string    `json:"id"`
-	RepoFullName       string    `json:"repo_full_name"`
-	Owner              string    `json:"owner"`
-	Project            string    `json:"project"`
-	Kind               string    `json:"kind"` // issue, pr, discussion
-	Number             int       `json:"number"`
-	State              string    `json:"state"`
-	IssueType          string    `json:"issue_type"`
-	Title              string    `json:"title"`
-	Body               string    `json:"body"`
-	Labels             []string  `json:"labels"`
-	MilestoneTitle     string    `json:"milestone_title"`
-	ParentNumber       *int      `json:"parent_number,omitempty"`
-	SubIssuesTotal     int       `json:"sub_issues_total"`
-	SubIssuesCompleted int       `json:"sub_issues_completed"`
-	URL                string    `json:"url"`
-	ContentHash        string    `json:"content_hash"`
-	GitHubCreatedAt    time.Time `json:"github_created_at"`
-	GitHubUpdatedAt    time.Time `json:"github_updated_at"`
-	SyncedAt           time.Time `json:"synced_at"`
+	ID                 string     `json:"id"`
+	RepoFullName       string     `json:"repo_full_name"`
+	Owner              string     `json:"owner"`
+	Project            string     `json:"project"`
+	Kind               string     `json:"kind"` // issue, pr, discussion
+	Number             int        `json:"number"`
+	State              string     `json:"state"`
+	IssueType          string     `json:"issue_type"`
+	Title              string     `json:"title"`
+	Body               string     `json:"body"`
+	Labels             []string   `json:"labels"`
+	MilestoneTitle     string     `json:"milestone_title"`
+	ParentNumber       *int       `json:"parent_number,omitempty"`
+	SubIssuesTotal     int        `json:"sub_issues_total"`
+	SubIssuesCompleted int        `json:"sub_issues_completed"`
+	URL                string     `json:"url"`
+	ContentHash        string     `json:"content_hash"`
+	GitHubCreatedAt    time.Time  `json:"github_created_at"`
+	GitHubUpdatedAt    time.Time  `json:"github_updated_at"`
+	SyncedAt           time.Time  `json:"synced_at"`
+	AuthorLogin        string     `json:"author_login"`
+	Assignees          []string   `json:"assignees"`
+	RequestedReviewers []string   `json:"requested_reviewers"`
+	IsDraft            bool       `json:"is_draft"`
+	HeadRef            string     `json:"head_ref"`
+	HeadSHA            string     `json:"head_sha"`
+	BaseRef            string     `json:"base_ref"`
+	BaseSHA            string     `json:"base_sha"`
+	Additions          int        `json:"additions"`
+	Deletions          int        `json:"deletions"`
+	ChangedFiles       int        `json:"changed_files"`
+	MergeableState     string     `json:"mergeable_state"`
+	ReviewDecision     string     `json:"review_decision"`
+	ChecksState        string     `json:"checks_state"`
+	ChecksPassed       int        `json:"checks_passed"`
+	ChecksFailed       int        `json:"checks_failed"`
+	ChecksPending      int        `json:"checks_pending"`
+	CommentCount       int        `json:"comment_count"`
+	ClosedAt           *time.Time `json:"closed_at,omitempty"`
+	MergedAt           *time.Time `json:"merged_at,omitempty"`
 }
 
-// GitHubItemFilter narrows ListGitHubItems queries.
+// GitHubItemFilter narrows ListGitHubItems and ListGitHubItemsPage queries.
 type GitHubItemFilter struct {
-	Owner        string
-	RepoFullName string
-	Project      string
-	Kind         string
-	State        string
-	Limit        int
+	Owner                       string
+	RepoFullName                string
+	Project                     string
+	Kind                        string
+	State                       string
+	Query                       string
+	UpdatedAfter                *time.Time
+	IncludeRecentClosedPRsSince *time.Time
+	Limit                       int
+	Cursor                      string
 }
 
 // ParseGitHubRepo validates and splits a GitHub "owner/repo" slug.
@@ -200,13 +237,10 @@ func (s *Store) UpsertGitHubRepo(ctx context.Context, repo GitHubRepo) error {
 // GetGitHubRepo fetches one tracked repository by owner/repo full name.
 func (s *Store) GetGitHubRepo(ctx context.Context, fullName string) (GitHubRepo, error) {
 	var r GitHubRepo
-	err := s.pool.QueryRow(ctx, `
-		SELECT full_name, owner, name, project, description, is_private, is_archived,
-		       has_discussions, pushed_at, last_synced_at, sync_hash, updated_at
+	err := scanGitHubRepo(s.pool.QueryRow(ctx, `
+		SELECT `+githubRepoSelectColumns+`
 		FROM github_repos
-		WHERE full_name = $1`, fullName).Scan(
-		&r.FullName, &r.Owner, &r.Name, &r.Project, &r.Description, &r.IsPrivate, &r.IsArchived,
-		&r.HasDiscussions, &r.PushedAt, &r.LastSyncedAt, &r.SyncHash, &r.UpdatedAt)
+		WHERE full_name = $1`, fullName), &r)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return GitHubRepo{}, ErrNotFound
 	}
@@ -221,7 +255,10 @@ func (s *Store) ListReposForProject(ctx context.Context, project string) ([]GitH
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT r.full_name, r.owner, r.name, r.project, r.description, r.is_private,
-		       r.is_archived, r.has_discussions, r.pushed_at, r.last_synced_at, r.sync_hash, r.updated_at
+		       r.is_archived, r.has_discussions, r.pushed_at, r.last_synced_at, r.sync_hash, r.updated_at,
+		       r.installation_id, r.default_branch, r.html_url, r.visibility, r.topics,
+		       r.primary_language, r.stargazers_count, r.forks_count, r.open_issues_count,
+		       r.open_prs_count, r.latest_release_tag, r.latest_release_at, r.last_webhook_at
 		FROM github_repos r
 		LEFT JOIN project_repos pr ON pr.repo_full_name = r.full_name
 		WHERE (pr.project = $1 OR r.project = $1 OR r.name = $1)
@@ -407,6 +444,9 @@ func (s *Store) UpsertGitHubItem(ctx context.Context, item GitHubItem) (bool, er
 	if err := enqueueJobTx(ctx, tx, "embed_github_item", "github", id, project); err != nil {
 		return false, err
 	}
+	if _, err := recomputeRepoOpenCountsTx(ctx, tx, full); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
@@ -416,17 +456,10 @@ func (s *Store) UpsertGitHubItem(ctx context.Context, item GitHubItem) (bool, er
 // GetGitHubItem retrieves one GitHub item by ID.
 func (s *Store) GetGitHubItem(ctx context.Context, id string) (GitHubItem, error) {
 	var it GitHubItem
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, repo_full_name, owner, project, kind, number, state, issue_type,
-		       title, body, labels, milestone_title, parent_number,
-		       sub_issues_total, sub_issues_completed, url, content_hash,
-		       github_created_at, github_updated_at, synced_at
+	err := scanGitHubItem(s.pool.QueryRow(ctx, `
+		SELECT `+githubItemSelectColumns+`
 		FROM github_items
-		WHERE id = $1`, id).Scan(
-		&it.ID, &it.RepoFullName, &it.Owner, &it.Project, &it.Kind, &it.Number, &it.State, &it.IssueType,
-		&it.Title, &it.Body, &it.Labels, &it.MilestoneTitle, &it.ParentNumber,
-		&it.SubIssuesTotal, &it.SubIssuesCompleted, &it.URL, &it.ContentHash,
-		&it.GitHubCreatedAt, &it.GitHubUpdatedAt, &it.SyncedAt)
+		WHERE id = $1`, id), &it)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return GitHubItem{}, ErrNotFound
 	}
@@ -520,6 +553,11 @@ func (s *Store) CloseMissingOpenGitHubItems(ctx context.Context, repoFullName, k
 			return 0, err
 		}
 	}
+	if len(stale) > 0 {
+		if _, err := recomputeRepoOpenCountsTx(ctx, tx, full); err != nil {
+			return 0, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, err
 	}
@@ -528,61 +566,55 @@ func (s *Store) CloseMissingOpenGitHubItems(ctx context.Context, repoFullName, k
 
 // ListGitHubItems returns filtered GitHub items ordered by recency.
 func (s *Store) ListGitHubItems(ctx context.Context, filter GitHubItemFilter) ([]GitHubItem, error) {
-	limit := filter.Limit
-	if limit <= 0 {
-		limit = 200
+	if filter.Limit <= 0 {
+		filter.Limit = 200
 	}
-	project, err := resolveProjectName(ctx, s.pool, filter.Project)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT i.id, i.repo_full_name, i.owner, i.project, i.kind, i.number, i.state, i.issue_type,
-		       i.title, i.body, i.labels, i.milestone_title, i.parent_number,
-		       i.sub_issues_total, i.sub_issues_completed, i.url, i.content_hash,
-		       i.github_created_at, i.github_updated_at, i.synced_at
-		FROM github_items i
-		WHERE ($1 = '' OR i.owner = $1)
-		  AND ($2 = '' OR i.repo_full_name = $2)
-		  AND ($3 = '' OR i.project = $3 OR EXISTS (
-				SELECT 1 FROM project_repos pr
-				WHERE pr.project = $3 AND pr.repo_full_name = i.repo_full_name
-		      ))
-		  AND ($4 = '' OR i.kind = $4)
-		  AND ($5 = '' OR lower(i.state) = lower($5))
-		ORDER BY (i.state IN ('open', 'draft')) DESC, i.sub_issues_total DESC, i.github_updated_at DESC, i.id ASC
-		LIMIT $6`,
-		filter.Owner, filter.RepoFullName, project, filter.Kind, filter.State, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	items, _, err := s.ListGitHubItemsPage(ctx, filter)
+	return items, err
+}
 
-	var out []GitHubItem
-	for rows.Next() {
-		var it GitHubItem
-		if err := rows.Scan(
-			&it.ID, &it.RepoFullName, &it.Owner, &it.Project, &it.Kind, &it.Number, &it.State, &it.IssueType,
-			&it.Title, &it.Body, &it.Labels, &it.MilestoneTitle, &it.ParentNumber,
-			&it.SubIssuesTotal, &it.SubIssuesCompleted, &it.URL, &it.ContentHash,
-			&it.GitHubCreatedAt, &it.GitHubUpdatedAt, &it.SyncedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, it)
-	}
-	return out, rows.Err()
+func scanGitHubRepo(row pgx.Row, r *GitHubRepo) error {
+	return row.Scan(
+		&r.FullName, &r.Owner, &r.Name, &r.Project, &r.Description, &r.IsPrivate, &r.IsArchived,
+		&r.HasDiscussions, &r.PushedAt, &r.LastSyncedAt, &r.SyncHash, &r.UpdatedAt,
+		&r.InstallationID, &r.DefaultBranch, &r.HTMLURL, &r.Visibility, &r.Topics,
+		&r.PrimaryLanguage, &r.StargazersCount, &r.ForksCount, &r.OpenIssuesCount,
+		&r.OpenPRsCount, &r.LatestReleaseTag, &r.LatestReleaseAt, &r.LastWebhookAt)
 }
 
 func scanGitHubRepos(rows pgx.Rows) ([]GitHubRepo, error) {
 	var out []GitHubRepo
 	for rows.Next() {
 		var r GitHubRepo
-		if err := rows.Scan(
-			&r.FullName, &r.Owner, &r.Name, &r.Project, &r.Description, &r.IsPrivate, &r.IsArchived,
-			&r.HasDiscussions, &r.PushedAt, &r.LastSyncedAt, &r.SyncHash, &r.UpdatedAt); err != nil {
+		if err := scanGitHubRepo(rows, &r); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func scanGitHubItem(row pgx.Row, it *GitHubItem) error {
+	return row.Scan(
+		&it.ID, &it.RepoFullName, &it.Owner, &it.Project, &it.Kind, &it.Number, &it.State, &it.IssueType,
+		&it.Title, &it.Body, &it.Labels, &it.MilestoneTitle, &it.ParentNumber,
+		&it.SubIssuesTotal, &it.SubIssuesCompleted, &it.URL, &it.ContentHash,
+		&it.GitHubCreatedAt, &it.GitHubUpdatedAt, &it.SyncedAt,
+		&it.AuthorLogin, &it.Assignees, &it.RequestedReviewers, &it.IsDraft,
+		&it.HeadRef, &it.HeadSHA, &it.BaseRef, &it.BaseSHA,
+		&it.Additions, &it.Deletions, &it.ChangedFiles, &it.MergeableState,
+		&it.ReviewDecision, &it.ChecksState, &it.ChecksPassed, &it.ChecksFailed,
+		&it.ChecksPending, &it.CommentCount, &it.ClosedAt, &it.MergedAt)
+}
+
+func scanGitHubItems(rows pgx.Rows) ([]GitHubItem, error) {
+	out := []GitHubItem{}
+	for rows.Next() {
+		var it GitHubItem
+		if err := scanGitHubItem(rows, &it); err != nil {
+			return nil, err
+		}
+		out = append(out, it)
 	}
 	return out, rows.Err()
 }

@@ -1415,6 +1415,7 @@ type StoreStats struct {
 	Benchmarks         int64
 	GitHubRepos        int64
 	GitHubItems        int64
+	OpenGitHubPRs      int64
 	Learnings          int64
 	CandidateLearnings int64
 	Resources          int64
@@ -1440,12 +1441,13 @@ func (s *Store) Stats(ctx context.Context) (StoreStats, error) {
 			(SELECT count(*) FROM benchmarks),
 			(SELECT count(*) FROM github_repos WHERE NOT is_archived),
 			(SELECT count(*) FROM github_items),
+			(SELECT count(*) FROM github_items WHERE kind = 'pr' AND state IN ('open', 'draft')),
 			(SELECT count(*) FROM learnings WHERE status = 'active'),
 			(SELECT count(*) FROM learnings WHERE status = 'candidate'),
 			(SELECT count(*) FROM resources),
 			(SELECT count(*) FROM reviews)`).Scan(
 		&stats.Documents, &stats.Chunks, &stats.Notes, &stats.Benchmarks,
-		&stats.GitHubRepos, &stats.GitHubItems, &stats.Learnings, &stats.CandidateLearnings, &stats.Resources, &stats.Reviews)
+		&stats.GitHubRepos, &stats.GitHubItems, &stats.OpenGitHubPRs, &stats.Learnings, &stats.CandidateLearnings, &stats.Resources, &stats.Reviews)
 	if err != nil {
 		return stats, err
 	}

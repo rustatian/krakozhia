@@ -22,6 +22,8 @@ type WorkspaceProjectSummary struct {
 	ActiveJobs         int64     `json:"active_jobs"`
 	FailedJobs         int64     `json:"failed_jobs"`
 	Benchmarks         int64     `json:"benchmarks"`
+	OpenPRs            int64     `json:"open_prs"`
+	OpenIssues         int64     `json:"open_issues"`
 	LastUpdatedAt      time.Time `json:"last_updated_at"`
 }
 
@@ -143,23 +145,58 @@ func (s *Store) ListWorkspaceProjects(ctx context.Context) ([]WorkspaceProjectSu
 			FROM resources
 			WHERE project <> ''
 			GROUP BY project
+		),
+		kb_projects AS (
+			SELECT project,
+			       sum(docs)::bigint AS docs,
+			       sum(notes)::bigint AS notes,
+			       sum(active_learnings)::bigint AS active_learnings,
+			       sum(cand_learnings)::bigint AS cand_learnings,
+			       sum(open_reviews)::bigint AS open_reviews,
+			       sum(active_tutorials)::bigint AS active_tutorials,
+			       sum(active_jobs)::bigint AS active_jobs,
+			       sum(failed_jobs)::bigint AS failed_jobs,
+			       sum(benchmarks)::bigint AS benchmarks,
+			       coalesce(max(last_at), TO_TIMESTAMP(0)) AS last_updated_at
+			FROM per_table
+			GROUP BY project
+		),
+		project_repo_map AS (
+			SELECT project, repo_full_name
+			FROM project_repos
+			WHERE project <> ''
+			UNION
+			SELECT project, full_name AS repo_full_name
+			FROM github_repos
+			WHERE project <> ''
+		),
+		github_counts AS (
+			SELECT m.project,
+			       count(*) FILTER (WHERE gi.kind = 'pr')::bigint AS open_prs,
+			       count(*) FILTER (WHERE gi.kind = 'issue')::bigint AS open_issues
+			FROM project_repo_map m
+			JOIN github_repos gr ON gr.full_name = m.repo_full_name AND NOT gr.is_archived
+			JOIN github_items gi ON gi.repo_full_name = gr.full_name AND gi.state IN ('open', 'draft')
+			GROUP BY m.project
 		)
-		SELECT project,
-		       sum(docs)::bigint,
-		       sum(notes)::bigint,
-		       sum(active_learnings)::bigint,
-		       sum(cand_learnings)::bigint,
-		       sum(open_reviews)::bigint,
-		       sum(active_tutorials)::bigint,
-		       sum(active_jobs)::bigint,
-		       sum(failed_jobs)::bigint,
-		       sum(benchmarks)::bigint,
-		       coalesce(max(last_at), TO_TIMESTAMP(0)) AS last_updated_at
-		FROM per_table
-		GROUP BY project
-		ORDER BY (sum(open_reviews) + sum(active_tutorials) + sum(cand_learnings) + sum(active_jobs) + sum(failed_jobs)) DESC,
-		         last_updated_at DESC,
-		         project ASC`)
+		SELECT kp.project,
+		       kp.docs,
+		       kp.notes,
+		       kp.active_learnings,
+		       kp.cand_learnings,
+		       kp.open_reviews,
+		       kp.active_tutorials,
+		       kp.active_jobs,
+		       kp.failed_jobs,
+		       kp.benchmarks,
+		       coalesce(gc.open_prs, 0)::bigint,
+		       coalesce(gc.open_issues, 0)::bigint,
+		       kp.last_updated_at
+		FROM kb_projects kp
+		LEFT JOIN github_counts gc ON gc.project = kp.project
+		ORDER BY (kp.open_reviews + kp.active_tutorials + kp.cand_learnings + kp.active_jobs + kp.failed_jobs) DESC,
+		         kp.last_updated_at DESC,
+		         kp.project ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +216,8 @@ func (s *Store) ListWorkspaceProjects(ctx context.Context) ([]WorkspaceProjectSu
 			&item.ActiveJobs,
 			&item.FailedJobs,
 			&item.Benchmarks,
+			&item.OpenPRs,
+			&item.OpenIssues,
 			&item.LastUpdatedAt,
 		); err != nil {
 			return nil, err
