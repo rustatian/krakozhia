@@ -324,7 +324,7 @@ func (s *Store) UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillInpu
 		normProject string
 	)
 	if in.Project != nil {
-		normProject, err = NormalizeLearningProject(*in.Project)
+		normProject, err = NormalizeProject(*in.Project)
 		if err != nil {
 			return ReviewSkill{}, err
 		}
@@ -337,13 +337,6 @@ func (s *Store) UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillInpu
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Lock project_aliases before review_skills to match MergeProject lock order.
-	if hasProject && normProject != "" {
-		normProject, err = resolveProjectForWriteTx(ctx, tx, normProject)
-		if err != nil {
-			return ReviewSkill{}, err
-		}
-	}
 	// Serialize concurrent first inserts per skill name because SELECT ... FOR UPDATE locks nothing on pgx.ErrNoRows.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('review_skill:' || $1, 0))`, name); err != nil {
 		return ReviewSkill{}, err
@@ -392,7 +385,7 @@ func (s *Store) UpsertReviewSkill(ctx context.Context, in *UpsertReviewSkillInpu
 		project = normProject
 	}
 	if in.Languages != nil {
-		normLangs, err := NormalizeLearningLanguages(*in.Languages)
+		normLangs, err := NormalizeLanguages(*in.Languages)
 		if err != nil {
 			return ReviewSkill{}, err
 		}
@@ -503,11 +496,7 @@ func (s *Store) ListReviewSkills(ctx context.Context, filter ReviewSkillFilter) 
 		if strings.EqualFold(rawProject, "general") {
 			projectMode = "general"
 		} else {
-			resolved, err := resolveProjectName(ctx, s.pool, rawProject)
-			if err != nil {
-				return nil, err
-			}
-			projectVal = resolved
+			projectVal = rawProject
 			if filter.IncludeGeneral {
 				projectMode = "project_or_general"
 			} else {
@@ -521,7 +510,7 @@ func (s *Store) ListReviewSkills(ctx context.Context, filter ReviewSkillFilter) 
 	if filter.LanguageAgnosticOnly {
 		languageMode = "none"
 	} else if len(filter.Languages) > 0 {
-		normalized, err := NormalizeLearningLanguages(filter.Languages)
+		normalized, err := NormalizeLanguages(filter.Languages)
 		if err != nil {
 			return nil, err
 		}

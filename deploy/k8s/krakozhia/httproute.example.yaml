@@ -9,7 +9,7 @@ spec:
       namespace: gateway
       sectionName: https
   hostnames:
-    - kb.example.com
+    - reviews.example.com
   rules:
     - backendRefs:
         - name: krakozhia

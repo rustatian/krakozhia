@@ -20,7 +20,6 @@ import (
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
-	"github.com/rustatian/krakozhia/internal/tutorialsvc"
 )
 
 type startedAuditCall struct {
@@ -132,7 +131,6 @@ func newAuditTestHarness(t *testing.T) *auditTestHarness {
 	fakeWF := newFakeAuditWorkflowClient()
 	srv := server.New(server.Config{
 		Store:         s,
-		Inference:     &fakeInference{},
 		AuditWorkflow: fakeWF,
 		Token:         "secret-token-123",
 		PublicURL:     "https://kb.example.com",
@@ -199,7 +197,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	ctx := t.Context()
 	created := h.createSampleReview()
 
-	// Promote Rev 1 without why_notes -> auto-starts Rev 1 full audit once.
+	// Promote Rev 1 -> auto-starts Rev 1 full audit once.
 	notesRes := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
 		ReviewID:     created.ReviewID,
 		SummaryMD:    "Adds worker entry point.",
@@ -207,7 +205,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		ReadingOrder: []string{"worker.go"},
 	})
 	if notesRes.IsError {
-		t.Fatalf("save_review_notes without why_notes failed: %+v", notesRes.Content)
+		t.Fatalf("save_review_notes failed: %+v", notesRes.Content)
 	}
 
 	var autoAudit startedAuditCall
@@ -658,24 +656,6 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	h := newAuditTestHarness(t)
 	ctx := t.Context()
 
-	// Seed global instructions and scoped active/candidate learnings.
-	if _, err := h.store.SaveGlobalInstructions(ctx, store.SaveGlobalInstructionsInput{
-		ContentMD:   "## Core rules\nKeep code simple.",
-		SourceAgent: "webui",
-	}); err != nil {
-		t.Fatalf("SaveGlobalInstructions: %v", err)
-	}
-	for _, in := range []store.SaveLearningInput{
-		{ID: "go-rule", Project: "", Languages: []string{"go"}, Category: "engineering", Title: "Go rule", Content: "Use errors.AsType.", Status: store.LearningStatusActive},
-		{ID: "rust-rule", Project: "", Languages: []string{"rust"}, Category: "engineering", Title: "Rust rule", Content: "Avoid unwrap.", Status: store.LearningStatusActive},
-		{ID: "krak-rule", Project: "krakozhia", Category: "workflow", Title: "Krakozhia rule", Content: "No Temporal versioning.", Status: store.LearningStatusActive},
-		{ID: "cand-rule", Project: "krakozhia", Category: "workflow", Title: "Candidate rule", Content: "Not active yet.", Status: store.LearningStatusCandidate},
-	} {
-		if _, err := h.store.SaveLearning(ctx, in); err != nil {
-			t.Fatalf("SaveLearning(%s): %v", in.ID, err)
-		}
-	}
-
 	created := h.createSampleReview()
 	h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
 		ReviewID:     created.ReviewID,
@@ -802,76 +782,15 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	if bundle.ReviewDetail.Revision.Revision != 2 || bundle.BaseDetail == nil || bundle.BaseDetail.Revision.Revision != 1 {
 		t.Fatalf("unexpected bundle revisions: target=%d base=%+v", bundle.ReviewDetail.Revision.Revision, bundle.BaseDetail)
 	}
-	if bundle.GlobalInstructions == nil || !strings.Contains(bundle.GlobalInstructions.ContentMD, "Keep code simple") {
-		t.Fatalf("expected GlobalInstructions in bundle, got %+v", bundle.GlobalInstructions)
-	}
 	if bundle.PriorAudit == nil || bundle.PriorAudit.Audit.ID != auditID || len(bundle.PriorAudit.Findings) != 2 {
 		t.Fatalf("expected PriorAudit with 2 triaged findings, got %+v", bundle.PriorAudit)
-	}
-	gotLearningIDs := make([]string, 0, len(bundle.Learnings))
-	for _, l := range bundle.Learnings {
-		gotLearningIDs = append(gotLearningIDs, l.ID)
-	}
-	if !strings.Contains(strings.Join(gotLearningIDs, ","), "go-rule") || !strings.Contains(strings.Join(gotLearningIDs, ","), "krak-rule") {
-		t.Fatalf("expected go-rule and krak-rule in bundle learnings, got %v", gotLearningIDs)
-	}
-	if strings.Contains(strings.Join(gotLearningIDs, ","), "rust-rule") || strings.Contains(strings.Join(gotLearningIDs, ","), "cand-rule") {
-		t.Fatalf("did not expect rust-rule or cand-rule in Go review bundle, got %v", gotLearningIDs)
-	}
-
-	// KB service methods: search, save global instructions, create + delete learning, delete review.
-	searchOut, err := h.srv.SearchKnowledge(ctx, api.SearchRequest{Query: "Krakozhia", Kind: "learning", Limit: 5})
-	if err != nil {
-		t.Fatalf("SearchKnowledge: %v", err)
-	}
-	foundSeeded := false
-	for _, hit := range searchOut.Hits {
-		if hit.ID == "krak-rule" || strings.Contains(hit.Title, "Krakozhia") {
-			foundSeeded = true
-			break
-		}
-	}
-	if !foundSeeded {
-		t.Fatalf("expected seeded Krakozhia record in SearchKnowledge hits, got %+v", searchOut.Hits)
-	}
-	savedInst, err := h.srv.SaveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{ContentMD: "## Core rules\nUpdated from UI.", SourceAgent: "webui"})
-	if err != nil || savedInst.Revision != 2 {
-		t.Fatalf("SaveGlobalInstructions err=%v inst=%+v", err, savedInst)
-	}
-	savedLearning, err := h.srv.SaveLearning(ctx, store.SaveLearningInput{
-		ID:          "ui-created-rule",
-		Project:     "krakozhia",
-		Category:    "style",
-		Title:       "UI created rule",
-		Content:     "Keep buttons crisp.",
-		SourceAgent: "webui",
-		CreateOnly:  true,
-	}, false)
-	if err != nil || savedLearning.ID != "ui-created-rule" || savedLearning.SourceAgent != "webui" {
-		t.Fatalf("SaveLearning err=%v resp=%+v", err, savedLearning)
-	}
-	if _, err := h.srv.SaveLearning(ctx, store.SaveLearningInput{
-		ID:         "ui-created-rule",
-		Project:    "krakozhia",
-		Category:   "style",
-		Title:      "Conflicting overwrite",
-		Content:    "Should not replace original.",
-		CreateOnly: true,
-	}, false); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("duplicate create_only SaveLearning err = %v, want %v", err, store.ErrConflict)
-	}
-	if got, err := h.store.GetLearning(ctx, "ui-created-rule"); err != nil || got.Title != "UI created rule" {
-		t.Fatalf("expected original learning preserved after create_only collision, got=%+v err=%v", got, err)
-	}
-	if err := h.srv.DeleteLearning(ctx, "ui-created-rule"); err != nil {
-		t.Fatalf("DeleteLearning: %v", err)
 	}
 	if err := h.srv.Reviews().Delete(ctx, created.ReviewID); err != nil {
 		t.Fatalf("Reviews().Delete(%s): %v", created.ReviewID, err)
 	}
 }
 
-func TestServerCloseClosesTutorialStreamsBeforeWaitingReviewTasks(t *testing.T) {
+func TestServerCloseClosesReviewStreamsBeforeWaitingReviewTasks(t *testing.T) {
 	h := newAuditTestHarness(t)
 	releaseAudit := make(chan struct{})
 	h.wf.startBlock = releaseAudit
@@ -883,32 +802,12 @@ func TestServerCloseClosesTutorialStreamsBeforeWaitingReviewTasks(t *testing.T) 
 		}
 	})
 
+	created := h.createSampleReview()
 	watchCtx, cancelWatch := context.WithCancel(t.Context())
 	t.Cleanup(cancelWatch)
-	watchClosed := make(chan error, 1)
-	go func() {
-		watchClosed <- h.srv.Tutorials().WatchGlobal(watchCtx, tutorialsvc.WatchGlobalOptions{}, func(api.TutorialEvent) error {
-			return nil
-		})
-	}()
+	watchCh, _ := openReviewWatch(t, watchCtx, h.srv.Reviews(), reviewsvc.WatchOptions{ReviewID: created.ReviewID})
 
-	// Wait until the global tutorial worker stream has registered.
-	deadline := time.NewTimer(2 * time.Second)
-	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for h.srv.Tutorials().OnlineWorkerCount() != 1 {
-		select {
-		case err := <-watchClosed:
-			t.Fatalf("tutorial watch stream exited early: %v", err)
-		case <-deadline.C:
-			t.Fatalf("timed out waiting for global tutorial worker to register, got count=%d", h.srv.Tutorials().OnlineWorkerCount())
-		case <-ticker.C:
-		}
-	}
-
-	// Create and promote Rev 1 via MCP so triggerAutoAudit blocks inside wf.StartAudit.
-	created := h.createSampleReview()
+	// Promote Rev 1 via MCP so triggerAutoAudit blocks inside wf.StartAudit.
 	notesRes := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
 		ReviewID:     created.ReviewID,
 		Revision:     1,
@@ -932,15 +831,19 @@ func TestServerCloseClosesTutorialStreamsBeforeWaitingReviewTasks(t *testing.T) 
 		close(closeDone)
 	}()
 
-	// Tutorial watch stream must close immediately without waiting for releaseAudit.
-	select {
-	case err := <-watchClosed:
-		if err != nil {
-			t.Fatalf("tutorial watch stream closed with error: %v", err)
+	// Active review watch stream must close immediately without waiting for releaseAudit.
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case _, ok := <-watchCh:
+			if !ok {
+				goto watchClosed
+			}
+		case <-deadline:
+			t.Fatal("review watch stream remained open while review background task blocked Close")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("tutorial watch stream remained open while review background task blocked Close")
 	}
+watchClosed:
 
 	close(releaseAudit)
 	select {

@@ -10,7 +10,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/rustatian/krakozhia/internal/eventbus"
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
@@ -19,13 +18,10 @@ import (
 )
 
 const (
-	defaultWorkspaceReviewsLimit   = 100
-	defaultWorkspaceLearningsLimit = 50
-	defaultWorkspaceTutorialsLimit = 50
-	defaultWorkspaceJobsLimit      = 50
-	defaultWorkspaceActivityLimit  = 30
-	maxWorkspaceListLimit          = 200
-	workspaceHealthPollInterval    = 30 * time.Second
+	defaultWorkspaceReviewsLimit  = 100
+	defaultWorkspaceActivityLimit = 30
+	maxWorkspaceListLimit         = 200
+	workspaceHealthPollInterval   = 30 * time.Second
 )
 
 type workspaceServer struct {
@@ -35,11 +31,8 @@ type workspaceServer struct {
 }
 
 type workspaceLimits struct {
-	reviews    int
-	candidates int
-	tutorials  int
-	jobs       int
-	activity   int
+	reviews  int
+	activity int
 }
 
 func parseWorkspaceLimits(req *pb.WatchWorkspaceRequest) (workspaceLimits, error) {
@@ -48,9 +41,6 @@ func parseWorkspaceLimits(req *pb.WatchWorkspaceRequest) (workspaceLimits, error
 		value int32
 	}{
 		{name: "reviews_limit", value: req.GetReviewsLimit()},
-		{name: "candidate_learnings_limit", value: req.GetCandidateLearningsLimit()},
-		{name: "tutorials_limit", value: req.GetTutorialsLimit()},
-		{name: "jobs_limit", value: req.GetJobsLimit()},
 		{name: "activity_limit", value: req.GetActivityLimit()},
 	}
 	for _, c := range checks {
@@ -65,29 +55,21 @@ func parseWorkspaceLimits(req *pb.WatchWorkspaceRequest) (workspaceLimits, error
 		return min(int(v), maxVal)
 	}
 	return workspaceLimits{
-		reviews:    clampLimit(req.GetReviewsLimit(), defaultWorkspaceReviewsLimit, maxWorkspaceListLimit),
-		candidates: clampLimit(req.GetCandidateLearningsLimit(), defaultWorkspaceLearningsLimit, maxWorkspaceListLimit),
-		tutorials:  clampLimit(req.GetTutorialsLimit(), defaultWorkspaceTutorialsLimit, maxWorkspaceListLimit),
-		jobs:       clampLimit(req.GetJobsLimit(), defaultWorkspaceJobsLimit, maxWorkspaceListLimit),
-		activity:   clampLimit(req.GetActivityLimit(), defaultWorkspaceActivityLimit, eventbus.MaxRecentActivity),
+		reviews:  clampLimit(req.GetReviewsLimit(), defaultWorkspaceReviewsLimit, maxWorkspaceListLimit),
+		activity: clampLimit(req.GetActivityLimit(), defaultWorkspaceActivityLimit, eventbus.MaxRecentActivity),
 	}, nil
 }
 
 type workspaceBatch struct {
-	seq              uint64
-	overflow         bool
-	closed           bool
-	reviewUpserts    map[string]struct{}
-	reviewRemovals   map[string]struct{}
-	learningUpserts  map[string]struct{}
-	learningRemovals map[string]struct{}
-	tutorialUpserts  map[string]struct{}
-	tutorialRemovals map[string]struct{}
-	jobsDirty        bool
-	projectsDirty    bool
-	statsDirty       bool
-	healthDirty      bool
-	activities       []eventbus.Activity
+	seq            uint64
+	overflow       bool
+	closed         bool
+	reviewUpserts  map[string]struct{}
+	reviewRemovals map[string]struct{}
+	projectsDirty  bool
+	statsDirty     bool
+	healthDirty    bool
+	activities     []eventbus.Activity
 }
 
 func (b *workspaceBatch) apply(ev *eventbus.Event) {
@@ -104,27 +86,9 @@ func (b *workspaceBatch) apply(ev *eventbus.Event) {
 				b.reviewUpserts[ev.TargetID] = struct{}{}
 			}
 		}
-	case eventbus.TopicLearning:
-		markEntityMutation(ev.TargetID, ev.Deleted, b.learningUpserts, b.learningRemovals)
-	case eventbus.TopicTutorial:
-		markEntityMutation(ev.TargetID, ev.Deleted, b.tutorialUpserts, b.tutorialRemovals)
-	case eventbus.TopicJob:
-		b.jobsDirty = true
-		b.statsDirty = true
-	case eventbus.TopicProject:
-		b.projectsDirty = true
-		if ev.Action == "merged" {
-			b.overflow = true
-		}
 	case eventbus.TopicHealth:
 		b.healthDirty = true
-	case eventbus.TopicGitHub:
-		// Propagate AffectsProjects, AffectsStats, AffectsJobs, and Activity below without probing health on CI bursts.
-	case eventbus.TopicDocument, eventbus.TopicNote, eventbus.TopicResource, eventbus.TopicBenchmark:
 	default:
-	}
-	if ev.AffectsJobs {
-		b.jobsDirty = true
 	}
 	if ev.AffectsProjects {
 		b.projectsDirty = true
@@ -152,12 +116,8 @@ func markEntityMutation(id string, deleted bool, upserts, removals map[string]st
 
 func drainWorkspaceBatch(sub *eventbus.Subscription, first *eventbus.Event) workspaceBatch {
 	batch := workspaceBatch{
-		reviewUpserts:    map[string]struct{}{},
-		reviewRemovals:   map[string]struct{}{},
-		learningUpserts:  map[string]struct{}{},
-		learningRemovals: map[string]struct{}{},
-		tutorialUpserts:  map[string]struct{}{},
-		tutorialRemovals: map[string]struct{}{},
+		reviewUpserts:  map[string]struct{}{},
+		reviewRemovals: map[string]struct{}{},
 	}
 	batch.apply(first)
 	if sub.TakeOverflow() {
@@ -189,33 +149,17 @@ type workspaceStreamState struct {
 	stream     grpc.ServerStreamingServer[pb.WatchWorkspaceResponse]
 	limits     workspaceLimits
 	lastHealth *pb.WorkspaceHealth
-	lastJobs   *pb.WorkspaceJobsSnapshot
 }
 
 func (w *workspaceStreamState) buildHealth(ctx context.Context) *pb.WorkspaceHealth {
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	meta := probeServerMeta(probeCtx, w.srv)
-	var activeAgents, onlineWorkers int
+	var activeAgents int
 	if rev := w.srv.Reviews(); rev != nil {
 		activeAgents = rev.ActiveAgentCount()
 	}
-	if tut := w.srv.Tutorials(); tut != nil {
-		onlineWorkers = tut.OnlineWorkerCount()
-	}
-	return workspaceHealthToProto(meta, activeAgents, onlineWorkers, time.Now().UTC())
-}
-
-func (w *workspaceStreamState) buildJobsSnapshot(ctx context.Context) (*pb.WorkspaceJobsSnapshot, error) {
-	jobs, counts, err := fetchJobsSnapshot(ctx, w.st, "", "", w.limits.jobs)
-	if err != nil {
-		return nil, err
-	}
-	return &pb.WorkspaceJobsSnapshot{
-		Jobs:           enrichmentJobsToProto(jobs),
-		CountsByStatus: counts,
-		SampledAt:      timestamppb.Now(),
-	}, nil
+	return workspaceHealthToProto(meta, activeAgents, time.Now().UTC())
 }
 
 func (w *workspaceStreamState) sendFullSnapshot(ctx context.Context) error {
@@ -240,37 +184,7 @@ func (w *workspaceStreamState) sendFullSnapshot(ctx context.Context) error {
 		pbReviews = append(pbReviews, reviewSummaryToProto(reviewURL, &reviews[i]))
 	}
 
-	candidates, err := w.st.ListLearnings(ctx, store.LearningFilter{
-		Status: store.LearningStatusCandidate,
-		Limit:  w.limits.candidates,
-	})
-	if err != nil {
-		return toGRPCError(err)
-	}
-	pbCandidates := make([]*pb.Learning, 0, len(candidates))
-	for i := range candidates {
-		pbCandidates = append(pbCandidates, learningToProto(&candidates[i]))
-	}
-
-	tutorials, err := w.st.ListTutorials(ctx, &store.TutorialFilter{ActiveOnly: true, Limit: w.limits.tutorials})
-	if err != nil {
-		return toGRPCError(err)
-	}
-	tutSvc := w.srv.Tutorials()
-	pbTutorials := make([]*pb.TutorialSummary, 0, len(tutorials))
-	for i := range tutorials {
-		var tutURL string
-		if tutSvc != nil {
-			tutURL = tutSvc.TutorialURL(tutorials[i].ID)
-		}
-		pbTutorials = append(pbTutorials, tutorialSummaryToProto(tutURL, &tutorials[i]))
-	}
-
 	projects, err := w.st.ListWorkspaceProjects(ctx)
-	if err != nil {
-		return toGRPCError(err)
-	}
-	jobsSnap, err := w.buildJobsSnapshot(ctx)
 	if err != nil {
 		return toGRPCError(err)
 	}
@@ -281,22 +195,18 @@ func (w *workspaceStreamState) sendFullSnapshot(ctx context.Context) error {
 	if err := w.stream.Send(&pb.WatchWorkspaceResponse{
 		Payload: &pb.WatchWorkspaceResponse_Snapshot{
 			Snapshot: &pb.WorkspaceSnapshot{
-				Seq:                seq,
-				Health:             health,
-				Stats:              storeStatsToProto(&stats),
-				Reviews:            pbReviews,
-				CandidateLearnings: pbCandidates,
-				Tutorials:          pbTutorials,
-				Projects:           workspaceProjectsToProto(projects),
-				Jobs:               jobsSnap,
-				RecentActivity:     pbActivity,
+				Seq:            seq,
+				Health:         health,
+				Stats:          storeStatsToProto(&stats),
+				Reviews:        pbReviews,
+				Projects:       workspaceProjectsToProto(projects),
+				RecentActivity: pbActivity,
 			},
 		},
 	}); err != nil {
 		return err
 	}
 	w.lastHealth = health
-	w.lastJobs = jobsSnap
 	return nil
 }
 
@@ -306,7 +216,6 @@ func recentActivityToProto(recent []eventbus.Activity, maxSeq uint64, limit int)
 	}
 	pbActivity := make([]*pb.WorkspaceActivityItem, 0, min(limit, len(recent)))
 	for i := range recent {
-		// Keep startup-seeded items (Seq == 0) and items <= snapshot seq; newer items arrive via deltas.
 		if recent[i].Seq > maxSeq {
 			continue
 		}
@@ -390,76 +299,6 @@ func (w *workspaceStreamState) flushBatch(ctx context.Context, batch *workspaceB
 		})
 	}); err != nil {
 		return err
-	}
-
-	removeLearning := func(id string) error {
-		return w.sendDelta(&pb.WorkspaceDelta{
-			Seq:    batch.seq,
-			Change: &pb.WorkspaceDelta_LearningRemovedId{LearningRemovedId: id},
-		})
-	}
-	if err := flushEntityDeltas(batch.learningRemovals, batch.learningUpserts, removeLearning, func(id string) error {
-		l, err := w.st.GetLearning(ctx, id)
-		if errors.Is(err, store.ErrNotFound) {
-			return removeLearning(id)
-		}
-		if err != nil {
-			return toGRPCError(err)
-		}
-		return w.sendDelta(&pb.WorkspaceDelta{
-			Seq: batch.seq,
-			Change: &pb.WorkspaceDelta_LearningUpserted{
-				LearningUpserted: learningToProto(&l),
-			},
-		})
-	}); err != nil {
-		return err
-	}
-
-	removeTutorial := func(id string) error {
-		return w.sendDelta(&pb.WorkspaceDelta{
-			Seq:    batch.seq,
-			Change: &pb.WorkspaceDelta_TutorialRemovedId{TutorialRemovedId: id},
-		})
-	}
-	if err := flushEntityDeltas(batch.tutorialRemovals, batch.tutorialUpserts, removeTutorial, func(id string) error {
-		ts, err := w.st.GetTutorialSummary(ctx, id)
-		if errors.Is(err, store.ErrNotFound) {
-			return removeTutorial(id)
-		}
-		if err != nil {
-			return toGRPCError(err)
-		}
-		var tutURL string
-		if tut := w.srv.Tutorials(); tut != nil {
-			tutURL = tut.TutorialURL(ts.ID)
-		}
-		return w.sendDelta(&pb.WorkspaceDelta{
-			Seq: batch.seq,
-			Change: &pb.WorkspaceDelta_TutorialUpserted{
-				TutorialUpserted: tutorialSummaryToProto(tutURL, &ts),
-			},
-		})
-	}); err != nil {
-		return err
-	}
-
-	if batch.jobsDirty {
-		nextJobs, err := w.buildJobsSnapshot(ctx)
-		if err != nil {
-			return toGRPCError(err)
-		}
-		if !workspaceJobsEqual(w.lastJobs, nextJobs) {
-			w.lastJobs = nextJobs
-			if err := w.sendDelta(&pb.WorkspaceDelta{
-				Seq: batch.seq,
-				Change: &pb.WorkspaceDelta_JobsUpdated{
-					JobsUpdated: nextJobs,
-				},
-			}); err != nil {
-				return err
-			}
-		}
 	}
 
 	if batch.projectsDirty {

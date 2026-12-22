@@ -72,9 +72,7 @@ type Client struct {
 	baseURL   string
 	timeoutNS atomic.Int64
 
-	kb      pb.KnowledgeServiceClient
 	reviews pb.ReviewServiceClient
-	tuts    pb.TutorialServiceClient
 }
 
 // ValidateGRPCURL validates a CLI or worker gRPC target URL.
@@ -249,9 +247,7 @@ func New(target, token string, opts ...Option) (*Client, error) {
 	c := &Client{
 		conn:    conn,
 		baseURL: baseURL,
-		kb:      pb.NewKnowledgeServiceClient(conn),
 		reviews: pb.NewReviewServiceClient(conn),
-		tuts:    pb.NewTutorialServiceClient(conn),
 	}
 	c.timeoutNS.Store(int64(defaultUnaryTimeout))
 	return c, nil

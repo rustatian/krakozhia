@@ -1,16 +1,11 @@
-use std::cell::Cell;
-use std::rc::Rc;
-
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
+    Anchor, AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::{AlertDialog, DialogClose, DialogFooter};
-use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -27,7 +22,6 @@ use crate::ui::kit::{
     SelectMenuOption, SelectMenuSpec, action_button, empty_state, markdown_view, neutral_badge,
     segmented_control, select_menu, surface_card, tone_badge,
 };
-use crate::ui::push_toast;
 
 use super::badges::{
     approve_disabled_reason, audit_run_status_style, audit_status_style, open_comment_count,
@@ -331,24 +325,6 @@ impl ReviewDetailView {
                     .gap(px(6.))
                     .when_some(revision_picker, |el, btn| el.child(btn))
                     .when_some(compare_picker, |el, btn| el.child(btn))
-                    .child(action_button(
-                        ActionButtonSpec {
-                            id: "review-learn-pr".into(),
-                            label: Some("Learn PR".into()),
-                            icon: Some(IconName::BookOpen),
-                            variant: ActionVariant::Secondary,
-                            size: ActionSize::Standard,
-                            disabled: self.busy,
-                            tooltip: None,
-                            palette,
-                        },
-                        {
-                            let view = view.clone();
-                            move |window, cx| {
-                                view.update(cx, |this, cx| this.open_learn_pr_modal(window, cx));
-                            }
-                        },
-                    ))
                     .when(is_approved_or_archived, |el| {
                         let view = view.clone();
                         el.child(action_button(
@@ -928,106 +904,6 @@ impl ReviewDetailView {
                     true
                 })
         });
-    }
-
-    pub fn open_learn_pr_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let weak = cx.entity().downgrade();
-        let initial_draft = self.learn_pr_draft.clone();
-        let focus_input = cx.new(|cx| {
-            let mut state = TextareaState::new(window, cx)
-                .placeholder("Optional focus prompt (e.g., trace auth middleware or locking)...")
-                .auto_grow(3, 6);
-            if !initial_draft.is_empty() {
-                state.set_value(initial_draft, window, cx);
-            }
-            state
-        });
-        let did_focus = Rc::new(Cell::new(false));
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if !did_focus.get() {
-                did_focus.set(true);
-                focus_input.update(cx, |s, cx| s.focus(window, cx));
-            }
-            let input_for_submit = focus_input.clone();
-            let weak_for_submit = weak.clone();
-            let palette = ThemePalette::for_mode(cx.theme().mode);
-            dialog
-                .title("Generate Learn the PR Tutorial")
-                .width(px(520.))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .text_size(px(Metrics::TYPE_DESC))
-                                .text_color(palette.fg_muted)
-                                .child(
-                                    "Provide an optional focus prompt to guide the walkthrough generation.",
-                                ),
-                        )
-                        .child(Textarea::new(&focus_input)),
-                )
-                .footer(
-                    DialogFooter::new()
-                        .child(DialogClose::new().trigger(|b| b.label("Cancel")))
-                        .child(action_button(
-                            ActionButtonSpec {
-                                id: "learn-pr-generate".into(),
-                                label: Some("Generate".into()),
-                                icon: None,
-                                variant: ActionVariant::Primary,
-                                size: ActionSize::Standard,
-                                disabled: false,
-                                tooltip: None,
-                                palette,
-                            },
-                            move |window, cx| {
-                                let focus_prompt =
-                                    input_for_submit.read(cx).value().to_string();
-                                window.close_dialog(cx);
-                                let _ = weak_for_submit.update(cx, |this, cx| {
-                                    this.submit_learn_pr(focus_prompt, window, cx);
-                                });
-                            },
-                        )),
-                )
-        });
-    }
-
-    pub fn submit_learn_pr(
-        &mut self,
-        focus_prompt: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.busy {
-            return;
-        }
-        self.learn_pr_draft = focus_prompt.clone();
-        let review_id = self.review_id.clone();
-        let call = cx
-            .global::<GrpcClient>()
-            .request_tutorial_from_review(review_id, focus_prompt);
-        self.run_action(
-            call,
-            "Learn PR failed",
-            window,
-            cx,
-            |this, created, window, cx| {
-                this.learn_pr_draft.clear();
-                push_toast(
-                    window,
-                    gpui_component::notification::NotificationType::Success,
-                    format!("Created tutorial {}", created.title),
-                    cx,
-                );
-                cx.emit(ReviewDetailEvent::Navigate(AppRoute::TutorialDetail {
-                    id: created.id,
-                }));
-            },
-        );
     }
 
     pub fn open_prompts_modal(

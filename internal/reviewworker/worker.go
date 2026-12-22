@@ -484,7 +484,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	if strings.TrimSpace(in.Lens) != "" && normalizeAgentKind(reviewer, bin) != store.ReviewerCodex {
 		prompt = buildSpecialistAuditPrompt(in, &detail, ws)
 	} else {
-		prompt = buildReviewerAuditPrompt(reviewer, &detail, string(in.Mode), in.BaseRevision, ws)
+		prompt = buildReviewerAuditPrompt(&detail, string(in.Mode), in.BaseRevision, ws)
 	}
 	hb.Update(ctx, resumeSession, "Running "+nodeKey)
 	{
@@ -911,7 +911,6 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	}
 	outFile := filepath.Join(ws.jobDir, "followup_output.json")
 
-	nonCodex := normalizeAgentKind(reviewer, bin) != store.ReviewerCodex
 	codexProfile := ""
 	if resumeSession == "" {
 		var profErr error
@@ -946,7 +945,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		return promptErr
 	}
 
-	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws, resumeSession == "" && nonCodex)
+	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws)
 	if promptErr := recordFollowup(prompt); promptErr != nil {
 		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
 	}
@@ -981,7 +980,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		if profErr != nil {
 			return reviewwf.FollowupTaskResult{}, classifyCodexProfileError(profErr)
 		}
-		freshPrompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws, nonCodex)
+		freshPrompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws)
 		if promptErr := recordFollowup(freshPrompt); promptErr != nil {
 			return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
 		}
@@ -1463,10 +1462,8 @@ type auditWorkspace struct {
 	skillDirs               []string
 	hostSkillsPath          string
 	hostSkillCount          int
-	globalInstructions      string
-	designDocID             string
+	hasDesignDoc            bool
 	bundleCount             int
-	learningCount           int
 	hasPriorTriage          bool
 	injectedContext         []store.InjectedContextItem
 }
@@ -1620,18 +1617,7 @@ func materializeReviewAuditNodeWorkspace(
 	if repoMapDir == "" {
 		repoOverlayPin = materializeGitHubRepoOverlay(ctx, repoFetchCfg, baseRoot, sharedReviewDir, refDir, &detail.ReviewDetail)
 	}
-	globalInstructions := ""
-	if bundle.GlobalInstructions != nil {
-		globalInstructions = strings.TrimSpace(bundle.GlobalInstructions.ContentMD)
-	}
-	designDocID := ""
-	designDocMD := ""
-	if bundle.DesignDoc != nil {
-		designDocMD = strings.TrimSpace(bundle.DesignDoc.ContentMD)
-		if designDocMD != "" {
-			designDocID = strings.TrimSpace(bundle.DesignDoc.ID)
-		}
-	}
+	designDocMD := strings.TrimSpace(detail.Review.DesignDocMD)
 	dbSkillDirs := make([]string, len(dbSkillPins))
 	for i := range dbSkillPins {
 		dbSkillDirs[i] = dbSkillPins[i].Dir
@@ -1641,7 +1627,7 @@ func materializeReviewAuditNodeWorkspace(
 	bundles, skippedFiles := reviewwf.BuildReviewFileBundles(detail.Files)
 	bundlesMD := strings.TrimSpace(reviewwf.RenderReviewBundlesMD(bundles, skippedFiles))
 
-	injected := make([]store.InjectedContextItem, 0, 7)
+	injected := make([]store.InjectedContextItem, 0, 5)
 	if bundlesMD != "" {
 		reviewableFiles := 0
 		for i := range bundles {
@@ -1654,36 +1640,12 @@ func materializeReviewAuditNodeWorkspace(
 			ContentMD:   bundlesMD,
 		})
 	}
-	if globalInstructions != "" {
-		desc := "Global AGENTS.md instructions"
-		if bundle.GlobalInstructions != nil && bundle.GlobalInstructions.Revision > 0 {
-			desc = fmt.Sprintf("Global AGENTS.md (revision r%d)", bundle.GlobalInstructions.Revision)
-		}
-		injected = append(injected, store.InjectedContextItem{
-			Name:        "AGENTS.md",
-			Kind:        "instructions",
-			Description: desc,
-			ContentMD:   globalInstructions,
-		})
-	}
 	if designDocMD != "" {
-		desc := fmt.Sprintf("Linked design document %s", designDocID)
-		if bundle.DesignDoc.Revision > 0 {
-			desc = fmt.Sprintf("Linked design document %s (revision r%d)", designDocID, bundle.DesignDoc.Revision)
-		}
 		injected = append(injected, store.InjectedContextItem{
 			Name:        "DESIGN_DOC.md",
 			Kind:        "design_doc",
-			Description: desc,
+			Description: "Inline design document",
 			ContentMD:   designDocMD,
-		})
-	}
-	if learningsMD := strings.TrimSpace(workerskills.RenderActiveLearningsMD(detail.Review.Project, bundle.Learnings, workerskills.DefaultReviewLearningsIntro)); learningsMD != "" {
-		injected = append(injected, store.InjectedContextItem{
-			Name:        "LEARNINGS.md",
-			Kind:        "learnings",
-			Description: fmt.Sprintf("%d active krakozhia learning rule(s)", len(bundle.Learnings)),
-			ContentMD:   learningsMD,
 		})
 	}
 	if priorMD := strings.TrimSpace(renderPriorTriageMD(bundle.PriorAudit)); priorMD != "" {
@@ -1716,10 +1678,8 @@ func materializeReviewAuditNodeWorkspace(
 		skillDirs:               skillDirs,
 		hostSkillsPath:          filepath.Join(reviewerWorkDir, "HOST_SKILLS.md"),
 		hostSkillCount:          len(hostSkills) + 1,
-		globalInstructions:      globalInstructions,
-		designDocID:             designDocID,
+		hasDesignDoc:            designDocMD != "",
 		bundleCount:             len(bundles),
-		learningCount:           len(bundle.Learnings),
 		hasPriorTriage:          bundle.PriorAudit != nil,
 		injectedContext:         injected,
 	}
@@ -1738,20 +1698,20 @@ func materializeReviewAuditNodeWorkspace(
 		}
 	}
 	if needSnapshot {
-		writeErr = gitdiff.WriteReviewSnapshotDir(reviewSnapshotDir, &detail.ReviewDetail, 0o400, false)
+		writeErr = gitdiff.WriteReviewSnapshotDir(reviewSnapshotDir, &detail.ReviewDetail, 0o400)
 		if writeErr == nil && bundle.BaseDetail != nil {
-			_ = gitdiff.WriteReviewSnapshotDir(filepath.Join(refDir, "base_revision"), &bundle.BaseDetail.ReviewDetail, 0o400, false)
+			_ = gitdiff.WriteReviewSnapshotDir(filepath.Join(refDir, "base_revision"), &bundle.BaseDetail.ReviewDetail, 0o400)
 		}
 		if writeErr == nil && markerPath != "" {
 			writeErr = writeSnapshotMarker(markerPath)
 		}
 	}
-	// Always refresh per-node skill symlinks and mutable KB guidance so disk matches recorded prompt history.
+	// Always refresh per-node skill symlinks and mutable review guidance so disk matches recorded prompt history.
 	if writeErr == nil {
-		catalogMD, writeErr = workerskills.MaterializeInstructionsAndSkills(reviewerWorkDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
+		catalogMD, writeErr = workerskills.MaterializeInstructionsAndSkills(reviewerWorkDir, reviewSnapshotDir, skillDirs, hostSkills)
 	}
 	if writeErr == nil {
-		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, designDocMD, bundlesMD, bundle.Learnings, bundle.PriorAudit)
+		writeErr = materializeAuditKBContext(reviewSnapshotDir, designDocMD, bundlesMD, bundle.PriorAudit)
 	}
 	reviewWorkspaceMu.Unlock()
 	if writeErr != nil {

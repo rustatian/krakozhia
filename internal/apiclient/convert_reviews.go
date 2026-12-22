@@ -177,7 +177,7 @@ func reviewFromProto(r *pb.Review) store.Review {
 		Branch:          r.GetBranch(),
 		BaseRef:         r.GetBaseRef(),
 		BaseSHA:         r.GetBaseSha(),
-		DesignDocID:     r.GetDesignDocId(),
+		DesignDocMD:     r.GetDesignDocMd(),
 		Status:          reviewStatusFromProto(r.GetStatus()),
 		CurrentRevision: int(r.GetCurrentRevision()),
 		CreatedAt:       fromTimestamp(r.GetCreatedAt()),
@@ -282,30 +282,6 @@ func reviewFilesFromProto(in []*pb.ReviewFile) []store.ReviewFile {
 	return out
 }
 
-func reviewWhyNotesFromProto(in []*pb.ReviewWhyNote) []store.ReviewWhyNote {
-	out := make([]store.ReviewWhyNote, 0, len(in))
-	for _, n := range in {
-		if n == nil {
-			continue
-		}
-		out = append(out, store.ReviewWhyNote{
-			ID:         n.GetId(),
-			ReviewID:   n.GetReviewId(),
-			Revision:   int(n.GetRevision()),
-			FilePath:   n.GetFilePath(),
-			Side:       commentSideFromProto(n.GetSide()),
-			StartLine:  int(n.GetStartLine()),
-			EndLine:    int(n.GetEndLine()),
-			OrderIndex: int(n.GetOrderIndex()),
-			Category:   n.GetCategory(),
-			BodyMD:     n.GetBodyMd(),
-			References: codeReferencesFromProto(n.GetReferences()),
-			CreatedAt:  fromTimestamp(n.GetCreatedAt()),
-		})
-	}
-	return out
-}
-
 func reviewCommentFromProto(c *pb.ReviewComment) *store.ReviewComment {
 	if c == nil {
 		return nil
@@ -346,9 +322,8 @@ func reviewCommentThreadsFromProto(in []*pb.ReviewCommentThread) []store.ReviewC
 			}
 		}
 		out = append(out, store.ReviewCommentThread{
-			Root:           root,
-			Replies:        replies,
-			NearbyWhyNotes: reviewWhyNotesFromProto(th.GetNearbyWhyNotes()),
+			Root:    root,
+			Replies: replies,
 		})
 	}
 	return out
@@ -365,7 +340,6 @@ func reviewDetailResponseFromProto(urlResolver func(string) string, resp *pb.Get
 		Revisions:        reviewRevisionInfosFromProto(resp.GetRevisions()),
 		Revision:         reviewRevisionFromProto(resp.GetRevision()),
 		Files:            reviewFilesFromProto(resp.GetFiles()),
-		WhyNotes:         reviewWhyNotesFromProto(resp.GetWhyNotes()),
 		Comments:         reviewCommentThreadsFromProto(resp.GetComments()),
 		LatestAudit:      reviewAuditDetailFromProto(resp.GetLatestAudit()),
 	}

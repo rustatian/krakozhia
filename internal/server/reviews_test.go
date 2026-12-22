@@ -78,7 +78,6 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:     s,
-		Inference: &fakeInference{},
 		Token:     "secret-token-123",
 		PublicURL: "https://kb.example.com",
 		Version:   "test",
@@ -115,7 +114,7 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 		t.Fatalf("unexpected create response: %+v", created)
 	}
 
-	// 2. Connect MCP client and attach WHY notes via save_review_notes.
+	// 2. Connect MCP client and attach notes via save_review_notes.
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0"}, nil)
 	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: ts.URL + "/mcp",
@@ -160,25 +159,6 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 				},
 				Edges: []store.ReviewDiagramEdge{{From: "ping", To: "ok", Style: "solid"}},
 			},
-			WhyNotes: []store.ReviewWhyNoteInput{
-				{
-					FilePath:  "api.go",
-					Side:      store.SideAfter,
-					StartLine: 3,
-					EndLine:   3,
-					Category:  "api",
-					BodyMD:    "Expose Ping helper matching EngineSettings.",
-					References: []store.ReviewCodeReference{
-						{
-							FilePath:  "config/engine.go",
-							Symbol:    "EngineSettings",
-							StartLine: 10,
-							EndLine:   12,
-							Snippet:   "type EngineSettings struct {\n\tTimeoutSeconds int\n}",
-						},
-					},
-				},
-			},
 		},
 	})
 	if err != nil || notesRes.IsError {
@@ -189,7 +169,7 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 	if err := json.Unmarshal(rawNotes, &notesOut); err != nil {
 		t.Fatalf("decode save_review_notes output: %v", err)
 	}
-	if notesOut.ReviewID != created.ReviewID || notesOut.URL != wantURL || notesOut.Coverage.CoveredHunks != 1 || notesOut.Coverage.TotalHunks != 1 {
+	if notesOut.ReviewID != created.ReviewID || notesOut.URL != wantURL || notesOut.Revision != 1 || notesOut.Status != store.ReviewStatusOpen {
 		t.Fatalf("unexpected save_review_notes output: %+v", notesOut)
 	}
 
@@ -289,7 +269,7 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 	if err := json.Unmarshal(rawGet, &getOut); err != nil {
 		t.Fatalf("decode MCP get_review: %v", err)
 	}
-	if getOut.URL != wantURL || len(getOut.Files) != 1 || len(getOut.Files[0].Hunks) != 1 || len(getOut.WhyNotes) != 1 || len(getOut.WhyNotes[0].References) != 1 || getOut.WhyNotes[0].References[0].Symbol != "EngineSettings" {
+	if getOut.URL != wantURL || len(getOut.Files) != 1 || len(getOut.Files[0].Hunks) != 1 {
 		t.Fatalf("unexpected MCP get_review output: %+v", getOut)
 	}
 	if getOut.Revision.Diagram == nil || len(getOut.Revision.Diagram.Nodes) != 2 || len(getOut.Revision.Diagram.Nodes[0].References) != 1 || getOut.Revision.Diagram.Nodes[0].References[0].Symbol != "EngineSettings" {
@@ -301,9 +281,6 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 		t.Fatalf("GetDetail failed: %v", err)
 	}
 	reviewDetail := detailPayload.Detail
-	if len(reviewDetail.WhyNotes) != 1 || len(reviewDetail.WhyNotes[0].References) != 1 || reviewDetail.WhyNotes[0].References[0].FilePath != "config/engine.go" {
-		t.Fatalf("expected persisted WHY reference in review detail, got %+v", reviewDetail.WhyNotes)
-	}
 	if reviewDetail.Revision.Diagram == nil || len(reviewDetail.Revision.Diagram.Groups) != 1 || len(reviewDetail.Revision.Diagram.Nodes) != 2 {
 		t.Fatalf("expected structured diagram in review detail, got %+v", reviewDetail.Revision.Diagram)
 	}
@@ -312,10 +289,9 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 func TestReviewURLDefaultDeepLink(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
-		Store:     s,
-		Inference: &fakeInference{},
-		Token:     "secret-token-123",
-		Version:   "test",
+		Store:   s,
+		Token:   "secret-token-123",
+		Version: "test",
 	})
 	ctx := t.Context()
 
@@ -365,7 +341,6 @@ func TestReviewURLDefaultDeepLink(t *testing.T) {
 
 	explicitSrv := server.New(server.Config{
 		Store:     s,
-		Inference: &fakeInference{},
 		Token:     "secret-token-123",
 		PublicURL: "krakozhia://",
 		Version:   "test",
@@ -380,7 +355,6 @@ func TestServerReviewsLiveWatch(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:     s,
-		Inference: &fakeInference{},
 		Token:     "secret-token-123",
 		PublicURL: "https://kb.example.com",
 		Version:   "test",
@@ -434,7 +408,6 @@ func TestServerReviewsLiveWatch(t *testing.T) {
 		SummaryMD:    "Summary",
 		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
 		ReadingOrder: []string{"main.go"},
-		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 3, BodyMD: "entry"}},
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes: %v", err)
 	}
@@ -620,7 +593,6 @@ func TestServerReviewsLiveWatch(t *testing.T) {
 			StepSummaryMD: "Rev 2 step summary.",
 			Tests:         []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
 			ReadingOrder:  []string{"main.go"},
-			WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 3, BodyMD: "entry v2"}},
 		},
 	})
 	if err != nil || notesRev2Res.IsError {
@@ -775,7 +747,6 @@ func TestServerReviewViewedPersistenceAndStepSummary(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:     s,
-		Inference: &fakeInference{},
 		Token:     "secret-token-123",
 		PublicURL: "https://kb.example.com",
 		Version:   "test",
@@ -839,10 +810,6 @@ func TestServerReviewViewedPersistenceAndStepSummary(t *testing.T) {
 			SummaryMD:    "Initial PR summary for Base -> Rev 1.",
 			Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
 			ReadingOrder: []string{"keep.go", "edit.go"},
-			WhyNotes: []store.ReviewWhyNoteInput{
-				{FilePath: "keep.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Keep value."},
-				{FilePath: "edit.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Edit value."},
-			},
 		},
 	})
 	if err != nil || rev1Notes.IsError {
@@ -888,7 +855,6 @@ func TestServerReviewViewedPersistenceAndStepSummary(t *testing.T) {
 			SummaryMD:    "Updated summary.",
 			Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
 			ReadingOrder: []string{"keep.go", "edit.go"},
-			WhyNotes:     []store.ReviewWhyNoteInput{},
 		},
 	})
 	if err == nil && (missingStepRes == nil || !missingStepRes.IsError) {
@@ -905,10 +871,6 @@ func TestServerReviewViewedPersistenceAndStepSummary(t *testing.T) {
 			StepSummaryMD: "Updated `edit` value from 1 to 2.",
 			Tests:         []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
 			ReadingOrder:  []string{"edit.go", "keep.go"},
-			WhyNotes: []store.ReviewWhyNoteInput{
-				{FilePath: "keep.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Keep value."},
-				{FilePath: "edit.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Edit value to 2."},
-			},
 		},
 	})
 	if err != nil || okStepRes.IsError {
@@ -964,7 +926,6 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:     s,
-		Inference: &fakeInference{},
 		Token:     "secret-token-123",
 		PublicURL: "https://kb.example.com",
 		Version:   "test",
@@ -994,7 +955,6 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 		Revision:     1,
 		SummaryMD:    "Initial summary.",
 		ReadingOrder: []string{"main.go"},
-		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Package declaration."}},
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes rev1: %v", err)
 	}
@@ -1090,7 +1050,6 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 		SummaryMD:     "Rev 2 summary.",
 		StepSummaryMD: "Promote rev 2 to ready.",
 		ReadingOrder:  []string{"main.go"},
-		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Rev 2."}},
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes rev2: %v", err)
 	}
@@ -1113,7 +1072,6 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 		SummaryMD:     "Rev 3 summary.",
 		StepSummaryMD: "Promote rev 3 to ready.",
 		ReadingOrder:  []string{"main.go"},
-		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Rev 3."}},
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes rev3: %v", err)
 	}
@@ -1144,7 +1102,6 @@ func TestServerReviewApproveRequiresCurrentReadyRevision(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:     s,
-		Inference: &fakeInference{},
 		Token:     "secret-token-123",
 		PublicURL: "https://kb.example.com",
 		Version:   "test",
@@ -1178,7 +1135,6 @@ func TestServerReviewApproveRequiresCurrentReadyRevision(t *testing.T) {
 		Revision:     1,
 		SummaryMD:    "Rev 1 summary.",
 		ReadingOrder: []string{"main.go"},
-		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v1"}},
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes rev1: %v", err)
 	}
@@ -1228,7 +1184,6 @@ func TestServerReviewApproveRequiresCurrentReadyRevision(t *testing.T) {
 		SummaryMD:     "Rev 2 summary.",
 		StepSummaryMD: "Promote rev 2 to ready.",
 		ReadingOrder:  []string{"main.go"},
-		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v2"}},
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes rev2: %v", err)
 	}

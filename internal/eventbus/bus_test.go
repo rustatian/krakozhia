@@ -15,9 +15,6 @@ func TestBusNilSafety(t *testing.T) {
 	if seq := bus.Seq(); seq != 0 {
 		t.Fatalf("nil bus Seq = %d, want 0", seq)
 	}
-	if ch := bus.JobWake(); ch != nil {
-		t.Fatalf("nil bus JobWake = %v, want nil", ch)
-	}
 	if items := bus.RecentActivity(10); len(items) != 0 {
 		t.Fatalf("nil bus RecentActivity len = %d, want 0", len(items))
 	}
@@ -39,21 +36,20 @@ func TestBusPublishOrderAndActivityHistory(t *testing.T) {
 
 	baseTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	seed := make([]Activity, 0, MaxRecentActivity+8)
-	// Pass newest-first plus tied timestamps (unlike chronological order) to verify SeedActivity comparator.
 	for i := MaxRecentActivity + 5; i >= 0; i-- {
 		seed = append(seed, Activity{
-			Topic:      TopicDocument,
-			Action:     "saved",
+			Topic:      TopicAudit,
+			Action:     "updated",
 			Project:    "krakozhia",
-			TargetID:   fmt.Sprintf("krakozhia/doc-%03d", i),
-			Title:      fmt.Sprintf("Doc %03d", i),
+			TargetID:   fmt.Sprintf("rev_%03d", i),
+			Title:      fmt.Sprintf("Audit %03d", i),
 			OccurredAt: baseTime.Add(time.Duration(i) * time.Second),
 		})
 	}
 	tiedAt := baseTime.Add(time.Duration(MaxRecentActivity+5) * time.Second)
 	seed = append(seed,
-		Activity{Topic: TopicNote, Action: "saved", Project: "krakozhia", TargetID: "krakozhia/tie-b", Title: "Tie B", OccurredAt: tiedAt},
-		Activity{Topic: TopicReview, Action: "open", Project: "krakozhia", TargetID: "krakozhia/tie-a", Title: "Tie A", OccurredAt: tiedAt},
+		Activity{Topic: TopicAudit, Action: "updated", Project: "krakozhia", TargetID: "rev_tie-b", Title: "Tie B", OccurredAt: tiedAt},
+		Activity{Topic: TopicReview, Action: "open", Project: "krakozhia", TargetID: "rev_tie-a", Title: "Tie A", OccurredAt: tiedAt},
 	)
 	bus.SeedActivity(seed)
 
@@ -61,8 +57,8 @@ func TestBusPublishOrderAndActivityHistory(t *testing.T) {
 	if len(seededRecent) != MaxRecentActivity {
 		t.Fatalf("seeded RecentActivity len = %d, want %d", len(seededRecent), MaxRecentActivity)
 	}
-	if seededRecent[0].Topic != TopicReview || seededRecent[0].TargetID != "krakozhia/tie-a" {
-		t.Fatalf("newest seeded item = %+v, want review tie-a", seededRecent[0])
+	if seededRecent[0].Topic != TopicReview || seededRecent[0].TargetID != "rev_tie-a" {
+		t.Fatalf("newest seeded item = %+v, want review rev_tie-a", seededRecent[0])
 	}
 
 	sub1 := bus.Subscribe()
@@ -124,7 +120,7 @@ func TestBusPublishOrderAndActivityHistory(t *testing.T) {
 	}
 }
 
-func TestBusOverflowResetsAndJobWakeCoalesces(t *testing.T) {
+func TestBusOverflowResets(t *testing.T) {
 	bus := New()
 	defer bus.Close()
 
@@ -136,11 +132,9 @@ func TestBusOverflowResetsAndJobWakeCoalesces(t *testing.T) {
 	total := subChannelSize + 10
 	for i := range total {
 		bus.Publish(Event{
-			Topic:       TopicDocument,
-			Action:      "saved",
-			TargetID:    fmt.Sprintf("doc-%d", i),
-			AffectsJobs: true,
-			WakeJobs:    true,
+			Topic:    TopicReview,
+			Action:   "updated",
+			TargetID: fmt.Sprintf("rev-%d", i),
 		})
 		select {
 		case <-fast.Events():
@@ -172,17 +166,6 @@ drainLoop:
 	if drained != subChannelSize {
 		t.Fatalf("drained = %d, want %d", drained, subChannelSize)
 	}
-
-	select {
-	case <-bus.JobWake():
-	default:
-		t.Fatal("expected JobWake signal when WakeJobs=true")
-	}
-	select {
-	case <-bus.JobWake():
-		t.Fatal("expected JobWake signals to coalesce into one pending wakeup")
-	default:
-	}
 }
 
 func TestBusCloseAndConcurrentPublishRace(t *testing.T) {
@@ -197,11 +180,10 @@ func TestBusCloseAndConcurrentPublishRace(t *testing.T) {
 				return
 			}
 			if bus.Publish(Event{
-				Topic:    TopicLearning,
+				Topic:    TopicAudit,
 				Action:   "updated",
-				TargetID: "learn-1",
-				WakeJobs: true,
-				Activity: &Activity{Title: "Learning updated"},
+				TargetID: "rev-1",
+				Activity: &Activity{Title: "Audit updated"},
 			}) == 0 {
 				return
 			}
@@ -241,7 +223,7 @@ closeLoop:
 	if _, ok := <-closedSub.Events(); ok {
 		t.Fatal("Subscribe after Close should return already-closed channel")
 	}
-	if seq := bus.Publish(Event{Topic: TopicNote, TargetID: "after-close"}); seq != 0 {
+	if seq := bus.Publish(Event{Topic: TopicReview, TargetID: "after-close"}); seq != 0 {
 		t.Fatalf("Publish after Close = %d, want 0", seq)
 	}
 }

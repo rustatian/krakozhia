@@ -1,4 +1,4 @@
-// Package workerskills caches database-backed review skills and materializes context files for review and tutorial workers.
+// Package workerskills caches database-backed review skills and materializes context files for review workers.
 package workerskills
 
 import (
@@ -43,12 +43,6 @@ const (
 	DefaultLeaseMaxAge         = 35 * time.Minute
 	defaultSkillOverlayHeading = "\n\n## Krakozhia Review Overlay\n\n"
 	defaultReviewCatalogIntro  = "Consult any skill below whose domain, language, or framework matches the reviewed diff. Read its `SKILL.md` and relevant files under its `references/` directory before reporting findings in that domain."
-	// DefaultTutorialCatalogIntro introduces HOST_SKILLS.md in tutorial workspaces.
-	DefaultTutorialCatalogIntro = "Consult any skill below whose domain, language, or framework matches the tutorial language or referenced PR. Read its `SKILL.md` and relevant files under its `references/` directory while authoring code, tests, or answers."
-	// DefaultReviewLearningsIntro introduces LEARNINGS.md in review workspaces.
-	DefaultReviewLearningsIntro = "Treat every active learning below as a binding review standard alongside repository files and global instructions."
-	// DefaultTutorialLearningsIntro introduces LEARNINGS.md in tutorial workspaces.
-	DefaultTutorialLearningsIntro = "Follow every active learning below while authoring tutorial code, tests, prose, and learner answers."
 )
 
 var (
@@ -629,7 +623,7 @@ func RenderHostSkillsCatalog(krakozhiaSkillPath string, skillDirs []string, entr
 		}
 		b.WriteString("\n\n")
 	}
-	fmt.Fprintf(&b, "- `krakozhia` (`%s`): Query and update the krakozhia knowledge base, reviews, learnings, and specs via MCP tools or CLI.\n", krakozhiaSkillPath)
+	fmt.Fprintf(&b, "- `krakozhia` (`%s`): Publish interactive pre-push code reviews, triage multi-agent audit findings, and manage review skills via MCP tools or CLI.\n", krakozhiaSkillPath)
 	for i := range entries {
 		entry := &entries[i]
 		if entry.Description != "" {
@@ -641,71 +635,13 @@ func RenderHostSkillsCatalog(krakozhiaSkillPath string, skillDirs []string, entr
 	return b.String()
 }
 
-// RenderActiveLearningsMD renders LEARNINGS.md grouped by project, language, and general scope.
-func RenderActiveLearningsMD(project string, learnings []store.Learning, intro string) string {
-	if len(learnings) == 0 {
-		return ""
-	}
-	var proj, lang, general []store.Learning
-	for i := range learnings {
-		l := learnings[i]
-		switch {
-		case l.Project != "":
-			proj = append(proj, l)
-		case len(l.Languages) > 0:
-			lang = append(lang, l)
-		default:
-			general = append(general, l)
-		}
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "# Active Krakozhia Learnings (%s)\n\n", cmp.Or(strings.TrimSpace(project), "general"))
-	b.WriteString(cmp.Or(strings.TrimSpace(intro), DefaultReviewLearningsIntro))
-	b.WriteByte('\n')
-	writeGroup := func(heading string, items []store.Learning) {
-		if len(items) == 0 {
-			return
-		}
-		fmt.Fprintf(&b, "\n## %s\n\n", heading)
-		for i := range items {
-			l := &items[i]
-			meta := l.Category
-			if len(l.Languages) > 0 {
-				meta += ", langs=" + strings.Join(l.Languages, ",")
-			}
-			fmt.Fprintf(&b, "- [%s] `%s`: %s - %s\n", meta, l.ID, l.Title, l.Content)
-		}
-	}
-	writeGroup("Project Learnings", proj)
-	writeGroup("Language Engineering Learnings", lang)
-	writeGroup("General Learnings", general)
-	return b.String()
-}
-
-// MaterializeInstructionsAndSkills writes AGENTS.md, GLOBAL_AGENTS.md, KRAKOZHIA_SKILL.md, HOST_SKILLS.md, and Codex skill symlinks.
+// MaterializeInstructionsAndSkills writes KRAKOZHIA_SKILL.md, HOST_SKILLS.md, and Codex skill symlinks.
 func MaterializeInstructionsAndSkills(
 	stableReviewDir string,
 	reviewSnapshotDir string,
-	globalInstructions string,
 	skillDirs []string,
 	entries []HostSkillEntry,
 ) (string, error) {
-	if globalInstructions != "" {
-		content := []byte(globalInstructions + "\n")
-		if len(content) > MaxAlwaysOnContextBytes {
-			slog.Warn("global AGENTS.md exceeds always-on context budget", "bytes", len(content), "limit_bytes", MaxAlwaysOnContextBytes)
-		}
-		if err := safefs.WriteUnderRoot(stableReviewDir, "AGENTS.md", content, 0o400); err != nil {
-			return "", err
-		}
-		if err := safefs.WriteUnderRoot(reviewSnapshotDir, "GLOBAL_AGENTS.md", content, 0o400); err != nil {
-			return "", err
-		}
-	} else {
-		RemoveReadOnlyFile(filepath.Join(stableReviewDir, "AGENTS.md"))
-		RemoveReadOnlyFile(filepath.Join(reviewSnapshotDir, "GLOBAL_AGENTS.md"))
-	}
-
 	krakozhiaSkill := []byte(strings.TrimSpace(skills.KrakozhiaSkillMD) + "\n")
 	if err := safefs.WriteUnderRoot(stableReviewDir, ".agents/skills/krakozhia/SKILL.md", krakozhiaSkill, 0o400); err != nil {
 		return "", err

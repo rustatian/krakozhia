@@ -167,8 +167,8 @@ impl SettingsView {
         self.saved_grpc_url = settings.grpc_url.clone();
         self.active_theme = settings.theme;
         let success_msg = format!(
-            "Connected to Krakozhia {} (DB: {}, inference: {})",
-            meta.version, meta.database_status, meta.inference_status
+            "Connected to Krakozhia {} (DB: {})",
+            meta.version, meta.database_status
         );
         self.last_status = Some(Ok(success_msg.clone()));
         push_toast(window, NotificationType::Success, success_msg, cx);

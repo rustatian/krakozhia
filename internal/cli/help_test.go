@@ -3,7 +3,6 @@ package cli_test
 import (
 	"bytes"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -41,11 +40,8 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 				"help --all",
 				"KRAKOZHIA_CONFIG",
 				"KRAKOZHIA_API_TOKEN",
-				"search",
-				"learnings",
-				"resources",
 				"review",
-				"tutorial",
+				"skills",
 				"serve",
 			},
 		},
@@ -55,7 +51,8 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 			wantContains: []string{
 				"krakozhia",
 				"help --all",
-				"learnings",
+				"review",
+				"skills",
 				"serve",
 			},
 		},
@@ -65,7 +62,8 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 			wantContains: []string{
 				"krakozhia",
 				"help --all",
-				"learnings",
+				"review",
+				"skills",
 				"serve",
 			},
 		},
@@ -74,145 +72,9 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 			args: []string{"-h"},
 			wantContains: []string{
 				"krakozhia",
-				"learnings",
-			},
-		},
-		{
-			name: "learnings_group_help_flag",
-			args: []string{"learnings", "--help"},
-			wantContains: []string{
-				"list",
-				"save",
-				"approve",
-				"reject",
-				"project",
-				"languages",
-				"hook",
-				"delete",
-			},
-		},
-		{
-			name: "learnings_group_short_help",
-			args: []string{"learnings", "-h"},
-			wantContains: []string{
-				"list",
-				"save",
-				"hook",
-			},
-		},
-		{
-			name: "learnings_group_bare",
-			args: []string{"learnings"},
-			wantContains: []string{
-				"list",
-				"save",
-				"approve",
-				"reject",
-				"delete",
-			},
-		},
-		{
-			name: "help_learnings",
-			args: []string{"help", "learnings"},
-			wantContains: []string{
-				"list",
-				"save",
-				"hook",
-			},
-		},
-		{
-			name: "learnings_save_help",
-			args: []string{"learnings", "save", "--help"},
-			wantContains: []string{
-				"--id",
-				"--category",
-				"--title",
-				"--content",
-				"--file",
-				"--project",
-				"--languages",
-				"--evidence",
-				"--status",
-				"--agent",
-			},
-		},
-		{
-			name: "learnings_list_help",
-			args: []string{"help", "learnings", "list"},
-			wantContains: []string{
-				"--project",
-				"--include-general",
-				"--languages",
-				"--include-agnostic",
-				"--category",
-				"--status",
-				"--limit",
-				"-k",
-			},
-		},
-		{
-			name: "learnings_hook_help",
-			args: []string{"learnings", "hook", "--help"},
-			wantContains: []string{
-				"--format",
-				"--dir",
-				"antigravity",
-				"claude",
-			},
-		},
-		{
-			name: "resources_group_help",
-			args: []string{"resources", "--help"},
-			wantContains: []string{
-				"list",
-				"get",
-				"save",
-				"delete",
-			},
-		},
-		{
-			name: "resources_save_help",
-			args: []string{"resources", "save", "--help"},
-			wantContains: []string{
-				"--id",
-				"--title",
-				"--url",
-				"--when",
-				"--topics",
-				"--notes",
-				"--notes-file",
-			},
-		},
-		{
-			name: "bench_group_help",
-			args: []string{"bench", "--help"},
-			wantContains: []string{
-				"record",
-				"query",
-				"compare",
-			},
-		},
-		{
-			name: "bench_record_help",
-			args: []string{"bench", "record", "--help"},
-			wantContains: []string{
-				"--project",
-				"--suite",
-				"--metric",
-				"--value",
-				"--unit",
-				"--baseline",
-				"--delta",
-				"--doc",
-			},
-		},
-		{
-			name: "instructions_group_help",
-			args: []string{"instructions", "--help"},
-			wantContains: []string{
-				"push",
-				"pull",
-				"get",
+				"review",
+				"skills",
+				"serve",
 			},
 		},
 		{
@@ -222,6 +84,8 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 				"push",
 				"list",
 				"watch",
+				"audit",
+				"worker",
 				"delete",
 			},
 		},
@@ -233,6 +97,7 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 				"--base",
 				"--range",
 				"--working-tree",
+				"--design-doc",
 				"--context",
 				"--json",
 			},
@@ -281,129 +146,6 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 			},
 		},
 		{
-			name: "tutorial_group_help",
-			args: []string{"tutorial", "--help"},
-			wantContains: []string{
-				"push",
-				"list",
-				"watch",
-				"delete",
-				"worker",
-			},
-		},
-		{
-			name: "tutorial_worker_help",
-			args: []string{"tutorial", "worker", "--help"},
-			wantContains: []string{
-				"--worker-id",
-				"--agent-cmd",
-				"--work-root",
-				"--heartbeat",
-				"--stale-after",
-				"--job-timeout",
-				"--after-comment",
-				"--once",
-				"--repo-map",
-			},
-		},
-		{
-			name: "project_group_help",
-			args: []string{"project", "--help"},
-			wantContains: []string{
-				"merge",
-				"aliases",
-				"alias",
-				"unalias",
-			},
-		},
-		{
-			name: "search_help",
-			args: []string{"search", "--help"},
-			wantContains: []string{
-				"--project",
-				"--kind",
-				"--type",
-				"--tag",
-				"--state",
-				"--limit",
-				"-k",
-				"--rerank",
-			},
-		},
-		{
-			name: "save_help",
-			args: []string{"save", "--help"},
-			wantContains: []string{
-				"--name",
-				"--type",
-				"--project",
-				"--title",
-				"--agent",
-				"--expected-revision",
-			},
-		},
-		{
-			name: "show_help",
-			args: []string{"show", "--help"},
-			wantContains: []string{
-				"--revision",
-				"--note",
-			},
-		},
-		{
-			name: "related_help",
-			args: []string{"related", "--help"},
-			wantContains: []string{
-				"--kind",
-				"--depth",
-				"--limit",
-				"-k",
-			},
-		},
-		{
-			name: "sync_chats_help",
-			args: []string{"sync-chats", "--help"},
-			wantContains: []string{
-				"--since",
-				"--all",
-				"--agent",
-				"--limit",
-				"--dry-run",
-				"--retry-failed",
-				"--id",
-			},
-		},
-		{
-			name: "eval_help",
-			args: []string{"eval", "--help"},
-			wantContains: []string{
-				"--rerank",
-				"--kind",
-				"--max-distance",
-				"--min-text-score",
-				"--min-rerank-score",
-				"--limit",
-				"-k",
-			},
-		},
-		{
-			name: "recall_help",
-			args: []string{"recall", "--help"},
-			wantContains: []string{
-				"UserPromptSubmit",
-				"stdin",
-			},
-		},
-		{
-			name: "admin_reembed_help",
-			args: []string{"admin", "reembed", "--help"},
-			wantContains: []string{
-				"--target",
-				"--after",
-				"--batch-size",
-			},
-		},
-		{
 			name: "serve_help",
 			args: []string{"serve", "--help"},
 			wantContains: []string{
@@ -412,7 +154,6 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 				"KRAKOZHIA_LISTEN",
 				"KRAKOZHIA_GRPC_INTERNAL_LISTEN",
 				"KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER",
-				"KRAKOZHIA_VERTEX_PROJECT",
 			},
 		},
 		{
@@ -469,32 +210,11 @@ func TestCLIHelpNeverCallsGRPC(t *testing.T) {
 		name string
 		args []string
 	}{
-		{name: "search_help", args: []string{"search", "--help"}},
-		{name: "learnings_approve_help", args: []string{"learnings", "approve", "--help"}},
-		{name: "learnings_reject_help", args: []string{"learnings", "reject", "--help"}},
-		{name: "learnings_delete_help", args: []string{"learnings", "delete", "--help"}},
-		{name: "learnings_delete_short_help", args: []string{"learnings", "delete", "-h"}},
-		{name: "learnings_project_help", args: []string{"learnings", "project", "--help"}},
-		{name: "learnings_languages_help", args: []string{"learnings", "languages", "--help"}},
-		{name: "resources_get_help", args: []string{"resources", "get", "--help"}},
-		{name: "resources_delete_help", args: []string{"resources", "delete", "--help"}},
 		{name: "skills_help", args: []string{"skills", "--help"}},
 		{name: "skills_show_help", args: []string{"skills", "show", "--help"}},
 		{name: "skills_delete_help", args: []string{"skills", "delete", "--help"}},
 		{name: "review_delete_help", args: []string{"review", "delete", "--help"}},
-		{name: "tutorial_delete_help", args: []string{"tutorial", "delete", "--help"}},
-		{name: "project_merge_help", args: []string{"project", "merge", "--help"}},
-		{name: "project_alias_help", args: []string{"project", "alias", "--help"}},
-		{name: "project_unalias_help", args: []string{"project", "unalias", "--help"}},
-		{name: "sync_help", args: []string{"sync", "--help"}},
-		{name: "sync_github_help", args: []string{"sync-github", "--help"}},
-		{name: "recall_help", args: []string{"recall", "--help"}},
-		{name: "learnings_hook_help", args: []string{"learnings", "hook", "--help"}},
-		{name: "tutorial_worker_help", args: []string{"tutorial", "worker", "--help"}},
 	}
-
-	trackPath := filepath.Join(t.TempDir(), "tracked-chats.txt")
-	t.Setenv("KRAKOZHIA_TRACK_CHATS", trackPath)
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -510,9 +230,6 @@ func TestCLIHelpNeverCallsGRPC(t *testing.T) {
 				t.Fatalf("cli.Run(%v) wrote stderr = %q, want empty", tc.args, stderr.String())
 			}
 		})
-	}
-	if _, err := os.Stat(trackPath); err == nil {
-		t.Fatalf("KRAKOZHIA_TRACK_CHATS file %s should not be created during help", trackPath)
 	}
 }
 
@@ -530,51 +247,16 @@ func TestCLIHelpAll(t *testing.T) {
 		}
 		out := stdout.String()
 		requiredSections := []string{
-			"krakozhia search",
-			"krakozhia show",
-			"krakozhia list",
-			"krakozhia related",
-			"krakozhia save",
-			"krakozhia instructions push",
-			"krakozhia instructions pull",
-			"krakozhia instructions get",
-			"krakozhia learnings list",
-			"krakozhia learnings save",
-			"krakozhia learnings approve",
-			"krakozhia learnings reject",
-			"krakozhia learnings project",
-			"krakozhia learnings languages",
-			"krakozhia learnings hook",
-			"krakozhia learnings delete",
-			"krakozhia resources list",
-			"krakozhia resources get",
-			"krakozhia resources save",
-			"krakozhia resources delete",
 			"COMMAND: krakozhia skills sync",
 			"COMMAND: krakozhia skills list",
 			"COMMAND: krakozhia skills show",
 			"COMMAND: krakozhia skills delete",
-			"krakozhia bench record",
-			"krakozhia bench query",
-			"krakozhia bench compare",
 			"krakozhia review push",
 			"krakozhia review list",
 			"krakozhia review watch",
+			"krakozhia review audit",
+			"krakozhia review worker",
 			"krakozhia review delete",
-			"krakozhia tutorial push",
-			"krakozhia tutorial list",
-			"krakozhia tutorial watch",
-			"krakozhia tutorial delete",
-			"krakozhia tutorial worker",
-			"krakozhia sync",
-			"krakozhia sync-chats",
-			"krakozhia sync-github",
-			"krakozhia project merge",
-			"krakozhia project aliases",
-			"krakozhia project alias",
-			"krakozhia project unalias",
-			"krakozhia recall",
-			"krakozhia eval",
 			"krakozhia serve",
 		}
 		for _, want := range requiredSections {
@@ -584,19 +266,19 @@ func TestCLIHelpAll(t *testing.T) {
 		}
 	})
 
-	t.Run("subtree_learnings", func(t *testing.T) {
+	t.Run("subtree_review", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
-		if err := cli.Run([]string{"help", "--all", "learnings"}, nil, &stdout, &stderr); err != nil {
-			t.Fatalf("help --all learnings error = %v", err)
+		if err := cli.Run([]string{"help", "--all", "review"}, nil, &stdout, &stderr); err != nil {
+			t.Fatalf("help --all review error = %v", err)
 		}
 		out := stdout.String()
-		for _, want := range []string{"krakozhia learnings list", "krakozhia learnings save", "krakozhia learnings hook", "krakozhia learnings delete"} {
+		for _, want := range []string{"krakozhia review push", "krakozhia review list", "krakozhia review watch", "krakozhia review delete"} {
 			if !strings.Contains(out, want) {
-				t.Errorf("help --all learnings missing %q", want)
+				t.Errorf("help --all review missing %q", want)
 			}
 		}
-		if strings.Contains(out, "COMMAND: krakozhia bench") {
-			t.Errorf("help --all learnings should not include unrelated bench section")
+		if strings.Contains(out, "COMMAND: krakozhia skills") {
+			t.Errorf("help --all review should not include unrelated skills section")
 		}
 	})
 }
@@ -610,22 +292,13 @@ func TestCLIUnknownCommandsAndFlagsReturnError(t *testing.T) {
 		args []string
 	}{
 		{name: "unknown_root_cmd", args: []string{"nonexistent"}},
-		{name: "unknown_bench_subcmd", args: []string{"bench", "nonexistent"}},
-		{name: "unknown_instructions_subcmd", args: []string{"instructions", "nonexistent"}},
-		{name: "unknown_learnings_subcmd", args: []string{"learnings", "nonexistent"}},
-		{name: "unknown_resources_subcmd", args: []string{"resources", "nonexistent"}},
 		{name: "unknown_skills_subcmd", args: []string{"skills", "nonexistent"}},
 		{name: "unknown_review_subcmd", args: []string{"review", "nonexistent"}},
-		{name: "unknown_tutorial_subcmd", args: []string{"tutorial", "nonexistent"}},
-		{name: "unknown_project_subcmd", args: []string{"project", "nonexistent"}},
 		{name: "unknown_help_topic", args: []string{"help", "nonexistent"}},
-		{name: "unknown_nested_help_topic", args: []string{"help", "learnings", "nonexistent"}},
-		{name: "extra_leaf_help_topic", args: []string{"help", "show", "extra"}},
+		{name: "unknown_nested_help_topic", args: []string{"help", "review", "nonexistent"}},
+		{name: "extra_leaf_help_topic", args: []string{"help", "serve", "extra"}},
 		{name: "unknown_help_all_topic", args: []string{"help", "--all", "nonexistent"}},
-		{name: "unknown_flag", args: []string{"search", "--does-not-exist", "query"}},
-		{name: "unknown_project_merge_flag", args: []string{"project", "merge", "--does-not-exist", "a", "b"}},
-		{name: "instructions_pull_empty_arg", args: []string{"instructions", "pull", ""}},
-		{name: "instructions_push_file_and_arg", args: []string{"instructions", "push", "--file", "a.md", "b.md"}},
+		{name: "unknown_flag", args: []string{"review", "push", "--does-not-exist"}},
 	}
 
 	for _, tc := range cases {

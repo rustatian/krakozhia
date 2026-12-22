@@ -9,13 +9,7 @@ const MAX_NAV_HISTORY: usize = 64;
 pub enum NavSection {
     Home,
     Reviews,
-    Tutorials,
-    GitHub,
-    Learnings,
-    Resources,
-    Instructions,
     Prompts,
-    Jobs,
     Settings,
 }
 
@@ -81,32 +75,11 @@ impl NavHistory {
 pub enum AppRoute {
     #[default]
     Home,
-    Project {
-        name: String,
-    },
     Reviews,
     ReviewDetail {
         id: String,
     },
-    Tutorials,
-    TutorialDetail {
-        id: String,
-    },
-    GitHub,
-    GitHubItem {
-        id: String,
-    },
-    Document {
-        id: String,
-    },
-    Note {
-        id: String,
-    },
-    Learnings,
-    Resources,
-    Instructions,
     Prompts,
-    Jobs,
     Settings,
 }
 
@@ -221,53 +194,7 @@ impl AppRoute {
                 [id] if !id.contains('/') => Some(Self::ReviewDetail { id: id.clone() }),
                 _ => None,
             },
-            "tutorials" => match segments.as_slice() {
-                [] => Some(Self::Tutorials),
-                [id] if !id.contains('/') => Some(Self::TutorialDetail { id: id.clone() }),
-                _ => None,
-            },
-            "github" => match segments.as_slice() {
-                [] => Some(Self::GitHub),
-                [owner, repo, kind, number_str]
-                    if !owner.contains('/')
-                        && !owner.contains('#')
-                        && !owner.contains(':')
-                        && !repo.contains('/')
-                        && !repo.contains('#')
-                        && !repo.contains(':')
-                        && matches!(kind.as_str(), "pr" | "issue" | "discussion")
-                        && !number_str.is_empty()
-                        && !number_str.starts_with('0')
-                        && number_str.bytes().all(|b| b.is_ascii_digit()) =>
-                {
-                    let number = number_str.parse::<i32>().ok()?;
-                    (number > 0).then(|| Self::GitHubItem {
-                        id: format!("{owner}/{repo}#{kind}:{number}"),
-                    })
-                }
-                _ => None,
-            },
-            "documents" if !segments.is_empty() => {
-                let id = segments.join("/");
-                id.split('/')
-                    .all(is_valid_part)
-                    .then_some(Self::Document { id })
-            }
-            "notes" if !segments.is_empty() => {
-                let id = segments.join("/");
-                id.split('/')
-                    .all(is_valid_part)
-                    .then_some(Self::Note { id })
-            }
-            "projects" => match segments.as_slice() {
-                [name] if !name.contains('/') => Some(Self::Project { name: name.clone() }),
-                _ => None,
-            },
-            "learnings" if segments.is_empty() => Some(Self::Learnings),
-            "resources" if segments.is_empty() => Some(Self::Resources),
-            "instructions" if segments.is_empty() => Some(Self::Instructions),
             "prompts" if segments.is_empty() => Some(Self::Prompts),
-            "jobs" if segments.is_empty() => Some(Self::Jobs),
             "settings" if segments.is_empty() => Some(Self::Settings),
             _ => None,
         }
@@ -276,17 +203,9 @@ impl AppRoute {
     /// Returns the sidebar section associated with this route.
     pub fn nav_section(&self) -> NavSection {
         match self {
-            Self::Home | Self::Project { .. } | Self::Document { .. } | Self::Note { .. } => {
-                NavSection::Home
-            }
+            Self::Home => NavSection::Home,
             Self::Reviews | Self::ReviewDetail { .. } => NavSection::Reviews,
-            Self::Tutorials | Self::TutorialDetail { .. } => NavSection::Tutorials,
-            Self::GitHub | Self::GitHubItem { .. } => NavSection::GitHub,
-            Self::Learnings => NavSection::Learnings,
-            Self::Resources => NavSection::Resources,
-            Self::Instructions => NavSection::Instructions,
             Self::Prompts => NavSection::Prompts,
-            Self::Jobs => NavSection::Jobs,
             Self::Settings => NavSection::Settings,
         }
     }
@@ -313,17 +232,6 @@ impl AppRoute {
                     route: None,
                 },
             ],
-            Self::Project { name } => vec![
-                root,
-                BreadcrumbSegment {
-                    label: "Projects".to_string(),
-                    route: Some(Self::Home),
-                },
-                BreadcrumbSegment {
-                    label: name.clone(),
-                    route: None,
-                },
-            ],
             Self::Reviews => vec![
                 root,
                 BreadcrumbSegment {
@@ -342,96 +250,10 @@ impl AppRoute {
                     route: None,
                 },
             ],
-            Self::Tutorials => vec![
-                root,
-                BreadcrumbSegment {
-                    label: "Tutorials".to_string(),
-                    route: None,
-                },
-            ],
-            Self::TutorialDetail { id } => vec![
-                root,
-                BreadcrumbSegment {
-                    label: "Tutorials".to_string(),
-                    route: Some(Self::Tutorials),
-                },
-                BreadcrumbSegment {
-                    label: resolved_detail(id),
-                    route: None,
-                },
-            ],
-            Self::GitHub => vec![
-                root,
-                BreadcrumbSegment {
-                    label: "GitHub".to_string(),
-                    route: None,
-                },
-            ],
-            Self::GitHubItem { id } => vec![
-                root,
-                BreadcrumbSegment {
-                    label: "GitHub".to_string(),
-                    route: Some(Self::GitHub),
-                },
-                BreadcrumbSegment {
-                    label: resolved_detail(id),
-                    route: None,
-                },
-            ],
-            Self::Document { id } => vec![
-                root,
-                BreadcrumbSegment {
-                    label: "Documents".to_string(),
-                    route: Some(Self::Home),
-                },
-                BreadcrumbSegment {
-                    label: resolved_detail(id),
-                    route: None,
-                },
-            ],
-            Self::Note { id } => vec![
-                root,
-                BreadcrumbSegment {
-                    label: "Notes".to_string(),
-                    route: Some(Self::Home),
-                },
-                BreadcrumbSegment {
-                    label: resolved_detail(id),
-                    route: None,
-                },
-            ],
-            Self::Learnings => vec![
-                root,
-                BreadcrumbSegment {
-                    label: "Learnings".to_string(),
-                    route: None,
-                },
-            ],
-            Self::Resources => vec![
-                root,
-                BreadcrumbSegment {
-                    label: "Resources".to_string(),
-                    route: None,
-                },
-            ],
-            Self::Instructions => vec![
-                root,
-                BreadcrumbSegment {
-                    label: "Instructions".to_string(),
-                    route: None,
-                },
-            ],
             Self::Prompts => vec![
                 root,
                 BreadcrumbSegment {
                     label: "Prompts".to_string(),
-                    route: None,
-                },
-            ],
-            Self::Jobs => vec![
-                root,
-                BreadcrumbSegment {
-                    label: "Jobs".to_string(),
                     route: None,
                 },
             ],
@@ -477,74 +299,69 @@ mod tests {
                 }),
             },
             DeepLinkCase {
-                name: "tutorials list",
-                input: "krakozhia://tutorials",
-                expected: Some(AppRoute::Tutorials),
-            },
-            DeepLinkCase {
-                name: "tutorial detail",
-                input: "krakozhia://tutorials/tut_7",
-                expected: Some(AppRoute::TutorialDetail {
-                    id: "tut_7".to_string(),
-                }),
-            },
-            DeepLinkCase {
-                name: "document slash id",
-                input: "krakozhia://documents/krakozhia/gpui-plan",
-                expected: Some(AppRoute::Document {
-                    id: "krakozhia/gpui-plan".to_string(),
-                }),
-            },
-            DeepLinkCase {
-                name: "document percent-encoded slash",
-                input: "krakozhia://documents/krakozhia%2Fgpui-plan",
-                expected: Some(AppRoute::Document {
-                    id: "krakozhia/gpui-plan".to_string(),
-                }),
-            },
-            DeepLinkCase {
-                name: "note id",
-                input: "krakozhia://notes/infra/vip-notes",
-                expected: Some(AppRoute::Note {
-                    id: "infra/vip-notes".to_string(),
-                }),
-            },
-            DeepLinkCase {
-                name: "project detail",
-                input: "krakozhia://projects/krakozhia",
-                expected: Some(AppRoute::Project {
-                    name: "krakozhia".to_string(),
-                }),
-            },
-            DeepLinkCase {
-                name: "learnings",
-                input: "krakozhia://learnings",
-                expected: Some(AppRoute::Learnings),
-            },
-            DeepLinkCase {
-                name: "resources",
-                input: "krakozhia://resources",
-                expected: Some(AppRoute::Resources),
-            },
-            DeepLinkCase {
-                name: "instructions",
-                input: "krakozhia://instructions",
-                expected: Some(AppRoute::Instructions),
-            },
-            DeepLinkCase {
                 name: "prompts",
                 input: "krakozhia://prompts",
                 expected: Some(AppRoute::Prompts),
             },
             DeepLinkCase {
-                name: "jobs",
-                input: "krakozhia://jobs",
-                expected: Some(AppRoute::Jobs),
-            },
-            DeepLinkCase {
                 name: "settings",
                 input: "krakozhia://settings",
                 expected: Some(AppRoute::Settings),
+            },
+            DeepLinkCase {
+                name: "removed github list rejected",
+                input: "krakozhia://github",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "removed github item rejected",
+                input: "krakozhia://github/rapira-rs/rapira/pr/42",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "removed tutorials list rejected",
+                input: "krakozhia://tutorials",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "removed tutorial detail rejected",
+                input: "krakozhia://tutorials/tut_7",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "removed document rejected",
+                input: "krakozhia://documents/krakozhia/gpui-plan",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "removed note rejected",
+                input: "krakozhia://notes/infra/vip-notes",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "removed project rejected",
+                input: "krakozhia://projects/krakozhia",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "removed learnings rejected",
+                input: "krakozhia://learnings",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "removed resources rejected",
+                input: "krakozhia://resources",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "removed instructions rejected",
+                input: "krakozhia://instructions",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "removed jobs rejected",
+                input: "krakozhia://jobs",
+                expected: None,
             },
             DeepLinkCase {
                 name: "triple slash rejected",
@@ -554,16 +371,6 @@ mod tests {
             DeepLinkCase {
                 name: "trailing extra review segment rejected",
                 input: "krakozhia://reviews/a/b",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "empty documents rejected",
-                input: "krakozhia://documents/",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "empty notes rejected",
-                input: "krakozhia://notes",
                 expected: None,
             },
             DeepLinkCase {
@@ -592,43 +399,33 @@ mod tests {
                 expected: None,
             },
             DeepLinkCase {
-                name: "encoded slash in single-segment tutorial rejected",
-                input: "krakozhia://tutorials/a%2Fb",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "encoded slash in single-segment project rejected",
-                input: "krakozhia://projects/a%2Fb",
-                expected: None,
-            },
-            DeepLinkCase {
                 name: "encoded backslash rejected",
-                input: "krakozhia://documents/a%5Cb",
+                input: "krakozhia://reviews/a%5Cb",
                 expected: None,
             },
             DeepLinkCase {
                 name: "whitespace-only segment rejected",
-                input: "krakozhia://documents/%20/doc",
+                input: "krakozhia://reviews/%20",
                 expected: None,
             },
             DeepLinkCase {
                 name: "dot segment rejected",
-                input: "krakozhia://documents/./doc",
+                input: "krakozhia://reviews/.",
                 expected: None,
             },
             DeepLinkCase {
                 name: "dotdot segment rejected",
-                input: "krakozhia://documents/../doc",
+                input: "krakozhia://reviews/..",
                 expected: None,
             },
             DeepLinkCase {
                 name: "encoded traversal segment rejected",
-                input: "krakozhia://documents/..%2Fsecret",
+                input: "krakozhia://reviews/..%2Fsecret",
                 expected: None,
             },
             DeepLinkCase {
                 name: "double slash segment rejected",
-                input: "krakozhia://documents/a//b",
+                input: "krakozhia://reviews//rev_42",
                 expected: None,
             },
             DeepLinkCase {
@@ -704,12 +501,12 @@ mod tests {
         let _ = history.go_back(AppRoute::ReviewDetail {
             id: "rev_1".to_string(),
         });
-        history.push(AppRoute::Tutorials);
+        history.push(AppRoute::Prompts);
         assert!(!history.can_forward());
 
         for idx in 0..80 {
-            history.push(AppRoute::Project {
-                name: format!("proj_{idx}"),
+            history.push(AppRoute::ReviewDetail {
+                id: format!("rev_{idx}"),
             });
         }
         let mut popped = 0;
@@ -742,111 +539,5 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn parse_deep_link_github_valid_and_malformed() {
-        let cases = [
-            DeepLinkCase {
-                name: "github list",
-                input: "krakozhia://github",
-                expected: Some(AppRoute::GitHub),
-            },
-            DeepLinkCase {
-                name: "github pr item",
-                input: "krakozhia://github/rapira-rs/rapira/pr/42",
-                expected: Some(AppRoute::GitHubItem {
-                    id: "rapira-rs/rapira#pr:42".to_string(),
-                }),
-            },
-            DeepLinkCase {
-                name: "github issue item",
-                input: "krakozhia://github/rustatian/krakozhia/issue/7",
-                expected: Some(AppRoute::GitHubItem {
-                    id: "rustatian/krakozhia#issue:7".to_string(),
-                }),
-            },
-            DeepLinkCase {
-                name: "github discussion item",
-                input: "krakozhia://github/rustatian/krakozhia/discussion/12",
-                expected: Some(AppRoute::GitHubItem {
-                    id: "rustatian/krakozhia#discussion:12".to_string(),
-                }),
-            },
-            DeepLinkCase {
-                name: "missing segment rejected",
-                input: "krakozhia://github/rapira-rs/rapira/pr",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "extra segment rejected",
-                input: "krakozhia://github/rapira-rs/rapira/pr/42/comments",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "unknown kind rejected",
-                input: "krakozhia://github/rapira-rs/rapira/commit/42",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "encoded hash in owner rejected",
-                input: "krakozhia://github/a%23b/repo/pr/1",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "encoded colon in repo rejected",
-                input: "krakozhia://github/owner/c%3Ad/pr/1",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "leading zeros in number rejected",
-                input: "krakozhia://github/owner/repo/pr/0042",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "zero number rejected",
-                input: "krakozhia://github/rapira-rs/rapira/pr/0",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "negative number rejected",
-                input: "krakozhia://github/rapira-rs/rapira/pr/-3",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "plus-prefixed number rejected",
-                input: "krakozhia://github/rapira-rs/rapira/pr/+42",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "non-numeric number rejected",
-                input: "krakozhia://github/rapira-rs/rapira/pr/abc",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "query string rejected",
-                input: "krakozhia://github/rapira-rs/rapira/pr/42?tab=checks",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "dotdot traversal rejected",
-                input: "krakozhia://github/rapira-rs/../pr/42",
-                expected: None,
-            },
-            DeepLinkCase {
-                name: "non-krakozhia scheme rejected",
-                input: "https://github/rapira-rs/rapira/pr/42",
-                expected: None,
-            },
-        ];
-
-        for case in cases {
-            assert_eq!(
-                AppRoute::parse_deep_link(case.input),
-                case.expected,
-                "case '{}' mismatch",
-                case.name
-            );
-        }
     }
 }

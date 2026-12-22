@@ -54,16 +54,12 @@ type ReplyReviewFindingRequest struct {
 	References        []store.ReviewCodeReference `json:"references,omitempty"`
 }
 
-// ReviewAuditContextResponse bundles review snapshots, global instructions,
-// active learnings, and prior revision triage verdicts in one call for review workers.
+// ReviewAuditContextResponse bundles review snapshots, prior revision triage verdicts, and matching review skills for review workers.
 type ReviewAuditContextResponse struct {
-	ReviewDetail       ReviewDetailResponse      `json:"review_detail"`
-	BaseDetail         *ReviewDetailResponse     `json:"base_detail,omitzero"`
-	DesignDoc          *store.Document           `json:"design_doc,omitzero"`
-	GlobalInstructions *store.GlobalInstructions `json:"global_instructions,omitzero"`
-	Learnings          []store.Learning          `json:"learnings"`
-	PriorAudit         *store.ReviewAuditDetail  `json:"prior_audit,omitzero"`
-	ReviewSkills       []store.ReviewSkill       `json:"review_skills"`
+	ReviewDetail ReviewDetailResponse     `json:"review_detail"`
+	BaseDetail   *ReviewDetailResponse    `json:"base_detail,omitzero"`
+	PriorAudit   *store.ReviewAuditDetail `json:"prior_audit,omitzero"`
+	ReviewSkills []store.ReviewSkill      `json:"review_skills"`
 }
 
 // ReviewAuditDetailResponse wraps a stored audit detail with an optional Temporal Web UI link.

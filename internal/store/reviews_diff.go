@@ -3,7 +3,6 @@ package store
 import (
 	"bytes"
 	"path"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -126,13 +125,6 @@ type DiffHunk struct {
 	NewLines  int    `json:"new_lines"`
 	StartLine int    `json:"start_line"`
 	EndLine   int    `json:"end_line"`
-}
-
-// ReviewCoverage summarizes how many diff hunks are explained by WHY notes.
-type ReviewCoverage struct {
-	TotalHunks   int        `json:"total_hunks"`
-	CoveredHunks int        `json:"covered_hunks"`
-	Uncovered    []DiffHunk `json:"uncovered"`
 }
 
 // CountLines returns the number of lines in text, ignoring one trailing newline.
@@ -311,45 +303,4 @@ func parseHunkRange(part string) (start, count int, ok bool) {
 		return 0, 0, false
 	}
 	return s, 1, true
-}
-
-// ComputeReviewCoverage reports how many non-omitted diff hunks overlap at least one WHY note.
-func ComputeReviewCoverage(files []ReviewFile, notes []ReviewWhyNote) ReviewCoverage {
-	uncovered := []DiffHunk{}
-	total := 0
-	covered := 0
-
-	for i := range files {
-		f := &files[i]
-		if f.ChangeType == FileChangeContext || f.OmittedReason != "" {
-			continue
-		}
-		hunks := ParseUnifiedDiffHunks(f.Path, f.UnifiedDiff)
-		for _, h := range hunks {
-			total++
-			if hunkCoveredByNotes(&h, notes) {
-				covered++
-				continue
-			}
-			uncovered = append(uncovered, h)
-		}
-	}
-
-	return ReviewCoverage{
-		TotalHunks:   total,
-		CoveredHunks: covered,
-		Uncovered:    uncovered,
-	}
-}
-
-func hunkCoveredByNotes(h *DiffHunk, notes []ReviewWhyNote) bool {
-	return slices.ContainsFunc(notes, func(n ReviewWhyNote) bool {
-		if n.FilePath != h.File {
-			return false
-		}
-		if n.Side == SideFile {
-			return true
-		}
-		return n.Side == h.Side && n.StartLine <= h.EndLine && n.EndLine >= h.StartLine
-	})
 }

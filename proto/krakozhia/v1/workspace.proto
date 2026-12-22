@@ -12,65 +12,34 @@ service WorkspaceService {
 }
 
 message WatchWorkspaceRequest {
+  reserved 2, 3, 4;
   int32 reviews_limit = 1;
-  int32 candidate_learnings_limit = 2;
-  int32 tutorials_limit = 3;
-  int32 jobs_limit = 4;
   int32 activity_limit = 5;
 }
 
 message WorkspaceHealth {
+  reserved 4, 5, 7, 9, 11, 13, 14;
   string version = 1;
   string public_url = 2;
   string temporal_ui_url = 3;
-  bool inference_enabled = 4;
-  bool github_sync_enabled = 5;
   bool temporal_enabled = 6;
-  bool branch_sync_enabled = 7 [deprecated = true];
   string database_status = 8;
-  string inference_status = 9;
   int32 active_review_agents = 10;
-  int32 online_tutorial_workers = 11;
   google.protobuf.Timestamp sampled_at = 12;
-  bool github_webhook_enabled = 13;
-  google.protobuf.Timestamp last_github_webhook_at = 14;
 }
 
 message WorkspaceProjectSummary {
+  reserved 2, 3, 4, 5, 7, 8, 9, 10, 12, 13;
   string project = 1;
-  int64 documents = 2;
-  int64 notes = 3;
-  int64 active_learnings = 4;
-  int64 candidate_learnings = 5;
   int64 open_reviews = 6;
-  int64 active_tutorials = 7;
-  int64 active_jobs = 8;
-  int64 failed_jobs = 9;
-  int64 benchmarks = 10;
   google.protobuf.Timestamp last_updated_at = 11;
-  int64 open_prs = 12;
-  int64 open_issues = 13;
-}
-
-message WorkspaceJobsSnapshot {
-  repeated EnrichmentJob jobs = 1;
-  map<string, int64> counts_by_status = 2;
-  google.protobuf.Timestamp sampled_at = 3;
 }
 
 enum WorkspaceActivityKind {
+  reserved 3 to 11;
   WORKSPACE_ACTIVITY_KIND_UNSPECIFIED = 0;
   WORKSPACE_ACTIVITY_KIND_REVIEW = 1;
   WORKSPACE_ACTIVITY_KIND_AUDIT = 2;
-  WORKSPACE_ACTIVITY_KIND_LEARNING = 3;
-  WORKSPACE_ACTIVITY_KIND_TUTORIAL = 4;
-  WORKSPACE_ACTIVITY_KIND_DOCUMENT = 5;
-  WORKSPACE_ACTIVITY_KIND_NOTE = 6;
-  WORKSPACE_ACTIVITY_KIND_RESOURCE = 7;
-  WORKSPACE_ACTIVITY_KIND_BENCHMARK = 8;
-  WORKSPACE_ACTIVITY_KIND_JOB = 9;
-  WORKSPACE_ACTIVITY_KIND_PROJECT = 10;
-  WORKSPACE_ACTIVITY_KIND_GITHUB = 11;
 }
 
 message WorkspaceActivityItem {
@@ -87,14 +56,12 @@ message WorkspaceActivityItem {
 }
 
 message WorkspaceSnapshot {
+  reserved 5, 6, 8;
   uint64 seq = 1;
   WorkspaceHealth health = 2;
   StoreStats stats = 3;
   repeated ReviewSummary reviews = 4;
-  repeated Learning candidate_learnings = 5;
-  repeated TutorialSummary tutorials = 6;
   repeated WorkspaceProjectSummary projects = 7;
-  WorkspaceJobsSnapshot jobs = 8;
   repeated WorkspaceActivityItem recent_activity = 9;
 }
 
@@ -107,17 +74,12 @@ message WorkspaceProjectsUpdated {
 // and periodic health_updated deltas can repeat the current sequence number, while live
 // WorkspaceActivityItem.seq > 0 holds the unique activity event sequence for deduplication.
 message WorkspaceDelta {
+  reserved 4, 5, 6, 7, 8;
   uint64 seq = 1;
   oneof change {
     // Carries updated review metadata and status so clients can evict archived reviews.
     ReviewSummary review_upserted = 2;
     string review_removed_id = 3;
-    // Carries updated learning metadata and status so clients can filter non-candidate items.
-    Learning learning_upserted = 4;
-    string learning_removed_id = 5;
-    TutorialSummary tutorial_upserted = 6;
-    string tutorial_removed_id = 7;
-    WorkspaceJobsSnapshot jobs_updated = 8;
     WorkspaceProjectsUpdated projects_updated = 9;
     StoreStats stats_updated = 10;
     WorkspaceHealth health_updated = 11;

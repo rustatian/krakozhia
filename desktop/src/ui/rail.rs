@@ -32,7 +32,7 @@ struct NavGroup {
     entries: &'static [NavEntry],
 }
 
-const WORKSPACE_ENTRIES: [NavEntry; 4] = [
+const WORKSPACE_ENTRIES: [NavEntry; 2] = [
     NavEntry {
         id: "nav-home",
         section: NavSection::Home,
@@ -45,53 +45,14 @@ const WORKSPACE_ENTRIES: [NavEntry; 4] = [
         label: "Reviews",
         icon: IconName::GitPullRequest,
     },
-    NavEntry {
-        id: "nav-tutorials",
-        section: NavSection::Tutorials,
-        label: "Tutorials",
-        icon: IconName::BookOpen,
-    },
-    NavEntry {
-        id: "nav-github",
-        section: NavSection::GitHub,
-        label: "GitHub",
-        icon: IconName::FolderGit2,
-    },
 ];
 
-const KNOWLEDGE_ENTRIES: [NavEntry; 4] = [
-    NavEntry {
-        id: "nav-learnings",
-        section: NavSection::Learnings,
-        label: "Learnings",
-        icon: IconName::Sparkles,
-    },
-    NavEntry {
-        id: "nav-resources",
-        section: NavSection::Resources,
-        label: "Resources",
-        icon: IconName::Bookmark,
-    },
-    NavEntry {
-        id: "nav-instructions",
-        section: NavSection::Instructions,
-        label: "Instructions",
-        icon: IconName::ScrollText,
-    },
+const SYSTEM_ENTRIES: [NavEntry; 2] = [
     NavEntry {
         id: "nav-prompts",
         section: NavSection::Prompts,
         label: "Prompts",
         icon: IconName::Terminal,
-    },
-];
-
-const SYSTEM_ENTRIES: [NavEntry; 2] = [
-    NavEntry {
-        id: "nav-jobs",
-        section: NavSection::Jobs,
-        label: "Jobs",
-        icon: IconName::Activity,
     },
     NavEntry {
         id: "nav-settings",
@@ -101,14 +62,10 @@ const SYSTEM_ENTRIES: [NavEntry; 2] = [
     },
 ];
 
-const NAV_GROUPS: [NavGroup; 3] = [
+const NAV_GROUPS: [NavGroup; 2] = [
     NavGroup {
         title: "WORKSPACE",
         entries: &WORKSPACE_ENTRIES,
-    },
-    NavGroup {
-        title: "KNOWLEDGE",
-        entries: &KNOWLEDGE_ENTRIES,
     },
     NavGroup {
         title: "SYSTEM",
@@ -120,13 +77,7 @@ fn route_for_section(section: NavSection) -> AppRoute {
     match section {
         NavSection::Home => AppRoute::Home,
         NavSection::Reviews => AppRoute::Reviews,
-        NavSection::Tutorials => AppRoute::Tutorials,
-        NavSection::GitHub => AppRoute::GitHub,
-        NavSection::Learnings => AppRoute::Learnings,
-        NavSection::Resources => AppRoute::Resources,
-        NavSection::Instructions => AppRoute::Instructions,
         NavSection::Prompts => AppRoute::Prompts,
-        NavSection::Jobs => AppRoute::Jobs,
         NavSection::Settings => AppRoute::Settings,
     }
 }
@@ -151,55 +102,7 @@ fn nav_badge(
                 bg: palette.info_bg,
             })
         }
-        NavSection::Tutorials => {
-            let count = workspace.active_tutorial_count();
-            (count > 0).then(|| NavBadge {
-                text: count.to_string(),
-                fg: palette.aqua,
-                bg: palette.surface_3,
-            })
-        }
-        NavSection::GitHub => {
-            let count = workspace.open_github_pr_count();
-            (count > 0).then(|| NavBadge {
-                text: count.to_string(),
-                fg: palette.info,
-                bg: palette.info_bg,
-            })
-        }
-        NavSection::Learnings => {
-            let count = workspace.candidate_learning_count();
-            (count > 0).then(|| NavBadge {
-                text: count.to_string(),
-                fg: palette.warn,
-                bg: palette.warn_bg,
-            })
-        }
-        NavSection::Resources => {
-            let count = workspace.stats.as_ref().map(|s| s.resources).unwrap_or(0);
-            (count > 0).then(|| NavBadge {
-                text: count.to_string(),
-                fg: palette.fg_muted,
-                bg: palette.surface_3,
-            })
-        }
-        NavSection::Jobs => {
-            let failed = workspace.failed_job_count();
-            if failed > 0 {
-                return Some(NavBadge {
-                    text: format!("{failed}!"),
-                    fg: palette.danger,
-                    bg: palette.danger_bg,
-                });
-            }
-            let active = workspace.active_job_count();
-            (active > 0).then(|| NavBadge {
-                text: active.to_string(),
-                fg: palette.info,
-                bg: palette.info_bg,
-            })
-        }
-        _ => None,
+        NavSection::Home | NavSection::Prompts | NavSection::Settings => None,
     }
 }
 
@@ -705,26 +608,5 @@ mod tests {
             expanded_w > collapsed_w,
             "expanded sidebar nav row must be wider than collapsed row (expanded={expanded_w:?}, collapsed={collapsed_w:?})"
         );
-    }
-
-    #[test]
-    fn rail_github_open_pr_badge() {
-        let palette = ThemePalette::for_mode(gpui_component::ThemeMode::Dark);
-        let mut workspace = WorkspaceState::default();
-        assert!(nav_badge(NavSection::GitHub, &workspace, palette).is_none());
-
-        workspace.stats = Some(crate::api::StoreSummary {
-            open_github_prs: 0,
-            ..Default::default()
-        });
-        assert!(nav_badge(NavSection::GitHub, &workspace, palette).is_none());
-
-        workspace.stats = Some(crate::api::StoreSummary {
-            open_github_prs: 7,
-            ..Default::default()
-        });
-        let badge = nav_badge(NavSection::GitHub, &workspace, palette)
-            .expect("open_github_prs > 0 must show GitHub rail badge");
-        assert_eq!(badge.text, "7");
     }
 }

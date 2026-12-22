@@ -24,10 +24,9 @@ type ReviewPagePayload struct {
 	CompareFilesMeta []store.ReviewFileMeta
 }
 
-// ReviewDetailPayload bundles full review detail with resolved design doc, compare metadata, and runtime status.
+// ReviewDetailPayload bundles full review detail with compare metadata and runtime status.
 type ReviewDetailPayload struct {
 	Detail           api.ReviewDetailResponse
-	DesignDoc        *store.Document
 	CompareFilesMeta []store.ReviewFileMeta
 	TemporalUIURL    string
 	AgentOnline      bool
@@ -225,7 +224,7 @@ func (s *Service) compareFilesMeta(ctx context.Context, reviewID string, targetR
 	return BuildCompareFilesMeta(baseFiles, headMeta), nil
 }
 
-// GetDetail fetches a complete review revision payload including file contents, design doc, compare metadata, WHY notes, comments, and latest audit.
+// GetDetail fetches a complete review revision payload including file contents, compare metadata, comments, and latest audit.
 func (s *Service) GetDetail(ctx context.Context, id string, revision, compareRevision int) (ReviewDetailPayload, error) {
 	if revision < 0 || compareRevision < 0 {
 		return ReviewDetailPayload{}, fmt.Errorf("%w: revision and compare_revision must be non-negative", store.ErrInvalidInput)
@@ -234,10 +233,6 @@ func (s *Service) GetDetail(ctx context.Context, id string, revision, compareRev
 		return ReviewDetailPayload{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
 	detail, err := s.store.GetReview(ctx, id, revision)
-	if err != nil {
-		return ReviewDetailPayload{}, err
-	}
-	designDoc, err := s.loadDesignDoc(ctx, detail.Review.DesignDocID)
 	if err != nil {
 		return ReviewDetailPayload{}, err
 	}
@@ -269,7 +264,6 @@ func (s *Service) GetDetail(ctx context.Context, id string, revision, compareRev
 	}
 	return ReviewDetailPayload{
 		Detail:           s.buildReviewDetailResponse(detail.Review.ID, detail),
-		DesignDoc:        designDoc,
 		CompareFilesMeta: compareMeta,
 		TemporalUIURL:    s.TemporalUIURL(),
 		AgentOnline:      s.IsAgentOnline(detail.Review.ID),
@@ -582,7 +576,7 @@ func (s *Service) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesR
 		ReviewID:       req.ReviewID,
 		Revision:       req.Revision,
 		Title:          req.Title,
-		DesignDocID:    req.DesignDocID,
+		DesignDocMD:    req.DesignDocMD,
 		SummaryMD:      req.SummaryMD,
 		StepSummaryMD:  req.StepSummaryMD,
 		Tests:          req.Tests,
@@ -590,7 +584,6 @@ func (s *Service) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesR
 		Diagram:        req.Diagram,
 		DiagramMermaid: req.DiagramMermaid,
 		SourceAgent:    req.SourceAgent,
-		WhyNotes:       req.WhyNotes,
 	})
 	if err != nil {
 		return api.SaveReviewNotesResponse{}, err
@@ -614,7 +607,6 @@ func (s *Service) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesR
 		Revision: res.Revision,
 		Status:   res.Status,
 		URL:      s.ReviewURL(res.ID),
-		Coverage: res.Coverage,
 	}, nil
 }
 
@@ -674,7 +666,6 @@ func toMCPGetReviewResponse(reviewURL string, detail *store.ReviewDetail) api.MC
 		Revisions: detail.Revisions,
 		Revision:  detail.Revision,
 		Files:     files,
-		WhyNotes:  detail.WhyNotes,
 		Comments:  detail.Comments,
 	}
 }

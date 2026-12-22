@@ -20,10 +20,10 @@ import (
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
-	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/reviewworker"
+	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -60,16 +60,16 @@ Standard Pre-Push Review Workflow:
 
 func newReviewPushCmd(env *clibase.Env) *cobra.Command {
 	var (
-		reviewID    string
-		project     string
-		base        string
-		revRange    string
-		workingTree bool
-		title       string
-		designDocID string
-		contextRaw  string
-		agent       string
-		jsonOut     bool
+		reviewID      string
+		project       string
+		base          string
+		revRange      string
+		workingTree   bool
+		title         string
+		designDocPath string
+		contextRaw    string
+		agent         string
+		jsonOut       bool
 	)
 	cmd := &cobra.Command{
 		Use:   "push",
@@ -116,6 +116,18 @@ Pushing a new revision to an existing review resets any prior approved status to
 				return err
 			}
 
+			var designDocMD string
+			if p := strings.TrimSpace(designDocPath); p != "" {
+				rawDoc, readErr := os.ReadFile(p)
+				if readErr != nil {
+					return fmt.Errorf("read --design-doc %s: %w", p, readErr)
+				}
+				designDocMD = strings.TrimSpace(string(rawDoc))
+				if findings := secrets.Scan(designDocMD); len(findings) > 0 {
+					return fmt.Errorf("secret detected in --design-doc %s (line %d: %s)", p, findings[0].Line, findings[0].Rule)
+				}
+			}
+
 			var res api.CreateReviewResponse
 			existingID := strings.TrimSpace(reviewID)
 			if existingID != "" {
@@ -124,7 +136,7 @@ Pushing a new revision to an existing review resets any prior approved status to
 					Title:          strings.TrimSpace(title),
 					BaseSHA:        snap.BaseSHA,
 					HeadSHA:        snap.HeadSHA,
-					DesignDocID:    strings.TrimSpace(designDocID),
+					DesignDocMD:    designDocMD,
 					SnapshotOrigin: snap.SnapshotOrigin,
 					SourceAgent:    cmp.Or(strings.TrimSpace(sourceAgent), "cli"),
 					Files:          snap.Files,
@@ -138,7 +150,7 @@ Pushing a new revision to an existing review resets any prior approved status to
 					BaseRef:        snap.BaseRef,
 					BaseSHA:        snap.BaseSHA,
 					HeadSHA:        snap.HeadSHA,
-					DesignDocID:    strings.TrimSpace(designDocID),
+					DesignDocMD:    designDocMD,
 					SnapshotOrigin: snap.SnapshotOrigin,
 					SourceAgent:    cmp.Or(strings.TrimSpace(sourceAgent), "cli"),
 					Files:          snap.Files,
@@ -162,7 +174,7 @@ Pushing a new revision to an existing review resets any prior approved status to
 	cmd.Flags().StringVar(&revRange, "range", "", "Explicit git revision range <base>..<head> (cannot combine with --working-tree)")
 	cmd.Flags().BoolVar(&workingTree, "working-tree", false, "Include staged, unstaged, and untracked changes against base")
 	cmd.Flags().StringVar(&title, "title", "", "Review title override")
-	cmd.Flags().StringVar(&designDocID, "design-doc", "", "Optional krakozhia document ID (e.g. project/spec-name) to render in the Overview tab")
+	cmd.Flags().StringVar(&designDocPath, "design-doc", "", "Optional local Markdown file to store inline and render in the Overview tab")
 	cmd.Flags().StringVar(&contextRaw, "context", "", "Comma-separated unchanged repository-relative files to attach as context")
 	cmd.Flags().StringVar(&agent, "agent", "", "Source agent name (defaults to source_agent in config, or \"cli\")")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print the server response as indented JSON")
@@ -400,7 +412,7 @@ Environment variables:
 				RepoMap:               repoMaps,
 				SkillsDirs:            skillsDirs,
 				GitHubToken:           strings.TrimSpace(os.Getenv("KRAKOZHIA_WORKER_GITHUB_TOKEN")),
-				GitHubOwnerTokens:     githubsync.ParseOwnerTokens(os.Getenv("KRAKOZHIA_WORKER_GITHUB_TOKENS")),
+				GitHubOwnerTokens:     parseOwnerTokens(os.Getenv("KRAKOZHIA_WORKER_GITHUB_TOKENS")),
 				Stdout:                env.Stdout,
 			}
 
@@ -486,4 +498,21 @@ Use --mode delta on Revision 2+ to resume prior reviewer sessions and verify onl
 	cmd.Flags().StringVar(&reviewersRaw, "reviewers", "", "Optional comma-separated reviewer list override")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print JSON response")
 	return cmd
+}
+
+func parseOwnerTokens(raw string) map[string]string {
+	out := map[string]string{}
+	replacer := strings.NewReplacer(";", ",")
+	for part := range strings.SplitSeq(replacer.Replace(raw), ",") {
+		owner, tok, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		owner = strings.ToLower(strings.TrimSpace(owner))
+		tok = strings.TrimSpace(tok)
+		if owner != "" && tok != "" {
+			out[owner] = tok
+		}
+	}
+	return out
 }

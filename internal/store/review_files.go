@@ -18,7 +18,7 @@ func appendReviewFilePath(out []string, filePath, changeType, omittedReason stri
 
 func appendReviewFileLanguage(langs []string, filePath, language string) []string {
 	addToken := func(raw string) {
-		norm, err := NormalizeLearningLanguage(raw)
+		norm, err := NormalizeLanguage(raw)
 		if err != nil {
 			return
 		}

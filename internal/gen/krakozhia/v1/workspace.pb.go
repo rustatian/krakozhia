@@ -28,46 +28,19 @@ const (
 	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_UNSPECIFIED WorkspaceActivityKind = 0
 	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_REVIEW      WorkspaceActivityKind = 1
 	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_AUDIT       WorkspaceActivityKind = 2
-	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_LEARNING    WorkspaceActivityKind = 3
-	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_TUTORIAL    WorkspaceActivityKind = 4
-	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_DOCUMENT    WorkspaceActivityKind = 5
-	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_NOTE        WorkspaceActivityKind = 6
-	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_RESOURCE    WorkspaceActivityKind = 7
-	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_BENCHMARK   WorkspaceActivityKind = 8
-	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_JOB         WorkspaceActivityKind = 9
-	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_PROJECT     WorkspaceActivityKind = 10
-	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_GITHUB      WorkspaceActivityKind = 11
 )
 
 // Enum value maps for WorkspaceActivityKind.
 var (
 	WorkspaceActivityKind_name = map[int32]string{
-		0:  "WORKSPACE_ACTIVITY_KIND_UNSPECIFIED",
-		1:  "WORKSPACE_ACTIVITY_KIND_REVIEW",
-		2:  "WORKSPACE_ACTIVITY_KIND_AUDIT",
-		3:  "WORKSPACE_ACTIVITY_KIND_LEARNING",
-		4:  "WORKSPACE_ACTIVITY_KIND_TUTORIAL",
-		5:  "WORKSPACE_ACTIVITY_KIND_DOCUMENT",
-		6:  "WORKSPACE_ACTIVITY_KIND_NOTE",
-		7:  "WORKSPACE_ACTIVITY_KIND_RESOURCE",
-		8:  "WORKSPACE_ACTIVITY_KIND_BENCHMARK",
-		9:  "WORKSPACE_ACTIVITY_KIND_JOB",
-		10: "WORKSPACE_ACTIVITY_KIND_PROJECT",
-		11: "WORKSPACE_ACTIVITY_KIND_GITHUB",
+		0: "WORKSPACE_ACTIVITY_KIND_UNSPECIFIED",
+		1: "WORKSPACE_ACTIVITY_KIND_REVIEW",
+		2: "WORKSPACE_ACTIVITY_KIND_AUDIT",
 	}
 	WorkspaceActivityKind_value = map[string]int32{
 		"WORKSPACE_ACTIVITY_KIND_UNSPECIFIED": 0,
 		"WORKSPACE_ACTIVITY_KIND_REVIEW":      1,
 		"WORKSPACE_ACTIVITY_KIND_AUDIT":       2,
-		"WORKSPACE_ACTIVITY_KIND_LEARNING":    3,
-		"WORKSPACE_ACTIVITY_KIND_TUTORIAL":    4,
-		"WORKSPACE_ACTIVITY_KIND_DOCUMENT":    5,
-		"WORKSPACE_ACTIVITY_KIND_NOTE":        6,
-		"WORKSPACE_ACTIVITY_KIND_RESOURCE":    7,
-		"WORKSPACE_ACTIVITY_KIND_BENCHMARK":   8,
-		"WORKSPACE_ACTIVITY_KIND_JOB":         9,
-		"WORKSPACE_ACTIVITY_KIND_PROJECT":     10,
-		"WORKSPACE_ACTIVITY_KIND_GITHUB":      11,
 	}
 )
 
@@ -99,14 +72,11 @@ func (WorkspaceActivityKind) EnumDescriptor() ([]byte, []int) {
 }
 
 type WatchWorkspaceRequest struct {
-	state                   protoimpl.MessageState `protogen:"open.v1"`
-	ReviewsLimit            int32                  `protobuf:"varint,1,opt,name=reviews_limit,json=reviewsLimit,proto3" json:"reviews_limit,omitempty"`
-	CandidateLearningsLimit int32                  `protobuf:"varint,2,opt,name=candidate_learnings_limit,json=candidateLearningsLimit,proto3" json:"candidate_learnings_limit,omitempty"`
-	TutorialsLimit          int32                  `protobuf:"varint,3,opt,name=tutorials_limit,json=tutorialsLimit,proto3" json:"tutorials_limit,omitempty"`
-	JobsLimit               int32                  `protobuf:"varint,4,opt,name=jobs_limit,json=jobsLimit,proto3" json:"jobs_limit,omitempty"`
-	ActivityLimit           int32                  `protobuf:"varint,5,opt,name=activity_limit,json=activityLimit,proto3" json:"activity_limit,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ReviewsLimit  int32                  `protobuf:"varint,1,opt,name=reviews_limit,json=reviewsLimit,proto3" json:"reviews_limit,omitempty"`
+	ActivityLimit int32                  `protobuf:"varint,5,opt,name=activity_limit,json=activityLimit,proto3" json:"activity_limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WatchWorkspaceRequest) Reset() {
@@ -146,27 +116,6 @@ func (x *WatchWorkspaceRequest) GetReviewsLimit() int32 {
 	return 0
 }
 
-func (x *WatchWorkspaceRequest) GetCandidateLearningsLimit() int32 {
-	if x != nil {
-		return x.CandidateLearningsLimit
-	}
-	return 0
-}
-
-func (x *WatchWorkspaceRequest) GetTutorialsLimit() int32 {
-	if x != nil {
-		return x.TutorialsLimit
-	}
-	return 0
-}
-
-func (x *WatchWorkspaceRequest) GetJobsLimit() int32 {
-	if x != nil {
-		return x.JobsLimit
-	}
-	return 0
-}
-
 func (x *WatchWorkspaceRequest) GetActivityLimit() int32 {
 	if x != nil {
 		return x.ActivityLimit
@@ -175,24 +124,16 @@ func (x *WatchWorkspaceRequest) GetActivityLimit() int32 {
 }
 
 type WorkspaceHealth struct {
-	state             protoimpl.MessageState `protogen:"open.v1"`
-	Version           string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
-	PublicUrl         string                 `protobuf:"bytes,2,opt,name=public_url,json=publicUrl,proto3" json:"public_url,omitempty"`
-	TemporalUiUrl     string                 `protobuf:"bytes,3,opt,name=temporal_ui_url,json=temporalUiUrl,proto3" json:"temporal_ui_url,omitempty"`
-	InferenceEnabled  bool                   `protobuf:"varint,4,opt,name=inference_enabled,json=inferenceEnabled,proto3" json:"inference_enabled,omitempty"`
-	GithubSyncEnabled bool                   `protobuf:"varint,5,opt,name=github_sync_enabled,json=githubSyncEnabled,proto3" json:"github_sync_enabled,omitempty"`
-	TemporalEnabled   bool                   `protobuf:"varint,6,opt,name=temporal_enabled,json=temporalEnabled,proto3" json:"temporal_enabled,omitempty"`
-	// Deprecated: Marked as deprecated in krakozhia/v1/workspace.proto.
-	BranchSyncEnabled     bool                   `protobuf:"varint,7,opt,name=branch_sync_enabled,json=branchSyncEnabled,proto3" json:"branch_sync_enabled,omitempty"`
-	DatabaseStatus        string                 `protobuf:"bytes,8,opt,name=database_status,json=databaseStatus,proto3" json:"database_status,omitempty"`
-	InferenceStatus       string                 `protobuf:"bytes,9,opt,name=inference_status,json=inferenceStatus,proto3" json:"inference_status,omitempty"`
-	ActiveReviewAgents    int32                  `protobuf:"varint,10,opt,name=active_review_agents,json=activeReviewAgents,proto3" json:"active_review_agents,omitempty"`
-	OnlineTutorialWorkers int32                  `protobuf:"varint,11,opt,name=online_tutorial_workers,json=onlineTutorialWorkers,proto3" json:"online_tutorial_workers,omitempty"`
-	SampledAt             *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=sampled_at,json=sampledAt,proto3" json:"sampled_at,omitempty"`
-	GithubWebhookEnabled  bool                   `protobuf:"varint,13,opt,name=github_webhook_enabled,json=githubWebhookEnabled,proto3" json:"github_webhook_enabled,omitempty"`
-	LastGithubWebhookAt   *timestamppb.Timestamp `protobuf:"bytes,14,opt,name=last_github_webhook_at,json=lastGithubWebhookAt,proto3" json:"last_github_webhook_at,omitempty"`
-	unknownFields         protoimpl.UnknownFields
-	sizeCache             protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	Version            string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"`
+	PublicUrl          string                 `protobuf:"bytes,2,opt,name=public_url,json=publicUrl,proto3" json:"public_url,omitempty"`
+	TemporalUiUrl      string                 `protobuf:"bytes,3,opt,name=temporal_ui_url,json=temporalUiUrl,proto3" json:"temporal_ui_url,omitempty"`
+	TemporalEnabled    bool                   `protobuf:"varint,6,opt,name=temporal_enabled,json=temporalEnabled,proto3" json:"temporal_enabled,omitempty"`
+	DatabaseStatus     string                 `protobuf:"bytes,8,opt,name=database_status,json=databaseStatus,proto3" json:"database_status,omitempty"`
+	ActiveReviewAgents int32                  `protobuf:"varint,10,opt,name=active_review_agents,json=activeReviewAgents,proto3" json:"active_review_agents,omitempty"`
+	SampledAt          *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=sampled_at,json=sampledAt,proto3" json:"sampled_at,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *WorkspaceHealth) Reset() {
@@ -246,31 +187,9 @@ func (x *WorkspaceHealth) GetTemporalUiUrl() string {
 	return ""
 }
 
-func (x *WorkspaceHealth) GetInferenceEnabled() bool {
-	if x != nil {
-		return x.InferenceEnabled
-	}
-	return false
-}
-
-func (x *WorkspaceHealth) GetGithubSyncEnabled() bool {
-	if x != nil {
-		return x.GithubSyncEnabled
-	}
-	return false
-}
-
 func (x *WorkspaceHealth) GetTemporalEnabled() bool {
 	if x != nil {
 		return x.TemporalEnabled
-	}
-	return false
-}
-
-// Deprecated: Marked as deprecated in krakozhia/v1/workspace.proto.
-func (x *WorkspaceHealth) GetBranchSyncEnabled() bool {
-	if x != nil {
-		return x.BranchSyncEnabled
 	}
 	return false
 }
@@ -282,23 +201,9 @@ func (x *WorkspaceHealth) GetDatabaseStatus() string {
 	return ""
 }
 
-func (x *WorkspaceHealth) GetInferenceStatus() string {
-	if x != nil {
-		return x.InferenceStatus
-	}
-	return ""
-}
-
 func (x *WorkspaceHealth) GetActiveReviewAgents() int32 {
 	if x != nil {
 		return x.ActiveReviewAgents
-	}
-	return 0
-}
-
-func (x *WorkspaceHealth) GetOnlineTutorialWorkers() int32 {
-	if x != nil {
-		return x.OnlineTutorialWorkers
 	}
 	return 0
 }
@@ -310,37 +215,13 @@ func (x *WorkspaceHealth) GetSampledAt() *timestamppb.Timestamp {
 	return nil
 }
 
-func (x *WorkspaceHealth) GetGithubWebhookEnabled() bool {
-	if x != nil {
-		return x.GithubWebhookEnabled
-	}
-	return false
-}
-
-func (x *WorkspaceHealth) GetLastGithubWebhookAt() *timestamppb.Timestamp {
-	if x != nil {
-		return x.LastGithubWebhookAt
-	}
-	return nil
-}
-
 type WorkspaceProjectSummary struct {
-	state              protoimpl.MessageState `protogen:"open.v1"`
-	Project            string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
-	Documents          int64                  `protobuf:"varint,2,opt,name=documents,proto3" json:"documents,omitempty"`
-	Notes              int64                  `protobuf:"varint,3,opt,name=notes,proto3" json:"notes,omitempty"`
-	ActiveLearnings    int64                  `protobuf:"varint,4,opt,name=active_learnings,json=activeLearnings,proto3" json:"active_learnings,omitempty"`
-	CandidateLearnings int64                  `protobuf:"varint,5,opt,name=candidate_learnings,json=candidateLearnings,proto3" json:"candidate_learnings,omitempty"`
-	OpenReviews        int64                  `protobuf:"varint,6,opt,name=open_reviews,json=openReviews,proto3" json:"open_reviews,omitempty"`
-	ActiveTutorials    int64                  `protobuf:"varint,7,opt,name=active_tutorials,json=activeTutorials,proto3" json:"active_tutorials,omitempty"`
-	ActiveJobs         int64                  `protobuf:"varint,8,opt,name=active_jobs,json=activeJobs,proto3" json:"active_jobs,omitempty"`
-	FailedJobs         int64                  `protobuf:"varint,9,opt,name=failed_jobs,json=failedJobs,proto3" json:"failed_jobs,omitempty"`
-	Benchmarks         int64                  `protobuf:"varint,10,opt,name=benchmarks,proto3" json:"benchmarks,omitempty"`
-	LastUpdatedAt      *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=last_updated_at,json=lastUpdatedAt,proto3" json:"last_updated_at,omitempty"`
-	OpenPrs            int64                  `protobuf:"varint,12,opt,name=open_prs,json=openPrs,proto3" json:"open_prs,omitempty"`
-	OpenIssues         int64                  `protobuf:"varint,13,opt,name=open_issues,json=openIssues,proto3" json:"open_issues,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Project       string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
+	OpenReviews   int64                  `protobuf:"varint,6,opt,name=open_reviews,json=openReviews,proto3" json:"open_reviews,omitempty"`
+	LastUpdatedAt *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=last_updated_at,json=lastUpdatedAt,proto3" json:"last_updated_at,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *WorkspaceProjectSummary) Reset() {
@@ -380,34 +261,6 @@ func (x *WorkspaceProjectSummary) GetProject() string {
 	return ""
 }
 
-func (x *WorkspaceProjectSummary) GetDocuments() int64 {
-	if x != nil {
-		return x.Documents
-	}
-	return 0
-}
-
-func (x *WorkspaceProjectSummary) GetNotes() int64 {
-	if x != nil {
-		return x.Notes
-	}
-	return 0
-}
-
-func (x *WorkspaceProjectSummary) GetActiveLearnings() int64 {
-	if x != nil {
-		return x.ActiveLearnings
-	}
-	return 0
-}
-
-func (x *WorkspaceProjectSummary) GetCandidateLearnings() int64 {
-	if x != nil {
-		return x.CandidateLearnings
-	}
-	return 0
-}
-
 func (x *WorkspaceProjectSummary) GetOpenReviews() int64 {
 	if x != nil {
 		return x.OpenReviews
@@ -415,111 +268,9 @@ func (x *WorkspaceProjectSummary) GetOpenReviews() int64 {
 	return 0
 }
 
-func (x *WorkspaceProjectSummary) GetActiveTutorials() int64 {
-	if x != nil {
-		return x.ActiveTutorials
-	}
-	return 0
-}
-
-func (x *WorkspaceProjectSummary) GetActiveJobs() int64 {
-	if x != nil {
-		return x.ActiveJobs
-	}
-	return 0
-}
-
-func (x *WorkspaceProjectSummary) GetFailedJobs() int64 {
-	if x != nil {
-		return x.FailedJobs
-	}
-	return 0
-}
-
-func (x *WorkspaceProjectSummary) GetBenchmarks() int64 {
-	if x != nil {
-		return x.Benchmarks
-	}
-	return 0
-}
-
 func (x *WorkspaceProjectSummary) GetLastUpdatedAt() *timestamppb.Timestamp {
 	if x != nil {
 		return x.LastUpdatedAt
-	}
-	return nil
-}
-
-func (x *WorkspaceProjectSummary) GetOpenPrs() int64 {
-	if x != nil {
-		return x.OpenPrs
-	}
-	return 0
-}
-
-func (x *WorkspaceProjectSummary) GetOpenIssues() int64 {
-	if x != nil {
-		return x.OpenIssues
-	}
-	return 0
-}
-
-type WorkspaceJobsSnapshot struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	Jobs           []*EnrichmentJob       `protobuf:"bytes,1,rep,name=jobs,proto3" json:"jobs,omitempty"`
-	CountsByStatus map[string]int64       `protobuf:"bytes,2,rep,name=counts_by_status,json=countsByStatus,proto3" json:"counts_by_status,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
-	SampledAt      *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=sampled_at,json=sampledAt,proto3" json:"sampled_at,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
-}
-
-func (x *WorkspaceJobsSnapshot) Reset() {
-	*x = WorkspaceJobsSnapshot{}
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[3]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *WorkspaceJobsSnapshot) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*WorkspaceJobsSnapshot) ProtoMessage() {}
-
-func (x *WorkspaceJobsSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[3]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use WorkspaceJobsSnapshot.ProtoReflect.Descriptor instead.
-func (*WorkspaceJobsSnapshot) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_workspace_proto_rawDescGZIP(), []int{3}
-}
-
-func (x *WorkspaceJobsSnapshot) GetJobs() []*EnrichmentJob {
-	if x != nil {
-		return x.Jobs
-	}
-	return nil
-}
-
-func (x *WorkspaceJobsSnapshot) GetCountsByStatus() map[string]int64 {
-	if x != nil {
-		return x.CountsByStatus
-	}
-	return nil
-}
-
-func (x *WorkspaceJobsSnapshot) GetSampledAt() *timestamppb.Timestamp {
-	if x != nil {
-		return x.SampledAt
 	}
 	return nil
 }
@@ -542,7 +293,7 @@ type WorkspaceActivityItem struct {
 
 func (x *WorkspaceActivityItem) Reset() {
 	*x = WorkspaceActivityItem{}
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[4]
+	mi := &file_krakozhia_v1_workspace_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -554,7 +305,7 @@ func (x *WorkspaceActivityItem) String() string {
 func (*WorkspaceActivityItem) ProtoMessage() {}
 
 func (x *WorkspaceActivityItem) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[4]
+	mi := &file_krakozhia_v1_workspace_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -567,7 +318,7 @@ func (x *WorkspaceActivityItem) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceActivityItem.ProtoReflect.Descriptor instead.
 func (*WorkspaceActivityItem) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_workspace_proto_rawDescGZIP(), []int{4}
+	return file_krakozhia_v1_workspace_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *WorkspaceActivityItem) GetSeq() uint64 {
@@ -627,23 +378,20 @@ func (x *WorkspaceActivityItem) GetOccurredAt() *timestamppb.Timestamp {
 }
 
 type WorkspaceSnapshot struct {
-	state              protoimpl.MessageState     `protogen:"open.v1"`
-	Seq                uint64                     `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
-	Health             *WorkspaceHealth           `protobuf:"bytes,2,opt,name=health,proto3" json:"health,omitempty"`
-	Stats              *StoreStats                `protobuf:"bytes,3,opt,name=stats,proto3" json:"stats,omitempty"`
-	Reviews            []*ReviewSummary           `protobuf:"bytes,4,rep,name=reviews,proto3" json:"reviews,omitempty"`
-	CandidateLearnings []*Learning                `protobuf:"bytes,5,rep,name=candidate_learnings,json=candidateLearnings,proto3" json:"candidate_learnings,omitempty"`
-	Tutorials          []*TutorialSummary         `protobuf:"bytes,6,rep,name=tutorials,proto3" json:"tutorials,omitempty"`
-	Projects           []*WorkspaceProjectSummary `protobuf:"bytes,7,rep,name=projects,proto3" json:"projects,omitempty"`
-	Jobs               *WorkspaceJobsSnapshot     `protobuf:"bytes,8,opt,name=jobs,proto3" json:"jobs,omitempty"`
-	RecentActivity     []*WorkspaceActivityItem   `protobuf:"bytes,9,rep,name=recent_activity,json=recentActivity,proto3" json:"recent_activity,omitempty"`
-	unknownFields      protoimpl.UnknownFields
-	sizeCache          protoimpl.SizeCache
+	state          protoimpl.MessageState     `protogen:"open.v1"`
+	Seq            uint64                     `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
+	Health         *WorkspaceHealth           `protobuf:"bytes,2,opt,name=health,proto3" json:"health,omitempty"`
+	Stats          *StoreStats                `protobuf:"bytes,3,opt,name=stats,proto3" json:"stats,omitempty"`
+	Reviews        []*ReviewSummary           `protobuf:"bytes,4,rep,name=reviews,proto3" json:"reviews,omitempty"`
+	Projects       []*WorkspaceProjectSummary `protobuf:"bytes,7,rep,name=projects,proto3" json:"projects,omitempty"`
+	RecentActivity []*WorkspaceActivityItem   `protobuf:"bytes,9,rep,name=recent_activity,json=recentActivity,proto3" json:"recent_activity,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *WorkspaceSnapshot) Reset() {
 	*x = WorkspaceSnapshot{}
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[5]
+	mi := &file_krakozhia_v1_workspace_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -655,7 +403,7 @@ func (x *WorkspaceSnapshot) String() string {
 func (*WorkspaceSnapshot) ProtoMessage() {}
 
 func (x *WorkspaceSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[5]
+	mi := &file_krakozhia_v1_workspace_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -668,7 +416,7 @@ func (x *WorkspaceSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceSnapshot.ProtoReflect.Descriptor instead.
 func (*WorkspaceSnapshot) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_workspace_proto_rawDescGZIP(), []int{5}
+	return file_krakozhia_v1_workspace_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *WorkspaceSnapshot) GetSeq() uint64 {
@@ -699,30 +447,9 @@ func (x *WorkspaceSnapshot) GetReviews() []*ReviewSummary {
 	return nil
 }
 
-func (x *WorkspaceSnapshot) GetCandidateLearnings() []*Learning {
-	if x != nil {
-		return x.CandidateLearnings
-	}
-	return nil
-}
-
-func (x *WorkspaceSnapshot) GetTutorials() []*TutorialSummary {
-	if x != nil {
-		return x.Tutorials
-	}
-	return nil
-}
-
 func (x *WorkspaceSnapshot) GetProjects() []*WorkspaceProjectSummary {
 	if x != nil {
 		return x.Projects
-	}
-	return nil
-}
-
-func (x *WorkspaceSnapshot) GetJobs() *WorkspaceJobsSnapshot {
-	if x != nil {
-		return x.Jobs
 	}
 	return nil
 }
@@ -743,7 +470,7 @@ type WorkspaceProjectsUpdated struct {
 
 func (x *WorkspaceProjectsUpdated) Reset() {
 	*x = WorkspaceProjectsUpdated{}
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[6]
+	mi := &file_krakozhia_v1_workspace_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -755,7 +482,7 @@ func (x *WorkspaceProjectsUpdated) String() string {
 func (*WorkspaceProjectsUpdated) ProtoMessage() {}
 
 func (x *WorkspaceProjectsUpdated) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[6]
+	mi := &file_krakozhia_v1_workspace_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -768,7 +495,7 @@ func (x *WorkspaceProjectsUpdated) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceProjectsUpdated.ProtoReflect.Descriptor instead.
 func (*WorkspaceProjectsUpdated) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_workspace_proto_rawDescGZIP(), []int{6}
+	return file_krakozhia_v1_workspace_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *WorkspaceProjectsUpdated) GetProjects() []*WorkspaceProjectSummary {
@@ -789,11 +516,6 @@ type WorkspaceDelta struct {
 	//
 	//	*WorkspaceDelta_ReviewUpserted
 	//	*WorkspaceDelta_ReviewRemovedId
-	//	*WorkspaceDelta_LearningUpserted
-	//	*WorkspaceDelta_LearningRemovedId
-	//	*WorkspaceDelta_TutorialUpserted
-	//	*WorkspaceDelta_TutorialRemovedId
-	//	*WorkspaceDelta_JobsUpdated
 	//	*WorkspaceDelta_ProjectsUpdated
 	//	*WorkspaceDelta_StatsUpdated
 	//	*WorkspaceDelta_HealthUpdated
@@ -805,7 +527,7 @@ type WorkspaceDelta struct {
 
 func (x *WorkspaceDelta) Reset() {
 	*x = WorkspaceDelta{}
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[7]
+	mi := &file_krakozhia_v1_workspace_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -817,7 +539,7 @@ func (x *WorkspaceDelta) String() string {
 func (*WorkspaceDelta) ProtoMessage() {}
 
 func (x *WorkspaceDelta) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[7]
+	mi := &file_krakozhia_v1_workspace_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -830,7 +552,7 @@ func (x *WorkspaceDelta) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkspaceDelta.ProtoReflect.Descriptor instead.
 func (*WorkspaceDelta) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_workspace_proto_rawDescGZIP(), []int{7}
+	return file_krakozhia_v1_workspace_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *WorkspaceDelta) GetSeq() uint64 {
@@ -863,51 +585,6 @@ func (x *WorkspaceDelta) GetReviewRemovedId() string {
 		}
 	}
 	return ""
-}
-
-func (x *WorkspaceDelta) GetLearningUpserted() *Learning {
-	if x != nil {
-		if x, ok := x.Change.(*WorkspaceDelta_LearningUpserted); ok {
-			return x.LearningUpserted
-		}
-	}
-	return nil
-}
-
-func (x *WorkspaceDelta) GetLearningRemovedId() string {
-	if x != nil {
-		if x, ok := x.Change.(*WorkspaceDelta_LearningRemovedId); ok {
-			return x.LearningRemovedId
-		}
-	}
-	return ""
-}
-
-func (x *WorkspaceDelta) GetTutorialUpserted() *TutorialSummary {
-	if x != nil {
-		if x, ok := x.Change.(*WorkspaceDelta_TutorialUpserted); ok {
-			return x.TutorialUpserted
-		}
-	}
-	return nil
-}
-
-func (x *WorkspaceDelta) GetTutorialRemovedId() string {
-	if x != nil {
-		if x, ok := x.Change.(*WorkspaceDelta_TutorialRemovedId); ok {
-			return x.TutorialRemovedId
-		}
-	}
-	return ""
-}
-
-func (x *WorkspaceDelta) GetJobsUpdated() *WorkspaceJobsSnapshot {
-	if x != nil {
-		if x, ok := x.Change.(*WorkspaceDelta_JobsUpdated); ok {
-			return x.JobsUpdated
-		}
-	}
-	return nil
 }
 
 func (x *WorkspaceDelta) GetProjectsUpdated() *WorkspaceProjectsUpdated {
@@ -959,27 +636,6 @@ type WorkspaceDelta_ReviewRemovedId struct {
 	ReviewRemovedId string `protobuf:"bytes,3,opt,name=review_removed_id,json=reviewRemovedId,proto3,oneof"`
 }
 
-type WorkspaceDelta_LearningUpserted struct {
-	// Carries updated learning metadata and status so clients can filter non-candidate items.
-	LearningUpserted *Learning `protobuf:"bytes,4,opt,name=learning_upserted,json=learningUpserted,proto3,oneof"`
-}
-
-type WorkspaceDelta_LearningRemovedId struct {
-	LearningRemovedId string `protobuf:"bytes,5,opt,name=learning_removed_id,json=learningRemovedId,proto3,oneof"`
-}
-
-type WorkspaceDelta_TutorialUpserted struct {
-	TutorialUpserted *TutorialSummary `protobuf:"bytes,6,opt,name=tutorial_upserted,json=tutorialUpserted,proto3,oneof"`
-}
-
-type WorkspaceDelta_TutorialRemovedId struct {
-	TutorialRemovedId string `protobuf:"bytes,7,opt,name=tutorial_removed_id,json=tutorialRemovedId,proto3,oneof"`
-}
-
-type WorkspaceDelta_JobsUpdated struct {
-	JobsUpdated *WorkspaceJobsSnapshot `protobuf:"bytes,8,opt,name=jobs_updated,json=jobsUpdated,proto3,oneof"`
-}
-
 type WorkspaceDelta_ProjectsUpdated struct {
 	ProjectsUpdated *WorkspaceProjectsUpdated `protobuf:"bytes,9,opt,name=projects_updated,json=projectsUpdated,proto3,oneof"`
 }
@@ -999,16 +655,6 @@ type WorkspaceDelta_ActivityAppended struct {
 func (*WorkspaceDelta_ReviewUpserted) isWorkspaceDelta_Change() {}
 
 func (*WorkspaceDelta_ReviewRemovedId) isWorkspaceDelta_Change() {}
-
-func (*WorkspaceDelta_LearningUpserted) isWorkspaceDelta_Change() {}
-
-func (*WorkspaceDelta_LearningRemovedId) isWorkspaceDelta_Change() {}
-
-func (*WorkspaceDelta_TutorialUpserted) isWorkspaceDelta_Change() {}
-
-func (*WorkspaceDelta_TutorialRemovedId) isWorkspaceDelta_Change() {}
-
-func (*WorkspaceDelta_JobsUpdated) isWorkspaceDelta_Change() {}
 
 func (*WorkspaceDelta_ProjectsUpdated) isWorkspaceDelta_Change() {}
 
@@ -1031,7 +677,7 @@ type WatchWorkspaceResponse struct {
 
 func (x *WatchWorkspaceResponse) Reset() {
 	*x = WatchWorkspaceResponse{}
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[8]
+	mi := &file_krakozhia_v1_workspace_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1043,7 +689,7 @@ func (x *WatchWorkspaceResponse) String() string {
 func (*WatchWorkspaceResponse) ProtoMessage() {}
 
 func (x *WatchWorkspaceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_krakozhia_v1_workspace_proto_msgTypes[8]
+	mi := &file_krakozhia_v1_workspace_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1056,7 +702,7 @@ func (x *WatchWorkspaceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WatchWorkspaceResponse.ProtoReflect.Descriptor instead.
 func (*WatchWorkspaceResponse) Descriptor() ([]byte, []int) {
-	return file_krakozhia_v1_workspace_proto_rawDescGZIP(), []int{8}
+	return file_krakozhia_v1_workspace_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *WatchWorkspaceResponse) GetPayload() isWatchWorkspaceResponse_Payload {
@@ -1104,60 +750,28 @@ var File_krakozhia_v1_workspace_proto protoreflect.FileDescriptor
 
 const file_krakozhia_v1_workspace_proto_rawDesc = "" +
 	"\n" +
-	"\x1ckrakozhia/v1/workspace.proto\x12\fkrakozhia.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x19krakozhia/v1/common.proto\"\xe7\x01\n" +
+	"\x1ckrakozhia/v1/workspace.proto\x12\fkrakozhia.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x19krakozhia/v1/common.proto\"u\n" +
 	"\x15WatchWorkspaceRequest\x12#\n" +
-	"\rreviews_limit\x18\x01 \x01(\x05R\freviewsLimit\x12:\n" +
-	"\x19candidate_learnings_limit\x18\x02 \x01(\x05R\x17candidateLearningsLimit\x12'\n" +
-	"\x0ftutorials_limit\x18\x03 \x01(\x05R\x0etutorialsLimit\x12\x1d\n" +
-	"\n" +
-	"jobs_limit\x18\x04 \x01(\x05R\tjobsLimit\x12%\n" +
-	"\x0eactivity_limit\x18\x05 \x01(\x05R\ractivityLimit\"\xae\x05\n" +
+	"\rreviews_limit\x18\x01 \x01(\x05R\freviewsLimit\x12%\n" +
+	"\x0eactivity_limit\x18\x05 \x01(\x05R\ractivityLimitJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05\"\xdd\x02\n" +
 	"\x0fWorkspaceHealth\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x1d\n" +
 	"\n" +
 	"public_url\x18\x02 \x01(\tR\tpublicUrl\x12&\n" +
-	"\x0ftemporal_ui_url\x18\x03 \x01(\tR\rtemporalUiUrl\x12+\n" +
-	"\x11inference_enabled\x18\x04 \x01(\bR\x10inferenceEnabled\x12.\n" +
-	"\x13github_sync_enabled\x18\x05 \x01(\bR\x11githubSyncEnabled\x12)\n" +
-	"\x10temporal_enabled\x18\x06 \x01(\bR\x0ftemporalEnabled\x122\n" +
-	"\x13branch_sync_enabled\x18\a \x01(\bB\x02\x18\x01R\x11branchSyncEnabled\x12'\n" +
-	"\x0fdatabase_status\x18\b \x01(\tR\x0edatabaseStatus\x12)\n" +
-	"\x10inference_status\x18\t \x01(\tR\x0finferenceStatus\x120\n" +
+	"\x0ftemporal_ui_url\x18\x03 \x01(\tR\rtemporalUiUrl\x12)\n" +
+	"\x10temporal_enabled\x18\x06 \x01(\bR\x0ftemporalEnabled\x12'\n" +
+	"\x0fdatabase_status\x18\b \x01(\tR\x0edatabaseStatus\x120\n" +
 	"\x14active_review_agents\x18\n" +
-	" \x01(\x05R\x12activeReviewAgents\x126\n" +
-	"\x17online_tutorial_workers\x18\v \x01(\x05R\x15onlineTutorialWorkers\x129\n" +
+	" \x01(\x05R\x12activeReviewAgents\x129\n" +
 	"\n" +
-	"sampled_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tsampledAt\x124\n" +
-	"\x16github_webhook_enabled\x18\r \x01(\bR\x14githubWebhookEnabled\x12O\n" +
-	"\x16last_github_webhook_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\x13lastGithubWebhookAt\"\xf3\x03\n" +
+	"sampled_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tsampledAtJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\a\x10\bJ\x04\b\t\x10\n" +
+	"J\x04\b\v\x10\fJ\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0f\"\xd6\x01\n" +
 	"\x17WorkspaceProjectSummary\x12\x18\n" +
-	"\aproject\x18\x01 \x01(\tR\aproject\x12\x1c\n" +
-	"\tdocuments\x18\x02 \x01(\x03R\tdocuments\x12\x14\n" +
-	"\x05notes\x18\x03 \x01(\x03R\x05notes\x12)\n" +
-	"\x10active_learnings\x18\x04 \x01(\x03R\x0factiveLearnings\x12/\n" +
-	"\x13candidate_learnings\x18\x05 \x01(\x03R\x12candidateLearnings\x12!\n" +
-	"\fopen_reviews\x18\x06 \x01(\x03R\vopenReviews\x12)\n" +
-	"\x10active_tutorials\x18\a \x01(\x03R\x0factiveTutorials\x12\x1f\n" +
-	"\vactive_jobs\x18\b \x01(\x03R\n" +
-	"activeJobs\x12\x1f\n" +
-	"\vfailed_jobs\x18\t \x01(\x03R\n" +
-	"failedJobs\x12\x1e\n" +
-	"\n" +
-	"benchmarks\x18\n" +
-	" \x01(\x03R\n" +
-	"benchmarks\x12B\n" +
-	"\x0flast_updated_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\rlastUpdatedAt\x12\x19\n" +
-	"\bopen_prs\x18\f \x01(\x03R\aopenPrs\x12\x1f\n" +
-	"\vopen_issues\x18\r \x01(\x03R\n" +
-	"openIssues\"\xa9\x02\n" +
-	"\x15WorkspaceJobsSnapshot\x12/\n" +
-	"\x04jobs\x18\x01 \x03(\v2\x1b.krakozhia.v1.EnrichmentJobR\x04jobs\x12a\n" +
-	"\x10counts_by_status\x18\x02 \x03(\v27.krakozhia.v1.WorkspaceJobsSnapshot.CountsByStatusEntryR\x0ecountsByStatus\x129\n" +
-	"\n" +
-	"sampled_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tsampledAt\x1aA\n" +
-	"\x13CountsByStatusEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"\x9c\x02\n" +
+	"\aproject\x18\x01 \x01(\tR\aproject\x12!\n" +
+	"\fopen_reviews\x18\x06 \x01(\x03R\vopenReviews\x12B\n" +
+	"\x0flast_updated_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\rlastUpdatedAtJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\a\x10\bJ\x04\b\b\x10\tJ\x04\b\t\x10\n" +
+	"J\x04\b\n" +
+	"\x10\vJ\x04\b\f\x10\rJ\x04\b\r\x10\x0e\"\x9c\x02\n" +
 	"\x15WorkspaceActivityItem\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x127\n" +
 	"\x04kind\x18\x02 \x01(\x0e2#.krakozhia.v1.WorkspaceActivityKindR\x04kind\x12\x16\n" +
@@ -1167,52 +781,34 @@ const file_krakozhia_v1_workspace_proto_rawDesc = "" +
 	"\x05title\x18\x06 \x01(\tR\x05title\x12\x16\n" +
 	"\x06detail\x18\a \x01(\tR\x06detail\x12;\n" +
 	"\voccurred_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\n" +
-	"occurredAt\"\x93\x04\n" +
+	"occurredAt\"\xe6\x02\n" +
 	"\x11WorkspaceSnapshot\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x125\n" +
 	"\x06health\x18\x02 \x01(\v2\x1d.krakozhia.v1.WorkspaceHealthR\x06health\x12.\n" +
 	"\x05stats\x18\x03 \x01(\v2\x18.krakozhia.v1.StoreStatsR\x05stats\x125\n" +
-	"\areviews\x18\x04 \x03(\v2\x1b.krakozhia.v1.ReviewSummaryR\areviews\x12G\n" +
-	"\x13candidate_learnings\x18\x05 \x03(\v2\x16.krakozhia.v1.LearningR\x12candidateLearnings\x12;\n" +
-	"\ttutorials\x18\x06 \x03(\v2\x1d.krakozhia.v1.TutorialSummaryR\ttutorials\x12A\n" +
-	"\bprojects\x18\a \x03(\v2%.krakozhia.v1.WorkspaceProjectSummaryR\bprojects\x127\n" +
-	"\x04jobs\x18\b \x01(\v2#.krakozhia.v1.WorkspaceJobsSnapshotR\x04jobs\x12L\n" +
-	"\x0frecent_activity\x18\t \x03(\v2#.krakozhia.v1.WorkspaceActivityItemR\x0erecentActivity\"]\n" +
+	"\areviews\x18\x04 \x03(\v2\x1b.krakozhia.v1.ReviewSummaryR\areviews\x12A\n" +
+	"\bprojects\x18\a \x03(\v2%.krakozhia.v1.WorkspaceProjectSummaryR\bprojects\x12L\n" +
+	"\x0frecent_activity\x18\t \x03(\v2#.krakozhia.v1.WorkspaceActivityItemR\x0erecentActivityJ\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\b\x10\t\"]\n" +
 	"\x18WorkspaceProjectsUpdated\x12A\n" +
-	"\bprojects\x18\x01 \x03(\v2%.krakozhia.v1.WorkspaceProjectSummaryR\bprojects\"\x97\x06\n" +
+	"\bprojects\x18\x01 \x03(\v2%.krakozhia.v1.WorkspaceProjectSummaryR\bprojects\"\xf2\x03\n" +
 	"\x0eWorkspaceDelta\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x12F\n" +
 	"\x0freview_upserted\x18\x02 \x01(\v2\x1b.krakozhia.v1.ReviewSummaryH\x00R\x0ereviewUpserted\x12,\n" +
-	"\x11review_removed_id\x18\x03 \x01(\tH\x00R\x0freviewRemovedId\x12E\n" +
-	"\x11learning_upserted\x18\x04 \x01(\v2\x16.krakozhia.v1.LearningH\x00R\x10learningUpserted\x120\n" +
-	"\x13learning_removed_id\x18\x05 \x01(\tH\x00R\x11learningRemovedId\x12L\n" +
-	"\x11tutorial_upserted\x18\x06 \x01(\v2\x1d.krakozhia.v1.TutorialSummaryH\x00R\x10tutorialUpserted\x120\n" +
-	"\x13tutorial_removed_id\x18\a \x01(\tH\x00R\x11tutorialRemovedId\x12H\n" +
-	"\fjobs_updated\x18\b \x01(\v2#.krakozhia.v1.WorkspaceJobsSnapshotH\x00R\vjobsUpdated\x12S\n" +
+	"\x11review_removed_id\x18\x03 \x01(\tH\x00R\x0freviewRemovedId\x12S\n" +
 	"\x10projects_updated\x18\t \x01(\v2&.krakozhia.v1.WorkspaceProjectsUpdatedH\x00R\x0fprojectsUpdated\x12?\n" +
 	"\rstats_updated\x18\n" +
 	" \x01(\v2\x18.krakozhia.v1.StoreStatsH\x00R\fstatsUpdated\x12F\n" +
 	"\x0ehealth_updated\x18\v \x01(\v2\x1d.krakozhia.v1.WorkspaceHealthH\x00R\rhealthUpdated\x12R\n" +
 	"\x11activity_appended\x18\f \x01(\v2#.krakozhia.v1.WorkspaceActivityItemH\x00R\x10activityAppendedB\b\n" +
-	"\x06change\"\x98\x01\n" +
+	"\x06changeJ\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\x06\x10\aJ\x04\b\a\x10\bJ\x04\b\b\x10\t\"\x98\x01\n" +
 	"\x16WatchWorkspaceResponse\x12=\n" +
 	"\bsnapshot\x18\x01 \x01(\v2\x1f.krakozhia.v1.WorkspaceSnapshotH\x00R\bsnapshot\x124\n" +
 	"\x05delta\x18\x02 \x01(\v2\x1c.krakozhia.v1.WorkspaceDeltaH\x00R\x05deltaB\t\n" +
-	"\apayload*\xd2\x03\n" +
+	"\apayload*\x8d\x01\n" +
 	"\x15WorkspaceActivityKind\x12'\n" +
 	"#WORKSPACE_ACTIVITY_KIND_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1eWORKSPACE_ACTIVITY_KIND_REVIEW\x10\x01\x12!\n" +
-	"\x1dWORKSPACE_ACTIVITY_KIND_AUDIT\x10\x02\x12$\n" +
-	" WORKSPACE_ACTIVITY_KIND_LEARNING\x10\x03\x12$\n" +
-	" WORKSPACE_ACTIVITY_KIND_TUTORIAL\x10\x04\x12$\n" +
-	" WORKSPACE_ACTIVITY_KIND_DOCUMENT\x10\x05\x12 \n" +
-	"\x1cWORKSPACE_ACTIVITY_KIND_NOTE\x10\x06\x12$\n" +
-	" WORKSPACE_ACTIVITY_KIND_RESOURCE\x10\a\x12%\n" +
-	"!WORKSPACE_ACTIVITY_KIND_BENCHMARK\x10\b\x12\x1f\n" +
-	"\x1bWORKSPACE_ACTIVITY_KIND_JOB\x10\t\x12#\n" +
-	"\x1fWORKSPACE_ACTIVITY_KIND_PROJECT\x10\n" +
-	"\x12\"\n" +
-	"\x1eWORKSPACE_ACTIVITY_KIND_GITHUB\x10\v2q\n" +
+	"\x1dWORKSPACE_ACTIVITY_KIND_AUDIT\x10\x02\"\x04\b\x03\x10\v2q\n" +
 	"\x10WorkspaceService\x12]\n" +
 	"\x0eWatchWorkspace\x12#.krakozhia.v1.WatchWorkspaceRequest\x1a$.krakozhia.v1.WatchWorkspaceResponse0\x01BFZDgithub.com/rustatian/krakozhia/internal/gen/krakozhia/v1;krakozhiav1b\x06proto3"
 
@@ -1229,61 +825,46 @@ func file_krakozhia_v1_workspace_proto_rawDescGZIP() []byte {
 }
 
 var file_krakozhia_v1_workspace_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_krakozhia_v1_workspace_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_krakozhia_v1_workspace_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_krakozhia_v1_workspace_proto_goTypes = []any{
 	(WorkspaceActivityKind)(0),       // 0: krakozhia.v1.WorkspaceActivityKind
 	(*WatchWorkspaceRequest)(nil),    // 1: krakozhia.v1.WatchWorkspaceRequest
 	(*WorkspaceHealth)(nil),          // 2: krakozhia.v1.WorkspaceHealth
 	(*WorkspaceProjectSummary)(nil),  // 3: krakozhia.v1.WorkspaceProjectSummary
-	(*WorkspaceJobsSnapshot)(nil),    // 4: krakozhia.v1.WorkspaceJobsSnapshot
-	(*WorkspaceActivityItem)(nil),    // 5: krakozhia.v1.WorkspaceActivityItem
-	(*WorkspaceSnapshot)(nil),        // 6: krakozhia.v1.WorkspaceSnapshot
-	(*WorkspaceProjectsUpdated)(nil), // 7: krakozhia.v1.WorkspaceProjectsUpdated
-	(*WorkspaceDelta)(nil),           // 8: krakozhia.v1.WorkspaceDelta
-	(*WatchWorkspaceResponse)(nil),   // 9: krakozhia.v1.WatchWorkspaceResponse
-	nil,                              // 10: krakozhia.v1.WorkspaceJobsSnapshot.CountsByStatusEntry
-	(*timestamppb.Timestamp)(nil),    // 11: google.protobuf.Timestamp
-	(*EnrichmentJob)(nil),            // 12: krakozhia.v1.EnrichmentJob
-	(*StoreStats)(nil),               // 13: krakozhia.v1.StoreStats
-	(*ReviewSummary)(nil),            // 14: krakozhia.v1.ReviewSummary
-	(*Learning)(nil),                 // 15: krakozhia.v1.Learning
-	(*TutorialSummary)(nil),          // 16: krakozhia.v1.TutorialSummary
+	(*WorkspaceActivityItem)(nil),    // 4: krakozhia.v1.WorkspaceActivityItem
+	(*WorkspaceSnapshot)(nil),        // 5: krakozhia.v1.WorkspaceSnapshot
+	(*WorkspaceProjectsUpdated)(nil), // 6: krakozhia.v1.WorkspaceProjectsUpdated
+	(*WorkspaceDelta)(nil),           // 7: krakozhia.v1.WorkspaceDelta
+	(*WatchWorkspaceResponse)(nil),   // 8: krakozhia.v1.WatchWorkspaceResponse
+	(*timestamppb.Timestamp)(nil),    // 9: google.protobuf.Timestamp
+	(*StoreStats)(nil),               // 10: krakozhia.v1.StoreStats
+	(*ReviewSummary)(nil),            // 11: krakozhia.v1.ReviewSummary
 }
 var file_krakozhia_v1_workspace_proto_depIdxs = []int32{
-	11, // 0: krakozhia.v1.WorkspaceHealth.sampled_at:type_name -> google.protobuf.Timestamp
-	11, // 1: krakozhia.v1.WorkspaceHealth.last_github_webhook_at:type_name -> google.protobuf.Timestamp
-	11, // 2: krakozhia.v1.WorkspaceProjectSummary.last_updated_at:type_name -> google.protobuf.Timestamp
-	12, // 3: krakozhia.v1.WorkspaceJobsSnapshot.jobs:type_name -> krakozhia.v1.EnrichmentJob
-	10, // 4: krakozhia.v1.WorkspaceJobsSnapshot.counts_by_status:type_name -> krakozhia.v1.WorkspaceJobsSnapshot.CountsByStatusEntry
-	11, // 5: krakozhia.v1.WorkspaceJobsSnapshot.sampled_at:type_name -> google.protobuf.Timestamp
-	0,  // 6: krakozhia.v1.WorkspaceActivityItem.kind:type_name -> krakozhia.v1.WorkspaceActivityKind
-	11, // 7: krakozhia.v1.WorkspaceActivityItem.occurred_at:type_name -> google.protobuf.Timestamp
-	2,  // 8: krakozhia.v1.WorkspaceSnapshot.health:type_name -> krakozhia.v1.WorkspaceHealth
-	13, // 9: krakozhia.v1.WorkspaceSnapshot.stats:type_name -> krakozhia.v1.StoreStats
-	14, // 10: krakozhia.v1.WorkspaceSnapshot.reviews:type_name -> krakozhia.v1.ReviewSummary
-	15, // 11: krakozhia.v1.WorkspaceSnapshot.candidate_learnings:type_name -> krakozhia.v1.Learning
-	16, // 12: krakozhia.v1.WorkspaceSnapshot.tutorials:type_name -> krakozhia.v1.TutorialSummary
-	3,  // 13: krakozhia.v1.WorkspaceSnapshot.projects:type_name -> krakozhia.v1.WorkspaceProjectSummary
-	4,  // 14: krakozhia.v1.WorkspaceSnapshot.jobs:type_name -> krakozhia.v1.WorkspaceJobsSnapshot
-	5,  // 15: krakozhia.v1.WorkspaceSnapshot.recent_activity:type_name -> krakozhia.v1.WorkspaceActivityItem
-	3,  // 16: krakozhia.v1.WorkspaceProjectsUpdated.projects:type_name -> krakozhia.v1.WorkspaceProjectSummary
-	14, // 17: krakozhia.v1.WorkspaceDelta.review_upserted:type_name -> krakozhia.v1.ReviewSummary
-	15, // 18: krakozhia.v1.WorkspaceDelta.learning_upserted:type_name -> krakozhia.v1.Learning
-	16, // 19: krakozhia.v1.WorkspaceDelta.tutorial_upserted:type_name -> krakozhia.v1.TutorialSummary
-	4,  // 20: krakozhia.v1.WorkspaceDelta.jobs_updated:type_name -> krakozhia.v1.WorkspaceJobsSnapshot
-	7,  // 21: krakozhia.v1.WorkspaceDelta.projects_updated:type_name -> krakozhia.v1.WorkspaceProjectsUpdated
-	13, // 22: krakozhia.v1.WorkspaceDelta.stats_updated:type_name -> krakozhia.v1.StoreStats
-	2,  // 23: krakozhia.v1.WorkspaceDelta.health_updated:type_name -> krakozhia.v1.WorkspaceHealth
-	5,  // 24: krakozhia.v1.WorkspaceDelta.activity_appended:type_name -> krakozhia.v1.WorkspaceActivityItem
-	6,  // 25: krakozhia.v1.WatchWorkspaceResponse.snapshot:type_name -> krakozhia.v1.WorkspaceSnapshot
-	8,  // 26: krakozhia.v1.WatchWorkspaceResponse.delta:type_name -> krakozhia.v1.WorkspaceDelta
-	1,  // 27: krakozhia.v1.WorkspaceService.WatchWorkspace:input_type -> krakozhia.v1.WatchWorkspaceRequest
-	9,  // 28: krakozhia.v1.WorkspaceService.WatchWorkspace:output_type -> krakozhia.v1.WatchWorkspaceResponse
-	28, // [28:29] is the sub-list for method output_type
-	27, // [27:28] is the sub-list for method input_type
-	27, // [27:27] is the sub-list for extension type_name
-	27, // [27:27] is the sub-list for extension extendee
-	0,  // [0:27] is the sub-list for field type_name
+	9,  // 0: krakozhia.v1.WorkspaceHealth.sampled_at:type_name -> google.protobuf.Timestamp
+	9,  // 1: krakozhia.v1.WorkspaceProjectSummary.last_updated_at:type_name -> google.protobuf.Timestamp
+	0,  // 2: krakozhia.v1.WorkspaceActivityItem.kind:type_name -> krakozhia.v1.WorkspaceActivityKind
+	9,  // 3: krakozhia.v1.WorkspaceActivityItem.occurred_at:type_name -> google.protobuf.Timestamp
+	2,  // 4: krakozhia.v1.WorkspaceSnapshot.health:type_name -> krakozhia.v1.WorkspaceHealth
+	10, // 5: krakozhia.v1.WorkspaceSnapshot.stats:type_name -> krakozhia.v1.StoreStats
+	11, // 6: krakozhia.v1.WorkspaceSnapshot.reviews:type_name -> krakozhia.v1.ReviewSummary
+	3,  // 7: krakozhia.v1.WorkspaceSnapshot.projects:type_name -> krakozhia.v1.WorkspaceProjectSummary
+	4,  // 8: krakozhia.v1.WorkspaceSnapshot.recent_activity:type_name -> krakozhia.v1.WorkspaceActivityItem
+	3,  // 9: krakozhia.v1.WorkspaceProjectsUpdated.projects:type_name -> krakozhia.v1.WorkspaceProjectSummary
+	11, // 10: krakozhia.v1.WorkspaceDelta.review_upserted:type_name -> krakozhia.v1.ReviewSummary
+	6,  // 11: krakozhia.v1.WorkspaceDelta.projects_updated:type_name -> krakozhia.v1.WorkspaceProjectsUpdated
+	10, // 12: krakozhia.v1.WorkspaceDelta.stats_updated:type_name -> krakozhia.v1.StoreStats
+	2,  // 13: krakozhia.v1.WorkspaceDelta.health_updated:type_name -> krakozhia.v1.WorkspaceHealth
+	4,  // 14: krakozhia.v1.WorkspaceDelta.activity_appended:type_name -> krakozhia.v1.WorkspaceActivityItem
+	5,  // 15: krakozhia.v1.WatchWorkspaceResponse.snapshot:type_name -> krakozhia.v1.WorkspaceSnapshot
+	7,  // 16: krakozhia.v1.WatchWorkspaceResponse.delta:type_name -> krakozhia.v1.WorkspaceDelta
+	1,  // 17: krakozhia.v1.WorkspaceService.WatchWorkspace:input_type -> krakozhia.v1.WatchWorkspaceRequest
+	8,  // 18: krakozhia.v1.WorkspaceService.WatchWorkspace:output_type -> krakozhia.v1.WatchWorkspaceResponse
+	18, // [18:19] is the sub-list for method output_type
+	17, // [17:18] is the sub-list for method input_type
+	17, // [17:17] is the sub-list for extension type_name
+	17, // [17:17] is the sub-list for extension extendee
+	0,  // [0:17] is the sub-list for field type_name
 }
 
 func init() { file_krakozhia_v1_workspace_proto_init() }
@@ -1292,20 +873,15 @@ func file_krakozhia_v1_workspace_proto_init() {
 		return
 	}
 	file_krakozhia_v1_common_proto_init()
-	file_krakozhia_v1_workspace_proto_msgTypes[7].OneofWrappers = []any{
+	file_krakozhia_v1_workspace_proto_msgTypes[6].OneofWrappers = []any{
 		(*WorkspaceDelta_ReviewUpserted)(nil),
 		(*WorkspaceDelta_ReviewRemovedId)(nil),
-		(*WorkspaceDelta_LearningUpserted)(nil),
-		(*WorkspaceDelta_LearningRemovedId)(nil),
-		(*WorkspaceDelta_TutorialUpserted)(nil),
-		(*WorkspaceDelta_TutorialRemovedId)(nil),
-		(*WorkspaceDelta_JobsUpdated)(nil),
 		(*WorkspaceDelta_ProjectsUpdated)(nil),
 		(*WorkspaceDelta_StatsUpdated)(nil),
 		(*WorkspaceDelta_HealthUpdated)(nil),
 		(*WorkspaceDelta_ActivityAppended)(nil),
 	}
-	file_krakozhia_v1_workspace_proto_msgTypes[8].OneofWrappers = []any{
+	file_krakozhia_v1_workspace_proto_msgTypes[7].OneofWrappers = []any{
 		(*WatchWorkspaceResponse_Snapshot)(nil),
 		(*WatchWorkspaceResponse_Delta)(nil),
 	}
@@ -1315,7 +891,7 @@ func file_krakozhia_v1_workspace_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_krakozhia_v1_workspace_proto_rawDesc), len(file_krakozhia_v1_workspace_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   10,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

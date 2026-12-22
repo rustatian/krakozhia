@@ -38,9 +38,6 @@ func toGRPCErrorWithConflict(err error, conflictCode codes.Code) error {
 		}
 		return st.Err()
 	}
-	if _, ok := errors.AsType[*store.LearningConflictError](err); ok {
-		return status.Error(codes.AlreadyExists, err.Error())
-	}
 	if _, ok := errors.AsType[httpx.BadRequestError](err); ok {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}

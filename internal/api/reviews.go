@@ -1,3 +1,4 @@
+// Package api defines JSON request and response types for code review and audit endpoints.
 package api
 
 import "github.com/rustatian/krakozhia/internal/store"
@@ -38,7 +39,7 @@ type CreateReviewRequest struct {
 	BaseRef        string                  `json:"base_ref,omitempty"`
 	BaseSHA        string                  `json:"base_sha,omitempty"`
 	HeadSHA        string                  `json:"head_sha,omitempty"`
-	DesignDocID    string                  `json:"design_doc_id,omitempty"`
+	DesignDocMD    string                  `json:"design_doc_md,omitempty"`
 	SnapshotOrigin string                  `json:"snapshot_origin,omitempty"`
 	SourceAgent    string                  `json:"source_agent,omitempty"`
 	Files          []store.ReviewFileInput `json:"files"`
@@ -50,7 +51,7 @@ type AddReviewRevisionRequest struct {
 	Title          string                  `json:"title,omitempty"`
 	BaseSHA        string                  `json:"base_sha,omitempty"`
 	HeadSHA        string                  `json:"head_sha,omitempty"`
-	DesignDocID    string                  `json:"design_doc_id,omitempty"`
+	DesignDocMD    string                  `json:"design_doc_md,omitempty"`
 	SnapshotOrigin string                  `json:"snapshot_origin,omitempty"`
 	SourceAgent    string                  `json:"source_agent,omitempty"`
 	Files          []store.ReviewFileInput `json:"files"`
@@ -72,30 +73,28 @@ type ReviewSummaryResponse struct {
 	store.ReviewSummary
 }
 
-// SaveReviewNotesRequest attaches agent summary, step summary, verified tests, reading order, and WHY notes.
+// SaveReviewNotesRequest attaches agent summary, step summary, verified tests, and reading order.
 type SaveReviewNotesRequest struct {
-	ReviewID       string                     `json:"review_id"`
-	Revision       int                        `json:"revision,omitzero"`
-	Title          string                     `json:"title,omitempty"`
-	DesignDocID    string                     `json:"design_doc_id,omitempty" jsonschema:"Optional krakozhia document ID (for example rapira/issue-365-kv-plugin-design) to render directly in the Overview tab across all revisions without duplicating Markdown. Omit to preserve an already linked design document."`
-	SummaryMD      string                     `json:"summary_md" jsonschema:"Structured technical design overview of the full branch diff (Base -> HEAD) with headings, tables, code snippets, and fenced mermaid flowchart/sequence diagrams. When design_doc_id is linked, summary_md serves as a concise implementation summary alongside the rendered design document."`
-	StepSummaryMD  string                     `json:"step_summary_md,omitempty" jsonschema:"Concise Markdown explanation of changes in this step (Rev N-1 -> Rev N) and their reason. Required for revision 2 and later. Revision compare views display it."`
-	Tests          []store.ReviewTestEntry    `json:"tests,omitempty"`
-	ReadingOrder   []string                   `json:"reading_order"`
-	Diagram        *store.ReviewDiagram       `json:"diagram,omitzero"`
-	DiagramMermaid string                     `json:"diagram_mermaid,omitempty"`
-	SourceAgent    string                     `json:"source_agent,omitempty"`
-	WhyNotes       []store.ReviewWhyNoteInput `json:"why_notes,omitempty"`
-	SkipAudit      bool                       `json:"skip_audit,omitzero" jsonschema:"Skip automatic audit trigger for this revision (default false)"`
+	ReviewID       string                  `json:"review_id"`
+	Revision       int                     `json:"revision,omitzero"`
+	Title          string                  `json:"title,omitempty"`
+	DesignDocMD    string                  `json:"design_doc_md,omitempty" jsonschema:"Optional inline Markdown design document rendered in the Overview tab across all revisions. Omit to preserve an existing design document."`
+	SummaryMD      string                  `json:"summary_md" jsonschema:"Structured technical design overview of the full branch diff (Base -> HEAD) with headings, tables, code snippets, and fenced mermaid flowchart/sequence diagrams."`
+	StepSummaryMD  string                  `json:"step_summary_md,omitempty" jsonschema:"Concise Markdown explanation of changes in this step (Rev N-1 -> Rev N) and their reason. Required for revision 2 and later."`
+	Tests          []store.ReviewTestEntry `json:"tests,omitempty"`
+	ReadingOrder   []string                `json:"reading_order"`
+	Diagram        *store.ReviewDiagram    `json:"diagram,omitzero"`
+	DiagramMermaid string                  `json:"diagram_mermaid,omitempty"`
+	SourceAgent    string                  `json:"source_agent,omitempty"`
+	SkipAudit      bool                    `json:"skip_audit,omitzero" jsonschema:"Skip automatic audit trigger for this revision (default false)"`
 }
 
-// SaveReviewNotesResponse returns the promoted review URL and hunk coverage report.
+// SaveReviewNotesResponse returns the promoted review URL.
 type SaveReviewNotesResponse struct {
-	ReviewID string               `json:"review_id"`
-	Revision int                  `json:"revision"`
-	Status   string               `json:"status"`
-	URL      string               `json:"url"`
-	Coverage store.ReviewCoverage `json:"coverage"`
+	ReviewID string `json:"review_id"`
+	Revision int    `json:"revision"`
+	Status   string `json:"status"`
+	URL      string `json:"url"`
 }
 
 // ReviewDetailResponse returns a complete review revision payload along with its clickable URL.
@@ -119,14 +118,13 @@ type MCPReviewFileStats struct {
 	Hunks         []store.DiffHunk `json:"hunks"`
 }
 
-// MCPGetReviewResponse returns review metadata, summary, file stats, WHY notes, and comments for MCP callers.
+// MCPGetReviewResponse returns review metadata, summary, file stats, and comments for MCP callers.
 type MCPGetReviewResponse struct {
 	URL       string                      `json:"url"`
 	Review    store.Review                `json:"review"`
 	Revisions []store.ReviewRevisionInfo  `json:"revisions"`
 	Revision  store.ReviewRevision        `json:"revision"`
 	Files     []MCPReviewFileStats        `json:"files"`
-	WhyNotes  []store.ReviewWhyNote       `json:"why_notes"`
 	Comments  []store.ReviewCommentThread `json:"comments"`
 }
 

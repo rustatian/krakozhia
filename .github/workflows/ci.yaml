@@ -45,10 +45,6 @@ jobs:
           version: '1.76.0'
           github_token: ${{ github.token }}
       - run: buf lint
-      - run: |
-          if git cat-file -e origin/main:buf.yaml 2>/dev/null; then
-            buf breaking --against '.git#branch=origin/main'
-          fi
       - run: buf build -o proto/krakozhia.binpb
       - run: buf generate proto/krakozhia.binpb
       - run: |
@@ -62,7 +58,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg19
+        image: postgres:19
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: test

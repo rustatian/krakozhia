@@ -10,9 +10,6 @@ option go_package = "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1;kr
 service ReviewService {
   rpc CreateReview(CreateReviewRequest) returns (CreateReviewResponse);
   rpc AddReviewRevision(AddReviewRevisionRequest) returns (AddReviewRevisionResponse);
-  rpc SyncReviewBranch(SyncReviewBranchRequest) returns (SyncReviewBranchResponse) {
-    option deprecated = true;
-  }
   rpc ListReviews(ListReviewsRequest) returns (ListReviewsResponse);
   rpc GetReview(GetReviewRequest) returns (GetReviewResponse);
   rpc GetReviewFile(GetReviewFileRequest) returns (GetReviewFileResponse);
@@ -156,21 +153,6 @@ message ReviewFileMeta {
   bool viewed = 13;
 }
 
-message ReviewWhyNote {
-  int64 id = 1;
-  string review_id = 2;
-  int32 revision = 3;
-  string file_path = 4;
-  CommentSide side = 5;
-  int32 start_line = 6;
-  int32 end_line = 7;
-  int32 order_index = 8;
-  string category = 9;
-  string body_md = 10;
-  repeated CodeReference references = 11;
-  google.protobuf.Timestamp created_at = 12;
-}
-
 message ReviewComment {
   int64 id = 1;
   string review_id = 2;
@@ -190,9 +172,9 @@ message ReviewComment {
 }
 
 message ReviewCommentThread {
+  reserved 3;
   ReviewComment root = 1;
   repeated ReviewComment replies = 2;
-  repeated ReviewWhyNote nearby_why_notes = 3;
 }
 
 message ReviewGraphEdge {
@@ -312,6 +294,7 @@ message ReviewAuditRunPrompt {
 }
 
 message CreateReviewRequest {
+  reserved 8;
   string project = 1;
   string repo_full_name = 2;
   string title = 3;
@@ -319,10 +302,10 @@ message CreateReviewRequest {
   string base_ref = 5;
   string base_sha = 6;
   string head_sha = 7;
-  string design_doc_id = 8;
   SnapshotOrigin snapshot_origin = 9;
   string source_agent = 10;
   repeated ReviewFileInput files = 11;
+  string design_doc_md = 12;
 }
 
 message CreateReviewResponse {
@@ -335,15 +318,16 @@ message CreateReviewResponse {
 }
 
 message AddReviewRevisionRequest {
+  reserved 5;
   string review_id = 1;
   string repo_full_name = 2;
   string title = 3;
   string head_sha = 4;
-  string design_doc_id = 5;
   SnapshotOrigin snapshot_origin = 6;
   string source_agent = 7;
   repeated ReviewFileInput files = 8;
   string base_sha = 9;
+  string design_doc_md = 10;
 }
 
 message AddReviewRevisionResponse {
@@ -353,23 +337,6 @@ message AddReviewRevisionResponse {
   ReviewStatus status = 4;
   string url = 5;
   repeated ReviewFileManifest files = 6;
-}
-
-message SyncReviewBranchRequest {
-  string review_id = 1;
-}
-
-message SyncReviewBranchResponse {
-  string review_id = 1;
-  int32 revision = 2;
-  string head_sha = 3;
-  string base_sha = 4;
-  ReviewStatus status = 5;
-  bool synced = 6;
-  bool up_to_date = 7;
-  int32 commit_count = 8;
-  string message = 9;
-  string url = 10;
 }
 
 message ListReviewsRequest {
@@ -391,18 +358,17 @@ message GetReviewRequest {
 }
 
 message GetReviewResponse {
+  reserved 6, 12;
   string url = 1;
   string audit_workflow_url = 2;
   string temporal_ui_url = 3;
   bool agent_online = 4;
   Review review = 5;
-  Document design_doc = 6;
   repeated ReviewRevisionInfo revisions = 7;
   ReviewRevision revision = 8;
   repeated ReviewFile files = 9;
   repeated ReviewFileMeta files_meta = 10;
   repeated ReviewFileMeta compare_files_meta = 11;
-  repeated ReviewWhyNote why_notes = 12;
   repeated ReviewCommentThread comments = 13;
   ReviewAuditDetail latest_audit = 14;
 }
@@ -491,13 +457,13 @@ message UpdateReviewCommentStatusResponse {
 }
 
 message ReviewAuditDetailPayload {
+  reserved 7;
   string url = 1;
   string audit_workflow_url = 2;
   Review review = 3;
   repeated ReviewRevisionInfo revisions = 4;
   ReviewRevision revision = 5;
   repeated ReviewFile files = 6;
-  repeated ReviewWhyNote why_notes = 7;
   repeated ReviewCommentThread comments = 8;
   ReviewAuditDetail latest_audit = 9;
 }
@@ -512,11 +478,9 @@ message GetReviewAuditContextRequest {
 }
 
 message GetReviewAuditContextResponse {
+  reserved 3, 4, 5;
   ReviewAuditDetailPayload review_detail = 1;
   ReviewAuditDetailPayload base_detail = 2;
-  Document design_doc = 3;
-  GlobalInstructions global_instructions = 4;
-  repeated Learning learnings = 5;
   ReviewAuditDetail prior_audit = 6;
   repeated ReviewSkill review_skills = 7;
 }

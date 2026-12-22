@@ -415,20 +415,6 @@ func (s *Service) ListAuditPromptHistory(ctx context.Context, reviewID, auditID 
 	return s.store.ListReviewAuditPromptHistory(ctx, reviewID, auditID)
 }
 
-func (s *Service) loadDesignDoc(ctx context.Context, designDocID string) (*store.Document, error) {
-	if strings.TrimSpace(designDocID) == "" {
-		return nil, nil
-	}
-	doc, err := s.store.GetDocument(ctx, designDocID, 0)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &doc, nil
-}
-
 func (s *Service) buildReviewDetailResponse(reviewID string, detail store.ReviewDetail) api.ReviewDetailResponse {
 	var auditWFURL string
 	if detail.LatestAudit != nil {
@@ -441,7 +427,7 @@ func (s *Service) buildReviewDetailResponse(reviewID string, detail store.Review
 	}
 }
 
-// GetAuditContext bundles review snapshots, instructions, learnings, and prior triage for audit workers.
+// GetAuditContext bundles review snapshots, prior triage, and matching review skills for audit workers.
 func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string, filterSkills bool, skillNames ...string) (api.ReviewAuditContextResponse, error) {
 	if s.store == nil {
 		return api.ReviewAuditContextResponse{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
@@ -453,15 +439,9 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 	if err != nil {
 		return api.ReviewAuditContextResponse{}, err
 	}
-	if strings.TrimSpace(detail.Review.RepoFullName) == "" {
-		if repo, repoErr := s.store.ResolveReviewRepo(ctx, detail.Review.Project); repoErr == nil {
-			detail.Review.RepoFullName = repo
-		}
-	}
 
 	resp := api.ReviewAuditContextResponse{
 		ReviewDetail: s.buildReviewDetailResponse(detail.Review.ID, detail),
-		Learnings:    []store.Learning{},
 		ReviewSkills: []store.ReviewSkill{},
 	}
 
@@ -479,39 +459,7 @@ func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision
 		}
 	}
 
-	designDoc, docErr := s.loadDesignDoc(ctx, detail.Review.DesignDocID)
-	if docErr != nil {
-		return api.ReviewAuditContextResponse{}, docErr
-	}
-	resp.DesignDoc = designDoc
-
-	if gi, giErr := s.store.GetGlobalInstructions(ctx, 0); giErr == nil {
-		resp.GlobalInstructions = &gi
-	} else if !errors.Is(giErr, store.ErrNotFound) {
-		return api.ReviewAuditContextResponse{}, giErr
-	}
-
 	langs := store.CollectReviewLanguages(detail.Files)
-	filter := store.LearningFilter{
-		Status:         store.LearningStatusActive,
-		Project:        detail.Review.Project,
-		IncludeGeneral: true,
-		Limit:          200,
-	}
-	if len(langs) > 0 {
-		filter.Languages = langs
-		filter.IncludeLanguageAgnostic = true
-	} else {
-		filter.LanguageAgnosticOnly = true
-	}
-	learnings, err := s.store.ListLearnings(ctx, filter)
-	if err != nil {
-		return api.ReviewAuditContextResponse{}, err
-	}
-	if learnings != nil {
-		resp.Learnings = learnings
-	}
-
 	filePaths := store.CollectReviewFilePaths(detail.Files)
 	skillFilter := store.ReviewSkillFilter{
 		Project:        detail.Review.Project,

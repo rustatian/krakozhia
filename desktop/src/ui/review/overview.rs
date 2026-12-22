@@ -11,7 +11,7 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
-use crate::api::{ReviewDesignDoc, ReviewDetail, ReviewRevision};
+use crate::api::{ReviewDetail, ReviewRevision};
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::code_diff::DiffSide;
 use crate::ui::kit::{
@@ -234,51 +234,25 @@ impl ReviewDetailView {
 
     fn open_design_doc_modal(
         &mut self,
-        doc: ReviewDesignDoc,
+        content_md: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mermaid_plugin = self.mermaid_plugin.clone();
-        let title = if doc.title.trim().is_empty() {
-            doc.id.clone()
-        } else {
-            doc.title.clone()
-        };
-        let subtitle = if doc.revision > 0 && doc.revision != doc.current_revision {
-            format!("r{} (latest r{})", doc.revision, doc.current_revision)
-        } else if doc.revision > 0 {
-            format!("r{}", doc.revision)
-        } else {
-            String::new()
-        };
         window.open_dialog(cx, move |dialog, _, cx| {
             let palette = ThemePalette::for_mode(cx.theme().mode);
-            let mut body = v_flex().w_full().min_w_0().gap(px(10.));
-            if !subtitle.is_empty() {
-                body = body.child(
-                    div()
-                        .text_size(px(Metrics::TYPE_DESC))
-                        .text_color(palette.fg_muted)
-                        .child(format!("{} · {subtitle}", doc.id)),
-                );
-            }
-            if doc.content_md.trim().is_empty() {
-                body = body.child(
-                    div()
-                        .text_size(px(Metrics::TYPE_BODY))
-                        .text_color(palette.fg_muted)
-                        .child("No design document content recorded for this revision."),
-                );
-            } else {
-                body = body.child(markdown_view(
-                    SharedString::from(format!("design-doc-modal-{}", doc.id)),
-                    doc.content_md.clone(),
+            let body = v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(10.))
+                .child(markdown_view(
+                    SharedString::from("design-doc-modal"),
+                    content_md.clone(),
                     mermaid_plugin.clone(),
                     palette,
                 ));
-            }
             dialog
-                .title(title.clone())
+                .title("Design document")
                 .width(px(760.))
                 .child(
                     crate::ui::kit::VerticalScrollViewport::new(
@@ -314,16 +288,10 @@ impl ReviewDetailView {
         let mut sections: Vec<AnyElement> = Vec::new();
         let mut toc_entries: Vec<OverviewTocEntry> = Vec::new();
 
-        if let Some(doc) = &detail.design_doc {
-            let doc_empty = doc.content_md.trim().is_empty();
-            let doc_meta = if doc.revision > 0 && doc.revision != doc.current_revision {
-                format!(
-                    "{} · r{} (latest r{})",
-                    doc.title, doc.revision, doc.current_revision
-                )
-            } else {
-                doc.title.clone()
-            };
+        let design_doc_md = detail.review.design_doc_md.as_str();
+        let has_design_content = !design_doc_md.trim().is_empty();
+
+        if has_design_content {
             let view = view.clone();
             sections.push(
                 surface_card(palette)
@@ -349,7 +317,7 @@ impl ReviewDetailView {
                                             .min_w_0()
                                             .text_size(px(Metrics::TYPE_BODY))
                                             .text_color(palette.fg)
-                                            .child(doc_meta),
+                                            .child("Design document"),
                                     ),
                             )
                             .child(action_button(
@@ -359,19 +327,19 @@ impl ReviewDetailView {
                                     icon: Some(IconName::FileText),
                                     variant: ActionVariant::Secondary,
                                     size: ActionSize::Row,
-                                    disabled: doc_empty,
-                                    tooltip: doc_empty.then_some(
-                                        "No design document content recorded for this revision."
-                                            .into(),
-                                    ),
+                                    disabled: false,
+                                    tooltip: None,
                                     palette,
                                 },
                                 move |window, cx| {
                                     view.update(cx, |this, cx| {
-                                        if let Some(doc) =
-                                            this.detail.as_ref().and_then(|d| d.design_doc.clone())
+                                        if let Some(md) = this
+                                            .detail
+                                            .as_ref()
+                                            .map(|d| d.review.design_doc_md.clone())
+                                            .filter(|s| !s.trim().is_empty())
                                         {
-                                            this.open_design_doc_modal(doc, window, cx);
+                                            this.open_design_doc_modal(md, window, cx);
                                         }
                                     });
                                 },
@@ -418,11 +386,6 @@ impl ReviewDetailView {
                 item_index,
             });
         }
-
-        let has_design_content = detail
-            .design_doc
-            .as_ref()
-            .is_some_and(|doc| !doc.content_md.trim().is_empty());
 
         if has_design_content {
             if !rev.summary_md.trim().is_empty() {
@@ -512,20 +475,17 @@ impl ReviewDetailView {
                     item_index,
                 });
             }
-            if let Some(doc) = &detail.design_doc {
-                let doc_id_prefix = format!("overview-doc-{}", doc.id);
-                self.append_markdown_sections(
-                    MarkdownSectionsOpts {
-                        markdown: &doc.content_md,
-                        id_prefix: &doc_id_prefix,
-                        fallback_toc_title: "Design document",
-                        first_card_header: None,
-                        palette,
-                    },
-                    &mut sections,
-                    &mut toc_entries,
-                );
-            }
+            self.append_markdown_sections(
+                MarkdownSectionsOpts {
+                    markdown: design_doc_md,
+                    id_prefix: "overview-doc",
+                    fallback_toc_title: "Design document",
+                    first_card_header: None,
+                    palette,
+                },
+                &mut sections,
+                &mut toc_entries,
+            );
         } else if !rev.summary_md.trim().is_empty() {
             let summary_id_prefix = format!("overview-summary-r{}", rev.revision);
             self.append_markdown_sections(

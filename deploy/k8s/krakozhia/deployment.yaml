@@ -50,35 +50,9 @@ spec:
             # Optional: plaintext ClusterIP-only gRPC listener for in-cluster workers (Bearer auth).
             # - name: KRAKOZHIA_GRPC_INTERNAL_LISTEN
             #   value: ":9091"
-            # Optional: canonical base URL for review and tutorial links (defaults to krakozhia://).
+            # Optional: canonical base URL for review links (defaults to krakozhia://).
             # - name: KRAKOZHIA_PUBLIC_URL
             #   value: "krakozhia://"
-            - name: KRAKOZHIA_VERTEX_PROJECT
-              value: "your-gcp-project-id"
-            - name: KRAKOZHIA_VERTEX_LOCATION
-              value: "global"
-            - name: KRAKOZHIA_INFERENCE_TIMEOUT
-              value: "60s"
-            - name: KRAKOZHIA_EMBED_MODEL
-              value: gemini-embedding-2
-            - name: KRAKOZHIA_CHAT_MODEL
-              value: gemini-helium
-            - name: KRAKOZHIA_RERANK_MODEL
-              value: semantic-ranker-default-004
-            - name: GOOGLE_APPLICATION_CREDENTIALS
-              value: /var/run/secrets/gcp/credentials.json
-            - name: KRAKOZHIA_ENRICH_WORKERS
-              value: "1"
-            # Optional: whole GitHub orgs to sync into raw github_items and milestones.
-            # - name: KRAKOZHIA_GITHUB_OWNERS
-            #   value: "your-org-1,your-org-2"
-            # Optional: standalone owner/repo entries to sync into raw github_items and milestones.
-            # - name: KRAKOZHIA_GITHUB_REPOS
-            #   value: "your-user/repo-1,your-user/repo-2"
-            - name: KRAKOZHIA_GITHUB_SYNC_INTERVAL
-              value: "2h"
-            - name: KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS
-              value: "90"
             # Optional: Temporal cluster frontend for durable multi-agent code reviews.
             # - name: KRAKOZHIA_TEMPORAL_ADDRESS
             #   value: "temporal-frontend.temporal.svc.cluster.local:7233"
@@ -93,10 +67,6 @@ spec:
           envFrom:
             - secretRef:
                 name: krakozhia-config
-          volumeMounts:
-            - name: gcp-credentials
-              mountPath: /var/run/secrets/gcp
-              readOnly: true
           resources:
             requests:
               cpu: 50m
@@ -124,10 +94,3 @@ spec:
             capabilities:
               drop:
                 - ALL
-      volumes:
-        - name: gcp-credentials
-          secret:
-            secretName: krakozhia-gcp-credentials
-            items:
-              - key: credentials.json
-                path: credentials.json

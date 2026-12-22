@@ -14,7 +14,7 @@ import (
 const MaxMaterializedFileSize = 2 << 20
 
 // WriteReviewSnapshotDir materializes a review revision's files, diffs, metadata, and manifest under root.
-func WriteReviewSnapshotDir(root string, rev *store.ReviewDetail, mode os.FileMode, includeWhyNotes bool) error {
+func WriteReviewSnapshotDir(root string, rev *store.ReviewDetail, mode os.FileMode) error {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
 	}
@@ -67,21 +67,15 @@ func WriteReviewSnapshotDir(root string, rev *store.ReviewDetail, mode os.FileMo
 		}
 	}
 
-	var whyNotes []store.ReviewWhyNote
-	if includeWhyNotes {
-		whyNotes = rev.WhyNotes
-	}
 	metaBytes, err := json.Marshal(struct {
 		Review   store.Review                `json:"review"`
 		Revision store.ReviewRevision        `json:"revision"`
 		Files    []reviewFileSummary         `json:"files"`
-		WhyNotes []store.ReviewWhyNote       `json:"why_notes,omitempty"`
 		Comments []store.ReviewCommentThread `json:"comments"`
 	}{
 		Review:   rev.Review,
 		Revision: rev.Revision,
 		Files:    fileSummaries,
-		WhyNotes: whyNotes,
 		Comments: rev.Comments,
 	})
 	if err != nil {

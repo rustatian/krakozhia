@@ -15,7 +15,7 @@ func invalidArgError(msg string) error {
 	return &APIError{Code: codes.InvalidArgument, Message: msg}
 }
 
-// GetReviewAuditContext fetches snapshots, instructions, learnings, and prior triage context for auditing.
+// GetReviewAuditContext fetches snapshots, prior triage context, and matching skills for auditing.
 func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int, lens string, filterSkills bool, skillNames ...string) (api.ReviewAuditContextResponse, error) {
 	cleanID := strings.TrimSpace(reviewID)
 	if cleanID == "" {
@@ -35,22 +35,15 @@ func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, rev
 	if err != nil {
 		return api.ReviewAuditContextResponse{}, wrapGRPCError(callCtx, err)
 	}
-	learnings := make([]store.Learning, 0, len(resp.GetLearnings()))
-	for _, l := range resp.GetLearnings() {
-		learnings = append(learnings, learningFromProto(l))
-	}
 	var detail api.ReviewDetailResponse
 	if d := reviewAuditDetailPayloadFromProto(c.resolveURL, resp.GetReviewDetail()); d != nil {
 		detail = *d
 	}
 	return api.ReviewAuditContextResponse{
-		ReviewDetail:       detail,
-		BaseDetail:         reviewAuditDetailPayloadFromProto(c.resolveURL, resp.GetBaseDetail()),
-		DesignDoc:          documentFromProto(resp.GetDesignDoc()),
-		GlobalInstructions: globalInstructionsFromProto(resp.GetGlobalInstructions()),
-		Learnings:          learnings,
-		PriorAudit:         reviewAuditDetailFromProto(resp.GetPriorAudit()),
-		ReviewSkills:       reviewSkillsFromProto(resp.GetReviewSkills()),
+		ReviewDetail: detail,
+		BaseDetail:   reviewAuditDetailPayloadFromProto(c.resolveURL, resp.GetBaseDetail()),
+		PriorAudit:   reviewAuditDetailFromProto(resp.GetPriorAudit()),
+		ReviewSkills: reviewSkillsFromProto(resp.GetReviewSkills()),
 	}, nil
 }
 

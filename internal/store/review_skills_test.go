@@ -226,15 +226,11 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 		t.Fatalf("resync did not preserve metadata/hash: got %+v want %+v", resynced, created)
 	}
 
-	// Merge old-proj into new-proj and confirm project-scoped skill moves and 0-byte files survive as non-nil [].
-	if _, err := st.MergeProject(ctx, "old-proj", "new-proj"); err != nil {
-		t.Fatalf("MergeProject: %v", err)
-	}
 	got, err := st.GetReviewSkill(ctx, "rust-audit")
 	if err != nil {
 		t.Fatalf("GetReviewSkill: %v", err)
 	}
-	if got.Skill.Project != "new-proj" || len(got.Files) != 5 {
+	if got.Skill.Project != "old-proj" || len(got.Files) != 5 {
 		t.Fatalf("unexpected GetReviewSkill result: %+v", got)
 	}
 	wantOrder := []string{"SKILL.md", "assets/icon.png", "scripts/check.sh", "scripts/empty.py", "scripts/nil.py"}
@@ -282,9 +278,6 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 			t.Fatalf("UpsertReviewSkill(%s): %v", seedSkills[i].Name, err)
 		}
 	}
-	if _, err := st.SetProjectAlias(ctx, "alias-proj", "new-proj"); err != nil {
-		t.Fatalf("SetProjectAlias: %v", err)
-	}
 
 	filterCases := []struct {
 		name   string
@@ -293,7 +286,7 @@ func TestReviewSkillsCRUDScopingAndOverlayPreservation(t *testing.T) {
 	}{
 		{name: "enabled_all", filter: store.ReviewSkillFilter{}, want: []string{"gen-ci", "gen-go", "proj-any", "proj-rust", "rust-audit"}},
 		{name: "general_only", filter: store.ReviewSkillFilter{Project: "general"}, want: []string{"gen-ci", "gen-go", "rust-audit"}},
-		{name: "project_only_via_alias", filter: store.ReviewSkillFilter{Project: "alias-proj"}, want: []string{"proj-any", "proj-rust"}},
+		{name: "project_only", filter: store.ReviewSkillFilter{Project: "new-proj"}, want: []string{"proj-any", "proj-rust"}},
 		{name: "project_and_general_rust_or_agnostic", filter: store.ReviewSkillFilter{Project: "new-proj", IncludeGeneral: true, Languages: []string{"rust"}, IncludeLanguageAgnostic: true}, want: []string{"proj-any", "proj-rust", "rust-audit"}},
 		{name: "language_go_only", filter: store.ReviewSkillFilter{Languages: []string{"go"}}, want: []string{"gen-go"}},
 		{name: "language_agnostic_only", filter: store.ReviewSkillFilter{LanguageAgnosticOnly: true}, want: []string{"proj-any", "rust-audit"}},

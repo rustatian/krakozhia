@@ -5,7 +5,7 @@ use crate::pb::watch_review_events_response::Payload as WatchPayload;
 
 use super::client::{
     DEFAULT_INITIAL_BACKOFF, GrpcClient, STREAM_HEALTHY_RESET_AFTER, StreamFrame,
-    StreamSubscription, review_client, rpc_request, tutorial_client,
+    StreamSubscription, review_client, rpc_request,
 };
 
 pub(crate) fn proto_enum<E: TryFrom<i32> + Default>(raw: i32) -> E {
@@ -16,7 +16,7 @@ pub(crate) fn ts_seconds(ts: Option<prost_types::Timestamp>) -> Option<i64> {
     ts.map(|t| t.seconds)
 }
 
-/// Optional code excerpt attached to findings, comments, why-notes, or diagram nodes.
+/// Optional code excerpt attached to findings, comments, or diagram nodes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodeReference {
     pub file_path: String,
@@ -180,7 +180,7 @@ pub struct ReviewInfo {
     pub branch: String,
     pub base_ref: String,
     pub base_sha: String,
-    pub design_doc_id: String,
+    pub design_doc_md: String,
     pub status: pb::ReviewStatus,
     pub current_revision: i32,
     pub created_at: Option<i64>,
@@ -199,7 +199,7 @@ impl From<pb::Review> for ReviewInfo {
             branch: r.branch,
             base_ref: r.base_ref,
             base_sha: r.base_sha,
-            design_doc_id: r.design_doc_id,
+            design_doc_md: r.design_doc_md,
             status: proto_enum(r.status),
             current_revision: r.current_revision,
             created_at: ts_seconds(r.created_at),
@@ -317,28 +317,6 @@ impl From<pb::ReviewRevision> for ReviewRevision {
             status: proto_enum(r.status),
             source_agent: r.source_agent,
             created_at: ts_seconds(r.created_at),
-        }
-    }
-}
-
-/// Linked design document snapshot rendered inside the Review Overview tab.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReviewDesignDoc {
-    pub id: String,
-    pub title: String,
-    pub current_revision: i32,
-    pub revision: i32,
-    pub content_md: String,
-}
-
-impl From<pb::Document> for ReviewDesignDoc {
-    fn from(d: pb::Document) -> Self {
-        Self {
-            id: d.id,
-            title: d.title,
-            current_revision: d.current_revision,
-            revision: d.revision,
-            content_md: d.content_md,
         }
     }
 }
@@ -864,7 +842,6 @@ pub struct ReviewDetail {
     pub audit_workflow_url: String,
     pub agent_online: bool,
     pub review: ReviewInfo,
-    pub design_doc: Option<ReviewDesignDoc>,
     pub revisions: Vec<ReviewRevisionInfo>,
     pub revision: ReviewRevision,
     pub files_meta: Vec<ReviewFileMeta>,
@@ -903,7 +880,6 @@ impl From<pb::GetReviewResponse> for ReviewDetail {
             audit_workflow_url: r.audit_workflow_url,
             agent_online: r.agent_online,
             review: r.review.map(Into::into).unwrap_or_default(),
-            design_doc: r.design_doc.map(Into::into),
             revisions: r.revisions.into_iter().map(Into::into).collect(),
             revision: r.revision.map(Into::into).unwrap_or_default(),
             files_meta,
@@ -1061,14 +1037,6 @@ pub struct SubmitFixPlanParams {
     pub audit_id: String,
     pub approved_finding_ids: Vec<i64>,
     pub use_queued: bool,
-}
-
-/// Result returned by `TutorialService.RequestTutorialFromReview`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CreatedTutorial {
-    pub id: String,
-    pub title: String,
-    pub url: String,
 }
 
 /// Returns true when an audit status blocks approving the review.
@@ -1510,30 +1478,6 @@ impl GrpcClient {
         })
     }
 
-    /// Requests generation of a Learn the PR tutorial from a review (`Learn PR` modal).
-    pub fn request_tutorial_from_review(
-        &self,
-        review_id: String,
-        focus_prompt: String,
-    ) -> super::client::RpcCall<CreatedTutorial> {
-        self.spawn_unary(move |conn| async move {
-            let mut client = tutorial_client(&conn);
-            let resp = client
-                .request_tutorial_from_review(rpc_request(pb::RequestTutorialFromReviewRequest {
-                    review_id,
-                    focus_prompt,
-                }))
-                .await?
-                .into_inner();
-            let tut = resp.tutorial.unwrap_or_default();
-            Ok(CreatedTutorial {
-                id: tut.id,
-                title: tut.title,
-                url: resp.url,
-            })
-        })
-    }
-
     /// Subscribes as a viewer to `ReviewService.WatchReviewEvents` with reconnect backoff.
     pub fn watch_review_events(&self, review_id: String) -> ReviewEventSubscription {
         self.watch_review_events_with_backoff(
@@ -1907,13 +1851,6 @@ mod tests {
 
     #[tonic::async_trait]
     impl pb::review_service_server::ReviewService for ScriptedReviewSvc {
-        async fn sync_review_branch(
-            &self,
-            _request: tonic::Request<pb::SyncReviewBranchRequest>,
-        ) -> Result<tonic::Response<pb::SyncReviewBranchResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented("removed"))
-        }
-
         async fn watch_review_events(
             &self,
             _request: tonic::Request<pb::WatchReviewEventsRequest>,

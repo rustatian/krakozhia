@@ -186,181 +186,6 @@ func TestConvertCommonEnums(t *testing.T) {
 	}
 }
 
-func TestConvertKBEnums(t *testing.T) {
-	searchFormCases := []struct {
-		raw     string
-		want    pb.SearchForm
-		wantErr bool
-	}{
-		{raw: "", want: pb.SearchForm_SEARCH_FORM_UNSPECIFIED},
-		{raw: " " + store.FormText + " ", want: pb.SearchForm_SEARCH_FORM_TEXT},
-		{raw: "VECTOR", want: pb.SearchForm_SEARCH_FORM_VECTOR},
-		{raw: store.FormHybrid, want: pb.SearchForm_SEARCH_FORM_HYBRID},
-		{raw: "semantic", wantErr: true},
-	}
-	for _, tc := range searchFormCases {
-		t.Run("search_form/"+tc.raw, func(t *testing.T) {
-			got, err := searchFormToProto(tc.raw)
-			if tc.wantErr {
-				assertInvalidArgumentErr(t, err, "invalid search form")
-				return
-			}
-			if err != nil || got != tc.want {
-				t.Fatalf("searchFormToProto(%q) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.want)
-			}
-		})
-	}
-
-	kindCases := []struct {
-		raw     string
-		want    pb.RecordKind
-		wantErr bool
-	}{
-		{raw: "", want: pb.RecordKind_RECORD_KIND_UNSPECIFIED},
-		{raw: " DOC ", want: pb.RecordKind_RECORD_KIND_DOC},
-		{raw: "note", want: pb.RecordKind_RECORD_KIND_NOTE},
-		{raw: "GitHub", want: pb.RecordKind_RECORD_KIND_GITHUB},
-		{raw: "learning", want: pb.RecordKind_RECORD_KIND_LEARNING},
-		{raw: "resource", want: pb.RecordKind_RECORD_KIND_RESOURCE},
-		{raw: "tutorial", wantErr: true},
-	}
-	for _, tc := range kindCases {
-		t.Run("record_kind/"+tc.raw, func(t *testing.T) {
-			got, err := recordKindToProto(tc.raw)
-			if tc.wantErr {
-				assertInvalidArgumentErr(t, err, "invalid record kind")
-				return
-			}
-			if err != nil || got != tc.want {
-				t.Fatalf("recordKindToProto(%q) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.want)
-			}
-		})
-	}
-
-	benchCases := []struct {
-		raw     string
-		proto   pb.BenchmarkStatus
-		str     string
-		wantErr bool
-	}{
-		{raw: "", proto: pb.BenchmarkStatus_BENCHMARK_STATUS_UNSPECIFIED, str: ""},
-		{raw: "BASELINE", proto: pb.BenchmarkStatus_BENCHMARK_STATUS_BASELINE, str: "baseline"},
-		{raw: " kept ", proto: pb.BenchmarkStatus_BENCHMARK_STATUS_KEPT, str: "kept"},
-		{raw: "reverted", proto: pb.BenchmarkStatus_BENCHMARK_STATUS_REVERTED, str: "reverted"},
-		{raw: "info", proto: pb.BenchmarkStatus_BENCHMARK_STATUS_INFO, str: "info"},
-		{raw: "bogus", wantErr: true},
-	}
-	for _, tc := range benchCases {
-		t.Run("benchmark_status/"+tc.raw, func(t *testing.T) {
-			got, err := benchmarkStatusToProto(tc.raw)
-			if tc.wantErr {
-				assertInvalidArgumentErr(t, err, "invalid benchmark status")
-				return
-			}
-			if err != nil || got != tc.proto {
-				t.Fatalf("benchmarkStatusToProto(%q) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.proto)
-			}
-			if back := benchmarkStatusFromProto(got); back != tc.str {
-				t.Fatalf("benchmarkStatusFromProto(%v) = %q, want %q", got, back, tc.str)
-			}
-		})
-	}
-
-	categoryCases := []struct {
-		raw     string
-		proto   pb.LearningCategory
-		str     string
-		wantErr bool
-	}{
-		{raw: "", proto: pb.LearningCategory_LEARNING_CATEGORY_UNSPECIFIED, str: ""},
-		{raw: "style", proto: pb.LearningCategory_LEARNING_CATEGORY_STYLE, str: "style"},
-		{raw: "DISCUSSION", proto: pb.LearningCategory_LEARNING_CATEGORY_DISCUSSION, str: "discussion"},
-		{raw: " workflow ", proto: pb.LearningCategory_LEARNING_CATEGORY_WORKFLOW, str: "workflow"},
-		{raw: "engineering", proto: pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING, str: "engineering"},
-		{raw: "communication", proto: pb.LearningCategory_LEARNING_CATEGORY_COMMUNICATION, str: "communication"},
-		{raw: "unknown", wantErr: true},
-	}
-	for _, tc := range categoryCases {
-		t.Run("learning_category/"+tc.raw, func(t *testing.T) {
-			got, err := learningCategoryToProto(tc.raw)
-			if tc.wantErr {
-				assertInvalidArgumentErr(t, err, "invalid learning category")
-				return
-			}
-			if err != nil || got != tc.proto {
-				t.Fatalf("learningCategoryToProto(%q) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.proto)
-			}
-			if back := learningCategoryFromProto(got); back != tc.str {
-				t.Fatalf("learningCategoryFromProto(%v) = %q, want %q", got, back, tc.str)
-			}
-		})
-	}
-
-	learningStatusCases := []struct {
-		raw     store.LearningStatus
-		proto   pb.LearningStatus
-		back    store.LearningStatus
-		wantErr bool
-	}{
-		{raw: "", proto: pb.LearningStatus_LEARNING_STATUS_UNSPECIFIED, back: ""},
-		{raw: store.LearningStatusActive, proto: pb.LearningStatus_LEARNING_STATUS_ACTIVE, back: store.LearningStatusActive},
-		{raw: " CANDIDATE ", proto: pb.LearningStatus_LEARNING_STATUS_CANDIDATE, back: store.LearningStatusCandidate},
-		{raw: store.LearningStatusPromoted, proto: pb.LearningStatus_LEARNING_STATUS_PROMOTED, back: store.LearningStatusPromoted},
-		{raw: store.LearningStatusArchived, proto: pb.LearningStatus_LEARNING_STATUS_ARCHIVED, back: store.LearningStatusArchived},
-		{raw: store.LearningStatusRejected, proto: pb.LearningStatus_LEARNING_STATUS_REJECTED, back: store.LearningStatusRejected},
-		{raw: "stale", wantErr: true},
-	}
-	for _, tc := range learningStatusCases {
-		t.Run("learning_status/"+string(tc.raw), func(t *testing.T) {
-			got, err := learningStatusToProto(tc.raw)
-			if tc.wantErr {
-				assertInvalidArgumentErr(t, err, "invalid learning status")
-				return
-			}
-			if err != nil || got != tc.proto {
-				t.Fatalf("learningStatusToProto(%q) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.proto)
-			}
-			if back := learningStatusFromProto(got); back != tc.back {
-				t.Fatalf("learningStatusFromProto(%v) = %q, want %q", got, back, tc.back)
-			}
-		})
-	}
-
-	reembedCases := []struct {
-		raw     api.ReembedTarget
-		proto   pb.ReembedTarget
-		back    api.ReembedTarget
-		wantErr bool
-	}{
-		{raw: "", proto: pb.ReembedTarget_REEMBED_TARGET_ALL, back: ""},
-		{raw: " all ", proto: pb.ReembedTarget_REEMBED_TARGET_ALL, back: ""},
-		{raw: api.ReembedTargetChunks, proto: pb.ReembedTarget_REEMBED_TARGET_CHUNKS, back: api.ReembedTargetChunks},
-		{raw: api.ReembedTargetNotes, proto: pb.ReembedTarget_REEMBED_TARGET_NOTES, back: api.ReembedTargetNotes},
-		{raw: api.ReembedTargetGitHub, proto: pb.ReembedTarget_REEMBED_TARGET_GITHUB, back: api.ReembedTargetGitHub},
-		{raw: api.ReembedTargetLearnings, proto: pb.ReembedTarget_REEMBED_TARGET_LEARNINGS, back: api.ReembedTargetLearnings},
-		{raw: api.ReembedTargetResources, proto: pb.ReembedTarget_REEMBED_TARGET_RESOURCES, back: api.ReembedTargetResources},
-		{raw: "docs", wantErr: true},
-	}
-	for _, tc := range reembedCases {
-		t.Run("reembed_target/"+string(tc.raw), func(t *testing.T) {
-			got, err := reembedTargetToProto(tc.raw)
-			if tc.wantErr {
-				assertInvalidArgumentErr(t, err, "invalid reembed target")
-				return
-			}
-			if err != nil || got != tc.proto {
-				t.Fatalf("reembedTargetToProto(%q) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.proto)
-			}
-			if back := reembedTargetFromProto(got); back != tc.back {
-				t.Fatalf("reembedTargetFromProto(%v) = %q, want %q", got, back, tc.back)
-			}
-		})
-	}
-	if back := reembedTargetFromProto(pb.ReembedTarget_REEMBED_TARGET_UNSPECIFIED); back != "" {
-		t.Fatalf("reembedTargetFromProto(UNSPECIFIED) = %q, want empty", back)
-	}
-}
-
 func TestConvertReviewEnums(t *testing.T) {
 	reviewFilterCases := []struct {
 		raw       string
@@ -714,159 +539,15 @@ func TestConvertAuditEnums(t *testing.T) {
 	}
 }
 
-func TestConvertTutorialEnums(t *testing.T) {
-	statusCases := []struct {
-		raw     string
-		proto   pb.TutorialStatus
-		wantAll bool
-		str     string
-		wantErr bool
-	}{
-		{raw: "", proto: pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED, wantAll: false, str: ""},
-		{raw: "ALL", proto: pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED, wantAll: true, str: ""},
-		{raw: store.TutorialStatusRequested, proto: pb.TutorialStatus_TUTORIAL_STATUS_REQUESTED, wantAll: false, str: store.TutorialStatusRequested},
-		{raw: " GENERATING ", proto: pb.TutorialStatus_TUTORIAL_STATUS_GENERATING, wantAll: false, str: store.TutorialStatusGenerating},
-		{raw: store.TutorialStatusReady, proto: pb.TutorialStatus_TUTORIAL_STATUS_READY, wantAll: false, str: store.TutorialStatusReady},
-		{raw: store.TutorialStatusFailed, proto: pb.TutorialStatus_TUTORIAL_STATUS_FAILED, wantAll: false, str: store.TutorialStatusFailed},
-		{raw: store.TutorialStatusCancelled, proto: pb.TutorialStatus_TUTORIAL_STATUS_CANCELLED, wantAll: false, str: store.TutorialStatusCancelled},
-		{raw: "archived", wantErr: true},
-	}
-	for _, tc := range statusCases {
-		t.Run("status/"+tc.raw, func(t *testing.T) {
-			if tc.raw != "ALL" {
-				gotProto, err := tutorialStatusToProto(tc.raw)
-				if tc.wantErr {
-					assertInvalidArgumentErr(t, err, "invalid tutorial status")
-				} else if err != nil || gotProto != tc.proto {
-					t.Fatalf("tutorialStatusToProto(%q) = (%v, %v), want (%v, nil)", tc.raw, gotProto, err, tc.proto)
-				}
-			}
-			gotFilter, allStatuses, err := tutorialStatusFilterToProto(tc.raw)
-			if tc.wantErr {
-				assertInvalidArgumentErr(t, err, "invalid tutorial status")
-				return
-			}
-			if err != nil || gotFilter != tc.proto || allStatuses != tc.wantAll {
-				t.Fatalf("tutorialStatusFilterToProto(%q) = (%v, %v, %v), want (%v, %v, nil)", tc.raw, gotFilter, allStatuses, err, tc.proto, tc.wantAll)
-			}
-			if gotStr := tutorialStatusFromProto(gotFilter); gotStr != tc.str {
-				t.Fatalf("tutorialStatusFromProto(%v) = %q, want %q", gotFilter, gotStr, tc.str)
-			}
-		})
-	}
-
-	noteCatCases := []struct {
-		proto pb.TutorialNoteCategory
-		want  string
-	}{
-		{proto: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_UNSPECIFIED, want: ""},
-		{proto: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_WHY, want: store.TutorialNoteCategoryWhy},
-		{proto: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_INVARIANT, want: store.TutorialNoteCategoryInvariant},
-		{proto: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_GOTCHA, want: store.TutorialNoteCategoryGotcha},
-		{proto: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_SKIP_RISK, want: store.TutorialNoteCategorySkipRisk},
-	}
-	for _, tc := range noteCatCases {
-		t.Run("note_category/"+tc.want, func(t *testing.T) {
-			if got := tutorialNoteCategoryFromProto(tc.proto); got != tc.want {
-				t.Fatalf("tutorialNoteCategoryFromProto(%v) = %q, want %q", tc.proto, got, tc.want)
-			}
-		})
-	}
-
-	visualCases := []struct {
-		proto pb.TutorialVisualKind
-		want  string
-	}{
-		{proto: pb.TutorialVisualKind_TUTORIAL_VISUAL_KIND_UNSPECIFIED, want: ""},
-		{proto: pb.TutorialVisualKind_TUTORIAL_VISUAL_KIND_DIAGRAM, want: store.TutorialVisualKindDiagram},
-		{proto: pb.TutorialVisualKind_TUTORIAL_VISUAL_KIND_COMPARISON, want: store.TutorialVisualKindComparison},
-		{proto: pb.TutorialVisualKind_TUTORIAL_VISUAL_KIND_EXPLORER, want: store.TutorialVisualKindExplorer},
-	}
-	for _, tc := range visualCases {
-		t.Run("visual_kind/"+tc.want, func(t *testing.T) {
-			if got := tutorialVisualKindFromProto(tc.proto); got != tc.want {
-				t.Fatalf("tutorialVisualKindFromProto(%v) = %q, want %q", tc.proto, got, tc.want)
-			}
-		})
-	}
-
-	explorerCases := []struct {
-		proto pb.TutorialExplorerMode
-		want  string
-	}{
-		{proto: pb.TutorialExplorerMode_TUTORIAL_EXPLORER_MODE_UNSPECIFIED, want: ""},
-		{proto: pb.TutorialExplorerMode_TUTORIAL_EXPLORER_MODE_LAYOUT, want: store.TutorialExplorerModeLayout},
-		{proto: pb.TutorialExplorerMode_TUTORIAL_EXPLORER_MODE_MATRIX, want: store.TutorialExplorerModeMatrix},
-		{proto: pb.TutorialExplorerMode_TUTORIAL_EXPLORER_MODE_PRESETS, want: store.TutorialExplorerModePresets},
-	}
-	for _, tc := range explorerCases {
-		t.Run("explorer_mode/"+tc.want, func(t *testing.T) {
-			if got := tutorialExplorerModeFromProto(tc.proto); got != tc.want {
-				t.Fatalf("tutorialExplorerModeFromProto(%v) = %q, want %q", tc.proto, got, tc.want)
-			}
-		})
-	}
-
-	calloutCases := []struct {
-		proto pb.TutorialCalloutKind
-		want  string
-	}{
-		{proto: pb.TutorialCalloutKind_TUTORIAL_CALLOUT_KIND_UNSPECIFIED, want: ""},
-		{proto: pb.TutorialCalloutKind_TUTORIAL_CALLOUT_KIND_BREAKS_IF_SKIPPED, want: store.TutorialCalloutKindBreaksIfSkipped},
-		{proto: pb.TutorialCalloutKind_TUTORIAL_CALLOUT_KIND_INVARIANT, want: store.TutorialCalloutKindInvariant},
-		{proto: pb.TutorialCalloutKind_TUTORIAL_CALLOUT_KIND_GOTCHA, want: store.TutorialCalloutKindGotcha},
-		{proto: pb.TutorialCalloutKind_TUTORIAL_CALLOUT_KIND_TIP, want: store.TutorialCalloutKindTip},
-	}
-	for _, tc := range calloutCases {
-		t.Run("callout_kind/"+tc.want, func(t *testing.T) {
-			if got := tutorialCalloutKindFromProto(tc.proto); got != tc.want {
-				t.Fatalf("tutorialCalloutKindFromProto(%v) = %q, want %q", tc.proto, got, tc.want)
-			}
-		})
-	}
-
-	workerCases := []struct {
-		proto pb.WorkerPresenceStatus
-		want  string
-	}{
-		{proto: pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_UNSPECIFIED, want: ""},
-		{proto: pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_ONLINE, want: api.WorkerStatusOnline},
-		{proto: pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_REPLYING, want: api.WorkerStatusReplying},
-		{proto: pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_OFFLINE, want: api.WorkerStatusOffline},
-	}
-	for _, tc := range workerCases {
-		t.Run("worker_presence/"+tc.want, func(t *testing.T) {
-			if got := workerPresenceFromProto(tc.proto); got != tc.want {
-				t.Fatalf("workerPresenceFromProto(%v) = %q, want %q", tc.proto, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestConvertKBAndCommonStructs(t *testing.T) {
-	ts := time.Date(2026, time.December, 18, 10, 0, 0, 0, time.UTC)
-	tsPB := timestamppb.New(ts)
-
+func TestConvertCommonStructs(t *testing.T) {
 	if reviewDiagramFromProto(nil) != nil {
 		t.Fatal("reviewDiagramFromProto(nil) != nil")
-	}
-	if documentFromProto(nil) != nil {
-		t.Fatal("documentFromProto(nil) != nil")
-	}
-	if chunkFromProto(nil) != nil {
-		t.Fatal("chunkFromProto(nil) != nil")
-	}
-	if globalInstructionsFromProto(nil) != nil {
-		t.Fatal("globalInstructionsFromProto(nil) != nil")
 	}
 	if codeReferencesToProto(nil) != nil {
 		t.Fatal("codeReferencesToProto(nil) != nil")
 	}
 	if codeReferencesFromProto(nil) != nil {
 		t.Fatal("codeReferencesFromProto(nil) != nil")
-	}
-	if similarRefsFromProto(nil) != nil {
-		t.Fatal("similarRefsFromProto(nil) != nil")
 	}
 
 	refs := []store.ReviewCodeReference{{
@@ -890,108 +571,6 @@ func TestConvertKBAndCommonStructs(t *testing.T) {
 	if diagram == nil || diagram.Title != "gRPC Transport" || len(diagram.Groups) != 1 || len(diagram.Nodes) != 1 ||
 		len(diagram.Nodes[0].References) != 1 || len(diagram.Edges) != 1 {
 		t.Fatalf("reviewDiagramFromProto mismatch: %+v", diagram)
-	}
-
-	hit := searchHitFromProto(&pb.SearchHit{
-		Kind: "doc", Id: "krakozhia/plan", DocumentId: "krakozhia/plan", Project: "krakozhia",
-		Type: "plan", State: "active", Title: "Plan", HeadingPath: "H1 > H2",
-		Description: "Plan desc", Snippet: "Plan snip", Url: "/docs/krakozhia/plan", SupersededBy: "krakozhia/plan-v2",
-		Related:     []*pb.RelatedRef{{Kind: "note", Id: "n1", Relation: "supports", Direction: "out", Title: "Note 1", Note: "ctx"}},
-		UpdatedAt:   tsPB,
-		Distance:    new(0.15),
-		TextScore:   new(0.85),
-		RerankScore: new(0.92),
-		Score:       0.90,
-	})
-	if hit.ID != "krakozhia/plan" || hit.URL != "/docs/krakozhia/plan" || len(hit.Related) != 1 ||
-		hit.Distance == nil || *hit.Distance != 0.15 || hit.RerankScore == nil || *hit.RerankScore != 0.92 ||
-		!hit.UpdatedAt.Equal(ts) {
-		t.Fatalf("searchHitFromProto mismatch: %+v", hit)
-	}
-
-	rel := relatedRecordFromProto(&pb.RelatedRecord{
-		Kind: "learning", Id: "l1", Project: "krakozhia", Type: "engineering", State: "active",
-		Title: "L1", Relation: "references", Direction: "in", Depth: 2, Note: "ctx",
-		Distance: new(0.22), Url: "/learnings/l1",
-	})
-	if rel.ID != "l1" || rel.Depth != 2 || rel.Distance == nil || *rel.Distance != 0.22 {
-		t.Fatalf("relatedRecordFromProto mismatch: %+v", rel)
-	}
-
-	doc := documentFromProto(&pb.Document{
-		Id: "krakozhia/spec", Project: "krakozhia", Name: "spec", DocType: "spec", Title: "Spec",
-		Summary: "Summary", Tags: []string{"go", "grpc"}, CurrentRevision: 3, Revision: 2,
-		ContentMd: "# Spec", SourceAgent: "codex", CreatedAt: tsPB, UpdatedAt: tsPB,
-	})
-	if doc == nil || doc.CurrentRevision != 3 || doc.Revision != 2 || len(doc.Tags) != 2 || !doc.CreatedAt.Equal(ts) {
-		t.Fatalf("documentFromProto mismatch: %+v", doc)
-	}
-
-	ch := chunkFromProto(&pb.Chunk{
-		Id: "c1", DocumentId: "krakozhia/spec", SectionIndex: 4, HeadingPath: "Intro", Content: "Body", UpdatedAt: tsPB,
-	})
-	if ch == nil || ch.SectionIndex != 4 || ch.DocumentID != "krakozhia/spec" {
-		t.Fatalf("chunkFromProto mismatch: %+v", ch)
-	}
-
-	note := noteFromProto(&pb.Note{
-		Id: "krakozhia/n1", Project: "krakozhia", NoteType: "decision", Name: "n1",
-		Description: "D", Summary: "S", Tags: []string{"a"}, Content: "C", ContentHash: "h1",
-		SourceAgent: "agy", UpdatedAt: tsPB,
-	})
-	if note.ID != "krakozhia/n1" || note.ContentHash != "h1" || !note.UpdatedAt.Equal(ts) {
-		t.Fatalf("noteFromProto mismatch: %+v", note)
-	}
-
-	pbNoteReq := saveNoteRequestToProto(&api.SaveNoteRequest{
-		ID: "krakozhia/n1", Project: "krakozhia", NoteType: "fact", Name: "n1",
-		Description: "D", Content: "C", SourceAgent: "agy", UpdatedAt: &ts,
-	})
-	if pbNoteReq.GetId() != "krakozhia/n1" || !pbNoteReq.GetUpdatedAt().AsTime().Equal(ts) {
-		t.Fatalf("saveNoteRequestToProto mismatch: %+v", pbNoteReq)
-	}
-
-	bench := benchmarkFromProto(&pb.Benchmark{
-		Id: 11, Project: "krakozhia", Suite: "grpc", Metric: "ns/op", Value: 123.5, Unit: "ns",
-		BaselineId: new(int64(10)), DeltaPct: new(-12.5), GitCommit: "bda0079", Branch: "main",
-		Environment: "mac-m3", Status: pb.BenchmarkStatus_BENCHMARK_STATUS_KEPT, Notes: "faster",
-		DocumentId: new("krakozhia/spec"), SourceAgent: "agy", RecordedAt: tsPB,
-	})
-	if bench.ID != 11 || bench.Status != "kept" || bench.BaselineID == nil || *bench.BaselineID != 10 ||
-		bench.DeltaPct == nil || *bench.DeltaPct != -12.5 || bench.DocumentID == nil || *bench.DocumentID != "krakozhia/spec" {
-		t.Fatalf("benchmarkFromProto mismatch: %+v", bench)
-	}
-
-	gi := globalInstructionsFromProto(&pb.GlobalInstructions{
-		Revision: 7, ContentMd: "# Rules", ContentHash: "abc", SourceAgent: "human", CreatedAt: tsPB,
-	})
-	if gi == nil || gi.Revision != 7 || gi.ContentMD != "# Rules" {
-		t.Fatalf("globalInstructionsFromProto mismatch: %+v", gi)
-	}
-
-	lrn := learningFromProto(&pb.Learning{
-		Id: "lrn_1", Project: "krakozhia", Languages: []string{"go"},
-		Category: pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING, Title: "L", Content: "C", Evidence: "E",
-		Status: pb.LearningStatus_LEARNING_STATUS_PROMOTED, SourceAgent: "agy", CreatedAt: tsPB, UpdatedAt: tsPB,
-	})
-	if lrn.ID != "lrn_1" || lrn.Category != "engineering" || lrn.Status != store.LearningStatusPromoted {
-		t.Fatalf("learningFromProto mismatch: %+v", lrn)
-	}
-
-	sim := similarRefsFromProto([]*pb.SimilarLearningRef{{
-		Id: "lrn_2", Project: "krakozhia", Status: pb.LearningStatus_LEARNING_STATUS_ACTIVE, Title: "Sim", Distance: 0.11,
-	}})
-	if len(sim) != 1 || sim[0].Status != store.LearningStatusActive || sim[0].Distance != 0.11 {
-		t.Fatalf("similarRefsFromProto mismatch: %+v", sim)
-	}
-
-	res := resourceFromProto(&pb.Resource{
-		Id: "res_1", Project: "krakozhia", Languages: []string{"go"}, Topics: []string{"grpc"},
-		Title: "gRPC", Url: "https://grpc.io", WhenToRead: "now", Notes: "good",
-		SourceAgent: "human", CreatedAt: tsPB, UpdatedAt: tsPB,
-	})
-	if res.ID != "res_1" || res.URL != "https://grpc.io" || len(res.Topics) != 1 {
-		t.Fatalf("resourceFromProto mismatch: %+v", res)
 	}
 }
 
@@ -1091,7 +670,7 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 
 	pbRev := &pb.Review{
 		Id: "rev_1", Project: "krakozhia", RepoFullName: "rustatian/krakozhia", Title: "Title",
-		Branch: "feat/x", BaseRef: "main", BaseSha: "89e1e31", DesignDocId: "krakozhia/plan",
+		Branch: "feat/x", BaseRef: "main", BaseSha: "89e1e31", DesignDocMd: "# Plan",
 		Status: pb.ReviewStatus_REVIEW_STATUS_OPEN, CurrentRevision: 2, CreatedAt: tsPB, UpdatedAt: tsPB,
 	}
 	pbRevision := &pb.ReviewRevision{
@@ -1105,10 +684,6 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 		Side: pb.CommentSide_COMMENT_SIDE_AFTER, StartLine: 10, EndLine: 12, CodeSnippet: "x",
 		Author: pb.CommentAuthor_COMMENT_AUTHOR_HUMAN, Body: "fix", Status: pb.CommentStatus_COMMENT_STATUS_OPEN,
 		CreatedAt: tsPB, UpdatedAt: tsPB,
-	}
-	pbWhyNote := &pb.ReviewWhyNote{
-		Id: 7, ReviewId: "rev_1", Revision: 2, FilePath: "client.go", Side: pb.CommentSide_COMMENT_SIDE_AFTER,
-		StartLine: 1, EndLine: 5, OrderIndex: 0, Category: "design", BodyMd: "why", CreatedAt: tsPB,
 	}
 
 	summary := reviewSummaryFromProto(resolve, &pb.ReviewSummary{
@@ -1125,13 +700,12 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 		Revisions:   []*pb.ReviewRevisionInfo{{Revision: 2, HeadSha: "bda0079", StepSummaryMd: "s", Status: pb.RevisionStatus_REVISION_STATUS_READY, SourceAgent: "agy", CreatedAt: tsPB}},
 		Revision:    pbRevision,
 		Files:       []*pb.ReviewFile{{Id: 1, ReviewId: "rev_1", Revision: 2, Path: "client.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, Language: "go", Viewed: true}},
-		WhyNotes:    []*pb.ReviewWhyNote{pbWhyNote},
-		Comments:    []*pb.ReviewCommentThread{{Root: pbComment, Replies: []*pb.ReviewComment{pbComment}, NearbyWhyNotes: []*pb.ReviewWhyNote{pbWhyNote}}},
+		Comments:    []*pb.ReviewCommentThread{{Root: pbComment, Replies: []*pb.ReviewComment{pbComment}}},
 		LatestAudit: pbAuditDetail,
 	})
-	if detail.URL != "https://kb.example/reviews/rev_1" || detail.Review.DesignDocID != "krakozhia/plan" ||
+	if detail.URL != "https://kb.example/reviews/rev_1" || detail.Review.DesignDocMD != "# Plan" ||
 		len(detail.Files) != 1 || !detail.Files[0].Viewed || len(detail.Comments) != 1 || detail.Comments[0].Root.ParentID == nil ||
-		len(detail.Comments[0].NearbyWhyNotes) != 1 || detail.LatestAudit == nil {
+		detail.LatestAudit == nil {
 		t.Fatalf("reviewDetailResponseFromProto mismatch: %+v", detail)
 	}
 
@@ -1158,142 +732,6 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 	}})
 	if len(ctxItems) != 1 || ctxItems[0].GetContentMd() != "# Go" {
 		t.Fatalf("injectedContextItemsToProto mismatch: %+v", ctxItems)
-	}
-}
-
-func TestConvertTutorialStructs(t *testing.T) {
-	ts := time.Date(2026, time.December, 18, 13, 0, 0, 0, time.UTC)
-	tsPB := timestamppb.New(ts)
-	resolve := func(raw string) string {
-		if strings.HasPrefix(raw, "/") {
-			return "https://kb.example" + raw
-		}
-		return raw
-	}
-
-	if tutorialCommentFromProto(nil) != nil {
-		t.Fatal("tutorialCommentFromProto(nil) != nil")
-	}
-
-	pbTut := &pb.Tutorial{
-		Id: "tut_1", ReviewId: new("rev_1"), Project: "krakozhia", Title: "Walkthrough", Subtitle: "gRPC",
-		Language: "en", FocusPrompt: "focus", Status: pb.TutorialStatus_TUTORIAL_STATUS_READY,
-		StatusMessage: "ready", OverviewMd: "# Overview",
-		Scope: &pb.TutorialScope{
-			Included: []*pb.TutorialScopeItem{{Title: "apiclient", Summary: "gRPC client", Files: []string{"client.go"}}},
-			Omitted:  []*pb.TutorialOmittedItem{{Title: "gen", Reason: "generated", ReviewFilePath: "kb.pb.go", ReviewStartLine: 1, ReviewEndLine: 10, Snippet: "pkg"}},
-		},
-		Sources: []*pb.TutorialSourceGroup{{
-			Group: "Docs", Links: []*pb.TutorialSourceLink{{Title: "Plan", Url: "https://kb.example/plan", Note: "ref"}},
-		}},
-		SourceAgent: "agy", SourceConversationId: "conv_1", WorkerId: "worker_1", ClaimToken: "claim_1",
-		HeartbeatAt: tsPB, CreatedAt: tsPB, UpdatedAt: tsPB,
-	}
-
-	tut := tutorialFromProto(pbTut)
-	if tut.ID != "tut_1" || tut.ReviewID == nil || *tut.ReviewID != "rev_1" || tut.Status != store.TutorialStatusReady ||
-		len(tut.Scope.Included) != 1 || len(tut.Scope.Omitted) != 1 || len(tut.Sources) != 1 || tut.HeartbeatAt == nil {
-		t.Fatalf("tutorialFromProto mismatch: %+v", tut)
-	}
-
-	tutSum := tutorialSummaryFromProto(resolve, &pb.TutorialSummary{
-		Tutorial: pbTut, StepCount: 4, CompletedStepCount: 2, OpenCommentCount: 1, Url: "/tutorials/tut_1",
-	})
-	if tutSum.URL != "https://kb.example/tutorials/tut_1" || tutSum.StepCount != 4 || tutSum.CompletedStepCount != 2 {
-		t.Fatalf("tutorialSummaryFromProto mismatch: %+v", tutSum)
-	}
-
-	pbStep := &pb.TutorialStep{
-		Id: 10, TutorialId: "tut_1", StepIndex: 1, Title: "Dial", SummaryMd: "summary", CommitSha: "bda0079", Completed: true,
-		Visuals: []*pb.TutorialVisual{{
-			Kind: pb.TutorialVisualKind_TUTORIAL_VISUAL_KIND_EXPLORER, Title: "Explorer",
-			Cards: []*pb.TutorialComparisonCard{{Title: "Before", Tone: "amber", Summary: "HTTP", Points: []string{"SSE"}}},
-			Explorer: &pb.TutorialExplorer{
-				Mode: pb.TutorialExplorerMode_TUTORIAL_EXPLORER_MODE_LAYOUT, Prompt: "pick",
-				Items: []*pb.TutorialExplorerItem{{Id: "i1", Label: "Client", Meta: "go", Tone: "teal", DetailMd: "md", Steps: []string{"1", "2"}}},
-			},
-		}},
-		Sections: []*pb.TutorialSection{{
-			Id: "s1", Title: "Section", FilePath: "client.go", StartLine: 1, EndLine: 20,
-			IntroMd: "intro", AfterMd: "after", HintMd: "hint", Command: "go test ./...",
-			Callouts: []*pb.TutorialCallout{{Kind: pb.TutorialCalloutKind_TUTORIAL_CALLOUT_KIND_INVARIANT, Title: "Inv", BodyMd: "body"}},
-		}},
-		Checks:    []*pb.TutorialCheck{{Command: "go test ./...", Passed: true, OutputExcerpt: "ok"}},
-		CreatedAt: tsPB,
-	}
-	step := tutorialStepFromProto(pbStep)
-	if step.StepIndex != 1 || !step.Completed || len(step.Visuals) != 1 ||
-		step.Visuals[0].Kind != store.TutorialVisualKindExplorer ||
-		step.Visuals[0].Explorer.Mode != store.TutorialExplorerModeLayout ||
-		len(step.Sections) != 1 || step.Sections[0].Callouts[0].Kind != store.TutorialCalloutKindInvariant ||
-		len(step.Checks) != 1 || !step.Checks[0].Passed {
-		t.Fatalf("tutorialStepFromProto mismatch: %+v", step)
-	}
-
-	evCommentStatus := tutorialEventFromProto(&pb.TutorialEvent{
-		Event: "comment.status", TutorialId: "tut_1", Status: pb.TutorialStatus_TUTORIAL_STATUS_READY,
-		CommentStatus: pb.CommentStatus_COMMENT_STATUS_RESOLVED, StepIndex: new(int32(1)), Completed: new(true),
-		WorkerStatus: pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_ONLINE, Workers: 1, ReplyingCommentId: 3, NextAfterComment: 9,
-	})
-	if evCommentStatus.Status != store.CommentStatusResolved || evCommentStatus.WorkerStatus != api.WorkerStatusOnline ||
-		evCommentStatus.StepIndex == nil || *evCommentStatus.StepIndex != 1 || evCommentStatus.AfterComment != 9 {
-		t.Fatalf("tutorialEventFromProto(comment.status) mismatch: %+v", evCommentStatus)
-	}
-
-	evRegular := tutorialEventFromProto(&pb.TutorialEvent{
-		Event: "tutorial.status", TutorialId: "tut_1", Status: pb.TutorialStatus_TUTORIAL_STATUS_GENERATING,
-	})
-	if evRegular.Status != store.TutorialStatusGenerating {
-		t.Fatalf("tutorialEventFromProto(tutorial.status) mismatch: %+v", evRegular)
-	}
-
-	uploads, err := tutorialStepUploadsToProto([]store.TutorialStepUploadInput{{
-		StepIndex: 1, Title: "Step 1", CommitSHA: "abc",
-		Files: []store.TutorialStepFileInput{{Path: "client.go", ChangeType: " modified ", Language: "go", AddedLines: 4, DeletedLines: 1}},
-	}})
-	if err != nil || len(uploads) != 1 || uploads[0].Files[0].GetChangeType() != pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED {
-		t.Fatalf("tutorialStepUploadsToProto = (%+v, %v)", uploads, err)
-	}
-	if _, badErr := tutorialStepUploadsToProto([]store.TutorialStepUploadInput{{
-		StepIndex: 1, Files: []store.TutorialStepFileInput{{Path: "client.go", ChangeType: "invalid"}},
-	}}); badErr == nil {
-		t.Fatal("expected invalid change_type error from tutorialStepUploadsToProto")
-	} else {
-		assertInvalidArgumentErr(t, badErr, "invalid file change_type")
-	}
-
-	stepManifests := tutorialStepManifestsFromProto([]*pb.TutorialStepManifest{{
-		StepIndex: 1, Title: "Step 1", CommitSha: "abc",
-		Files: []*pb.TutorialFileManifest{{Path: "client.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "go", LineCount: 10, AddedLines: 10}},
-	}})
-	tutFiles := tutorialFilesFromProto([]*pb.TutorialFile{{
-		Id: 1, TutorialId: "tut_1", StepIndex: 1, Path: "client.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, Language: "go", AddedLines: 4,
-	}})
-	tutNotes := tutorialNotesFromProto([]*pb.TutorialNote{{
-		Id: 2, TutorialId: "tut_1", StepIndex: 1, FilePath: "client.go", StartLine: 1, EndLine: 5,
-		Category: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_GOTCHA, BodyMd: "watch out", CreatedAt: tsPB,
-	}})
-	pbTutComment := &pb.TutorialComment{
-		Id: 3, TutorialId: "tut_1", StepIndex: 1, ParentId: new(int64(2)), FilePath: "client.go",
-		Side: pb.CommentSide_COMMENT_SIDE_AFTER, StartLine: 2, EndLine: 2,
-		Author: pb.CommentAuthor_COMMENT_AUTHOR_AGENT, Body: "reply", Status: pb.CommentStatus_COMMENT_STATUS_ADDRESSED,
-		CreatedAt: tsPB, UpdatedAt: tsPB,
-	}
-	tutThreads := tutorialCommentThreadsFromProto([]*pb.TutorialCommentThread{{
-		Root: pbTutComment, Replies: []*pb.TutorialComment{pbTutComment},
-	}})
-	tutDetail := tutorialDetailResponseFromProto(resolve, &pb.GetTutorialResponse{
-		Url: "/tutorials/tut_1", Tutorial: pbTut, Steps: []*pb.TutorialStep{pbStep},
-		Files:    []*pb.TutorialFile{{Id: 1, TutorialId: "tut_1", StepIndex: 1, Path: "client.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED}},
-		Notes:    []*pb.TutorialNote{{Id: 2, TutorialId: "tut_1", StepIndex: 1, Category: pb.TutorialNoteCategory_TUTORIAL_NOTE_CATEGORY_WHY, CreatedAt: tsPB}},
-		Comments: []*pb.TutorialCommentThread{{Root: pbTutComment}},
-	})
-	if len(stepManifests) != 1 || stepManifests[0].Files[0].LineCount != 10 ||
-		len(tutFiles) != 1 || tutFiles[0].ChangeType != store.FileChangeModified ||
-		len(tutNotes) != 1 || tutNotes[0].Category != store.TutorialNoteCategoryGotcha ||
-		len(tutThreads) != 1 || tutThreads[0].Root.ParentID == nil || *tutThreads[0].Root.ParentID != 2 ||
-		tutDetail.URL != "https://kb.example/tutorials/tut_1" || len(tutDetail.Steps) != 1 {
-		t.Fatalf("tutorial detail conversion mismatch: detail=%+v", tutDetail)
 	}
 }
 
@@ -1389,11 +827,6 @@ func (f *fakeAuditServiceServer) GetReviewAuditContext(_ context.Context, req *p
 				Id: req.GetReviewId(), Project: "krakozhia", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN, CurrentRevision: req.GetBaseRevision(), CreatedAt: now, UpdatedAt: now,
 			},
 		},
-		DesignDoc:          &pb.Document{Id: "krakozhia/plan", Project: "krakozhia", Title: "Plan", CreatedAt: now, UpdatedAt: now},
-		GlobalInstructions: &pb.GlobalInstructions{Revision: 4, ContentMd: "# Global", CreatedAt: now},
-		Learnings: []*pb.Learning{{
-			Id: "lrn_1", Project: "krakozhia", Category: pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING, Status: pb.LearningStatus_LEARNING_STATUS_ACTIVE, CreatedAt: now, UpdatedAt: now,
-		}},
 		PriorAudit: f.sampleDetail(),
 	}, nil
 }
@@ -1502,7 +935,7 @@ func TestAuditRPCsAndValidation(t *testing.T) {
 		t.Fatalf("GetReviewAuditContext: %v", err)
 	}
 	if auditCtx.ReviewDetail.URL != "https://kb.example/reviews/rev_1" || auditCtx.BaseDetail == nil ||
-		auditCtx.DesignDoc == nil || auditCtx.GlobalInstructions == nil || len(auditCtx.Learnings) != 1 || auditCtx.PriorAudit == nil ||
+		auditCtx.PriorAudit == nil ||
 		srv.lastCtxReq.Load().GetReviewId() != "rev_1" || srv.lastCtxReq.Load().GetRevision() != 2 || srv.lastCtxReq.Load().GetBaseRevision() != 1 ||
 		srv.lastCtxReq.Load().GetLens() != "codex" {
 		t.Fatalf("GetReviewAuditContext mismatch: resp=%+v req=%+v", auditCtx, srv.lastCtxReq.Load())

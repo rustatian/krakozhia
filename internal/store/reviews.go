@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/rustatian/krakozhia/internal/secrets"
 )
@@ -55,7 +54,6 @@ const (
 	maxDiagramGroups         = 16
 	maxDiagramNodes          = 64
 	maxDiagramEdges          = 128
-	reviewWhyNoteColumns     = `id, review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md, references_json, created_at`
 	reviewCommentColumns     = `id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, references_json, created_at, updated_at`
 )
 
@@ -68,7 +66,7 @@ type Review struct {
 	Branch          string    `json:"branch"`
 	BaseRef         string    `json:"base_ref"`
 	BaseSHA         string    `json:"base_sha"`
-	DesignDocID     string    `json:"design_doc_id,omitempty"`
+	DesignDocMD     string    `json:"design_doc_md,omitempty"`
 	Status          string    `json:"status"`
 	CurrentRevision int       `json:"current_revision"`
 	CreatedAt       time.Time `json:"created_at"`
@@ -178,22 +176,6 @@ type ReviewFile struct {
 	Viewed        bool   `json:"viewed"`
 }
 
-// ReviewWhyNote stores one agent rationale annotation anchored to a file or line span.
-type ReviewWhyNote struct {
-	ID         int64                 `json:"id"`
-	ReviewID   string                `json:"review_id"`
-	Revision   int                   `json:"revision"`
-	FilePath   string                `json:"file_path"`
-	Side       string                `json:"side"`
-	StartLine  int                   `json:"start_line"`
-	EndLine    int                   `json:"end_line"`
-	OrderIndex int                   `json:"order_index"`
-	Category   string                `json:"category,omitempty"`
-	BodyMD     string                `json:"body_md"`
-	References []ReviewCodeReference `json:"references,omitempty"`
-	CreatedAt  time.Time             `json:"created_at"`
-}
-
 // ReviewCodeReference attaches a collapsible code snippet from any repository file to a comment.
 type ReviewCodeReference struct {
 	FilePath  string `json:"file_path" jsonschema:"Repository-relative file path (for example crates/config/src/pool.rs)"`
@@ -222,11 +204,10 @@ type ReviewComment struct {
 	UpdatedAt   time.Time             `json:"updated_at"`
 }
 
-// ReviewCommentThread groups a root comment with its replies and overlapping WHY notes.
+// ReviewCommentThread groups a root comment with its replies.
 type ReviewCommentThread struct {
-	Root           ReviewComment   `json:"root"`
-	Replies        []ReviewComment `json:"replies"`
-	NearbyWhyNotes []ReviewWhyNote `json:"nearby_why_notes"`
+	Root    ReviewComment   `json:"root"`
+	Replies []ReviewComment `json:"replies"`
 }
 
 // ReviewFileMeta holds metadata for one file in a review revision without its full text contents.
@@ -249,7 +230,6 @@ type ReviewFileMeta struct {
 // ReviewPageData contains lightweight metadata for rendering the review workbench without file bodies.
 type ReviewPageData struct {
 	Review      Review                `json:"review"`
-	DesignDoc   *Document             `json:"design_doc,omitempty"`
 	Revisions   []ReviewRevisionInfo  `json:"revisions"`
 	Revision    ReviewRevision        `json:"revision"`
 	Files       []ReviewFileMeta      `json:"files"`
@@ -263,7 +243,6 @@ type ReviewDetail struct {
 	Revisions   []ReviewRevisionInfo  `json:"revisions"`
 	Revision    ReviewRevision        `json:"revision"`
 	Files       []ReviewFile          `json:"files"`
-	WhyNotes    []ReviewWhyNote       `json:"why_notes"`
 	Comments    []ReviewCommentThread `json:"comments"`
 	LatestAudit *ReviewAuditDetail    `json:"latest_audit,omitempty"`
 }
@@ -293,7 +272,7 @@ type CreateReviewInput struct {
 	BaseRef        string            `json:"base_ref,omitempty"`
 	BaseSHA        string            `json:"base_sha,omitempty"`
 	HeadSHA        string            `json:"head_sha,omitempty"`
-	DesignDocID    string            `json:"design_doc_id,omitempty"`
+	DesignDocMD    string            `json:"design_doc_md,omitempty"`
 	SnapshotOrigin string            `json:"snapshot_origin,omitempty"`
 	SourceAgent    string            `json:"source_agent,omitempty"`
 	Files          []ReviewFileInput `json:"files"`
@@ -306,7 +285,7 @@ type AddReviewRevisionInput struct {
 	Title          string            `json:"title,omitempty"`
 	BaseSHA        string            `json:"base_sha,omitempty"`
 	HeadSHA        string            `json:"head_sha,omitempty"`
-	DesignDocID    string            `json:"design_doc_id,omitempty"`
+	DesignDocMD    string            `json:"design_doc_md,omitempty"`
 	SnapshotOrigin string            `json:"snapshot_origin,omitempty"`
 	SourceAgent    string            `json:"source_agent,omitempty"`
 	Files          []ReviewFileInput `json:"files"`
@@ -333,40 +312,26 @@ type CreateReviewResult struct {
 	Files    []ReviewFileManifest `json:"files"`
 }
 
-// ReviewWhyNoteInput specifies one WHY annotation attached to a review revision.
-type ReviewWhyNoteInput struct {
-	FilePath   string                `json:"file_path" jsonschema:"Repository-relative path matching an uploaded file"`
-	Side       string                `json:"side" jsonschema:"Target side: after (default for added/modified lines), before (pure deletions), or file (whole file)"`
-	StartLine  int                   `json:"start_line" jsonschema:"1-based start line for after/before notes; 0 for file notes"`
-	EndLine    int                   `json:"end_line" jsonschema:"1-based inclusive end line for after/before notes; 0 for file notes"`
-	OrderIndex int                   `json:"order_index,omitzero" jsonschema:"Optional reading order index"`
-	Category   string                `json:"category,omitempty" jsonschema:"Optional short category tag (for example safety, perf, api, test)"`
-	BodyMD     string                `json:"body_md" jsonschema:"Concise Markdown WHY explanation"`
-	References []ReviewCodeReference `json:"references,omitempty" jsonschema:"Optional code excerpts for referenced files or symbols outside the diff so reviewers can expand them inline inside the WHY card"`
-}
-
-// SaveReviewNotesInput attaches structured summary, step summary, test verification, reading order, and WHY notes.
+// SaveReviewNotesInput attaches structured summary, step summary, test verification, and reading order.
 type SaveReviewNotesInput struct {
-	ReviewID       string               `json:"review_id"`
-	Revision       int                  `json:"revision,omitzero"`
-	Title          string               `json:"title,omitempty"`
-	DesignDocID    string               `json:"design_doc_id,omitempty"`
-	SummaryMD      string               `json:"summary_md"`
-	StepSummaryMD  string               `json:"step_summary_md,omitempty"`
-	Tests          []ReviewTestEntry    `json:"tests"`
-	ReadingOrder   []string             `json:"reading_order"`
-	Diagram        *ReviewDiagram       `json:"diagram,omitempty"`
-	DiagramMermaid string               `json:"diagram_mermaid,omitempty"`
-	SourceAgent    string               `json:"source_agent,omitempty"`
-	WhyNotes       []ReviewWhyNoteInput `json:"why_notes"`
+	ReviewID       string            `json:"review_id"`
+	Revision       int               `json:"revision,omitzero"`
+	Title          string            `json:"title,omitempty"`
+	DesignDocMD    string            `json:"design_doc_md,omitempty"`
+	SummaryMD      string            `json:"summary_md"`
+	StepSummaryMD  string            `json:"step_summary_md,omitempty"`
+	Tests          []ReviewTestEntry `json:"tests"`
+	ReadingOrder   []string          `json:"reading_order"`
+	Diagram        *ReviewDiagram    `json:"diagram,omitempty"`
+	DiagramMermaid string            `json:"diagram_mermaid,omitempty"`
+	SourceAgent    string            `json:"source_agent,omitempty"`
 }
 
-// SaveReviewNotesResult reports the promoted revision and hunk coverage summary.
+// SaveReviewNotesResult reports the promoted revision.
 type SaveReviewNotesResult struct {
-	ID       string         `json:"id"`
-	Revision int            `json:"revision"`
-	Status   string         `json:"status"`
-	Coverage ReviewCoverage `json:"coverage"`
+	ID       string `json:"id"`
+	Revision int    `json:"revision"`
+	Status   string `json:"status"`
 }
 
 // ReviewFilter narrows review list queries.
@@ -663,28 +628,6 @@ func insertReviewRevisionFilesTx(
 	return manifests, nil
 }
 
-func resolveOptionalReviewDesignDocTx(ctx context.Context, tx pgx.Tx, raw string) (*string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, nil
-	}
-	if _, err := tx.Exec(ctx, `LOCK TABLE project_aliases IN ROW EXCLUSIVE MODE`); err != nil {
-		return nil, err
-	}
-	resolved, err := resolveDocumentIDTx(ctx, tx, trimmed)
-	if err != nil {
-		return nil, err
-	}
-	return &resolved, nil
-}
-
-func mapReviewDesignDocFKError(err error, docID *string) error {
-	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23503" && pgErr.ConstraintName == "reviews_design_doc_id_fkey" && docID != nil {
-		return fmt.Errorf("design document %s: %w", *docID, ErrNotFound)
-	}
-	return err
-}
-
 // CreateReview stores a new review and Revision 1 snapshot in draft state.
 func (s *Store) CreateReview(ctx context.Context, in *CreateReviewInput) (CreateReviewResult, error) {
 	if in == nil {
@@ -705,6 +648,12 @@ func (s *Store) CreateReview(ctx context.Context, in *CreateReviewInput) (Create
 	if err := scanLabeledSecrets("title", title); err != nil {
 		return CreateReviewResult{}, err
 	}
+	designDocMD := strings.TrimSpace(in.DesignDocMD)
+	if designDocMD != "" {
+		if err := scanLabeledSecrets("design_doc_md", designDocMD); err != nil {
+			return CreateReviewResult{}, err
+		}
+	}
 	if err := checkReviewFilesSecrets(files); err != nil {
 		return CreateReviewResult{}, err
 	}
@@ -724,22 +673,13 @@ func (s *Store) CreateReview(ctx context.Context, in *CreateReviewInput) (Create
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	canonicalProject, err := resolveProjectForWriteTx(ctx, tx, project)
-	if err != nil {
-		return CreateReviewResult{}, err
-	}
-	designDocID, err := resolveOptionalReviewDesignDocTx(ctx, tx, in.DesignDocID)
-	if err != nil {
-		return CreateReviewResult{}, err
-	}
-
 	repoFullName := NormalizeRepoFullName(in.RepoFullName)
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO reviews (id, project, repo_full_name, title, branch, base_ref, base_sha, design_doc_id, status, current_revision)
+		INSERT INTO reviews (id, project, repo_full_name, title, branch, base_ref, base_sha, design_doc_md, status, current_revision)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1)`,
-		reviewID, canonicalProject, repoFullName, title, strings.TrimSpace(in.Branch),
-		strings.TrimSpace(in.BaseRef), strings.TrimSpace(in.BaseSHA), designDocID, ReviewStatusDraft); err != nil {
-		return CreateReviewResult{}, mapReviewDesignDocFKError(err, designDocID)
+		reviewID, project, repoFullName, title, strings.TrimSpace(in.Branch),
+		strings.TrimSpace(in.BaseRef), strings.TrimSpace(in.BaseSHA), designDocMD, ReviewStatusDraft); err != nil {
+		return CreateReviewResult{}, err
 	}
 
 	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, 1, in.BaseSHA, in.HeadSHA, snapshotOrigin, in.SourceAgent, files, nil)
@@ -752,7 +692,7 @@ func (s *Store) CreateReview(ctx context.Context, in *CreateReviewInput) (Create
 
 	return CreateReviewResult{
 		ID:       reviewID,
-		Project:  canonicalProject,
+		Project:  project,
 		Revision: 1,
 		Status:   ReviewStatusDraft,
 		Files:    manifests,
@@ -778,6 +718,12 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 			return CreateReviewResult{}, err
 		}
 	}
+	designDocMD := strings.TrimSpace(in.DesignDocMD)
+	if designDocMD != "" {
+		if err := scanLabeledSecrets("design_doc_md", designDocMD); err != nil {
+			return CreateReviewResult{}, err
+		}
+	}
 	if err := checkReviewFilesSecrets(files); err != nil {
 		return CreateReviewResult{}, err
 	}
@@ -791,11 +737,6 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 		return CreateReviewResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-
-	designDocID, err := resolveOptionalReviewDesignDocTx(ctx, tx, in.DesignDocID)
-	if err != nil {
-		return CreateReviewResult{}, err
-	}
 
 	var project, status string
 	var currentRev int
@@ -830,14 +771,14 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 		SET current_revision = $2,
 		    title = CASE WHEN $3 <> '' THEN $3 ELSE title END,
 		    repo_full_name = CASE WHEN repo_full_name = '' AND $4 <> '' THEN $4 ELSE repo_full_name END,
-		    design_doc_id = COALESCE($5, design_doc_id),
+		    design_doc_md = CASE WHEN $5 <> '' THEN $5 ELSE design_doc_md END,
 		    base_sha = CASE WHEN $6 <> '' THEN $6 ELSE base_sha END,
 		    status = CASE WHEN status = 'approved' THEN 'open' ELSE status END,
 		    updated_at = NOW()
 		WHERE id = $1
-		RETURNING status`, reviewID, nextRev, title, repoFullName, designDocID, baseSHA).Scan(&status)
+		RETURNING status`, reviewID, nextRev, title, repoFullName, designDocMD, baseSHA).Scan(&status)
 	if err != nil {
-		return CreateReviewResult{}, mapReviewDesignDocFKError(err, designDocID)
+		return CreateReviewResult{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -852,61 +793,7 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 	}, nil
 }
 
-// ResolveReviewRepo returns the "owner/repo" GitHub repository mapped for a project.
-func (s *Store) ResolveReviewRepo(ctx context.Context, project string) (string, error) {
-	resolvedProject, err := resolveProjectName(ctx, s.pool, project)
-	if err != nil {
-		return "", err
-	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT repo_full_name
-		FROM (
-			SELECT repo_full_name FROM project_repos WHERE project = $1
-			UNION
-			SELECT full_name AS repo_full_name FROM github_repos
-			WHERE (project = $1 OR name = $1) AND NOT is_archived
-		) r
-		WHERE repo_full_name <> ''
-		ORDER BY repo_full_name ASC`, resolvedProject)
-	if err != nil {
-		return "", err
-	}
-	defer rows.Close()
-
-	var candidates []string
-	for rows.Next() {
-		var raw string
-		if err := rows.Scan(&raw); err != nil {
-			return "", err
-		}
-		if norm := NormalizeRepoFullName(raw); norm != "" {
-			candidates = append(candidates, norm)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return "", err
-	}
-	switch len(candidates) {
-	case 0:
-		return "", fmt.Errorf("%w: no GitHub repository mapped for project %q; push a revision with krakozhia review push or sync chats first", ErrInvalidInput, resolvedProject)
-	case 1:
-		return candidates[0], nil
-	default:
-		var matched []string
-		for _, cand := range candidates {
-			_, repoName, _ := strings.Cut(cand, "/")
-			if strings.EqualFold(repoName, resolvedProject) {
-				matched = append(matched, cand)
-			}
-		}
-		if len(matched) == 1 {
-			return matched[0], nil
-		}
-		return "", fmt.Errorf("%w: multiple GitHub repositories mapped for project %q (%s); push a revision with krakozhia review push to bind the repository", ErrInvalidInput, resolvedProject, strings.Join(candidates, ", "))
-	}
-}
-
-// SaveReviewNotes validates WHY annotations, promotes the revision to ready, and computes hunk coverage.
+// SaveReviewNotes saves summary metadata and promotes the revision to ready.
 func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (SaveReviewNotesResult, error) {
 	if in == nil {
 		return SaveReviewNotesResult{}, fmt.Errorf("%w: notes input is required", ErrInvalidInput)
@@ -920,9 +807,9 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 	}
 	cleanIn := *in
 	cleanIn.Title = strings.TrimSpace(normalizeEscapedNamespaces(in.Title))
+	cleanIn.DesignDocMD = strings.TrimSpace(in.DesignDocMD)
 	cleanIn.SummaryMD = strings.TrimSpace(normalizeEscapedNamespaces(in.SummaryMD))
 	cleanIn.StepSummaryMD = strings.TrimSpace(normalizeEscapedNamespaces(in.StepSummaryMD))
-	cleanIn.WhyNotes = normalizeWhyNoteInputs(in.WhyNotes)
 	if err := checkReviewNotesSecrets(&cleanIn); err != nil {
 		return SaveReviewNotesResult{}, err
 	}
@@ -944,11 +831,6 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 		return SaveReviewNotesResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-
-	designDocID, err := resolveOptionalReviewDesignDocTx(ctx, tx, in.DesignDocID)
-	if err != nil {
-		return SaveReviewNotesResult{}, err
-	}
 
 	var currentRev int
 	var reviewStatus string
@@ -997,10 +879,6 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 	if err != nil {
 		return SaveReviewNotesResult{}, err
 	}
-	validatedNotes, err := validateWhyNotes(cleanIn.WhyNotes, fileByPath)
-	if err != nil {
-		return SaveReviewNotesResult{}, err
-	}
 
 	tests := in.Tests
 	if tests == nil {
@@ -1013,30 +891,6 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 	orderJSON, err := json.Marshal(readingOrder)
 	if err != nil {
 		return SaveReviewNotesResult{}, err
-	}
-
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM review_why_notes WHERE review_id = $1 AND revision = $2`,
-		reviewID, targetRev); err != nil {
-		return SaveReviewNotesResult{}, err
-	}
-
-	savedNotes := make([]ReviewWhyNote, 0, len(validatedNotes))
-	for _, n := range validatedNotes {
-		refsJSON, err := marshalReviewCodeReferences(n.References)
-		if err != nil {
-			return SaveReviewNotesResult{}, err
-		}
-		saved, err := scanReviewWhyNote(tx.QueryRow(ctx, `
-			INSERT INTO review_why_notes (review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md, references_json)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
-			RETURNING `+reviewWhyNoteColumns,
-			reviewID, targetRev, n.FilePath, n.Side, n.StartLine, n.EndLine, n.OrderIndex, n.Category, n.BodyMD, refsJSON,
-		))
-		if err != nil {
-			return SaveReviewNotesResult{}, err
-		}
-		savedNotes = append(savedNotes, saved)
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -1060,12 +914,12 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 	if err := tx.QueryRow(ctx, `
 		UPDATE reviews
 		SET title = CASE WHEN $2 <> '' THEN $2 ELSE title END,
-		    design_doc_id = COALESCE($3, design_doc_id),
+		    design_doc_md = CASE WHEN $3 <> '' THEN $3 ELSE design_doc_md END,
 		    status = CASE WHEN status IN ('draft', 'changes_requested') THEN 'open' ELSE status END,
 		    updated_at = NOW()
 		WHERE id = $1
-		RETURNING status`, reviewID, cleanIn.Title, designDocID).Scan(&finalStatus); err != nil {
-		return SaveReviewNotesResult{}, mapReviewDesignDocFKError(err, designDocID)
+		RETURNING status`, reviewID, cleanIn.Title, cleanIn.DesignDocMD).Scan(&finalStatus); err != nil {
+		return SaveReviewNotesResult{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -1076,23 +930,14 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 		ID:       reviewID,
 		Revision: targetRev,
 		Status:   finalStatus,
-		Coverage: ComputeReviewCoverage(files, savedNotes),
 	}, nil
-}
-
-func normalizeWhyNoteInputs(raw []ReviewWhyNoteInput) []ReviewWhyNoteInput {
-	if len(raw) == 0 {
-		return nil
-	}
-	out := slices.Clone(raw)
-	for i := range out {
-		out[i].BodyMD = normalizeEscapedNamespaces(out[i].BodyMD)
-	}
-	return out
 }
 
 func checkReviewNotesSecrets(in *SaveReviewNotesInput) error {
 	if err := scanLabeledSecrets("title", in.Title); err != nil {
+		return err
+	}
+	if err := scanLabeledSecrets("design_doc_md", in.DesignDocMD); err != nil {
 		return err
 	}
 	if err := scanLabeledSecrets("summary_md", in.SummaryMD); err != nil {
@@ -1113,12 +958,6 @@ func checkReviewNotesSecrets(in *SaveReviewNotesInput) error {
 			return err
 		}
 		if err := scanLabeledSecrets(label+".summary", t.Summary); err != nil {
-			return err
-		}
-	}
-	for i := range in.WhyNotes {
-		label := fmt.Sprintf("why_notes[%d]", i)
-		if err := scanLabeledSecrets(label, in.WhyNotes[i].BodyMD); err != nil {
 			return err
 		}
 	}
@@ -1148,74 +987,6 @@ func validateReadingOrder(raw []string, fileByPath map[string]*ReviewFile) ([]st
 	return out, nil
 }
 
-func validateWhyNotes(raw []ReviewWhyNoteInput, fileByPath map[string]*ReviewFile) ([]ReviewWhyNoteInput, error) {
-	hasExplicitOrder := slices.ContainsFunc(raw, func(n ReviewWhyNoteInput) bool {
-		return n.OrderIndex != 0
-	})
-	out := make([]ReviewWhyNoteInput, 0, len(raw))
-	for i := range raw {
-		n := raw[i]
-		cleanPath, err := normalizeReviewPath(n.FilePath)
-		if err != nil {
-			return nil, err
-		}
-		f, ok := fileByPath[cleanPath]
-		if !ok {
-			return nil, fmt.Errorf("%w: why_note references unknown file %q", ErrInvalidInput, cleanPath)
-		}
-		body := strings.TrimSpace(n.BodyMD)
-		if body == "" {
-			return nil, fmt.Errorf("%w: why_note body_md is required for %q", ErrInvalidInput, cleanPath)
-		}
-		side := strings.TrimSpace(n.Side)
-		switch side {
-		case SideFile:
-			if n.StartLine != 0 || n.EndLine != 0 {
-				return nil, fmt.Errorf("%w: file-level why_note for %q must have start_line=0 and end_line=0", ErrInvalidInput, cleanPath)
-			}
-		case SideAfter, SideBefore:
-			if f.OmittedReason != "" {
-				return nil, fmt.Errorf("%w: omitted file %q (%s) supports only side=\"file\" why_notes", ErrInvalidInput, cleanPath, f.OmittedReason)
-			}
-			content := f.AfterContent
-			if side == SideBefore {
-				content = f.BeforeContent
-			}
-			maxLines := CountLines(content)
-			if maxLines == 0 {
-				return nil, fmt.Errorf("%w: file %q has no %s content for line-anchored why_note", ErrInvalidInput, cleanPath, side)
-			}
-			if n.StartLine < 1 || n.EndLine < n.StartLine || n.EndLine > maxLines {
-				return nil, fmt.Errorf("%w: why_note range %d..%d out of bounds for %s (%s has %d lines)",
-					ErrInvalidInput, n.StartLine, n.EndLine, cleanPath, side, maxLines)
-			}
-		default:
-			return nil, fmt.Errorf("%w: invalid why_note side %q", ErrInvalidInput, n.Side)
-		}
-
-		refs, err := normalizeReviewCodeReferences(n.References)
-		if err != nil {
-			return nil, err
-		}
-
-		orderIdx := n.OrderIndex
-		if !hasExplicitOrder {
-			orderIdx = i
-		}
-		out = append(out, ReviewWhyNoteInput{
-			FilePath:   cleanPath,
-			Side:       side,
-			StartLine:  n.StartLine,
-			EndLine:    n.EndLine,
-			OrderIndex: orderIdx,
-			Category:   strings.TrimSpace(n.Category),
-			BodyMD:     body,
-			References: refs,
-		})
-	}
-	return out, nil
-}
-
 // ListReviews returns review summaries ordered by most recently updated first.
 // By default (Status == ""), archived reviews are excluded; pass Status == "all" to include them.
 func (s *Store) ListReviews(ctx context.Context, filter *ReviewFilter) ([]ReviewSummary, error) {
@@ -1229,10 +1000,7 @@ func (s *Store) ListReviews(ctx context.Context, filter *ReviewFilter) ([]Review
 	}
 	limit = min(limit, 200)
 
-	resolvedProject, err := resolveProjectName(ctx, s.pool, f.Project)
-	if err != nil {
-		return nil, err
-	}
+	resolvedProject := strings.TrimSpace(f.Project)
 
 	statusFilter := strings.TrimSpace(f.Status)
 	if statusFilter != "" && statusFilter != "all" {
@@ -1243,7 +1011,7 @@ func (s *Store) ListReviews(ctx context.Context, filter *ReviewFilter) ([]Review
 
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.id, r.project, r.repo_full_name, r.title, r.branch, r.base_ref, r.base_sha,
-		       COALESCE(r.design_doc_id, ''), r.status, r.current_revision, r.created_at, r.updated_at,
+		       r.design_doc_md, r.status, r.current_revision, r.created_at, r.updated_at,
 		       coalesce(f.file_count, 0),
 		       coalesce(f.added_lines, 0),
 		       coalesce(f.deleted_lines, 0),
@@ -1310,7 +1078,7 @@ func (s *Store) GetReviewSummary(ctx context.Context, id string) (ReviewSummary,
 	}
 	row := s.pool.QueryRow(ctx, `
 		SELECT r.id, r.project, r.repo_full_name, r.title, r.branch, r.base_ref, r.base_sha,
-		       COALESCE(r.design_doc_id, ''), r.status, r.current_revision, r.created_at, r.updated_at,
+		       r.design_doc_md, r.status, r.current_revision, r.created_at, r.updated_at,
 		       coalesce(f.file_count, 0),
 		       coalesce(f.added_lines, 0),
 		       coalesce(f.deleted_lines, 0),
@@ -1354,7 +1122,7 @@ func scanReviewSummary(row pgx.Row) (ReviewSummary, error) {
 	var rs ReviewSummary
 	if err := row.Scan(
 		&rs.ID, &rs.Project, &rs.RepoFullName, &rs.Title, &rs.Branch, &rs.BaseRef, &rs.BaseSHA,
-		&rs.DesignDocID, &rs.Status, &rs.CurrentRevision, &rs.CreatedAt, &rs.UpdatedAt,
+		&rs.DesignDocMD, &rs.Status, &rs.CurrentRevision, &rs.CreatedAt, &rs.UpdatedAt,
 		&rs.FileCount, &rs.AddedLines, &rs.DeletedLines,
 		&rs.OpenCommentCount, &rs.LatestRevisionStatus,
 	); err != nil {
@@ -1375,11 +1143,11 @@ func (s *Store) GetReview(ctx context.Context, id string, revision int) (ReviewD
 
 	var r Review
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, COALESCE(design_doc_id, ''), status, current_revision, created_at, updated_at
+		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, design_doc_md, status, current_revision, created_at, updated_at
 		FROM reviews
 		WHERE id = $1`, reviewID).Scan(
 		&r.ID, &r.Project, &r.RepoFullName, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
-		&r.DesignDocID, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+		&r.DesignDocMD, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ReviewDetail{}, ErrNotFound
 	}
@@ -1406,11 +1174,7 @@ func (s *Store) GetReview(ctx context.Context, id string, revision int) (ReviewD
 	if err != nil {
 		return ReviewDetail{}, err
 	}
-	whyNotes, err := s.listReviewWhyNotes(ctx, reviewID, targetRev)
-	if err != nil {
-		return ReviewDetail{}, err
-	}
-	comments, err := s.listReviewCommentThreads(ctx, reviewID, 0, "", true)
+	comments, err := s.listReviewCommentThreads(ctx, reviewID, 0, "")
 	if err != nil {
 		return ReviewDetail{}, err
 	}
@@ -1430,7 +1194,6 @@ func (s *Store) GetReview(ctx context.Context, id string, revision int) (ReviewD
 		Revisions:   revisions,
 		Revision:    rev,
 		Files:       files,
-		WhyNotes:    whyNotes,
 		Comments:    comments,
 		LatestAudit: latestAudit,
 	}, nil
@@ -1448,28 +1211,16 @@ func (s *Store) GetReviewPageData(ctx context.Context, id string, revision int) 
 
 	var r Review
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, COALESCE(design_doc_id, ''), status, current_revision, created_at, updated_at
+		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, design_doc_md, status, current_revision, created_at, updated_at
 		FROM reviews
 		WHERE id = $1`, reviewID).Scan(
 		&r.ID, &r.Project, &r.RepoFullName, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
-		&r.DesignDocID, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+		&r.DesignDocMD, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ReviewPageData{}, ErrNotFound
 	}
 	if err != nil {
 		return ReviewPageData{}, err
-	}
-
-	var designDoc *Document
-	if r.DesignDocID != "" {
-		doc, docErr := s.GetDocument(ctx, r.DesignDocID, 0)
-		switch {
-		case docErr == nil:
-			designDoc = &doc
-		case errors.Is(docErr, ErrNotFound):
-		default:
-			return ReviewPageData{}, docErr
-		}
 	}
 
 	revisions, err := s.listReviewRevisionsInfo(ctx, reviewID)
@@ -1491,7 +1242,7 @@ func (s *Store) GetReviewPageData(ctx context.Context, id string, revision int) 
 	if err != nil {
 		return ReviewPageData{}, err
 	}
-	comments, err := s.listReviewCommentThreads(ctx, reviewID, 0, "", false)
+	comments, err := s.listReviewCommentThreads(ctx, reviewID, 0, "")
 	if err != nil {
 		return ReviewPageData{}, err
 	}
@@ -1508,7 +1259,6 @@ func (s *Store) GetReviewPageData(ctx context.Context, id string, revision int) 
 
 	return ReviewPageData{
 		Review:      r,
-		DesignDoc:   designDoc,
 		Revisions:   revisions,
 		Revision:    rev,
 		Files:       files,
@@ -1673,10 +1423,10 @@ func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expec
 				  AND revision = $3
 				  AND status IN ('queued', 'reviewing', 'awaiting_triage', 'rebuttal_running')
 			  )
-			RETURNING id, project, repo_full_name, title, branch, base_ref, base_sha, COALESCE(design_doc_id, ''), status, current_revision, created_at, updated_at`,
+			RETURNING id, project, repo_full_name, title, branch, base_ref, base_sha, design_doc_md, status, current_revision, created_at, updated_at`,
 			cleanID, cleanStatus, expectedRevision, RevisionStatusReady, ReviewStatusArchived).Scan(
 			&r.ID, &r.Project, &r.RepoFullName, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
-			&r.DesignDocID, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+			&r.DesignDocMD, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
 		if err == nil {
 			return r, nil
 		}
@@ -1723,10 +1473,10 @@ func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expec
 		UPDATE reviews
 		SET status = $2, updated_at = NOW()
 		WHERE id = $1
-		RETURNING id, project, repo_full_name, title, branch, base_ref, base_sha, COALESCE(design_doc_id, ''), status, current_revision, created_at, updated_at`,
+		RETURNING id, project, repo_full_name, title, branch, base_ref, base_sha, design_doc_md, status, current_revision, created_at, updated_at`,
 		cleanID, cleanStatus).Scan(
 		&r.ID, &r.Project, &r.RepoFullName, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
-		&r.DesignDocID, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+		&r.DesignDocMD, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Review{}, ErrNotFound
 	}
@@ -2129,7 +1879,7 @@ func (s *Store) ListReviewComments(ctx context.Context, filter *ReviewCommentFil
 		return nil, ErrNotFound
 	}
 
-	return s.listReviewCommentThreads(ctx, reviewID, filter.Revision, statusFilter, true)
+	return s.listReviewCommentThreads(ctx, reviewID, filter.Revision, statusFilter)
 }
 
 type rowsQuerier interface {
@@ -2225,47 +1975,7 @@ func (s *Store) getReviewRevision(ctx context.Context, reviewID string, revision
 	return rev, nil
 }
 
-func (s *Store) listReviewWhyNotes(ctx context.Context, reviewID string, revision int) ([]ReviewWhyNote, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT `+reviewWhyNoteColumns+`
-		FROM review_why_notes
-		WHERE review_id = $1 AND ($2 = 0 OR revision = $2)
-		ORDER BY order_index ASC, id ASC`, reviewID, revision)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := []ReviewWhyNote{}
-	for rows.Next() {
-		n, err := scanReviewWhyNote(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, n)
-	}
-	return out, rows.Err()
-}
-
-func scanReviewWhyNote(row pgx.Row) (ReviewWhyNote, error) {
-	var n ReviewWhyNote
-	var refsRaw []byte
-	err := row.Scan(
-		&n.ID, &n.ReviewID, &n.Revision, &n.FilePath, &n.Side,
-		&n.StartLine, &n.EndLine, &n.OrderIndex, &n.Category, &n.BodyMD, &refsRaw, &n.CreatedAt,
-	)
-	if err != nil {
-		return n, err
-	}
-	refs, err := decodeReviewCodeReferences(refsRaw)
-	if err != nil {
-		return n, err
-	}
-	n.References = refs
-	return n, nil
-}
-
-func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, revision int, statusFilter string, includeWhy bool) ([]ReviewCommentThread, error) {
+func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, revision int, statusFilter string) ([]ReviewCommentThread, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+reviewCommentColumns+`
 		FROM review_comments
@@ -2300,13 +2010,6 @@ func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, r
 	if err != nil {
 		return nil, err
 	}
-	var allWhyNotes []ReviewWhyNote
-	if includeWhy {
-		allWhyNotes, err = s.listReviewWhyNotes(ctx, reviewID, revision)
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	threads := make([]ReviewCommentThread, 0, len(roots))
 	for i := range roots {
@@ -2315,14 +2018,9 @@ func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, r
 		if replies == nil {
 			replies = []ReviewComment{}
 		}
-		nearby := []ReviewWhyNote{}
-		if includeWhy {
-			nearby = matchingWhyNotesForComment(root, allWhyNotes)
-		}
 		threads = append(threads, ReviewCommentThread{
-			Root:           *root,
-			Replies:        replies,
-			NearbyWhyNotes: nearby,
+			Root:    *root,
+			Replies: replies,
 		})
 	}
 	return threads, nil
@@ -2636,23 +2334,6 @@ func normalizeReviewCodeReferences(refs []ReviewCodeReference) ([]ReviewCodeRefe
 		})
 	}
 	return out, nil
-}
-
-func matchingWhyNotesForComment(c *ReviewComment, notes []ReviewWhyNote) []ReviewWhyNote {
-	out := []ReviewWhyNote{}
-	if c.Side == SideGeneral {
-		return out
-	}
-	for i := range notes {
-		n := &notes[i]
-		if n.Revision != c.Revision || n.FilePath != c.FilePath {
-			continue
-		}
-		if n.Side == SideFile || (n.Side == c.Side && n.StartLine <= c.EndLine && n.EndLine >= c.StartLine) {
-			out = append(out, *n)
-		}
-	}
-	return out
 }
 
 func validateReviewStatusFilter(status string) (string, error) {

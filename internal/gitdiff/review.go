@@ -1,4 +1,4 @@
-// Package gitdiff collects secret-scanned git diff snapshots for code reviews and tutorials.
+// Package gitdiff collects secret-scanned git diff snapshots for code reviews.
 package gitdiff
 
 import (
@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -92,7 +92,7 @@ func CollectReviewSnapshot(ctx context.Context, opts *ReviewOptions) (*ReviewSna
 	}
 
 	homeDir, _ := os.UserHomeDir()
-	detectedProject, repoFullName := chats.ResolveWorkspace(repoRoot, homeDir)
+	detectedProject, repoFullName := resolveWorkspace(repoRoot, homeDir)
 	project := cmp.Or(strings.TrimSpace(opts.Project), detectedProject)
 
 	refs, err := resolveGitReviewRefs(ctx, repoRoot, opts)
@@ -762,4 +762,169 @@ func runGitBytes(ctx context.Context, dir string, args ...string) ([]byte, error
 		return nil, fmt.Errorf("%w: %s", err, msg)
 	}
 	return stdout.Bytes(), nil
+}
+
+func resolveWorkspace(workspacePath, homeDir string) (project, repoFullName string) {
+	ws := cleanWorkspacePath(workspacePath)
+	if ws == "" {
+		return "general", ""
+	}
+	clean := stripWorktreePath(filepath.Clean(ws))
+	if clean == "." || clean == "/" || filepath.Dir(clean) == clean {
+		return "general", ""
+	}
+	cleanHome := ""
+	if homeDir != "" {
+		cleanHome = filepath.Clean(homeDir)
+		if clean == cleanHome {
+			return "home", ""
+		}
+	}
+
+	cur := clean
+	for cur != "/" && cur != "." && (cleanHome == "" || cur != cleanHome) {
+		gitPath := filepath.Join(cur, ".git")
+		if info, err := os.Stat(gitPath); err == nil {
+			if !info.IsDir() {
+				if mainRoot := resolveGitWorktreeRoot(cur, gitPath); mainRoot != "" {
+					configPath := filepath.Join(mainRoot, ".git", "config")
+					return sanitizeProjectName(filepath.Base(mainRoot)), parseGitHubRemoteURL(readOriginURL(configPath))
+				}
+				return sanitizeProjectName(filepath.Base(cur)), ""
+			}
+			configPath := filepath.Join(gitPath, "config")
+			return sanitizeProjectName(filepath.Base(cur)), parseGitHubRemoteURL(readOriginURL(configPath))
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return sanitizeProjectName(filepath.Base(clean)), ""
+}
+
+func cleanWorkspacePath(workspacePath string) string {
+	ws := strings.TrimSpace(workspacePath)
+	if after, ok := strings.CutPrefix(ws, "file://"); ok {
+		if u, err := url.PathUnescape(after); err == nil {
+			ws = u
+		} else {
+			ws = after
+		}
+		if len(ws) >= 3 && ws[0] == '/' && isASCIILetter(ws[1]) && ws[2] == ':' {
+			ws = ws[1:]
+		}
+	}
+	return ws
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func stripWorktreePath(clean string) string {
+	slashed := filepath.ToSlash(clean)
+	best := len(slashed)
+	for _, marker := range []string{
+		"/.claude/worktrees/",
+		"/.delta/worktrees/",
+		"/.worktrees/",
+		"/.git/worktrees/",
+	} {
+		if idx := strings.Index(slashed, marker); idx > 0 && idx < best {
+			best = idx
+		}
+	}
+	if best < len(slashed) {
+		return filepath.Clean(filepath.FromSlash(slashed[:best]))
+	}
+	return clean
+}
+
+func resolveGitWorktreeRoot(worktreeDir, gitFile string) string {
+	raw, err := os.ReadFile(gitFile)
+	if err != nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(string(raw)), "\n")
+	gitDir, ok := strings.CutPrefix(strings.TrimSpace(line), "gitdir:")
+	if !ok {
+		return ""
+	}
+	gitDir = strings.TrimSpace(gitDir)
+	if gitDir == "" {
+		return ""
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(worktreeDir, gitDir)
+	}
+	slashed := filepath.ToSlash(filepath.Clean(gitDir))
+	if before, _, found := strings.Cut(slashed, "/.git/worktrees/"); found && before != "" {
+		return filepath.FromSlash(before)
+	}
+	return ""
+}
+
+func readOriginURL(configPath string) string {
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return ""
+	}
+	inOrigin := false
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			inOrigin = trimmed == `[remote "origin"]`
+			continue
+		}
+		if !inOrigin {
+			continue
+		}
+		key, val, ok := strings.Cut(trimmed, "=")
+		if ok && strings.EqualFold(strings.TrimSpace(key), "url") {
+			return strings.TrimSpace(val)
+		}
+	}
+	return ""
+}
+
+func parseGitHubRemoteURL(rawURL string) string {
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return ""
+	}
+	var p string
+	if after, ok := strings.CutPrefix(raw, "git@github.com:"); ok {
+		p = after
+	} else if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || !strings.EqualFold(u.Hostname(), "github.com") {
+			return ""
+		}
+		p = u.Path
+	} else {
+		return ""
+	}
+	p = strings.TrimPrefix(p, "/")
+	p = strings.TrimSuffix(p, "/")
+	p = strings.TrimSuffix(p, ".git")
+	owner, repo, ok := strings.Cut(p, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
+		return ""
+	}
+	return owner + "/" + repo
+}
+
+func sanitizeProjectName(name string) string {
+	name = strings.TrimSpace(name)
+	name = strings.ReplaceAll(name, "/", "-")
+	name = strings.ReplaceAll(name, " ", "-")
+	if name == "" || name == "." || name == ".." {
+		return "general"
+	}
+	return name
 }

@@ -1,10 +1,8 @@
 package reviewworker
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -491,23 +489,5 @@ func TestFetchBaseCommitUsesAskpassBasicAuth(t *testing.T) {
 	}
 	if strings.Contains(fetchErr.Error(), "exit status 128: exit status 128") {
 		t.Fatalf("fetch error duplicated exit status: %v", fetchErr)
-	}
-}
-
-func TestMaterializeInstructionsAndSkillsWarnsAtExactBudgetBoundary(t *testing.T) {
-	var logBuf bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	t.Cleanup(func() { slog.SetDefault(prev) })
-
-	stableDir := filepath.Join(t.TempDir(), "stable")
-	snapshotDir := filepath.Join(stableDir, "rev-1", "review")
-	global := strings.Repeat("a", workerskills.MaxAlwaysOnContextBytes)
-	if _, err := workerskills.MaterializeInstructionsAndSkills(stableDir, snapshotDir, global, nil, nil); err != nil {
-		t.Fatalf("MaterializeInstructionsAndSkills: %v", err)
-	}
-	out := logBuf.String()
-	if !strings.Contains(out, "global AGENTS.md exceeds always-on context budget") || !strings.Contains(out, "bytes=32769") {
-		t.Fatalf("expected budget warning with bytes=32769, got %q", out)
 	}
 }
