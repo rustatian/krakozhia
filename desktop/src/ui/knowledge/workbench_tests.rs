@@ -349,6 +349,7 @@ impl MockKbState {
                     last_synced_at: Some(now_ts),
                     sync_hash: "h1".to_string(),
                     updated_at: Some(now_ts),
+                    ..Default::default()
                 }],
                 github_items: vec![pb::GitHubItem {
                     id: "gh-1".to_string(),
@@ -371,6 +372,7 @@ impl MockKbState {
                     github_created_at: Some(now_ts),
                     github_updated_at: Some(now_ts),
                     synced_at: Some(now_ts),
+                    ..Default::default()
                 }],
                 reviews: vec![review1.clone()],
                 tutorials: vec![tut1.clone()],
@@ -594,6 +596,7 @@ impl MockKbState {
                 failed_jobs: 1,
                 benchmarks: 1,
                 last_updated_at: Some(now_ts),
+                ..Default::default()
             }],
             jobs: Some(pb::WorkspaceJobsSnapshot {
                 jobs: vec![job1.clone(), job2.clone()],
@@ -4161,6 +4164,7 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
                     failed_jobs: 0,
                     benchmarks: 4,
                     last_updated_at: Some(now_ts),
+                    ..Default::default()
                 }],
             },
         ));
@@ -4271,6 +4275,7 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
                     failed_jobs: 0,
                     benchmarks: 4,
                     last_updated_at: Some(now_ts),
+                    ..Default::default()
                 }],
             },
         ));

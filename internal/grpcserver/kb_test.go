@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -901,5 +902,103 @@ func TestKnowledgeServiceIntegration(t *testing.T) {
 
 	if _, err := env.kb.DeleteDocument(ctx, &pb.DeleteDocumentRequest{Id: "krakozhia/grpc-spec"}); err != nil {
 		t.Fatalf("DeleteDocument: %v", err)
+	}
+}
+
+func TestGetProjectDetailIncludesDraftAndRecent14dPRs(t *testing.T) {
+	st := openGRPCTestStore(t)
+	env := newGRPCTestEnv(t, server.Config{Store: st}, testGRPCToken)
+	ctx := authedCtx(t.Context(), testGRPCToken)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	if err := st.UpsertGitHubRepoLive(ctx, store.GitHubRepo{
+		FullName: "rustatian/proj14",
+		Project:  "proj14",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepoLive: %v", err)
+	}
+
+	items := []store.GitHubItem{
+		{
+			RepoFullName:    "rustatian/proj14",
+			Project:         "proj14",
+			Kind:            "pr",
+			Number:          1,
+			State:           "open",
+			Title:           "Open PR",
+			GitHubCreatedAt: now.Add(-48 * time.Hour),
+			GitHubUpdatedAt: now.Add(-1 * time.Hour),
+		},
+		{
+			RepoFullName:    "rustatian/proj14",
+			Project:         "proj14",
+			Kind:            "pr",
+			Number:          2,
+			State:           "draft",
+			IsDraft:         true,
+			Title:           "Draft PR",
+			GitHubCreatedAt: now.Add(-48 * time.Hour),
+			GitHubUpdatedAt: now.Add(-2 * time.Hour),
+		},
+		{
+			RepoFullName:    "rustatian/proj14",
+			Project:         "proj14",
+			Kind:            "issue",
+			Number:          3,
+			State:           "open",
+			Title:           "Open Issue",
+			GitHubCreatedAt: now.Add(-48 * time.Hour),
+			GitHubUpdatedAt: now.Add(-3 * time.Hour),
+		},
+		{
+			RepoFullName:    "rustatian/proj14",
+			Project:         "proj14",
+			Kind:            "pr",
+			Number:          4,
+			State:           "merged",
+			Title:           "Merged 5d ago",
+			GitHubCreatedAt: now.Add(-10 * 24 * time.Hour),
+			GitHubUpdatedAt: now.Add(-5 * 24 * time.Hour),
+			MergedAt:        new(now.Add(-5 * 24 * time.Hour)),
+		},
+		{
+			RepoFullName:    "rustatian/proj14",
+			Project:         "proj14",
+			Kind:            "pr",
+			Number:          5,
+			State:           "closed",
+			Title:           "Closed 30d ago",
+			GitHubCreatedAt: now.Add(-40 * 24 * time.Hour),
+			GitHubUpdatedAt: now.Add(-30 * 24 * time.Hour),
+			ClosedAt:        new(now.Add(-30 * 24 * time.Hour)),
+		},
+	}
+	for _, it := range items {
+		if _, err := st.UpsertGitHubItemFromWebhook(ctx, it, false); err != nil {
+			t.Fatalf("UpsertGitHubItemFromWebhook(%s #%d): %v", it.Kind, it.Number, err)
+		}
+	}
+
+	detail, err := env.kb.GetProjectDetail(ctx, &pb.GetProjectDetailRequest{Project: "proj14"})
+	if err != nil {
+		t.Fatalf("GetProjectDetail: %v", err)
+	}
+	gotIDs := make([]string, 0, len(detail.GetGithubItems()))
+	for _, it := range detail.GetGithubItems() {
+		gotIDs = append(gotIDs, it.GetId())
+	}
+	wantIncluded := []string{
+		"rustatian/proj14#pr:1",
+		"rustatian/proj14#pr:2",
+		"rustatian/proj14#issue:3",
+		"rustatian/proj14#pr:4",
+	}
+	for _, id := range wantIncluded {
+		if !slices.Contains(gotIDs, id) {
+			t.Fatalf("GetProjectDetail missing %s; got %v", id, gotIDs)
+		}
+	}
+	if slices.Contains(gotIDs, "rustatian/proj14#pr:5") {
+		t.Fatalf("GetProjectDetail should exclude closed PR updated 30d ago; got %v", gotIDs)
 	}
 }

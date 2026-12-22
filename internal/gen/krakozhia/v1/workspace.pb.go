@@ -36,6 +36,7 @@ const (
 	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_BENCHMARK   WorkspaceActivityKind = 8
 	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_JOB         WorkspaceActivityKind = 9
 	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_PROJECT     WorkspaceActivityKind = 10
+	WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_GITHUB      WorkspaceActivityKind = 11
 )
 
 // Enum value maps for WorkspaceActivityKind.
@@ -52,6 +53,7 @@ var (
 		8:  "WORKSPACE_ACTIVITY_KIND_BENCHMARK",
 		9:  "WORKSPACE_ACTIVITY_KIND_JOB",
 		10: "WORKSPACE_ACTIVITY_KIND_PROJECT",
+		11: "WORKSPACE_ACTIVITY_KIND_GITHUB",
 	}
 	WorkspaceActivityKind_value = map[string]int32{
 		"WORKSPACE_ACTIVITY_KIND_UNSPECIFIED": 0,
@@ -65,6 +67,7 @@ var (
 		"WORKSPACE_ACTIVITY_KIND_BENCHMARK":   8,
 		"WORKSPACE_ACTIVITY_KIND_JOB":         9,
 		"WORKSPACE_ACTIVITY_KIND_PROJECT":     10,
+		"WORKSPACE_ACTIVITY_KIND_GITHUB":      11,
 	}
 )
 
@@ -186,6 +189,8 @@ type WorkspaceHealth struct {
 	ActiveReviewAgents    int32                  `protobuf:"varint,10,opt,name=active_review_agents,json=activeReviewAgents,proto3" json:"active_review_agents,omitempty"`
 	OnlineTutorialWorkers int32                  `protobuf:"varint,11,opt,name=online_tutorial_workers,json=onlineTutorialWorkers,proto3" json:"online_tutorial_workers,omitempty"`
 	SampledAt             *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=sampled_at,json=sampledAt,proto3" json:"sampled_at,omitempty"`
+	GithubWebhookEnabled  bool                   `protobuf:"varint,13,opt,name=github_webhook_enabled,json=githubWebhookEnabled,proto3" json:"github_webhook_enabled,omitempty"`
+	LastGithubWebhookAt   *timestamppb.Timestamp `protobuf:"bytes,14,opt,name=last_github_webhook_at,json=lastGithubWebhookAt,proto3" json:"last_github_webhook_at,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -305,6 +310,20 @@ func (x *WorkspaceHealth) GetSampledAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *WorkspaceHealth) GetGithubWebhookEnabled() bool {
+	if x != nil {
+		return x.GithubWebhookEnabled
+	}
+	return false
+}
+
+func (x *WorkspaceHealth) GetLastGithubWebhookAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastGithubWebhookAt
+	}
+	return nil
+}
+
 type WorkspaceProjectSummary struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	Project            string                 `protobuf:"bytes,1,opt,name=project,proto3" json:"project,omitempty"`
@@ -318,6 +337,8 @@ type WorkspaceProjectSummary struct {
 	FailedJobs         int64                  `protobuf:"varint,9,opt,name=failed_jobs,json=failedJobs,proto3" json:"failed_jobs,omitempty"`
 	Benchmarks         int64                  `protobuf:"varint,10,opt,name=benchmarks,proto3" json:"benchmarks,omitempty"`
 	LastUpdatedAt      *timestamppb.Timestamp `protobuf:"bytes,11,opt,name=last_updated_at,json=lastUpdatedAt,proto3" json:"last_updated_at,omitempty"`
+	OpenPrs            int64                  `protobuf:"varint,12,opt,name=open_prs,json=openPrs,proto3" json:"open_prs,omitempty"`
+	OpenIssues         int64                  `protobuf:"varint,13,opt,name=open_issues,json=openIssues,proto3" json:"open_issues,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -427,6 +448,20 @@ func (x *WorkspaceProjectSummary) GetLastUpdatedAt() *timestamppb.Timestamp {
 		return x.LastUpdatedAt
 	}
 	return nil
+}
+
+func (x *WorkspaceProjectSummary) GetOpenPrs() int64 {
+	if x != nil {
+		return x.OpenPrs
+	}
+	return 0
+}
+
+func (x *WorkspaceProjectSummary) GetOpenIssues() int64 {
+	if x != nil {
+		return x.OpenIssues
+	}
+	return 0
 }
 
 type WorkspaceJobsSnapshot struct {
@@ -1076,7 +1111,7 @@ const file_krakozhia_v1_workspace_proto_rawDesc = "" +
 	"\x0ftutorials_limit\x18\x03 \x01(\x05R\x0etutorialsLimit\x12\x1d\n" +
 	"\n" +
 	"jobs_limit\x18\x04 \x01(\x05R\tjobsLimit\x12%\n" +
-	"\x0eactivity_limit\x18\x05 \x01(\x05R\ractivityLimit\"\xa7\x04\n" +
+	"\x0eactivity_limit\x18\x05 \x01(\x05R\ractivityLimit\"\xae\x05\n" +
 	"\x0fWorkspaceHealth\x12\x18\n" +
 	"\aversion\x18\x01 \x01(\tR\aversion\x12\x1d\n" +
 	"\n" +
@@ -1092,7 +1127,9 @@ const file_krakozhia_v1_workspace_proto_rawDesc = "" +
 	" \x01(\x05R\x12activeReviewAgents\x126\n" +
 	"\x17online_tutorial_workers\x18\v \x01(\x05R\x15onlineTutorialWorkers\x129\n" +
 	"\n" +
-	"sampled_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tsampledAt\"\xb7\x03\n" +
+	"sampled_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tsampledAt\x124\n" +
+	"\x16github_webhook_enabled\x18\r \x01(\bR\x14githubWebhookEnabled\x12O\n" +
+	"\x16last_github_webhook_at\x18\x0e \x01(\v2\x1a.google.protobuf.TimestampR\x13lastGithubWebhookAt\"\xf3\x03\n" +
 	"\x17WorkspaceProjectSummary\x12\x18\n" +
 	"\aproject\x18\x01 \x01(\tR\aproject\x12\x1c\n" +
 	"\tdocuments\x18\x02 \x01(\x03R\tdocuments\x12\x14\n" +
@@ -1109,7 +1146,10 @@ const file_krakozhia_v1_workspace_proto_rawDesc = "" +
 	"benchmarks\x18\n" +
 	" \x01(\x03R\n" +
 	"benchmarks\x12B\n" +
-	"\x0flast_updated_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\rlastUpdatedAt\"\xa9\x02\n" +
+	"\x0flast_updated_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\rlastUpdatedAt\x12\x19\n" +
+	"\bopen_prs\x18\f \x01(\x03R\aopenPrs\x12\x1f\n" +
+	"\vopen_issues\x18\r \x01(\x03R\n" +
+	"openIssues\"\xa9\x02\n" +
 	"\x15WorkspaceJobsSnapshot\x12/\n" +
 	"\x04jobs\x18\x01 \x03(\v2\x1b.krakozhia.v1.EnrichmentJobR\x04jobs\x12a\n" +
 	"\x10counts_by_status\x18\x02 \x03(\v27.krakozhia.v1.WorkspaceJobsSnapshot.CountsByStatusEntryR\x0ecountsByStatus\x129\n" +
@@ -1158,7 +1198,7 @@ const file_krakozhia_v1_workspace_proto_rawDesc = "" +
 	"\x16WatchWorkspaceResponse\x12=\n" +
 	"\bsnapshot\x18\x01 \x01(\v2\x1f.krakozhia.v1.WorkspaceSnapshotH\x00R\bsnapshot\x124\n" +
 	"\x05delta\x18\x02 \x01(\v2\x1c.krakozhia.v1.WorkspaceDeltaH\x00R\x05deltaB\t\n" +
-	"\apayload*\xae\x03\n" +
+	"\apayload*\xd2\x03\n" +
 	"\x15WorkspaceActivityKind\x12'\n" +
 	"#WORKSPACE_ACTIVITY_KIND_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1eWORKSPACE_ACTIVITY_KIND_REVIEW\x10\x01\x12!\n" +
@@ -1171,7 +1211,8 @@ const file_krakozhia_v1_workspace_proto_rawDesc = "" +
 	"!WORKSPACE_ACTIVITY_KIND_BENCHMARK\x10\b\x12\x1f\n" +
 	"\x1bWORKSPACE_ACTIVITY_KIND_JOB\x10\t\x12#\n" +
 	"\x1fWORKSPACE_ACTIVITY_KIND_PROJECT\x10\n" +
-	"2q\n" +
+	"\x12\"\n" +
+	"\x1eWORKSPACE_ACTIVITY_KIND_GITHUB\x10\v2q\n" +
 	"\x10WorkspaceService\x12]\n" +
 	"\x0eWatchWorkspace\x12#.krakozhia.v1.WatchWorkspaceRequest\x1a$.krakozhia.v1.WatchWorkspaceResponse0\x01BFZDgithub.com/rustatian/krakozhia/internal/gen/krakozhia/v1;krakozhiav1b\x06proto3"
 
@@ -1210,38 +1251,39 @@ var file_krakozhia_v1_workspace_proto_goTypes = []any{
 }
 var file_krakozhia_v1_workspace_proto_depIdxs = []int32{
 	11, // 0: krakozhia.v1.WorkspaceHealth.sampled_at:type_name -> google.protobuf.Timestamp
-	11, // 1: krakozhia.v1.WorkspaceProjectSummary.last_updated_at:type_name -> google.protobuf.Timestamp
-	12, // 2: krakozhia.v1.WorkspaceJobsSnapshot.jobs:type_name -> krakozhia.v1.EnrichmentJob
-	10, // 3: krakozhia.v1.WorkspaceJobsSnapshot.counts_by_status:type_name -> krakozhia.v1.WorkspaceJobsSnapshot.CountsByStatusEntry
-	11, // 4: krakozhia.v1.WorkspaceJobsSnapshot.sampled_at:type_name -> google.protobuf.Timestamp
-	0,  // 5: krakozhia.v1.WorkspaceActivityItem.kind:type_name -> krakozhia.v1.WorkspaceActivityKind
-	11, // 6: krakozhia.v1.WorkspaceActivityItem.occurred_at:type_name -> google.protobuf.Timestamp
-	2,  // 7: krakozhia.v1.WorkspaceSnapshot.health:type_name -> krakozhia.v1.WorkspaceHealth
-	13, // 8: krakozhia.v1.WorkspaceSnapshot.stats:type_name -> krakozhia.v1.StoreStats
-	14, // 9: krakozhia.v1.WorkspaceSnapshot.reviews:type_name -> krakozhia.v1.ReviewSummary
-	15, // 10: krakozhia.v1.WorkspaceSnapshot.candidate_learnings:type_name -> krakozhia.v1.Learning
-	16, // 11: krakozhia.v1.WorkspaceSnapshot.tutorials:type_name -> krakozhia.v1.TutorialSummary
-	3,  // 12: krakozhia.v1.WorkspaceSnapshot.projects:type_name -> krakozhia.v1.WorkspaceProjectSummary
-	4,  // 13: krakozhia.v1.WorkspaceSnapshot.jobs:type_name -> krakozhia.v1.WorkspaceJobsSnapshot
-	5,  // 14: krakozhia.v1.WorkspaceSnapshot.recent_activity:type_name -> krakozhia.v1.WorkspaceActivityItem
-	3,  // 15: krakozhia.v1.WorkspaceProjectsUpdated.projects:type_name -> krakozhia.v1.WorkspaceProjectSummary
-	14, // 16: krakozhia.v1.WorkspaceDelta.review_upserted:type_name -> krakozhia.v1.ReviewSummary
-	15, // 17: krakozhia.v1.WorkspaceDelta.learning_upserted:type_name -> krakozhia.v1.Learning
-	16, // 18: krakozhia.v1.WorkspaceDelta.tutorial_upserted:type_name -> krakozhia.v1.TutorialSummary
-	4,  // 19: krakozhia.v1.WorkspaceDelta.jobs_updated:type_name -> krakozhia.v1.WorkspaceJobsSnapshot
-	7,  // 20: krakozhia.v1.WorkspaceDelta.projects_updated:type_name -> krakozhia.v1.WorkspaceProjectsUpdated
-	13, // 21: krakozhia.v1.WorkspaceDelta.stats_updated:type_name -> krakozhia.v1.StoreStats
-	2,  // 22: krakozhia.v1.WorkspaceDelta.health_updated:type_name -> krakozhia.v1.WorkspaceHealth
-	5,  // 23: krakozhia.v1.WorkspaceDelta.activity_appended:type_name -> krakozhia.v1.WorkspaceActivityItem
-	6,  // 24: krakozhia.v1.WatchWorkspaceResponse.snapshot:type_name -> krakozhia.v1.WorkspaceSnapshot
-	8,  // 25: krakozhia.v1.WatchWorkspaceResponse.delta:type_name -> krakozhia.v1.WorkspaceDelta
-	1,  // 26: krakozhia.v1.WorkspaceService.WatchWorkspace:input_type -> krakozhia.v1.WatchWorkspaceRequest
-	9,  // 27: krakozhia.v1.WorkspaceService.WatchWorkspace:output_type -> krakozhia.v1.WatchWorkspaceResponse
-	27, // [27:28] is the sub-list for method output_type
-	26, // [26:27] is the sub-list for method input_type
-	26, // [26:26] is the sub-list for extension type_name
-	26, // [26:26] is the sub-list for extension extendee
-	0,  // [0:26] is the sub-list for field type_name
+	11, // 1: krakozhia.v1.WorkspaceHealth.last_github_webhook_at:type_name -> google.protobuf.Timestamp
+	11, // 2: krakozhia.v1.WorkspaceProjectSummary.last_updated_at:type_name -> google.protobuf.Timestamp
+	12, // 3: krakozhia.v1.WorkspaceJobsSnapshot.jobs:type_name -> krakozhia.v1.EnrichmentJob
+	10, // 4: krakozhia.v1.WorkspaceJobsSnapshot.counts_by_status:type_name -> krakozhia.v1.WorkspaceJobsSnapshot.CountsByStatusEntry
+	11, // 5: krakozhia.v1.WorkspaceJobsSnapshot.sampled_at:type_name -> google.protobuf.Timestamp
+	0,  // 6: krakozhia.v1.WorkspaceActivityItem.kind:type_name -> krakozhia.v1.WorkspaceActivityKind
+	11, // 7: krakozhia.v1.WorkspaceActivityItem.occurred_at:type_name -> google.protobuf.Timestamp
+	2,  // 8: krakozhia.v1.WorkspaceSnapshot.health:type_name -> krakozhia.v1.WorkspaceHealth
+	13, // 9: krakozhia.v1.WorkspaceSnapshot.stats:type_name -> krakozhia.v1.StoreStats
+	14, // 10: krakozhia.v1.WorkspaceSnapshot.reviews:type_name -> krakozhia.v1.ReviewSummary
+	15, // 11: krakozhia.v1.WorkspaceSnapshot.candidate_learnings:type_name -> krakozhia.v1.Learning
+	16, // 12: krakozhia.v1.WorkspaceSnapshot.tutorials:type_name -> krakozhia.v1.TutorialSummary
+	3,  // 13: krakozhia.v1.WorkspaceSnapshot.projects:type_name -> krakozhia.v1.WorkspaceProjectSummary
+	4,  // 14: krakozhia.v1.WorkspaceSnapshot.jobs:type_name -> krakozhia.v1.WorkspaceJobsSnapshot
+	5,  // 15: krakozhia.v1.WorkspaceSnapshot.recent_activity:type_name -> krakozhia.v1.WorkspaceActivityItem
+	3,  // 16: krakozhia.v1.WorkspaceProjectsUpdated.projects:type_name -> krakozhia.v1.WorkspaceProjectSummary
+	14, // 17: krakozhia.v1.WorkspaceDelta.review_upserted:type_name -> krakozhia.v1.ReviewSummary
+	15, // 18: krakozhia.v1.WorkspaceDelta.learning_upserted:type_name -> krakozhia.v1.Learning
+	16, // 19: krakozhia.v1.WorkspaceDelta.tutorial_upserted:type_name -> krakozhia.v1.TutorialSummary
+	4,  // 20: krakozhia.v1.WorkspaceDelta.jobs_updated:type_name -> krakozhia.v1.WorkspaceJobsSnapshot
+	7,  // 21: krakozhia.v1.WorkspaceDelta.projects_updated:type_name -> krakozhia.v1.WorkspaceProjectsUpdated
+	13, // 22: krakozhia.v1.WorkspaceDelta.stats_updated:type_name -> krakozhia.v1.StoreStats
+	2,  // 23: krakozhia.v1.WorkspaceDelta.health_updated:type_name -> krakozhia.v1.WorkspaceHealth
+	5,  // 24: krakozhia.v1.WorkspaceDelta.activity_appended:type_name -> krakozhia.v1.WorkspaceActivityItem
+	6,  // 25: krakozhia.v1.WatchWorkspaceResponse.snapshot:type_name -> krakozhia.v1.WorkspaceSnapshot
+	8,  // 26: krakozhia.v1.WatchWorkspaceResponse.delta:type_name -> krakozhia.v1.WorkspaceDelta
+	1,  // 27: krakozhia.v1.WorkspaceService.WatchWorkspace:input_type -> krakozhia.v1.WatchWorkspaceRequest
+	9,  // 28: krakozhia.v1.WorkspaceService.WatchWorkspace:output_type -> krakozhia.v1.WatchWorkspaceResponse
+	28, // [28:29] is the sub-list for method output_type
+	27, // [27:28] is the sub-list for method input_type
+	27, // [27:27] is the sub-list for extension type_name
+	27, // [27:27] is the sub-list for extension extendee
+	0,  // [0:27] is the sub-list for field type_name
 }
 
 func init() { file_krakozhia_v1_workspace_proto_init() }

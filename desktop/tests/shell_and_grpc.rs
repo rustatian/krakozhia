@@ -74,6 +74,7 @@ impl OpsService for MockOpsService {
                 resources: 9,
                 reviews: 3,
                 jobs_by_status: HashMap::new(),
+                ..Default::default()
             }),
             ..Default::default()
         }))

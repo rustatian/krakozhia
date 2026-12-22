@@ -382,6 +382,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		return nil, mcpDeleteResourceOutput{Deleted: id}, nil
 	})
 
+	s.registerGitHubMCPTools(srv)
 	s.reviews.RegisterMCPTools(srv)
 	s.tutorials.RegisterMCPTools(srv)
 

@@ -1,0 +1,128 @@
+syntax = "proto3";
+
+package krakozhia.v1;
+
+import "google/protobuf/timestamp.proto";
+import "krakozhia/v1/common.proto";
+
+option go_package = "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1;krakozhiav1";
+
+service GitHubService {
+  rpc ListGitHubRepos(ListGitHubReposRequest) returns (ListGitHubReposResponse);
+  rpc ListGitHubItems(ListGitHubItemsRequest) returns (ListGitHubItemsResponse);
+  rpc GetGitHubItem(GetGitHubItemRequest) returns (GetGitHubItemResponse);
+  rpc WatchGitHubEvents(WatchGitHubEventsRequest) returns (stream WatchGitHubEventsResponse);
+}
+
+enum GitHubEventKind {
+  GIT_HUB_EVENT_KIND_UNSPECIFIED = 0;
+  GIT_HUB_EVENT_KIND_CONNECTED = 1;
+  GIT_HUB_EVENT_KIND_REPO_UPDATED = 2;
+  GIT_HUB_EVENT_KIND_ITEM_UPDATED = 3;
+  GIT_HUB_EVENT_KIND_ITEM_DELETED = 4;
+  GIT_HUB_EVENT_KIND_COMMENT_UPDATED = 5;
+  GIT_HUB_EVENT_KIND_COMMENT_DELETED = 6;
+  GIT_HUB_EVENT_KIND_CHECKS_UPDATED = 7;
+  GIT_HUB_EVENT_KIND_RECONCILED = 8;
+  GIT_HUB_EVENT_KIND_RESYNC_REQUIRED = 9;
+}
+
+message GitHubComment {
+  string id = 1;
+  string item_id = 2;
+  string repo_full_name = 3;
+  string comment_kind = 4;
+  int64 github_id = 5;
+  string thread_id = 6;
+  optional int64 in_reply_to_id = 7;
+  string author_login = 8;
+  string author_association = 9;
+  string body = 10;
+  string review_state = 11;
+  string path = 12;
+  optional int32 line = 13;
+  string side = 14;
+  string diff_hunk = 15;
+  string commit_sha = 16;
+  bool is_resolved = 17;
+  string url = 18;
+  google.protobuf.Timestamp github_created_at = 19;
+  google.protobuf.Timestamp github_updated_at = 20;
+}
+
+message GitHubCheckRun {
+  string id = 1;
+  string repo_full_name = 2;
+  string head_sha = 3;
+  string source_kind = 4;
+  string name = 5;
+  string app_name = 6;
+  string status = 7;
+  string conclusion = 8;
+  string details_url = 9;
+  string summary = 10;
+  google.protobuf.Timestamp started_at = 11;
+  google.protobuf.Timestamp completed_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+message GitHubEvent {
+  uint64 seq = 1;
+  GitHubEventKind kind = 2;
+  string action = 3;
+  string project = 4;
+  string owner = 5;
+  string repo_full_name = 6;
+  string item_id = 7;
+  string target_id = 8;
+  bool deleted = 9;
+  google.protobuf.Timestamp occurred_at = 10;
+}
+
+message ListGitHubReposRequest {
+  string owner = 1;
+  string project = 2;
+  bool include_archived = 3;
+  string query = 4;
+}
+
+message ListGitHubReposResponse {
+  repeated GitHubRepo repos = 1;
+}
+
+message ListGitHubItemsRequest {
+  string owner = 1;
+  string repo_full_name = 2;
+  string project = 3;
+  string kind = 4;
+  string state = 5;
+  string query = 6;
+  int32 limit = 7;
+  string cursor = 8;
+}
+
+message ListGitHubItemsResponse {
+  repeated GitHubItem items = 1;
+  string next_cursor = 2;
+}
+
+message GetGitHubItemRequest {
+  string id = 1;
+}
+
+message GetGitHubItemResponse {
+  GitHubItem item = 1;
+  GitHubRepo repo = 2;
+  repeated GitHubComment comments = 3;
+  repeated GitHubCheckRun check_runs = 4;
+}
+
+message WatchGitHubEventsRequest {
+  string owner = 1;
+  string repo_full_name = 2;
+  string item_id = 3;
+}
+
+message WatchGitHubEventsResponse {
+  GitHubEvent event = 1;
+}

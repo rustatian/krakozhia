@@ -2470,6 +2470,7 @@ type StoreStats struct {
 	Resources          int64                  `protobuf:"varint,9,opt,name=resources,proto3" json:"resources,omitempty"`
 	Reviews            int64                  `protobuf:"varint,10,opt,name=reviews,proto3" json:"reviews,omitempty"`
 	JobsByStatus       map[string]int64       `protobuf:"bytes,11,rep,name=jobs_by_status,json=jobsByStatus,proto3" json:"jobs_by_status,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	OpenGithubPrs      int64                  `protobuf:"varint,12,opt,name=open_github_prs,json=openGithubPrs,proto3" json:"open_github_prs,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -2579,6 +2580,13 @@ func (x *StoreStats) GetJobsByStatus() map[string]int64 {
 		return x.JobsByStatus
 	}
 	return nil
+}
+
+func (x *StoreStats) GetOpenGithubPrs() int64 {
+	if x != nil {
+		return x.OpenGithubPrs
+	}
+	return 0
 }
 
 type Document struct {
@@ -3410,21 +3418,34 @@ func (x *Resource) GetUpdatedAt() *timestamppb.Timestamp {
 }
 
 type GitHubRepo struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	FullName       string                 `protobuf:"bytes,1,opt,name=full_name,json=fullName,proto3" json:"full_name,omitempty"`
-	Owner          string                 `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
-	Name           string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
-	Project        string                 `protobuf:"bytes,4,opt,name=project,proto3" json:"project,omitempty"`
-	Description    string                 `protobuf:"bytes,5,opt,name=description,proto3" json:"description,omitempty"`
-	IsPrivate      bool                   `protobuf:"varint,6,opt,name=is_private,json=isPrivate,proto3" json:"is_private,omitempty"`
-	IsArchived     bool                   `protobuf:"varint,7,opt,name=is_archived,json=isArchived,proto3" json:"is_archived,omitempty"`
-	HasDiscussions bool                   `protobuf:"varint,8,opt,name=has_discussions,json=hasDiscussions,proto3" json:"has_discussions,omitempty"`
-	PushedAt       *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=pushed_at,json=pushedAt,proto3" json:"pushed_at,omitempty"`
-	LastSyncedAt   *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=last_synced_at,json=lastSyncedAt,proto3" json:"last_synced_at,omitempty"`
-	SyncHash       string                 `protobuf:"bytes,11,opt,name=sync_hash,json=syncHash,proto3" json:"sync_hash,omitempty"`
-	UpdatedAt      *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	FullName         string                 `protobuf:"bytes,1,opt,name=full_name,json=fullName,proto3" json:"full_name,omitempty"`
+	Owner            string                 `protobuf:"bytes,2,opt,name=owner,proto3" json:"owner,omitempty"`
+	Name             string                 `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
+	Project          string                 `protobuf:"bytes,4,opt,name=project,proto3" json:"project,omitempty"`
+	Description      string                 `protobuf:"bytes,5,opt,name=description,proto3" json:"description,omitempty"`
+	IsPrivate        bool                   `protobuf:"varint,6,opt,name=is_private,json=isPrivate,proto3" json:"is_private,omitempty"`
+	IsArchived       bool                   `protobuf:"varint,7,opt,name=is_archived,json=isArchived,proto3" json:"is_archived,omitempty"`
+	HasDiscussions   bool                   `protobuf:"varint,8,opt,name=has_discussions,json=hasDiscussions,proto3" json:"has_discussions,omitempty"`
+	PushedAt         *timestamppb.Timestamp `protobuf:"bytes,9,opt,name=pushed_at,json=pushedAt,proto3" json:"pushed_at,omitempty"`
+	LastSyncedAt     *timestamppb.Timestamp `protobuf:"bytes,10,opt,name=last_synced_at,json=lastSyncedAt,proto3" json:"last_synced_at,omitempty"`
+	SyncHash         string                 `protobuf:"bytes,11,opt,name=sync_hash,json=syncHash,proto3" json:"sync_hash,omitempty"`
+	UpdatedAt        *timestamppb.Timestamp `protobuf:"bytes,12,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	InstallationId   *int64                 `protobuf:"varint,13,opt,name=installation_id,json=installationId,proto3,oneof" json:"installation_id,omitempty"`
+	DefaultBranch    string                 `protobuf:"bytes,14,opt,name=default_branch,json=defaultBranch,proto3" json:"default_branch,omitempty"`
+	HtmlUrl          string                 `protobuf:"bytes,15,opt,name=html_url,json=htmlUrl,proto3" json:"html_url,omitempty"`
+	Visibility       string                 `protobuf:"bytes,16,opt,name=visibility,proto3" json:"visibility,omitempty"`
+	Topics           []string               `protobuf:"bytes,17,rep,name=topics,proto3" json:"topics,omitempty"`
+	PrimaryLanguage  string                 `protobuf:"bytes,18,opt,name=primary_language,json=primaryLanguage,proto3" json:"primary_language,omitempty"`
+	StargazersCount  int32                  `protobuf:"varint,19,opt,name=stargazers_count,json=stargazersCount,proto3" json:"stargazers_count,omitempty"`
+	ForksCount       int32                  `protobuf:"varint,20,opt,name=forks_count,json=forksCount,proto3" json:"forks_count,omitempty"`
+	OpenIssuesCount  int32                  `protobuf:"varint,21,opt,name=open_issues_count,json=openIssuesCount,proto3" json:"open_issues_count,omitempty"`
+	OpenPrsCount     int32                  `protobuf:"varint,22,opt,name=open_prs_count,json=openPrsCount,proto3" json:"open_prs_count,omitempty"`
+	LatestReleaseTag string                 `protobuf:"bytes,23,opt,name=latest_release_tag,json=latestReleaseTag,proto3" json:"latest_release_tag,omitempty"`
+	LatestReleaseAt  *timestamppb.Timestamp `protobuf:"bytes,24,opt,name=latest_release_at,json=latestReleaseAt,proto3" json:"latest_release_at,omitempty"`
+	LastWebhookAt    *timestamppb.Timestamp `protobuf:"bytes,25,opt,name=last_webhook_at,json=lastWebhookAt,proto3" json:"last_webhook_at,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *GitHubRepo) Reset() {
@@ -3541,6 +3562,97 @@ func (x *GitHubRepo) GetUpdatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *GitHubRepo) GetInstallationId() int64 {
+	if x != nil && x.InstallationId != nil {
+		return *x.InstallationId
+	}
+	return 0
+}
+
+func (x *GitHubRepo) GetDefaultBranch() string {
+	if x != nil {
+		return x.DefaultBranch
+	}
+	return ""
+}
+
+func (x *GitHubRepo) GetHtmlUrl() string {
+	if x != nil {
+		return x.HtmlUrl
+	}
+	return ""
+}
+
+func (x *GitHubRepo) GetVisibility() string {
+	if x != nil {
+		return x.Visibility
+	}
+	return ""
+}
+
+func (x *GitHubRepo) GetTopics() []string {
+	if x != nil {
+		return x.Topics
+	}
+	return nil
+}
+
+func (x *GitHubRepo) GetPrimaryLanguage() string {
+	if x != nil {
+		return x.PrimaryLanguage
+	}
+	return ""
+}
+
+func (x *GitHubRepo) GetStargazersCount() int32 {
+	if x != nil {
+		return x.StargazersCount
+	}
+	return 0
+}
+
+func (x *GitHubRepo) GetForksCount() int32 {
+	if x != nil {
+		return x.ForksCount
+	}
+	return 0
+}
+
+func (x *GitHubRepo) GetOpenIssuesCount() int32 {
+	if x != nil {
+		return x.OpenIssuesCount
+	}
+	return 0
+}
+
+func (x *GitHubRepo) GetOpenPrsCount() int32 {
+	if x != nil {
+		return x.OpenPrsCount
+	}
+	return 0
+}
+
+func (x *GitHubRepo) GetLatestReleaseTag() string {
+	if x != nil {
+		return x.LatestReleaseTag
+	}
+	return ""
+}
+
+func (x *GitHubRepo) GetLatestReleaseAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LatestReleaseAt
+	}
+	return nil
+}
+
+func (x *GitHubRepo) GetLastWebhookAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.LastWebhookAt
+	}
+	return nil
+}
+
 type GitHubItem struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	Id                 string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -3563,6 +3675,26 @@ type GitHubItem struct {
 	GithubCreatedAt    *timestamppb.Timestamp `protobuf:"bytes,18,opt,name=github_created_at,json=githubCreatedAt,proto3" json:"github_created_at,omitempty"`
 	GithubUpdatedAt    *timestamppb.Timestamp `protobuf:"bytes,19,opt,name=github_updated_at,json=githubUpdatedAt,proto3" json:"github_updated_at,omitempty"`
 	SyncedAt           *timestamppb.Timestamp `protobuf:"bytes,20,opt,name=synced_at,json=syncedAt,proto3" json:"synced_at,omitempty"`
+	AuthorLogin        string                 `protobuf:"bytes,21,opt,name=author_login,json=authorLogin,proto3" json:"author_login,omitempty"`
+	Assignees          []string               `protobuf:"bytes,22,rep,name=assignees,proto3" json:"assignees,omitempty"`
+	RequestedReviewers []string               `protobuf:"bytes,23,rep,name=requested_reviewers,json=requestedReviewers,proto3" json:"requested_reviewers,omitempty"`
+	IsDraft            bool                   `protobuf:"varint,24,opt,name=is_draft,json=isDraft,proto3" json:"is_draft,omitempty"`
+	HeadRef            string                 `protobuf:"bytes,25,opt,name=head_ref,json=headRef,proto3" json:"head_ref,omitempty"`
+	HeadSha            string                 `protobuf:"bytes,26,opt,name=head_sha,json=headSha,proto3" json:"head_sha,omitempty"`
+	BaseRef            string                 `protobuf:"bytes,27,opt,name=base_ref,json=baseRef,proto3" json:"base_ref,omitempty"`
+	BaseSha            string                 `protobuf:"bytes,28,opt,name=base_sha,json=baseSha,proto3" json:"base_sha,omitempty"`
+	Additions          int32                  `protobuf:"varint,29,opt,name=additions,proto3" json:"additions,omitempty"`
+	Deletions          int32                  `protobuf:"varint,30,opt,name=deletions,proto3" json:"deletions,omitempty"`
+	ChangedFiles       int32                  `protobuf:"varint,31,opt,name=changed_files,json=changedFiles,proto3" json:"changed_files,omitempty"`
+	MergeableState     string                 `protobuf:"bytes,32,opt,name=mergeable_state,json=mergeableState,proto3" json:"mergeable_state,omitempty"`
+	ReviewDecision     string                 `protobuf:"bytes,33,opt,name=review_decision,json=reviewDecision,proto3" json:"review_decision,omitempty"`
+	ChecksState        string                 `protobuf:"bytes,34,opt,name=checks_state,json=checksState,proto3" json:"checks_state,omitempty"`
+	ChecksPassed       int32                  `protobuf:"varint,35,opt,name=checks_passed,json=checksPassed,proto3" json:"checks_passed,omitempty"`
+	ChecksFailed       int32                  `protobuf:"varint,36,opt,name=checks_failed,json=checksFailed,proto3" json:"checks_failed,omitempty"`
+	ChecksPending      int32                  `protobuf:"varint,37,opt,name=checks_pending,json=checksPending,proto3" json:"checks_pending,omitempty"`
+	CommentCount       int32                  `protobuf:"varint,38,opt,name=comment_count,json=commentCount,proto3" json:"comment_count,omitempty"`
+	ClosedAt           *timestamppb.Timestamp `protobuf:"bytes,39,opt,name=closed_at,json=closedAt,proto3" json:"closed_at,omitempty"`
+	MergedAt           *timestamppb.Timestamp `protobuf:"bytes,40,opt,name=merged_at,json=mergedAt,proto3" json:"merged_at,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -3733,6 +3865,146 @@ func (x *GitHubItem) GetGithubUpdatedAt() *timestamppb.Timestamp {
 func (x *GitHubItem) GetSyncedAt() *timestamppb.Timestamp {
 	if x != nil {
 		return x.SyncedAt
+	}
+	return nil
+}
+
+func (x *GitHubItem) GetAuthorLogin() string {
+	if x != nil {
+		return x.AuthorLogin
+	}
+	return ""
+}
+
+func (x *GitHubItem) GetAssignees() []string {
+	if x != nil {
+		return x.Assignees
+	}
+	return nil
+}
+
+func (x *GitHubItem) GetRequestedReviewers() []string {
+	if x != nil {
+		return x.RequestedReviewers
+	}
+	return nil
+}
+
+func (x *GitHubItem) GetIsDraft() bool {
+	if x != nil {
+		return x.IsDraft
+	}
+	return false
+}
+
+func (x *GitHubItem) GetHeadRef() string {
+	if x != nil {
+		return x.HeadRef
+	}
+	return ""
+}
+
+func (x *GitHubItem) GetHeadSha() string {
+	if x != nil {
+		return x.HeadSha
+	}
+	return ""
+}
+
+func (x *GitHubItem) GetBaseRef() string {
+	if x != nil {
+		return x.BaseRef
+	}
+	return ""
+}
+
+func (x *GitHubItem) GetBaseSha() string {
+	if x != nil {
+		return x.BaseSha
+	}
+	return ""
+}
+
+func (x *GitHubItem) GetAdditions() int32 {
+	if x != nil {
+		return x.Additions
+	}
+	return 0
+}
+
+func (x *GitHubItem) GetDeletions() int32 {
+	if x != nil {
+		return x.Deletions
+	}
+	return 0
+}
+
+func (x *GitHubItem) GetChangedFiles() int32 {
+	if x != nil {
+		return x.ChangedFiles
+	}
+	return 0
+}
+
+func (x *GitHubItem) GetMergeableState() string {
+	if x != nil {
+		return x.MergeableState
+	}
+	return ""
+}
+
+func (x *GitHubItem) GetReviewDecision() string {
+	if x != nil {
+		return x.ReviewDecision
+	}
+	return ""
+}
+
+func (x *GitHubItem) GetChecksState() string {
+	if x != nil {
+		return x.ChecksState
+	}
+	return ""
+}
+
+func (x *GitHubItem) GetChecksPassed() int32 {
+	if x != nil {
+		return x.ChecksPassed
+	}
+	return 0
+}
+
+func (x *GitHubItem) GetChecksFailed() int32 {
+	if x != nil {
+		return x.ChecksFailed
+	}
+	return 0
+}
+
+func (x *GitHubItem) GetChecksPending() int32 {
+	if x != nil {
+		return x.ChecksPending
+	}
+	return 0
+}
+
+func (x *GitHubItem) GetCommentCount() int32 {
+	if x != nil {
+		return x.CommentCount
+	}
+	return 0
+}
+
+func (x *GitHubItem) GetClosedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ClosedAt
+	}
+	return nil
+}
+
+func (x *GitHubItem) GetMergedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.MergedAt
 	}
 	return nil
 }
@@ -4742,7 +5014,7 @@ const file_krakozhia_v1_common_proto_rawDesc = "" +
 	"created_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x127\n" +
 	"\trun_after\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\brunAfter\x129\n" +
 	"\n" +
-	"updated_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\xd8\x03\n" +
+	"updated_at\x18\r \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\x80\x04\n" +
 	"\n" +
 	"StoreStats\x12\x1c\n" +
 	"\tdocuments\x18\x01 \x01(\x03R\tdocuments\x12\x16\n" +
@@ -4758,7 +5030,8 @@ const file_krakozhia_v1_common_proto_rawDesc = "" +
 	"\tresources\x18\t \x01(\x03R\tresources\x12\x18\n" +
 	"\areviews\x18\n" +
 	" \x01(\x03R\areviews\x12P\n" +
-	"\x0ejobs_by_status\x18\v \x03(\v2*.krakozhia.v1.StoreStats.JobsByStatusEntryR\fjobsByStatus\x1a?\n" +
+	"\x0ejobs_by_status\x18\v \x03(\v2*.krakozhia.v1.StoreStats.JobsByStatusEntryR\fjobsByStatus\x12&\n" +
+	"\x0fopen_github_prs\x18\f \x01(\x03R\ropenGithubPrs\x1a?\n" +
 	"\x11JobsByStatusEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"\xa6\x03\n" +
@@ -4864,7 +5137,7 @@ const file_krakozhia_v1_common_proto_rawDesc = "" +
 	"created_at\x18\n" +
 	" \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
-	"updated_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\xcb\x03\n" +
+	"updated_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\x8a\b\n" +
 	"\n" +
 	"GitHubRepo\x12\x1b\n" +
 	"\tfull_name\x18\x01 \x01(\tR\bfullName\x12\x14\n" +
@@ -4882,7 +5155,24 @@ const file_krakozhia_v1_common_proto_rawDesc = "" +
 	" \x01(\v2\x1a.google.protobuf.TimestampR\flastSyncedAt\x12\x1b\n" +
 	"\tsync_hash\x18\v \x01(\tR\bsyncHash\x129\n" +
 	"\n" +
-	"updated_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\"\xd4\x05\n" +
+	"updated_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12,\n" +
+	"\x0finstallation_id\x18\r \x01(\x03H\x00R\x0einstallationId\x88\x01\x01\x12%\n" +
+	"\x0edefault_branch\x18\x0e \x01(\tR\rdefaultBranch\x12\x19\n" +
+	"\bhtml_url\x18\x0f \x01(\tR\ahtmlUrl\x12\x1e\n" +
+	"\n" +
+	"visibility\x18\x10 \x01(\tR\n" +
+	"visibility\x12\x16\n" +
+	"\x06topics\x18\x11 \x03(\tR\x06topics\x12)\n" +
+	"\x10primary_language\x18\x12 \x01(\tR\x0fprimaryLanguage\x12)\n" +
+	"\x10stargazers_count\x18\x13 \x01(\x05R\x0fstargazersCount\x12\x1f\n" +
+	"\vforks_count\x18\x14 \x01(\x05R\n" +
+	"forksCount\x12*\n" +
+	"\x11open_issues_count\x18\x15 \x01(\x05R\x0fopenIssuesCount\x12$\n" +
+	"\x0eopen_prs_count\x18\x16 \x01(\x05R\fopenPrsCount\x12,\n" +
+	"\x12latest_release_tag\x18\x17 \x01(\tR\x10latestReleaseTag\x12F\n" +
+	"\x11latest_release_at\x18\x18 \x01(\v2\x1a.google.protobuf.TimestampR\x0flatestReleaseAt\x12B\n" +
+	"\x0flast_webhook_at\x18\x19 \x01(\v2\x1a.google.protobuf.TimestampR\rlastWebhookAtB\x12\n" +
+	"\x10_installation_id\"\xab\v\n" +
 	"\n" +
 	"GitHubItem\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12$\n" +
@@ -4906,7 +5196,27 @@ const file_krakozhia_v1_common_proto_rawDesc = "" +
 	"\fcontent_hash\x18\x11 \x01(\tR\vcontentHash\x12F\n" +
 	"\x11github_created_at\x18\x12 \x01(\v2\x1a.google.protobuf.TimestampR\x0fgithubCreatedAt\x12F\n" +
 	"\x11github_updated_at\x18\x13 \x01(\v2\x1a.google.protobuf.TimestampR\x0fgithubUpdatedAt\x127\n" +
-	"\tsynced_at\x18\x14 \x01(\v2\x1a.google.protobuf.TimestampR\bsyncedAtB\x10\n" +
+	"\tsynced_at\x18\x14 \x01(\v2\x1a.google.protobuf.TimestampR\bsyncedAt\x12!\n" +
+	"\fauthor_login\x18\x15 \x01(\tR\vauthorLogin\x12\x1c\n" +
+	"\tassignees\x18\x16 \x03(\tR\tassignees\x12/\n" +
+	"\x13requested_reviewers\x18\x17 \x03(\tR\x12requestedReviewers\x12\x19\n" +
+	"\bis_draft\x18\x18 \x01(\bR\aisDraft\x12\x19\n" +
+	"\bhead_ref\x18\x19 \x01(\tR\aheadRef\x12\x19\n" +
+	"\bhead_sha\x18\x1a \x01(\tR\aheadSha\x12\x19\n" +
+	"\bbase_ref\x18\x1b \x01(\tR\abaseRef\x12\x19\n" +
+	"\bbase_sha\x18\x1c \x01(\tR\abaseSha\x12\x1c\n" +
+	"\tadditions\x18\x1d \x01(\x05R\tadditions\x12\x1c\n" +
+	"\tdeletions\x18\x1e \x01(\x05R\tdeletions\x12#\n" +
+	"\rchanged_files\x18\x1f \x01(\x05R\fchangedFiles\x12'\n" +
+	"\x0fmergeable_state\x18  \x01(\tR\x0emergeableState\x12'\n" +
+	"\x0freview_decision\x18! \x01(\tR\x0ereviewDecision\x12!\n" +
+	"\fchecks_state\x18\" \x01(\tR\vchecksState\x12#\n" +
+	"\rchecks_passed\x18# \x01(\x05R\fchecksPassed\x12#\n" +
+	"\rchecks_failed\x18$ \x01(\x05R\fchecksFailed\x12%\n" +
+	"\x0echecks_pending\x18% \x01(\x05R\rchecksPending\x12#\n" +
+	"\rcomment_count\x18& \x01(\x05R\fcommentCount\x127\n" +
+	"\tclosed_at\x18' \x01(\v2\x1a.google.protobuf.TimestampR\bclosedAt\x127\n" +
+	"\tmerged_at\x18( \x01(\v2\x1a.google.protobuf.TimestampR\bmergedAtB\x10\n" +
 	"\x0e_parent_number\"\xc1\x03\n" +
 	"\x12ReviewAuditSummary\x12\x19\n" +
 	"\baudit_id\x18\x01 \x01(\tR\aauditId\x12\x1a\n" +
@@ -5320,32 +5630,36 @@ var file_krakozhia_v1_common_proto_depIdxs = []int32{
 	62, // 24: krakozhia.v1.GitHubRepo.pushed_at:type_name -> google.protobuf.Timestamp
 	62, // 25: krakozhia.v1.GitHubRepo.last_synced_at:type_name -> google.protobuf.Timestamp
 	62, // 26: krakozhia.v1.GitHubRepo.updated_at:type_name -> google.protobuf.Timestamp
-	62, // 27: krakozhia.v1.GitHubItem.github_created_at:type_name -> google.protobuf.Timestamp
-	62, // 28: krakozhia.v1.GitHubItem.github_updated_at:type_name -> google.protobuf.Timestamp
-	62, // 29: krakozhia.v1.GitHubItem.synced_at:type_name -> google.protobuf.Timestamp
-	8,  // 30: krakozhia.v1.ReviewAuditSummary.status:type_name -> krakozhia.v1.AuditStatus
-	0,  // 31: krakozhia.v1.Review.status:type_name -> krakozhia.v1.ReviewStatus
-	62, // 32: krakozhia.v1.Review.created_at:type_name -> google.protobuf.Timestamp
-	62, // 33: krakozhia.v1.Review.updated_at:type_name -> google.protobuf.Timestamp
-	52, // 34: krakozhia.v1.ReviewSummary.review:type_name -> krakozhia.v1.Review
-	1,  // 35: krakozhia.v1.ReviewSummary.latest_revision_status:type_name -> krakozhia.v1.RevisionStatus
-	51, // 36: krakozhia.v1.ReviewSummary.audit_summary:type_name -> krakozhia.v1.ReviewAuditSummary
-	54, // 37: krakozhia.v1.TutorialScope.included:type_name -> krakozhia.v1.TutorialScopeItem
-	55, // 38: krakozhia.v1.TutorialScope.omitted:type_name -> krakozhia.v1.TutorialOmittedItem
-	57, // 39: krakozhia.v1.TutorialSourceGroup.links:type_name -> krakozhia.v1.TutorialSourceLink
-	18, // 40: krakozhia.v1.Tutorial.status:type_name -> krakozhia.v1.TutorialStatus
-	56, // 41: krakozhia.v1.Tutorial.scope:type_name -> krakozhia.v1.TutorialScope
-	37, // 42: krakozhia.v1.Tutorial.diagram:type_name -> krakozhia.v1.ReviewDiagram
-	58, // 43: krakozhia.v1.Tutorial.sources:type_name -> krakozhia.v1.TutorialSourceGroup
-	62, // 44: krakozhia.v1.Tutorial.heartbeat_at:type_name -> google.protobuf.Timestamp
-	62, // 45: krakozhia.v1.Tutorial.created_at:type_name -> google.protobuf.Timestamp
-	62, // 46: krakozhia.v1.Tutorial.updated_at:type_name -> google.protobuf.Timestamp
-	59, // 47: krakozhia.v1.TutorialSummary.tutorial:type_name -> krakozhia.v1.Tutorial
-	48, // [48:48] is the sub-list for method output_type
-	48, // [48:48] is the sub-list for method input_type
-	48, // [48:48] is the sub-list for extension type_name
-	48, // [48:48] is the sub-list for extension extendee
-	0,  // [0:48] is the sub-list for field type_name
+	62, // 27: krakozhia.v1.GitHubRepo.latest_release_at:type_name -> google.protobuf.Timestamp
+	62, // 28: krakozhia.v1.GitHubRepo.last_webhook_at:type_name -> google.protobuf.Timestamp
+	62, // 29: krakozhia.v1.GitHubItem.github_created_at:type_name -> google.protobuf.Timestamp
+	62, // 30: krakozhia.v1.GitHubItem.github_updated_at:type_name -> google.protobuf.Timestamp
+	62, // 31: krakozhia.v1.GitHubItem.synced_at:type_name -> google.protobuf.Timestamp
+	62, // 32: krakozhia.v1.GitHubItem.closed_at:type_name -> google.protobuf.Timestamp
+	62, // 33: krakozhia.v1.GitHubItem.merged_at:type_name -> google.protobuf.Timestamp
+	8,  // 34: krakozhia.v1.ReviewAuditSummary.status:type_name -> krakozhia.v1.AuditStatus
+	0,  // 35: krakozhia.v1.Review.status:type_name -> krakozhia.v1.ReviewStatus
+	62, // 36: krakozhia.v1.Review.created_at:type_name -> google.protobuf.Timestamp
+	62, // 37: krakozhia.v1.Review.updated_at:type_name -> google.protobuf.Timestamp
+	52, // 38: krakozhia.v1.ReviewSummary.review:type_name -> krakozhia.v1.Review
+	1,  // 39: krakozhia.v1.ReviewSummary.latest_revision_status:type_name -> krakozhia.v1.RevisionStatus
+	51, // 40: krakozhia.v1.ReviewSummary.audit_summary:type_name -> krakozhia.v1.ReviewAuditSummary
+	54, // 41: krakozhia.v1.TutorialScope.included:type_name -> krakozhia.v1.TutorialScopeItem
+	55, // 42: krakozhia.v1.TutorialScope.omitted:type_name -> krakozhia.v1.TutorialOmittedItem
+	57, // 43: krakozhia.v1.TutorialSourceGroup.links:type_name -> krakozhia.v1.TutorialSourceLink
+	18, // 44: krakozhia.v1.Tutorial.status:type_name -> krakozhia.v1.TutorialStatus
+	56, // 45: krakozhia.v1.Tutorial.scope:type_name -> krakozhia.v1.TutorialScope
+	37, // 46: krakozhia.v1.Tutorial.diagram:type_name -> krakozhia.v1.ReviewDiagram
+	58, // 47: krakozhia.v1.Tutorial.sources:type_name -> krakozhia.v1.TutorialSourceGroup
+	62, // 48: krakozhia.v1.Tutorial.heartbeat_at:type_name -> google.protobuf.Timestamp
+	62, // 49: krakozhia.v1.Tutorial.created_at:type_name -> google.protobuf.Timestamp
+	62, // 50: krakozhia.v1.Tutorial.updated_at:type_name -> google.protobuf.Timestamp
+	59, // 51: krakozhia.v1.TutorialSummary.tutorial:type_name -> krakozhia.v1.Tutorial
+	52, // [52:52] is the sub-list for method output_type
+	52, // [52:52] is the sub-list for method input_type
+	52, // [52:52] is the sub-list for extension type_name
+	52, // [52:52] is the sub-list for extension extendee
+	0,  // [0:52] is the sub-list for field type_name
 }
 
 func init() { file_krakozhia_v1_common_proto_init() }
@@ -5354,6 +5668,7 @@ func file_krakozhia_v1_common_proto_init() {
 		return
 	}
 	file_krakozhia_v1_common_proto_msgTypes[11].OneofWrappers = []any{}
+	file_krakozhia_v1_common_proto_msgTypes[16].OneofWrappers = []any{}
 	file_krakozhia_v1_common_proto_msgTypes[17].OneofWrappers = []any{}
 	file_krakozhia_v1_common_proto_msgTypes[26].OneofWrappers = []any{}
 	type x struct{}

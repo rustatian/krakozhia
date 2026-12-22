@@ -118,6 +118,8 @@ func (b *workspaceBatch) apply(ev *eventbus.Event) {
 		}
 	case eventbus.TopicHealth:
 		b.healthDirty = true
+	case eventbus.TopicGitHub:
+		// Propagate AffectsProjects, AffectsStats, AffectsJobs, and Activity below without probing health on CI bursts.
 	case eventbus.TopicDocument, eventbus.TopicNote, eventbus.TopicResource, eventbus.TopicBenchmark:
 	default:
 	}

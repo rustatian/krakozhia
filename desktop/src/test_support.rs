@@ -96,6 +96,7 @@ pub(crate) fn default_store_stats() -> StoreStats {
         resources: 9,
         reviews: 3,
         jobs_by_status: HashMap::new(),
+        ..Default::default()
     }
 }
 
@@ -494,6 +495,7 @@ fn default_workspace_snapshot(config: &MockServerConfig) -> WorkspaceSnapshot {
             failed_jobs: 0,
             benchmarks: 4,
             last_updated_at: None,
+            ..Default::default()
         }],
         jobs: Some(WorkspaceJobsSnapshot {
             jobs: Vec::new(),

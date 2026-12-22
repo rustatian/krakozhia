@@ -42,6 +42,7 @@ type grpcTestEnv struct {
 	kb        pb.KnowledgeServiceClient
 	reviews   pb.ReviewServiceClient
 	tuts      pb.TutorialServiceClient
+	github    pb.GitHubServiceClient
 	health    healthpb.HealthClient
 }
 
@@ -153,6 +154,7 @@ func newGRPCTestEnv(t *testing.T, cfg server.Config, token string) *grpcTestEnv 
 		kb:        pb.NewKnowledgeServiceClient(conn),
 		reviews:   pb.NewReviewServiceClient(conn),
 		tuts:      pb.NewTutorialServiceClient(conn),
+		github:    pb.NewGitHubServiceClient(conn),
 		health:    healthpb.NewHealthClient(conn),
 	}
 }
@@ -311,6 +313,7 @@ func TestHealthUnauthenticatedAndShutdown(t *testing.T) {
 		{name: "KnowledgeService", service: pb.KnowledgeService_ServiceDesc.ServiceName},
 		{name: "ReviewService", service: pb.ReviewService_ServiceDesc.ServiceName},
 		{name: "TutorialService", service: pb.TutorialService_ServiceDesc.ServiceName},
+		{name: "GitHubService", service: pb.GitHubService_ServiceDesc.ServiceName},
 	}
 
 	for _, tc := range serviceCases {

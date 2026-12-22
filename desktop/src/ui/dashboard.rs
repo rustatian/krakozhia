@@ -101,6 +101,7 @@ fn icon_for_activity(kind: pb::WorkspaceActivityKind) -> IconName {
         pb::WorkspaceActivityKind::Benchmark => IconName::Gauge,
         pb::WorkspaceActivityKind::Job => IconName::Activity,
         pb::WorkspaceActivityKind::Project => IconName::FolderGit2,
+        pb::WorkspaceActivityKind::Github => IconName::GitPullRequest,
         pb::WorkspaceActivityKind::Unspecified => IconName::Layers,
     }
 }

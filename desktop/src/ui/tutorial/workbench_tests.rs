@@ -781,6 +781,7 @@ impl MockState {
                     failed_jobs: 0,
                     benchmarks: 1,
                     last_updated_at: Some(now_ts),
+                    ..Default::default()
                 },
                 pb::WorkspaceProjectSummary {
                     project: "infra".to_string(),
@@ -794,6 +795,7 @@ impl MockState {
                     failed_jobs: 0,
                     benchmarks: 0,
                     last_updated_at: Some(earlier_ts),
+                    ..Default::default()
                 },
             ],
             jobs: Some(pb::WorkspaceJobsSnapshot::default()),

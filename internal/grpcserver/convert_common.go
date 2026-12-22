@@ -114,6 +114,7 @@ func storeStatsToProto(st *store.StoreStats) *pb.StoreStats {
 		Benchmarks:         st.Benchmarks,
 		GithubRepos:        st.GitHubRepos,
 		GithubItems:        st.GitHubItems,
+		OpenGithubPrs:      st.OpenGitHubPRs,
 		Learnings:          st.Learnings,
 		CandidateLearnings: st.CandidateLearnings,
 		Resources:          st.Resources,
