@@ -286,7 +286,7 @@ impl ReviewDetailView {
                         body,
                     )
                     .max_h_viewport(px(620.))
-                    .content_pr(px(14.)),
+                    .content_pr(crate::ui::kit::SCROLLBAR_CLEARANCE),
                 )
                 .footer(DialogFooter::new().child(DialogClose::new().trigger(|b| b.label("Close"))))
         });
@@ -731,7 +731,7 @@ impl ReviewDetailView {
         .flex_1()
         .h_full()
         .content_gap(px(14.))
-        .content_pr(px(14.));
+        .content_pr(crate::ui::kit::SCROLLBAR_CLEARANCE);
 
         let view_drag_move = cx.entity();
         let view_drag_up = cx.entity();
@@ -943,7 +943,7 @@ impl ReviewDetailView {
                         .w(px(overview_rail_w))
                         .h_full()
                         .flex_shrink_0()
-                        .content_pr(px(14.)),
+                        .content_pr(crate::ui::kit::SCROLLBAR_CLEARANCE),
                 )
                 .child(vertical_resize_handle(
                     "review-overview-rail-resize-handle",

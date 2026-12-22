@@ -260,8 +260,7 @@ impl ReviewDetailView {
                 .bg(palette.surface_2)
                 .border_1()
                 .border_color(palette.border_subtle)
-                .content_p(px(8.))
-                .content_pb(px(14.)),
+                .content_p(px(8.)),
             );
         }
 

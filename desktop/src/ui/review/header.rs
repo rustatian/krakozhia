@@ -1165,7 +1165,7 @@ impl ReviewDetailView {
                         body,
                     )
                     .max_h_viewport(px(540.))
-                    .content_pr(px(14.)),
+                    .content_pr(crate::ui::kit::SCROLLBAR_CLEARANCE),
                 )
                 .footer(DialogFooter::new().child(DialogClose::new().trigger(|b| b.label("Close"))))
         });

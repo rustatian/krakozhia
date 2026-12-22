@@ -556,7 +556,9 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                     )
                     .flex_1()
                     .w_full()
-                    .content_pr(px(14.)),
+                    .when(!collapsed, |el| {
+                        el.content_pr(crate::ui::kit::SCROLLBAR_CLEARANCE)
+                    }),
                 ),
         )
         .child(
@@ -609,4 +611,80 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Context, Render};
+
+    #[gpui::test]
+    fn collapsed_sidebar_keeps_full_nav_row_width(cx: &mut gpui::TestAppContext) {
+        struct RailHarness {
+            collapsed: bool,
+            workspace: WorkspaceState,
+        }
+
+        impl Render for RailHarness {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(gpui_component::ThemeMode::Dark);
+                let active_route = AppRoute::Home;
+                render_rail(
+                    RailProps {
+                        active_section: NavSection::Home,
+                        active_route: &active_route,
+                        collapsed: self.collapsed,
+                        active_reviews_expanded: false,
+                        workspace: &self.workspace,
+                        health_footer: div().into_any_element(),
+                        palette,
+                    },
+                    RailHandlers {
+                        on_navigate: Rc::new(|_, _, _| {}),
+                        on_toggle_collapse: Rc::new(|_, _| {}),
+                        on_toggle_active_reviews: Rc::new(|_, _| {}),
+                    },
+                )
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let (view, visual_cx) = cx.add_window_view(|_, _| RailHarness {
+            collapsed: true,
+            workspace: WorkspaceState::default(),
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let collapsed_w = visual_cx
+            .debug_bounds("nav-home")
+            .expect("collapsed nav-home bounds")
+            .size
+            .width;
+        assert!(
+            collapsed_w >= px(34.),
+            "collapsed sidebar nav row must keep full inner width, got {collapsed_w:?}"
+        );
+
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.collapsed = false;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let expanded_w = visual_cx
+            .debug_bounds("nav-home")
+            .expect("expanded nav-home bounds")
+            .size
+            .width;
+        assert!(
+            expanded_w > collapsed_w,
+            "expanded sidebar nav row must be wider than collapsed row (expanded={expanded_w:?}, collapsed={collapsed_w:?})"
+        );
+    }
 }

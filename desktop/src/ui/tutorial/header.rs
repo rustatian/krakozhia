@@ -619,8 +619,7 @@ impl TutorialDetailView {
                 crate::ui::kit::VerticalScrollViewport::new("tut-rail-scroll", items)
                     .flex_1()
                     .w_full()
-                    .content_p(px(8.))
-                    .content_pr(px(14.)),
+                    .content_p(px(8.)),
             )
             .child(
                 h_flex()

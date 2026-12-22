@@ -2131,7 +2131,6 @@ impl TutorialDetailView {
             .border_l_1()
             .border_color(palette.border)
             .content_p(px(14.))
-            .content_pr(px(16.))
         });
 
         let view_files_start = cx.entity();
