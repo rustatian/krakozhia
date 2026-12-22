@@ -186,6 +186,9 @@ pub fn route_for_record_link(kind: &KnowledgeRecordKind, id: &str) -> Option<App
         KnowledgeRecordKind::Tutorial if !trimmed.is_empty() => Some(AppRoute::TutorialDetail {
             id: trimmed.to_string(),
         }),
+        KnowledgeRecordKind::Github if !trimmed.is_empty() => Some(AppRoute::GitHubItem {
+            id: trimmed.to_string(),
+        }),
         KnowledgeRecordKind::Learning => Some(AppRoute::Learnings),
         KnowledgeRecordKind::Resource => Some(AppRoute::Resources),
         KnowledgeRecordKind::Doc
@@ -201,17 +204,13 @@ pub fn route_for_record_link(kind: &KnowledgeRecordKind, id: &str) -> Option<App
 
 /// Resolves an internal route or safe external URL for a `FindRelated` entry.
 pub fn route_for_related_record(rec: &RelatedRecordItem) -> RelatedTarget {
-    match &rec.kind {
-        KnowledgeRecordKind::Github => {
-            if let Some(safe) = valid_http_url(&rec.url) {
-                return RelatedTarget::ExternalUrl(safe);
-            }
-        }
-        kind => {
-            if let Some(route) = route_for_record_link(kind, &rec.id) {
-                return RelatedTarget::Route(route);
-            }
-        }
+    if let Some(route) = route_for_record_link(&rec.kind, &rec.id) {
+        return RelatedTarget::Route(route);
+    }
+    if matches!(rec.kind, KnowledgeRecordKind::Github)
+        && let Some(safe) = valid_http_url(&rec.url)
+    {
+        return RelatedTarget::ExternalUrl(safe);
     }
     let project = rec.project.trim();
     if !project.is_empty() {
@@ -1054,6 +1053,13 @@ mod tests {
                 }),
             },
             LinkCase {
+                kind: KnowledgeRecordKind::Github,
+                id: "rustatian/krakozhia#pr:1",
+                want: Some(AppRoute::GitHubItem {
+                    id: "rustatian/krakozhia#pr:1".to_string(),
+                }),
+            },
+            LinkCase {
                 kind: KnowledgeRecordKind::Learning,
                 id: "l-1",
                 want: Some(AppRoute::Learnings),
@@ -1084,6 +1090,18 @@ mod tests {
             want: RelatedTarget,
         }
         let related_cases = [
+            RelatedCase {
+                rec: RelatedRecordItem {
+                    kind: KnowledgeRecordKind::Github,
+                    id: "rustatian/krakozhia#issue:1".to_string(),
+                    url: "https://github.com/rustatian/krakozhia/issues/1".to_string(),
+                    project: "krakozhia".to_string(),
+                    ..Default::default()
+                },
+                want: RelatedTarget::Route(AppRoute::GitHubItem {
+                    id: "rustatian/krakozhia#issue:1".to_string(),
+                }),
+            },
             RelatedCase {
                 rec: RelatedRecordItem {
                     kind: KnowledgeRecordKind::Github,

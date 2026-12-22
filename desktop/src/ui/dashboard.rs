@@ -1926,7 +1926,9 @@ fn render_projects_section(
                                 .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_muted)
                                 .child(format!(
-                                    "{} rev · {} tut · {} jobs · {} fail",
+                                    "{} PRs · {} issues · {} rev · {} tut · {} jobs · {} fail",
+                                    proj.open_prs,
+                                    proj.open_issues,
                                     proj.open_reviews,
                                     proj.active_tutorials,
                                     proj.active_jobs,

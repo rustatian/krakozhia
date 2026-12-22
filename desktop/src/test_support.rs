@@ -9,16 +9,20 @@ use tonic::codec::CompressionEncoding;
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status};
 
+use crate::pb::git_hub_service_server::{GitHubService, GitHubServiceServer};
 use crate::pb::knowledge_service_server::{KnowledgeService, KnowledgeServiceServer};
 use crate::pb::ops_service_server::{OpsService, OpsServiceServer};
 use crate::pb::workspace_service_server::{WorkspaceService, WorkspaceServiceServer};
 use crate::pb::{
-    GetMetaRequest, GetMetaResponse, Learning, LearningCategory, LearningStatus, RecordKind,
-    SearchHit, SearchRequest, SearchResponse, StoreStats, UpdateLearningStatusRequest,
-    UpdateLearningStatusResponse, WatchJobsRequest, WatchJobsResponse, WatchWorkspaceRequest,
-    WatchWorkspaceResponse, WorkspaceActivityItem, WorkspaceActivityKind, WorkspaceDelta,
-    WorkspaceHealth, WorkspaceJobsSnapshot, WorkspaceProjectSummary, WorkspaceSnapshot,
-    watch_workspace_response,
+    GetGitHubItemRequest, GetGitHubItemResponse, GetMetaRequest, GetMetaResponse, GitHubCheckRun,
+    GitHubComment, GitHubEvent, GitHubEventKind, GitHubItem, GitHubRepo, Learning,
+    LearningCategory, LearningStatus, ListGitHubItemsRequest, ListGitHubItemsResponse,
+    ListGitHubReposRequest, ListGitHubReposResponse, RecordKind, SearchHit, SearchRequest,
+    SearchResponse, StoreStats, UpdateLearningStatusRequest, UpdateLearningStatusResponse,
+    WatchGitHubEventsRequest, WatchGitHubEventsResponse, WatchJobsRequest, WatchJobsResponse,
+    WatchWorkspaceRequest, WatchWorkspaceResponse, WorkspaceActivityItem, WorkspaceActivityKind,
+    WorkspaceDelta, WorkspaceHealth, WorkspaceJobsSnapshot, WorkspaceProjectSummary,
+    WorkspaceSnapshot, watch_workspace_response,
 };
 
 pub(crate) const TEST_BEARER_TOKEN: &str = "krakozhia-test-bearer-token";
@@ -69,6 +73,10 @@ pub(crate) struct MockServerConfig {
     pub watch_jobs: MockWatchJobsMode,
     pub search: MockSearchMode,
     pub workspace_snapshot: Option<WorkspaceSnapshot>,
+    pub github_repos: Vec<GitHubRepo>,
+    pub github_items: Vec<GitHubItem>,
+    pub github_comments: Vec<GitHubComment>,
+    pub github_check_runs: Vec<GitHubCheckRun>,
 }
 
 impl Default for MockServerConfig {
@@ -79,6 +87,10 @@ impl Default for MockServerConfig {
             watch_jobs: MockWatchJobsMode::Steady,
             search: MockSearchMode::default(),
             workspace_snapshot: None,
+            github_repos: Vec::new(),
+            github_items: Vec::new(),
+            github_comments: Vec::new(),
+            github_check_runs: Vec::new(),
         }
     }
 }
@@ -106,6 +118,8 @@ struct MockState {
     learning_updates: Mutex<Vec<RecordedLearningUpdate>>,
     workspace_subscribers:
         Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Result<WatchWorkspaceResponse, Status>>>>,
+    github_subscribers:
+        Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Result<WatchGitHubEventsResponse, Status>>>>,
     watch_attempt: AtomicU32,
     shutdown: watch::Receiver<bool>,
 }
@@ -564,6 +578,162 @@ impl WorkspaceService for MockWorkspaceService {
     }
 }
 
+struct MockGitHubService {
+    state: Arc<MockState>,
+}
+
+#[tonic::async_trait]
+impl GitHubService for MockGitHubService {
+    async fn list_git_hub_repos(
+        &self,
+        request: Request<ListGitHubReposRequest>,
+    ) -> Result<Response<ListGitHubReposResponse>, Status> {
+        require_bearer(&request)?;
+        let req = request.into_inner();
+        let query = req.query.trim().to_ascii_lowercase();
+        let repos = self
+            .state
+            .config
+            .github_repos
+            .iter()
+            .filter(|r| req.owner.is_empty() || r.owner == req.owner)
+            .filter(|r| req.project.is_empty() || r.project == req.project)
+            .filter(|r| req.include_archived || !r.is_archived)
+            .filter(|r| query.is_empty() || r.full_name.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        Ok(Response::new(ListGitHubReposResponse { repos }))
+    }
+
+    async fn list_git_hub_items(
+        &self,
+        request: Request<ListGitHubItemsRequest>,
+    ) -> Result<Response<ListGitHubItemsResponse>, Status> {
+        require_bearer(&request)?;
+        let req = request.into_inner();
+        let query = req.query.trim().to_ascii_lowercase();
+        let mut items: Vec<GitHubItem> = self
+            .state
+            .config
+            .github_items
+            .iter()
+            .filter(|it| req.owner.is_empty() || it.owner == req.owner)
+            .filter(|it| req.repo_full_name.is_empty() || it.repo_full_name == req.repo_full_name)
+            .filter(|it| req.project.is_empty() || it.project == req.project)
+            .filter(|it| req.kind.is_empty() || it.kind == req.kind)
+            .filter(|it| req.state.is_empty() || it.state == req.state)
+            .filter(|it| query.is_empty() || it.title.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        if req.limit > 0 {
+            items.truncate(req.limit as usize);
+        }
+        Ok(Response::new(ListGitHubItemsResponse {
+            items,
+            next_cursor: String::new(),
+        }))
+    }
+
+    async fn get_git_hub_item(
+        &self,
+        request: Request<GetGitHubItemRequest>,
+    ) -> Result<Response<GetGitHubItemResponse>, Status> {
+        require_bearer(&request)?;
+        let id = request.into_inner().id;
+        let Some(item) = self
+            .state
+            .config
+            .github_items
+            .iter()
+            .find(|it| it.id == id)
+            .cloned()
+        else {
+            return Err(Status::not_found(format!("github item not found: {id}")));
+        };
+        let repo = self
+            .state
+            .config
+            .github_repos
+            .iter()
+            .find(|r| r.full_name == item.repo_full_name)
+            .cloned();
+        let comments = self
+            .state
+            .config
+            .github_comments
+            .iter()
+            .filter(|c| c.item_id == item.id)
+            .cloned()
+            .collect();
+        let check_runs = self
+            .state
+            .config
+            .github_check_runs
+            .iter()
+            .filter(|c| {
+                c.repo_full_name == item.repo_full_name
+                    && (item.head_sha.is_empty() || c.head_sha == item.head_sha)
+            })
+            .cloned()
+            .collect();
+        Ok(Response::new(GetGitHubItemResponse {
+            item: Some(item),
+            repo,
+            comments,
+            check_runs,
+        }))
+    }
+
+    async fn watch_git_hub_events(
+        &self,
+        request: Request<WatchGitHubEventsRequest>,
+    ) -> Result<Response<BoxStream<WatchGitHubEventsResponse>>, Status> {
+        require_bearer(&request)?;
+        let req = request.into_inner();
+        let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = push_tx.send(Ok(WatchGitHubEventsResponse {
+            event: Some(GitHubEvent {
+                seq: 0,
+                kind: GitHubEventKind::Connected as i32,
+                owner: req.owner,
+                repo_full_name: req.repo_full_name,
+                item_id: req.item_id,
+                ..Default::default()
+            }),
+        }));
+        self.state
+            .github_subscribers
+            .lock()
+            .expect("lock mock github subscribers")
+            .push(push_tx);
+
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(32);
+        let mut shutdown = self.state.shutdown.clone();
+        tokio::spawn(async move {
+            let is_stopped = |rx: &watch::Receiver<bool>| *rx.borrow();
+            while !is_stopped(&shutdown) {
+                tokio::select! {
+                    msg = push_rx.recv() => {
+                        let Some(frame) = msg else { break; };
+                        if stream_tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || is_stopped(&shutdown) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(stream_rx),
+        )))
+    }
+}
+
 pub(crate) struct MockGrpcServer {
     pub grpc_url: String,
     state: Arc<MockState>,
@@ -579,6 +749,7 @@ impl MockGrpcServer {
             searches: Mutex::new(Vec::new()),
             learning_updates: Mutex::new(Vec::new()),
             workspace_subscribers: Mutex::new(Vec::new()),
+            github_subscribers: Mutex::new(Vec::new()),
             watch_attempt: AtomicU32::new(0),
             shutdown: shutdown_rx.clone(),
         });
@@ -611,6 +782,12 @@ impl MockGrpcServer {
                 .send_compressed(CompressionEncoding::Gzip);
 
                 let ws_svc = WorkspaceServiceServer::new(MockWorkspaceService {
+                    state: Arc::clone(&state_for_server),
+                })
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip);
+
+                let gh_svc = GitHubServiceServer::new(MockGitHubService {
                     state: state_for_server,
                 })
                 .accept_compressed(CompressionEncoding::Gzip)
@@ -621,6 +798,7 @@ impl MockGrpcServer {
                     .add_service(ops_svc)
                     .add_service(kb_svc)
                     .add_service(ws_svc)
+                    .add_service(gh_svc)
                     .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                         let _ = server_shutdown.wait_for(|&stopped| stopped).await;
                     })
@@ -663,6 +841,21 @@ impl MockGrpcServer {
         subscribers.retain(|tx| {
             tx.send(Ok(WatchWorkspaceResponse {
                 payload: Some(watch_workspace_response::Payload::Delta(delta.clone())),
+            }))
+            .is_ok()
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn push_github_event(&self, event: GitHubEvent) {
+        let mut subscribers = self
+            .state
+            .github_subscribers
+            .lock()
+            .expect("lock mock github subscribers");
+        subscribers.retain(|tx| {
+            tx.send(Ok(WatchGitHubEventsResponse {
+                event: Some(event.clone()),
             }))
             .is_ok()
         });

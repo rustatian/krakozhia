@@ -131,9 +131,13 @@ fn target_for_hit(hit: &SearchResultItem) -> Option<CommandSearchEvent> {
         "learning" => Some(CommandSearchEvent::Navigate(AppRoute::Learnings)),
         "resource" => Some(CommandSearchEvent::Navigate(AppRoute::Resources)),
         "github" => {
-            let trimmed_url = hit.url.trim();
-            if trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://") {
-                Some(CommandSearchEvent::OpenExternalUrl(trimmed_url.to_string()))
+            let item_id = hit.id.trim();
+            if !item_id.is_empty() {
+                Some(CommandSearchEvent::Navigate(AppRoute::GitHubItem {
+                    id: item_id.to_string(),
+                }))
+            } else if let Some(safe) = crate::ui::review::valid_http_url(&hit.url) {
+                Some(CommandSearchEvent::OpenExternalUrl(safe))
             } else if !hit.project.trim().is_empty() {
                 Some(CommandSearchEvent::Navigate(AppRoute::Project {
                     name: hit.project.trim().to_string(),
@@ -243,6 +247,12 @@ fn build_local_quick_items(
             subtitle: "Learn the PR walkthroughs",
             icon: IconName::BookOpen,
             route: AppRoute::Tutorials,
+        },
+        PageQuickJump {
+            title: "GitHub",
+            subtitle: "Synced repositories, PRs, and issues",
+            icon: IconName::FolderGit2,
+            route: AppRoute::GitHub,
         },
         PageQuickJump {
             title: "Learnings",
@@ -1106,10 +1116,23 @@ mod tests {
                 expected: Some(CommandSearchEvent::Navigate(AppRoute::Resources)),
             },
             HitCase {
-                name: "github opens https url",
+                name: "github navigates internally when id present",
                 hit: make_hit(
                     "github",
-                    "pr115",
+                    "rustatian/krakozhia#pr:115",
+                    "",
+                    "rustatian/krakozhia",
+                    "https://github.com/rustatian/krakozhia/pull/115",
+                ),
+                expected: Some(CommandSearchEvent::Navigate(AppRoute::GitHubItem {
+                    id: "rustatian/krakozhia#pr:115".to_string(),
+                })),
+            },
+            HitCase {
+                name: "github opens https url when id blank",
+                hit: make_hit(
+                    "github",
+                    "  ",
                     "",
                     "rustatian/krakozhia",
                     "https://github.com/rustatian/krakozhia/pull/115",
@@ -1119,22 +1142,22 @@ mod tests {
                 )),
             },
             HitCase {
-                name: "github opens http url",
-                hit: make_hit("github", "pr1", "", "p", "http://example.local/pr/1"),
+                name: "github opens http url when id blank",
+                hit: make_hit("github", "", "", "p", "http://example.local/pr/1"),
                 expected: Some(CommandSearchEvent::OpenExternalUrl(
                     "http://example.local/pr/1".to_string(),
                 )),
             },
             HitCase {
-                name: "github falls back to project when url scheme invalid",
-                hit: make_hit("github", "pr2", "", "krakozhia", "ftp://invalid"),
+                name: "github falls back to project when id blank and url scheme invalid",
+                hit: make_hit("github", "", "", "krakozhia", "ftp://invalid"),
                 expected: Some(CommandSearchEvent::Navigate(AppRoute::Project {
                     name: "krakozhia".to_string(),
                 })),
             },
             HitCase {
-                name: "github returns none without url or project",
-                hit: make_hit("github", "pr3", "", "  ", ""),
+                name: "github returns none without id, url, or project",
+                hit: make_hit("github", "", "", "  ", ""),
                 expected: None,
             },
             HitCase {
@@ -1212,8 +1235,9 @@ mod tests {
             });
         }
         let items = build_local_quick_items("", SearchKind::Default, Some(&ws));
-        assert_eq!(items.len(), 4 + 3 + 9 + 2);
+        assert_eq!(items.len(), 4 + 3 + 10 + 2);
         assert!(items.iter().any(|item| item.title == "Reviews"));
+        assert!(items.iter().any(|item| item.title == "GitHub"));
         assert!(items.iter().any(|item| item.title == "Settings"));
         assert!(items.iter().any(|item| item.title == "Toggle Sidebar"));
         assert!(items.iter().any(|item| item.title == "Cycle Theme"));

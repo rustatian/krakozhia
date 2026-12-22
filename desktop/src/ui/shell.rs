@@ -30,9 +30,9 @@ use crate::theme::{
 };
 
 use super::actions::{
-    CycleTheme, NavigateBack, NavigateForward, NavigateHome, NavigateInstructions, NavigateJobs,
-    NavigateLearnings, NavigatePrompts, NavigateResources, NavigateReviews, NavigateTutorials,
-    OpenCommandSearch, OpenSettings, QuitApp, SHELL_CONTEXT, ToggleRail,
+    CycleTheme, NavigateBack, NavigateForward, NavigateGitHub, NavigateHome, NavigateInstructions,
+    NavigateJobs, NavigateLearnings, NavigatePrompts, NavigateResources, NavigateReviews,
+    NavigateTutorials, OpenCommandSearch, OpenSettings, QuitApp, SHELL_CONTEXT, ToggleRail,
 };
 use super::command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
 use super::dashboard::{DashboardHandlers, DashboardProps, render_dashboard};
@@ -1736,6 +1736,16 @@ impl AppShell {
                 || div().into_any_element(),
                 |v| v.clone().into_any_element(),
             ),
+            AppRoute::GitHub => div()
+                .p(px(Metrics::PAGE_EDGE))
+                .text_color(palette.fg_muted)
+                .child("GitHub view loading...")
+                .into_any_element(),
+            AppRoute::GitHubItem { id } => div()
+                .p(px(Metrics::PAGE_EDGE))
+                .text_color(palette.fg_muted)
+                .child(format!("GitHub item {id}"))
+                .into_any_element(),
             AppRoute::Document { .. } => self.document_view.as_ref().map_or_else(
                 || div().into_any_element(),
                 |v| v.clone().into_any_element(),
@@ -2053,6 +2063,9 @@ impl Render for AppShell {
             }))
             .on_action(cx.listener(|this, _: &NavigateTutorials, window, cx| {
                 this.navigate(AppRoute::Tutorials, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateGitHub, window, cx| {
+                this.navigate(AppRoute::GitHub, window, cx);
             }))
             .on_action(cx.listener(|this, _: &NavigateLearnings, window, cx| {
                 this.navigate(AppRoute::Learnings, window, cx);
