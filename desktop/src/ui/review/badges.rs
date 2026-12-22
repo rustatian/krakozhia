@@ -6,7 +6,7 @@ use crate::theme::{ThemePalette, ToneStyle};
 
 const FOCUSED_MODE_FILE_THRESHOLD: usize = 12;
 
-/// Styled badge label and OpenCode color trio for review and knowledge status badges.
+/// Styled badge label and OpenCode color trio for review status badges.
 #[derive(Debug, Clone, Copy)]
 pub struct BadgeColors {
     pub label: &'static str,

@@ -2,9 +2,9 @@ use std::collections::HashSet;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, div, px,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
@@ -21,7 +21,7 @@ use crate::ui::kit::{
     tone_badge,
 };
 
-const CATEGORY_ORDER: &[&str] = &["review", "review-lens", "tutorial", "enrichment", "merge"];
+const CATEGORY_ORDER: &[&str] = &["review", "review-lens"];
 
 struct PromptCategoryGroup<'a> {
     label: String,
@@ -41,9 +41,6 @@ fn category_label(category: &str) -> String {
     match category {
         "review" => "Review prompts".to_string(),
         "review-lens" => "Review lens prompts".to_string(),
-        "tutorial" => "Tutorial prompts".to_string(),
-        "enrichment" => "Enrichment prompts".to_string(),
-        "merge" => "Merge prompts".to_string(),
         other => format!("{other} prompts"),
     }
 }
@@ -97,14 +94,6 @@ fn format_compact_bytes(bytes: i64) -> String {
         format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0))
     }
 }
-
-/// Events emitted from `PromptsView` to `AppShell`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PromptsViewEvent {
-    OpenInstructions,
-}
-
-impl EventEmitter<PromptsViewEvent> for PromptsView {}
 
 /// Read-only inspector for agent prompt templates, bundled skills, and database review skills.
 pub struct PromptsView {
@@ -338,7 +327,6 @@ impl gpui::Render for PromptsView {
         let view_refresh = cx.entity();
         let view_expand = cx.entity();
         let view_collapse = cx.entity();
-        let view_agents = cx.entity();
 
         let right_actions = h_flex()
             .min_w_0()
@@ -396,21 +384,6 @@ impl gpui::Render for PromptsView {
                 },
                 move |_window, cx| {
                     view_collapse.update(cx, |this, cx| this.collapse_all(cx));
-                },
-            ))
-            .child(action_button(
-                ActionButtonSpec {
-                    id: "prompts-edit-agents".into(),
-                    label: Some("Edit AGENTS.md".into()),
-                    icon: Some(IconName::ScrollText),
-                    variant: ActionVariant::Primary,
-                    size: ActionSize::Standard,
-                    disabled: false,
-                    tooltip: None,
-                    palette,
-                },
-                move |_window, cx| {
-                    view_agents.update(cx, |_, cx| cx.emit(PromptsViewEvent::OpenInstructions));
                 },
             ))
             .into_any_element();

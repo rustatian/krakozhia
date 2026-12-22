@@ -124,14 +124,11 @@ pub fn render_sidebar_health_footer(
     let palette = props.palette;
     let workspace = props.workspace;
     let pill = stream_pill_style(props.connection_state, workspace, palette);
-    let active_jobs = workspace.active_job_count();
-    let failed_jobs = workspace.failed_job_count();
 
     let popover_endpoint = props.grpc_url.to_string();
     let popover_seq = workspace.last_seq;
     let popover_health = workspace.health.clone();
     let popover_stats = workspace.stats.clone();
-    let popover_jobs = workspace.jobs.clone();
     let popover_status = workspace.stream_status.clone();
     let temporal_url = popover_health
         .as_ref()
@@ -139,23 +136,8 @@ pub fn render_sidebar_health_footer(
         .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
         .unwrap_or_default();
 
-    let on_jobs_nav = Rc::clone(&handlers.on_navigate);
     let on_settings_nav = Rc::clone(&handlers.on_navigate);
     let on_open_temporal = Rc::clone(&handlers.on_open_url);
-
-    let trigger_tooltip = if failed_jobs > 0 {
-        format!("{} ({failed_jobs} failed jobs)", pill.label)
-    } else if active_jobs > 0 {
-        format!("{} ({active_jobs} active jobs)", pill.label)
-    } else {
-        pill.label.clone()
-    };
-
-    let trigger_dot = if failed_jobs > 0 && props.collapsed {
-        palette.danger
-    } else {
-        pill.dot
-    };
 
     let trigger = Button::new("sidebar-health-trigger")
         .ghost()
@@ -165,7 +147,7 @@ pub fn render_sidebar_health_footer(
         .h(px(Metrics::BTN_H))
         .px(px(8.))
         .rounded(px(Metrics::RADIUS_MD))
-        .tooltip(trigger_tooltip)
+        .tooltip(pill.label.clone())
         .child(
             h_flex()
                 .w_full()
@@ -185,7 +167,7 @@ pub fn render_sidebar_health_footer(
                                 .h(px(6.))
                                 .flex_shrink_0()
                                 .rounded(px(999.))
-                                .bg(trigger_dot),
+                                .bg(pill.dot),
                         )
                         .when(!props.collapsed, |el| {
                             el.child(
@@ -203,35 +185,6 @@ pub fn render_sidebar_health_footer(
                                     .child(pill.label),
                             )
                         }),
-                )
-                .when(!props.collapsed && failed_jobs > 0, |el| {
-                    el.child(
-                        tone_badge(
-                            format!("{failed_jobs}!"),
-                            ToneStyle {
-                                bg: palette.danger_bg,
-                                border: palette.danger_border,
-                                fg: palette.danger,
-                            },
-                        )
-                        .font_family(MONO_FONT),
-                    )
-                })
-                .when(
-                    !props.collapsed && failed_jobs == 0 && active_jobs > 0,
-                    |el| {
-                        el.child(
-                            tone_badge(
-                                active_jobs.to_string(),
-                                ToneStyle {
-                                    bg: palette.info_bg,
-                                    border: palette.info_border,
-                                    fg: palette.info,
-                                },
-                            )
-                            .font_family(MONO_FONT),
-                        )
-                    },
                 ),
         );
 
@@ -291,103 +244,42 @@ pub fn render_sidebar_health_footer(
                                 .child(popover_endpoint.clone()),
                         )
                         .when_some(popover_health.as_ref(), |el, health| {
-                            let webhook_suffix = health
-                                .last_github_webhook_at
-                                .map(|ts| {
-                                    let now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|d| d.as_secs() as i64)
-                                        .unwrap_or_default();
-                                    format!(
-                                        " · Webhook: {}",
-                                        crate::api::relative_time_label(Some(ts), now)
-                                    )
-                                })
-                                .unwrap_or_default();
                             el.child(
                                 div()
                                     .text_size(px(Metrics::TYPE_META))
                                     .text_color(palette.fg_muted)
                                     .child(format!(
-                                        "DB: {} · Inference: {} · Agents: {} · Workers: {}{webhook_suffix}",
-                                        health.database_status,
-                                        health.inference_status,
-                                        health.active_review_agents,
-                                        health.online_tutorial_workers
+                                        "DB: {} · Agents: {}",
+                                        health.database_status, health.active_review_agents
                                     )),
                             )
                         }),
                 );
 
             if let Some(health) = popover_health.as_ref() {
-                body = body.child(
-                    h_flex()
-                        .gap(px(6.))
-                        .flex_wrap()
-                        .child(capability_chip(
-                            "Inference",
-                            health.inference_enabled,
-                            palette,
-                        ))
-                        .child(capability_chip(
-                            "GitHub",
-                            health.github_sync_enabled,
-                            palette,
-                        ))
-                        .child(capability_chip(
-                            "Webhooks",
-                            health.github_webhook_enabled,
-                            palette,
-                        ))
-                        .child(capability_chip(
-                            "Temporal",
-                            health.temporal_enabled,
-                            palette,
-                        )),
-                );
+                body = body.child(h_flex().gap(px(6.)).flex_wrap().child(capability_chip(
+                    "Temporal",
+                    health.temporal_enabled,
+                    palette,
+                )));
             }
 
-            let state_jobs = cx.entity().downgrade();
             let state_settings = cx.entity().downgrade();
             let state_temporal = cx.entity().downgrade();
-            let on_jobs = Rc::clone(&on_jobs_nav);
             let on_settings = Rc::clone(&on_settings_nav);
             let on_temporal = Rc::clone(&on_open_temporal);
             let temporal_link = temporal_url.clone();
 
             body = body
-                .child(
-                    v_flex()
-                        .gap(px(3.))
-                        .child(
-                            div()
-                                .font_family(MONO_FONT)
-                                .text_size(px(Metrics::TYPE_META))
-                                .text_color(palette.fg_muted)
-                                .child(format!(
-                                    "Jobs: {} pending · {} running · {} done · {} failed",
-                                    popover_jobs.pending,
-                                    popover_jobs.running,
-                                    popover_jobs.done,
-                                    popover_jobs.failed
-                                )),
-                        )
-                        .when_some(popover_stats.as_ref(), |el, stats| {
-                            el.child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(Metrics::TYPE_META))
-                                    .text_color(palette.fg_subtle)
-                                    .child(format!(
-                                        "{} docs · {} notes · {} rules · {} rev",
-                                        stats.documents,
-                                        stats.notes,
-                                        stats.learnings,
-                                        stats.reviews
-                                    )),
-                            )
-                        }),
-                )
+                .when_some(popover_stats.as_ref(), |el, stats| {
+                    el.child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .text_size(px(Metrics::TYPE_META))
+                            .text_color(palette.fg_subtle)
+                            .child(format!("{} reviews", stats.reviews)),
+                    )
+                })
                 .child(
                     h_flex()
                         .items_center()
@@ -395,46 +287,24 @@ pub fn render_sidebar_health_footer(
                         .pt(px(6.))
                         .border_t_1()
                         .border_color(palette.border_subtle)
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .child(action_button(
-                                    ActionButtonSpec {
-                                        id: SharedString::from("sidebar-popover-jobs"),
-                                        label: Some("Jobs".into()),
-                                        icon: None,
-                                        variant: ActionVariant::Secondary,
-                                        size: ActionSize::Row,
-                                        disabled: false,
-                                        tooltip: None,
-                                        palette,
-                                    },
-                                    move |window, cx| {
-                                        let _ = state_jobs.update(cx, |pop, cx| {
-                                            pop.dismiss(window, cx);
-                                        });
-                                        on_jobs(AppRoute::Jobs, window, cx);
-                                    },
-                                ))
-                                .child(action_button(
-                                    ActionButtonSpec {
-                                        id: SharedString::from("sidebar-popover-settings"),
-                                        label: Some("Settings".into()),
-                                        icon: None,
-                                        variant: ActionVariant::Secondary,
-                                        size: ActionSize::Row,
-                                        disabled: false,
-                                        tooltip: None,
-                                        palette,
-                                    },
-                                    move |window, cx| {
-                                        let _ = state_settings.update(cx, |pop, cx| {
-                                            pop.dismiss(window, cx);
-                                        });
-                                        on_settings(AppRoute::Settings, window, cx);
-                                    },
-                                )),
-                        )
+                        .child(action_button(
+                            ActionButtonSpec {
+                                id: SharedString::from("sidebar-popover-settings"),
+                                label: Some("Settings".into()),
+                                icon: None,
+                                variant: ActionVariant::Secondary,
+                                size: ActionSize::Row,
+                                disabled: false,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |window, cx| {
+                                let _ = state_settings.update(cx, |pop, cx| {
+                                    pop.dismiss(window, cx);
+                                });
+                                on_settings(AppRoute::Settings, window, cx);
+                            },
+                        ))
                         .when(!temporal_link.is_empty(), |el| {
                             el.child(action_button(
                                 ActionButtonSpec {

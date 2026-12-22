@@ -1516,7 +1516,7 @@ pub fn select_menu(
     })
 }
 
-/// Renders a standardized `28px` live-status pill for pane headers (`Dashboard`, `Jobs`).
+/// Renders a standardized `28px` live-status pill for pane headers (`Dashboard`).
 pub fn status_pill(
     dot_color: Hsla,
     label: impl Into<SharedString>,

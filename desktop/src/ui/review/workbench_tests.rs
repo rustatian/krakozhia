@@ -22,7 +22,6 @@ use crate::api::{
 use crate::pb;
 use crate::pb::ops_service_server::{OpsService, OpsServiceServer};
 use crate::pb::review_service_server::{ReviewService, ReviewServiceServer};
-use crate::pb::tutorial_service_server::{TutorialService, TutorialServiceServer};
 use crate::state::{AppRoute, DesktopSettings, ReviewFileCacheKey, WorkspaceStoreGlobal};
 use crate::test_support::{draw_frames, pump_until};
 use crate::theme::{ThemePreference, apply_theme, register_bundled_fonts};
@@ -125,7 +124,6 @@ struct MockReviewState {
     stage_confirmed_calls: usize,
     submit_fix_plan_requests: Vec<pb::SubmitReviewFixPlanRequest>,
     deleted_reviews: Vec<String>,
-    learn_pr_requests: Vec<pb::RequestTutorialFromReviewRequest>,
 }
 
 impl MockReviewState {
@@ -143,7 +141,8 @@ impl MockReviewState {
             branch: "feat/review-ui".to_string(),
             base_ref: "main".to_string(),
             base_sha: "aaa1111".to_string(),
-            design_doc_id: "krakozhia/gpui-grpc-rewrite-plan".to_string(),
+            design_doc_md: "# Architecture\nUses gRPC streams.\n\n## Transport\nHTTP/2 tonic."
+                .to_string(),
             status: pb::ReviewStatus::Open as i32,
             current_revision: 2,
             created_at: Some(now_ts),
@@ -158,7 +157,7 @@ impl MockReviewState {
             branch: "chore/chart".to_string(),
             base_ref: "master".to_string(),
             base_sha: "bbb2222".to_string(),
-            design_doc_id: String::new(),
+            design_doc_md: String::new(),
             status: pb::ReviewStatus::Archived as i32,
             current_revision: 1,
             created_at: Some(now_ts),
@@ -305,7 +304,6 @@ impl MockReviewState {
                 updated_at: Some(now_ts),
             }),
             replies: Vec::new(),
-            nearby_why_notes: Vec::new(),
         };
 
         let initial_findings = vec![
@@ -457,15 +455,6 @@ impl MockReviewState {
             temporal_ui_url: "https://temporal.example".to_string(),
             agent_online: true,
             review: Some(rev1_info.clone()),
-            design_doc: Some(pb::Document {
-                id: "krakozhia/gpui-grpc-rewrite-plan".to_string(),
-                title: "GPUI Desktop Rewrite".to_string(),
-                current_revision: 2,
-                revision: 2,
-                content_md: "# Architecture\nUses gRPC streams.\n\n## Transport\nHTTP/2 tonic."
-                    .to_string(),
-                ..Default::default()
-            }),
             revisions: vec![
                 pb::ReviewRevisionInfo {
                     revision: 1,
@@ -509,7 +498,6 @@ impl MockReviewState {
             files: Vec::new(),
             files_meta,
             compare_files_meta: Vec::new(),
-            why_notes: Vec::new(),
             comments: vec![existing_comment],
             latest_audit: Some(initial_audit),
         };
@@ -520,7 +508,6 @@ impl MockReviewState {
             temporal_ui_url: String::new(),
             agent_online: false,
             review: Some(rev2_info.clone()),
-            design_doc: None,
             revisions: vec![pb::ReviewRevisionInfo {
                 revision: 1,
                 head_sha: "cccc111".to_string(),
@@ -563,7 +550,6 @@ impl MockReviewState {
                 viewed: false,
             }],
             compare_files_meta: Vec::new(),
-            why_notes: Vec::new(),
             comments: Vec::new(),
             latest_audit: None,
         };
@@ -705,14 +691,11 @@ impl MockReviewState {
             stage_confirmed_calls: 0,
             submit_fix_plan_requests: Vec::new(),
             deleted_reviews: Vec::new(),
-            learn_pr_requests: Vec::new(),
         }
     }
 }
 
-struct MockOps {
-    shutdown: watch::Receiver<bool>,
-}
+struct MockOps;
 
 #[tonic::async_trait]
 impl OpsService for MockOps {
@@ -725,59 +708,9 @@ impl OpsService for MockOps {
             version: "0.9.0-test".to_string(),
             public_url: "https://kb.example".to_string(),
             temporal_ui_url: "https://temporal.example".to_string(),
-            inference_enabled: true,
-            github_sync_enabled: true,
             temporal_enabled: true,
             database_status: "ok".to_string(),
-            inference_status: "ok".to_string(),
             stats: None,
-            ..Default::default()
-        }))
-    }
-
-    async fn watch_jobs(
-        &self,
-        request: Request<pb::WatchJobsRequest>,
-    ) -> Result<Response<BoxStream<pb::WatchJobsResponse>>, Status> {
-        require_bearer(&request)?;
-        let mut shutdown = self.shutdown.clone();
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tokio::spawn(async move {
-            let _ = tx.send(Ok(pb::WatchJobsResponse::default())).await;
-            tokio::select! {
-                _ = tx.closed() => {}
-                _ = shutdown.wait_for(|&stopped| stopped) => {}
-            }
-        });
-        Ok(Response::new(Box::pin(
-            tokio_stream::wrappers::ReceiverStream::new(rx),
-        )))
-    }
-}
-
-struct MockTutorialSvc {
-    state: Arc<Mutex<MockReviewState>>,
-}
-
-#[tonic::async_trait]
-impl TutorialService for MockTutorialSvc {
-    async fn request_tutorial_from_review(
-        &self,
-        request: Request<pb::RequestTutorialFromReviewRequest>,
-    ) -> Result<Response<pb::RequestTutorialFromReviewResponse>, Status> {
-        require_bearer(&request)?;
-        let req = request.into_inner();
-        let mut guard = self.state.lock().expect("lock state");
-        guard.learn_pr_requests.push(req);
-        Ok(Response::new(pb::RequestTutorialFromReviewResponse {
-            tutorial: Some(pb::Tutorial {
-                id: "tut_from_rev".to_string(),
-                review_id: Some("rev_1".to_string()),
-                project: "krakozhia".to_string(),
-                title: "GPUI Workbench Walkthrough".to_string(),
-                ..Default::default()
-            }),
-            url: "https://kb.example/tutorials/tut_from_rev".to_string(),
         }))
     }
 }
@@ -1073,13 +1006,6 @@ impl ReviewService for MockReviewSvc {
         }))
     }
 
-    async fn sync_review_branch(
-        &self,
-        _request: Request<pb::SyncReviewBranchRequest>,
-    ) -> Result<Response<pb::SyncReviewBranchResponse>, Status> {
-        Err(Status::unimplemented("removed"))
-    }
-
     async fn create_review_comment(
         &self,
         request: Request<pb::CreateReviewCommentRequest>,
@@ -1130,7 +1056,6 @@ impl ReviewService for MockReviewSvc {
                 detail.comments.push(pb::ReviewCommentThread {
                     root: Some(comment.clone()),
                     replies: Vec::new(),
-                    nearby_why_notes: Vec::new(),
                 });
             }
         }
@@ -1468,29 +1393,22 @@ impl MockReviewServer {
                 let addr = listener.local_addr().expect("mock local_addr");
                 addr_tx.send(addr).expect("send addr");
 
-                let ops_svc = OpsServiceServer::new(MockOps {
-                    shutdown: shutdown_rx.clone(),
-                })
-                .accept_compressed(CompressionEncoding::Gzip)
-                .send_compressed(CompressionEncoding::Gzip);
+                let ops_svc = OpsServiceServer::new(MockOps)
+                    .accept_compressed(CompressionEncoding::Gzip)
+                    .send_compressed(CompressionEncoding::Gzip);
 
                 let review_svc = ReviewServiceServer::new(MockReviewSvc {
-                    state: Arc::clone(&srv_state),
+                    state: srv_state,
                     event_tx: srv_events,
                     shutdown: shutdown_rx.clone(),
                 })
                 .accept_compressed(CompressionEncoding::Gzip)
                 .send_compressed(CompressionEncoding::Gzip);
 
-                let tutorial_svc = TutorialServiceServer::new(MockTutorialSvc { state: srv_state })
-                    .accept_compressed(CompressionEncoding::Gzip)
-                    .send_compressed(CompressionEncoding::Gzip);
-
                 let mut server_shutdown = shutdown_rx;
                 tonic::transport::Server::builder()
                     .add_service(ops_svc)
                     .add_service(review_svc)
-                    .add_service(tutorial_svc)
                     .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                         let _ = server_shutdown.wait_for(|&stopped| stopped).await;
                     })
@@ -2750,24 +2668,6 @@ fn review_workbench_live_stream_drafts_notifications_and_header_mutations(cx: &m
         })
     });
 
-    // Header Learn PR mutation.
-    let active_detail = visual_cx
-        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
-        .expect("reopened detail");
-    visual_cx.update(|window, cx| {
-        active_detail.update(cx, |view, cx| {
-            view.submit_learn_pr("focus on gRPC".to_string(), window, cx);
-        });
-    });
-    pump_until(visual_cx, "navigated to generated tutorial", || {
-        visual_cx.read_entity(&h.shell, |shell, _| {
-            shell.route()
-                == &AppRoute::TutorialDetail {
-                    id: "tut_from_rev".to_string(),
-                }
-        })
-    });
-
     // Navigate back to rev_1, wait until watch stream is subscribed, then emit review.deleted -> Inbox.
     visual_cx.update(|window, cx| {
         h.shell.update(cx, |shell, cx| {
@@ -2831,8 +2731,6 @@ fn review_workbench_live_stream_drafts_notifications_and_header_mutations(cx: &m
 
     let guard = h.server.state.lock().expect("lock");
     assert_eq!(guard.deleted_reviews, vec!["rev_2".to_string()]);
-    assert_eq!(guard.learn_pr_requests.len(), 1);
-    assert_eq!(guard.learn_pr_requests[0].focus_prompt, "focus on gRPC");
 }
 
 #[gpui::test]
@@ -2853,7 +2751,7 @@ fn review_workbench_stream_mode_over_32_files_without_eviction_loop(cx: &mut Tes
             branch: "feat/large".to_string(),
             base_ref: "main".to_string(),
             base_sha: "ddd1111".to_string(),
-            design_doc_id: String::new(),
+            design_doc_md: String::new(),
             status: pb::ReviewStatus::Open as i32,
             current_revision: 1,
             created_at: Some(now_ts),
@@ -2908,7 +2806,6 @@ fn review_workbench_stream_mode_over_32_files_without_eviction_loop(cx: &mut Tes
                 temporal_ui_url: String::new(),
                 agent_online: true,
                 review: Some(rev_info),
-                design_doc: None,
                 revisions: vec![pb::ReviewRevisionInfo {
                     revision: 1,
                     head_sha: "ddd2222".to_string(),
@@ -2937,7 +2834,6 @@ fn review_workbench_stream_mode_over_32_files_without_eviction_loop(cx: &mut Tes
                 files: Vec::new(),
                 files_meta,
                 compare_files_meta: Vec::new(),
-                why_notes: Vec::new(),
                 comments: Vec::new(),
                 latest_audit: None,
             },
@@ -3172,7 +3068,7 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
             branch: "feat/term".to_string(),
             base_ref: "main".to_string(),
             base_sha: "eee1111".to_string(),
-            design_doc_id: String::new(),
+            design_doc_md: String::new(),
             status: pb::ReviewStatus::Open as i32,
             current_revision: 1,
             created_at: Some(now_ts),
@@ -3237,7 +3133,6 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
                 temporal_ui_url: String::new(),
                 agent_online: false,
                 review: Some(rev_term_info),
-                design_doc: None,
                 revisions: vec![pb::ReviewRevisionInfo {
                     revision: 1,
                     head_sha: "eee2222".to_string(),
@@ -3266,7 +3161,6 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
                 files: Vec::new(),
                 files_meta: Vec::new(),
                 compare_files_meta: Vec::new(),
-                why_notes: Vec::new(),
                 comments: Vec::new(),
                 latest_audit: Some(term_audit),
             },
@@ -3978,7 +3872,7 @@ fn review_workbench_viewport_preservation_tree_reveal_and_stream_navigation(
             branch: "feat/viewport".to_string(),
             base_ref: "main".to_string(),
             base_sha: "fff1111".to_string(),
-            design_doc_id: String::new(),
+            design_doc_md: String::new(),
             status: pb::ReviewStatus::Open as i32,
             current_revision: 1,
             created_at: Some(now_ts),
@@ -4150,7 +4044,6 @@ fn review_workbench_viewport_preservation_tree_reveal_and_stream_navigation(
                 temporal_ui_url: String::new(),
                 agent_online: false,
                 review: Some(rev_info),
-                design_doc: None,
                 revisions: vec![pb::ReviewRevisionInfo {
                     revision: 1,
                     head_sha: "fff2222".to_string(),
@@ -4179,7 +4072,6 @@ fn review_workbench_viewport_preservation_tree_reveal_and_stream_navigation(
                 files: Vec::new(),
                 files_meta,
                 compare_files_meta: Vec::new(),
-                why_notes: Vec::new(),
                 comments: Vec::new(),
                 latest_audit: None,
             },
@@ -5530,10 +5422,8 @@ async fn overview_tab_cards_keep_full_height_and_scroll_with_toc(cx: &mut TestAp
     }
     visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
-            if let Some(detail) = view.detail.as_mut()
-                && let Some(doc) = detail.design_doc.as_mut()
-            {
-                doc.content_md = big_md;
+            if let Some(detail) = view.detail.as_mut() {
+                detail.review.design_doc_md = big_md;
             }
             view.set_tab(ReviewTab::Overview, window, cx);
         });
@@ -5600,10 +5490,8 @@ async fn review_overview_code_jump_back_restores_tab_and_scroll_offset(cx: &mut 
                 .expect("at least one file")
                 .path
                 .clone();
-            if let Some(detail) = view.detail.as_mut()
-                && let Some(doc) = detail.design_doc.as_mut()
-            {
-                doc.content_md = big_md;
+            if let Some(detail) = view.detail.as_mut() {
+                detail.review.design_doc_md = big_md;
             }
             view.set_tab(ReviewTab::Overview, window, cx);
             path
@@ -5781,28 +5669,13 @@ async fn inbox_and_list_columns_fit_worst_case_labels_without_overlap(cx: &mut T
     use crate::api::{ReviewInfo, ReviewSummary, relative_time_label};
     use crate::assets::ICON_MICRO;
     use crate::theme::MONO_FONT;
-    use crate::ui::dashboard::{
-        DASH_COL_COUNTER_PILL_W, DASH_COL_DIFF_ADD_W, DASH_COL_DIFF_DEL_W, DASH_COL_STEPS_W,
-    };
+    use crate::ui::dashboard::{DASH_COL_COUNTER_PILL_W, DASH_COL_DIFF_ADD_W, DASH_COL_DIFF_DEL_W};
     use crate::ui::kit::Metrics;
-    use crate::ui::knowledge::jobs_view::{
-        COL_TIME_W as JOBS_COL_TIME_W, COL_TRIES_W as JOBS_COL_TRIES_W,
-        COL_TYPE_W as JOBS_COL_TYPE_W,
-    };
-    use crate::ui::knowledge::project_detail::{
-        PROJ_COL_GH_KIND_W, PROJ_COL_GH_STATE_W, PROJ_COL_JOB_STATUS_W, PROJ_COL_REV_W,
-        PROJ_COL_REVIEW_STATUS_WIDE_W, PROJ_COL_STEPS_W, PROJ_COL_TIME_W,
-        PROJ_COL_TUTORIAL_STATUS_W, PROJ_COL_TYPE_W,
-    };
     use crate::ui::review::badges::now_unix_secs;
     use crate::ui::review::inbox::{
         COL_ACTION_BTN_W, COL_APPROVE_BTN_W, COL_AUDIT_COMPACT_W, COL_AUDIT_WIDE_W,
         COL_CONFIRMED_W, COL_DIFF_ADD_W, COL_DIFF_DEL_W, COL_DIFF_FILES_W, COL_OPEN_COMMENTS_W,
         COL_REVIEWER_PROGRESS_W, COL_STATUS_COMPACT_W, COL_STATUS_WIDE_W, COL_TIME_W,
-    };
-    use crate::ui::tutorial::inbox::{
-        COL_OPEN_COMMENTS_W as TUT_COL_OPEN_COMMENTS_W, COL_STATUS_W as TUT_COL_STATUS_W,
-        COL_STEPS_LABEL_W as TUT_COL_STEPS_LABEL_W, COL_TIME_W as TUT_COL_TIME_W,
     };
 
     let (h, visual_cx) = open_connected_shell(cx);
@@ -5818,7 +5691,6 @@ async fn inbox_and_list_columns_fit_worst_case_labels_without_overlap(cx: &mut T
     }
 
     let badge_chrome = 16.0;
-    let icon_badge_chrome = 16.0 + 4.0 + ICON_MICRO;
     let counter_pill_chrome = 14.0 + 4.0 + ICON_MICRO;
 
     let cases = [
@@ -5976,42 +5848,6 @@ async fn inbox_and_list_columns_fit_worst_case_labels_without_overlap(cx: &mut T
             col_width: COL_ACTION_BTN_W,
         },
         ColumnWidthCase {
-            name: "tutorial status",
-            text: "generating",
-            mono: false,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: TUT_COL_STATUS_W,
-        },
-        ColumnWidthCase {
-            name: "tutorial steps label",
-            text: "12/12 steps",
-            mono: true,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::NORMAL,
-            chrome_px: 0.0,
-            col_width: TUT_COL_STEPS_LABEL_W,
-        },
-        ColumnWidthCase {
-            name: "tutorial open comments",
-            text: "99 open",
-            mono: false,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: icon_badge_chrome,
-            col_width: TUT_COL_OPEN_COMMENTS_W,
-        },
-        ColumnWidthCase {
-            name: "tutorial time date",
-            text: "2026-12-19",
-            mono: true,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::NORMAL,
-            chrome_px: 0.0,
-            col_width: TUT_COL_TIME_W,
-        },
-        ColumnWidthCase {
             name: "dashboard diff add",
             text: "+123456",
             mono: true,
@@ -6037,132 +5873,6 @@ async fn inbox_and_list_columns_fit_worst_case_labels_without_overlap(cx: &mut T
             weight: FontWeight::MEDIUM,
             chrome_px: counter_pill_chrome,
             col_width: DASH_COL_COUNTER_PILL_W,
-        },
-        ColumnWidthCase {
-            name: "dashboard tutorial steps",
-            text: "12/12 steps",
-            mono: true,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: DASH_COL_STEPS_W,
-        },
-        ColumnWidthCase {
-            name: "project detail time date",
-            text: "2026-12-19",
-            mono: true,
-            font_size: Metrics::TYPE_META,
-            weight: FontWeight::NORMAL,
-            chrome_px: 0.0,
-            col_width: PROJ_COL_TIME_W,
-        },
-        ColumnWidthCase {
-            name: "project detail type",
-            text: "reference",
-            mono: false,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: PROJ_COL_TYPE_W,
-        },
-        ColumnWidthCase {
-            name: "project detail rev",
-            text: "r100",
-            mono: true,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: PROJ_COL_REV_W,
-        },
-        ColumnWidthCase {
-            name: "project detail github kind",
-            text: "discussion",
-            mono: false,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: PROJ_COL_GH_KIND_W,
-        },
-        ColumnWidthCase {
-            name: "project detail github state",
-            text: "closed",
-            mono: false,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: PROJ_COL_GH_STATE_W,
-        },
-        ColumnWidthCase {
-            name: "project detail review status wide",
-            text: "changes_requested",
-            mono: false,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: PROJ_COL_REVIEW_STATUS_WIDE_W,
-        },
-        ColumnWidthCase {
-            name: "project detail tutorial status",
-            text: "generating",
-            mono: false,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: PROJ_COL_TUTORIAL_STATUS_W,
-        },
-        ColumnWidthCase {
-            name: "project detail steps",
-            text: "12/12 steps",
-            mono: true,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: PROJ_COL_STEPS_W,
-        },
-        ColumnWidthCase {
-            name: "project detail job status",
-            text: "running",
-            mono: false,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: PROJ_COL_JOB_STATUS_W,
-        },
-        ColumnWidthCase {
-            name: "jobs type embed_github_item",
-            text: "embed_github_item",
-            mono: true,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: JOBS_COL_TYPE_W,
-        },
-        ColumnWidthCase {
-            name: "jobs type extract_learnings",
-            text: "extract_learnings",
-            mono: true,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::MEDIUM,
-            chrome_px: badge_chrome,
-            col_width: JOBS_COL_TYPE_W,
-        },
-        ColumnWidthCase {
-            name: "jobs tries",
-            text: "100 try",
-            mono: true,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::NORMAL,
-            chrome_px: 0.0,
-            col_width: JOBS_COL_TRIES_W,
-        },
-        ColumnWidthCase {
-            name: "jobs time date",
-            text: "2026-12-19",
-            mono: true,
-            font_size: Metrics::TYPE_DESC,
-            weight: FontWeight::NORMAL,
-            chrome_px: 0.0,
-            col_width: JOBS_COL_TIME_W,
         },
     ];
 

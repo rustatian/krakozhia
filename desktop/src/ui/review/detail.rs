@@ -336,7 +336,6 @@ pub struct ReviewDetailView {
     pub(super) watchers: i32,
     pub(super) replying_comment_id: i64,
     pub(super) pending_revision_notice: Option<RevisionNotice>,
-    pub(super) learn_pr_draft: String,
     last_notified_audit_state: Option<AuditNotificationKey>,
     pub(super) general_composer: Entity<TextareaState>,
     pub(super) general_drafts_by_revision: HashMap<i32, String>,
@@ -490,7 +489,6 @@ impl ReviewDetailView {
             watchers: 0,
             replying_comment_id: 0,
             pending_revision_notice: None,
-            learn_pr_draft: String::new(),
             last_notified_audit_state: None,
             general_composer,
             general_drafts_by_revision: HashMap::new(),
@@ -2151,33 +2149,6 @@ impl ReviewDetailView {
         }
         self.sync_tree_and_diff(window, cx);
         true
-    }
-
-    /// Jumps to a file and 1-based line immediately if loaded, or queues the jump for when detail loads.
-    pub fn queue_external_file_jump(
-        &mut self,
-        file_path: String,
-        line: i32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let target_line = line.max(1);
-        if self.detail.is_some() {
-            self.apply_local_jump(
-                &file_path,
-                DiffSide::Modified,
-                target_line,
-                false,
-                window,
-                cx,
-            );
-        } else {
-            self.pending_jump = Some(PendingJump {
-                file_path,
-                side: DiffSide::Modified,
-                line: target_line,
-            });
-        }
     }
 
     pub fn set_tab(&mut self, tab: ReviewTab, _window: &mut Window, cx: &mut Context<Self>) {
