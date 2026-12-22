@@ -4901,3 +4901,217 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
         });
     });
 }
+
+#[gpui::test]
+fn tutorial_guided_diff_scroll_isolation_and_fold_shrink(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use gpui::{Modifiers, MouseButton, px};
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    let tall_after = (1..=60)
+        .map(|i| format!("pub fn line_{i}() -> i32 {{ {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let tall_unified = {
+        let mut s = String::from("--- /dev/null\n+++ b/src/tut.rs\n@@ -0,0 +1,60 @@\n");
+        for i in 1..=60 {
+            s.push_str(&format!("+pub fn line_{i}() -> i32 {{ {i} }}\n"));
+        }
+        s
+    };
+    let long_after_md = (1..=40)
+        .map(|i| format!("- Explanation line {i} to make the outer tutorial page overflow."))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        let detail = guard.detail_by_id.get_mut("tut_1").expect("tut_1");
+        detail.steps[0].sections[0].start_line = 1;
+        detail.steps[0].sections[0].end_line = 60;
+        detail.steps[0].sections[0].after_md = long_after_md;
+        guard.step_files.insert(
+            StepFileCacheKey {
+                tutorial_id: "tut_1".to_string(),
+                step_index: 1,
+            },
+            vec![pb::TutorialFile {
+                id: 1001,
+                tutorial_id: "tut_1".to_string(),
+                step_index: 1,
+                path: "src/tut.rs".to_string(),
+                change_type: pb::FileChangeType::Added as i32,
+                language: "rust".to_string(),
+                added_lines: 60,
+                deleted_lines: 0,
+                before_content: String::new(),
+                after_content: tall_after,
+                unified_diff: tall_unified,
+            }],
+        );
+    }
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail");
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Guided, window, cx);
+        });
+    });
+    pump_until(visual_cx, "step 1 guided diff ready", || {
+        visual_cx.read_entity(&tut_entity, |tut, _| !tut.guided_diffs.is_empty())
+    });
+    draw_frames(visual_cx, 3);
+
+    let (guided_diff_state, guided_handle) = visual_cx.read_entity(&tut_entity, |tut, _| {
+        let cached = tut.guided_diffs.values().next().expect("guided diff");
+        (cached.diff_state.clone(), tut.guided_scroll_handle.clone())
+    });
+    let header_bounds = visual_cx
+        .debug_bounds("code-diff-file-header-0")
+        .expect("code-diff-file-header-0 bounds");
+    // Scroll the outer page down so the Guided Diff card is fully visible inside the 1080px window.
+    visual_cx.update(|window, _| {
+        guided_handle.set_offset(gpui::point(px(0.), px(-700.)));
+        window.refresh();
+    });
+    draw_frames(visual_cx, 2);
+
+    let (expanded_viewport_h, vp_bounds) = visual_cx.read_entity(&guided_diff_state, |s, _| {
+        let vb = s.viewport_bounds();
+        (vb.size.height, vb)
+    });
+    assert!(
+        expanded_viewport_h > px(400.),
+        "expected tall guided diff viewport, got {expanded_viewport_h:?}"
+    );
+    let inside_diff = gpui::point(
+        vp_bounds.origin.x + px(120.),
+        vp_bounds.origin.y + px(160.),
+    );
+    assert!(
+        inside_diff.y < px(1000.),
+        "expected inside_diff to be visible in window, got {inside_diff:?} (vp={vp_bounds:?})"
+    );
+
+    // 1. Vertical scroll over overflowing inner Diff must scroll the inner Diff without moving the parent page.
+    let guided_y_before = guided_handle.offset().y;
+    let top_before = visual_cx.read_entity(&guided_diff_state, |s, _| s.scroll_top());
+    visual_cx.simulate_event(gpui::ScrollEvent {
+        position: inside_diff,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-240.))),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    draw_frames(visual_cx, 2);
+    let top_after = visual_cx.read_entity(&guided_diff_state, |s, _| s.scroll_top());
+    assert!(
+        top_after.item_ix > top_before.item_ix
+            || (top_after.item_ix == top_before.item_ix
+                && top_after.offset_in_item > top_before.offset_in_item),
+        "inner guided diff must scroll vertically (before={top_before:?}, after={top_after:?}, header={header_bounds:?}, vp={vp_bounds:?}, inside={inside_diff:?}, guided_y={:?})",
+        guided_handle.offset().y
+    );
+    assert_eq!(
+        guided_handle.offset().y,
+        guided_y_before,
+        "parent guided scroll container must stay put while inner diff scrolls"
+    );
+
+    // 2. Scroll inner Diff to bottom edge; once at edge, further downward scroll chains to the parent page.
+    for _ in 0..12 {
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: inside_diff,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-400.))),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        draw_frames(visual_cx, 1);
+    }
+    assert!(
+        guided_handle.offset().y < guided_y_before,
+        "scroll event at inner diff bottom edge must chain to parent guided page (before={guided_y_before:?}, after={:?})",
+        guided_handle.offset().y
+    );
+
+    // 3. Re-position header into the visible window, click the fold target, and assert immediate notify + collapsed height shrink.
+    visual_cx.update(|window, cx| {
+        guided_handle.set_offset(gpui::point(px(0.), px(-700.)));
+        guided_diff_state.update(cx, |s, cx| {
+            s.restore_scroll_top(
+                gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                },
+                cx,
+            );
+        });
+        window.refresh();
+    });
+    draw_frames(visual_cx, 2);
+
+    let notify_count = Rc::new(Cell::new(0usize));
+    let notify_ref = Rc::clone(&notify_count);
+    let _obs = visual_cx.update(|_, cx| {
+        cx.observe(&tut_entity, move |_, _| {
+            notify_ref.set(notify_ref.get() + 1);
+        })
+    });
+    let count_before = notify_count.get();
+    let header_before_collapse = visual_cx
+        .debug_bounds("code-diff-file-header-0")
+        .expect("header bounds before collapse");
+    visual_cx.simulate_mouse_down(
+        gpui::point(
+            header_before_collapse.origin.x + px(20.),
+            header_before_collapse.origin.y + px(18.),
+        ),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    visual_cx.simulate_mouse_up(
+        gpui::point(
+            header_before_collapse.origin.x + px(20.),
+            header_before_collapse.origin.y + px(18.),
+        ),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    draw_frames(visual_cx, 3);
+
+    assert!(
+        notify_count.get() > count_before,
+        "folding guided diff must immediately notify TutorialDetailView"
+    );
+    let (collapsed, collapsed_viewport_h) = visual_cx.read_entity(&guided_diff_state, |s, _| {
+        (s.is_file_collapsed_at(0), s.viewport_bounds().size.height)
+    });
+    assert!(collapsed, "guided diff file 0 must be collapsed after click");
+    assert!(
+        collapsed_viewport_h < px(80.),
+        "collapsed guided diff viewport must shrink below 80px (expanded={expanded_viewport_h:?}, collapsed={collapsed_viewport_h:?})"
+    );
+}

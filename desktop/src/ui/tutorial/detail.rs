@@ -145,6 +145,7 @@ pub(super) struct GuidedDiffKey {
 pub(super) struct CachedGuidedDiff {
     pub diff_state: Entity<DiffState>,
     pub line_count: usize,
+    _subscription: Subscription,
 }
 
 pub(super) struct TutorialInlineComposerState {
@@ -339,6 +340,7 @@ impl TutorialDetailView {
         cx: &mut Context<Self>,
     ) -> Self {
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx));
+        let diff_obs = cx.observe(&diff_state, |_, _, cx| cx.notify());
         let tree_state = cx.new(|cx| TreeState::new(cx));
         let file_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -476,7 +478,7 @@ impl TutorialDetailView {
             inline_composer: None,
             reply_composers: HashMap::new(),
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![filter_sub, overview_sub, step_sub, tree_obs],
+            _subscriptions: vec![filter_sub, overview_sub, step_sub, tree_obs, diff_obs],
         };
 
         if connected {
@@ -1742,11 +1744,13 @@ impl TutorialDetailView {
                     {
                         let line_count = df.source_lines().count();
                         let state = cx.new(|cx| DiffState::new(vec![df], cx));
+                        let _subscription = cx.observe(&state, |_, _, cx| cx.notify());
                         self.guided_diffs.insert(
                             key,
                             CachedGuidedDiff {
                                 diff_state: state,
                                 line_count,
+                                _subscription,
                             },
                         );
                     }
@@ -1767,11 +1771,13 @@ impl TutorialDetailView {
                     {
                         let line_count = df.source_lines().count();
                         let state = cx.new(|cx| DiffState::new(vec![df], cx));
+                        let _subscription = cx.observe(&state, |_, _, cx| cx.notify());
                         self.guided_diffs.insert(
                             key,
                             CachedGuidedDiff {
                                 diff_state: state,
                                 line_count,
+                                _subscription,
                             },
                         );
                     }

@@ -645,7 +645,7 @@ impl RenderOnce for Diff {
             |_, _, _| (),
             move |_, (), window, _| {
                 let mut before_scroll: Option<gpui::ListOffset> = None;
-                window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, _| match phase {
+                window.on_mouse_event(move |_: &gpui::ScrollEvent, phase, _, cx| match phase {
                     gpui::DispatchPhase::Capture => {
                         before_scroll = Some(list_state_obs.logical_scroll_top());
                     }
@@ -654,6 +654,7 @@ impl RenderOnce for Diff {
                             && list_state_obs.logical_scroll_top() != prev
                         {
                             scroll_gen_obs.set(scroll_gen_obs.get().wrapping_add(1));
+                            cx.stop_propagation();
                         }
                     }
                 });
@@ -805,7 +806,11 @@ impl RenderOnce for Diff {
                 div()
                     .absolute()
                     .inset_0()
-                    .child(Scrollbar::vertical(&vertical_list).viewport_from_layout()),
+                    .child(
+                        Scrollbar::vertical(&vertical_list)
+                            .viewport_from_layout()
+                            .mode(ScrollbarMode::Always),
+                    ),
             )
             .when(!soft_wrap && !is_split && snapshot.has_rows, |el| {
                 let reserve_right = unified_overflow > 0.0 && unified_w > reserve;
@@ -1262,7 +1267,7 @@ fn render_file_header_row(
             .items_center()
             .justify_between()
             .gap(px(8.))
-            .hover(move |s| s.bg(palette.hover))
+            .hover(move |s| s.bg(resolve_hover_bg(palette.surface, palette)))
             .debug_selector(move || format!("code-diff-file-header-{row_ix}"))
             .child(
                 div()
@@ -1399,7 +1404,7 @@ fn render_fold_row(
             .border_b_1()
             .border_color(palette.border_subtle)
             .cursor_pointer()
-            .hover(move |s| s.bg(palette.hover))
+            .hover(move |s| s.bg(resolve_hover_bg(palette.diff_hunk_bg.opacity(0.55), palette)))
             .on_click(move |_, _window, cx| {
                 entity_expand.update(cx, |s, cx| {
                     s.expand_fold(fold_key, cx);
