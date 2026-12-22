@@ -18,11 +18,11 @@ use crate::pb::{
     GitHubComment, GitHubEvent, GitHubEventKind, GitHubItem, GitHubRepo, Learning,
     LearningCategory, LearningStatus, ListGitHubItemsRequest, ListGitHubItemsResponse,
     ListGitHubReposRequest, ListGitHubReposResponse, RecordKind, SearchHit, SearchRequest,
-    SearchResponse, StoreStats, UpdateLearningStatusRequest, UpdateLearningStatusResponse,
-    WatchGitHubEventsRequest, WatchGitHubEventsResponse, WatchJobsRequest, WatchJobsResponse,
-    WatchWorkspaceRequest, WatchWorkspaceResponse, WorkspaceActivityItem, WorkspaceActivityKind,
-    WorkspaceDelta, WorkspaceHealth, WorkspaceJobsSnapshot, WorkspaceProjectSummary,
-    WorkspaceSnapshot, watch_workspace_response,
+    SearchResponse, StoreStats, SyncGitHubRequest, SyncGitHubResponse, UpdateLearningStatusRequest,
+    UpdateLearningStatusResponse, WatchGitHubEventsRequest, WatchGitHubEventsResponse,
+    WatchJobsRequest, WatchJobsResponse, WatchWorkspaceRequest, WatchWorkspaceResponse,
+    WorkspaceActivityItem, WorkspaceActivityKind, WorkspaceDelta, WorkspaceHealth,
+    WorkspaceJobsSnapshot, WorkspaceProjectSummary, WorkspaceSnapshot, watch_workspace_response,
 };
 
 pub(crate) const TEST_BEARER_TOKEN: &str = "krakozhia-test-bearer-token";
@@ -38,6 +38,18 @@ pub(crate) struct RecordedSearch {
 pub(crate) struct RecordedLearningUpdate {
     pub id: String,
     pub status: LearningStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedGitHubItemsRequest {
+    pub owner: String,
+    pub repo_full_name: String,
+    pub project: String,
+    pub kind: String,
+    pub state: String,
+    pub query: String,
+    pub limit: i32,
+    pub cursor: String,
 }
 
 pub(crate) enum MockGetMetaMode {
@@ -116,6 +128,8 @@ struct MockState {
     config: MockServerConfig,
     searches: Mutex<Vec<RecordedSearch>>,
     learning_updates: Mutex<Vec<RecordedLearningUpdate>>,
+    github_items: Mutex<Vec<GitHubItem>>,
+    github_item_requests: Mutex<Vec<RecordedGitHubItemsRequest>>,
     workspace_subscribers:
         Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Result<WatchWorkspaceResponse, Status>>>>,
     github_subscribers:
@@ -425,6 +439,20 @@ impl KnowledgeService for MockKnowledgeService {
         }))
     }
 
+    async fn sync_git_hub(
+        &self,
+        request: Request<SyncGitHubRequest>,
+    ) -> Result<Response<SyncGitHubResponse>, Status> {
+        require_bearer(&request)?;
+        Ok(Response::new(SyncGitHubResponse {
+            owners: 1,
+            repos_scanned: self.state.config.github_repos.len() as i32,
+            items_upserted: 0,
+            items_changed: 0,
+            errors: Vec::new(),
+        }))
+    }
+
     async fn update_learning_status(
         &self,
         request: Request<UpdateLearningStatusRequest>,
@@ -611,17 +639,37 @@ impl GitHubService for MockGitHubService {
     ) -> Result<Response<ListGitHubItemsResponse>, Status> {
         require_bearer(&request)?;
         let req = request.into_inner();
+        self.state
+            .github_item_requests
+            .lock()
+            .expect("lock mock github item requests")
+            .push(RecordedGitHubItemsRequest {
+                owner: req.owner.clone(),
+                repo_full_name: req.repo_full_name.clone(),
+                project: req.project.clone(),
+                kind: req.kind.clone(),
+                state: req.state.clone(),
+                query: req.query.clone(),
+                limit: req.limit,
+                cursor: req.cursor.clone(),
+            });
         let query = req.query.trim().to_ascii_lowercase();
         let mut items: Vec<GitHubItem> = self
             .state
-            .config
             .github_items
+            .lock()
+            .expect("lock mock github items")
             .iter()
             .filter(|it| req.owner.is_empty() || it.owner == req.owner)
             .filter(|it| req.repo_full_name.is_empty() || it.repo_full_name == req.repo_full_name)
             .filter(|it| req.project.is_empty() || it.project == req.project)
             .filter(|it| req.kind.is_empty() || it.kind == req.kind)
-            .filter(|it| req.state.is_empty() || it.state == req.state)
+            .filter(|it| {
+                req.state.is_empty()
+                    || req.state == "all"
+                    || (req.state == "open" && (it.state == "open" || it.state == "draft"))
+                    || it.state == req.state
+            })
             .filter(|it| query.is_empty() || it.title.to_ascii_lowercase().contains(&query))
             .cloned()
             .collect();
@@ -642,8 +690,9 @@ impl GitHubService for MockGitHubService {
         let id = request.into_inner().id;
         let Some(item) = self
             .state
-            .config
             .github_items
+            .lock()
+            .expect("lock mock github items")
             .iter()
             .find(|it| it.id == id)
             .cloned()
@@ -744,10 +793,13 @@ pub(crate) struct MockGrpcServer {
 impl MockGrpcServer {
     pub(crate) fn start_with(config: MockServerConfig) -> Self {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let initial_github_items = config.github_items.clone();
         let state = Arc::new(MockState {
             config,
             searches: Mutex::new(Vec::new()),
             learning_updates: Mutex::new(Vec::new()),
+            github_items: Mutex::new(initial_github_items),
+            github_item_requests: Mutex::new(Vec::new()),
             workspace_subscribers: Mutex::new(Vec::new()),
             github_subscribers: Mutex::new(Vec::new()),
             watch_attempt: AtomicU32::new(0),
@@ -844,6 +896,24 @@ impl MockGrpcServer {
             }))
             .is_ok()
         });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn recorded_github_item_requests(&self) -> Vec<RecordedGitHubItemsRequest> {
+        self.state
+            .github_item_requests
+            .lock()
+            .expect("lock mock github item requests")
+            .clone()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_github_items(&self, items: Vec<GitHubItem>) {
+        *self
+            .state
+            .github_items
+            .lock()
+            .expect("lock mock github items") = items;
     }
 
     #[allow(dead_code)]

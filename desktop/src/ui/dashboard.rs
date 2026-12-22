@@ -82,6 +82,12 @@ fn route_for_activity(entry: &WorkspaceActivityEntry) -> AppRoute {
         pb::WorkspaceActivityKind::Learning => AppRoute::Learnings,
         pb::WorkspaceActivityKind::Resource => AppRoute::Resources,
         pb::WorkspaceActivityKind::Job => AppRoute::Jobs,
+        pb::WorkspaceActivityKind::Github if !target.is_empty() && target.contains('#') => {
+            AppRoute::GitHubItem {
+                id: target.to_string(),
+            }
+        }
+        pb::WorkspaceActivityKind::Github => AppRoute::GitHub,
         _ if !entry.project.trim().is_empty() => AppRoute::Project {
             name: entry.project.trim().to_string(),
         },
@@ -2216,6 +2222,24 @@ mod tests {
             ActivityRouteCase {
                 entry: activity(pb::WorkspaceActivityKind::Job, "j-1", "krakozhia"),
                 expected: AppRoute::Jobs,
+            },
+            ActivityRouteCase {
+                entry: activity(
+                    pb::WorkspaceActivityKind::Github,
+                    "rustatian/krakozhia#pr:7",
+                    "krakozhia",
+                ),
+                expected: AppRoute::GitHubItem {
+                    id: "rustatian/krakozhia#pr:7".to_string(),
+                },
+            },
+            ActivityRouteCase {
+                entry: activity(
+                    pb::WorkspaceActivityKind::Github,
+                    "rustatian/krakozhia",
+                    "krakozhia",
+                ),
+                expected: AppRoute::GitHub,
             },
             ActivityRouteCase {
                 entry: activity(pb::WorkspaceActivityKind::Review, "", "krakozhia"),
