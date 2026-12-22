@@ -537,14 +537,9 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                         ),
                 )
                 .child(
-                    div()
-                        .id("rail-scroll-area")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .overflow_x_hidden()
-                        .restrict_scroll_to_axis()
-                        .child(v_flex().w_full().gap(px(14.)).child(groups_el).when(
+                    crate::ui::kit::VerticalScrollViewport::new(
+                        "rail-scroll-area",
+                        v_flex().w_full().min_w_0().gap(px(14.)).child(groups_el).when(
                             show_quick_jump,
                             |el| {
                                 el.child(
@@ -555,7 +550,11 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                                         .child(quick_jump_el),
                                 )
                             },
-                        )),
+                        ),
+                    )
+                    .flex_1()
+                    .w_full()
+                    .content_pr(px(14.)),
                 ),
         )
         .child(

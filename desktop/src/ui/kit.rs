@@ -7,9 +7,9 @@ use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, ClickEvent, ClipboardItem, CursorStyle,
     DispatchPhase, Div, ElementId, Entity, FocusHandle, Focusable as _, FontWeight, Hsla,
     InteractiveElement, Interactivity, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, RenderOnce, ScrollEvent, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Subscription, Task, Window,
-    canvas, div, ease_out_quint, point, px,
+    MouseUpEvent, ParentElement as _, Pixels, Refineable as _, RenderOnce, ScrollEvent,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled,
+    Subscription, Task, Window, canvas, div, ease_out_quint, point, px,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::notification::NotificationType;
@@ -1431,7 +1431,9 @@ pub(super) fn searchable_popover(spec: SearchablePopoverSpec) -> AnyElement {
                                 .child(list_rows),
                         )
                         .when(needs_scroll, |el| {
-                            el.child(Scrollbar::vertical(&scroll_handle))
+                            el.child(
+                                Scrollbar::vertical(&scroll_handle).mode(ScrollbarMode::Always),
+                            )
                         }),
                 )
                 .when(show_add, |el| {
@@ -2177,6 +2179,200 @@ pub(crate) fn scrollable_diagram_viewport(
                 .mode(ScrollbarMode::Always),
         )
         .into_any_element()
+}
+
+/// Bordered or full-bleed vertical scroll viewport with an always-visible overlay scrollbar.
+#[derive(IntoElement)]
+pub(crate) struct VerticalScrollViewport {
+    id: SharedString,
+    scroll_handle: Option<ScrollHandle>,
+    max_height: Option<Pixels>,
+    flex_col: bool,
+    content_gap: Option<Pixels>,
+    outer_style: StyleRefinement,
+    content_style: StyleRefinement,
+    children: Vec<AnyElement>,
+}
+
+impl VerticalScrollViewport {
+    pub(crate) fn new(id: impl Into<SharedString>, content: impl IntoElement) -> Self {
+        Self {
+            id: id.into(),
+            scroll_handle: None,
+            max_height: None,
+            flex_col: false,
+            content_gap: None,
+            outer_style: StyleRefinement::default(),
+            content_style: StyleRefinement::default(),
+            children: vec![content.into_any_element()],
+        }
+    }
+
+    pub(crate) fn with_children(
+        id: impl Into<SharedString>,
+        children: impl IntoIterator<Item = AnyElement>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            scroll_handle: None,
+            max_height: None,
+            flex_col: true,
+            content_gap: None,
+            outer_style: StyleRefinement::default(),
+            content_style: StyleRefinement::default(),
+            children: children.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn track_scroll(mut self, handle: ScrollHandle) -> Self {
+        self.scroll_handle = Some(handle);
+        self
+    }
+
+    pub(crate) fn max_h_viewport(mut self, max_height: Pixels) -> Self {
+        self.max_height = Some(max_height);
+        self
+    }
+
+    pub(crate) fn content_gap(mut self, value: Pixels) -> Self {
+        self.content_gap = Some(value);
+        self
+    }
+
+    pub(crate) fn content_p(mut self, value: Pixels) -> Self {
+        self.content_style.padding.top = Some(value.into());
+        self.content_style.padding.right = Some(value.into());
+        self.content_style.padding.bottom = Some(value.into());
+        self.content_style.padding.left = Some(value.into());
+        self
+    }
+
+    pub(crate) fn content_pr(mut self, value: Pixels) -> Self {
+        self.content_style.padding.right = Some(value.into());
+        self
+    }
+}
+
+impl Styled for VerticalScrollViewport {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.outer_style
+    }
+}
+
+impl RenderOnce for VerticalScrollViewport {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let handle = match self.scroll_handle {
+            Some(handle) => handle,
+            None => {
+                let state = window.use_keyed_state(
+                    SharedString::from(format!("{}-scroll-handle", self.id)),
+                    cx,
+                    |_, _| ScrollHandle::new(),
+                );
+                state.read(cx).clone()
+            }
+        };
+        let vbar_id = SharedString::from(format!("{}-vbar", self.id));
+        let mut inner = div()
+            .id(self.id)
+            .when(self.flex_col, |el| el.flex().flex_col())
+            .when_some(self.content_gap, |el, gap| el.gap(gap))
+            .w_full()
+            .min_w_0()
+            .overflow_x_hidden()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&handle)
+            .children(self.children);
+        if let Some(max_h) = self.max_height {
+            inner = inner.max_h(max_h);
+        } else {
+            inner = inner.flex_1().min_h_0();
+        }
+        inner.style().refine(&self.content_style);
+
+        let mut outer = if self.max_height.is_some() {
+            div().relative().w_full().min_w_0().overflow_hidden()
+        } else {
+            v_flex().relative().min_w_0().min_h_0().overflow_hidden()
+        };
+        outer.style().refine(&self.outer_style);
+        outer.child(inner).child(
+            Scrollbar::vertical(&handle)
+                .id(vbar_id)
+                .mode(ScrollbarMode::Always),
+        )
+    }
+}
+
+/// Horizontal scroll viewport with axis restriction, bottom clearance, and always-visible scrollbar.
+#[derive(IntoElement)]
+pub(crate) struct HorizontalScrollViewport {
+    id: SharedString,
+    outer_style: StyleRefinement,
+    content_style: StyleRefinement,
+    content: AnyElement,
+}
+
+impl HorizontalScrollViewport {
+    pub(crate) fn new(id: impl Into<SharedString>, content: impl IntoElement) -> Self {
+        Self {
+            id: id.into(),
+            outer_style: StyleRefinement::default(),
+            content_style: StyleRefinement::default(),
+            content: content.into_any_element(),
+        }
+    }
+
+    pub(crate) fn content_p(mut self, value: Pixels) -> Self {
+        self.content_style.padding.top = Some(value.into());
+        self.content_style.padding.right = Some(value.into());
+        self.content_style.padding.bottom = Some(value.into());
+        self.content_style.padding.left = Some(value.into());
+        self
+    }
+
+    pub(crate) fn content_pb(mut self, value: Pixels) -> Self {
+        self.content_style.padding.bottom = Some(value.into());
+        self
+    }
+}
+
+impl Styled for HorizontalScrollViewport {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.outer_style
+    }
+}
+
+impl RenderOnce for HorizontalScrollViewport {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state = window.use_keyed_state(
+            SharedString::from(format!("{}-scroll-handle", self.id)),
+            cx,
+            |_, _| ScrollHandle::new(),
+        );
+        let handle = state.read(cx).clone();
+        let hbar_id = SharedString::from(format!("{}-hbar", self.id));
+        let mut inner = div()
+            .id(self.id)
+            .w_full()
+            .min_w_0()
+            .overflow_x_scroll()
+            .overflow_y_hidden()
+            .restrict_scroll_to_axis()
+            .track_scroll(&handle)
+            .pb(px(12.))
+            .child(self.content);
+        inner.style().refine(&self.content_style);
+
+        let mut outer = div().relative().w_full().min_w_0().overflow_hidden();
+        outer.style().refine(&self.outer_style);
+        outer.child(inner).child(
+            Scrollbar::horizontal(&handle)
+                .id(hbar_id)
+                .mode(ScrollbarMode::Always),
+        )
+    }
 }
 
 pub(crate) fn open_safe_markdown_link(
@@ -3988,6 +4184,163 @@ mod tests {
             *picked.borrow(),
             None,
             "live option insertion during mouse press must not fire click on newly inserted or shifted row"
+        );
+    }
+
+    #[gpui::test]
+    fn vertical_and_horizontal_scroll_viewports_scroll_and_clamp(cx: &mut gpui::TestAppContext) {
+        struct ViewportHarness {
+            v_handle: ScrollHandle,
+            modal_handle: ScrollHandle,
+            modal_tall: bool,
+        }
+
+        impl gpui::Render for ViewportHarness {
+            fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                let modal_h = if self.modal_tall { 600. } else { 80. };
+                v_flex()
+                    .size_full()
+                    .gap(px(12.))
+                    .p(px(12.))
+                    .child(
+                        VerticalScrollViewport::new(
+                            "test-vscroll",
+                            v_flex()
+                                .w_full()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .debug_selector(|| "test-hscroll-outer".to_string())
+                                        .w(px(240.))
+                                        .child(HorizontalScrollViewport::new(
+                                            "test-hscroll",
+                                            div()
+                                                .debug_selector(|| {
+                                                    "test-hscroll-content".to_string()
+                                                })
+                                                .w(px(1200.))
+                                                .h(px(40.)),
+                                        )),
+                                )
+                                .child(div().w_full().h(px(800.))),
+                        )
+                        .track_scroll(self.v_handle.clone())
+                        .h(px(220.))
+                        .w(px(300.)),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "test-modal-outer".to_string())
+                            .w(px(300.))
+                            .child(
+                                VerticalScrollViewport::new(
+                                    "test-modal-vscroll",
+                                    div().w_full().h(px(modal_h)),
+                                )
+                                .track_scroll(self.modal_handle.clone())
+                                .max_h_viewport(px(200.)),
+                            ),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let (view, visual_cx) = cx.add_window_view(|_, _| ViewportHarness {
+            v_handle: ScrollHandle::new(),
+            modal_handle: ScrollHandle::new(),
+            modal_tall: true,
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let (v_handle, modal_handle) = visual_cx.update(|_, cx| {
+            let h = view.read(cx);
+            (h.v_handle.clone(), h.modal_handle.clone())
+        });
+        assert!(v_handle.max_offset().y > px(0.), "flex vertical viewport must overflow");
+        assert!(
+            modal_handle.max_offset().y > px(0.),
+            "tall max_h_viewport modal must overflow"
+        );
+        let modal_tall_h = visual_cx
+            .debug_bounds("test-modal-outer")
+            .expect("modal outer bounds")
+            .size
+            .height;
+        assert!(
+            (modal_tall_h - px(200.)).abs() <= px(1.),
+            "tall modal viewport must cap at max_h 200px, got {modal_tall_h:?}"
+        );
+
+        let h_outer = visual_cx
+            .debug_bounds("test-hscroll-outer")
+            .expect("hscroll outer bounds");
+        let h_before = visual_cx
+            .debug_bounds("test-hscroll-content")
+            .expect("hscroll content bounds")
+            .origin
+            .x;
+        visual_cx.simulate_event(ScrollEvent {
+            position: h_outer.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(-150.), px(0.))),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let h_after = visual_cx
+            .debug_bounds("test-hscroll-content")
+            .expect("hscroll content bounds after")
+            .origin
+            .x;
+        assert!(
+            h_after < h_before,
+            "horizontal viewport must scroll horizontally (before={h_before:?}, after={h_after:?})"
+        );
+        assert_eq!(
+            v_handle.offset().y,
+            px(0.),
+            "horizontal scroll inside nested HorizontalScrollViewport must not scroll parent"
+        );
+
+        visual_cx.simulate_event(ScrollEvent {
+            position: h_outer.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            v_handle.offset().y < px(0.),
+            "vertical scroll over HorizontalScrollViewport must chain to parent vertical viewport"
+        );
+
+        visual_cx.update(|_, cx| {
+            view.update(cx, |h, cx| {
+                h.modal_tall = false;
+                cx.notify();
+            });
+        });
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+        let modal_short_h = visual_cx
+            .debug_bounds("test-modal-outer")
+            .expect("short modal outer bounds")
+            .size
+            .height;
+        assert!(
+            (modal_short_h - px(80.)).abs() <= px(1.),
+            "short modal viewport must shrink to content height 80px, got {modal_short_h:?}"
+        );
+        assert_eq!(
+            modal_handle.max_offset().y,
+            px(0.),
+            "short modal viewport must not overflow"
         );
     }
 }

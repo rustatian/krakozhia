@@ -1,8 +1,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, Window, div, px,
+    ParentElement as _, SharedString, Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
@@ -905,16 +904,10 @@ impl gpui::Render for InstructionsView {
             .overflow_hidden()
             .child(header)
             .child(
-                div()
-                    .id("instructions-view-scroll")
+                crate::ui::kit::VerticalScrollViewport::new("instructions-view-scroll", body)
                     .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_x_hidden()
-                    .overflow_y_scroll()
-                    .restrict_scroll_to_axis()
-                    .p(px(Metrics::PAGE_EDGE))
-                    .child(body),
+                    .w_full()
+                    .content_p(px(Metrics::PAGE_EDGE)),
             )
     }
 }

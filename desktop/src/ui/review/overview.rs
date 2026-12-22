@@ -281,15 +281,12 @@ impl ReviewDetailView {
                 .title(title.clone())
                 .width(px(760.))
                 .child(
-                    div()
-                        .id("overview-design-doc-modal-scroll")
-                        .w_full()
-                        .min_w_0()
-                        .max_h(px(620.))
-                        .overflow_x_hidden()
-                        .overflow_y_scroll()
-                        .restrict_scroll_to_axis()
-                        .child(body),
+                    crate::ui::kit::VerticalScrollViewport::new(
+                        "overview-design-doc-modal-scroll",
+                        body,
+                    )
+                    .max_h_viewport(px(620.))
+                    .content_pr(px(14.)),
                 )
                 .footer(DialogFooter::new().child(DialogClose::new().trigger(|b| b.label("Close"))))
         });
@@ -726,21 +723,13 @@ impl ReviewDetailView {
             );
         }
 
-        let scroll_pane = div()
-            .id("review-overview-scroll")
-            .track_scroll(&self.overview_scroll_handle)
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .overflow_x_hidden()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .pr(px(4.))
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .children(sections);
+        let scroll_pane =
+            crate::ui::kit::VerticalScrollViewport::with_children("review-overview-scroll", sections)
+                .track_scroll(self.overview_scroll_handle.clone())
+                .flex_1()
+                .h_full()
+                .content_gap(px(14.))
+                .content_pr(px(14.));
 
         let view_drag_move = cx.entity();
         let view_drag_up = cx.entity();
@@ -810,19 +799,7 @@ impl ReviewDetailView {
             .child(scroll_pane);
 
         if show_rail {
-            let mut rail = div()
-                .id("review-overview-rail")
-                .track_scroll(&self.overview_rail_scroll_handle)
-                .w(px(overview_rail_w))
-                .h_full()
-                .min_h_0()
-                .flex_shrink_0()
-                .overflow_x_hidden()
-                .overflow_y_scroll()
-                .restrict_scroll_to_axis()
-                .flex()
-                .flex_col()
-                .gap(px(12.));
+            let mut rail = v_flex().w_full().min_w_0().gap(px(12.));
 
             if !toc_entries.is_empty() {
                 let mut toc_list = v_flex().w_full().min_w_0().gap(px(2.));
@@ -957,7 +934,16 @@ impl ReviewDetailView {
                 );
             }
 
-            outer = outer.child(rail).child(vertical_resize_handle(
+            outer = outer
+                .child(
+                    crate::ui::kit::VerticalScrollViewport::new("review-overview-rail", rail)
+                        .track_scroll(self.overview_rail_scroll_handle.clone())
+                        .w(px(overview_rail_w))
+                        .h_full()
+                        .flex_shrink_0()
+                        .content_pr(px(14.)),
+                )
+                .child(vertical_resize_handle(
                 "review-overview-rail-resize-handle",
                 ResizeHandleAnchor::Right(Metrics::PAGE_EDGE + overview_rail_w + 8.0),
                 rail_dragging,
@@ -1056,18 +1042,11 @@ impl ReviewDetailView {
             )));
         }
 
-        div()
-            .id("review-compare-overview-scroll")
+        crate::ui::kit::VerticalScrollViewport::new("review-compare-overview-scroll", container)
+            .track_scroll(self.overview_scroll_handle.clone())
             .flex_1()
             .h_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_x_hidden()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .track_scroll(&self.overview_scroll_handle)
-            .p(px(Metrics::PAGE_EDGE))
-            .child(container)
+            .content_p(px(Metrics::PAGE_EDGE))
             .into_any_element()
     }
 }

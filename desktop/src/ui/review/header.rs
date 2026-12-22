@@ -1160,13 +1160,12 @@ impl ReviewDetailView {
                 .title("Reviewer Audit Prompts")
                 .width(px(760.))
                 .child(
-                    div()
-                        .id("audit-prompts-dialog-scroll")
-                        .max_h(px(540.))
-                        .overflow_x_hidden()
-                        .overflow_y_scroll()
-                        .restrict_scroll_to_axis()
-                        .child(body),
+                    crate::ui::kit::VerticalScrollViewport::new(
+                        "audit-prompts-dialog-scroll",
+                        body,
+                    )
+                    .max_h_viewport(px(540.))
+                    .content_pr(px(14.)),
                 )
                 .footer(DialogFooter::new().child(DialogClose::new().trigger(|b| b.label("Close"))))
         });

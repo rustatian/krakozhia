@@ -14,7 +14,7 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::notification::NotificationType;
-use gpui_component::scroll::Scrollbar;
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -1810,7 +1810,11 @@ impl gpui::Render for LearningsView {
                         div()
                             .absolute()
                             .inset_0()
-                            .child(Scrollbar::vertical(&self.list_state).viewport_from_layout()),
+                            .child(
+                                Scrollbar::vertical(&self.list_state)
+                                    .viewport_from_layout()
+                                    .mode(ScrollbarMode::Always),
+                            ),
                     ),
             )
             .when_some(merge_bar, |el, bar| el.child(bar))

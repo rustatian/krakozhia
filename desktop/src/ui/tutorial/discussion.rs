@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
+    px,
 };
 use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -210,20 +210,20 @@ impl TutorialDetailView {
                         )
                         .when(!snippet.trim().is_empty(), |el| {
                             el.child(
-                                div()
-                                    .id(SharedString::from(format!("snippet-scroll-{ref_key}")))
-                                    .w_full()
-                                    .min_w_0()
-                                    .overflow_x_scroll()
-                                    .p(px(6.))
-                                    .rounded(px(Metrics::RADIUS_SM))
-                                    .bg(palette.surface)
-                                    .border_1()
-                                    .border_color(palette.border_subtle)
-                                    .text_size(px(Metrics::TYPE_DESC))
-                                    .font_family(MONO_FONT)
-                                    .text_color(palette.fg)
-                                    .child(snippet),
+                                crate::ui::kit::HorizontalScrollViewport::new(
+                                    SharedString::from(format!("snippet-scroll-{ref_key}")),
+                                    div()
+                                        .text_size(px(Metrics::TYPE_DESC))
+                                        .font_family(MONO_FONT)
+                                        .text_color(palette.fg)
+                                        .child(snippet),
+                                )
+                                .rounded(px(Metrics::RADIUS_SM))
+                                .bg(palette.surface)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .content_p(px(6.))
+                                .content_pb(px(14.)),
                             )
                         }),
                 );
@@ -473,17 +473,17 @@ impl TutorialDetailView {
                             .border_1()
                             .border_color(palette.border_subtle)
                             .child(
-                                div()
-                                    .id(SharedString::from(format!(
+                                crate::ui::kit::HorizontalScrollViewport::new(
+                                    SharedString::from(format!(
                                         "{id_prefix}-snippet-scroll-{cid}"
-                                    )))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_x_scroll()
-                                    .text_size(px(Metrics::TYPE_DESC))
-                                    .font_family(MONO_FONT)
-                                    .text_color(palette.fg_muted)
-                                    .child(root.code_snippet.clone()),
+                                    )),
+                                    div()
+                                        .text_size(px(Metrics::TYPE_DESC))
+                                        .font_family(MONO_FONT)
+                                        .text_color(palette.fg_muted)
+                                        .child(root.code_snippet.clone()),
+                                )
+                                .flex_1(),
                             )
                             .child(
                                 div().flex_shrink_0().child(

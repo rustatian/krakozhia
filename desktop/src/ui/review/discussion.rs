@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, Context, IntoElement as _, ParentElement as _, SharedString, Styled as _, Window,
+    div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Sizable as _, h_flex, v_flex};
@@ -92,17 +92,10 @@ impl ReviewDetailView {
             }
         }
 
-        div()
-            .id("review-discussion-scroll")
-            .track_scroll(&self.discussion_scroll_handle)
+        crate::ui::kit::VerticalScrollViewport::new("review-discussion-scroll", content)
+            .track_scroll(self.discussion_scroll_handle.clone())
             .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_x_hidden()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .p(px(Metrics::PAGE_EDGE))
-            .child(content)
+            .content_p(px(Metrics::PAGE_EDGE))
             .into_any_element()
     }
 
@@ -255,22 +248,20 @@ impl ReviewDetailView {
 
         if !compact_inline && !root.code_snippet.trim().is_empty() {
             card = card.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "{id_scope}-comment-snippet-{root_id}"
-                    )))
-                    .w_full()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .p(px(8.))
-                    .rounded(px(Metrics::RADIUS_MD))
-                    .bg(palette.surface_2)
-                    .border_1()
-                    .border_color(palette.border_subtle)
-                    .font_family(MONO_FONT)
-                    .text_size(px(Metrics::TYPE_DESC))
-                    .text_color(palette.fg_muted)
-                    .child(root.code_snippet.clone()),
+                crate::ui::kit::HorizontalScrollViewport::new(
+                    SharedString::from(format!("{id_scope}-comment-snippet-{root_id}")),
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(Metrics::TYPE_DESC))
+                        .text_color(palette.fg_muted)
+                        .child(root.code_snippet.clone()),
+                )
+                .rounded(px(Metrics::RADIUS_MD))
+                .bg(palette.surface_2)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .content_p(px(8.))
+                .content_pb(px(14.)),
             );
         }
 

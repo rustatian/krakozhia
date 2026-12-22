@@ -177,23 +177,19 @@ impl ReviewDetailView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(audit_detail) = self.revision_audit(detail) else {
-            return div()
-                .id("review-findings-empty-scroll")
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_x_hidden()
-                .overflow_y_scroll()
-                .restrict_scroll_to_axis()
-                .p(px(Metrics::PAGE_EDGE))
-                .child(surface_card(palette).child(empty_state(
+            return crate::ui::kit::VerticalScrollViewport::new(
+                "review-findings-empty-scroll",
+                surface_card(palette).child(empty_state(
                     IconName::ShieldAlert,
                     "No audit results yet",
                     "Use Run full audit or Re-check delta in the header strip.",
                     None,
                     palette,
-                )))
-                .into_any_element();
+                )),
+            )
+            .flex_1()
+            .content_p(px(Metrics::PAGE_EDGE))
+            .into_any_element();
         };
 
         let now = now_unix_secs();
@@ -407,17 +403,11 @@ impl ReviewDetailView {
             list = list.child(hidden_section);
         }
 
-        let scroll_area = div()
-            .id("review-findings-scroll")
-            .track_scroll(&self.findings_scroll_handle)
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_x_hidden()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .p(px(Metrics::PAGE_EDGE))
-            .child(list);
+        let scroll_area =
+            crate::ui::kit::VerticalScrollViewport::new("review-findings-scroll", list)
+                .track_scroll(self.findings_scroll_handle.clone())
+                .flex_1()
+                .content_p(px(Metrics::PAGE_EDGE));
 
         let ok_tone = palette.ok_tone();
         let sticky_bar = if audit.status == pb::AuditStatus::FixesApproved {
@@ -1237,17 +1227,14 @@ impl ReviewDetailView {
                                 .text_color(palette.fg_subtle)
                                 .child(line_suffix),
                         )
-                        .child(
+                        .child(crate::ui::kit::HorizontalScrollViewport::new(
+                            SharedString::from(format!("{ref_key}-snippet-scroll")),
                             div()
-                                .id(SharedString::from(format!("{ref_key}-snippet-scroll")))
-                                .w_full()
-                                .min_w_0()
-                                .overflow_x_scroll()
                                 .text_size(px(Metrics::TYPE_DESC))
                                 .font_family(MONO_FONT)
                                 .text_color(palette.fg_muted)
                                 .child(r.snippet.clone()),
-                        ),
+                        )),
                 );
             }
         }
