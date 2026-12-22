@@ -540,6 +540,81 @@ func TestGitHubCheckRunsOutOfOrderAndHeadSHAChange(t *testing.T) {
 	if pending := countPendingEmbedJobs(t, s); pending != 0 {
 		t.Fatalf("head_sha change enqueued %d embed_github_item jobs, want 0", pending)
 	}
+
+	// Two concurrent PRs sharing the same commit_status context must not collide.
+	prA, err := s.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "rapira-rs/rapira",
+		Owner:           "rapira-rs",
+		Project:         "rapira",
+		Kind:            "pr",
+		Number:          13,
+		State:           "open",
+		Title:           "feat: concurrent PR A",
+		HeadSHA:         "sha-a",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now.Add(3 * time.Minute),
+	}, true)
+	if err != nil {
+		t.Fatalf("UpsertGitHubItemFromWebhook PR sha-a: %v", err)
+	}
+	prB, err := s.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "rapira-rs/rapira",
+		Owner:           "rapira-rs",
+		Project:         "rapira",
+		Kind:            "pr",
+		Number:          14,
+		State:           "open",
+		Title:           "feat: concurrent PR B",
+		HeadSHA:         "sha-b",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now.Add(4 * time.Minute),
+	}, true)
+	if err != nil {
+		t.Fatalf("UpsertGitHubItemFromWebhook PR sha-b: %v", err)
+	}
+	affectedA, err := s.UpsertGitHubCheckRun(ctx, store.GitHubCheckRun{
+		RepoFullName: "rapira-rs/rapira",
+		HeadSHA:      "sha-a",
+		SourceKind:   "commit_status",
+		Name:         "ci/clippy",
+		Status:       "success",
+		UpdatedAt:    now.Add(5 * time.Minute),
+	})
+	if err != nil || !slices.Equal(affectedA, []string{prA.Item.ID}) {
+		t.Fatalf("commit_status sha-a affected = (%v, %v), want [%s]", affectedA, err, prA.Item.ID)
+	}
+	affectedB, err := s.UpsertGitHubCheckRun(ctx, store.GitHubCheckRun{
+		RepoFullName: "rapira-rs/rapira",
+		HeadSHA:      "sha-b",
+		SourceKind:   "commit_status",
+		Name:         "ci/clippy",
+		Status:       "failure",
+		UpdatedAt:    now.Add(6 * time.Minute),
+	})
+	if err != nil || !slices.Equal(affectedB, []string{prB.Item.ID}) {
+		t.Fatalf("commit_status sha-b affected = (%v, %v), want [%s]", affectedB, err, prB.Item.ID)
+	}
+	// Upserting an explicit ID with a different head_sha must keep the row pinned to its original SHA.
+	affectedPin, err := s.UpsertGitHubCheckRun(ctx, store.GitHubCheckRun{
+		ID:           "rapira-rs/rapira#status:sha-a:ci/clippy",
+		RepoFullName: "rapira-rs/rapira",
+		HeadSHA:      "sha-b",
+		SourceKind:   "commit_status",
+		Name:         "ci/clippy",
+		Status:       "pending",
+		UpdatedAt:    now.Add(7 * time.Minute),
+	})
+	if err != nil || !slices.Equal(affectedPin, []string{prA.Item.ID}) {
+		t.Fatalf("pinned commit_status update affected = (%v, %v), want [%s]", affectedPin, err, prA.Item.ID)
+	}
+	detailA, err := s.GetGitHubItemDetail(ctx, prA.Item.ID)
+	if err != nil || detailA.Item.ChecksState != "pending" || detailA.Item.ChecksPending != 1 || len(detailA.CheckRuns) != 1 || detailA.CheckRuns[0].HeadSHA != "sha-a" {
+		t.Fatalf("unexpected PR A detail after concurrent commit_status: item=%+v checks=%+v err=%v", detailA.Item, detailA.CheckRuns, err)
+	}
+	detailB, err := s.GetGitHubItemDetail(ctx, prB.Item.ID)
+	if err != nil || detailB.Item.ChecksState != "failure" || detailB.Item.ChecksFailed != 1 || len(detailB.CheckRuns) != 1 || detailB.CheckRuns[0].HeadSHA != "sha-b" {
+		t.Fatalf("unexpected PR B detail after concurrent commit_status: item=%+v checks=%+v err=%v", detailB.Item, detailB.CheckRuns, err)
+	}
 }
 
 func TestGitHubWebhookDeliveryDedupAndPrune(t *testing.T) {
@@ -668,7 +743,7 @@ func TestListWorkspaceProjectsGitHubCountsScopedToKB(t *testing.T) {
 		}
 	}
 
-	// Insert an unlinked installed repo and open PR directly (no KB records or enrichment job).
+	// Insert an unlinked installed repo and open PR via the webhook path (enqueues embed_github_item).
 	if err := s.UpsertGitHubRepoLive(ctx, store.GitHubRepo{
 		FullName: "rustatian/unlinked-repo",
 		Owner:    "rustatian",
@@ -677,11 +752,18 @@ func TestListWorkspaceProjectsGitHubCountsScopedToKB(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertGitHubRepoLive unlinked: %v", err)
 	}
-	if err := s.Exec(ctx, `
-		INSERT INTO github_items (id, repo_full_name, owner, project, kind, number, state, title, content_hash, github_created_at, github_updated_at)
-		VALUES ('rustatian/unlinked-repo#pr:9', 'rustatian/unlinked-repo', 'rustatian', 'unlinked-repo', 'pr', 9, 'open', 'Unlinked PR', 'hash-9', $1, $1)`,
-		now); err != nil {
-		t.Fatalf("insert unlinked item: %v", err)
+	if _, err := s.UpsertGitHubItemFromWebhook(ctx, store.GitHubItem{
+		RepoFullName:    "rustatian/unlinked-repo",
+		Owner:           "rustatian",
+		Project:         "unlinked-repo",
+		Kind:            "pr",
+		Number:          9,
+		State:           "open",
+		Title:           "Unlinked PR",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now,
+	}, true); err != nil {
+		t.Fatalf("UpsertGitHubItemFromWebhook unlinked: %v", err)
 	}
 
 	projects, err := s.ListWorkspaceProjects(ctx)

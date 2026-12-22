@@ -45,7 +45,7 @@ func (s *Store) ListWorkspaceProjects(ctx context.Context) ([]WorkspaceProjectSu
 		WITH job_scope AS (
 			SELECT id, project, status, updated_at
 			FROM enrichment_jobs
-			WHERE project <> ''
+			WHERE project <> '' AND target_kind <> 'github'
 			UNION
 			SELECT j.id, pr.project, j.status, j.updated_at
 			FROM enrichment_jobs j

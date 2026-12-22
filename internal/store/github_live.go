@@ -313,7 +313,7 @@ func (s *Store) UpsertGitHubRepoLive(ctx context.Context, r GitHubRepo) error {
 		projectExplicit); err != nil {
 		return err
 	}
-	if projectExplicit {
+	if projectExplicit && project != name {
 		if err := upsertProjectRepoTx(ctx, tx, project, full); err != nil {
 			return err
 		}
@@ -772,7 +772,7 @@ func (s *Store) DeleteGitHubComment(ctx context.Context, id string) (itemID stri
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := tx.QueryRow(ctx, `DELETE FROM github_comments WHERE id = $1 RETURNING item_id`, trimmed).Scan(&itemID); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT item_id FROM github_comments WHERE id = $1`, trimmed).Scan(&itemID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", 0, "", ErrNotFound
 		}
@@ -780,6 +780,13 @@ func (s *Store) DeleteGitHubComment(ctx context.Context, id string) (itemID stri
 	}
 	if _, err := tx.Exec(ctx, `SELECT id FROM github_items WHERE id = $1 FOR UPDATE`, itemID); err != nil {
 		return "", 0, "", err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM github_comments WHERE id = $1`, trimmed)
+	if err != nil {
+		return "", 0, "", err
+	}
+	if tag.RowsAffected() == 0 {
+		return "", 0, "", ErrNotFound
 	}
 
 	commentCount, reviewDecision, err = recomputeItemCommentRollupTx(ctx, tx, itemID)
@@ -960,7 +967,7 @@ func (s *Store) UpsertGitHubCheckRun(ctx context.Context, cr GitHubCheckRun) ([]
 			return nil, fmt.Errorf("%w: check_run id is required", ErrInvalidInput)
 		}
 	case "commit_status":
-		id = cmp.Or(strings.TrimSpace(cr.ID), fmt.Sprintf("%s#status:%s", full, runName))
+		id = cmp.Or(strings.TrimSpace(cr.ID), fmt.Sprintf("%s#status:%s:%s", full, headSHA, runName))
 	default:
 		return nil, fmt.Errorf("%w: invalid source_kind %q", ErrInvalidInput, cr.SourceKind)
 	}
@@ -975,13 +982,13 @@ func (s *Store) UpsertGitHubCheckRun(ctx context.Context, cr GitHubCheckRun) ([]
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `
+	var pinnedHeadSHA string
+	if err := tx.QueryRow(ctx, `
 		INSERT INTO github_check_runs (
 			id, repo_full_name, head_sha, source_kind, name, app_name, status,
 			conclusion, details_url, summary, started_at, completed_at, updated_at
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		ON CONFLICT (id) DO UPDATE SET
-			head_sha = EXCLUDED.head_sha,
 			name = EXCLUDED.name,
 			app_name = EXCLUDED.app_name,
 			status = EXCLUDED.status,
@@ -990,10 +997,11 @@ func (s *Store) UpsertGitHubCheckRun(ctx context.Context, cr GitHubCheckRun) ([]
 			summary = EXCLUDED.summary,
 			started_at = COALESCE(EXCLUDED.started_at, github_check_runs.started_at),
 			completed_at = COALESCE(EXCLUDED.completed_at, github_check_runs.completed_at),
-			updated_at = EXCLUDED.updated_at`,
+			updated_at = EXCLUDED.updated_at
+		RETURNING head_sha`,
 		id, full, headSHA, sourceKind, runName, cr.AppName, status,
 		strings.ToLower(strings.TrimSpace(cr.Conclusion)), cr.DetailsURL, cr.Summary,
-		cr.StartedAt, cr.CompletedAt, updatedAt.UTC()); err != nil {
+		cr.StartedAt, cr.CompletedAt, updatedAt.UTC()).Scan(&pinnedHeadSHA); err != nil {
 		return nil, err
 	}
 
@@ -1002,7 +1010,7 @@ func (s *Store) UpsertGitHubCheckRun(ctx context.Context, cr GitHubCheckRun) ([]
 		FROM github_items
 		WHERE repo_full_name = $1 AND kind = 'pr' AND head_sha = $2
 		ORDER BY id ASC
-		FOR UPDATE`, full, headSHA)
+		FOR UPDATE`, full, pinnedHeadSHA)
 	if err != nil {
 		return nil, err
 	}
@@ -1013,7 +1021,7 @@ func (s *Store) UpsertGitHubCheckRun(ctx context.Context, cr GitHubCheckRun) ([]
 	}
 
 	if len(affectedPRIDs) > 0 {
-		state, passed, failed, pending, err := recomputeCheckRollupValuesTx(ctx, tx, full, headSHA)
+		state, passed, failed, pending, err := recomputeCheckRollupValuesTx(ctx, tx, full, pinnedHeadSHA)
 		if err != nil {
 			return nil, err
 		}
