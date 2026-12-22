@@ -2,8 +2,8 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
+    px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Sizable as _, h_flex, v_flex};
@@ -300,17 +300,17 @@ impl TutorialDetailView {
                                     .border_1()
                                     .border_color(palette.border_subtle)
                                     .child(
-                                        div()
-                                            .id(SharedString::from(format!(
+                                        crate::ui::kit::HorizontalScrollViewport::new(
+                                            SharedString::from(format!(
                                                 "tut-omitted-snippet-scroll-{idx}"
-                                            )))
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_x_scroll()
-                                            .text_size(px(Metrics::TYPE_DESC))
-                                            .font_family(MONO_FONT)
-                                            .text_color(palette.fg)
-                                            .child(item.snippet.clone()),
+                                            )),
+                                            div()
+                                                .text_size(px(Metrics::TYPE_DESC))
+                                                .font_family(MONO_FONT)
+                                                .text_color(palette.fg)
+                                                .child(item.snippet.clone()),
+                                        )
+                                        .flex_1(),
                                     )
                                     .child(
                                         div().flex_shrink_0().child(
@@ -424,18 +424,11 @@ impl TutorialDetailView {
 
         content = content.child(self.render_qa_panel(0, true, palette, window, cx));
 
-        div()
-            .id("tut-overview-scroll")
+        crate::ui::kit::VerticalScrollViewport::new("tut-overview-scroll", content)
+            .track_scroll(self.overview_scroll_handle.clone())
             .flex_1()
-            .min_w_0()
-            .min_h_0()
             .h_full()
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .restrict_scroll_to_axis()
-            .track_scroll(&self.overview_scroll_handle)
-            .p(px(Metrics::PAGE_EDGE))
-            .child(content)
+            .content_p(px(Metrics::PAGE_EDGE))
             .into_any_element()
     }
 }

@@ -889,16 +889,10 @@ impl gpui::Render for PromptsView {
             .overflow_hidden()
             .child(header)
             .child(
-                div()
-                    .id("prompts-view-scroll")
+                crate::ui::kit::VerticalScrollViewport::new("prompts-view-scroll", body)
                     .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_x_hidden()
-                    .overflow_y_scroll()
-                    .restrict_scroll_to_axis()
-                    .p(px(Metrics::PAGE_EDGE))
-                    .child(body),
+                    .w_full()
+                    .content_p(px(Metrics::PAGE_EDGE)),
             )
     }
 }

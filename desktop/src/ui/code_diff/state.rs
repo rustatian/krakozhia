@@ -775,6 +775,12 @@ impl DiffState {
         }
     }
 
+    pub fn is_file_collapsed_at(&self, file_ix: usize) -> bool {
+        self.files
+            .get(file_ix)
+            .is_some_and(|f| self.collapsed_files.contains(f.path()))
+    }
+
     pub(super) fn is_file_collapsed(&self, path: &SharedString) -> bool {
         self.collapsed_files.contains(path)
     }

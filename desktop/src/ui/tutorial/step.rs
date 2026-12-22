@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, Context, ElementId, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::list::ListItem;
@@ -846,21 +846,15 @@ impl TutorialDetailView {
 
         content = content.child(self.render_qa_panel(step_index, false, palette, window, cx));
 
-        div()
-            .id(SharedString::from(format!(
-                "tut-guided-scroll-{step_index}"
-            )))
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .h_full()
-            .overflow_y_scroll()
-            .overflow_x_hidden()
-            .restrict_scroll_to_axis()
-            .track_scroll(&self.guided_scroll_handle)
-            .p(px(Metrics::PAGE_EDGE))
-            .child(content)
-            .into_any_element()
+        crate::ui::kit::VerticalScrollViewport::new(
+            SharedString::from(format!("tut-guided-scroll-{step_index}")),
+            content,
+        )
+        .track_scroll(self.guided_scroll_handle.clone())
+        .flex_1()
+        .h_full()
+        .content_p(px(Metrics::PAGE_EDGE))
+        .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1220,14 +1214,17 @@ impl TutorialDetailView {
                         false,
                         palette,
                     );
-                    let has_composer = self
-                        .inline_composer
-                        .as_ref()
-                        .is_some_and(|c| c.target_key == sec_key);
-                    let extra_px = overlays.annotations.len() as f32 * 96.0
-                        + if has_composer { 140.0 } else { 0.0 };
-                    let diff_height =
-                        (56.0 + cached.line_count as f32 * 22.0 + extra_px).clamp(160.0, 560.0);
+                    let diff_height = if cached.diff_state.read(cx).is_file_collapsed_at(0) {
+                        40.0
+                    } else {
+                        let has_composer = self
+                            .inline_composer
+                            .as_ref()
+                            .is_some_and(|c| c.target_key == sec_key);
+                        let extra_px = overlays.annotations.len() as f32 * 96.0
+                            + if has_composer { 140.0 } else { 0.0 };
+                        (56.0 + cached.line_count as f32 * 22.0 + extra_px).clamp(160.0, 560.0)
+                    };
 
                     let file_change = file.change_type;
                     let added_lines = file.added_lines;
@@ -1961,19 +1958,13 @@ impl TutorialDetailView {
                     ));
                 }
             }
-            div()
-                .id(SharedString::from(format!(
-                    "tut-split-hidden-scroll-{step_index}"
-                )))
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_x_hidden()
-                .overflow_y_scroll()
-                .restrict_scroll_to_axis()
-                .p(px(Metrics::PAGE_EDGE))
-                .child(hidden_col)
-                .into_any_element()
+            crate::ui::kit::VerticalScrollViewport::new(
+                SharedString::from(format!("tut-split-hidden-scroll-{step_index}")),
+                hidden_col,
+            )
+            .flex_1()
+            .content_p(px(Metrics::PAGE_EDGE))
+            .into_any_element()
         } else if files_loading && step_files.is_none() {
             div()
                 .flex_1()
@@ -2123,23 +2114,17 @@ impl TutorialDetailView {
             }
             col = col.child(self.render_qa_panel(step_index, false, palette, window, cx));
 
-            div()
-                .id(SharedString::from(format!(
-                    "tut-drawer-scroll-{step_index}"
-                )))
-                .w(px(TUTORIAL_CHECKS_DRAWER_W))
-                .flex_shrink_0()
-                .h_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_y_scroll()
-                .overflow_x_hidden()
-                .restrict_scroll_to_axis()
-                .bg(palette.bg)
-                .border_l_1()
-                .border_color(palette.border)
-                .p(px(14.))
-                .child(col)
+            crate::ui::kit::VerticalScrollViewport::new(
+                SharedString::from(format!("tut-drawer-scroll-{step_index}")),
+                col,
+            )
+            .w(px(TUTORIAL_CHECKS_DRAWER_W))
+            .flex_shrink_0()
+            .h_full()
+            .bg(palette.bg)
+            .border_l_1()
+            .border_color(palette.border)
+            .content_p(px(14.))
         });
 
         let view_files_start = cx.entity();
@@ -2273,18 +2258,18 @@ fn render_verification_checks(step: &TutorialStep, palette: ThemePalette) -> Opt
                             .rounded(px(Metrics::RADIUS_SM))
                             .bg(palette.bg)
                             .child(
-                                div()
-                                    .id(SharedString::from(format!(
+                                crate::ui::kit::HorizontalScrollViewport::new(
+                                    SharedString::from(format!(
                                         "tut-check-out-scroll-{}-{idx}",
                                         step.step_index
-                                    )))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_x_scroll()
-                                    .text_size(px(Metrics::TYPE_DESC))
-                                    .font_family(MONO_FONT)
-                                    .text_color(palette.fg_muted)
-                                    .child(check.output_excerpt.clone()),
+                                    )),
+                                    div()
+                                        .text_size(px(Metrics::TYPE_DESC))
+                                        .font_family(MONO_FONT)
+                                        .text_color(palette.fg_muted)
+                                        .child(check.output_excerpt.clone()),
+                                )
+                                .flex_1(),
                             )
                             .child(
                                 div().flex_shrink_0().child(

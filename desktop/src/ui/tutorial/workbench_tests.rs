@@ -4901,3 +4901,395 @@ fn rev9_tutorial_hunk_guards_empty_diff_targets_mid_drag_shrink_and_overview_sho
         });
     });
 }
+
+#[gpui::test]
+fn tutorial_guided_diff_scroll_isolation_and_fold_shrink(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, px};
+    use std::cell::Cell;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    let tall_after = (1..=60)
+        .map(|i| format!("pub fn line_{i}() -> i32 {{ {i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let tall_unified = {
+        let mut s = String::from("--- /dev/null\n+++ b/src/tut.rs\n@@ -0,0 +1,60 @@\n");
+        for i in 1..=60 {
+            s.push_str(&format!("+pub fn line_{i}() -> i32 {{ {i} }}\n"));
+        }
+        s
+    };
+    let long_after_md = (1..=40)
+        .map(|i| format!("- Explanation line {i} to make the outer tutorial page overflow."))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        let detail = guard.detail_by_id.get_mut("tut_1").expect("tut_1");
+        detail.steps[0].sections[0].start_line = 1;
+        detail.steps[0].sections[0].end_line = 60;
+        detail.steps[0].sections[0].after_md = long_after_md;
+        guard.step_files.insert(
+            StepFileCacheKey {
+                tutorial_id: "tut_1".to_string(),
+                step_index: 1,
+            },
+            vec![pb::TutorialFile {
+                id: 1001,
+                tutorial_id: "tut_1".to_string(),
+                step_index: 1,
+                path: "src/tut.rs".to_string(),
+                change_type: pb::FileChangeType::Added as i32,
+                language: "rust".to_string(),
+                added_lines: 60,
+                deleted_lines: 0,
+                before_content: String::new(),
+                after_content: tall_after,
+                unified_diff: tall_unified,
+            }],
+        );
+    }
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail");
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Guided, window, cx);
+        });
+    });
+    pump_until(visual_cx, "step 1 guided diff ready", || {
+        visual_cx.read_entity(&tut_entity, |tut, _| !tut.guided_diffs.is_empty())
+    });
+    draw_frames(visual_cx, 3);
+
+    let (guided_diff_state, guided_handle) = visual_cx.read_entity(&tut_entity, |tut, _| {
+        let cached = tut.guided_diffs.values().next().expect("guided diff");
+        (cached.diff_state.clone(), tut.guided_scroll_handle.clone())
+    });
+    let header_bounds = visual_cx
+        .debug_bounds("code-diff-file-header-0")
+        .expect("code-diff-file-header-0 bounds");
+    let win_h = visual_cx.update(|window, _| window.viewport_size().height);
+    // Scroll the outer page so the Guided Diff header sits comfortably inside the live window.
+    let target_scroll_y = (px(160.) - header_bounds.origin.y).min(px(0.));
+    visual_cx.update(|window, _| {
+        guided_handle.set_offset(gpui::point(px(0.), target_scroll_y));
+        window.refresh();
+    });
+    draw_frames(visual_cx, 2);
+
+    let (expanded_viewport_h, vp_bounds) = visual_cx.read_entity(&guided_diff_state, |s, _| {
+        let vb = s.viewport_bounds();
+        (vb.size.height, vb)
+    });
+    assert!(
+        expanded_viewport_h > px(400.),
+        "expected tall guided diff viewport, got {expanded_viewport_h:?}"
+    );
+    let inside_diff = vp_bounds.center();
+    assert!(
+        inside_diff.y < win_h,
+        "expected inside_diff to be visible in window, got {inside_diff:?} (win_h={win_h:?}, vp={vp_bounds:?})"
+    );
+
+    // 1. Vertical scroll over overflowing inner Diff must scroll the inner Diff without moving the parent page.
+    let guided_y_before = guided_handle.offset().y;
+    let top_before = visual_cx.read_entity(&guided_diff_state, |s, _| s.scroll_top());
+    visual_cx.simulate_event(gpui::ScrollEvent {
+        position: inside_diff,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-240.))),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    draw_frames(visual_cx, 2);
+    let top_after = visual_cx.read_entity(&guided_diff_state, |s, _| s.scroll_top());
+    assert!(
+        top_after.item_ix > top_before.item_ix
+            || (top_after.item_ix == top_before.item_ix
+                && top_after.offset_in_item > top_before.offset_in_item),
+        "inner guided diff must scroll vertically (before={top_before:?}, after={top_after:?}, header={header_bounds:?}, vp={vp_bounds:?}, inside={inside_diff:?}, guided_y={:?})",
+        guided_handle.offset().y
+    );
+    assert_eq!(
+        guided_handle.offset().y,
+        guided_y_before,
+        "parent guided scroll container must stay put while inner diff scrolls"
+    );
+
+    // 2. Scroll inner Diff to bottom edge; stop once further downward scroll chains to the parent page.
+    let mut chained = false;
+    for _ in 0..20 {
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: inside_diff,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-400.))),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        draw_frames(visual_cx, 1);
+        if guided_handle.offset().y < guided_y_before {
+            chained = true;
+            break;
+        }
+    }
+    assert!(
+        chained,
+        "scroll event at inner diff bottom edge must chain to parent guided page (before={guided_y_before:?}, after={:?})",
+        guided_handle.offset().y
+    );
+
+    // 3. Re-position header into the visible window, click the fold midpoint, and assert immediate notify before frames.
+    visual_cx.update(|window, cx| {
+        guided_handle.set_offset(gpui::point(px(0.), target_scroll_y));
+        guided_diff_state.update(cx, |s, cx| {
+            s.restore_scroll_top(
+                gpui::ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                },
+                cx,
+            );
+        });
+        window.refresh();
+    });
+    draw_frames(visual_cx, 2);
+
+    let notify_count = Rc::new(Cell::new(0usize));
+    let notify_ref = Rc::clone(&notify_count);
+    let _obs = visual_cx.update(|_, cx| {
+        cx.observe(&tut_entity, move |_, _| {
+            notify_ref.set(notify_ref.get() + 1);
+        })
+    });
+    let count_before = notify_count.get();
+    let header_before_collapse = visual_cx
+        .debug_bounds("code-diff-file-header-0")
+        .expect("header bounds before collapse");
+    let collapse_click = gpui::point(
+        header_before_collapse.origin.x + px(24.),
+        header_before_collapse.origin.y + header_before_collapse.size.height / 2.0,
+    );
+    visual_cx.simulate_mouse_down(collapse_click, MouseButton::Left, Modifiers::none());
+    visual_cx.simulate_mouse_up(collapse_click, MouseButton::Left, Modifiers::none());
+    assert!(
+        notify_count.get() > count_before,
+        "folding guided diff must immediately notify TutorialDetailView before drawing frames"
+    );
+    draw_frames(visual_cx, 3);
+
+    let (collapsed, collapsed_viewport_h) = visual_cx.read_entity(&guided_diff_state, |s, _| {
+        (s.is_file_collapsed_at(0), s.viewport_bounds().size.height)
+    });
+    assert!(
+        collapsed,
+        "guided diff file 0 must be collapsed after click"
+    );
+    assert!(
+        collapsed_viewport_h < px(80.),
+        "collapsed guided diff viewport must shrink below 80px (expanded={expanded_viewport_h:?}, collapsed={collapsed_viewport_h:?})"
+    );
+
+    // 4. Re-expand the collapsed header and assert immediate notify + restored height.
+    let count_before_expand = notify_count.get();
+    let header_after_collapse = visual_cx
+        .debug_bounds("code-diff-file-header-0")
+        .expect("header bounds after collapse");
+    let expand_click = gpui::point(
+        header_after_collapse.origin.x + px(24.),
+        header_after_collapse.origin.y + header_after_collapse.size.height / 2.0,
+    );
+    visual_cx.simulate_mouse_down(expand_click, MouseButton::Left, Modifiers::none());
+    visual_cx.simulate_mouse_up(expand_click, MouseButton::Left, Modifiers::none());
+    assert!(
+        notify_count.get() > count_before_expand,
+        "re-expanding guided diff must immediately notify TutorialDetailView before drawing frames"
+    );
+    draw_frames(visual_cx, 3);
+
+    let (reexpanded_collapsed, reexpanded_viewport_h) = visual_cx
+        .read_entity(&guided_diff_state, |s, _| {
+            (s.is_file_collapsed_at(0), s.viewport_bounds().size.height)
+        });
+    assert!(
+        !reexpanded_collapsed,
+        "guided diff file 0 must be expanded after second click"
+    );
+    assert!(
+        reexpanded_viewport_h > px(400.),
+        "re-expanded guided diff viewport must restore tall height (got {reexpanded_viewport_h:?})"
+    );
+}
+
+#[gpui::test]
+fn tutorial_diff_observers_gate_by_active_mode_and_step(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+
+    let (h, visual_cx) = open_connected_shell(cx);
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::TutorialDetail {
+                    id: "tut_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "tut_1 loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .tutorial_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let tut_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.tutorial_detail.clone())
+        .expect("tutorial detail");
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_step(1, window, cx);
+            tut.set_code_mode(TutorialCodeMode::Guided, window, cx);
+        });
+    });
+    pump_until(visual_cx, "step 1 guided diff ready", || {
+        visual_cx.read_entity(&tut_entity, |tut, _| !tut.guided_diffs.is_empty())
+    });
+
+    let (diff_state, guided_diff_state) = visual_cx.read_entity(&tut_entity, |tut, _| {
+        let cached = tut.guided_diffs.values().next().expect("guided diff");
+        (tut.diff_state.clone(), cached.diff_state.clone())
+    });
+    let notify_count = Rc::new(Cell::new(0usize));
+    let notify_ref = Rc::clone(&notify_count);
+    let _obs = visual_cx.update(|_, cx| {
+        cx.observe(&tut_entity, move |_, _| {
+            notify_ref.set(notify_ref.get() + 1);
+        })
+    });
+
+    // Active Guided mode on Step(1): guided_diff_state notifies, self.diff_state stays quiet.
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        guided_diff_state.update(cx, |s, cx| s.set_context_lines(Some(5), cx));
+    });
+    assert!(
+        notify_count.get() > before,
+        "active guided diff observer must notify immediately"
+    );
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        diff_state.update(cx, |s, cx| s.set_context_lines(Some(5), cx));
+    });
+    assert_eq!(
+        notify_count.get(),
+        before,
+        "inactive self.diff_state must not notify in Guided mode"
+    );
+
+    // Active Diff mode on Step(1): self.diff_state notifies, Step(1) guided_diff_state stays quiet.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_code_mode(TutorialCodeMode::Diff, window, cx);
+        });
+    });
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        diff_state.update(cx, |s, cx| s.set_context_lines(Some(8), cx));
+    });
+    assert!(
+        notify_count.get() > before,
+        "active Diff-mode observer must notify immediately"
+    );
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        guided_diff_state.update(cx, |s, cx| s.set_context_lines(Some(8), cx));
+    });
+    assert_eq!(
+        notify_count.get(),
+        before,
+        "inactive guided_diff_state must not notify in Diff mode on Step(1)"
+    );
+
+    // Active Full mode on Step(1): self.diff_state notifies, Step(1) guided_diff_state stays quiet.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_code_mode(TutorialCodeMode::Full, window, cx);
+        });
+    });
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        diff_state.update(cx, |s, cx| s.set_context_lines(Some(6), cx));
+    });
+    assert!(
+        notify_count.get() > before,
+        "active Full-mode observer must notify immediately"
+    );
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        guided_diff_state.update(cx, |s, cx| s.set_context_lines(Some(6), cx));
+    });
+    assert_eq!(
+        notify_count.get(),
+        before,
+        "inactive guided_diff_state must not notify in Full mode on Step(1)"
+    );
+
+    // Guided mode on Step(2): Step(1)'s guided_diff_state stays quiet (isolates step check).
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.set_code_mode(TutorialCodeMode::Guided, window, cx);
+            tut.select_step(2, window, cx);
+        });
+    });
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        guided_diff_state.update(cx, |s, cx| s.set_context_lines(Some(4), cx));
+    });
+    assert_eq!(
+        notify_count.get(),
+        before,
+        "Step(1) guided_diff_state must not notify while viewing Step(2) in Guided mode"
+    );
+
+    // Overview: both diff_state and cached guided_diffs stay quiet.
+    visual_cx.update(|window, cx| {
+        tut_entity.update(cx, |tut, cx| {
+            tut.select_overview(window, cx);
+        });
+    });
+    let before = notify_count.get();
+    visual_cx.update(|_, cx| {
+        diff_state.update(cx, |s, cx| s.set_context_lines(Some(3), cx));
+        guided_diff_state.update(cx, |s, cx| s.set_context_lines(Some(3), cx));
+    });
+    assert_eq!(
+        notify_count.get(),
+        before,
+        "inactive diff observers must not notify on Tutorial Overview"
+    );
+}

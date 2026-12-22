@@ -5,7 +5,6 @@ use gpui::{
     AnyElement, Context, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use gpui_component::scroll::Scrollbar;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -239,23 +238,19 @@ impl ReviewDetailView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(audit_detail) = self.revision_audit(detail) else {
-            return div()
-                .id("review-graph-empty-scroll")
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_x_hidden()
-                .overflow_y_scroll()
-                .restrict_scroll_to_axis()
-                .p(px(Metrics::PAGE_EDGE))
-                .child(surface_card(palette).child(empty_state(
+            return crate::ui::kit::VerticalScrollViewport::new(
+                "review-graph-empty-scroll",
+                surface_card(palette).child(empty_state(
                     IconName::GitGraph,
                     "No review graph yet",
                     "Use Run full audit or Re-check delta in the header strip.",
                     None,
                     palette,
-                )))
-                .into_any_element();
+                )),
+            )
+            .flex_1()
+            .content_p(px(Metrics::PAGE_EDGE))
+            .into_any_element();
         };
 
         let audit = &audit_detail.audit;
@@ -637,24 +632,10 @@ impl ReviewDetailView {
                 ),
             );
 
-        div()
-            .relative()
+        crate::ui::kit::VerticalScrollViewport::new("review-graph-scroll", content)
+            .track_scroll(self.graph_scroll_handle.clone())
             .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .id("review-graph-scroll")
-                    .track_scroll(&self.graph_scroll_handle)
-                    .size_full()
-                    .overflow_x_hidden()
-                    .overflow_y_scroll()
-                    .restrict_scroll_to_axis()
-                    .p(px(Metrics::PAGE_EDGE))
-                    .child(content),
-            )
-            .child(Scrollbar::vertical(&self.graph_scroll_handle))
+            .content_p(px(Metrics::PAGE_EDGE))
             .into_any_element()
     }
 }

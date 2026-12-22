@@ -365,6 +365,11 @@ impl ReviewDetailView {
         cx: &mut Context<Self>,
     ) -> Self {
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx));
+        let diff_obs = cx.observe(&diff_state, |this, _, cx| {
+            if this.active_tab == ReviewTab::Changes {
+                cx.notify();
+            }
+        });
         let tree_state = cx.new(|cx| TreeState::new(cx));
         let file_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -493,7 +498,7 @@ impl ReviewDetailView {
             reply_composers: HashMap::new(),
             ask_composers: HashMap::new(),
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![filter_sub, general_sub, tree_obs],
+            _subscriptions: vec![filter_sub, general_sub, tree_obs, diff_obs],
         };
 
         if connected {

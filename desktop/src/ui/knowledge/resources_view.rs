@@ -13,7 +13,7 @@ use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::notification::NotificationType;
-use gpui_component::scroll::Scrollbar;
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -1160,10 +1160,11 @@ impl gpui::Render for ResourcesView {
                     .overflow_hidden()
                     .child(tracked_list)
                     .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .child(Scrollbar::vertical(&self.list_state).viewport_from_layout()),
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(&self.list_state)
+                                .viewport_from_layout()
+                                .mode(ScrollbarMode::Always),
+                        ),
                     ),
             )
     }

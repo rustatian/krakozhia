@@ -850,69 +850,57 @@ impl Render for CommandSearch {
                 .child(label)
         };
 
-        let mut results_container = v_flex()
-            .id("command-search-results")
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_x_hidden()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .track_scroll(&self.scroll_handle)
-            .p(px(8.))
-            .gap(px(2.));
+        let mut result_items: Vec<gpui::AnyElement> = Vec::new();
         if query_empty {
             if self.kind == SearchKind::Default {
-                results_container = results_container
-                    .child(group_label("Quick jump", 2.))
-                    .children(local_rows);
+                result_items.push(group_label("Quick jump", 2.).into_any_element());
+                result_items.extend(local_rows);
             } else {
-                results_container = results_container.child(
+                result_items.push(
                     div()
                         .flex_shrink_0()
                         .p(px(12.))
                         .text_size(px(Metrics::TYPE_UI))
                         .text_color(palette.fg_muted)
-                        .child(format!("Type to search {}...", self.kind.label())),
+                        .child(format!("Type to search {}...", self.kind.label()))
+                        .into_any_element(),
                 );
             }
         } else if self.loading {
             if !local_rows.is_empty() {
-                results_container = results_container
-                    .child(group_label("Local quick jumps", 2.))
-                    .children(local_rows);
+                result_items.push(group_label("Local quick jumps", 2.).into_any_element());
+                result_items.extend(local_rows);
             }
-            results_container = results_container.child(
+            result_items.push(
                 div()
                     .flex_shrink_0()
                     .p(px(10.))
                     .text_size(px(Metrics::TYPE_DESC))
                     .text_color(palette.fg_muted)
-                    .child("Searching knowledge base..."),
+                    .child("Searching knowledge base...")
+                    .into_any_element(),
             );
         } else if let Some(err) = self.error.clone() {
             if !local_rows.is_empty() {
-                results_container = results_container
-                    .child(group_label("Local quick jumps", 2.))
-                    .children(local_rows);
+                result_items.push(group_label("Local quick jumps", 2.).into_any_element());
+                result_items.extend(local_rows);
             }
-            results_container =
-                results_container.child(error_panel("command-search-error", err, palette, None));
+            result_items.push(error_panel("command-search-error", err, palette, None));
         } else if remote_rows.is_empty() && local_rows.is_empty() {
-            results_container = results_container.child(
+            result_items.push(
                 div()
                     .flex_shrink_0()
                     .p(px(12.))
                     .text_size(px(Metrics::TYPE_UI))
                     .text_color(palette.fg_muted)
-                    .child("No matching records found."),
+                    .child("No matching records found.")
+                    .into_any_element(),
             );
         } else {
-            results_container = results_container.children(remote_rows);
+            result_items.extend(remote_rows);
             if !local_rows.is_empty() {
-                results_container = results_container
-                    .child(group_label("Local quick jumps", 6.))
-                    .children(local_rows);
+                result_items.push(group_label("Local quick jumps", 6.).into_any_element());
+                result_items.extend(local_rows);
             }
         }
 
@@ -1008,7 +996,17 @@ impl Render for CommandSearch {
                         )
                     }),
             )
-            .child(results_container)
+            .child(
+                crate::ui::kit::VerticalScrollViewport::with_children(
+                    "command-search-results",
+                    result_items,
+                )
+                .track_scroll(self.scroll_handle.clone())
+                .flex_1()
+                .w_full()
+                .content_gap(px(2.))
+                .content_p(px(8.)),
+            )
             .child(
                 h_flex()
                     .flex_shrink_0()

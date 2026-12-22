@@ -1149,23 +1149,17 @@ impl Render for TutorialsInboxView {
             grouped_card(rows, palette)
         };
 
-        div()
-            .id("tutorials-inbox-scroll")
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .overflow_x_hidden()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .p(px(Metrics::PAGE_EDGE))
-            .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap(px(16.))
-                    .child(header)
-                    .child(body),
-            )
+        crate::ui::kit::VerticalScrollViewport::new(
+            "tutorials-inbox-scroll",
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(16.))
+                .child(header)
+                .child(body),
+        )
+        .size_full()
+        .content_p(px(Metrics::PAGE_EDGE))
     }
 }
 
