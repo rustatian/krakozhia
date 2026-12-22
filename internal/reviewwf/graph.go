@@ -542,10 +542,10 @@ func AgyGeneralNodeSpec() NodeSpec {
 func SpecialistNodeSpec(pl *PlannedLens) NodeSpec {
 	spec, _ := LookupSpecialistLens(pl.Lens)
 	return NodeSpec{
-		NodeKey:         cmp.Or(pl.NodeKey, spec.NodeKey, "agy:"+pl.Lens),
+		NodeKey:         pl.NodeKey,
 		Reviewer:        ReviewerAgy,
 		Lens:            pl.Lens,
-		Label:           cmp.Or(spec.Label, pl.Lens),
+		Label:           spec.Label,
 		Model:           pl.Model,
 		ReasoningEffort: pl.ReasoningEffort,
 		FocusMD:         FormatFocusMD(pl.FocusBullets),

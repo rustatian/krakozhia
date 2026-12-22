@@ -98,6 +98,18 @@ func TestValidateAuditPlanAndDeterministicFallback(t *testing.T) {
 	if len(got.Skipped) != 3 {
 		t.Fatalf("expected 3 skipped lenses, got %+v", got.Skipped)
 	}
+	secSpec := SpecialistNodeSpec(&sec)
+	if secSpec.NodeKey != "agy:correctness-security" ||
+		secSpec.Reviewer != ReviewerAgy ||
+		secSpec.Lens != LensCorrectnessSecurity ||
+		secSpec.Label != "Correctness & Security" ||
+		secSpec.Model != ModelGeminiHeliumXHigh ||
+		secSpec.ReasoningEffort != EffortXHigh ||
+		secSpec.FocusMD != FormatFocusMD(sec.FocusBullets) ||
+		!slices.Equal(secSpec.TargetBundles, []string{"B1"}) ||
+		!slices.Equal(secSpec.AssignedSkills, []string{"code-security"}) {
+		t.Fatalf("unexpected SpecialistNodeSpec(sec): %+v", secSpec)
+	}
 
 	// Docs-only gate rejects tests-verification and performance-systems.
 	docsGate := &AuditGateResult{DocsOnly: true, TouchedPaths: []string{"README.md"}}
@@ -110,6 +122,12 @@ func TestValidateAuditPlanAndDeterministicFallback(t *testing.T) {
 	fb := BuildDeterministicFallbackPlan(gate, "planner timeout")
 	if !fb.PlannerUsedFallback || len(fb.Selected) != 4 {
 		t.Fatalf("unexpected fallback plan: %+v", fb)
+	}
+	for i := range fb.Selected {
+		spec := SpecialistNodeSpec(&fb.Selected[i])
+		if spec.NodeKey == "" || spec.Label == "" || spec.Model != ModelGeminiHeliumXHigh || spec.ReasoningEffort != EffortXHigh {
+			t.Fatalf("unexpected fallback SpecialistNodeSpec(%d): %+v", i, spec)
+		}
 	}
 	edges := BuildGraphEdges(false, true, true, fb.Selected, fb.Skipped)
 	if len(edges) == 0 {
@@ -159,6 +177,7 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		ranNodes       []string
+		ranInputs      = make(map[string]ReviewerTaskInput)
 		synthCalled    bool
 		skipCalled     bool
 		appliedPlan    ApplyAuditPlanInput
@@ -201,6 +220,7 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
 		mu.Lock()
 		ranNodes = append(ranNodes, in.NodeKey)
+		ranInputs[in.NodeKey] = in
 		mu.Unlock()
 		return ReviewerTaskResult{
 			Reviewer:  in.Reviewer,
@@ -299,6 +319,26 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 	}
 	if len(ranNodes) != 3 {
 		t.Fatalf("expected 3 executed reviewer nodes, got %v", ranNodes)
+	}
+	wantInputs := []struct {
+		nodeKey string
+		lens    string
+		model   string
+		effort  string
+	}{
+		{nodeKey: "agy:correctness-security", lens: LensCorrectnessSecurity, model: ModelGeminiHeliumXHigh, effort: EffortXHigh},
+		{nodeKey: "agy:standards-simplification", lens: LensStandardsSimplification, model: ModelGeminiHeliumXHigh, effort: EffortXHigh},
+		{nodeKey: NodeKeyCodexFull, lens: string(ReviewerCodex), model: ModelCodexAstra, effort: EffortUltra},
+	}
+	for _, want := range wantInputs {
+		in, ok := ranInputs[want.nodeKey]
+		if !ok {
+			t.Fatalf("missing ReviewerTaskInput for %s in %+v", want.nodeKey, ranInputs)
+		}
+		if in.Lens != want.lens || in.Model != want.model || in.ReasoningEffort != want.effort {
+			t.Fatalf("%s input = {lens:%q model:%q effort:%q}, want {lens:%q model:%q effort:%q}",
+				want.nodeKey, in.Lens, in.Model, in.ReasoningEffort, want.lens, want.model, want.effort)
+		}
 	}
 	if len(followupInputs) != 1 || followupInputs[0].SessionID != "agy:correctness-security-sess" || followupInputs[0].Lens != LensCorrectnessSecurity {
 		t.Fatalf("followup did not resume specialist session: %+v", followupInputs)

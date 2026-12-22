@@ -1816,11 +1816,12 @@ func TestStoreResolveReviewRepo(t *testing.T) {
 	ctx := t.Context()
 
 	cases := []struct {
-		name    string
-		project string
-		repos   []string
-		want    string
-		wantErr error
+		name     string
+		project  string
+		repos    []string
+		rawRepos []string
+		want     string
+		wantErr  error
 	}{
 		{
 			name:    "missing mapping returns ErrInvalidInput",
@@ -1828,10 +1829,16 @@ func TestStoreResolveReviewRepo(t *testing.T) {
 			wantErr: store.ErrInvalidInput,
 		},
 		{
-			name:    "single mapping returns normalized owner/repo",
-			project: "singleproj",
-			repos:   []string{" Rustatian/SingleRepo.git "},
-			want:    "Rustatian/SingleRepo",
+			name:     "single raw mapping is normalized by ResolveReviewRepo",
+			project:  "singleproj",
+			rawRepos: []string{" Rustatian/SingleRepo.git "},
+			want:     "Rustatian/SingleRepo",
+		},
+		{
+			name:     "invalid raw mapping is ignored and returns ErrInvalidInput",
+			project:  "invalidproj",
+			rawRepos: []string{"owner/bad?repo"},
+			wantErr:  store.ErrInvalidInput,
 		},
 		{
 			name:    "multiple candidates disambiguate case-insensitively by project name",
@@ -1852,6 +1859,11 @@ func TestStoreResolveReviewRepo(t *testing.T) {
 			for _, fullName := range tc.repos {
 				if err := s.UpsertProjectRepo(ctx, tc.project, fullName); err != nil {
 					t.Fatalf("UpsertProjectRepo(%s): %v", fullName, err)
+				}
+			}
+			for _, raw := range tc.rawRepos {
+				if err := s.Exec(ctx, `INSERT INTO project_repos (project, repo_full_name, owner) VALUES ($1, $2, $3)`, tc.project, raw, "owner"); err != nil {
+					t.Fatalf("INSERT project_repos(%q): %v", raw, err)
 				}
 			}
 			got, err := s.ResolveReviewRepo(ctx, tc.project)
