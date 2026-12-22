@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -202,7 +203,12 @@ func (s *kbServer) GetProjectDetail(ctx context.Context, req *pb.GetProjectDetai
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	ghItems, err := st.ListGitHubItems(ctx, store.GitHubItemFilter{Project: project, State: "open", Limit: 50})
+	since := time.Now().UTC().Add(-14 * 24 * time.Hour)
+	ghItems, err := st.ListGitHubItems(ctx, store.GitHubItemFilter{
+		Project:                     project,
+		IncludeRecentClosedPRsSince: &since,
+		Limit:                       50,
+	})
 	if err != nil {
 		return nil, toGRPCError(err)
 	}

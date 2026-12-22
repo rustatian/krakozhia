@@ -29,6 +29,8 @@ func workspaceHealthToProto(
 		ActiveReviewAgents:    clampInt32(activeReviewAgents),
 		OnlineTutorialWorkers: clampInt32(onlineTutorialWorkers),
 		SampledAt:             toTimestamp(sampledAt),
+		GithubWebhookEnabled:  meta.GetGithubWebhookEnabled(),
+		LastGithubWebhookAt:   meta.GetLastGithubWebhookAt(),
 	}
 }
 
@@ -45,7 +47,9 @@ func workspaceHealthEqual(a, b *pb.WorkspaceHealth) bool {
 		a.GetDatabaseStatus() == b.GetDatabaseStatus() &&
 		a.GetInferenceStatus() == b.GetInferenceStatus() &&
 		a.GetActiveReviewAgents() == b.GetActiveReviewAgents() &&
-		a.GetOnlineTutorialWorkers() == b.GetOnlineTutorialWorkers()
+		a.GetOnlineTutorialWorkers() == b.GetOnlineTutorialWorkers() &&
+		a.GetGithubWebhookEnabled() == b.GetGithubWebhookEnabled() &&
+		proto.Equal(a.GetLastGithubWebhookAt(), b.GetLastGithubWebhookAt())
 }
 
 func workspaceProjectSummaryToProto(p *store.WorkspaceProjectSummary) *pb.WorkspaceProjectSummary {
@@ -64,6 +68,8 @@ func workspaceProjectSummaryToProto(p *store.WorkspaceProjectSummary) *pb.Worksp
 		FailedJobs:         p.FailedJobs,
 		Benchmarks:         p.Benchmarks,
 		LastUpdatedAt:      toTimestamp(p.LastUpdatedAt),
+		OpenPrs:            p.OpenPRs,
+		OpenIssues:         p.OpenIssues,
 	}
 }
 
@@ -97,6 +103,8 @@ func workspaceActivityKindToProto(topic eventbus.Topic) pb.WorkspaceActivityKind
 		return pb.WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_JOB
 	case eventbus.TopicProject:
 		return pb.WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_PROJECT
+	case eventbus.TopicGitHub:
+		return pb.WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_GITHUB
 	default:
 		return pb.WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_UNSPECIFIED
 	}

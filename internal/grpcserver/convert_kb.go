@@ -341,18 +341,31 @@ func resourceToProto(r *store.Resource) *pb.Resource {
 
 func githubRepoToProto(r *store.GitHubRepo) *pb.GitHubRepo {
 	return &pb.GitHubRepo{
-		FullName:       r.FullName,
-		Owner:          r.Owner,
-		Name:           r.Name,
-		Project:        r.Project,
-		Description:    r.Description,
-		IsPrivate:      r.IsPrivate,
-		IsArchived:     r.IsArchived,
-		HasDiscussions: r.HasDiscussions,
-		PushedAt:       toTimestampPtr(r.PushedAt),
-		LastSyncedAt:   toTimestampPtr(r.LastSyncedAt),
-		SyncHash:       r.SyncHash,
-		UpdatedAt:      toTimestamp(r.UpdatedAt),
+		FullName:         r.FullName,
+		Owner:            r.Owner,
+		Name:             r.Name,
+		Project:          r.Project,
+		Description:      r.Description,
+		IsPrivate:        r.IsPrivate,
+		IsArchived:       r.IsArchived,
+		HasDiscussions:   r.HasDiscussions,
+		PushedAt:         toTimestampPtr(r.PushedAt),
+		LastSyncedAt:     toTimestampPtr(r.LastSyncedAt),
+		SyncHash:         r.SyncHash,
+		UpdatedAt:        toTimestamp(r.UpdatedAt),
+		InstallationId:   r.InstallationID,
+		DefaultBranch:    r.DefaultBranch,
+		HtmlUrl:          r.HTMLURL,
+		Visibility:       r.Visibility,
+		Topics:           r.Topics,
+		PrimaryLanguage:  r.PrimaryLanguage,
+		StargazersCount:  clampInt32(r.StargazersCount),
+		ForksCount:       clampInt32(r.ForksCount),
+		OpenIssuesCount:  clampInt32(r.OpenIssuesCount),
+		OpenPrsCount:     clampInt32(r.OpenPRsCount),
+		LatestReleaseTag: r.LatestReleaseTag,
+		LatestReleaseAt:  toTimestampPtr(r.LatestReleaseAt),
+		LastWebhookAt:    toTimestampPtr(r.LastWebhookAt),
 	}
 }
 
@@ -382,6 +395,73 @@ func githubItemToProto(it *store.GitHubItem) *pb.GitHubItem {
 		GithubCreatedAt:    toTimestamp(it.GitHubCreatedAt),
 		GithubUpdatedAt:    toTimestamp(it.GitHubUpdatedAt),
 		SyncedAt:           toTimestamp(it.SyncedAt),
+		AuthorLogin:        it.AuthorLogin,
+		Assignees:          it.Assignees,
+		RequestedReviewers: it.RequestedReviewers,
+		IsDraft:            it.IsDraft,
+		HeadRef:            it.HeadRef,
+		HeadSha:            it.HeadSHA,
+		BaseRef:            it.BaseRef,
+		BaseSha:            it.BaseSHA,
+		Additions:          clampInt32(it.Additions),
+		Deletions:          clampInt32(it.Deletions),
+		ChangedFiles:       clampInt32(it.ChangedFiles),
+		MergeableState:     it.MergeableState,
+		ReviewDecision:     it.ReviewDecision,
+		ChecksState:        it.ChecksState,
+		ChecksPassed:       clampInt32(it.ChecksPassed),
+		ChecksFailed:       clampInt32(it.ChecksFailed),
+		ChecksPending:      clampInt32(it.ChecksPending),
+		CommentCount:       clampInt32(it.CommentCount),
+		ClosedAt:           toTimestampPtr(it.ClosedAt),
+		MergedAt:           toTimestampPtr(it.MergedAt),
+	}
+}
+
+func githubCommentToProto(c *store.GitHubComment) *pb.GitHubComment {
+	var line *int32
+	if c.Line != nil {
+		line = new(clampInt32(*c.Line))
+	}
+	return &pb.GitHubComment{
+		Id:                c.ID,
+		ItemId:            c.ItemID,
+		RepoFullName:      c.RepoFullName,
+		CommentKind:       c.CommentKind,
+		GithubId:          c.GitHubID,
+		ThreadId:          c.ThreadID,
+		InReplyToId:       c.InReplyToID,
+		AuthorLogin:       c.AuthorLogin,
+		AuthorAssociation: c.AuthorAssociation,
+		Body:              c.Body,
+		ReviewState:       c.ReviewState,
+		Path:              c.Path,
+		Line:              line,
+		Side:              c.Side,
+		DiffHunk:          c.DiffHunk,
+		CommitSha:         c.CommitSHA,
+		IsResolved:        c.IsResolved,
+		Url:               c.URL,
+		GithubCreatedAt:   toTimestamp(c.GitHubCreatedAt),
+		GithubUpdatedAt:   toTimestamp(c.GitHubUpdatedAt),
+	}
+}
+
+func githubCheckRunToProto(cr *store.GitHubCheckRun) *pb.GitHubCheckRun {
+	return &pb.GitHubCheckRun{
+		Id:           cr.ID,
+		RepoFullName: cr.RepoFullName,
+		HeadSha:      cr.HeadSHA,
+		SourceKind:   cr.SourceKind,
+		Name:         cr.Name,
+		AppName:      cr.AppName,
+		Status:       cr.Status,
+		Conclusion:   cr.Conclusion,
+		DetailsUrl:   cr.DetailsURL,
+		Summary:      cr.Summary,
+		StartedAt:    toTimestampPtr(cr.StartedAt),
+		CompletedAt:  toTimestampPtr(cr.CompletedAt),
+		UpdatedAt:    toTimestamp(cr.UpdatedAt),
 	}
 }
 

@@ -36,21 +36,29 @@ func probeServerMeta(ctx context.Context, srv *server.Server) *pb.GetMetaRespons
 	var (
 		temporalUIURL   string
 		temporalEnabled bool
+		lastWebhookAt   *time.Time
 	)
 	if rev := srv.Reviews(); rev != nil {
 		temporalUIURL = rev.TemporalUIURL()
 		temporalEnabled = rev.HasAuditWorkflow()
 	}
+	if dbStatus == "ok" {
+		if ts, err := srv.LastGitHubWebhookAt(ctx); err == nil {
+			lastWebhookAt = ts
+		}
+	}
 
 	return &pb.GetMetaResponse{
-		Version:           srv.Version(),
-		PublicUrl:         srv.PublicURL(),
-		TemporalUiUrl:     temporalUIURL,
-		InferenceEnabled:  srv.HasInference(),
-		GithubSyncEnabled: srv.HasGitHubSync(),
-		TemporalEnabled:   temporalEnabled,
-		DatabaseStatus:    dbStatus,
-		InferenceStatus:   infStatus,
+		Version:              srv.Version(),
+		PublicUrl:            srv.PublicURL(),
+		TemporalUiUrl:        temporalUIURL,
+		InferenceEnabled:     srv.HasInference(),
+		GithubSyncEnabled:    srv.HasGitHubSync(),
+		TemporalEnabled:      temporalEnabled,
+		DatabaseStatus:       dbStatus,
+		InferenceStatus:      infStatus,
+		GithubWebhookEnabled: srv.GitHubWebhookEnabled(),
+		LastGithubWebhookAt:  toTimestampPtr(lastWebhookAt),
 	}
 }
 

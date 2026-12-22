@@ -38,6 +38,7 @@ var trackedHealthServices = []string{
 	pb.KnowledgeService_ServiceDesc.ServiceName,
 	pb.ReviewService_ServiceDesc.ServiceName,
 	pb.TutorialService_ServiceDesc.ServiceName,
+	pb.GitHubService_ServiceDesc.ServiceName,
 }
 
 // Config configures a Krakozhia gRPC Server.
@@ -94,6 +95,7 @@ func New(cfg Config) *Server {
 		pb.RegisterKnowledgeServiceServer(s.grpc, &kbServer{srv: cfg.Server})
 		pb.RegisterReviewServiceServer(s.grpc, &reviewServer{srv: cfg.Server})
 		pb.RegisterTutorialServiceServer(s.grpc, &tutorialServer{srv: cfg.Server})
+		pb.RegisterGitHubServiceServer(s.grpc, &githubServer{srv: cfg.Server, done: s.done})
 	}
 
 	return s
