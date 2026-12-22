@@ -59,36 +59,47 @@ pub enum ProjectDetailEvent {
 impl EventEmitter<ProjectDetailEvent> for ProjectDetailView {}
 
 #[derive(Clone, Default, PartialEq, Eq)]
-struct ProjectLiveSignature {
-    summary: Option<WorkspaceProjectItem>,
+pub(crate) struct ProjectLiveSignature {
+    pub(crate) summary: Option<WorkspaceProjectItem>,
     review_count: usize,
     tutorial_count: usize,
     candidate_count: usize,
 }
 
-fn project_signature(state: &WorkspaceState, project: &str) -> ProjectLiveSignature {
+fn project_signature(
+    state: &WorkspaceState,
+    canonical: &str,
+    fallback_project: &str,
+) -> ProjectLiveSignature {
     ProjectLiveSignature {
-        summary: state.project_summary(project).cloned(),
+        summary: state
+            .project_summary(canonical)
+            .or_else(|| {
+                (canonical != fallback_project)
+                    .then(|| state.project_summary(fallback_project))
+                    .flatten()
+            })
+            .cloned(),
         review_count: state
             .reviews
             .iter()
-            .filter(|r| r.review.project == project)
+            .filter(|r| r.review.project == canonical)
             .count(),
         tutorial_count: state
             .tutorials
             .iter()
-            .filter(|t| t.project == project)
+            .filter(|t| t.project == canonical)
             .count(),
         candidate_count: state
             .candidate_learnings
             .iter()
-            .filter(|l| l.project == project)
+            .filter(|l| l.project == canonical)
             .count(),
     }
 }
 
-#[derive(Clone, Copy)]
-enum ProjectSectionKind {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectSectionKind {
     Documents,
     Notes,
     Benchmarks,
@@ -100,8 +111,29 @@ enum ProjectSectionKind {
     Jobs,
 }
 
-#[derive(Clone)]
-enum ProjectRow {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectCardKind {
+    Document,
+    Note,
+    Benchmark,
+    GitHubItem,
+    Review,
+    Tutorial,
+    Resource,
+    Job,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ProjectSectionLayout {
+    doc_show_type: bool,
+    note_show_type: bool,
+    gh_show_kind: bool,
+    gh_show_state: bool,
+    review_status_wide: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProjectRow {
     Kpis,
     ErrorBanner,
     DisconnectedState,
@@ -112,50 +144,9 @@ enum ProjectRow {
     },
     EmptySection(&'static str),
     ReposCard,
-    Document {
+    Card {
+        kind: ProjectCardKind,
         index: usize,
-        is_first: bool,
-        is_last: bool,
-        show_type: bool,
-    },
-    Note {
-        index: usize,
-        is_first: bool,
-        is_last: bool,
-        show_type: bool,
-    },
-    Benchmark {
-        index: usize,
-        is_first: bool,
-        is_last: bool,
-    },
-    GitHubItem {
-        index: usize,
-        is_first: bool,
-        is_last: bool,
-        show_kind: bool,
-        show_state: bool,
-    },
-    Review {
-        index: usize,
-        is_first: bool,
-        is_last: bool,
-        status_w: f32,
-    },
-    Tutorial {
-        index: usize,
-        is_first: bool,
-        is_last: bool,
-    },
-    Resource {
-        index: usize,
-        is_first: bool,
-        is_last: bool,
-    },
-    Job {
-        index: usize,
-        is_first: bool,
-        is_last: bool,
     },
 }
 
@@ -170,11 +161,11 @@ pub struct ProjectDetailView {
     connected: bool,
     load_generation: u64,
     connection_generation: u64,
-    project_summary: Option<WorkspaceProjectItem>,
-    last_signature: ProjectLiveSignature,
+    pub(crate) last_signature: ProjectLiveSignature,
     pub(crate) list_state: ListState,
-    hinted_width: Option<Pixels>,
-    rows: Vec<ProjectRow>,
+    pub(crate) hinted_width: Option<Pixels>,
+    section_layout: ProjectSectionLayout,
+    pub(crate) rows: Vec<ProjectRow>,
     workspace_store: Option<Entity<WorkspaceStore>>,
     load_task: Option<Task<()>>,
     debounce_task: Option<Task<()>>,
@@ -188,9 +179,8 @@ impl ProjectDetailView {
         let mut subscriptions = Vec::new();
         let initial_sig = workspace_store
             .as_ref()
-            .map(|ws| project_signature(&ws.read(cx).state, &project))
+            .map(|ws| project_signature(&ws.read(cx).state, &project, &project))
             .unwrap_or_default();
-        let initial_summary = initial_sig.summary.clone();
         if let Some(ws) = &workspace_store {
             subscriptions.push(cx.observe(ws, |this, ws, cx| {
                 this.on_workspace_changed(&ws, cx);
@@ -204,10 +194,10 @@ impl ProjectDetailView {
             connected,
             load_generation: 0,
             connection_generation: 0,
-            project_summary: initial_summary,
             last_signature: initial_sig,
             list_state: ListState::new(0, ListAlignment::Top, px(400.)),
             hinted_width: None,
+            section_layout: ProjectSectionLayout::default(),
             rows: Vec::new(),
             workspace_store,
             load_task: None,
@@ -254,15 +244,21 @@ impl ProjectDetailView {
         self.debounce_task = None;
         self.loading = false;
         self.connected = false;
+        self.last_signature = ProjectLiveSignature::default();
         self.rebuild_rows(false);
         cx.notify();
     }
 
     /// Reloads project detail after connection recovery when missing or errored.
     pub fn reload_if_needed_on_recovery(&mut self, cx: &mut Context<Self>) {
+        let was_connected = self.connected;
         self.connected = true;
         if self.load_task.is_none() && (self.error.is_some() || self.detail.is_none()) {
             self.reload(self.detail.is_none(), cx);
+        } else if !was_connected {
+            self.refresh_workspace_signature(cx);
+            self.rebuild_rows(false);
+            cx.notify();
         }
     }
 
@@ -276,21 +272,14 @@ impl ProjectDetailView {
 
     fn refresh_workspace_signature(&mut self, cx: &gpui::App) {
         let Some(ws) = &self.workspace_store else {
-            self.project_summary = None;
             self.last_signature = ProjectLiveSignature::default();
             return;
         };
         let state = &ws.read(cx).state;
-        let canonical = self.active_project_slug();
-        let summary = state
-            .project_summary(canonical)
-            .or_else(|| state.project_summary(&self.project))
-            .cloned();
-        self.last_signature = project_signature(state, canonical);
-        self.project_summary = summary;
+        self.last_signature = project_signature(state, self.active_project_slug(), &self.project);
     }
 
-    fn keep_row_height_hint(&mut self) -> bool {
+    pub(crate) fn keep_row_height_hint(&mut self) -> bool {
         let width = self.list_state.viewport_bounds().size.width;
         if width <= px(0.) || self.hinted_width == Some(width) {
             return false;
@@ -303,9 +292,50 @@ impl ProjectDetailView {
         true
     }
 
+    fn is_status_row(row: Option<&ProjectRow>) -> bool {
+        matches!(
+            row,
+            Some(
+                ProjectRow::ErrorBanner
+                    | ProjectRow::DisconnectedState
+                    | ProjectRow::LoadingState
+            )
+        )
+    }
+
+    fn push_card_section(
+        rows: &mut Vec<ProjectRow>,
+        section: ProjectSectionKind,
+        card_kind: ProjectCardKind,
+        len: usize,
+        empty_message: Option<&'static str>,
+    ) {
+        if len == 0 {
+            if let Some(message) = empty_message {
+                rows.push(ProjectRow::SectionHeader {
+                    kind: section,
+                    count: 0,
+                });
+                rows.push(ProjectRow::EmptySection(message));
+            }
+            return;
+        }
+        rows.push(ProjectRow::SectionHeader {
+            kind: section,
+            count: len,
+        });
+        for index in 0..len {
+            rows.push(ProjectRow::Card {
+                kind: card_kind,
+                index,
+            });
+        }
+    }
+
     fn rebuild_rows(&mut self, reset_scroll: bool) {
-        let prev_top = self.list_state.logical_scroll_top();
+        let mut prev_top = self.list_state.logical_scroll_top();
         let mut rows = vec![ProjectRow::Kpis];
+        let mut layout = ProjectSectionLayout::default();
 
         if self.error.is_some() {
             rows.push(ProjectRow::ErrorBanner);
@@ -316,65 +346,34 @@ impl ProjectDetailView {
         }
 
         if let Some(detail) = &self.detail {
-            rows.push(ProjectRow::SectionHeader {
-                kind: ProjectSectionKind::Documents,
-                count: detail.documents.len(),
-            });
-            if detail.documents.is_empty() {
-                rows.push(ProjectRow::EmptySection(
-                    "No documents indexed for this project yet.",
-                ));
-            } else {
-                let show_type = detail
-                    .documents
-                    .iter()
-                    .any(|d| !d.doc_type.trim().is_empty());
-                let len = detail.documents.len();
-                for index in 0..len {
-                    rows.push(ProjectRow::Document {
-                        index,
-                        is_first: index == 0,
-                        is_last: index + 1 == len,
-                        show_type,
-                    });
-                }
-            }
+            layout.doc_show_type = detail
+                .documents
+                .iter()
+                .any(|d| !d.doc_type.trim().is_empty());
+            Self::push_card_section(
+                &mut rows,
+                ProjectSectionKind::Documents,
+                ProjectCardKind::Document,
+                detail.documents.len(),
+                Some("No documents indexed for this project yet."),
+            );
 
-            rows.push(ProjectRow::SectionHeader {
-                kind: ProjectSectionKind::Notes,
-                count: detail.notes.len(),
-            });
-            if detail.notes.is_empty() {
-                rows.push(ProjectRow::EmptySection(
-                    "No memory notes stored for this project yet.",
-                ));
-            } else {
-                let show_type = detail.notes.iter().any(|n| !n.note_type.trim().is_empty());
-                let len = detail.notes.len();
-                for index in 0..len {
-                    rows.push(ProjectRow::Note {
-                        index,
-                        is_first: index == 0,
-                        is_last: index + 1 == len,
-                        show_type,
-                    });
-                }
-            }
+            layout.note_show_type = detail.notes.iter().any(|n| !n.note_type.trim().is_empty());
+            Self::push_card_section(
+                &mut rows,
+                ProjectSectionKind::Notes,
+                ProjectCardKind::Note,
+                detail.notes.len(),
+                Some("No memory notes stored for this project yet."),
+            );
 
-            if !detail.benchmarks.is_empty() {
-                let len = detail.benchmarks.len();
-                rows.push(ProjectRow::SectionHeader {
-                    kind: ProjectSectionKind::Benchmarks,
-                    count: len,
-                });
-                for index in 0..len {
-                    rows.push(ProjectRow::Benchmark {
-                        index,
-                        is_first: index == 0,
-                        is_last: index + 1 == len,
-                    });
-                }
-            }
+            Self::push_card_section(
+                &mut rows,
+                ProjectSectionKind::Benchmarks,
+                ProjectCardKind::Benchmark,
+                detail.benchmarks.len(),
+                None,
+            );
             if !detail.github_repos.is_empty() {
                 rows.push(ProjectRow::SectionHeader {
                     kind: ProjectSectionKind::GitHubRepos,
@@ -382,105 +381,81 @@ impl ProjectDetailView {
                 });
                 rows.push(ProjectRow::ReposCard);
             }
-            if !detail.github_items.is_empty() {
-                let len = detail.github_items.len();
-                let show_kind = detail
-                    .github_items
-                    .iter()
-                    .any(|i| !i.kind.trim().is_empty());
-                let show_state = detail
-                    .github_items
-                    .iter()
-                    .any(|i| !i.state.trim().is_empty());
-                rows.push(ProjectRow::SectionHeader {
-                    kind: ProjectSectionKind::GitHubItems,
-                    count: len,
-                });
-                for index in 0..len {
-                    rows.push(ProjectRow::GitHubItem {
-                        index,
-                        is_first: index == 0,
-                        is_last: index + 1 == len,
-                        show_kind,
-                        show_state,
-                    });
+            layout.gh_show_kind = detail
+                .github_items
+                .iter()
+                .any(|i| !i.kind.trim().is_empty());
+            layout.gh_show_state = detail
+                .github_items
+                .iter()
+                .any(|i| !i.state.trim().is_empty());
+            Self::push_card_section(
+                &mut rows,
+                ProjectSectionKind::GitHubItems,
+                ProjectCardKind::GitHubItem,
+                detail.github_items.len(),
+                None,
+            );
+            layout.review_status_wide = detail
+                .reviews
+                .iter()
+                .any(|s| s.review.status == pb::ReviewStatus::ChangesRequested);
+            Self::push_card_section(
+                &mut rows,
+                ProjectSectionKind::Reviews,
+                ProjectCardKind::Review,
+                detail.reviews.len(),
+                None,
+            );
+            Self::push_card_section(
+                &mut rows,
+                ProjectSectionKind::Tutorials,
+                ProjectCardKind::Tutorial,
+                detail.tutorials.len(),
+                None,
+            );
+            Self::push_card_section(
+                &mut rows,
+                ProjectSectionKind::Resources,
+                ProjectCardKind::Resource,
+                detail.resources.len(),
+                None,
+            );
+            Self::push_card_section(
+                &mut rows,
+                ProjectSectionKind::Jobs,
+                ProjectCardKind::Job,
+                detail.jobs.len(),
+                None,
+            );
+        }
+
+        if !reset_scroll && self.rows == rows && self.section_layout == layout {
+            return;
+        }
+
+        if !reset_scroll {
+            let had_status = Self::is_status_row(self.rows.get(1));
+            let has_status = Self::is_status_row(rows.get(1));
+            match (had_status, has_status) {
+                (true, false) => {
+                    if prev_top.item_ix > 1 {
+                        prev_top.item_ix -= 1;
+                    } else if prev_top.item_ix == 1 {
+                        prev_top.offset_in_item = px(0.);
+                    }
                 }
-            }
-            if !detail.reviews.is_empty() {
-                let len = detail.reviews.len();
-                let status_w = if detail
-                    .reviews
-                    .iter()
-                    .any(|s| s.review.status == pb::ReviewStatus::ChangesRequested)
-                {
-                    PROJ_COL_REVIEW_STATUS_WIDE_W
-                } else {
-                    PROJ_COL_REVIEW_STATUS_COMPACT_W
-                };
-                rows.push(ProjectRow::SectionHeader {
-                    kind: ProjectSectionKind::Reviews,
-                    count: len,
-                });
-                for index in 0..len {
-                    rows.push(ProjectRow::Review {
-                        index,
-                        is_first: index == 0,
-                        is_last: index + 1 == len,
-                        status_w,
-                    });
+                (false, true) if prev_top.item_ix >= 1 => {
+                    prev_top.item_ix += 1;
                 }
-            }
-            if !detail.tutorials.is_empty() {
-                let len = detail.tutorials.len();
-                rows.push(ProjectRow::SectionHeader {
-                    kind: ProjectSectionKind::Tutorials,
-                    count: len,
-                });
-                for index in 0..len {
-                    rows.push(ProjectRow::Tutorial {
-                        index,
-                        is_first: index == 0,
-                        is_last: index + 1 == len,
-                    });
-                }
-            }
-            if !detail.resources.is_empty() {
-                let len = detail.resources.len();
-                rows.push(ProjectRow::SectionHeader {
-                    kind: ProjectSectionKind::Resources,
-                    count: len,
-                });
-                for index in 0..len {
-                    rows.push(ProjectRow::Resource {
-                        index,
-                        is_first: index == 0,
-                        is_last: index + 1 == len,
-                    });
-                }
-            }
-            if !detail.jobs.is_empty() {
-                let len = detail.jobs.len();
-                rows.push(ProjectRow::SectionHeader {
-                    kind: ProjectSectionKind::Jobs,
-                    count: len,
-                });
-                for index in 0..len {
-                    rows.push(ProjectRow::Job {
-                        index,
-                        is_first: index == 0,
-                        is_last: index + 1 == len,
-                    });
-                }
+                _ => {}
             }
         }
 
         self.rows = rows;
-        self.list_state.reset(self.rows.len());
-        self.list_state = self
-            .list_state
-            .clone()
-            .with_uniform_item_height(px(PROJECT_ROW_HEIGHT_HINT));
-        self.hinted_width = None;
+        self.section_layout = layout;
+        self.list_state
+            .reset_with_uniform_height(self.rows.len(), px(PROJECT_ROW_HEIGHT_HINT));
         if !reset_scroll && !self.rows.is_empty() {
             let target = if prev_top.item_ix < self.rows.len() {
                 prev_top
@@ -501,11 +476,15 @@ impl ProjectDetailView {
         self.load_generation = self.load_generation.wrapping_add(1);
         let load_gen = self.load_generation;
         let conn_gen = self.connection_generation;
-        if show_spinner && self.detail.is_none() {
+        let prev_had_error = self.error.is_some();
+        let started_loading = show_spinner && self.detail.is_none() && !self.loading;
+        if started_loading {
             self.loading = true;
         }
         self.error = None;
-        self.rebuild_rows(show_spinner && self.detail.is_none());
+        if prev_had_error || started_loading {
+            self.rebuild_rows(started_loading);
+        }
 
         let project = self.project.clone();
         let call = cx.read_global::<GrpcClient, _>(|client, _| client.get_project_detail(project));
@@ -550,18 +529,12 @@ impl ProjectDetailView {
             return;
         }
         let canonical = self.active_project_slug().to_string();
-        let next_sig = project_signature(&ws.read(cx).state, &canonical);
+        let state = &ws.read(cx).state;
+        let next_sig = project_signature(state, &canonical, &self.project);
         if next_sig == self.last_signature {
             return;
         }
-        let summary = ws
-            .read(cx)
-            .state
-            .project_summary(&canonical)
-            .or_else(|| ws.read(cx).state.project_summary(&self.project))
-            .cloned();
         self.last_signature = next_sig;
-        self.project_summary = summary;
         let conn_gen = self.connection_generation;
         self.debounce_task = Some(cx.spawn(async move |view, cx| {
             cx.background_executor()
@@ -686,12 +659,6 @@ impl gpui::Render for ProjectDetailView {
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let display_name = self.active_project_slug();
-        let fallback_summary = WorkspaceProjectItem {
-            project: display_name.to_string(),
-            ..Default::default()
-        };
-        let summary = self.project_summary.as_ref().unwrap_or(&fallback_summary);
-
         let subtitle = match &self.detail {
             Some(detail) => format!(
                 "{} documents, {} notes, {} reviews, {} tutorials, {} resources",
@@ -701,20 +668,28 @@ impl gpui::Render for ProjectDetailView {
                 detail.tutorials.len(),
                 detail.resources.len(),
             ),
-            None => format!(
-                "{} docs · {} notes · {} active rules · {} benchmarks",
-                summary.documents, summary.notes, summary.active_learnings, summary.benchmarks,
-            ),
+            None => {
+                let fallback = WorkspaceProjectItem::default();
+                let summary = self.last_signature.summary.as_ref().unwrap_or(&fallback);
+                format!(
+                    "{} docs · {} notes · {} active rules · {} benchmarks",
+                    summary.documents, summary.notes, summary.active_learnings, summary.benchmarks,
+                )
+            }
         };
 
         let header = self.render_header(display_name, subtitle, palette, cx);
         let view_for_rows = cx.entity();
         let view_for_hint = cx.entity();
+        let nav_entity = cx.entity();
+        let nav_handler: NavigateHandler = Rc::new(move |route, _window, cx| {
+            nav_entity.update(cx, |this, cx| this.navigate(route, cx));
+        });
         let total_rows = self.rows.len();
         let list_el = list(self.list_state.clone(), move |ix, _window, cx| {
             let content = view_for_rows
                 .read(cx)
-                .render_row(ix, now, palette, &view_for_rows);
+                .render_row(ix, now, palette, &view_for_rows, &nav_handler);
             div()
                 .w_full()
                 .min_w_0()
@@ -771,66 +746,135 @@ impl ProjectDetailView {
         now: i64,
         palette: ThemePalette,
         entity: &Entity<Self>,
+        nav_handler: &NavigateHandler,
     ) -> AnyElement {
         let Some(row) = self.rows.get(ix) else {
             return div().into_any_element();
         };
-        let nav_entity = entity.clone();
-        let nav_handler: NavigateHandler = Rc::new(move |route, _window, cx| {
-            nav_entity.update(cx, |this, cx| this.navigate(route, cx));
-        });
 
-        match *row {
+        if let ProjectRow::Card { kind, index } = *row {
+            let is_first = index == 0;
+            let is_last = !matches!(
+                self.rows.get(ix + 1),
+                Some(ProjectRow::Card { kind: next, .. }) if *next == kind
+            );
+            let Some(detail) = &self.detail else {
+                return div().into_any_element();
+            };
+            let content = match kind {
+                ProjectCardKind::Document => {
+                    let Some(doc) = detail.documents.get(index) else {
+                        return div().into_any_element();
+                    };
+                    render_document_row(
+                        index,
+                        doc,
+                        self.section_layout.doc_show_type,
+                        now,
+                        palette,
+                        Rc::clone(nav_handler),
+                    )
+                }
+                ProjectCardKind::Note => {
+                    let Some(note) = detail.notes.get(index) else {
+                        return div().into_any_element();
+                    };
+                    render_note_row(
+                        index,
+                        note,
+                        self.section_layout.note_show_type,
+                        now,
+                        palette,
+                        Rc::clone(nav_handler),
+                    )
+                }
+                ProjectCardKind::Benchmark => {
+                    let Some(bench) = detail.benchmarks.get(index) else {
+                        return div().into_any_element();
+                    };
+                    render_benchmark_row(index, bench, now, palette, Rc::clone(nav_handler))
+                }
+                ProjectCardKind::GitHubItem => {
+                    let Some(item) = detail.github_items.get(index) else {
+                        return div().into_any_element();
+                    };
+                    render_github_item_row(
+                        index,
+                        item,
+                        self.section_layout.gh_show_kind,
+                        self.section_layout.gh_show_state,
+                        now,
+                        palette,
+                    )
+                }
+                ProjectCardKind::Review => {
+                    let Some(summary) = detail.reviews.get(index) else {
+                        return div().into_any_element();
+                    };
+                    let status_w = if self.section_layout.review_status_wide {
+                        PROJ_COL_REVIEW_STATUS_WIDE_W
+                    } else {
+                        PROJ_COL_REVIEW_STATUS_COMPACT_W
+                    };
+                    render_review_row(
+                        index,
+                        summary,
+                        status_w,
+                        now,
+                        palette,
+                        Rc::clone(nav_handler),
+                    )
+                }
+                ProjectCardKind::Tutorial => {
+                    let Some(item) = detail.tutorials.get(index) else {
+                        return div().into_any_element();
+                    };
+                    render_tutorial_row(index, item, now, palette, Rc::clone(nav_handler))
+                }
+                ProjectCardKind::Resource => {
+                    let Some(res) = detail.resources.get(index) else {
+                        return div().into_any_element();
+                    };
+                    render_resource_row(index, res, palette)
+                }
+                ProjectCardKind::Job => {
+                    let Some(job) = detail.jobs.get(index) else {
+                        return div().into_any_element();
+                    };
+                    render_job_row(index, job, now, palette, Rc::clone(nav_handler))
+                }
+            };
+            return wrap_card_row(content, is_first, is_last, palette);
+        }
+
+        let is_section_header = matches!(row, ProjectRow::SectionHeader { .. });
+        let body = match *row {
             ProjectRow::Kpis => {
-                let display_name = self.active_project_slug();
-                let fallback_summary = WorkspaceProjectItem {
-                    project: display_name.to_string(),
-                    ..Default::default()
-                };
-                let summary = self.project_summary.as_ref().unwrap_or(&fallback_summary);
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(Metrics::PAGE_EDGE))
-                    .pb(px(Metrics::SECTION_GAP))
-                    .child(render_kpis(summary, entity, palette))
-                    .into_any_element()
+                let fallback = WorkspaceProjectItem::default();
+                let summary = self.last_signature.summary.as_ref().unwrap_or(&fallback);
+                render_kpis(summary, entity, palette)
             }
             ProjectRow::ErrorBanner => {
                 let err = self.error.clone().unwrap_or_default();
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(Metrics::PAGE_EDGE))
-                    .pb(px(Metrics::SECTION_GAP))
-                    .child(error_panel("project-detail-error", err, palette, None))
-                    .into_any_element()
+                error_panel("project-detail-error", err, palette, None)
             }
-            ProjectRow::DisconnectedState => div()
-                .w_full()
-                .min_w_0()
-                .px(px(Metrics::PAGE_EDGE))
-                .pb(px(Metrics::SECTION_GAP))
-                .child(surface_card(palette).child(empty_state(
+            ProjectRow::DisconnectedState => surface_card(palette)
+                .child(empty_state(
                     IconName::Unplug,
                     "Connection required",
                     "Configure endpoint URL and Bearer token in Settings to inspect project records.",
                     None,
                     palette,
-                )))
+                ))
                 .into_any_element(),
-            ProjectRow::LoadingState => div()
-                .w_full()
-                .min_w_0()
-                .px(px(Metrics::PAGE_EDGE))
-                .pb(px(Metrics::SECTION_GAP))
-                .child(surface_card(palette).child(empty_state(
+            ProjectRow::LoadingState => surface_card(palette)
+                .child(empty_state(
                     IconName::FolderGit2,
                     "Loading project",
                     "Fetching project documents, notes, benchmarks, and activity...",
                     None,
                     palette,
-                )))
+                ))
                 .into_any_element(),
             ProjectRow::SectionHeader { kind, count } => {
                 let (title, trailing) = match kind {
@@ -868,167 +912,39 @@ impl ProjectDetailView {
                         (format!("Recent enrichment jobs ({count})"), Some(btn))
                     }
                 };
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(Metrics::PAGE_EDGE))
-                    .pb(px(Metrics::LABEL_GAP))
-                    .child(section_header(title, trailing, palette))
-                    .into_any_element()
+                section_header(title, trailing, palette).into_any_element()
             }
-            ProjectRow::EmptySection(message) => div()
-                .w_full()
-                .min_w_0()
-                .px(px(Metrics::PAGE_EDGE))
-                .pb(px(Metrics::SECTION_GAP))
+            ProjectRow::EmptySection(message) => surface_card(palette)
+                .px(px(14.))
+                .py(px(12.))
                 .child(
-                    surface_card(palette).px(px(14.)).py(px(12.)).child(
-                        div()
-                            .text_size(px(Metrics::TYPE_DESC))
-                            .text_color(palette.fg_muted)
-                            .child(message),
-                    ),
+                    div()
+                        .text_size(px(Metrics::TYPE_DESC))
+                        .text_color(palette.fg_muted)
+                        .child(message),
                 )
                 .into_any_element(),
             ProjectRow::ReposCard => {
                 let Some(detail) = &self.detail else {
                     return div().into_any_element();
                 };
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(Metrics::PAGE_EDGE))
-                    .pb(px(Metrics::SECTION_GAP))
-                    .child(render_repos_card(&detail.github_repos, palette))
-                    .into_any_element()
+                render_repos_card(&detail.github_repos, palette)
             }
-            ProjectRow::Document {
-                index,
-                is_first,
-                is_last,
-                show_type,
-            } => {
-                let Some(doc) = self.detail.as_ref().and_then(|d| d.documents.get(index)) else {
-                    return div().into_any_element();
-                };
-                wrap_card_row(
-                    render_document_row(index, doc, show_type, now, palette, nav_handler),
-                    is_first,
-                    is_last,
-                    palette,
-                )
-            }
-            ProjectRow::Note {
-                index,
-                is_first,
-                is_last,
-                show_type,
-            } => {
-                let Some(note) = self.detail.as_ref().and_then(|d| d.notes.get(index)) else {
-                    return div().into_any_element();
-                };
-                wrap_card_row(
-                    render_note_row(index, note, show_type, now, palette, nav_handler),
-                    is_first,
-                    is_last,
-                    palette,
-                )
-            }
-            ProjectRow::Benchmark {
-                index,
-                is_first,
-                is_last,
-            } => {
-                let Some(bench) = self.detail.as_ref().and_then(|d| d.benchmarks.get(index)) else {
-                    return div().into_any_element();
-                };
-                wrap_card_row(
-                    render_benchmark_row(index, bench, now, palette, nav_handler),
-                    is_first,
-                    is_last,
-                    palette,
-                )
-            }
-            ProjectRow::GitHubItem {
-                index,
-                is_first,
-                is_last,
-                show_kind,
-                show_state,
-            } => {
-                let Some(item) = self.detail.as_ref().and_then(|d| d.github_items.get(index))
-                else {
-                    return div().into_any_element();
-                };
-                wrap_card_row(
-                    render_github_item_row(index, item, show_kind, show_state, now, palette),
-                    is_first,
-                    is_last,
-                    palette,
-                )
-            }
-            ProjectRow::Review {
-                index,
-                is_first,
-                is_last,
-                status_w,
-            } => {
-                let Some(summary) = self.detail.as_ref().and_then(|d| d.reviews.get(index)) else {
-                    return div().into_any_element();
-                };
-                wrap_card_row(
-                    render_review_row(index, summary, status_w, now, palette, nav_handler),
-                    is_first,
-                    is_last,
-                    palette,
-                )
-            }
-            ProjectRow::Tutorial {
-                index,
-                is_first,
-                is_last,
-            } => {
-                let Some(item) = self.detail.as_ref().and_then(|d| d.tutorials.get(index)) else {
-                    return div().into_any_element();
-                };
-                wrap_card_row(
-                    render_tutorial_row(index, item, now, palette, nav_handler),
-                    is_first,
-                    is_last,
-                    palette,
-                )
-            }
-            ProjectRow::Resource {
-                index,
-                is_first,
-                is_last,
-            } => {
-                let Some(res) = self.detail.as_ref().and_then(|d| d.resources.get(index)) else {
-                    return div().into_any_element();
-                };
-                wrap_card_row(
-                    render_resource_row(index, res, palette),
-                    is_first,
-                    is_last,
-                    palette,
-                )
-            }
-            ProjectRow::Job {
-                index,
-                is_first,
-                is_last,
-            } => {
-                let Some(job) = self.detail.as_ref().and_then(|d| d.jobs.get(index)) else {
-                    return div().into_any_element();
-                };
-                wrap_card_row(
-                    render_job_row(index, job, now, palette, nav_handler),
-                    is_first,
-                    is_last,
-                    palette,
-                )
-            }
-        }
+            ProjectRow::Card { .. } => unreachable!("handled above"),
+        };
+
+        let bottom_gap = if is_section_header {
+            px(Metrics::LABEL_GAP)
+        } else {
+            px(Metrics::SECTION_GAP)
+        };
+        div()
+            .w_full()
+            .min_w_0()
+            .px(px(Metrics::PAGE_EDGE))
+            .pb(bottom_gap)
+            .child(body)
+            .into_any_element()
     }
 }
 

@@ -3815,21 +3815,51 @@ fn project_detail_virtualizes_large_lists_with_visible_scrollbar(cx: &mut TestAp
         "bottom note row must be virtualized away before scrolling"
     );
 
-    let max_h = visual_cx.read_entity(&h.shell, |this, cx| {
-        this.project_detail
-            .as_ref()
-            .expect("project_detail")
-            .read(cx)
-            .list_state
-            .max_offset_for_scrollbar()
-            .y
+    let (max_h, rows_len) = visual_cx.read_entity(&h.shell, |this, cx| {
+        let v = this.project_detail.as_ref().expect("project_detail").read(cx);
+        (v.list_state.max_offset_for_scrollbar().y, v.rows.len())
     });
     assert!(
         max_h > px(0.),
         "project-detail list must overflow vertically (got {max_h:?})"
     );
+    assert_eq!(rows_len, 1 + 1 + 100 + 1 + 100);
 
-    // Scroll to the final row (1 KPI + 1 docs header + 100 docs + 1 notes header + 100 notes = 203 rows).
+    // Wheel-scroll over the virtualized list viewport and verify scroll_top advances.
+    let vp_bounds = visual_cx
+        .debug_bounds("project-detail-scroll")
+        .expect("project-detail-scroll bounds");
+    let top_before_wheel = visual_cx.read_entity(&h.shell, |this, cx| {
+        this.project_detail
+            .as_ref()
+            .expect("project_detail")
+            .read(cx)
+            .list_state
+            .logical_scroll_top()
+    });
+    visual_cx.simulate_event(gpui::ScrollEvent {
+        position: vp_bounds.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-320.))),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    draw_frames(visual_cx, 2);
+    let top_after_wheel = visual_cx.read_entity(&h.shell, |this, cx| {
+        this.project_detail
+            .as_ref()
+            .expect("project_detail")
+            .read(cx)
+            .list_state
+            .logical_scroll_top()
+    });
+    assert!(
+        top_after_wheel.item_ix > top_before_wheel.item_ix
+            || (top_after_wheel.item_ix == top_before_wheel.item_ix
+                && top_after_wheel.offset_in_item > top_before_wheel.offset_in_item),
+        "wheel scroll over project-detail-scroll must advance scroll_top (before={top_before_wheel:?}, after={top_after_wheel:?})"
+    );
+
+    // Reset to top, then drag the always-visible vertical scrollbar thumb via pointer input.
     visual_cx.update(|window, cx| {
         let pd = h
             .shell
@@ -3839,7 +3869,56 @@ fn project_detail_virtualizes_large_lists_with_visible_scrollbar(cx: &mut TestAp
             .expect("project_detail");
         pd.update(cx, |v, cx| {
             v.list_state.scroll_to(gpui::ListOffset {
-                item_ix: 202,
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.refresh();
+    });
+    draw_frames(visual_cx, 2);
+    let sb_start = gpui::point(vp_bounds.right() - px(6.), vp_bounds.top() + px(24.));
+    let sb_end = gpui::point(vp_bounds.right() - px(6.), vp_bounds.top() + px(220.));
+    visual_cx.simulate_mouse_move(sb_start, None, Modifiers::none());
+    draw_frames(visual_cx, 2);
+    let top_before_drag = visual_cx.read_entity(&h.shell, |this, cx| {
+        this.project_detail
+            .as_ref()
+            .expect("project_detail")
+            .read(cx)
+            .list_state
+            .logical_scroll_top()
+    });
+    visual_cx.simulate_mouse_down(sb_start, gpui::MouseButton::Left, Modifiers::none());
+    visual_cx.simulate_mouse_move(sb_end, Some(gpui::MouseButton::Left), Modifiers::none());
+    visual_cx.simulate_mouse_up(sb_end, gpui::MouseButton::Left, Modifiers::none());
+    draw_frames(visual_cx, 2);
+    let top_after_drag = visual_cx.read_entity(&h.shell, |this, cx| {
+        this.project_detail
+            .as_ref()
+            .expect("project_detail")
+            .read(cx)
+            .list_state
+            .logical_scroll_top()
+    });
+    assert!(
+        top_after_drag.item_ix > top_before_drag.item_ix
+            || (top_after_drag.item_ix == top_before_drag.item_ix
+                && top_after_drag.offset_in_item > top_before_drag.offset_in_item),
+        "dragging project-detail scrollbar thumb must advance scroll_top (before={top_before_drag:?}, after={top_after_drag:?})"
+    );
+
+    // Scroll to the dynamically computed final row.
+    visual_cx.update(|window, cx| {
+        let pd = h
+            .shell
+            .read(cx)
+            .project_detail
+            .clone()
+            .expect("project_detail");
+        pd.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: rows_len - 1,
                 offset_in_item: px(0.),
             });
             cx.notify();
@@ -3852,4 +3931,327 @@ fn project_detail_virtualizes_large_lists_with_visible_scrollbar(cx: &mut TestAp
         visual_cx.debug_bounds("proj-note-99").is_some(),
         "scrolling to the bottom must render proj-note-99"
     );
+}
+
+#[gpui::test]
+fn project_detail_renders_all_row_types_and_empty_sections(cx: &mut TestAppContext) {
+    use super::project_detail::{ProjectCardKind, ProjectRow, ProjectSectionKind};
+
+    let (h, visual_cx) = open_kb_shell(cx);
+    navigate_shell(
+        &h.shell,
+        visual_cx,
+        AppRoute::Project {
+            name: "alpha".to_string(),
+        },
+    );
+    pump_until(visual_cx, "alpha project detail loaded", || {
+        visual_cx.read_entity(&h.shell, |this, cx| {
+            this.project_detail
+                .as_ref()
+                .is_some_and(|v| v.read(cx).detail.is_some())
+        })
+    });
+    draw_frames(visual_cx, 2);
+
+    let (jobs_hdr_ix, rows) = visual_cx.read_entity(&h.shell, |this, cx| {
+        let v = this.project_detail.as_ref().expect("project_detail").read(cx);
+        let jobs_ix = v.rows.iter().position(|r| {
+            matches!(
+                r,
+                ProjectRow::SectionHeader {
+                    kind: ProjectSectionKind::Jobs,
+                    ..
+                }
+            )
+        });
+        (jobs_ix.expect("jobs section header"), v.rows.clone())
+    });
+    assert!(rows.contains(&ProjectRow::Kpis));
+    assert!(rows.contains(&ProjectRow::ReposCard));
+    for kind in [
+        ProjectCardKind::Document,
+        ProjectCardKind::Note,
+        ProjectCardKind::Benchmark,
+        ProjectCardKind::GitHubItem,
+        ProjectCardKind::Review,
+        ProjectCardKind::Tutorial,
+        ProjectCardKind::Resource,
+        ProjectCardKind::Job,
+    ] {
+        assert!(rows.iter().any(|r| matches!(r, ProjectRow::Card { kind: k, .. } if *k == kind)));
+    }
+
+    visual_cx.update(|window, cx| {
+        let pd = h
+            .shell
+            .read(cx)
+            .project_detail
+            .clone()
+            .expect("project_detail");
+        pd.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: jobs_hdr_ix,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.refresh();
+    });
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.debug_bounds("proj-open-jobs").is_some(),
+        "proj-open-jobs button must render when scrolled to jobs section"
+    );
+
+    h.server
+        .state
+        .lock()
+        .expect("lock state")
+        .project_details
+        .insert(
+            "emptyproj".to_string(),
+            pb::GetProjectDetailResponse {
+                project: "emptyproj".to_string(),
+                ..Default::default()
+            },
+        );
+    navigate_shell(
+        &h.shell,
+        visual_cx,
+        AppRoute::Project {
+            name: "emptyproj".to_string(),
+        },
+    );
+    pump_until(visual_cx, "emptyproj loaded", || {
+        visual_cx.read_entity(&h.shell, |this, cx| {
+            this.project_detail.as_ref().is_some_and(|v| {
+                v.read(cx)
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.project == "emptyproj")
+            })
+        })
+    });
+    draw_frames(visual_cx, 2);
+    let empty_count = visual_cx.read_entity(&h.shell, |this, cx| {
+        this.project_detail
+            .as_ref()
+            .expect("project_detail")
+            .read(cx)
+            .rows
+            .iter()
+            .filter(|r| matches!(r, ProjectRow::EmptySection(_)))
+            .count()
+    });
+    assert_eq!(empty_count, 2, "empty project must render docs and notes empty sections");
+}
+
+#[gpui::test]
+fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut TestAppContext) {
+    use super::project_detail::ProjectRow;
+
+    let (h, visual_cx) = open_kb_shell(cx);
+    let now_ts = ts(1_797_640_000);
+    let docs_40: Vec<pb::Document> = (0..40)
+        .map(|i| pb::Document {
+            id: format!("dyn-doc-{i}"),
+            project: "dyn-canonical".to_string(),
+            name: format!("doc-{i}"),
+            doc_type: "spec".to_string(),
+            title: format!("Dynamic doc {i}"),
+            summary: format!("Summary {i}"),
+            tags: Vec::new(),
+            current_revision: 1,
+            revision: 1,
+            content_md: String::new(),
+            source_agent: "planner".to_string(),
+            created_at: Some(now_ts),
+            updated_at: Some(now_ts),
+        })
+        .collect();
+    h.server
+        .state
+        .lock()
+        .expect("lock state")
+        .project_details
+        .insert(
+            "dyn-route".to_string(),
+            pb::GetProjectDetailResponse {
+                project: "dyn-canonical".to_string(),
+                documents: docs_40.clone(),
+                ..Default::default()
+            },
+        );
+
+    navigate_shell(
+        &h.shell,
+        visual_cx,
+        AppRoute::Project {
+            name: "dyn-route".to_string(),
+        },
+    );
+    pump_until(visual_cx, "dyn-route loaded", || {
+        visual_cx.read_entity(&h.shell, |this, cx| {
+            this.project_detail
+                .as_ref()
+                .is_some_and(|v| v.read(cx).detail.is_some())
+        })
+    });
+    draw_frames(visual_cx, 2);
+
+    // Resize updates hinted_width once and subsequent keep_row_height_hint returns false.
+    let pd = visual_cx
+        .read_entity(&h.shell, |this, _| this.project_detail.clone())
+        .expect("project_detail");
+    visual_cx.simulate_resize(gpui::size(px(900.), px(700.)));
+    draw_frames(visual_cx, 3);
+    let (hinted_w, repeated_rehint) = visual_cx.update_entity(&pd, |v, _| {
+        let w = v.hinted_width;
+        let repeat = v.keep_row_height_hint();
+        (w, repeat)
+    });
+    assert!(hinted_w.is_some_and(|w| w > px(0.)));
+    assert!(!repeated_rehint, "repeat keep_row_height_hint must return false");
+
+    // Push a workspace delta keyed by route slug (different from canonical detail.project).
+    h.server
+        .push_workspace_delta(pb::workspace_delta::Change::ProjectsUpdated(
+            pb::WorkspaceProjectsUpdated {
+                projects: vec![pb::WorkspaceProjectSummary {
+                    project: "dyn-route".to_string(),
+                    documents: 7,
+                    notes: 3,
+                    active_learnings: 2,
+                    candidate_learnings: 0,
+                    open_reviews: 1,
+                    active_tutorials: 0,
+                    active_jobs: 0,
+                    failed_jobs: 0,
+                    benchmarks: 4,
+                    last_updated_at: Some(now_ts),
+                }],
+            },
+        ));
+    pump_until(visual_cx, "fallback route slug KPI updated", || {
+        visual_cx.read_entity(&pd, |v, _| {
+            v.last_signature
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.documents == 7 && s.notes == 3)
+        })
+    });
+
+    // Disconnect clears cached summary and displays DisconnectedState.
+    visual_cx.update_entity(&pd, |v, cx| v.disconnect_for_connection(cx));
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&pd, |v, _| {
+        assert!(
+            v.last_signature.summary.is_none(),
+            "disconnect must clear cached project summary"
+        );
+        assert!(
+            v.rows.contains(&ProjectRow::DisconnectedState),
+            "disconnect must insert DisconnectedState row"
+        );
+    });
+
+    // Reconnect with cached detail and no error clears DisconnectedState and restores summary.
+    visual_cx.update_entity(&pd, |v, cx| v.reload_if_needed_on_recovery(cx));
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&pd, |v, _| {
+        assert!(
+            !v.rows.contains(&ProjectRow::DisconnectedState),
+            "reconnect recovery must remove DisconnectedState when detail is cached"
+        );
+        assert_eq!(
+            v.last_signature.summary.as_ref().map(|s| s.documents),
+            Some(7),
+            "reconnect recovery must restore cached summary"
+        );
+    });
+
+    // Scroll to bottom, shrink payload to 2 docs, reload via workspace delta, and verify clamping.
+    let initial_len = visual_cx.read_entity(&pd, |v, _| v.rows.len());
+    visual_cx.update(|window, cx| {
+        pd.update(cx, |v, cx| {
+            v.list_state.scroll_to(gpui::ListOffset {
+                item_ix: initial_len - 1,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.refresh();
+    });
+    draw_frames(visual_cx, 2);
+    h.server
+        .state
+        .lock()
+        .expect("lock state")
+        .project_details
+        .insert(
+            "dyn-route".to_string(),
+            pb::GetProjectDetailResponse {
+                project: "dyn-canonical".to_string(),
+                documents: docs_40.into_iter().take(2).collect(),
+                ..Default::default()
+            },
+        );
+    h.server
+        .push_workspace_delta(pb::workspace_delta::Change::ProjectsUpdated(
+            pb::WorkspaceProjectsUpdated {
+                projects: vec![pb::WorkspaceProjectSummary {
+                    project: "dyn-route".to_string(),
+                    documents: 2,
+                    notes: 0,
+                    active_learnings: 2,
+                    candidate_learnings: 0,
+                    open_reviews: 1,
+                    active_tutorials: 0,
+                    active_jobs: 0,
+                    failed_jobs: 0,
+                    benchmarks: 4,
+                    last_updated_at: Some(now_ts),
+                }],
+            },
+        ));
+    pump_until(visual_cx, "shrink delta updated summary", || {
+        visual_cx.read_entity(&pd, |v, _| {
+            v.last_signature
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.documents == 2)
+        })
+    });
+    visual_cx
+        .executor()
+        .advance_clock(Duration::from_millis(250));
+    pump_until(visual_cx, "shrunk project detail reloaded", || {
+        visual_cx.read_entity(&pd, |v, _| {
+            v.detail
+                .as_ref()
+                .is_some_and(|d| d.documents.len() == 2)
+        })
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&pd, |v, _| {
+        assert!(
+            v.list_state.logical_scroll_top().item_ix < v.rows.len(),
+            "scroll position must clamp inside shrunk rows"
+        );
+        assert_eq!(
+            v.hinted_width, hinted_w,
+            "rebuild_rows during reload must preserve hinted_width"
+        );
+    });
+
+    // Connection reset returns scroll to top.
+    visual_cx.update_entity(&pd, |v, cx| v.reset_for_connection(true, cx));
+    pump_until(visual_cx, "reset reload complete", || {
+        visual_cx.read_entity(&pd, |v, _| v.detail.is_some() && !v.loading)
+    });
+    draw_frames(visual_cx, 2);
+    visual_cx.read_entity(&pd, |v, _| {
+        assert_eq!(v.list_state.logical_scroll_top().item_ix, 0);
+    });
 }
