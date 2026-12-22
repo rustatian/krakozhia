@@ -296,9 +296,7 @@ impl ProjectDetailView {
         matches!(
             row,
             Some(
-                ProjectRow::ErrorBanner
-                    | ProjectRow::DisconnectedState
-                    | ProjectRow::LoadingState
+                ProjectRow::ErrorBanner | ProjectRow::DisconnectedState | ProjectRow::LoadingState
             )
         )
     }
@@ -687,9 +685,10 @@ impl gpui::Render for ProjectDetailView {
         });
         let total_rows = self.rows.len();
         let list_el = list(self.list_state.clone(), move |ix, _window, cx| {
-            let content = view_for_rows
-                .read(cx)
-                .render_row(ix, now, palette, &view_for_rows, &nav_handler);
+            let content =
+                view_for_rows
+                    .read(cx)
+                    .render_row(ix, now, palette, &view_for_rows, &nav_handler);
             div()
                 .w_full()
                 .min_w_0()

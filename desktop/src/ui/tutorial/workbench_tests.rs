@@ -5129,8 +5129,8 @@ fn tutorial_guided_diff_scroll_isolation_and_fold_shrink(cx: &mut TestAppContext
     );
     draw_frames(visual_cx, 3);
 
-    let (reexpanded_collapsed, reexpanded_viewport_h) =
-        visual_cx.read_entity(&guided_diff_state, |s, _| {
+    let (reexpanded_collapsed, reexpanded_viewport_h) = visual_cx
+        .read_entity(&guided_diff_state, |s, _| {
             (s.is_file_collapsed_at(0), s.viewport_bounds().size.height)
         });
     assert!(

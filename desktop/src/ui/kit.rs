@@ -2352,11 +2352,10 @@ impl Styled for HorizontalScrollViewport {
 
 impl RenderOnce for HorizontalScrollViewport {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state(
-            ElementId::NamedInteger(self.id.clone(), 3),
-            cx,
-            |_, _| ScrollHandle::new(),
-        );
+        let state =
+            window.use_keyed_state(ElementId::NamedInteger(self.id.clone(), 3), cx, |_, _| {
+                ScrollHandle::new()
+            });
         let handle = state.read(cx).clone();
         let hbar_id = ElementId::NamedInteger(self.id.clone(), 4);
         let mut content_box = div()

@@ -3816,7 +3816,11 @@ fn project_detail_virtualizes_large_lists_with_visible_scrollbar(cx: &mut TestAp
     );
 
     let (max_h, rows_len) = visual_cx.read_entity(&h.shell, |this, cx| {
-        let v = this.project_detail.as_ref().expect("project_detail").read(cx);
+        let v = this
+            .project_detail
+            .as_ref()
+            .expect("project_detail")
+            .read(cx);
         (v.list_state.max_offset_for_scrollbar().y, v.rows.len())
     });
     assert!(
@@ -3955,7 +3959,11 @@ fn project_detail_renders_all_row_types_and_empty_sections(cx: &mut TestAppConte
     draw_frames(visual_cx, 2);
 
     let (jobs_hdr_ix, rows) = visual_cx.read_entity(&h.shell, |this, cx| {
-        let v = this.project_detail.as_ref().expect("project_detail").read(cx);
+        let v = this
+            .project_detail
+            .as_ref()
+            .expect("project_detail")
+            .read(cx);
         let jobs_ix = v.rows.iter().position(|r| {
             matches!(
                 r,
@@ -3979,7 +3987,10 @@ fn project_detail_renders_all_row_types_and_empty_sections(cx: &mut TestAppConte
         ProjectCardKind::Resource,
         ProjectCardKind::Job,
     ] {
-        assert!(rows.iter().any(|r| matches!(r, ProjectRow::Card { kind: k, .. } if *k == kind)));
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, ProjectRow::Card { kind: k, .. } if *k == kind))
+        );
     }
 
     visual_cx.update(|window, cx| {
@@ -4044,7 +4055,10 @@ fn project_detail_renders_all_row_types_and_empty_sections(cx: &mut TestAppConte
             .filter(|r| matches!(r, ProjectRow::EmptySection(_)))
             .count()
     });
-    assert_eq!(empty_count, 2, "empty project must render docs and notes empty sections");
+    assert_eq!(
+        empty_count, 2,
+        "empty project must render docs and notes empty sections"
+    );
 }
 
 #[gpui::test]
@@ -4112,7 +4126,10 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
         (w, repeat)
     });
     assert!(hinted_w.is_some_and(|w| w > px(0.)));
-    assert!(!repeated_rehint, "repeat keep_row_height_hint must return false");
+    assert!(
+        !repeated_rehint,
+        "repeat keep_row_height_hint must return false"
+    );
 
     // Push a workspace delta keyed by route slug (different from canonical detail.project).
     h.server
@@ -4228,9 +4245,7 @@ fn project_detail_state_transitions_shrink_resize_delta_and_recovery(cx: &mut Te
         .advance_clock(Duration::from_millis(250));
     pump_until(visual_cx, "shrunk project detail reloaded", || {
         visual_cx.read_entity(&pd, |v, _| {
-            v.detail
-                .as_ref()
-                .is_some_and(|d| d.documents.len() == 2)
+            v.detail.as_ref().is_some_and(|d| d.documents.len() == 2)
         })
     });
     draw_frames(visual_cx, 2);

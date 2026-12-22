@@ -626,7 +626,11 @@ mod tests {
         }
 
         impl Render for RailHarness {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 let palette = ThemePalette::for_mode(gpui_component::ThemeMode::Dark);
                 let active_route = AppRoute::Home;
                 render_rail(
