@@ -673,12 +673,14 @@ impl GitHubService for MockGitHubService {
             .filter(|it| query.is_empty() || it.title.to_ascii_lowercase().contains(&query))
             .cloned()
             .collect();
-        if req.limit > 0 {
+        let mut next_cursor = String::new();
+        if req.limit > 0 && items.len() > req.limit as usize {
             items.truncate(req.limit as usize);
+            next_cursor = "page-2".to_string();
         }
         Ok(Response::new(ListGitHubItemsResponse {
             items,
-            next_cursor: String::new(),
+            next_cursor,
         }))
     }
 

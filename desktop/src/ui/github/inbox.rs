@@ -272,6 +272,7 @@ pub struct GitHubView {
     pub(crate) query_input: Entity<InputState>,
     repos: Vec<GitHubRepoItem>,
     items: Vec<GitHubItemRecord>,
+    items_truncated: bool,
     visible_rows: Vec<GitHubRowSlot>,
     list_state: ListState,
     list_sync: VirtualizedListSync<GitHubListRow>,
@@ -337,6 +338,7 @@ impl GitHubView {
             query_input,
             repos: Vec::new(),
             items: Vec::new(),
+            items_truncated: false,
             visible_rows: Vec::new(),
             list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
             list_sync: VirtualizedListSync::new(px(ROW_HEIGHT_HINT_PX)),
@@ -415,6 +417,7 @@ impl GitHubView {
         self.stop_live_and_tasks();
         self.connected = connected;
         self.items.clear();
+        self.items_truncated = false;
         self.repos.clear();
         self.visible_rows.clear();
         self.loading = false;
@@ -460,10 +463,14 @@ impl GitHubView {
         }
         self.is_active = active;
         if !active {
+            let dropped_live = self.watch_subscription.is_some() || self.live_reload_task.is_some();
             self.watch_pump_task = None;
             self.watch_subscription = None;
             self.live_reload_task = None;
             self.pending_reload_repos = false;
+            if self.connected || dropped_live {
+                self.stale = true;
+            }
             return;
         }
         if self.connected {
@@ -516,8 +523,12 @@ impl GitHubView {
         }
         self.active_tab = tab;
         self.error = None;
+        self.query_debounce_task = None;
         self.pending_scroll_to_top = true;
+        self.items_truncated = false;
         if !self.connected {
+            self.loading = false;
+            self.items.clear();
             self.rebuild_visible_rows();
             self.sync_list_rows_with_scroll(true);
             cx.notify();
@@ -527,11 +538,16 @@ impl GitHubView {
             GitHubTab::Repositories => {
                 self.load_generation = self.load_generation.wrapping_add(1);
                 self.load_task = None;
+                self.loading = false;
+                self.items.clear();
                 self.rebuild_visible_rows();
                 self.sync_list_rows_with_scroll(true);
                 self.fetch_repos(cx);
             }
             GitHubTab::PullRequests | GitHubTab::Issues => {
+                self.items.clear();
+                self.rebuild_visible_rows();
+                self.sync_list_rows_with_scroll(true);
                 self.fetch_items(true, cx);
             }
         }
@@ -823,6 +839,7 @@ impl GitHubView {
                 let force_top = std::mem::take(&mut this.pending_scroll_to_top);
                 match outcome {
                     Ok(page) => {
+                        this.items_truncated = !page.next_cursor.is_empty();
                         this.items = page.items;
                         this.stale = false;
                         this.error = None;
@@ -833,6 +850,7 @@ impl GitHubView {
                         }
                     }
                     Err(err) => {
+                        this.items_truncated = false;
                         this.error = Some(err.to_string());
                         this.sync_list_rows_with_scroll(force_top);
                     }
@@ -1663,7 +1681,39 @@ impl Render for GitHubView {
                         ))
                     }),
             )
-            .when_some(selected_pills, |el, pills| el.child(pills));
+            .when_some(selected_pills, |el, pills| el.child(pills))
+            .when(
+                self.items_truncated && self.active_tab != GitHubTab::Repositories,
+                |el| {
+                    let hint_text = if self.visible_rows.len() == self.items.len() {
+                        format!(
+                            "Showing first {} matching items - narrow filters to see more.",
+                            self.items.len()
+                        )
+                    } else {
+                        format!(
+                            "Showing {} matches from the first {} items - narrow filters to see more.",
+                            self.visible_rows.len(),
+                            self.items.len()
+                        )
+                    };
+                    el.child(
+                        div()
+                            .id("github-truncated-hint")
+                            .debug_selector(|| "github-truncated-hint".to_string())
+                            .w_full()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(Metrics::RADIUS_SM))
+                            .bg(palette.warn_bg)
+                            .border_1()
+                            .border_color(palette.warn_border)
+                            .text_size(px(Metrics::TYPE_META))
+                            .text_color(palette.warn)
+                            .child(hint_text),
+                    )
+                },
+            );
 
         self.sync_list_rows();
         let list_view = cx.entity();
@@ -2030,6 +2080,101 @@ mod tests {
         assert!(
             visual_cx.debug_bounds("github-view-vbar").is_some(),
             "vertical scrollbar must remain present after resync_required"
+        );
+    }
+
+    #[gpui::test]
+    fn github_view_inactive_reload_tab_switch_and_truncation_hint(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let mut items: Vec<pb::GitHubItem> = (1..=201)
+            .map(|n| {
+                sample_pr(
+                    &format!("rustatian/krakozhia#pr:{n}"),
+                    n,
+                    "open",
+                    &format!("PR number {n}"),
+                    "success",
+                )
+            })
+            .collect();
+        items.push(sample_issue(
+            "rustatian/krakozhia#issue:300",
+            300,
+            "Open issue",
+        ));
+        let server = MockGrpcServer::start_with(MockServerConfig {
+            github_repos: vec![sample_repo()],
+            github_items: items,
+            ..Default::default()
+        });
+        let (view, visual_cx) = open_github_view(cx, &server.grpc_url);
+
+        pump_until(visual_cx, "initial truncated PR page loaded", || {
+            visual_cx.read_entity(&view, |this, _| this.items().len() == 200)
+        });
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&view, |this, _| {
+            assert!(this.items_truncated);
+            assert!(this.watch_subscription.is_some());
+        });
+        assert!(
+            visual_cx.debug_bounds("github-truncated-hint").is_some(),
+            "truncation hint banner must render when next_cursor is non-empty"
+        );
+
+        let before_inactive = server.recorded_github_item_requests().len();
+        visual_cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_active(false, window, cx);
+                assert!(this.watch_subscription.is_none());
+                assert!(this.stale);
+                this.set_active(true, window, cx);
+            });
+        });
+        pump_until(visual_cx, "returning to active view reloads items", || {
+            server.recorded_github_item_requests().len() > before_inactive
+                && visual_cx.read_entity(&view, |this, _| this.watch_subscription.is_some())
+        });
+
+        visual_cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.set_tab(GitHubTab::Issues, window, cx);
+                assert!(
+                    this.items().is_empty(),
+                    "switching PR -> Issues must clear stale PR rows immediately"
+                );
+                assert!(!this.items_truncated);
+            });
+        });
+        pump_until(visual_cx, "issues tab loaded", || {
+            visual_cx.read_entity(&view, |this, _| {
+                this.items().len() == 1 && this.items()[0].kind == "issue"
+            })
+        });
+
+        let before_repos = server.recorded_github_item_requests().len();
+        visual_cx.update(|window, cx| {
+            view.read(cx).query_input.focus_handle(cx).focus(window, cx);
+        });
+        visual_cx.simulate_input("debounce");
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                assert!(this.query_debounce_task.is_some());
+                this.set_tab(GitHubTab::Repositories, window, cx);
+                assert!(this.query_debounce_task.is_none());
+                assert!(!this.loading);
+                assert!(this.items().is_empty());
+            });
+        });
+        visual_cx
+            .executor()
+            .advance_clock(Duration::from_millis(180));
+        visual_cx.run_until_parked();
+        assert_eq!(
+            server.recorded_github_item_requests().len(),
+            before_repos,
+            "switching to Repositories must cancel pending item search debounce"
         );
     }
 }
