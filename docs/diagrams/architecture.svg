@@ -52,7 +52,7 @@
   <text x="42" y="169" class="mono code">search_knowledge  find_related  get_learnings</text>
   <text x="42" y="186" class="mono code">save_document(CAS)  save_learning/resource</text>
   <text x="42" y="203" class="mono code">save_review_notes  triage_review_findings</text>
-  <text x="42" y="220" class="mono code">list_github_repos  list/get_github_item</text>
+  <text x="42" y="220" class="mono code">list_github_repos/items, get_github_item</text>
 
   <!-- Card 1B: CLI, Hooks & Workers -->
   <rect x="28" y="246" width="314" height="210" rx="10" fill="#ffffff" stroke="#96c7b1" stroke-width="1.5"/>
@@ -137,7 +137,7 @@
   <text x="422" y="482" class="sans card-title" fill="#1c559c">GitHub App Reconciler &amp; Syncer</text>
   <text x="694" y="482" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">30m / 2h</text>
   <text x="422" y="510" class="sans body">Fail-closed allowlist (RS256 App JWT)</text>
-  <text x="422" y="527" class="sans muted">30m sweep: 14d backfill, 14d/30d pruning</text>
+  <text x="422" y="527" class="sans muted">30m sweep: detail backfill, 14d/30d prune</text>
   <text x="422" y="544" class="sans muted">Skips unauthorized installs before token mint</text>
   <text x="422" y="562" class="sans muted">PAT fallback syncer (2h, 90d lookback)</text>
 
@@ -164,10 +164,10 @@
   <text x="792" y="169" class="mono code">notes, github_repos, github_items, links</text>
   <text x="792" y="186" class="mono code">github_installations, github_comments</text>
   <text x="792" y="203" class="mono code">github_webhook_deliveries, github_check_runs</text>
-  <text x="792" y="220" class="mono code">benchmarks, learnings, resources, tutorials</text>
-  <text x="792" y="237" class="mono code">reviews, review_audits, review_findings</text>
-  <text x="792" y="254" class="mono code">review_skills, review_skill_files, jobs</text>
-  <text x="792" y="271" class="mono code">global_instructions, chat_sessions</text>
+  <text x="792" y="220" class="mono code">benchmarks, learnings, resources, reviews</text>
+  <text x="792" y="237" class="mono code">review_audits, review_findings, chat_sessions</text>
+  <text x="792" y="254" class="mono code">review_skills, review_skill_files, tutorials</text>
+  <text x="792" y="271" class="mono code">enrichment_jobs, global_instructions</text>
   <text x="792" y="292" class="sans muted">HNSW (&lt;=&gt;), cov tsvector, selective pg_trgm</text>
   <text x="792" y="308" class="sans muted">Row locks for CAS, triage, and delivery dedup</text>
 
@@ -196,7 +196,7 @@
   <path d="M 778 554 Q 778 544 788 544 L 1082 544 Q 1092 544 1092 554 L 1092 572 L 778 572 Z" fill="#edf0ec"/>
   <text x="792" y="562" class="sans card-title" fill="#141918">GitHub GraphQL &amp; REST API</text>
   <text x="792" y="591" class="sans muted">Read-only GitHub App (RS256 JWT + install token)</text>
-  <text x="792" y="608" class="sans muted">or owner PATs; 90d lookback, 14d detail backfill</text>
+  <text x="792" y="608" class="sans muted">or owner PATs; 90d lookback, detail backfill</text>
 
   <!-- Card 3E: Public Exposure Boundary -->
   <rect x="778" y="634" width="314" height="68" rx="10" fill="#ffffff" stroke="#b8c3bc" stroke-width="1.2" stroke-dasharray="4 3"/>
@@ -220,18 +220,17 @@
   <path d="M 708 178 L 776 178" fill="none" stroke="#1c559c" stroke-width="1.6" marker-end="url(#arr-blue)"/>
   <text x="744" y="171" text-anchor="middle" class="sans edge-lbl">SQL</text>
 
-  <path d="M 708 332 L 730 332 L 730 226 L 776 226" fill="none" stroke="#1c559c" stroke-width="1.4" marker-end="url(#arr-blue)"/>
-  <path d="M 708 492 L 736 492 L 736 264 L 776 264" fill="none" stroke="#1c559c" stroke-width="1.4" marker-end="url(#arr-blue)"/>
-  <path d="M 708 622 L 742 622 L 742 300 L 776 300" fill="none" stroke="#1c559c" stroke-width="1.4" marker-end="url(#arr-blue)"/>
+  <path d="M 708 332 L 726 332 L 726 226 L 776 226" fill="none" stroke="#1c559c" stroke-width="1.4" marker-end="url(#arr-blue)"/>
+  <path d="M 708 492 L 731 492 L 731 264 L 776 264" fill="none" stroke="#1c559c" stroke-width="1.4" marker-end="url(#arr-blue)"/>
+  <path d="M 708 622 L 736 622 L 736 300 L 776 300" fill="none" stroke="#1c559c" stroke-width="1.4" marker-end="url(#arr-blue)"/>
 
   <path d="M 708 248 L 762 248 L 762 378 L 776 378" fill="none" stroke="#5b3491" stroke-width="1.6" marker-end="url(#arr-purple)"/>
-  <text x="752" y="342" text-anchor="middle" class="sans edge-lbl">gRPC</text>
 
-  <path d="M 708 416 L 748 416 L 748 482 L 776 482" fill="none" stroke="#8f5a0d" stroke-width="1.6" marker-end="url(#arr-amber)"/>
-  <text x="732" y="408" text-anchor="middle" class="sans edge-lbl">HTTPS</text>
+  <path d="M 708 416 L 742 416 L 742 482 L 776 482" fill="none" stroke="#8f5a0d" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+  <text x="759" y="494" text-anchor="middle" class="sans edge-lbl">HTTPS</text>
 
-  <path d="M 708 218 L 754 218 L 754 462 L 776 462" fill="none" stroke="#8f5a0d" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-amber)"/>
+  <path d="M 708 218 L 752 218 L 752 462 L 776 462" fill="none" stroke="#8f5a0d" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-amber)"/>
 
-  <path d="M 708 564 L 750 564 L 750 588 L 776 588" fill="none" stroke="#4a5552" stroke-width="1.5" marker-end="url(#arr-slate)"/>
-  <text x="729" y="557" text-anchor="middle" class="sans edge-lbl">API</text>
+  <path d="M 708 564 L 742 564 L 742 588 L 776 588" fill="none" stroke="#4a5552" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+  <text x="759" y="581" text-anchor="middle" class="sans edge-lbl">API</text>
 </svg>
