@@ -29,6 +29,7 @@ const (
 	TopicJob       Topic = "job"
 	TopicProject   Topic = "project"
 	TopicHealth    Topic = "health"
+	TopicGitHub    Topic = "github"
 )
 
 // Activity describes one user-visible milestone in the recent workspace timeline.

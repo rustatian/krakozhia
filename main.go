@@ -137,7 +137,12 @@ func runServe() error {
 		}
 	}
 
-	ghSyncer, err := buildGitHubSyncer(st, bus)
+	var srv *server.Server
+	ghSyncer, err := buildGitHubSyncer(st, bus, func(result string) {
+		if srv != nil {
+			srv.IncGitHubReconcile(result)
+		}
+	})
 	if err != nil {
 		return err
 	}
@@ -165,8 +170,18 @@ func runServe() error {
 	if inf != nil {
 		srvCfg.Inference = inf
 	}
-	srv := server.New(srvCfg)
+	srv = server.New(srvCfg)
 	defer srv.Close()
+
+	var webhookSrv *http.Server
+	var hydration *githubsync.HydrationQueue
+	if webhookListen := strings.TrimSpace(os.Getenv("KRAKOZHIA_WEBHOOK_LISTEN")); webhookListen != "" {
+		webhookSrv, hydration, err = buildWebhookServer(webhookListen, st, ghSyncer, srv, bus)
+		if err != nil {
+			return err
+		}
+		srv.SetGitHubWebhookEnabled(true)
+	}
 
 	workers := 1
 	if raw := os.Getenv("KRAKOZHIA_ENRICH_WORKERS"); raw != "" {
@@ -213,6 +228,11 @@ func runServe() error {
 			ghSyncer.Run(ctx)
 		})
 	}
+	if hydration != nil {
+		wg.Go(func() {
+			hydration.Run(ctx)
+		})
+	}
 
 	httpSrv := &http.Server{
 		Addr:              listen,
@@ -221,13 +241,21 @@ func runServe() error {
 	}
 	httpSrv.RegisterOnShutdown(srv.CloseStreams)
 
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 4)
 	wg.Go(func() {
 		_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve http listening on %s\n", listen)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http serve: %w", err)
 		}
 	})
+	if webhookSrv != nil {
+		wg.Go(func() {
+			_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve webhook listening on %s\n", webhookSrv.Addr)
+			if err := webhookSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("webhook serve: %w", err)
+			}
+		})
+	}
 	grpcPair.serve(&wg, errCh, os.Stderr)
 
 	shutdownAll := func() error {
@@ -236,17 +264,22 @@ func runServe() error {
 		defer cancel()
 		srv.CloseStreams()
 		var shutWG sync.WaitGroup
-		var httpErr error
+		var httpErr, webhookErr error
 		shutWG.Go(func() {
 			httpErr = httpSrv.Shutdown(shutCtx)
 		})
+		if webhookSrv != nil {
+			shutWG.Go(func() {
+				webhookErr = webhookSrv.Shutdown(shutCtx)
+			})
+		}
 		shutWG.Go(func() {
 			grpcPair.shutdown(shutCtx)
 		})
 		shutWG.Wait()
 		wg.Wait()
 		srv.Close()
-		return httpErr
+		return errors.Join(httpErr, webhookErr)
 	}
 
 	select {
@@ -435,7 +468,138 @@ func seedWorkspaceActivity(ctx context.Context, st *store.Store, bus *eventbus.B
 	bus.SeedActivity(items)
 }
 
-func buildGitHubSyncer(st *store.Store, bus *eventbus.Bus) (*githubsync.Syncer, error) {
+func newWebhookHTTPServer(addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		MaxHeaderBytes:    1 << 16,
+	}
+}
+
+func hydrationSyncFunc(syncRepo func(context.Context, string) (githubsync.SyncSummary, error)) func(context.Context, string) error {
+	return func(ctx context.Context, repo string) error {
+		if syncRepo == nil {
+			return nil
+		}
+		sum, syncErr := syncRepo(ctx, repo)
+		if syncErr != nil {
+			return syncErr
+		}
+		if len(sum.Errors) > 0 {
+			return errors.New(strings.Join(sum.Errors, "; "))
+		}
+		return nil
+	}
+}
+
+func buildWebhookServer(
+	listenAddr string,
+	st *store.Store,
+	ghSyncer *githubsync.Syncer,
+	srv *server.Server,
+	bus *eventbus.Bus,
+) (*http.Server, *githubsync.HydrationQueue, error) {
+	secret := strings.TrimSpace(os.Getenv("KRAKOZHIA_GITHUB_WEBHOOK_SECRET"))
+	if secret == "" {
+		return nil, nil, errors.New("KRAKOZHIA_WEBHOOK_LISTEN requires KRAKOZHIA_GITHUB_WEBHOOK_SECRET")
+	}
+	allowlist, err := githubsync.ParseAllowlist(
+		os.Getenv("KRAKOZHIA_GITHUB_ALLOWED_OWNERS"),
+		os.Getenv("KRAKOZHIA_GITHUB_ALLOWED_REPOS"),
+		true,
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid GitHub webhook allowlist: %w", err)
+	}
+	trustedProxies, err := githubsync.ParseTrustedProxyCIDRs(os.Getenv("KRAKOZHIA_WEBHOOK_TRUSTED_PROXY_CIDRS"))
+	if err != nil {
+		return nil, nil, err
+	}
+	var syncRepo func(context.Context, string) (githubsync.SyncSummary, error)
+	if ghSyncer != nil {
+		syncRepo = ghSyncer.SyncRepo
+	}
+	hydration := githubsync.NewHydrationQueue(hydrationSyncFunc(syncRepo), slog.Default())
+	processor := githubsync.NewEventProcessor(githubsync.EventProcessorConfig{
+		Store:          st,
+		Allowlist:      allowlist,
+		HydrationQueue: hydration,
+		EventBus:       bus,
+		Logger:         slog.Default(),
+	})
+	handler, err := githubsync.NewWebhookHandler(githubsync.WebhookConfig{
+		Secret:            secret,
+		Allowlist:         allowlist,
+		TrustedProxyCIDRs: trustedProxies,
+		DeliveryStore:     st,
+		Processor:         processor,
+		OnMetric:          srv.IncGitHubWebhook,
+		Logger:            slog.Default(),
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return newWebhookHTTPServer(listenAddr, handler), hydration, nil
+}
+
+func buildGitHubSyncer(st *store.Store, bus *eventbus.Bus, onReconcile func(string)) (*githubsync.Syncer, error) {
+	closedLookback := 90 * 24 * time.Hour
+	if raw := os.Getenv("KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS"); raw != "" {
+		days, err := strconv.Atoi(raw)
+		if err != nil || days <= 0 {
+			return nil, fmt.Errorf("invalid KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS %q", raw)
+		}
+		closedLookback = time.Duration(days) * 24 * time.Hour
+	}
+
+	appIDRaw := strings.TrimSpace(os.Getenv("KRAKOZHIA_GITHUB_APP_ID"))
+	appKeyPEM := strings.TrimSpace(os.Getenv("KRAKOZHIA_GITHUB_APP_PRIVATE_KEY"))
+	if appIDRaw != "" || appKeyPEM != "" {
+		if appIDRaw == "" || appKeyPEM == "" {
+			return nil, errors.New("KRAKOZHIA_GITHUB_APP_ID and KRAKOZHIA_GITHUB_APP_PRIVATE_KEY must both be set")
+		}
+		appID, err := strconv.ParseInt(appIDRaw, 10, 64)
+		if err != nil || appID <= 0 {
+			return nil, fmt.Errorf("invalid KRAKOZHIA_GITHUB_APP_ID %q", appIDRaw)
+		}
+		allowlist, err := githubsync.ParseAllowlist(
+			os.Getenv("KRAKOZHIA_GITHUB_ALLOWED_OWNERS"),
+			os.Getenv("KRAKOZHIA_GITHUB_ALLOWED_REPOS"),
+			true,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("github app allowlist: %w", err)
+		}
+		reconcileInterval := 30 * time.Minute
+		if raw := strings.TrimSpace(os.Getenv("KRAKOZHIA_GITHUB_RECONCILE_INTERVAL")); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 {
+				return nil, fmt.Errorf("invalid KRAKOZHIA_GITHUB_RECONCILE_INTERVAL %q", raw)
+			}
+			reconcileInterval = d
+		}
+		appAuth, err := githubsync.NewAppTokenProvider(githubsync.AppAuthConfig{
+			AppID:         appID,
+			PrivateKeyPEM: appKeyPEM,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return githubsync.New(githubsync.Config{
+			Store:             st,
+			AppAuth:           appAuth,
+			Allowlist:         allowlist,
+			ReconcileInterval: reconcileInterval,
+			ClosedLookback:    closedLookback,
+			Logger:            slog.Default(),
+			EventBus:          bus,
+			OnReconcile:       onReconcile,
+		}), nil
+	}
+
 	owners := githubsync.ParseOwners(os.Getenv("KRAKOZHIA_GITHUB_OWNERS"))
 	repos := githubsync.ParseRepos(os.Getenv("KRAKOZHIA_GITHUB_REPOS"))
 	if len(owners) == 0 && len(repos) == 0 {
@@ -454,14 +618,6 @@ func buildGitHubSyncer(st *store.Store, bus *eventbus.Bus) (*githubsync.Syncer, 
 		}
 		syncInterval = d
 	}
-	closedLookback := 90 * 24 * time.Hour
-	if raw := os.Getenv("KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS"); raw != "" {
-		days, err := strconv.Atoi(raw)
-		if err != nil || days <= 0 {
-			return nil, fmt.Errorf("invalid KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS %q", raw)
-		}
-		closedLookback = time.Duration(days) * 24 * time.Hour
-	}
 	return githubsync.New(githubsync.Config{
 		Store:          st,
 		Owners:         owners,
@@ -472,6 +628,7 @@ func buildGitHubSyncer(st *store.Store, bus *eventbus.Bus) (*githubsync.Syncer, 
 		ClosedLookback: closedLookback,
 		Logger:         slog.Default(),
 		EventBus:       bus,
+		OnReconcile:    onReconcile,
 	}), nil
 }
 

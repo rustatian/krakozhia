@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -47,18 +48,19 @@ type Config struct {
 
 // Server coordinates krakozhia domain services, health/metrics endpoints, and the Streamable HTTP MCP server.
 type Server struct {
-	store       *store.Store
-	inf         InferenceClient
-	ghSyncer    *githubsync.Syncer
-	reviews     *reviewsvc.Service
-	tutorials   *tutorialsvc.Service
-	bus         *eventbus.Bus
-	globalRules *store.GlobalRuleCache
-	token       string
-	version     string
-	publicURL   string
-	mcpServer   *mcp.Server
-	metrics     *metricsRegistry
+	store          *store.Store
+	inf            InferenceClient
+	ghSyncer       *githubsync.Syncer
+	reviews        *reviewsvc.Service
+	tutorials      *tutorialsvc.Service
+	bus            *eventbus.Bus
+	globalRules    *store.GlobalRuleCache
+	token          string
+	version        string
+	publicURL      string
+	mcpServer      *mcp.Server
+	metrics        *metricsRegistry
+	webhookEnabled atomic.Bool
 
 	bgMu     sync.Mutex
 	bgClosed bool
@@ -250,6 +252,46 @@ func (s *Server) HasInference() bool {
 // HasGitHubSync reports whether background/manual GitHub sync is configured.
 func (s *Server) HasGitHubSync() bool {
 	return s.ghSyncer != nil
+}
+
+// IncGitHubWebhook increments the GitHub webhook counter for the given event and result label.
+func (s *Server) IncGitHubWebhook(event, result string) {
+	if s == nil || s.metrics == nil {
+		return
+	}
+	s.metrics.incGitHubWebhook(event, result)
+}
+
+// IncGitHubReconcile increments the GitHub reconciliation counter for the given result label.
+func (s *Server) IncGitHubReconcile(result string) {
+	if s == nil || s.metrics == nil {
+		return
+	}
+	s.metrics.incGitHubReconcile(result)
+}
+
+// SetGitHubWebhookEnabled updates whether the GitHub webhook listener is enabled.
+func (s *Server) SetGitHubWebhookEnabled(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.webhookEnabled.Store(enabled)
+}
+
+// GitHubWebhookEnabled reports whether the GitHub webhook listener is enabled.
+func (s *Server) GitHubWebhookEnabled() bool {
+	if s == nil {
+		return false
+	}
+	return s.webhookEnabled.Load()
+}
+
+// LastGitHubWebhookAt returns the latest recorded GitHub webhook delivery timestamp, or nil when unavailable.
+func (s *Server) LastGitHubWebhookAt(ctx context.Context) (*time.Time, error) {
+	if s == nil || s.store == nil {
+		return nil, nil
+	}
+	return s.store.LastGitHubWebhookAt(ctx)
 }
 
 // CheckHealth probes database connectivity and Vertex AI credential health.
