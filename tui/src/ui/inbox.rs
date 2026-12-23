@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Row, Table};
+use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Row, Table};
 
 use crate::api::ReviewSummary;
 use crate::state::{AppState, InboxStatusFilter, can_approve_summary, is_blocking_audit_status};
@@ -31,21 +31,24 @@ pub fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     render_top_bar(frame, chunks[0], state);
     render_status_tabs(frame, chunks[1], state);
 
-    if area.width >= 120 {
+    let body_area = super::inset_body(chunks[2]);
+    if body_area.width >= 120 {
         let body = Layout::default()
             .direction(Direction::Horizontal)
+            .spacing(1)
             .constraints([Constraint::Min(72), Constraint::Length(34)])
-            .split(chunks[2]);
+            .split(body_area);
         render_reviews_table(frame, body[0], state);
         render_sidebar(frame, body[1], state);
     } else {
-        render_reviews_table(frame, chunks[2], state);
+        render_reviews_table(frame, body_area, state);
     }
 }
 
 fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let pad = if area.width >= 90 { "  " } else { " " };
     let mut spans = vec![Span::styled(
-        " Krakozhia Reviews ",
+        format!("{pad}Krakozhia Reviews "),
         Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
     )];
     if let Some(stats) = state.inbox.stats.as_ref() {
@@ -80,7 +83,8 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 }
 
 fn render_status_tabs(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let mut spans = Vec::new();
+    let pad = if area.width >= 90 { "  " } else { " " };
+    let mut spans = vec![Span::raw(pad)];
     for filter in InboxStatusFilter::ALL {
         let active = state.inbox.status_filter == filter;
         let label = format!(" {} ", filter.label());
@@ -127,6 +131,7 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(focused_border_style())
+        .padding(Padding::horizontal(1))
         .title(format!(" Reviews ({}) ", rows.len()));
 
     if rows.is_empty() {
@@ -143,7 +148,7 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 
     let wide = area.width >= 96;
-    let title_width = area.width.saturating_sub(if wide { 49 } else { 35 }) as usize;
+    let title_width = area.width.saturating_sub(if wide { 51 } else { 37 }) as usize;
     let header_cells = if wide {
         vec!["St", "Title", "Branch", "Audit", "Diff", "Info"]
     } else {
@@ -294,6 +299,7 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(border_style())
+                .padding(Padding::horizontal(1))
                 .title(" Projects "),
         ),
         splits[0],
@@ -328,6 +334,7 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(border_style())
+                .padding(Padding::horizontal(1))
                 .title(" Activity "),
         ),
         splits[1],

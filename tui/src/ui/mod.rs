@@ -7,9 +7,24 @@ pub mod overview;
 pub mod theme;
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 
 use crate::state::{AppState, DetailTab, Route};
+
+pub(super) fn inset_body(area: Rect) -> Rect {
+    let horizontal = if area.width >= 100 {
+        2
+    } else if area.width >= 84 {
+        1
+    } else {
+        0
+    };
+    let vertical = u16::from(area.height >= 26);
+    area.inner(Margin {
+        horizontal,
+        vertical,
+    })
+}
 
 /// Renders the active screen, footer, and any open modal overlay into `frame`.
 pub fn render(frame: &mut Frame<'_>, state: &AppState) {
@@ -41,14 +56,15 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) {
                 ])
                 .split(area);
             header::render_detail_header(frame, chunks[0], state);
+            let body = inset_body(chunks[1]);
             let active_tab = state
                 .detail
                 .as_ref()
                 .map_or(DetailTab::Graph, |d| d.active_tab);
             match active_tab {
-                DetailTab::Graph => graph::render_graph(frame, chunks[1], state),
-                DetailTab::Findings => findings::render_findings(frame, chunks[1], state),
-                DetailTab::Overview => overview::render_overview(frame, chunks[1], state),
+                DetailTab::Graph => graph::render_graph(frame, body, state),
+                DetailTab::Findings => findings::render_findings(frame, body, state),
+                DetailTab::Overview => overview::render_overview(frame, body, state),
             }
             header::render_footer(frame, chunks[2], state);
         }

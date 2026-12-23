@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap};
 
 use crate::api::ReviewFinding;
 use crate::pb;
@@ -97,8 +97,10 @@ pub fn render_findings(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     };
 
+    let v_spacing = u16::from(area.height >= 18);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
+        .spacing(v_spacing)
         .constraints([
             Constraint::Length(2),
             Constraint::Min(4),
@@ -117,6 +119,7 @@ pub fn render_findings(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width >= 110 {
         let split = Layout::default()
             .direction(Direction::Horizontal)
+            .spacing(1)
             .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
             .split(chunks[1]);
         render_findings_list(
@@ -269,6 +272,7 @@ fn render_findings_list(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(focused_border_style())
+        .padding(Padding::horizontal(1))
         .title(format!(" Findings ({}) ", findings.len()));
     if findings.is_empty() {
         frame.render_widget(
@@ -335,6 +339,7 @@ fn render_finding_detail(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style())
+        .padding(Padding::horizontal(1))
         .title(" Finding Detail [J/K/PgUp/PgDn:Scroll] ");
     let Some(finding) = finding else {
         frame.render_widget(

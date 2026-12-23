@@ -483,6 +483,88 @@ fn graph_renders_safely_at_80x24_with_self_loop_and_animates_across_ticks_at_160
         "completed node markers must stay static"
     );
     assert_eq!(skips_t0, skips_t1, "skipped node markers must stay static");
+
+    let mut long_note_state = sample_detail_with_graph(false);
+    if let Some(detail_state) = long_note_state.detail.as_mut()
+        && let Some(detail) = detail_state.detail.as_mut()
+        && let Some(audit) = detail.latest_audit.as_mut()
+        && let Some(run) = audit.runs.iter_mut().find(|r| r.node_key == "planner")
+    {
+        run.stage_message = "Reasoning over code paths across many modules with extra detail that must truncate cleanly".to_string();
+    }
+    let long_buf = render_to_buffer(&long_note_state, 160, 45);
+    let mut cards_checked = 0usize;
+    for (left_x, top_y) in find_char_positions(&long_buf, '┌') {
+        if long_buf
+            .cell((left_x + 1, top_y))
+            .map(ratatui::buffer::Cell::symbol)
+            != Some("─")
+            || long_buf
+                .cell((left_x, top_y + 1))
+                .map(ratatui::buffer::Cell::symbol)
+                != Some("│")
+        {
+            continue;
+        }
+        let mut right_x = left_x + 1;
+        while right_x < long_buf.area.width {
+            let sym = long_buf
+                .cell((right_x, top_y))
+                .map(ratatui::buffer::Cell::symbol);
+            if sym == Some("┐") {
+                break;
+            }
+            if sym != Some("─") {
+                right_x = long_buf.area.width;
+                break;
+            }
+            right_x += 1;
+        }
+        if right_x >= long_buf.area.width || right_x <= left_x + 10 {
+            continue;
+        }
+        cards_checked += 1;
+        for y in (top_y + 1)..=(top_y + 2) {
+            assert_eq!(
+                long_buf
+                    .cell((left_x, y))
+                    .map(ratatui::buffer::Cell::symbol),
+                Some("│"),
+                "left border broken at ({left_x}, {y})"
+            );
+            assert_eq!(
+                long_buf
+                    .cell((left_x + 1, y))
+                    .map(ratatui::buffer::Cell::symbol),
+                Some(" "),
+                "left inner padding missing at ({}, {y})",
+                left_x + 1
+            );
+            assert_eq!(
+                long_buf
+                    .cell((right_x - 1, y))
+                    .map(ratatui::buffer::Cell::symbol),
+                Some(" "),
+                "right inner padding missing at ({}, {y})",
+                right_x - 1
+            );
+            assert_eq!(
+                long_buf
+                    .cell((right_x, y))
+                    .map(ratatui::buffer::Cell::symbol),
+                Some("│"),
+                "right border broken at ({right_x}, {y})"
+            );
+        }
+    }
+    assert!(
+        cards_checked >= 4,
+        "expected at least 4 unselected node cards, checked {cards_checked}"
+    );
+    assert!(
+        !buffer_text(&long_buf).contains('…'),
+        "truncated node card text should use ASCII ellipsis instead of U+2026"
+    );
 }
 
 #[test]

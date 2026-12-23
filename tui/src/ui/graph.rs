@@ -6,7 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 
 use crate::pb;
 use crate::state::{
@@ -20,7 +20,6 @@ use super::theme::{
 };
 
 const NODE_HEIGHT: u16 = 4;
-const ROW_GAP: u16 = 1;
 
 fn current_epoch_secs() -> i64 {
     SystemTime::now()
@@ -132,9 +131,17 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     }
 
-    let selected_height = if area.height >= 12 { 3 } else { 2 };
+    let selected_height = if area.height >= 18 {
+        4
+    } else if area.height >= 12 {
+        3
+    } else {
+        2
+    };
+    let spacing = u16::from(area.height >= 16);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
+        .spacing(spacing)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(4),
@@ -187,7 +194,8 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let selected_idx = detail_state.selected_graph_node_index.min(nodes.len() - 1);
     let selected_node = nodes[selected_idx];
 
-    let geom = compute_geometry(inner.width);
+    let geom = compute_geometry(inner.width, inner.height);
+    let header_y = i32::from(inner.height >= 12);
     let scroll = compute_scroll(&layout, selected_node, geom, inner);
     let vp = ViewportTransform { inner, scroll };
 
@@ -210,7 +218,7 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         vp.put_str(
             buf,
             col_x,
-            0,
+            header_y,
             &label,
             Style::new().fg(FG_MUTED).add_modifier(Modifier::BOLD),
         );
@@ -299,21 +307,26 @@ fn render_summary_line(
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn compute_geometry(viewport_width: u16) -> GraphGeometry {
-    let (node_width, col_gap) = if viewport_width >= 120 {
-        (24, 8)
+fn compute_geometry(viewport_width: u16, viewport_height: u16) -> GraphGeometry {
+    let (node_width, col_gap) = if viewport_width >= 140 {
+        (30, 8)
+    } else if viewport_width >= 110 {
+        (26, 7)
     } else if viewport_width >= 88 {
-        (20, 6)
+        (24, 6)
     } else {
-        (16, 4)
+        (20, 4)
     };
+    let row_gap = if viewport_height >= 14 { 2 } else { 1 };
+    let origin_x = if viewport_width >= 90 { 3 } else { 2 };
+    let origin_y = if viewport_height >= 12 { 3 } else { 2 };
     GraphGeometry {
         node_width,
         col_gap,
         node_height: NODE_HEIGHT,
-        row_gap: ROW_GAP,
-        origin_x: 1,
-        origin_y: 2,
+        row_gap,
+        origin_x,
+        origin_y,
     }
 }
 
@@ -555,15 +568,20 @@ fn draw_node_card(
         }
     }
 
-    let inner_w = geom.node_width.saturating_sub(2) as usize;
+    // Reserve 1 blank space column on both left and right inside every node card.
+    let text_x = top_left.x + 2;
+    let text_w = geom.node_width.saturating_sub(4) as usize;
     let glyph = node_status_glyph(node.status, spinner);
-    let line1 = format!(
-        "{glyph} {}",
-        truncate_chars(&node.label, inner_w.saturating_sub(2))
+    let line1 = truncate_chars(
+        &format!(
+            "{glyph} {}",
+            truncate_chars(&node.label, text_w.saturating_sub(2))
+        ),
+        text_w,
     );
     vp.put_str(
         buf,
-        top_left.x + 1,
+        text_x,
         top_left.y + 1,
         &line1,
         Style::new().fg(color).add_modifier(Modifier::BOLD),
@@ -575,7 +593,7 @@ fn draw_node_card(
         if node.node_kind == "gate" {
             meta_parts.push("deterministic".to_string());
         } else if let Some(note) = node.note.as_deref() {
-            meta_parts.push(single_line_excerpt(note, inner_w));
+            meta_parts.push(single_line_excerpt(note, text_w));
         } else {
             if node.raw_finding_count > 0 {
                 meta_parts.push(format!("{}f", node.raw_finding_count));
@@ -594,10 +612,10 @@ fn draw_node_card(
         if let Some(el) = elapsed {
             meta_parts.push(el);
         }
-        let meta = truncate_chars(&meta_parts.join(" "), inner_w);
+        let meta = truncate_chars(&meta_parts.join(" "), text_w);
         vp.put_str(
             buf,
-            top_left.x + 1,
+            text_x,
             top_left.y + 2,
             &meta,
             Style::new().fg(FG_MUTED),
@@ -611,9 +629,15 @@ fn render_selected_bar(
     selected: Option<&GraphNodeView>,
     now_secs: i64,
 ) {
+    let padding = if area.height >= 4 {
+        Padding::new(1, 1, 1, 0)
+    } else {
+        Padding::horizontal(1)
+    };
     let block = Block::default()
         .borders(Borders::TOP)
-        .border_style(border_style());
+        .border_style(border_style())
+        .padding(padding);
     let inner = block.inner(area);
     let Some(node) = selected else {
         frame.render_widget(

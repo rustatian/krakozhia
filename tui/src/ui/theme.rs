@@ -98,7 +98,7 @@ pub fn sanitize_terminal_text(input: &str) -> String {
     out
 }
 
-/// Sanitizes and truncates `input` to at most `max_chars` Unicode scalar values.
+/// Sanitizes and truncates `input` to at most `max_chars` Unicode scalar values using ASCII ellipsis.
 pub fn truncate_chars(input: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -108,11 +108,11 @@ pub fn truncate_chars(input: &str, max_chars: usize) -> String {
     if count <= max_chars {
         return clean;
     }
-    if max_chars == 1 {
-        return "…".to_string();
+    if max_chars <= 3 {
+        return clean.chars().take(max_chars).collect();
     }
-    let mut out: String = clean.chars().take(max_chars - 1).collect();
-    out.push('…');
+    let mut out: String = clean.chars().take(max_chars - 3).collect();
+    out.push_str("...");
     out
 }
 

@@ -46,24 +46,25 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
         return;
     };
 
+    let pad = if area.width >= 90 { "  " } else { " " };
     let header_bg = Style::new().bg(BG_PANEL).fg(FG_TEXT);
-    let max_title = area.width.saturating_sub(36) as usize;
+    let max_title = area.width.saturating_sub(42) as usize;
     let title_spans = if let Some(detail) = detail_state.detail.as_ref() {
         let (status_label, status_color) = review_status_badge(detail.review.status);
         let (agent_label, agent_color) = agent_presence_label(detail_state);
         let mut spans = vec![
-            Span::styled("← ", muted_style()),
+            Span::styled(format!("{pad}← "), muted_style()),
             Span::styled(
                 truncate_chars(&detail.review.title, max_title.max(8)),
                 Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(" "),
+            Span::raw("  "),
             badge_span(status_label, status_color),
-            Span::styled(format!(" r{}", detail.revision.revision), muted_style()),
+            Span::styled(format!("  r{}", detail.revision.revision), muted_style()),
         ];
         if let Some(notice) = detail_state.pending_revision_notice.as_ref() {
             spans.push(Span::styled(
-                format!(" [new r{}]", notice.revision),
+                format!("  [new r{}]", notice.revision),
                 Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
             ));
         }
@@ -73,7 +74,7 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
     } else {
         vec![Span::styled(
             format!(
-                "Review {} (loading…)",
+                "{pad}Review {} (loading…)",
                 sanitize_terminal_text(&detail_state.review_id)
             ),
             muted_style(),
@@ -88,7 +89,7 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
         return;
     }
 
-    let mut tab_spans = Vec::new();
+    let mut tab_spans = vec![Span::raw(pad)];
     for (idx, tab) in DetailTab::ALL.iter().enumerate() {
         let active = detail_state.active_tab == *tab;
         let label = format!(
@@ -120,11 +121,11 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
             .and_then(approve_disabled_reason)
             .map_or("a:Approve", |_| "a:Approve(blocked)");
         tab_spans.push(Span::styled(
-            format!(" {approve_hint} v:Rev R:Reopen A:Archive D:Del u:Audit x:Cancel o:Temporal p:Prompts ?:Help"),
+            format!("  {approve_hint} v:Rev R:Reopen A:Archive D:Del u:Audit x:Cancel o:Temporal p:Prompts ?:Help"),
             muted_style(),
         ));
     } else {
-        tab_spans.push(Span::styled(" v:Rev ?:Help q:Quit", muted_style()));
+        tab_spans.push(Span::styled("  v:Rev ?:Help q:Quit", muted_style()));
     }
 
     frame.render_widget(
@@ -138,10 +139,12 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    let pad = if area.width >= 90 { "  " } else { " " };
+    let msg_max = area.width.saturating_sub(12 + pad.len() as u16) as usize;
     let conn_span = if state.connected {
-        Span::styled("● live ", Style::new().fg(FG_SUCCESS))
+        Span::styled(format!("{pad}● live  "), Style::new().fg(FG_SUCCESS))
     } else {
-        Span::styled("○ offline ", Style::new().fg(FG_ERROR))
+        Span::styled(format!("{pad}○ offline  "), Style::new().fg(FG_ERROR))
     };
 
     let msg_span = if let Some(toast) = state.toast.as_ref() {
@@ -152,14 +155,11 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             ToastLevel::Error => FG_ERROR,
         };
         Span::styled(
-            truncate_chars(&toast.message, area.width.saturating_sub(10) as usize),
+            truncate_chars(&toast.message, msg_max),
             Style::new().fg(color).add_modifier(Modifier::BOLD),
         )
     } else if let Some(err) = state.last_error.as_deref() {
-        Span::styled(
-            truncate_chars(err, area.width.saturating_sub(10) as usize),
-            Style::new().fg(FG_ERROR),
-        )
+        Span::styled(truncate_chars(err, msg_max), Style::new().fg(FG_ERROR))
     } else {
         let hints = match &state.route {
             Route::Inbox => {
@@ -169,10 +169,7 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 "1-3:Tabs  Esc:Inbox  v:Rev  a:Approve  u:Audit  x:Cancel  o:Temporal  p:Prompts  ?:Help  q:Quit"
             }
         };
-        Span::styled(
-            truncate_chars(hints, area.width.saturating_sub(10) as usize),
-            muted_style(),
-        )
+        Span::styled(truncate_chars(hints, msg_max), muted_style())
     };
 
     frame.render_widget(

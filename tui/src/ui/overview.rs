@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, Borders, Padding, Paragraph, Row, Table, Wrap};
 
 use crate::state::AppState;
 
@@ -31,6 +31,7 @@ pub fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let outer = Layout::default()
         .direction(Direction::Vertical)
+        .spacing(u16::from(area.height >= 16))
         .constraints([Constraint::Min(4), Constraint::Length(1)])
         .split(area);
 
@@ -104,6 +105,7 @@ fn render_notes(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(border_style())
+                    .padding(Padding::horizontal(1))
                     .title(" Overview / Tests "),
             ),
             area,
@@ -113,6 +115,7 @@ fn render_notes(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
+        .spacing(u16::from(area.height >= 16))
         .constraints([
             Constraint::Min(4),
             Constraint::Length((rev.tests.len() as u16 + 3).clamp(3, 10)),
@@ -162,6 +165,7 @@ fn render_notes(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(border_style())
+                    .padding(Padding::new(2, 2, 1, 1))
                     .title(" Overview "),
             ),
         chunks[0],
@@ -204,6 +208,7 @@ fn render_notes(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         Block::default()
             .borders(Borders::ALL)
             .border_style(border_style())
+            .padding(Padding::horizontal(1))
             .title(" Tests "),
     );
     frame.render_widget(table, chunks[1]);
