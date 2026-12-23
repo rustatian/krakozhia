@@ -9,12 +9,10 @@ pub use client::{
 };
 pub use error::ApiError;
 pub use types::{
-    BuiltinSkillItem, CodeReference, CompareFileResult, CompareReviewFileParams,
-    CreateReviewCommentParams, GetReviewParams, InjectedContextItem, ListReviewsFilter,
+    BuiltinSkillItem, CodeReference, GetReviewParams, InjectedContextItem, ListReviewsFilter,
     PromptTemplateItem, PromptsCatalog, ReviewAudit, ReviewAuditDetail, ReviewAuditRun,
-    ReviewAuditRunPrompt, ReviewAuditSummary, ReviewComment, ReviewCommentThread, ReviewDetail,
-    ReviewDiagram, ReviewDiagramEdge, ReviewDiagramGroup, ReviewDiagramNode, ReviewFile,
-    ReviewFileMeta, ReviewFinding, ReviewFindingMessage, ReviewGraphEdge, ReviewInfo,
+    ReviewAuditRunPrompt, ReviewAuditSummary, ReviewDetail, ReviewDiagram, ReviewDiagramEdge,
+    ReviewDiagramGroup, ReviewDiagramNode, ReviewFinding, ReviewGraphEdge, ReviewInfo,
     ReviewInitialState, ReviewRevision, ReviewRevisionInfo, ReviewSkillSummaryItem,
     ReviewStreamEvent, ReviewStreamItem, ReviewSummary, ReviewTestEntry, ServerMeta,
     StartReviewAuditParams, StoreSummary, SubmitFixPlanParams, WorkspaceStreamItem,

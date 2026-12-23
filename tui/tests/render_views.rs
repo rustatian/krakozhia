@@ -1,14 +1,12 @@
 use krakozhia_tui::api::{
     CodeReference, InjectedContextItem, ReviewAudit, ReviewAuditDetail, ReviewAuditRun,
-    ReviewAuditRunPrompt, ReviewAuditSummary, ReviewComment, ReviewCommentThread, ReviewDetail,
-    ReviewFileMeta, ReviewFinding, ReviewFindingMessage, ReviewGraphEdge, ReviewInfo,
-    ReviewRevision, ReviewRevisionInfo, ReviewSummary, ReviewTestEntry,
+    ReviewAuditRunPrompt, ReviewAuditSummary, ReviewDetail, ReviewFinding, ReviewGraphEdge,
+    ReviewInfo, ReviewRevision, ReviewRevisionInfo, ReviewSummary, ReviewTestEntry,
 };
-use krakozhia_tui::diff::{DiffDocument, DiffFileStatus, SyntaxHighlighter};
 use krakozhia_tui::pb;
 use krakozhia_tui::state::{
-    AppState, CachedFile, ComposerState, ComposerTarget, DetailState, DetailTab, FileCacheKey,
-    InboxStatusFilter, ModalState, PendingLeaveAction, Route, SPINNER_FRAMES,
+    AppState, DetailState, DetailTab, InboxStatusFilter, ModalState, RevisionNotice, Route,
+    SPINNER_FRAMES,
 };
 use krakozhia_tui::ui::render;
 use ratatui::Terminal;
@@ -16,11 +14,10 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 
 fn render_to_buffer(state: &AppState, width: u16, height: u16) -> Buffer {
-    let highlighter = SyntaxHighlighter::new();
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("create test terminal");
     terminal
-        .draw(|frame| render(frame, state, &highlighter))
+        .draw(|frame| render(frame, state))
         .expect("draw frame");
     terminal.backend().buffer().clone()
 }
@@ -73,7 +70,6 @@ fn sample_inbox_state() -> AppState {
             file_count: 4,
             added_lines: 42,
             deleted_lines: 7,
-            open_comment_count: 3,
             latest_revision_status: pb::RevisionStatus::Ready,
             audit_summary: Some(ReviewAuditSummary {
                 audit_id: "aud_1".to_string(),
@@ -101,7 +97,6 @@ fn sample_inbox_state() -> AppState {
             file_count: 2,
             added_lines: 10,
             deleted_lines: 5,
-            open_comment_count: 0,
             latest_revision_status: pb::RevisionStatus::Ready,
             audit_summary: None,
             ..Default::default()
@@ -201,65 +196,9 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
                 passed: true,
                 summary: "24 passed".to_string(),
             }],
-            reading_order: vec![
-                "tui/src/auth/token.rs".to_string(),
-                "tui/src/main.rs".to_string(),
-            ],
             status: pb::RevisionStatus::Ready,
             ..Default::default()
         },
-        files_meta: vec![
-            ReviewFileMeta {
-                id: 101,
-                review_id: "rev_1".to_string(),
-                revision: 2,
-                path: "tui/src/auth/token.rs".to_string(),
-                change_type: pb::FileChangeType::Modified,
-                language: "rust".to_string(),
-                added_lines: 3,
-                deleted_lines: 1,
-                viewed: true,
-                ..Default::default()
-            },
-            ReviewFileMeta {
-                id: 102,
-                review_id: "rev_1".to_string(),
-                revision: 2,
-                path: "tui/src/main.rs".to_string(),
-                change_type: pb::FileChangeType::Added,
-                language: "rust".to_string(),
-                added_lines: 12,
-                deleted_lines: 0,
-                viewed: false,
-                ..Default::default()
-            },
-        ],
-        compare_files_meta: Vec::new(),
-        comments: vec![ReviewCommentThread {
-            root: ReviewComment {
-                id: 50,
-                review_id: "rev_1".to_string(),
-                revision: 2,
-                file_path: "tui/src/auth/token.rs".to_string(),
-                side: pb::CommentSide::After,
-                start_line: 2,
-                end_line: 2,
-                author: pb::CommentAuthor::Human,
-                body: "Check empty token rejection here.".to_string(),
-                status: pb::CommentStatus::Open,
-                ..Default::default()
-            },
-            replies: vec![ReviewComment {
-                id: 51,
-                review_id: "rev_1".to_string(),
-                revision: 2,
-                parent_id: Some(50),
-                author: pb::CommentAuthor::Agent,
-                body: "Added guard for empty input.".to_string(),
-                status: pb::CommentStatus::Addressed,
-                ..Default::default()
-            }],
-        }],
         latest_audit: Some(ReviewAuditDetail {
             audit: ReviewAudit {
                 id: "aud_1".to_string(),
@@ -357,14 +296,6 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
                     }],
                     triage_status: pb::FindingTriageStatus::Confirmed,
                     human_decision: pb::FindingFixDecision::Approved,
-                    messages: vec![ReviewFindingMessage {
-                        id: 1,
-                        finding_id: 11,
-                        author: pb::FindingMessageAuthor::MainAgent,
-                        stance: pb::FindingStance::Maintained,
-                        body_md: "Verified against handler.".to_string(),
-                        ..Default::default()
-                    }],
                     ..Default::default()
                 },
                 ReviewFinding {
@@ -388,32 +319,12 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
 
     let mut detail_state = DetailState::new("rev_1");
     detail_state.apply_detail(detail);
-    let highlighter = SyntaxHighlighter::new();
-    detail_state.file_cache.insert(
-        FileCacheKey {
-            review_id: "rev_1".to_string(),
-            revision: 2,
-            compare_revision: 0,
-            path: "tui/src/auth/token.rs".to_string(),
-        },
-        CachedFile::with_highlights(
-            DiffDocument::from_snapshots(
-                "tui/src/auth/token.rs",
-                None,
-                DiffFileStatus::Modified,
-                "rust",
-                "pub fn check(token: &str) -> bool {\n    !token.is_empty()\n}\n",
-                "pub fn check(token: &str) -> bool {\n    let trimmed = token.trim();\n    !trimmed.is_empty()\n}\n",
-            ),
-            &highlighter,
-        ),
-    );
     state.detail = Some(detail_state);
     state
 }
 
 #[test]
-fn inbox_renders_tabs_spinner_comment_badge_and_filter_at_both_sizes() {
+fn inbox_renders_tabs_spinner_findings_badge_and_filter_at_both_sizes() {
     let state = sample_inbox_state();
     for (w, h) in [(80, 24), (160, 45)] {
         let buf = render_to_buffer(&state, w, h);
@@ -435,8 +346,8 @@ fn inbox_renders_tabs_spinner_comment_badge_and_filter_at_both_sizes() {
             "missing confirmed finding count badge at {w}x{h}:\n{text}"
         );
         assert!(
-            text.contains("c:3"),
-            "missing open comment badge at {w}x{h}:\n{text}"
+            !text.contains("c:"),
+            "comment badge should not render at {w}x{h}:\n{text}"
         );
         assert!(
             text.contains("auth"),
@@ -446,8 +357,37 @@ fn inbox_renders_tabs_spinner_comment_badge_and_filter_at_both_sizes() {
 }
 
 #[test]
+fn detail_header_renders_three_tabs_rev_hint_and_pending_revision_notice() {
+    let mut state = sample_detail_with_graph(false);
+    if let Some(detail) = state.detail.as_mut() {
+        detail.follow_latest = false;
+        detail.pending_revision_notice = Some(RevisionNotice {
+            revision: 4,
+            message: "New revision r4 is ready.".to_string(),
+        });
+    }
+    for (w, h) in [(80, 24), (160, 45)] {
+        let text = buffer_text(&render_to_buffer(&state, w, h));
+        assert!(text.contains("1:Graph"), "missing 1:Graph at {w}x{h}");
+        assert!(text.contains("2:Findings"), "missing 2:Findings at {w}x{h}");
+        assert!(text.contains("3:Overview"), "missing 3:Overview at {w}x{h}");
+        assert!(
+            !text.contains("Changes"),
+            "unexpected Changes tab at {w}x{h}"
+        );
+        assert!(
+            text.contains("v:Rev"),
+            "missing v:Rev hint at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("[new r4]"),
+            "missing [new r4] badge at {w}x{h}:\n{text}"
+        );
+    }
+}
+
+#[test]
 fn graph_renders_safely_at_80x24_with_self_loop_and_animates_across_ticks_at_160x45() {
-    // Narrow 80x24 with self-loop must not panic and must show key nodes.
     let narrow_state = sample_detail_with_graph(true);
     let narrow_buf = render_to_buffer(&narrow_state, 80, 24);
     let narrow_text = buffer_text(&narrow_buf);
@@ -468,11 +408,8 @@ fn graph_renders_safely_at_80x24_with_self_loop_and_animates_across_ticks_at_160
         "narrow graph missing active content:\n{narrow_text}"
     );
 
-    // Wide 160x45 across two animation ticks: spinner and `▸` edge pulse move,
-    // while running node borders, completed (`✓`), and skipped (`⊘`) markers stay static.
     let mut wide_state = sample_detail_with_graph(true);
     if let Some(detail) = wide_state.detail.as_mut() {
-        // Select Security node (index 3 in flattened order: gate, planner, agy:security, agy:perf, synthesizer -> 2).
         detail.selected_graph_node_index = 2;
     }
     let buf_t0 = render_to_buffer(&wide_state, 160, 45);
@@ -590,49 +527,18 @@ fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
             text.contains("Queue"),
             "missing sticky fix-queue bar at {w}x{h}:\n{text}"
         );
-    }
-}
-
-#[test]
-fn changes_view_renders_compacted_tree_diff_inline_comment_and_viewed_marker() {
-    let mut state = sample_detail_with_graph(false);
-    if let Some(detail) = state.detail.as_mut() {
-        detail.select_tab(DetailTab::Changes);
-        detail.hunk_only = false;
-    }
-
-    for (w, h) in [(80, 24), (160, 45)] {
-        let buf = render_to_buffer(&state, w, h);
-        let text = buffer_text(&buf);
         assert!(
-            text.contains("token.rs"),
-            "missing file tree entry at {w}x{h}:\n{text}"
-        );
-        assert!(
-            text.contains("let trimmed = token.trim();"),
-            "missing diff line text at {w}x{h}:\n{text}"
-        );
-        assert!(
-            text.contains("Check empty token rejection here."),
-            "missing inline comment card at {w}x{h}:\n{text}"
-        );
-        assert!(
-            text.contains('✓'),
-            "missing viewed marker at {w}x{h}:\n{text}"
+            !text.contains("m:Ask") && !text.contains("g:Jump"),
+            "removed shortcuts leaked into findings bar at {w}x{h}:\n{text}"
         );
     }
 }
 
 #[test]
-fn overview_view_renders_summary_tests_reading_order_thread_and_reply_composer() {
+fn overview_view_renders_full_width_summary_tests_and_design_doc_hint() {
     let mut state = sample_detail_with_graph(false);
     if let Some(detail) = state.detail.as_mut() {
-        detail.select_tab(DetailTab::OverviewDiscussion);
-        detail.composer = Some(ComposerState {
-            target: ComposerTarget::ThreadReply { parent_id: 50 },
-            body: "Draft reply text".to_string(),
-            submitting: false,
-        });
+        detail.select_tab(DetailTab::Overview);
     }
 
     for (w, h) in [(80, 24), (160, 45)] {
@@ -643,27 +549,27 @@ fn overview_view_renders_summary_tests_reading_order_thread_and_reply_composer()
             "missing summary at {w}x{h}:\n{text}"
         );
         assert!(
+            text.contains("Added unit tests"),
+            "missing step summary at {w}x{h}:\n{text}"
+        );
+        assert!(
             text.contains("cargo test"),
             "missing tests table entry at {w}x{h}:\n{text}"
         );
         assert!(
-            text.contains("tui/src/auth/token.rs"),
-            "missing reading order entry at {w}x{h}:\n{text}"
+            text.contains("d:Design Doc"),
+            "missing design doc hint at {w}x{h}:\n{text}"
         );
         assert!(
-            text.contains("Added guard for empty input."),
-            "missing reply thread text at {w}x{h}:\n{text}"
-        );
-        assert!(
-            text.contains("Draft reply text"),
-            "missing reply composer body at {w}x{h}:\n{text}"
+            !text.contains("Reading Order") && !text.contains("Discussion"),
+            "removed overview section leaked at {w}x{h}:\n{text}"
         );
     }
 }
 
 #[test]
 fn modals_render_cleanly_at_80x24_and_160x45() {
-    let cases: [(&str, ModalState, &str); 7] = [
+    let cases: [(&str, ModalState, &str); 6] = [
         (
             "design doc",
             ModalState::DesignDoc { scroll: 0 },
@@ -699,13 +605,6 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
             },
             "Delete",
         ),
-        (
-            "unsaved drafts",
-            ModalState::UnsavedDrafts {
-                action: PendingLeaveAction::Quit,
-            },
-            "Unsaved",
-        ),
         ("help overlay", ModalState::Help, "Keybindings"),
         (
             "submit fix plan",
@@ -717,11 +616,8 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
         ),
         (
             "revision picker",
-            ModalState::RevisionPicker {
-                compare: true,
-                selected_index: 0,
-            },
-            "Revision",
+            ModalState::RevisionPicker { selected_index: 0 },
+            "Select Revision",
         ),
     ];
 
@@ -737,8 +633,12 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
             );
             if name == "help overlay" {
                 assert!(
-                    text.contains("3:Changes") && text.contains("4:Overview"),
-                    "help modal truncated sections at {w}x{h}:\n{text}"
+                    text.contains("1-3: Tab")
+                        && text.contains("v: Rev")
+                        && text.contains("3:Overview")
+                        && !text.contains("3:Changes")
+                        && !text.contains("Reading order"),
+                    "help modal content mismatch at {w}x{h}:\n{text}"
                 );
             }
         }
@@ -746,218 +646,43 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
 }
 
 #[test]
-fn changes_view_attaches_before_comment_and_finding_only_to_deleted_line() {
-    let mut state = sample_detail_with_graph(false);
-    if let Some(detail_state) = state.detail.as_mut() {
-        detail_state.select_tab(DetailTab::Changes);
-        detail_state.hunk_only = false;
-        if let Some(detail) = detail_state.detail.as_mut() {
-            detail.comments = vec![
-                ReviewCommentThread {
-                    root: ReviewComment {
-                        id: 90,
-                        review_id: "rev_1".to_string(),
-                        revision: 2,
-                        file_path: "tui/src/auth/token.rs".to_string(),
-                        side: pb::CommentSide::Before,
-                        start_line: 2,
-                        end_line: 2,
-                        author: pb::CommentAuthor::Human,
-                        body: "BEFORE_COMMENT_LINE_2".to_string(),
-                        status: pb::CommentStatus::Open,
-                        ..Default::default()
-                    },
-                    replies: Vec::new(),
-                },
-                ReviewCommentThread {
-                    root: ReviewComment {
-                        id: 91,
-                        review_id: "rev_1".to_string(),
-                        revision: 2,
-                        file_path: "tui/src/auth/token.rs".to_string(),
-                        side: pb::CommentSide::After,
-                        start_line: 2,
-                        end_line: 2,
-                        author: pb::CommentAuthor::Human,
-                        body: "AFTER_COMMENT_LINE_2".to_string(),
-                        status: pb::CommentStatus::Open,
-                        ..Default::default()
-                    },
-                    replies: Vec::new(),
-                },
-            ];
-            if let Some(audit) = detail.latest_audit.as_mut() {
-                audit.findings = vec![ReviewFinding {
-                    id: 99,
-                    audit_id: "aud_1".to_string(),
-                    review_id: "rev_1".to_string(),
-                    revision: 2,
-                    file_path: "tui/src/auth/token.rs".to_string(),
-                    side: pb::CommentSide::Before,
-                    start_line: 2,
-                    end_line: 2,
-                    title: "Before-only finding".to_string(),
-                    triage_status: pb::FindingTriageStatus::Confirmed,
-                    human_decision: pb::FindingFixDecision::Pending,
-                    ..Default::default()
-                }];
-            }
-        }
-        // Use uncached highlights to also cover the visible-viewport fallback path.
-        detail_state.file_cache.insert(
-            FileCacheKey {
-                review_id: "rev_1".to_string(),
-                revision: 2,
-                compare_revision: 0,
-                path: "tui/src/auth/token.rs".to_string(),
-            },
-            CachedFile::from_doc(DiffDocument::from_snapshots(
-                "tui/src/auth/token.rs",
-                None,
-                DiffFileStatus::Modified,
-                "rust",
-                "fn demo() {\n    old_line();\n}\n",
-                "fn demo() {\n    new_line();\n}\n",
-            )),
-        );
-    }
-
-    let buf = render_to_buffer(&state, 160, 45);
-    let text = buffer_text(&buf);
-    let lines: Vec<&str> = text.lines().collect();
-
-    let deleted_idx = lines
-        .iter()
-        .position(|l| l.contains("old_line()"))
-        .expect("deleted line rendered");
-    let before_comment_idx = lines
-        .iter()
-        .position(|l| l.contains("BEFORE_COMMENT_LINE_2"))
-        .expect("before comment rendered");
-    let added_idx = lines
-        .iter()
-        .position(|l| l.contains("new_line()"))
-        .expect("added line rendered");
-    let after_comment_idx = lines
-        .iter()
-        .position(|l| l.contains("AFTER_COMMENT_LINE_2"))
-        .expect("after comment rendered");
-
-    assert_eq!(before_comment_idx, deleted_idx + 1);
-    assert_eq!(after_comment_idx, added_idx + 1);
-    assert!(
-        lines[deleted_idx].contains("!- "),
-        "expected finding gutter on deleted line:\n{}",
-        lines[deleted_idx]
-    );
-    assert!(
-        !lines[added_idx].contains("!+ "),
-        "did not expect finding gutter on added line:\n{}",
-        lines[added_idx]
-    );
-}
-
-#[test]
-fn overview_discussion_scrolls_selected_thread_into_view_at_80x24() {
-    let mut state = sample_detail_with_graph(false);
-    if let Some(detail_state) = state.detail.as_mut() {
-        detail_state.select_tab(DetailTab::OverviewDiscussion);
-        if let Some(detail) = detail_state.detail.as_mut() {
-            detail.comments = (0..10)
-                .map(|i| ReviewCommentThread {
-                    root: ReviewComment {
-                        id: 200 + i,
-                        review_id: "rev_1".to_string(),
-                        revision: 2,
-                        author: pb::CommentAuthor::Human,
-                        body: format!("THREAD_BODY_{i}"),
-                        status: pb::CommentStatus::Open,
-                        ..Default::default()
-                    },
-                    replies: Vec::new(),
-                })
-                .collect();
-        }
-        detail_state.selected_thread_index = 9;
-    }
-
-    let buf = render_to_buffer(&state, 80, 24);
-    let text = buffer_text(&buf);
-    assert!(
-        text.contains("THREAD_BODY_9"),
-        "selected last thread is not visible at 80x24:\n{text}"
-    );
-}
-
-#[test]
 fn untrusted_terminal_escape_sequences_are_stripped_before_rendering() {
     let mut state = sample_detail_with_graph(false);
     if let Some(detail_state) = state.detail.as_mut() {
-        detail_state.select_tab(DetailTab::Changes);
-        detail_state.hunk_only = false;
+        detail_state.select_tab(DetailTab::Overview);
         if let Some(detail) = detail_state.detail.as_mut() {
             detail.review.title = "Title\x1b]7501;state=error\x1b\\Safe\x07".to_string();
-            detail.comments[0].root.start_line = 1;
-            detail.comments[0].root.end_line = 1;
-            detail.comments[0].root.body =
-                "Comment\x1b]7501;state=error\x1b\\\u{9b}31mClean\x07".to_string();
-        }
-        detail_state.file_cache.insert(
-            FileCacheKey {
-                review_id: "rev_1".to_string(),
-                revision: 2,
-                compare_revision: 0,
-                path: "tui/src/auth/token.rs".to_string(),
-            },
-            CachedFile::from_doc(DiffDocument::from_snapshots(
-                "tui/src/auth/token.rs",
-                None,
-                DiffFileStatus::Modified,
-                "rust",
-                "fn a() {}\n",
-                "fn a() { let x = \"\x1b]7501;state=error\x1b\\ok\x07\"; }\n",
-            )),
-        );
-    }
-
-    let buf = render_to_buffer(&state, 160, 45);
-    let text = buffer_text(&buf);
-    assert!(!text.contains('\x1b'), "ESC leaked into buffer:\n{text}");
-    assert!(!text.contains('\x07'), "BEL leaked into buffer:\n{text}");
-    assert!(
-        !text.contains('\u{9b}'),
-        "CSI C1 leaked into buffer:\n{text}"
-    );
-    assert!(
-        !text.contains("7501;state=error"),
-        "OSC payload leaked into buffer:\n{text}"
-    );
-    assert!(text.contains("TitleSafe"), "clean title missing:\n{text}");
-    assert!(
-        text.contains("CommentClean"),
-        "clean comment missing:\n{text}"
-    );
-
-    let mut overview_state = sample_detail_with_graph(false);
-    if let Some(detail_state) = overview_state.detail.as_mut() {
-        detail_state.select_tab(DetailTab::OverviewDiscussion);
-        if let Some(detail) = detail_state.detail.as_mut() {
+            detail.revision.summary_md =
+                "Body\x1b]7501;state=error\x1b\\\u{9b}31mClean\x07".to_string();
             detail.revision.tests[0].scope = "tui\x1b]7501;state=error\x1b\\unit\x07".to_string();
         }
     }
-    let ov_text = buffer_text(&render_to_buffer(&overview_state, 80, 24));
-    assert!(
-        !ov_text.contains('\x1b') && !ov_text.contains('\x07'),
-        "control char leaked into compact overview:\n{ov_text}"
-    );
-    assert!(
-        !ov_text.contains("7501;state=error"),
-        "OSC payload leaked into compact overview:\n{ov_text}"
-    );
-    assert!(
-        ov_text.contains("(tuiunit)"),
-        "sanitized test scope missing in compact overview:\n{ov_text}"
-    );
+
+    for (w, h) in [(80, 24), (160, 45)] {
+        let text = buffer_text(&render_to_buffer(&state, w, h));
+        assert!(!text.contains('\x1b'), "ESC leaked at {w}x{h}:\n{text}");
+        assert!(!text.contains('\x07'), "BEL leaked at {w}x{h}:\n{text}");
+        assert!(
+            !text.contains('\u{9b}'),
+            "CSI C1 leaked at {w}x{h}:\n{text}"
+        );
+        assert!(
+            !text.contains("7501;state=error"),
+            "OSC payload leaked at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("TitleSafe"),
+            "clean title missing at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("BodyClean"),
+            "clean summary missing at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("tuiunit"),
+            "sanitized test scope missing at {w}x{h}:\n{text}"
+        );
+    }
 }
 
 #[test]
@@ -997,7 +722,7 @@ fn finding_detail_and_prompts_modal_scroll_lower_content_into_view_at_80x24() {
     let after = buffer_text(&render_to_buffer(&findings_state, 80, 24));
     assert!(
         after.contains("References:") && after.contains("tui/src/auth/token.rs:2-3 (check)"),
-        "finding detail max scroll did not clamp to References/Discussion:\n{after}"
+        "finding detail max scroll did not clamp to References:\n{after}"
     );
 
     let long_prompt = (0..30)

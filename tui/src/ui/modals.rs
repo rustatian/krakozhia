@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::pb;
-use crate::state::{AppState, ModalState, PendingLeaveAction};
+use crate::state::{AppState, ModalState};
 
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_TEXT, FG_WARNING, centered_rect,
@@ -51,15 +51,13 @@ pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ),
         ModalState::Search { query } => render_search(frame, area, query),
         ModalState::DesignDoc { scroll } => render_design_doc(frame, area, state, *scroll),
-        ModalState::UnsavedDrafts { action } => render_unsaved_drafts(frame, area, *action),
         ModalState::SubmitFixPlan {
             queued_count,
             use_queued,
         } => render_submit_fix_plan(frame, area, *queued_count, *use_queued),
-        ModalState::RevisionPicker {
-            compare,
-            selected_index,
-        } => render_revision_picker(frame, area, state, *compare, *selected_index),
+        ModalState::RevisionPicker { selected_index } => {
+            render_revision_picker(frame, area, state, *selected_index);
+        }
     }
 }
 
@@ -89,10 +87,11 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
             "Global / Detail",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  1-4: Tab   Esc: Inbox   q: Quit"),
-        Line::from("  a: Approve  R: Reopen  A: Archive"),
-        Line::from("  D: Del  u: Audit  x: Cancel"),
-        Line::from("  o: Temporal  p: Prompts  ?: Help"),
+        Line::from("  1-3: Tab   Esc: Inbox   q: Quit"),
+        Line::from("  v: Rev   a: Approve   R: Reopen"),
+        Line::from("  A: Archive  D: Del  u: Audit"),
+        Line::from("  x: Cancel  o: Temporal  p: Prompts"),
+        Line::from("  ?: Help"),
         Line::default(),
         Line::from(Span::styled(
             "Inbox",
@@ -100,7 +99,8 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         )),
         Line::from("  Tab/h/l: Status   /: Filter"),
         Line::from("  j/k: Move   Enter: Open"),
-        Line::default(),
+    ];
+    let right = vec![
         Line::from(Span::styled(
             "1:Graph",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
@@ -113,34 +113,21 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
         Line::from("  f: Queue  s: Skip  0: Reset"),
-        Line::from("  S: Stage  F: Plan  m: Ask"),
-        Line::from("  g: Jump   h: Hidden  c: Clear"),
-    ];
-    let right = vec![
-        Line::from(Span::styled(
-            "3:Changes",
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  Tab: Tree/Diff  t: All/Findings"),
-        Line::from("  /: Filter  H: Hunk/Full  z: Fold"),
-        Line::from("  n/N: Next/Prev hunk  v: Viewed"),
-        Line::from("  r: Rev  c: Compare  i: Comment"),
+        Line::from("  S: Stage  F: Plan  h: Hidden"),
+        Line::from("  c: Clear  J/K: Scroll"),
         Line::default(),
         Line::from(Span::styled(
-            "4:Overview & Discussion",
+            "3:Overview",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  d: Design doc   n: New comment"),
-        Line::from("  r: Reply   e: Resolve/Reopen"),
-        Line::from("  J/K: Reading order"),
-        Line::from("  Enter: Jump file"),
+        Line::from("  d: Design doc"),
         Line::default(),
         Line::from(Span::styled(
-            "Composer / Modals",
+            "Modals",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Ctrl+S: Send   Enter: Newline"),
-        Line::from("  Esc: Close (guards drafts)"),
+        Line::from("  j/k: Move   PgUp/PgDn: Scroll"),
+        Line::from("  Enter: Select   Esc: Close"),
     ];
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -363,28 +350,6 @@ fn render_design_doc(frame: &mut Frame<'_>, area: Rect, state: &AppState, scroll
     );
 }
 
-fn render_unsaved_drafts(frame: &mut Frame<'_>, area: Rect, action: PendingLeaveAction) {
-    let target = match action {
-        PendingLeaveAction::Quit => "quit",
-        PendingLeaveAction::BackToInbox => "return to the inbox",
-        PendingLeaveAction::DiscardComposer => "close this composer",
-    };
-    let inner = modal_frame(frame, area, 60, 32, "Unsaved Drafts");
-    let lines = vec![
-        Line::from(Span::styled(
-            "You have unsaved draft text.",
-            Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(format!("Discard draft and {target}?")),
-        Line::default(),
-        Line::from(Span::styled(
-            "[d / Enter: Discard]   [Esc: Keep Editing]",
-            muted_style(),
-        )),
-    ];
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-}
-
 fn render_submit_fix_plan(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -424,15 +389,9 @@ fn render_revision_picker(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
-    compare: bool,
     selected_index: usize,
 ) {
-    let title = if compare {
-        "Compare Revision"
-    } else {
-        "Select Revision"
-    };
-    let inner = modal_frame(frame, area, 62, 54, title);
+    let inner = modal_frame(frame, area, 62, 54, "Select Revision");
     let revisions = state
         .detail
         .as_ref()
@@ -440,18 +399,17 @@ fn render_revision_picker(
         .map(|d| d.revisions.as_slice())
         .unwrap_or(&[]);
 
-    let mut entries = Vec::new();
-    if compare {
-        entries.push("Base (no compare)".to_string());
-    }
-    for rev in revisions {
-        entries.push(format!(
-            "r{}  {}  {}",
-            rev.revision,
-            truncate_chars(&rev.head_sha, 8),
-            truncate_chars(&rev.step_summary_md, 24)
-        ));
-    }
+    let entries: Vec<String> = revisions
+        .iter()
+        .map(|rev| {
+            format!(
+                "r{}  {}  {}",
+                rev.revision,
+                truncate_chars(&rev.head_sha, 8),
+                truncate_chars(&rev.step_summary_md, 24)
+            )
+        })
+        .collect();
     if entries.is_empty() {
         frame.render_widget(
             Paragraph::new("No revisions available.").style(muted_style()),

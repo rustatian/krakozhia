@@ -5,10 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::pb;
-use crate::state::{
-    AppState, DetailState, DetailTab, Route, ToastLevel, approve_disabled_reason,
-    open_comment_count,
-};
+use crate::state::{AppState, DetailState, DetailTab, Route, ToastLevel, approve_disabled_reason};
 
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING,
@@ -54,7 +51,6 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
     let title_spans = if let Some(detail) = detail_state.detail.as_ref() {
         let (status_label, status_color) = review_status_badge(detail.review.status);
         let (agent_label, agent_color) = agent_presence_label(detail_state);
-        let open_comments = open_comment_count(&detail.comments);
         let mut spans = vec![
             Span::styled("← ", muted_style()),
             Span::styled(
@@ -65,20 +61,14 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
             badge_span(status_label, status_color),
             Span::styled(format!(" r{}", detail.revision.revision), muted_style()),
         ];
-        if detail_state.compare_revision > 0 {
+        if let Some(notice) = detail_state.pending_revision_notice.as_ref() {
             spans.push(Span::styled(
-                format!(" vs r{}", detail_state.compare_revision),
-                Style::new().fg(FG_ACCENT),
+                format!(" [new r{}]", notice.revision),
+                Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
             ));
         }
         spans.push(Span::raw("  "));
         spans.push(Span::styled(agent_label, Style::new().fg(agent_color)));
-        if open_comments > 0 {
-            spans.push(Span::styled(
-                format!("  c:{open_comments}"),
-                Style::new().fg(FG_WARNING),
-            ));
-        }
         spans
     } else {
         vec![Span::styled(
@@ -130,11 +120,11 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
             .and_then(approve_disabled_reason)
             .map_or("a:Approve", |_| "a:Approve(blocked)");
         tab_spans.push(Span::styled(
-            format!(" {approve_hint} R:Reopen A:Archive D:Del u:Audit x:Cancel o:Temporal p:Prompts ?:Help"),
+            format!(" {approve_hint} v:Rev R:Reopen A:Archive D:Del u:Audit x:Cancel o:Temporal p:Prompts ?:Help"),
             muted_style(),
         ));
     } else {
-        tab_spans.push(Span::styled(" ?:Help q:Quit", muted_style()));
+        tab_spans.push(Span::styled(" v:Rev ?:Help q:Quit", muted_style()));
     }
 
     frame.render_widget(
@@ -176,7 +166,7 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 "Tab/hl:Status  j/k:Select  /:Filter  Enter:Open  a:Approve  A:Archive  R:Reopen  u:Audit  ?:Help  q:Quit"
             }
             Route::Detail { .. } => {
-                "1-4:Tabs  Esc:Inbox  a:Approve  u:Audit  x:Cancel  o:Temporal  p:Prompts  ?:Help  q:Quit"
+                "1-3:Tabs  Esc:Inbox  v:Rev  a:Approve  u:Audit  x:Cancel  o:Temporal  p:Prompts  ?:Help  q:Quit"
             }
         };
         Span::styled(

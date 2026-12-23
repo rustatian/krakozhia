@@ -13,10 +13,9 @@ use crate::pb::workspace_service_client::WorkspaceServiceClient;
 
 use super::error::ApiError;
 use super::types::{
-    CompareFileResult, CompareReviewFileParams, CreateReviewCommentParams, GetReviewParams,
-    ListReviewsFilter, PromptsCatalog, ReviewAuditDetail, ReviewAuditRunPrompt, ReviewComment,
-    ReviewDetail, ReviewFile, ReviewInfo, ReviewStreamItem, ReviewSummary, ServerMeta,
-    StartReviewAuditParams, SubmitFixPlanParams, WorkspaceStreamItem,
+    GetReviewParams, ListReviewsFilter, PromptsCatalog, ReviewAuditDetail, ReviewAuditRunPrompt,
+    ReviewDetail, ReviewInfo, ReviewStreamItem, ReviewSummary, ServerMeta, StartReviewAuditParams,
+    SubmitFixPlanParams, WorkspaceStreamItem,
 };
 use super::url::normalize_grpc_url;
 
@@ -181,7 +180,6 @@ impl ApiClient {
                     let req = tonic::Request::new(pb::WatchReviewEventsRequest {
                         review_id,
                         role: pb::StreamRole::Viewer as i32,
-                        after_comment: 0,
                         ignore_approved: false,
                         ignore_approved_revision: 0,
                     });
@@ -230,62 +228,10 @@ impl ApiClient {
                 review_id: params.review_id,
                 revision: params.revision,
                 files_mode: params.files_mode as i32,
-                compare_revision: params.compare_revision,
             }))
             .await?
             .into_inner();
         Ok(ReviewDetail::from(resp))
-    }
-
-    pub async fn get_review_file(
-        &self,
-        review_id: &str,
-        file_id: i64,
-    ) -> Result<ReviewFile, ApiError> {
-        let mut client = review_client(&self.channel);
-        let resp = client
-            .get_review_file(rpc_request(pb::GetReviewFileRequest {
-                review_id: review_id.to_string(),
-                file_id,
-            }))
-            .await?
-            .into_inner();
-        Ok(resp.file.map(Into::into).unwrap_or_default())
-    }
-
-    pub async fn compare_review_file(
-        &self,
-        params: CompareReviewFileParams,
-    ) -> Result<CompareFileResult, ApiError> {
-        let mut client = review_client(&self.channel);
-        let resp = client
-            .compare_review_file(rpc_request(pb::CompareReviewFileRequest {
-                review_id: params.review_id,
-                base_revision: params.base_revision,
-                head_revision: params.head_revision,
-                path: params.path,
-            }))
-            .await?
-            .into_inner();
-        Ok(CompareFileResult::from(resp))
-    }
-
-    pub async fn set_review_file_viewed(
-        &self,
-        review_id: &str,
-        file_id: i64,
-        viewed: bool,
-    ) -> Result<bool, ApiError> {
-        let mut client = review_client(&self.channel);
-        let resp = client
-            .set_review_file_viewed(rpc_request(pb::SetReviewFileViewedRequest {
-                review_id: review_id.to_string(),
-                file_id,
-                viewed,
-            }))
-            .await?
-            .into_inner();
-        Ok(resp.viewed)
     }
 
     pub async fn update_review_status(
@@ -315,47 +261,6 @@ impl ApiClient {
             .await?
             .into_inner();
         Ok(resp.deleted)
-    }
-
-    pub async fn create_review_comment(
-        &self,
-        params: CreateReviewCommentParams,
-    ) -> Result<ReviewComment, ApiError> {
-        let mut client = review_client(&self.channel);
-        let resp = client
-            .create_review_comment(rpc_request(pb::CreateReviewCommentRequest {
-                review_id: params.review_id,
-                revision: params.revision,
-                parent_id: params.parent_id,
-                file_path: params.file_path,
-                side: params.side as i32,
-                start_line: params.start_line,
-                end_line: params.end_line,
-                code_snippet: params.code_snippet,
-                body: params.body,
-                references: params.references.into_iter().map(Into::into).collect(),
-            }))
-            .await?
-            .into_inner();
-        Ok(resp.comment.map(Into::into).unwrap_or_default())
-    }
-
-    pub async fn update_review_comment_status(
-        &self,
-        review_id: &str,
-        comment_id: i64,
-        status: pb::CommentStatus,
-    ) -> Result<ReviewComment, ApiError> {
-        let mut client = review_client(&self.channel);
-        let resp = client
-            .update_review_comment_status(rpc_request(pb::UpdateReviewCommentStatusRequest {
-                review_id: review_id.to_string(),
-                comment_id,
-                status: status as i32,
-            }))
-            .await?
-            .into_inner();
-        Ok(resp.comment.map(Into::into).unwrap_or_default())
     }
 
     pub async fn start_review_audit(
@@ -428,26 +333,6 @@ impl ApiClient {
             .await?
             .into_inner();
         Ok(resp.prompts.into_iter().map(Into::into).collect())
-    }
-
-    pub async fn ask_review_finding(
-        &self,
-        review_id: &str,
-        audit_id: &str,
-        finding_id: i64,
-        body_md: &str,
-    ) -> Result<ReviewAuditDetail, ApiError> {
-        let mut client = review_client(&self.channel);
-        let resp = client
-            .ask_review_finding(rpc_request(pb::AskReviewFindingRequest {
-                review_id: review_id.to_string(),
-                audit_id: audit_id.to_string(),
-                finding_id,
-                body_md: body_md.to_string(),
-            }))
-            .await?
-            .into_inner();
-        Ok(resp.audit.map(Into::into).unwrap_or_default())
     }
 
     pub async fn set_review_finding_decision(
@@ -826,7 +711,6 @@ mod tests {
                     current_revision: rev,
                     agent_status: pb::AgentPresenceStatus::Listening as i32,
                     watchers: 1,
-                    replying_comment_id: 0,
                 },
             )),
         }
@@ -881,7 +765,7 @@ mod tests {
             ScriptedAttempt::GatedFrames {
                 frames: vec![
                     Ok(pb_initial_state(1)),
-                    Ok(pb_review_event("comment.created")),
+                    Ok(pb_review_event("audit.updated")),
                 ],
                 close: close_rx,
             },
@@ -911,7 +795,7 @@ mod tests {
         ));
         assert!(matches!(
             e3,
-            StreamEvent::Item(ReviewStreamItem::Event(ref ev)) if ev.event == "comment.created"
+            StreamEvent::Item(ReviewStreamItem::Event(ref ev)) if ev.event == "audit.updated"
         ));
         assert!(matches!(e4, StreamEvent::Reconnecting { attempt: 1, .. }));
     }
@@ -922,7 +806,7 @@ mod tests {
             ScriptedAttempt::Frames(vec![
                 Ok(pb::WatchReviewEventsResponse { payload: None }),
                 Ok(pb_review_event("review.deleted")),
-                Ok(pb_review_event("comment.created")),
+                Ok(pb_review_event("audit.updated")),
             ]),
             ScriptedAttempt::Frames(Vec::new()),
         ])

@@ -8,9 +8,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 
 use crate::api::ReviewFinding;
 use crate::pb;
-use crate::state::{
-    AppState, ComposerTarget, DetailState, can_interact_with_fix_queue, is_actionable_finding,
-};
+use crate::state::{AppState, DetailState, can_interact_with_fix_queue, is_actionable_finding};
 
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, badge_span, border_style,
@@ -72,7 +70,7 @@ pub fn queue_counts(detail_state: &DetailState) -> QueueCounts {
     counts
 }
 
-/// Renders the `2:Findings` view with summary strip, list, detail, composer, and queue bar.
+/// Renders the `2:Findings` view with summary strip, list, detail, and queue bar.
 pub fn render_findings(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if area.width < 10 || area.height < 6 {
         return;
@@ -99,16 +97,11 @@ pub fn render_findings(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     };
 
-    let has_ask_composer = detail_state
-        .composer
-        .as_ref()
-        .is_some_and(|c| matches!(c.target, ComposerTarget::AskFinding { .. }));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(2),
             Constraint::Min(4),
-            Constraint::Length(if has_ask_composer { 4 } else { 0 }),
             Constraint::Length(2),
         ])
         .split(area);
@@ -161,29 +154,6 @@ pub fn render_findings(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         render_finding_detail(frame, split[1], selected, detail_state.detail_scroll);
     }
 
-    if has_ask_composer && let Some(composer) = detail_state.composer.as_ref() {
-        let title = if composer.submitting {
-            " Ask Reviewer [Sending…] "
-        } else {
-            " Ask Reviewer [Ctrl+S:Send | Esc:Cancel] "
-        };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(focused_border_style())
-            .title(title);
-        let body_lines: Vec<Line<'_>> = composer
-            .body
-            .lines()
-            .map(|l| Line::from(sanitize_terminal_text(l)))
-            .collect();
-        frame.render_widget(
-            Paragraph::new(body_lines)
-                .wrap(Wrap { trim: false })
-                .block(block),
-            chunks[2],
-        );
-    }
-
     let counts = queue_counts(detail_state);
     let interactive = can_interact_with_fix_queue(
         detail.review.status,
@@ -191,7 +161,7 @@ pub fn render_findings(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         counts.eligible,
         detail.agent_online,
     );
-    render_queue_bar(frame, chunks[3], counts, interactive);
+    render_queue_bar(frame, chunks[2], counts, interactive);
 }
 
 fn render_summary_strip(
@@ -468,22 +438,6 @@ fn render_finding_detail(
             muted_style(),
         )));
     }
-    if !finding.messages.is_empty() {
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            format!("Discussion ({}):", finding.messages.len()),
-            Style::new().fg(FG_PURPLE).add_modifier(Modifier::BOLD),
-        )));
-        for msg in &finding.messages {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("[{:?}/{:?}] ", msg.author, msg.stance),
-                    Style::new().fg(FG_ACCENT),
-                ),
-                Span::raw(single_line_excerpt(&msg.body_md, 160)),
-            ]));
-        }
-    }
 
     let inner = block.inner(area);
     let total_lines = wrapped_line_count(&lines, inner.width);
@@ -518,7 +472,7 @@ fn render_queue_bar(frame: &mut Frame<'_>, area: Rect, counts: QueueCounts, inte
     ]);
     let line2 = Line::from(Span::styled(
         truncate_chars(
-            " f:Queue  s:Skip  0:Reset  S:Stage Confirmed  F:Submit Plan  m:Ask  g:Jump  h:Hidden",
+            " f:Queue  s:Skip  0:Reset  S:Stage Confirmed  F:Submit Plan  h:Hidden  c:Clear",
             area.width as usize,
         ),
         muted_style(),

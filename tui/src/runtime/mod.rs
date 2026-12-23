@@ -2,7 +2,6 @@ mod keys;
 mod rpc;
 mod terminal;
 
-use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,15 +10,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use crossterm::event::Event;
 use krakozhia_tui::api::{
-    ApiClient, CreateReviewCommentParams, ReviewAuditDetail, ReviewAuditRunPrompt, ReviewComment,
-    ReviewDetail, ReviewInfo, ReviewSummary, StreamEvent, WorkspaceStreamItem, resolve_grpc_url,
+    ApiClient, ReviewAuditDetail, ReviewAuditRunPrompt, ReviewDetail, ReviewInfo, ReviewSummary,
+    StreamEvent, WorkspaceStreamItem, resolve_grpc_url,
 };
-use krakozhia_tui::diff::SyntaxHighlighter;
 use krakozhia_tui::pb;
 use krakozhia_tui::rex::{RexResumeToken, RexStatusReport};
 use krakozhia_tui::state::{
-    AnimClock, AppState, CachedFile, ComposerTarget, DetailState, FileCacheKey, InboxStatusFilter,
-    Route, StreamEffect,
+    AnimClock, AppState, DetailState, InboxStatusFilter, Route, StreamEffect,
 };
 use krakozhia_tui::ui::render;
 use ratatui::Terminal;
@@ -29,8 +26,8 @@ use tokio::sync::mpsc;
 
 use self::keys::handle_key_event;
 use self::rpc::{
-    ReviewStreamHandle, apply_action_result, dispatch_effects, recv_review_event, spawn_get_review,
-    start_review_stream, sync_rex_reports, sync_toast_expiry,
+    ReviewStreamHandle, apply_action_result, apply_workspace_delta_and_react, dispatch_effects,
+    recv_review_event, spawn_get_review, start_review_stream, sync_rex_reports, sync_toast_expiry,
 };
 use self::terminal::{
     ExitReason, TerminalGuard, build_exit_sequences, current_unix_secs, emit_raw_sequences,
@@ -61,9 +58,7 @@ pub(super) enum RuntimeEffect {
     FetchReview {
         review_id: String,
         revision: i32,
-        compare_revision: i32,
     },
-    EnsureSelectedFileLoaded,
     ApproveReview {
         review_id: String,
         expected_revision: i32,
@@ -115,26 +110,6 @@ pub(super) enum RuntimeEffect {
         audit_id: String,
         use_queued: bool,
     },
-    AskFinding {
-        review_id: String,
-        audit_id: String,
-        finding_id: i64,
-        body_md: String,
-    },
-    ToggleFileViewed {
-        review_id: String,
-        file_id: i64,
-        viewed: bool,
-    },
-    CreateComment {
-        target: ComposerTarget,
-        params: CreateReviewCommentParams,
-    },
-    UpdateCommentStatus {
-        review_id: String,
-        comment_id: i64,
-        status: pb::CommentStatus,
-    },
 }
 
 pub(super) enum ActionResult {
@@ -144,12 +119,7 @@ pub(super) enum ActionResult {
     },
     LoadedReview {
         revision: i32,
-        compare_revision: i32,
         result: Result<Box<ReviewDetail>, String>,
-    },
-    LoadedFile {
-        key: FileCacheKey,
-        result: Result<Option<CachedFile>, String>,
     },
     UpdatedReviewStatus {
         result: Result<ReviewInfo, String>,
@@ -162,28 +132,8 @@ pub(super) enum ActionResult {
         message: &'static str,
         result: Result<ReviewAuditDetail, String>,
     },
-    AskedFinding {
-        review_id: String,
-        audit_id: String,
-        finding_id: i64,
-        result: Result<ReviewAuditDetail, String>,
-    },
     LoadedPrompts {
         result: Result<Vec<ReviewAuditRunPrompt>, String>,
-    },
-    ToggledFileViewed {
-        review_id: String,
-        file_id: i64,
-        result: Result<bool, String>,
-    },
-    CreatedComment {
-        review_id: String,
-        target: ComposerTarget,
-        result: Result<ReviewComment, String>,
-    },
-    UpdatedCommentStatus {
-        review_id: String,
-        result: Result<ReviewComment, String>,
     },
     LoadedTemporalFallback {
         url: String,
@@ -192,9 +142,7 @@ pub(super) enum ActionResult {
 
 struct RuntimeContext {
     client: ApiClient,
-    highlighter: Arc<SyntaxHighlighter>,
     action_tx: mpsc::Sender<ActionResult>,
-    in_flight_files: HashSet<FileCacheKey>,
     review_stream: Option<ReviewStreamHandle>,
     temporal_ui_fallback: Option<String>,
     toast_expires_at: Option<Instant>,
@@ -217,7 +165,6 @@ pub async fn run(
     let grpc_url = resolve_grpc_url(grpc_url_arg.as_deref())
         .context("failed to resolve Krakozhia gRPC URL")?;
     let client = ApiClient::connect(&grpc_url).context("failed to create gRPC client")?;
-    let highlighter = Arc::new(SyntaxHighlighter::new());
 
     install_panic_hook();
     let _terminal_guard = TerminalGuard::enter()?;
@@ -231,9 +178,7 @@ pub async fn run(
     let mut state = AppState::new();
     let mut ctx = RuntimeContext {
         client: client.clone(),
-        highlighter: Arc::clone(&highlighter),
         action_tx: action_tx.clone(),
-        in_flight_files: HashSet::new(),
         review_stream: None,
         temporal_ui_fallback: None,
         toast_expires_at: None,
@@ -264,7 +209,7 @@ pub async fn run(
         };
         state.detail = Some(DetailState::new(review_id.clone()));
         start_review_stream(&mut ctx, review_id.clone());
-        spawn_get_review(&ctx, review_id, 0, 0);
+        spawn_get_review(&ctx, review_id, 0);
     }
 
     let mut sigterm = signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
@@ -277,7 +222,7 @@ pub async fn run(
     sync_rex_reports(&state, &mut ctx);
     let exit_reason = loop {
         terminal
-            .draw(|frame| render(frame, &state, &highlighter))
+            .draw(|frame| render(frame, &state))
             .context("failed to render TUI frame")?;
 
         let desired_interval = AnimClock::tick_interval(state.has_active_audit());
@@ -321,7 +266,7 @@ pub async fn run(
                         state.apply_workspace_snapshot(*snap);
                     }
                     Some(StreamEvent::Item(WorkspaceStreamItem::Delta(delta))) => {
-                        state.apply_workspace_delta(*delta);
+                        apply_workspace_delta_and_react(*delta, &mut state, &mut ctx);
                     }
                     Some(StreamEvent::Reconnecting { error, .. }) => {
                         state.connected = false;
@@ -346,13 +291,15 @@ pub async fn run(
                             let effect = state.apply_review_stream_item(item);
                             match effect {
                                 StreamEffect::RefreshDetail => {
-                                    let rev = state.detail.as_ref().map_or(0, |d| d.viewed_revision);
-                                    let cmp = state.detail.as_ref().map_or(0, |d| d.compare_revision);
-                                    spawn_get_review(&ctx, stream_review_id, rev, cmp);
+                                    let rev = state
+                                        .detail
+                                        .as_ref()
+                                        .filter(|d| !d.follow_latest)
+                                        .map_or(0, |d| d.viewed_revision);
+                                    spawn_get_review(&ctx, stream_review_id, rev);
                                 }
                                 StreamEffect::Deleted => {
                                     ctx.review_stream = None;
-                                    ctx.in_flight_files.clear();
                                 }
                                 StreamEffect::None => {}
                             }

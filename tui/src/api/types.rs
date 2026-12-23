@@ -141,7 +141,7 @@ pub enum WorkspaceStreamItem {
     Delta(Box<pb::WorkspaceDelta>),
 }
 
-/// Optional code excerpt attached to findings, comments, or diagram nodes.
+/// Optional code excerpt attached to findings or diagram nodes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodeReference {
     pub file_path: String,
@@ -342,7 +342,6 @@ pub struct ReviewSummary {
     pub file_count: i32,
     pub added_lines: i32,
     pub deleted_lines: i32,
-    pub open_comment_count: i32,
     pub latest_revision_status: pb::RevisionStatus,
     pub audit_summary: Option<ReviewAuditSummary>,
 }
@@ -355,14 +354,13 @@ impl From<pb::ReviewSummary> for ReviewSummary {
             file_count: s.file_count,
             added_lines: s.added_lines,
             deleted_lines: s.deleted_lines,
-            open_comment_count: s.open_comment_count,
             latest_revision_status: proto_enum(s.latest_revision_status),
             audit_summary: s.audit_summary.map(Into::into),
         }
     }
 }
 
-/// Compact revision descriptor for revision and compare selectors.
+/// Compact revision descriptor for revision selectors.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewRevisionInfo {
     pub revision: i32,
@@ -415,7 +413,6 @@ pub struct ReviewRevision {
     pub summary_md: String,
     pub step_summary_md: String,
     pub tests: Vec<ReviewTestEntry>,
-    pub reading_order: Vec<String>,
     pub diagram: Option<ReviewDiagram>,
     pub diagram_mermaid: String,
     pub guidance_from_revision: i32,
@@ -434,7 +431,6 @@ impl From<pb::ReviewRevision> for ReviewRevision {
             summary_md: r.summary_md,
             step_summary_md: r.step_summary_md,
             tests: r.tests.into_iter().map(Into::into).collect(),
-            reading_order: r.reading_order,
             diagram: r.diagram.map(Into::into),
             diagram_mermaid: r.diagram_mermaid,
             guidance_from_revision: r.guidance_from_revision,
@@ -442,174 +438,6 @@ impl From<pb::ReviewRevision> for ReviewRevision {
             status: proto_enum(r.status),
             source_agent: r.source_agent,
             created_at: ts_seconds(r.created_at),
-        }
-    }
-}
-
-/// File entry returned when requesting `FILES_MODE_METADATA`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReviewFileMeta {
-    pub id: i64,
-    pub review_id: String,
-    pub revision: i32,
-    pub path: String,
-    pub old_path: String,
-    pub change_type: pb::FileChangeType,
-    pub language: String,
-    pub added_lines: i32,
-    pub deleted_lines: i32,
-    pub before_sha: String,
-    pub after_sha: String,
-    pub omitted_reason: String,
-    pub viewed: bool,
-}
-
-impl From<pb::ReviewFileMeta> for ReviewFileMeta {
-    fn from(f: pb::ReviewFileMeta) -> Self {
-        Self {
-            id: f.id,
-            review_id: f.review_id,
-            revision: f.revision,
-            path: f.path,
-            old_path: f.old_path,
-            change_type: proto_enum(f.change_type),
-            language: f.language,
-            added_lines: f.added_lines,
-            deleted_lines: f.deleted_lines,
-            before_sha: f.before_sha,
-            after_sha: f.after_sha,
-            omitted_reason: f.omitted_reason,
-            viewed: f.viewed,
-        }
-    }
-}
-
-/// Lazy-loaded file contents and unified patch returned by `GetReviewFile`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReviewFile {
-    pub id: i64,
-    pub review_id: String,
-    pub revision: i32,
-    pub path: String,
-    pub old_path: String,
-    pub change_type: pb::FileChangeType,
-    pub language: String,
-    pub added_lines: i32,
-    pub deleted_lines: i32,
-    pub before_content: String,
-    pub after_content: String,
-    pub before_sha: String,
-    pub after_sha: String,
-    pub unified_diff: String,
-    pub omitted_reason: String,
-    pub viewed: bool,
-}
-
-impl From<pb::ReviewFile> for ReviewFile {
-    fn from(f: pb::ReviewFile) -> Self {
-        Self {
-            id: f.id,
-            review_id: f.review_id,
-            revision: f.revision,
-            path: f.path,
-            old_path: f.old_path,
-            change_type: proto_enum(f.change_type),
-            language: f.language,
-            added_lines: f.added_lines,
-            deleted_lines: f.deleted_lines,
-            before_content: f.before_content,
-            after_content: f.after_content,
-            before_sha: f.before_sha,
-            after_sha: f.after_sha,
-            unified_diff: f.unified_diff,
-            omitted_reason: f.omitted_reason,
-            viewed: f.viewed,
-        }
-    }
-}
-
-/// Inter-revision file diff contents returned by `CompareReviewFile`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CompareFileResult {
-    pub path: String,
-    pub old_path: String,
-    pub change_type: pb::FileChangeType,
-    pub language: String,
-    pub before_content: String,
-    pub after_content: String,
-    pub omitted_reason: String,
-    pub unchanged: bool,
-}
-
-impl From<pb::CompareReviewFileResponse> for CompareFileResult {
-    fn from(r: pb::CompareReviewFileResponse) -> Self {
-        Self {
-            path: r.path,
-            old_path: r.old_path,
-            change_type: proto_enum(r.change_type),
-            language: r.language,
-            before_content: r.before_content,
-            after_content: r.after_content,
-            omitted_reason: r.omitted_reason,
-            unchanged: r.unchanged,
-        }
-    }
-}
-
-/// Inline comment record on a review revision or general discussion thread.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReviewComment {
-    pub id: i64,
-    pub review_id: String,
-    pub revision: i32,
-    pub parent_id: Option<i64>,
-    pub file_path: String,
-    pub side: pb::CommentSide,
-    pub start_line: i32,
-    pub end_line: i32,
-    pub code_snippet: String,
-    pub author: pb::CommentAuthor,
-    pub body: String,
-    pub status: pb::CommentStatus,
-    pub references: Vec<CodeReference>,
-    pub created_at: Option<i64>,
-    pub updated_at: Option<i64>,
-}
-
-impl From<pb::ReviewComment> for ReviewComment {
-    fn from(c: pb::ReviewComment) -> Self {
-        Self {
-            id: c.id,
-            review_id: c.review_id,
-            revision: c.revision,
-            parent_id: c.parent_id,
-            file_path: c.file_path,
-            side: proto_enum(c.side),
-            start_line: c.start_line,
-            end_line: c.end_line,
-            code_snippet: c.code_snippet,
-            author: proto_enum(c.author),
-            body: c.body,
-            status: proto_enum(c.status),
-            references: c.references.into_iter().map(Into::into).collect(),
-            created_at: ts_seconds(c.created_at),
-            updated_at: ts_seconds(c.updated_at),
-        }
-    }
-}
-
-/// Grouped root comment and its single-level replies.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReviewCommentThread {
-    pub root: ReviewComment,
-    pub replies: Vec<ReviewComment>,
-}
-
-impl From<pb::ReviewCommentThread> for ReviewCommentThread {
-    fn from(t: pb::ReviewCommentThread) -> Self {
-        Self {
-            root: t.root.map(Into::into).unwrap_or_default(),
-            replies: t.replies.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -748,36 +576,6 @@ impl From<pb::ReviewAuditRun> for ReviewAuditRun {
     }
 }
 
-/// Threaded Q&A or rebuttal message attached to a `ReviewFinding`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReviewFindingMessage {
-    pub id: i64,
-    pub finding_id: i64,
-    pub reply_to_message_id: i64,
-    pub author: pb::FindingMessageAuthor,
-    pub reviewer: String,
-    pub stance: pb::FindingStance,
-    pub body_md: String,
-    pub references: Vec<CodeReference>,
-    pub created_at: Option<i64>,
-}
-
-impl From<pb::ReviewFindingMessage> for ReviewFindingMessage {
-    fn from(m: pb::ReviewFindingMessage) -> Self {
-        Self {
-            id: m.id,
-            finding_id: m.finding_id,
-            reply_to_message_id: m.reply_to_message_id,
-            author: proto_enum(m.author),
-            reviewer: m.reviewer,
-            stance: proto_enum(m.stance),
-            body_md: m.body_md,
-            references: m.references.into_iter().map(Into::into).collect(),
-            created_at: ts_seconds(m.created_at),
-        }
-    }
-}
-
 /// AI reviewer finding with triage and human fix-queue state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewFinding {
@@ -805,10 +603,8 @@ pub struct ReviewFinding {
     pub references: Vec<CodeReference>,
     pub triage_status: pb::FindingTriageStatus,
     pub main_agent_note: String,
-    pub main_agent_rebuttals: i32,
     pub human_decision: pb::FindingFixDecision,
     pub fixed_in_revision: i32,
-    pub messages: Vec<ReviewFindingMessage>,
     pub created_at: Option<i64>,
     pub updated_at: Option<i64>,
 }
@@ -861,10 +657,8 @@ impl From<pb::ReviewFinding> for ReviewFinding {
             references: f.references.into_iter().map(Into::into).collect(),
             triage_status: proto_enum(f.triage_status),
             main_agent_note: f.main_agent_note,
-            main_agent_rebuttals: f.main_agent_rebuttals,
             human_decision: proto_enum(f.human_decision),
             fixed_in_revision: f.fixed_in_revision,
-            messages: f.messages.into_iter().map(Into::into).collect(),
             created_at: ts_seconds(f.created_at),
             updated_at: ts_seconds(f.updated_at),
         }
@@ -944,37 +738,11 @@ pub struct ReviewDetail {
     pub review: ReviewInfo,
     pub revisions: Vec<ReviewRevisionInfo>,
     pub revision: ReviewRevision,
-    pub files_meta: Vec<ReviewFileMeta>,
-    pub compare_files_meta: Vec<ReviewFileMeta>,
-    pub comments: Vec<ReviewCommentThread>,
     pub latest_audit: Option<ReviewAuditDetail>,
 }
 
 impl From<pb::GetReviewResponse> for ReviewDetail {
     fn from(r: pb::GetReviewResponse) -> Self {
-        let mut files_meta: Vec<ReviewFileMeta> =
-            r.files_meta.into_iter().map(Into::into).collect();
-        if files_meta.is_empty() && !r.files.is_empty() {
-            files_meta = r
-                .files
-                .into_iter()
-                .map(|f| ReviewFileMeta {
-                    id: f.id,
-                    review_id: f.review_id,
-                    revision: f.revision,
-                    path: f.path,
-                    old_path: f.old_path,
-                    change_type: proto_enum(f.change_type),
-                    language: f.language,
-                    added_lines: f.added_lines,
-                    deleted_lines: f.deleted_lines,
-                    before_sha: f.before_sha,
-                    after_sha: f.after_sha,
-                    omitted_reason: f.omitted_reason,
-                    viewed: f.viewed,
-                })
-                .collect();
-        }
         Self {
             url: r.url,
             audit_workflow_url: r.audit_workflow_url,
@@ -982,9 +750,6 @@ impl From<pb::GetReviewResponse> for ReviewDetail {
             review: r.review.map(Into::into).unwrap_or_default(),
             revisions: r.revisions.into_iter().map(Into::into).collect(),
             revision: r.revision.map(Into::into).unwrap_or_default(),
-            files_meta,
-            compare_files_meta: r.compare_files_meta.into_iter().map(Into::into).collect(),
-            comments: r.comments.into_iter().map(Into::into).collect(),
             latest_audit: r.latest_audit.map(Into::into),
         }
     }
@@ -998,7 +763,6 @@ pub struct ReviewInitialState {
     pub current_revision: i32,
     pub agent_status: pb::AgentPresenceStatus,
     pub watchers: i32,
-    pub replying_comment_id: i64,
 }
 
 impl From<pb::ReviewInitialState> for ReviewInitialState {
@@ -1009,7 +773,6 @@ impl From<pb::ReviewInitialState> for ReviewInitialState {
             current_revision: s.current_revision,
             agent_status: proto_enum(s.agent_status),
             watchers: s.watchers,
-            replying_comment_id: s.replying_comment_id,
         }
     }
 }
@@ -1024,12 +787,8 @@ pub struct ReviewStreamEvent {
     pub audit_id: String,
     pub audit_status: String,
     pub finding_id: i64,
-    pub comment: Option<ReviewComment>,
-    pub file_id: i64,
-    pub viewed: Option<bool>,
     pub agent_status: pb::AgentPresenceStatus,
     pub watchers: i32,
-    pub replying_comment_id: i64,
     pub audit_detail: Option<ReviewAuditDetail>,
     pub review_summary: Option<ReviewSummary>,
 }
@@ -1044,12 +803,8 @@ impl From<pb::ReviewEvent> for ReviewStreamEvent {
             audit_id: e.audit_id,
             audit_status: e.audit_status,
             finding_id: e.finding_id,
-            comment: e.comment.map(Into::into),
-            file_id: e.file_id,
-            viewed: e.viewed,
             agent_status: proto_enum(e.agent_status),
             watchers: e.watchers,
-            replying_comment_id: e.replying_comment_id,
             audit_detail: e.audit_detail.map(Into::into),
             review_summary: e.review_summary.map(Into::into),
         }
@@ -1078,43 +833,17 @@ pub struct GetReviewParams {
     pub review_id: String,
     pub revision: i32,
     pub files_mode: pb::FilesMode,
-    pub compare_revision: i32,
 }
 
 impl GetReviewParams {
-    /// Creates metadata-mode `GetReview` parameters matching lazy diff loading.
-    pub fn metadata(review_id: impl Into<String>, revision: i32, compare_revision: i32) -> Self {
+    /// Creates metadata-mode `GetReview` parameters to avoid fetching file contents.
+    pub fn metadata(review_id: impl Into<String>, revision: i32) -> Self {
         Self {
             review_id: review_id.into(),
             revision,
             files_mode: pb::FilesMode::Metadata,
-            compare_revision,
         }
     }
-}
-
-/// Parameters for `ReviewService.CompareReviewFile`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompareReviewFileParams {
-    pub review_id: String,
-    pub base_revision: i32,
-    pub head_revision: i32,
-    pub path: String,
-}
-
-/// Parameters for `ReviewService.CreateReviewComment`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CreateReviewCommentParams {
-    pub review_id: String,
-    pub revision: i32,
-    pub parent_id: Option<i64>,
-    pub file_path: String,
-    pub side: pb::CommentSide,
-    pub start_line: i32,
-    pub end_line: i32,
-    pub code_snippet: String,
-    pub body: String,
-    pub references: Vec<CodeReference>,
 }
 
 /// Parameters for `ReviewService.StartReviewAudit`.

@@ -188,15 +188,6 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
                 ));
             }
-            if summary.open_comment_count > 0 {
-                if !info_parts.is_empty() {
-                    info_parts.push(Span::raw(" "));
-                }
-                info_parts.push(Span::styled(
-                    format!("c:{}", summary.open_comment_count),
-                    Style::new().fg(FG_WARNING),
-                ));
-            }
             if !wide && (summary.added_lines > 0 || summary.deleted_lines > 0) {
                 if !info_parts.is_empty() {
                     info_parts.push(Span::raw(" "));

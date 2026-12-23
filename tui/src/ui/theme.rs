@@ -7,12 +7,6 @@ use crate::pb;
 pub const BG_SURFACE: Color = Color::Rgb(20, 23, 29);
 pub const BG_PANEL: Color = Color::Rgb(28, 32, 40);
 pub const BG_SELECTED: Color = Color::Rgb(42, 54, 72);
-pub const BG_ADDED: Color = Color::Rgb(20, 48, 32);
-pub const BG_ADDED_EMPH: Color = Color::Rgb(34, 88, 52);
-pub const BG_DELETED: Color = Color::Rgb(58, 24, 28);
-pub const BG_DELETED_EMPH: Color = Color::Rgb(104, 38, 44);
-pub const BG_FINDING_TINT: Color = Color::Rgb(58, 48, 20);
-pub const BG_COMMENT_CARD: Color = Color::Rgb(32, 39, 51);
 pub const FG_TEXT: Color = Color::Rgb(226, 232, 240);
 pub const FG_MUTED: Color = Color::Rgb(140, 152, 170);
 pub const FG_ACCENT: Color = Color::Rgb(96, 175, 255);
@@ -156,7 +150,6 @@ pub const fn audit_status_badge(status: pb::AuditStatus) -> (&'static str, Color
         pb::AuditStatus::Queued => ("QUEUED", FG_WARNING),
         pb::AuditStatus::Reviewing => ("REVIEW", FG_ACCENT),
         pb::AuditStatus::AwaitingTriage => ("TRIAGE", FG_ACCENT),
-        pb::AuditStatus::RebuttalRunning => ("REBUT", FG_PURPLE),
         pb::AuditStatus::AwaitingHuman => ("HUMAN", FG_WARNING),
         pb::AuditStatus::FixesApproved => ("FIXING", FG_PURPLE),
         pb::AuditStatus::Completed => ("DONE", FG_SUCCESS),
@@ -193,7 +186,6 @@ pub const fn severity_badge(severity: pb::FindingSeverity) -> (&'static str, Col
 pub const fn triage_badge(status: pb::FindingTriageStatus) -> (&'static str, Color) {
     match status {
         pb::FindingTriageStatus::Confirmed => ("CONF", FG_SUCCESS),
-        pb::FindingTriageStatus::Disputed => ("DISP", FG_WARNING),
         pb::FindingTriageStatus::Dismissed => ("DISM", FG_MUTED),
         pb::FindingTriageStatus::Pending | pb::FindingTriageStatus::Unspecified => {
             ("PEND", FG_ACCENT)
@@ -209,27 +201,6 @@ pub const fn decision_badge(decision: pb::FindingFixDecision) -> (&'static str, 
         pb::FindingFixDecision::Pending | pb::FindingFixDecision::Unspecified => {
             ("PEND", FG_WARNING)
         }
-    }
-}
-
-/// Returns a short display label and color for a comment status.
-pub const fn comment_status_badge(status: pb::CommentStatus) -> (&'static str, Color) {
-    match status {
-        pb::CommentStatus::Open => ("OPEN", FG_WARNING),
-        pb::CommentStatus::Addressed => ("ADDR", FG_ACCENT),
-        pb::CommentStatus::Resolved => ("DONE", FG_SUCCESS),
-        pb::CommentStatus::Unspecified => ("UNKN", FG_MUTED),
-    }
-}
-
-/// Returns a single-letter label and color for a file change type.
-pub const fn file_change_badge(change_type: pb::FileChangeType) -> (&'static str, Color) {
-    match change_type {
-        pb::FileChangeType::Added => ("A", FG_SUCCESS),
-        pb::FileChangeType::Deleted => ("D", FG_ERROR),
-        pb::FileChangeType::Renamed => ("R", FG_PURPLE),
-        pb::FileChangeType::Context => ("C", FG_MUTED),
-        pb::FileChangeType::Modified | pb::FileChangeType::Unspecified => ("M", FG_WARNING),
     }
 }
 

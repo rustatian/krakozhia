@@ -1,14 +1,11 @@
-use crate::api::{ReviewAuditRun, ReviewCommentThread, ReviewDetail, ReviewFinding, ReviewSummary};
+use crate::api::{ReviewAuditRun, ReviewDetail, ReviewFinding, ReviewSummary};
 use crate::pb;
 
 /// Returns true when an audit status blocks approving the review.
 pub fn is_blocking_audit_status(status: pb::AuditStatus) -> bool {
     matches!(
         status,
-        pb::AuditStatus::Queued
-            | pb::AuditStatus::Reviewing
-            | pb::AuditStatus::AwaitingTriage
-            | pb::AuditStatus::RebuttalRunning
+        pb::AuditStatus::Queued | pb::AuditStatus::Reviewing | pb::AuditStatus::AwaitingTriage
     )
 }
 
@@ -20,7 +17,7 @@ pub fn is_terminal_audit_status(status: pb::AuditStatus) -> bool {
     )
 }
 
-/// Returns true when a finding is active in the main findings and changes views.
+/// Returns true when a finding is active in the main findings view.
 pub fn is_actionable_finding(finding: &ReviewFinding) -> bool {
     finding.duplicate_of_id.is_none()
         && finding.fixed_in_revision == 0
@@ -58,14 +55,6 @@ pub fn can_interact_with_fix_queue(
         || (audit_status == pb::AuditStatus::AwaitingTriage && !agent_online)
 }
 
-/// Counts open root comment threads on a review detail payload.
-pub fn open_comment_count(threads: &[ReviewCommentThread]) -> usize {
-    threads
-        .iter()
-        .filter(|thread| thread.root.status == pb::CommentStatus::Open)
-        .count()
-}
-
 /// Returns the blocking reason when review approval must stay disabled.
 pub fn approve_disabled_reason(detail: &ReviewDetail) -> Option<&'static str> {
     let max_revision = detail
@@ -83,9 +72,6 @@ pub fn approve_disabled_reason(detail: &ReviewDetail) -> Option<&'static str> {
     if detail.review.status == pb::ReviewStatus::Archived {
         return Some("Reopen this archived review before approving.");
     }
-    if open_comment_count(&detail.comments) > 0 {
-        return Some("Resolve all open comments before approving.");
-    }
     if detail
         .latest_audit
         .as_ref()
@@ -101,8 +87,7 @@ pub fn can_approve_summary(summary: &ReviewSummary) -> bool {
     !matches!(
         summary.review.status,
         pb::ReviewStatus::Approved | pb::ReviewStatus::Archived
-    ) && summary.open_comment_count == 0
-        && summary.latest_revision_status != pb::RevisionStatus::Draft
+    ) && summary.latest_revision_status != pb::RevisionStatus::Draft
         && !summary
             .audit_summary
             .as_ref()
@@ -113,8 +98,8 @@ pub fn can_approve_summary(summary: &ReviewSummary) -> bool {
 mod tests {
     use super::*;
     use crate::api::{
-        ReviewAudit, ReviewAuditDetail, ReviewAuditSummary, ReviewComment, ReviewInfo,
-        ReviewRevision, ReviewRevisionInfo,
+        ReviewAudit, ReviewAuditDetail, ReviewAuditSummary, ReviewInfo, ReviewRevision,
+        ReviewRevisionInfo,
     };
 
     #[test]
@@ -138,10 +123,6 @@ mod tests {
             },
             Case {
                 status: pb::AuditStatus::AwaitingTriage,
-                expected: true,
-            },
-            Case {
-                status: pb::AuditStatus::RebuttalRunning,
                 expected: true,
             },
             Case {
@@ -196,10 +177,6 @@ mod tests {
             },
             Case {
                 status: pb::AuditStatus::AwaitingTriage,
-                expected: false,
-            },
-            Case {
-                status: pb::AuditStatus::RebuttalRunning,
                 expected: false,
             },
             Case {
@@ -502,7 +479,6 @@ mod tests {
             review_status: pb::ReviewStatus,
             rev_num: i32,
             rev_status: pb::RevisionStatus,
-            open_comment: bool,
             audit_status: Option<pb::AuditStatus>,
             expected: Option<&'static str>,
         }
@@ -512,52 +488,38 @@ mod tests {
                 review_status: pb::ReviewStatus::Open,
                 rev_num: 2,
                 rev_status: pb::RevisionStatus::Ready,
-                open_comment: false,
                 audit_status: Some(pb::AuditStatus::Completed),
                 expected: None,
             },
             Case {
-                name: "older revision beats draft, archived, comments, and audit",
+                name: "older revision beats draft, archived, and audit",
                 review_status: pb::ReviewStatus::Archived,
                 rev_num: 1,
                 rev_status: pb::RevisionStatus::Draft,
-                open_comment: true,
                 audit_status: Some(pb::AuditStatus::Reviewing),
                 expected: Some("Switch to the latest revision before approving."),
             },
             Case {
-                name: "draft revision beats archived, comments, and audit",
+                name: "draft revision beats archived and audit",
                 review_status: pb::ReviewStatus::Archived,
                 rev_num: 2,
                 rev_status: pb::RevisionStatus::Draft,
-                open_comment: true,
                 audit_status: Some(pb::AuditStatus::Reviewing),
                 expected: Some("Cannot approve a draft revision before it is ready."),
             },
             Case {
-                name: "archived review beats comments and audit",
+                name: "archived review beats audit",
                 review_status: pb::ReviewStatus::Archived,
                 rev_num: 2,
                 rev_status: pb::RevisionStatus::Ready,
-                open_comment: true,
                 audit_status: Some(pb::AuditStatus::Reviewing),
                 expected: Some("Reopen this archived review before approving."),
-            },
-            Case {
-                name: "open comment beats blocking audit",
-                review_status: pb::ReviewStatus::Open,
-                rev_num: 2,
-                rev_status: pb::RevisionStatus::Ready,
-                open_comment: true,
-                audit_status: Some(pb::AuditStatus::Reviewing),
-                expected: Some("Resolve all open comments before approving."),
             },
             Case {
                 name: "blocking audit disables approve",
                 review_status: pb::ReviewStatus::Open,
                 rev_num: 2,
                 rev_status: pb::RevisionStatus::Ready,
-                open_comment: false,
                 audit_status: Some(pb::AuditStatus::AwaitingTriage),
                 expected: Some("Wait for or cancel the running audit before approving."),
             },
@@ -566,7 +528,6 @@ mod tests {
                 review_status: pb::ReviewStatus::Open,
                 rev_num: 2,
                 rev_status: pb::RevisionStatus::Ready,
-                open_comment: false,
                 audit_status: Some(pb::AuditStatus::AwaitingHuman),
                 expected: None,
             },
@@ -595,17 +556,6 @@ mod tests {
                     status: case.rev_status,
                     ..Default::default()
                 },
-                comments: if case.open_comment {
-                    vec![ReviewCommentThread {
-                        root: ReviewComment {
-                            status: pb::CommentStatus::Open,
-                            ..Default::default()
-                        },
-                        replies: Vec::new(),
-                    }]
-                } else {
-                    Vec::new()
-                },
                 latest_audit: case.audit_status.map(|status| ReviewAuditDetail {
                     audit: ReviewAudit {
                         status,
@@ -629,7 +579,6 @@ mod tests {
         struct Case {
             name: &'static str,
             status: pb::ReviewStatus,
-            open_comments: i32,
             rev_status: pb::RevisionStatus,
             audit_status: Option<pb::AuditStatus>,
             expected: bool,
@@ -638,7 +587,6 @@ mod tests {
             Case {
                 name: "open ready with completed audit",
                 status: pb::ReviewStatus::Open,
-                open_comments: 0,
                 rev_status: pb::RevisionStatus::Ready,
                 audit_status: Some(pb::AuditStatus::Completed),
                 expected: true,
@@ -646,7 +594,6 @@ mod tests {
             Case {
                 name: "changes requested with no blockers",
                 status: pb::ReviewStatus::ChangesRequested,
-                open_comments: 0,
                 rev_status: pb::RevisionStatus::Ready,
                 audit_status: None,
                 expected: true,
@@ -654,7 +601,6 @@ mod tests {
             Case {
                 name: "already approved",
                 status: pb::ReviewStatus::Approved,
-                open_comments: 0,
                 rev_status: pb::RevisionStatus::Ready,
                 audit_status: None,
                 expected: false,
@@ -662,15 +608,6 @@ mod tests {
             Case {
                 name: "archived review",
                 status: pb::ReviewStatus::Archived,
-                open_comments: 0,
-                rev_status: pb::RevisionStatus::Ready,
-                audit_status: None,
-                expected: false,
-            },
-            Case {
-                name: "open comments block",
-                status: pb::ReviewStatus::Open,
-                open_comments: 1,
                 rev_status: pb::RevisionStatus::Ready,
                 audit_status: None,
                 expected: false,
@@ -678,7 +615,6 @@ mod tests {
             Case {
                 name: "draft revision blocks",
                 status: pb::ReviewStatus::Open,
-                open_comments: 0,
                 rev_status: pb::RevisionStatus::Draft,
                 audit_status: None,
                 expected: false,
@@ -686,9 +622,8 @@ mod tests {
             Case {
                 name: "blocking audit blocks",
                 status: pb::ReviewStatus::Open,
-                open_comments: 0,
                 rev_status: pb::RevisionStatus::Ready,
-                audit_status: Some(pb::AuditStatus::RebuttalRunning),
+                audit_status: Some(pb::AuditStatus::AwaitingTriage),
                 expected: false,
             },
         ];
@@ -698,7 +633,6 @@ mod tests {
                     status: case.status,
                     ..Default::default()
                 },
-                open_comment_count: case.open_comments,
                 latest_revision_status: case.rev_status,
                 audit_summary: case.audit_status.map(|status| ReviewAuditSummary {
                     status,

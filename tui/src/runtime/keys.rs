@@ -1,45 +1,14 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use krakozhia_tui::api::CreateReviewCommentParams;
-use krakozhia_tui::diff::{DiffDocument, DiffLineKind, DisplayRow, build_folded_rows};
 use krakozhia_tui::pb;
 use krakozhia_tui::state::{
-    AppState, ComposerState, ComposerTarget, DetailState, DetailTab, FileCacheKey, FocusPane,
-    InboxStatusFilter, ModalState, PendingJump, PendingLeaveAction, Route, ToastLevel,
+    AppState, DetailState, DetailTab, FocusPane, InboxStatusFilter, ModalState, Route, ToastLevel,
     approve_disabled_reason, build_review_graph_layout, can_approve_summary,
     can_interact_with_fix_queue, is_blocking_audit_status,
-};
-use krakozhia_tui::ui::changes::{
-    TreeRow, active_files_meta, build_tree_rows, resolve_line_row, selected_file_meta,
 };
 use krakozhia_tui::ui::findings::{queue_counts, visible_findings};
 use krakozhia_tui::ui::graph::flattened_nodes;
 
 use super::{ExternalUrlKind, RuntimeEffect};
-
-fn request_quit(state: &mut AppState, effects: &mut Vec<RuntimeEffect>) {
-    if state.has_unsaved_drafts() {
-        state.modal = Some(ModalState::UnsavedDrafts {
-            action: PendingLeaveAction::Quit,
-        });
-        state.focus = FocusPane::Modal;
-    } else {
-        effects.push(RuntimeEffect::Quit);
-    }
-}
-
-fn request_back_to_inbox(state: &mut AppState, effects: &mut Vec<RuntimeEffect>) {
-    if state.has_unsaved_drafts() {
-        state.modal = Some(ModalState::UnsavedDrafts {
-            action: PendingLeaveAction::BackToInbox,
-        });
-        state.focus = FocusPane::Modal;
-    } else {
-        state.route = Route::Inbox;
-        state.detail = None;
-        state.focus = FocusPane::Main;
-        effects.push(RuntimeEffect::BackToInbox);
-    }
-}
 
 pub(super) fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Vec<RuntimeEffect> {
     let mut effects = Vec::new();
@@ -48,7 +17,7 @@ pub(super) fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Vec<Runti
     }
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        request_quit(state, &mut effects);
+        effects.push(RuntimeEffect::Quit);
         return effects;
     }
 
@@ -57,25 +26,8 @@ pub(super) fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Vec<Runti
         return effects;
     }
 
-    if matches!(&state.route, Route::Detail { .. })
-        && state.detail.as_ref().is_some_and(|d| d.composer.is_some())
-    {
-        handle_composer_key(state, key, &mut effects);
-        return effects;
-    }
-
-    if matches!(&state.route, Route::Detail { .. })
-        && state
-            .detail
-            .as_ref()
-            .is_some_and(|d| d.file_filter_active && d.active_tab == DetailTab::Changes)
-    {
-        handle_file_filter_key(state, key, &mut effects);
-        return effects;
-    }
-
     if key.code == KeyCode::Char('q') {
-        request_quit(state, &mut effects);
+        effects.push(RuntimeEffect::Quit);
         return effects;
     }
     if key.code == KeyCode::Char('?') {
@@ -319,31 +271,6 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             }
             _ => state.modal = Some(ModalState::DesignDoc { scroll }),
         },
-        ModalState::UnsavedDrafts { action } => match key.code {
-            KeyCode::Char('d' | 'D') | KeyCode::Enter => {
-                close_focus(state);
-                if let Some(detail) = state.detail.as_mut() {
-                    detail.composer = None;
-                }
-                match action {
-                    PendingLeaveAction::Quit => effects.push(RuntimeEffect::Quit),
-                    PendingLeaveAction::BackToInbox => {
-                        state.route = Route::Inbox;
-                        state.detail = None;
-                        effects.push(RuntimeEffect::BackToInbox);
-                    }
-                    PendingLeaveAction::DiscardComposer => {}
-                }
-            }
-            KeyCode::Esc | KeyCode::Char('n' | 'N') => {
-                state.focus = if state.detail.as_ref().is_some_and(|d| d.composer.is_some()) {
-                    FocusPane::Composer
-                } else {
-                    FocusPane::Main
-                };
-            }
-            _ => state.modal = Some(ModalState::UnsavedDrafts { action }),
-        },
         ModalState::SubmitFixPlan {
             queued_count,
             mut use_queued,
@@ -375,219 +302,45 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                 });
             }
         },
-        ModalState::RevisionPicker {
-            compare,
-            mut selected_index,
-        } => {
+        ModalState::RevisionPicker { mut selected_index } => {
             let max_entries = state
                 .detail
                 .as_ref()
                 .and_then(|d| d.detail.as_ref())
-                .map_or(0, |d| d.revisions.len() + usize::from(compare));
+                .map_or(0, |d| d.revisions.len());
             match key.code {
                 KeyCode::Esc => close_focus(state),
                 KeyCode::Down | KeyCode::Char('j') => {
                     if max_entries > 0 {
                         selected_index = (selected_index + 1).min(max_entries - 1);
                     }
-                    state.modal = Some(ModalState::RevisionPicker {
-                        compare,
-                        selected_index,
-                    });
+                    state.modal = Some(ModalState::RevisionPicker { selected_index });
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
                     selected_index = selected_index.saturating_sub(1);
-                    state.modal = Some(ModalState::RevisionPicker {
-                        compare,
-                        selected_index,
-                    });
+                    state.modal = Some(ModalState::RevisionPicker { selected_index });
                 }
                 KeyCode::Enter => {
                     close_focus(state);
                     if let Some(detail_state) = state.detail.as_mut()
                         && let Some(detail) = detail_state.detail.as_ref()
+                        && let Some(rev) = detail.revisions.get(selected_index)
                     {
                         let review_id = detail.review.id.clone();
-                        if compare {
-                            let next_compare = if selected_index == 0 {
-                                0
-                            } else {
-                                detail
-                                    .revisions
-                                    .get(selected_index - 1)
-                                    .map_or(0, |r| r.revision)
-                            };
-                            detail_state.compare_revision = next_compare;
-                            detail_state.selected_file_index = 0;
-                            detail_state.diff_scroll = 0;
-                            detail_state.pending_jump = None;
-                            effects.push(RuntimeEffect::FetchReview {
-                                review_id,
-                                revision: detail_state.viewed_revision,
-                                compare_revision: next_compare,
-                            });
-                        } else if let Some(rev) = detail.revisions.get(selected_index) {
-                            detail_state.viewed_revision = rev.revision;
-                            detail_state.selected_file_index = 0;
-                            detail_state.diff_scroll = 0;
-                            detail_state.pending_jump = None;
-                            detail_state.pending_revision_notice = None;
-                            effects.push(RuntimeEffect::FetchReview {
-                                review_id,
-                                revision: rev.revision,
-                                compare_revision: detail_state.compare_revision,
-                            });
-                        }
+                        detail_state.viewed_revision = rev.revision;
+                        detail_state.follow_latest = rev.revision >= detail.review.current_revision;
+                        detail_state.pending_revision_notice = None;
+                        effects.push(RuntimeEffect::FetchReview {
+                            review_id,
+                            revision: rev.revision,
+                        });
                     }
                 }
                 _ => {
-                    state.modal = Some(ModalState::RevisionPicker {
-                        compare,
-                        selected_index,
-                    });
+                    state.modal = Some(ModalState::RevisionPicker { selected_index });
                 }
             }
         }
-    }
-}
-
-fn handle_composer_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
-    let Some(detail_state) = state.detail.as_mut() else {
-        return;
-    };
-    let Some(composer) = detail_state.composer.as_mut() else {
-        return;
-    };
-
-    if composer.submitting {
-        return;
-    }
-
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
-        let body = composer.body.trim().to_string();
-        if body.is_empty() {
-            state.set_toast(ToastLevel::Warning, "Cannot submit an empty message.");
-            return;
-        }
-        composer.submitting = true;
-        let target = composer.target.clone();
-        let review_id = detail_state.review_id.clone();
-        let revision = detail_state.viewed_revision;
-
-        match target.clone() {
-            ComposerTarget::AskFinding {
-                finding_id,
-                audit_id,
-            } => effects.push(RuntimeEffect::AskFinding {
-                review_id,
-                audit_id,
-                finding_id,
-                body_md: body,
-            }),
-            ComposerTarget::GeneralComment => effects.push(RuntimeEffect::CreateComment {
-                target,
-                params: CreateReviewCommentParams {
-                    review_id,
-                    revision,
-                    parent_id: None,
-                    file_path: String::new(),
-                    side: pb::CommentSide::General,
-                    start_line: 0,
-                    end_line: 0,
-                    code_snippet: String::new(),
-                    body,
-                    references: Vec::new(),
-                },
-            }),
-            ComposerTarget::ThreadReply { parent_id } => {
-                effects.push(RuntimeEffect::CreateComment {
-                    target,
-                    params: CreateReviewCommentParams {
-                        review_id,
-                        revision,
-                        parent_id: Some(parent_id),
-                        file_path: String::new(),
-                        side: pb::CommentSide::General,
-                        start_line: 0,
-                        end_line: 0,
-                        code_snippet: String::new(),
-                        body,
-                        references: Vec::new(),
-                    },
-                });
-            }
-            ComposerTarget::InlineComment {
-                file_path,
-                side,
-                start_line,
-                end_line,
-                code_snippet,
-            } => effects.push(RuntimeEffect::CreateComment {
-                target,
-                params: CreateReviewCommentParams {
-                    review_id,
-                    revision,
-                    parent_id: None,
-                    file_path,
-                    side,
-                    start_line,
-                    end_line,
-                    code_snippet,
-                    body,
-                    references: Vec::new(),
-                },
-            }),
-        }
-        return;
-    }
-
-    match key.code {
-        KeyCode::Esc => {
-            if composer.has_text() {
-                state.modal = Some(ModalState::UnsavedDrafts {
-                    action: PendingLeaveAction::DiscardComposer,
-                });
-                state.focus = FocusPane::Modal;
-            } else {
-                detail_state.composer = None;
-                state.focus = FocusPane::Main;
-            }
-        }
-        KeyCode::Enter => composer.body.push('\n'),
-        KeyCode::Backspace => {
-            composer.body.pop();
-        }
-        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            composer.body.push(ch);
-        }
-        _ => {}
-    }
-}
-
-fn handle_file_filter_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
-    let Some(detail_state) = state.detail.as_mut() else {
-        return;
-    };
-    match key.code {
-        KeyCode::Esc => {
-            detail_state.file_filter.clear();
-            detail_state.file_filter_active = false;
-            detail_state.tree_cursor = 0;
-        }
-        KeyCode::Enter => {
-            detail_state.file_filter_active = false;
-            detail_state.tree_cursor = 0;
-            effects.push(RuntimeEffect::EnsureSelectedFileLoaded);
-        }
-        KeyCode::Backspace => {
-            detail_state.file_filter.pop();
-            detail_state.tree_cursor = 0;
-        }
-        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            detail_state.file_filter.push(ch);
-            detail_state.tree_cursor = 0;
-        }
-        _ => {}
     }
 }
 
@@ -646,7 +399,7 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                 } else {
                     state.set_toast(
                         ToastLevel::Warning,
-                        "Open review to resolve comments or wait for audit before approving.",
+                        "Wait for the running audit or draft revision before approving.",
                     );
                 }
             }
@@ -686,7 +439,10 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
 fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
     match key.code {
         KeyCode::Esc => {
-            request_back_to_inbox(state, effects);
+            state.route = Route::Inbox;
+            state.detail = None;
+            state.focus = FocusPane::Main;
+            effects.push(RuntimeEffect::BackToInbox);
             return;
         }
         KeyCode::Char('1') => {
@@ -703,14 +459,21 @@ fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runt
         }
         KeyCode::Char('3') => {
             if let Some(d) = state.detail.as_mut() {
-                d.select_tab(DetailTab::Changes);
+                d.select_tab(DetailTab::Overview);
             }
-            effects.push(RuntimeEffect::EnsureSelectedFileLoaded);
             return;
         }
-        KeyCode::Char('4') => {
-            if let Some(d) = state.detail.as_mut() {
-                d.select_tab(DetailTab::OverviewDiscussion);
+        KeyCode::Char('v') => {
+            if let Some(detail_state) = state.detail.as_ref()
+                && let Some(detail) = detail_state.detail.as_ref()
+            {
+                let selected_index = detail
+                    .revisions
+                    .iter()
+                    .position(|r| r.revision == detail_state.viewed_revision)
+                    .unwrap_or_else(|| detail.revisions.len().saturating_sub(1));
+                state.modal = Some(ModalState::RevisionPicker { selected_index });
+                state.focus = FocusPane::Modal;
             }
             return;
         }
@@ -836,12 +599,11 @@ fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runt
     let tab = state
         .detail
         .as_ref()
-        .map_or(DetailTab::Changes, |d| d.active_tab);
+        .map_or(DetailTab::Graph, |d| d.active_tab);
     match tab {
         DetailTab::Graph => handle_graph_key(state, key, effects),
         DetailTab::Findings => handle_findings_key(state, key, effects),
-        DetailTab::Changes => handle_changes_key(state, key, effects),
-        DetailTab::OverviewDiscussion => handle_overview_key(state, key, effects),
+        DetailTab::Overview => handle_overview_key(state, key),
     }
 }
 
@@ -974,33 +736,18 @@ fn require_fix_queue_writable(state: &mut AppState) -> Option<String> {
 }
 
 fn handle_findings_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
-    struct FindingTarget {
-        id: i64,
-        audit_id: String,
-        file_path: String,
-        side: pb::CommentSide,
-        start_line: i32,
-    }
-
     let Some(detail_state) = state.detail.as_ref() else {
         return;
     };
     let findings = visible_findings(detail_state);
-    let selected = findings
+    let selected_id = findings
         .get(
             detail_state
                 .selected_finding_index
                 .min(findings.len().saturating_sub(1)),
         )
-        .copied();
+        .map(|f| f.id);
     let review_id = detail_state.review_id.clone();
-    let selected_info = selected.map(|f| FindingTarget {
-        id: f.id,
-        audit_id: f.audit_id.clone(),
-        file_path: f.file_path.clone(),
-        side: f.side,
-        start_line: f.start_line,
-    });
     let finding_count = findings.len();
 
     match key.code {
@@ -1057,11 +804,11 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Ru
                 KeyCode::Char('s') => pb::FindingFixDecision::Rejected,
                 _ => pb::FindingFixDecision::Pending,
             };
-            if let Some(target) = selected_info {
+            if let Some(finding_id) = selected_id {
                 effects.push(RuntimeEffect::SetFindingDecision {
                     review_id,
                     audit_id,
-                    finding_id: target.id,
+                    finding_id,
                     decision,
                 });
             }
@@ -1088,462 +835,28 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Ru
                 state.focus = FocusPane::Modal;
             }
         }
-        KeyCode::Char('m') => {
-            if let (Some(target), Some(detail_state)) = (selected_info, state.detail.as_mut()) {
-                detail_state.composer = Some(ComposerState {
-                    target: ComposerTarget::AskFinding {
-                        finding_id: target.id,
-                        audit_id: target.audit_id,
-                    },
-                    body: String::new(),
-                    submitting: false,
-                });
-                state.focus = FocusPane::Composer;
-            }
-        }
-        KeyCode::Char('g') => {
-            let Some(target) = selected_info else {
-                return;
-            };
-            let Some(detail_state) = state.detail.as_mut() else {
-                return;
-            };
-            let target_idx = active_files_meta(detail_state)
-                .iter()
-                .position(|f| f.path == target.file_path);
-            let Some(idx) = target_idx else {
-                state.set_toast(ToastLevel::Warning, "Finding file not in revision.");
-                return;
-            };
-            detail_state.selected_file_index = idx;
-            let key = FileCacheKey {
-                review_id: detail_state.review_id.clone(),
-                revision: detail_state.viewed_revision,
-                compare_revision: detail_state.compare_revision,
-                path: target.file_path,
-            };
-            let target_line = target.start_line.max(1) as usize;
-            if let Some(cached) = detail_state.file_cache.get(&key) {
-                detail_state.diff_scroll = resolve_line_row(
-                    &cached.doc,
-                    detail_state.hunk_only,
-                    &mut detail_state.expanded_folds,
-                    target.side,
-                    target_line,
-                );
-                detail_state.pending_jump = None;
-            } else {
-                detail_state.diff_scroll = 0;
-                detail_state.pending_jump = Some(PendingJump {
-                    key,
-                    side: target.side,
-                    line: target_line,
-                });
-            }
-            detail_state.select_tab(DetailTab::Changes);
-            effects.push(RuntimeEffect::EnsureSelectedFileLoaded);
-        }
         _ => {}
     }
 }
 
-struct CommentAnchor {
-    side: pb::CommentSide,
-    line: i32,
-    snippet: String,
-}
-
-fn inline_comment_anchor(detail_state: &DetailState, path: &str) -> CommentAnchor {
-    let key = FileCacheKey {
-        review_id: detail_state.review_id.clone(),
-        revision: detail_state.viewed_revision,
-        compare_revision: detail_state.compare_revision,
-        path: path.to_string(),
-    };
-    if let Some(cached) = detail_state.file_cache.get(&key) {
-        let rows = build_folded_rows(
-            &cached.doc,
-            detail_state.hunk_only.then_some(3),
-            &detail_state.expanded_folds,
-        );
-        if let Some(DisplayRow::Line {
-            segment_ix,
-            line_ix,
-        }) = rows.get(detail_state.diff_scroll)
-            && let Some(line) = cached
-                .doc
-                .segments
-                .get(*segment_ix)
-                .and_then(|s| s.lines.get(*line_ix))
-        {
-            if let Some(new_line) = line.new_line {
-                return CommentAnchor {
-                    side: pb::CommentSide::After,
-                    line: new_line as i32,
-                    snippet: line.text.clone(),
-                };
-            }
-            if let Some(old_line) = line.old_line {
-                return CommentAnchor {
-                    side: pb::CommentSide::Before,
-                    line: old_line as i32,
-                    snippet: line.text.clone(),
-                };
-            }
-        }
-    }
-    CommentAnchor {
-        side: pb::CommentSide::File,
-        line: 0,
-        snippet: String::new(),
-    }
-}
-
-fn hunk_row_positions(doc: &DiffDocument, rows: &[DisplayRow]) -> Vec<usize> {
-    let mut positions = Vec::new();
-    let mut in_change = false;
-    for (row_idx, row) in rows.iter().enumerate() {
-        match row {
-            DisplayRow::HunkHeader { .. } => {
-                positions.push(row_idx);
-                in_change = true;
-            }
-            DisplayRow::Line {
-                segment_ix,
-                line_ix,
-            } => {
-                let is_change = doc
-                    .segments
-                    .get(*segment_ix)
-                    .and_then(|s| s.lines.get(*line_ix))
-                    .is_some_and(|l| l.kind != DiffLineKind::Context);
-                if is_change && !in_change {
-                    positions.push(row_idx);
-                }
-                in_change = is_change;
-            }
-            DisplayRow::Fold { .. } => in_change = false,
-        }
-    }
-    positions
-}
-
-fn current_diff_max_scroll(detail_state: &DetailState) -> usize {
-    let Some(meta) = selected_file_meta(detail_state) else {
-        return 0;
-    };
-    let key = FileCacheKey {
-        review_id: detail_state.review_id.clone(),
-        revision: detail_state.viewed_revision,
-        compare_revision: detail_state.compare_revision,
-        path: meta.path.clone(),
-    };
-    let Some(cached) = detail_state.file_cache.get(&key) else {
-        return 0;
-    };
-    let rows = build_folded_rows(
-        &cached.doc,
-        detail_state.hunk_only.then_some(3),
-        &detail_state.expanded_folds,
-    );
-    rows.len().saturating_sub(1)
-}
-
-fn handle_changes_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
-    let Some(detail_state) = state.detail.as_mut() else {
-        return;
-    };
-    match key.code {
-        KeyCode::Tab => {
-            detail_state.changes_focus_tree = !detail_state.changes_focus_tree;
-        }
-        KeyCode::Char('t') => {
-            detail_state.findings_only = !detail_state.findings_only;
-            detail_state.tree_cursor = 0;
-        }
-        KeyCode::Char('/') => {
-            detail_state.file_filter_active = true;
-        }
-        KeyCode::Char('H') => {
-            detail_state.hunk_only = !detail_state.hunk_only;
-            detail_state.diff_scroll = 0;
-        }
-        KeyCode::Char('r') => {
-            state.modal = Some(ModalState::RevisionPicker {
-                compare: false,
-                selected_index: 0,
-            });
-            state.focus = FocusPane::Modal;
-        }
-        KeyCode::Char('c') => {
-            state.modal = Some(ModalState::RevisionPicker {
-                compare: true,
-                selected_index: 0,
-            });
-            state.focus = FocusPane::Modal;
-        }
-        KeyCode::Char('v') => {
-            if let Some(meta) = selected_file_meta(detail_state) {
-                effects.push(RuntimeEffect::ToggleFileViewed {
-                    review_id: detail_state.review_id.clone(),
-                    file_id: meta.id,
-                    viewed: !meta.viewed,
-                });
-            }
-        }
-        KeyCode::Char('i') => {
-            if let Some(meta) = selected_file_meta(detail_state) {
-                let anchor = inline_comment_anchor(detail_state, &meta.path);
-                detail_state.composer = Some(ComposerState {
-                    target: ComposerTarget::InlineComment {
-                        file_path: meta.path.clone(),
-                        side: anchor.side,
-                        start_line: anchor.line,
-                        end_line: anchor.line,
-                        code_snippet: anchor.snippet,
-                    },
-                    body: String::new(),
-                    submitting: false,
-                });
-                state.focus = FocusPane::Composer;
-            }
-        }
-        KeyCode::Char('n') | KeyCode::Char('N') => {
-            let forward = key.code == KeyCode::Char('n');
-            if let Some(meta) = selected_file_meta(detail_state) {
-                let cache_key = FileCacheKey {
-                    review_id: detail_state.review_id.clone(),
-                    revision: detail_state.viewed_revision,
-                    compare_revision: detail_state.compare_revision,
-                    path: meta.path.clone(),
-                };
-                if let Some(cached) = detail_state.file_cache.get(&cache_key) {
-                    let rows = build_folded_rows(
-                        &cached.doc,
-                        detail_state.hunk_only.then_some(3),
-                        &detail_state.expanded_folds,
-                    );
-                    let hunks = hunk_row_positions(&cached.doc, &rows);
-                    if forward {
-                        if let Some(&next) =
-                            hunks.iter().find(|&&pos| pos > detail_state.diff_scroll)
-                        {
-                            detail_state.diff_scroll = next;
-                        }
-                    } else if let Some(&prev) = hunks
-                        .iter()
-                        .rev()
-                        .find(|&&pos| pos < detail_state.diff_scroll)
-                    {
-                        detail_state.diff_scroll = prev;
-                    }
-                }
-            }
-        }
-        KeyCode::Char('z') => {
-            if let Some(meta) = selected_file_meta(detail_state) {
-                let cache_key = FileCacheKey {
-                    review_id: detail_state.review_id.clone(),
-                    revision: detail_state.viewed_revision,
-                    compare_revision: detail_state.compare_revision,
-                    path: meta.path.clone(),
-                };
-                if let Some(cached) = detail_state.file_cache.get(&cache_key) {
-                    let rows = build_folded_rows(
-                        &cached.doc,
-                        detail_state.hunk_only.then_some(3),
-                        &detail_state.expanded_folds,
-                    );
-                    if let Some(fold_key) = rows.iter().find_map(|row| match row {
-                        DisplayRow::Fold { key, .. } => Some(*key),
-                        _ => None,
-                    }) {
-                        detail_state.expanded_folds.insert(fold_key);
-                    } else {
-                        detail_state.expanded_folds.clear();
-                        detail_state.diff_scroll = detail_state
-                            .diff_scroll
-                            .min(current_diff_max_scroll(detail_state));
-                    }
-                }
-            }
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if detail_state.changes_focus_tree {
-                let rows = build_tree_rows(detail_state);
-                if !rows.is_empty() {
-                    detail_state.tree_cursor = (detail_state.tree_cursor + 1).min(rows.len() - 1);
-                }
-            } else {
-                let max_scroll = current_diff_max_scroll(detail_state);
-                detail_state.diff_scroll =
-                    detail_state.diff_scroll.saturating_add(1).min(max_scroll);
-            }
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            if detail_state.changes_focus_tree {
-                detail_state.tree_cursor = detail_state.tree_cursor.saturating_sub(1);
-            } else {
-                detail_state.diff_scroll = detail_state.diff_scroll.saturating_sub(1);
-            }
-        }
-        KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right
-            if detail_state.changes_focus_tree =>
-        {
-            let rows = build_tree_rows(detail_state);
-            if let Some(row) = rows.get(detail_state.tree_cursor) {
-                match row {
-                    TreeRow::Dir {
-                        path, collapsed, ..
-                    } => {
-                        if *collapsed || key.code == KeyCode::Right {
-                            detail_state.collapsed_dirs.remove(path);
-                        } else {
-                            detail_state.collapsed_dirs.insert(path.clone());
-                        }
-                    }
-                    TreeRow::File {
-                        meta_index, depth, ..
-                    } => {
-                        if key.code == KeyCode::Left {
-                            if let Some(parent_idx) =
-                                rows[..detail_state.tree_cursor].iter().rposition(
-                                    |r| matches!(r, TreeRow::Dir { depth: d, .. } if *d < *depth),
-                                )
-                            {
-                                detail_state.tree_cursor = parent_idx;
-                            }
-                        } else {
-                            detail_state.selected_file_index = *meta_index;
-                            detail_state.diff_scroll = 0;
-                            detail_state.pending_jump = None;
-                            detail_state.changes_focus_tree = false;
-                            effects.push(RuntimeEffect::EnsureSelectedFileLoaded);
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn handle_overview_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
-    let Some(detail_state) = state.detail.as_mut() else {
-        return;
-    };
-    let Some(detail) = detail_state.detail.as_ref() else {
-        return;
-    };
-    let thread_count = detail.comments.len();
-    let reading_count = detail.revision.reading_order.len();
-
-    match key.code {
-        KeyCode::Char('d') => {
-            state.modal = Some(ModalState::DesignDoc { scroll: 0 });
-            state.focus = FocusPane::Modal;
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if thread_count > 0 {
-                detail_state.selected_thread_index =
-                    (detail_state.selected_thread_index + 1).min(thread_count - 1);
-            }
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            detail_state.selected_thread_index =
-                detail_state.selected_thread_index.saturating_sub(1);
-        }
-        KeyCode::Char('J') | KeyCode::Tab => {
-            if reading_count > 0 {
-                detail_state.reading_order_index =
-                    (detail_state.reading_order_index + 1) % reading_count;
-            }
-        }
-        KeyCode::Char('K') => {
-            if reading_count > 0 {
-                detail_state.reading_order_index =
-                    (detail_state.reading_order_index + reading_count - 1) % reading_count;
-            }
-        }
-        KeyCode::Enter => {
-            if let Some(path) = detail.revision.reading_order.get(
-                detail_state
-                    .reading_order_index
-                    .min(reading_count.saturating_sub(1)),
-            ) && let Some(idx) = active_files_meta(detail_state)
-                .iter()
-                .position(|f| f.path == *path)
-            {
-                detail_state.selected_file_index = idx;
-                detail_state.diff_scroll = 0;
-                detail_state.pending_jump = None;
-                detail_state.select_tab(DetailTab::Changes);
-                effects.push(RuntimeEffect::EnsureSelectedFileLoaded);
-            }
-        }
-        KeyCode::Char('n') => {
-            detail_state.composer = Some(ComposerState {
-                target: ComposerTarget::GeneralComment,
-                body: String::new(),
-                submitting: false,
-            });
-            state.focus = FocusPane::Composer;
-        }
-        KeyCode::Char('r') => {
-            if let Some(thread) = detail.comments.get(
-                detail_state
-                    .selected_thread_index
-                    .min(thread_count.saturating_sub(1)),
-            ) {
-                detail_state.composer = Some(ComposerState {
-                    target: ComposerTarget::ThreadReply {
-                        parent_id: thread.root.id,
-                    },
-                    body: String::new(),
-                    submitting: false,
-                });
-                state.focus = FocusPane::Composer;
-            }
-        }
-        KeyCode::Char('e') => {
-            if let Some(thread) = detail.comments.get(
-                detail_state
-                    .selected_thread_index
-                    .min(thread_count.saturating_sub(1)),
-            ) {
-                let next_status = if thread.root.status == pb::CommentStatus::Resolved {
-                    pb::CommentStatus::Open
-                } else {
-                    pb::CommentStatus::Resolved
-                };
-                effects.push(RuntimeEffect::UpdateCommentStatus {
-                    review_id: detail.review.id.clone(),
-                    comment_id: thread.root.id,
-                    status: next_status,
-                });
-            }
-        }
-        _ => {}
+fn handle_overview_key(state: &mut AppState, key: KeyEvent) {
+    if key.code == KeyCode::Char('d') {
+        state.modal = Some(ModalState::DesignDoc { scroll: 0 });
+        state.focus = FocusPane::Modal;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use krakozhia_tui::api::{
-        ReviewAudit, ReviewAuditDetail, ReviewDetail, ReviewFileMeta, ReviewFinding, ReviewInfo,
-        ReviewRevision,
+        ReviewAudit, ReviewAuditDetail, ReviewDetail, ReviewFinding, ReviewInfo, ReviewRevision,
+        ReviewRevisionInfo,
     };
-    use krakozhia_tui::diff::DiffFileStatus;
-    use krakozhia_tui::state::CachedFile;
 
     use super::*;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
-    }
-
-    fn ctrl_s() -> KeyEvent {
-        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
     }
 
     fn state_with_findings(
@@ -1566,21 +879,23 @@ mod tests {
                 current_revision: 2,
                 ..Default::default()
             },
+            revisions: vec![
+                ReviewRevisionInfo {
+                    revision: 1,
+                    status: pb::RevisionStatus::Ready,
+                    ..Default::default()
+                },
+                ReviewRevisionInfo {
+                    revision: 2,
+                    status: pb::RevisionStatus::Ready,
+                    ..Default::default()
+                },
+            ],
             revision: ReviewRevision {
                 revision: 2,
                 status: pb::RevisionStatus::Ready,
                 ..Default::default()
             },
-            files_meta: vec![ReviewFileMeta {
-                id: 1,
-                path: "src/old.rs".to_string(),
-                ..Default::default()
-            }],
-            compare_files_meta: vec![ReviewFileMeta {
-                id: 2,
-                path: "src/compare_only.rs".to_string(),
-                ..Default::default()
-            }],
             latest_audit: audit_status.map(|status| ReviewAuditDetail {
                 audit: ReviewAudit {
                     id: "aud_1".to_string(),
@@ -1594,7 +909,7 @@ mod tests {
                     audit_id: "aud_1".to_string(),
                     review_id: "rev_1".to_string(),
                     revision: 2,
-                    file_path: "src/compare_only.rs".to_string(),
+                    file_path: "src/lib.rs".to_string(),
                     side: pb::CommentSide::After,
                     start_line: 8,
                     triage_status: pb::FindingTriageStatus::Confirmed,
@@ -1607,6 +922,68 @@ mod tests {
         });
         state.detail = Some(detail);
         state
+    }
+
+    #[test]
+    fn detail_tabs_bind_1_2_3_and_ignore_4() {
+        let mut state = state_with_findings(pb::ReviewStatus::Open, None, false);
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('1')));
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.active_tab),
+            Some(DetailTab::Graph)
+        );
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('2')));
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.active_tab),
+            Some(DetailTab::Findings)
+        );
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('3')));
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.active_tab),
+            Some(DetailTab::Overview)
+        );
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('4')));
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.active_tab),
+            Some(DetailTab::Overview)
+        );
+    }
+
+    #[test]
+    fn revision_picker_sets_follow_latest_false_for_older_and_true_for_latest() {
+        let mut state = state_with_findings(pb::ReviewStatus::Open, None, false);
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('v')));
+        assert_eq!(
+            state.modal,
+            Some(ModalState::RevisionPicker { selected_index: 1 })
+        );
+        assert_eq!(state.focus, FocusPane::Modal);
+
+        // Select r1 (index 0 < current_revision 2).
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('k')));
+        let old_effects = handle_key_event(&mut state, key(KeyCode::Enter));
+        assert_eq!(
+            old_effects,
+            vec![RuntimeEffect::FetchReview {
+                review_id: "rev_1".to_string(),
+                revision: 1,
+            }]
+        );
+        assert!(state.detail.as_ref().is_some_and(|d| !d.follow_latest));
+        assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(1));
+
+        // Open again and pick r2 (index 1 == current_revision 2).
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('v')));
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('j')));
+        let latest_effects = handle_key_event(&mut state, key(KeyCode::Enter));
+        assert_eq!(
+            latest_effects,
+            vec![RuntimeEffect::FetchReview {
+                review_id: "rev_1".to_string(),
+                revision: 2,
+            }]
+        );
+        assert!(state.detail.as_ref().is_some_and(|d| d.follow_latest));
     }
 
     #[test]
@@ -1676,156 +1053,6 @@ mod tests {
     }
 
     #[test]
-    fn composer_keeps_draft_and_blocks_duplicate_submit_on_ctrl_s() {
-        let mut state = state_with_findings(
-            pb::ReviewStatus::Open,
-            Some(pb::AuditStatus::AwaitingHuman),
-            true,
-        );
-        if let Some(detail) = state.detail.as_mut() {
-            detail.composer = Some(ComposerState {
-                target: ComposerTarget::GeneralComment,
-                body: "Keep this draft".to_string(),
-                submitting: false,
-            });
-        }
-        let first = handle_key_event(&mut state, ctrl_s());
-        assert_eq!(first.len(), 1);
-        let composer = state
-            .detail
-            .as_ref()
-            .and_then(|d| d.composer.as_ref())
-            .expect("composer stays open");
-        assert!(composer.submitting);
-        assert_eq!(composer.body, "Keep this draft");
-
-        let duplicate = handle_key_event(&mut state, ctrl_s());
-        assert!(duplicate.is_empty());
-    }
-
-    #[test]
-    fn findings_jump_uses_compare_files_meta_and_expands_fold_for_row_index() {
-        let mut state = state_with_findings(
-            pb::ReviewStatus::Open,
-            Some(pb::AuditStatus::AwaitingHuman),
-            true,
-        );
-        let before = (1..=14)
-            .map(|i| format!("let line_{i} = {i};"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let after = (1..=14)
-            .map(|i| {
-                if i == 1 {
-                    "let line_1 = 99;".to_string()
-                } else {
-                    format!("let line_{i} = {i};")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let doc = DiffDocument::from_snapshots(
-            "src/compare_only.rs",
-            None,
-            DiffFileStatus::Modified,
-            "rust",
-            &before,
-            &after,
-        );
-        if let Some(detail) = state.detail.as_mut() {
-            detail.compare_revision = 1;
-            detail.hunk_only = true;
-            detail.file_cache.insert(
-                FileCacheKey {
-                    review_id: "rev_1".to_string(),
-                    revision: 2,
-                    compare_revision: 1,
-                    path: "src/compare_only.rs".to_string(),
-                },
-                CachedFile::from_doc(doc),
-            );
-        }
-
-        let effects = handle_key_event(&mut state, key(KeyCode::Char('g')));
-        assert_eq!(effects, vec![RuntimeEffect::EnsureSelectedFileLoaded]);
-        let detail = state.detail.as_ref().expect("detail");
-        assert_eq!(detail.active_tab, DetailTab::Changes);
-        assert_eq!(detail.selected_file_index, 0);
-        assert!(!detail.expanded_folds.is_empty());
-        // After expanding the single fold, line 8 appears at row index 8 (0-based, after 1 deleted + 1 added + 6 context lines).
-        assert_eq!(detail.diff_scroll, 8);
-    }
-
-    #[test]
-    fn changes_diff_scroll_clamps_to_folded_rows_length() {
-        let mut state = state_with_findings(
-            pb::ReviewStatus::Open,
-            Some(pb::AuditStatus::AwaitingHuman),
-            true,
-        );
-        let doc = DiffDocument::from_snapshots(
-            "src/old.rs",
-            None,
-            DiffFileStatus::Modified,
-            "rust",
-            "a\nb\n",
-            "a\nc\n",
-        );
-        if let Some(detail) = state.detail.as_mut() {
-            detail.select_tab(DetailTab::Changes);
-            detail.hunk_only = false;
-            detail.file_cache.insert(
-                FileCacheKey {
-                    review_id: "rev_1".to_string(),
-                    revision: 2,
-                    compare_revision: 0,
-                    path: "src/old.rs".to_string(),
-                },
-                CachedFile::from_doc(doc),
-            );
-        }
-        for _ in 0..10 {
-            let _ = handle_key_event(&mut state, key(KeyCode::Char('j')));
-        }
-        assert_eq!(state.detail.as_ref().map(|d| d.diff_scroll), Some(2));
-    }
-
-    #[test]
-    fn quit_and_esc_guard_unsaved_drafts() {
-        let mut state = state_with_findings(
-            pb::ReviewStatus::Open,
-            Some(pb::AuditStatus::AwaitingHuman),
-            true,
-        );
-        if let Some(detail) = state.detail.as_mut() {
-            detail.composer = Some(ComposerState {
-                target: ComposerTarget::GeneralComment,
-                body: "Unfinished note".to_string(),
-                submitting: false,
-            });
-        }
-        let esc_effects = handle_key_event(&mut state, key(KeyCode::Esc));
-        assert!(esc_effects.is_empty());
-        assert_eq!(
-            state.modal,
-            Some(ModalState::UnsavedDrafts {
-                action: PendingLeaveAction::DiscardComposer
-            })
-        );
-
-        state.modal = None;
-        let mut quit_effects = Vec::new();
-        request_quit(&mut state, &mut quit_effects);
-        assert!(quit_effects.is_empty());
-        assert_eq!(
-            state.modal,
-            Some(ModalState::UnsavedDrafts {
-                action: PendingLeaveAction::Quit
-            })
-        );
-    }
-
-    #[test]
     fn help_modal_stays_open_on_navigation_keys_and_closes_on_dismiss_keys() {
         for keep_key in [
             KeyCode::Char('j'),
@@ -1855,96 +1082,6 @@ mod tests {
             );
             assert_eq!(state.focus, FocusPane::Main);
         }
-    }
-
-    #[test]
-    fn unsaved_drafts_cancel_restores_composer_focus() {
-        let mut state = state_with_findings(
-            pb::ReviewStatus::Open,
-            Some(pb::AuditStatus::AwaitingHuman),
-            true,
-        );
-        if let Some(detail) = state.detail.as_mut() {
-            detail.composer = Some(ComposerState {
-                target: ComposerTarget::GeneralComment,
-                body: "Keep editing".to_string(),
-                submitting: false,
-            });
-        }
-        state.modal = Some(ModalState::UnsavedDrafts {
-            action: PendingLeaveAction::DiscardComposer,
-        });
-        state.focus = FocusPane::Modal;
-        let _ = handle_key_event(&mut state, key(KeyCode::Esc));
-        assert!(state.modal.is_none());
-        assert_eq!(state.focus, FocusPane::Composer);
-    }
-
-    #[test]
-    fn changes_z_collapse_clamps_scroll_and_left_on_file_moves_to_parent() {
-        let mut state = state_with_findings(
-            pb::ReviewStatus::Open,
-            Some(pb::AuditStatus::AwaitingHuman),
-            true,
-        );
-        let before = (1..=14)
-            .map(|i| format!("let line_{i} = {i};"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let after = (1..=14)
-            .map(|i| {
-                if i == 1 {
-                    "let line_1 = 99;".to_string()
-                } else {
-                    format!("let line_{i} = {i};")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if let Some(detail) = state.detail.as_mut() {
-            detail.select_tab(DetailTab::Changes);
-            detail.hunk_only = true;
-            detail.file_cache.insert(
-                FileCacheKey {
-                    review_id: "rev_1".to_string(),
-                    revision: 2,
-                    compare_revision: 0,
-                    path: "src/old.rs".to_string(),
-                },
-                CachedFile::from_doc(DiffDocument::from_snapshots(
-                    "src/old.rs",
-                    None,
-                    DiffFileStatus::Modified,
-                    "rust",
-                    &before,
-                    &after,
-                )),
-            );
-        }
-        // Expand fold then scroll to bottom, then collapse and verify clamp.
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('z')));
-        if let Some(detail) = state.detail.as_mut() {
-            detail.diff_scroll = 14;
-        }
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('z')));
-        let max_after_collapse = state.detail.as_ref().map_or(0, current_diff_max_scroll);
-        assert!(
-            state
-                .detail
-                .as_ref()
-                .is_some_and(|d| d.diff_scroll <= max_after_collapse)
-        );
-
-        // Focus tree on file row 1 under dir row 0; Left moves to parent without opening.
-        if let Some(detail) = state.detail.as_mut() {
-            detail.changes_focus_tree = true;
-            detail.tree_cursor = 1;
-        }
-        let effects = handle_key_event(&mut state, key(KeyCode::Left));
-        assert!(effects.is_empty());
-        let detail = state.detail.as_ref().expect("detail");
-        assert!(detail.changes_focus_tree);
-        assert_eq!(detail.tree_cursor, 0);
     }
 
     #[test]

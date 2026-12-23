@@ -33,8 +33,6 @@ pub enum Route {
 pub enum FocusPane {
     #[default]
     Main,
-    Sidebar,
-    Composer,
     Modal,
 }
 
@@ -52,14 +50,6 @@ pub enum ToastLevel {
 pub struct ToastState {
     pub level: ToastLevel,
     pub message: String,
-}
-
-/// Action deferred while confirming whether to discard unsaved draft text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PendingLeaveAction {
-    Quit,
-    BackToInbox,
-    DiscardComposer,
 }
 
 /// Active overlay dialog state.
@@ -91,15 +81,11 @@ pub enum ModalState {
     DesignDoc {
         scroll: usize,
     },
-    UnsavedDrafts {
-        action: PendingLeaveAction,
-    },
     SubmitFixPlan {
         queued_count: usize,
         use_queued: bool,
     },
     RevisionPicker {
-        compare: bool,
         selected_index: usize,
     },
 }
@@ -185,15 +171,6 @@ fn is_review_closed(status: pb::ReviewStatus) -> bool {
         status,
         pb::ReviewStatus::Approved | pb::ReviewStatus::Archived
     )
-}
-
-fn parse_comment_status(raw: &str) -> Option<pb::CommentStatus> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "open" => Some(pb::CommentStatus::Open),
-        "addressed" => Some(pb::CommentStatus::Addressed),
-        "resolved" => Some(pb::CommentStatus::Resolved),
-        _ => None,
-    }
 }
 
 fn rex_report(
@@ -289,7 +266,6 @@ impl AppState {
                     | ModalState::DesignDoc { .. }
                     | ModalState::SubmitFixPlan { .. }
                     | ModalState::RevisionPicker { .. }
-                    | ModalState::UnsavedDrafts { .. }
             )
         ) {
             self.modal = None;
@@ -297,7 +273,7 @@ impl AppState {
         true
     }
 
-    /// Stores a loaded `ReviewDetail` and auto-selects `DetailTab::Graph` on active audits.
+    /// Stores a loaded `ReviewDetail` into the active detail state.
     pub fn apply_review_detail(&mut self, detail: ReviewDetail) {
         let target_id = detail.review.id.clone();
         let slot = match &mut self.detail {
@@ -318,7 +294,6 @@ impl AppState {
                         detail_state.agent_status = init.agent_status;
                     }
                     detail_state.watchers = init.watchers;
-                    detail_state.replying_comment_id = init.replying_comment_id;
                     let next_online = is_detail_agent_online(detail_state);
                     if let Some(detail) = &mut detail_state.detail {
                         if init.agent_status != pb::AgentPresenceStatus::Unspecified {
@@ -373,7 +348,6 @@ impl AppState {
                 let was_online = is_detail_agent_online(detail_state);
                 detail_state.agent_status = ev.agent_status;
                 detail_state.watchers = ev.watchers;
-                detail_state.replying_comment_id = ev.replying_comment_id;
                 let next_online = is_detail_agent_online(detail_state);
                 if let Some(detail) = &mut detail_state.detail {
                     detail.agent_online = next_online;
@@ -382,31 +356,6 @@ impl AppState {
                     StreamEffect::RefreshDetail
                 } else {
                     StreamEffect::None
-                }
-            }
-            "file.viewed" => {
-                if let Some(viewed) = ev.viewed
-                    && detail_state.apply_file_viewed(ev.file_id, viewed)
-                {
-                    StreamEffect::None
-                } else {
-                    StreamEffect::RefreshDetail
-                }
-            }
-            "comment.created" | "comment.replied" | "comment.status" => {
-                let parent_status = (ev.event == "comment.replied")
-                    .then(|| parse_comment_status(&ev.status))
-                    .flatten();
-                let comment_ok = ev.comment.is_some_and(|comment| {
-                    detail_state.apply_comment_delta(comment, parent_status)
-                });
-                let summary_ok = ev
-                    .review_summary
-                    .is_none_or(|summary| detail_state.apply_review_summary_delta(summary));
-                if comment_ok && summary_ok {
-                    StreamEffect::None
-                } else {
-                    StreamEffect::RefreshDetail
                 }
             }
             "audit.updated" | "findings.fix_approved" | "agent_review.ready_for_triage" => {
@@ -439,31 +388,21 @@ impl AppState {
                     .detail
                     .as_ref()
                     .map_or(detail_state.viewed_revision, |d| d.revision.revision);
-                if ev.revision > current_rev {
-                    let has_drafts = detail_state.has_unsaved_drafts();
+                if detail_state.follow_latest {
+                    detail_state.pending_revision_notice = None;
+                    StreamEffect::RefreshDetail
+                } else if ev.revision > current_rev {
                     if detail_state
                         .pending_revision_notice
                         .as_ref()
                         .is_none_or(|notice| ev.revision > notice.revision)
                     {
-                        let message = if has_drafts {
-                            format!(
-                                "Revision r{} is ready. Open or compare when finished drafting.",
-                                ev.revision
-                            )
-                        } else {
-                            format!("New revision r{} is ready.", ev.revision)
-                        };
                         detail_state.pending_revision_notice = Some(RevisionNotice {
                             revision: ev.revision,
-                            message,
+                            message: format!("New revision r{} is ready.", ev.revision),
                         });
                     }
-                    if has_drafts {
-                        StreamEffect::None
-                    } else {
-                        StreamEffect::RefreshDetail
-                    }
+                    StreamEffect::None
                 } else {
                     StreamEffect::RefreshDetail
                 }
@@ -491,13 +430,6 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|audit| is_blocking_audit_status(audit.status))
         })
-    }
-
-    /// Returns true when the active review detail holds non-whitespace draft text.
-    pub fn has_unsaved_drafts(&self) -> bool {
-        self.detail
-            .as_ref()
-            .is_some_and(DetailState::has_unsaved_drafts)
     }
 
     /// Derives the `OSC 7501` Rex status report for the current application state.
@@ -630,16 +562,14 @@ impl AppState {
 mod tests {
     use super::*;
     use crate::api::{
-        ReviewAudit, ReviewAuditDetail, ReviewAuditRun, ReviewAuditSummary, ReviewComment,
-        ReviewCommentThread, ReviewInfo, ReviewRevision, ReviewRevisionInfo, ReviewStreamEvent,
-        ReviewSummary,
+        ReviewAudit, ReviewAuditDetail, ReviewAuditRun, ReviewAuditSummary, ReviewInfo,
+        ReviewRevision, ReviewRevisionInfo, ReviewStreamEvent, ReviewSummary,
     };
     use crate::rex::{RexBlockedKind, RexStatusState};
-    use crate::state::detail::{ComposerState, ComposerTarget, DetailTab};
+    use crate::state::detail::DetailTab;
 
     fn detail_with_audit(
         review_status: pb::ReviewStatus,
-        open_comment: bool,
         audit_status: Option<pb::AuditStatus>,
         runs: Vec<ReviewAuditRun>,
     ) -> ReviewDetail {
@@ -660,17 +590,6 @@ mod tests {
                 revision: 2,
                 status: pb::RevisionStatus::Ready,
                 ..Default::default()
-            },
-            comments: if open_comment {
-                vec![ReviewCommentThread {
-                    root: ReviewComment {
-                        status: pb::CommentStatus::Open,
-                        ..Default::default()
-                    },
-                    replies: Vec::new(),
-                }]
-            } else {
-                Vec::new()
             },
             latest_audit: audit_status.map(|status| ReviewAuditDetail {
                 audit: ReviewAudit {
@@ -718,7 +637,6 @@ mod tests {
         };
         app.apply_review_detail(detail_with_audit(
             pb::ReviewStatus::Open,
-            false,
             Some(pb::AuditStatus::Reviewing),
             Vec::new(),
         ));
@@ -747,12 +665,7 @@ mod tests {
             },
             ..Default::default()
         });
-        app.apply_review_detail(detail_with_audit(
-            pb::ReviewStatus::Open,
-            false,
-            None,
-            Vec::new(),
-        ));
+        app.apply_review_detail(detail_with_audit(pb::ReviewStatus::Open, None, Vec::new()));
 
         let effect =
             app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ReviewStreamEvent {
@@ -768,24 +681,78 @@ mod tests {
     }
 
     #[test]
-    fn has_unsaved_drafts_reflects_detail_composer() {
+    fn revision_events_refresh_when_following_latest_and_pin_with_notice_when_not() {
         let mut app = AppState::new();
-        assert!(!app.has_unsaved_drafts());
-
-        app.apply_review_detail(detail_with_audit(
-            pb::ReviewStatus::Open,
-            false,
-            None,
-            Vec::new(),
-        ));
-        if let Some(detail) = app.detail.as_mut() {
-            detail.composer = Some(ComposerState {
-                target: ComposerTarget::GeneralComment,
-                body: "Draft comment".to_string(),
-                submitting: false,
+        app.route = Route::Detail {
+            review_id: "rev_1".to_string(),
+        };
+        app.apply_review_detail(detail_with_audit(pb::ReviewStatus::Open, None, Vec::new()));
+        if let Some(detail_state) = app.detail.as_mut() {
+            detail_state.pending_revision_notice = Some(RevisionNotice {
+                revision: 2,
+                message: "stale".to_string(),
             });
         }
-        assert!(app.has_unsaved_drafts());
+
+        let created =
+            app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ReviewStreamEvent {
+                event: "revision.created".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 3,
+                ..Default::default()
+            })));
+        assert_eq!(created, StreamEffect::RefreshDetail);
+
+        let ready =
+            app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ReviewStreamEvent {
+                event: "revision.ready".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 3,
+                ..Default::default()
+            })));
+        assert_eq!(ready, StreamEffect::RefreshDetail);
+        assert!(
+            app.detail
+                .as_ref()
+                .is_some_and(|d| d.pending_revision_notice.is_none())
+        );
+
+        // When pinned to an older revision, revision.ready keeps view pinned and stores notice.
+        if let Some(detail_state) = app.detail.as_mut() {
+            detail_state.follow_latest = false;
+        }
+        let pinned_ready =
+            app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ReviewStreamEvent {
+                event: "revision.ready".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 4,
+                ..Default::default()
+            })));
+        assert_eq!(pinned_ready, StreamEffect::None);
+        assert_eq!(app.detail.as_ref().map(|d| d.viewed_revision), Some(2));
+        assert_eq!(
+            app.detail
+                .as_ref()
+                .and_then(|d| d.pending_revision_notice.as_ref())
+                .map(|n| n.revision),
+            Some(4)
+        );
+        // Older revision notice must not overwrite the newer one.
+        let older_ready =
+            app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ReviewStreamEvent {
+                event: "revision.ready".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 3,
+                ..Default::default()
+            })));
+        assert_eq!(older_ready, StreamEffect::None);
+        assert_eq!(
+            app.detail
+                .as_ref()
+                .and_then(|d| d.pending_revision_notice.as_ref())
+                .map(|n| n.revision),
+            Some(4)
+        );
     }
 
     #[test]
@@ -799,7 +766,6 @@ mod tests {
         };
         app.apply_review_detail(detail_with_audit(
             pb::ReviewStatus::Open,
-            false,
             Some(pb::AuditStatus::Reviewing),
             vec![
                 ReviewAuditRun {
@@ -820,7 +786,6 @@ mod tests {
         // Failed run once audit is no longer blocking reports Error.
         app.apply_review_detail(detail_with_audit(
             pb::ReviewStatus::Open,
-            true,
             Some(pb::AuditStatus::AwaitingHuman),
             vec![ReviewAuditRun {
                 status: pb::AuditRunStatus::Failed,
@@ -832,7 +797,6 @@ mod tests {
         // Awaiting human with healthy runs reports Blocked(Permission).
         app.apply_review_detail(detail_with_audit(
             pb::ReviewStatus::Open,
-            true,
             Some(pb::AuditStatus::AwaitingHuman),
             vec![ReviewAuditRun {
                 status: pb::AuditRunStatus::Completed,
@@ -847,12 +811,7 @@ mod tests {
         );
 
         // Ready for approval with no audit reports Blocked(Permission).
-        app.apply_review_detail(detail_with_audit(
-            pb::ReviewStatus::Open,
-            false,
-            None,
-            Vec::new(),
-        ));
+        app.apply_review_detail(detail_with_audit(pb::ReviewStatus::Open, None, Vec::new()));
         assert_eq!(
             app.derive_rex_status().state,
             RexStatusState::Blocked {
@@ -863,7 +822,6 @@ mod tests {
         // Approved review reports Done.
         app.apply_review_detail(detail_with_audit(
             pb::ReviewStatus::Approved,
-            false,
             Some(pb::AuditStatus::Completed),
             Vec::new(),
         ));
@@ -912,7 +870,6 @@ mod tests {
         });
         app.apply_review_detail(detail_with_audit(
             pb::ReviewStatus::Open,
-            false,
             Some(pb::AuditStatus::Completed),
             Vec::new(),
         ));
@@ -920,26 +877,20 @@ mod tests {
     }
 
     #[test]
-    fn non_presence_events_preserve_presence_fields_and_presence_updates_all_four() {
+    fn non_presence_events_preserve_presence_fields_and_presence_updates_all_three() {
         let mut app = AppState::new();
         app.route = Route::Detail {
             review_id: "rev_1".to_string(),
         };
-        let mut detail = detail_with_audit(pb::ReviewStatus::Open, false, None, Vec::new());
+        let mut detail = detail_with_audit(pb::ReviewStatus::Open, None, Vec::new());
         detail.agent_online = true;
         app.apply_review_detail(detail);
         if let Some(detail_state) = app.detail.as_mut() {
             detail_state.agent_status = pb::AgentPresenceStatus::Replying;
             detail_state.watchers = 3;
-            detail_state.replying_comment_id = 42;
         }
 
-        for event_name in [
-            "file.viewed",
-            "comment.created",
-            "audit.updated",
-            "review.status",
-        ] {
+        for event_name in ["audit.updated", "review.status", "revision.created"] {
             let _ = app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(
                 ReviewStreamEvent {
                     event: event_name.to_string(),
@@ -957,10 +908,6 @@ mod tests {
                 detail_state.watchers, 3,
                 "event {event_name} changed watchers"
             );
-            assert_eq!(
-                detail_state.replying_comment_id, 42,
-                "event {event_name} changed replying_comment_id"
-            );
             assert!(
                 detail_state.detail.as_ref().is_some_and(|d| d.agent_online),
                 "event {event_name} changed agent_online"
@@ -973,14 +920,12 @@ mod tests {
                 review_id: "rev_1".to_string(),
                 agent_status: pb::AgentPresenceStatus::Offline,
                 watchers: 0,
-                replying_comment_id: 0,
                 ..Default::default()
             })));
         assert_eq!(offline_effect, StreamEffect::RefreshDetail);
         let detail_state = app.detail.as_ref().expect("detail state present");
         assert_eq!(detail_state.agent_status, pb::AgentPresenceStatus::Offline);
         assert_eq!(detail_state.watchers, 0);
-        assert_eq!(detail_state.replying_comment_id, 0);
         assert!(
             detail_state
                 .detail
@@ -994,7 +939,6 @@ mod tests {
                 review_id: "rev_1".to_string(),
                 agent_status: pb::AgentPresenceStatus::Listening,
                 watchers: 2,
-                replying_comment_id: 9,
                 ..Default::default()
             })));
         assert_eq!(online_effect, StreamEffect::RefreshDetail);
@@ -1004,7 +948,6 @@ mod tests {
             pb::AgentPresenceStatus::Listening
         );
         assert_eq!(detail_state.watchers, 2);
-        assert_eq!(detail_state.replying_comment_id, 9);
         assert!(detail_state.detail.as_ref().is_some_and(|d| d.agent_online));
     }
 
@@ -1085,7 +1028,6 @@ mod tests {
             };
             app.apply_review_detail(detail_with_audit(
                 case.review_status,
-                false,
                 Some(case.audit_status),
                 runs,
             ));
@@ -1175,7 +1117,7 @@ mod tests {
         app.route = Route::Detail {
             review_id: "rev_1".to_string(),
         };
-        let mut detail = detail_with_audit(pb::ReviewStatus::Open, false, None, Vec::new());
+        let mut detail = detail_with_audit(pb::ReviewStatus::Open, None, Vec::new());
         detail.agent_online = true;
         app.apply_review_detail(detail);
         if let Some(d) = app.detail.as_mut() {

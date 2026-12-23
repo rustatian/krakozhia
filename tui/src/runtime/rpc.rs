@@ -1,18 +1,15 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use krakozhia_tui::api::{
-    CompareReviewFileParams, GetReviewParams, ReviewStreamItem, StartReviewAuditParams,
-    StreamEvent, StreamSubscription, SubmitFixPlanParams,
+    GetReviewParams, ReviewStreamItem, StartReviewAuditParams, StreamEvent, StreamSubscription,
+    SubmitFixPlanParams,
 };
-use krakozhia_tui::diff::{build_diff_from_compare, build_diff_from_review};
 use krakozhia_tui::pb;
 use krakozhia_tui::rex::{format_osc_7501, open_external_url};
 use krakozhia_tui::state::{
-    AppState, CachedFile, ComposerTarget, FileCacheKey, FocusPane, ModalState, Route, ToastLevel,
+    AppState, DetailState, DetailTab, FocusPane, ModalState, Route, ToastLevel,
     is_actionable_finding,
 };
-use krakozhia_tui::ui::changes::{resolve_line_row, selected_file_meta};
 
 use super::terminal::{current_unix_secs, emit_raw_sequences, emit_route_resume_record};
 use super::{
@@ -23,6 +20,12 @@ use super::{
 pub(in crate::runtime) struct ReviewStreamHandle {
     pub(super) review_id: String,
     pub(super) sub: StreamSubscription<ReviewStreamItem>,
+}
+
+struct NewReviewNotice {
+    id: String,
+    project: String,
+    title: String,
 }
 
 pub(super) fn sync_toast_expiry(state: &AppState, ctx: &mut RuntimeContext) {
@@ -52,30 +55,17 @@ pub(super) fn start_review_stream(ctx: &mut RuntimeContext, review_id: String) {
     ctx.review_stream = Some(ReviewStreamHandle { review_id, sub });
 }
 
-pub(super) fn spawn_get_review(
-    ctx: &RuntimeContext,
-    review_id: String,
-    revision: i32,
-    compare_revision: i32,
-) {
+pub(super) fn spawn_get_review(ctx: &RuntimeContext, review_id: String, revision: i32) {
     let client = ctx.client.clone();
     let tx = ctx.action_tx.clone();
     tokio::spawn(async move {
         let result = client
-            .get_review(GetReviewParams::metadata(
-                review_id,
-                revision,
-                compare_revision,
-            ))
+            .get_review(GetReviewParams::metadata(review_id, revision))
             .await
             .map(Box::new)
             .map_err(|e| e.to_string());
         let _ = tx
-            .send(ActionResult::LoadedReview {
-                revision,
-                compare_revision,
-                result,
-            })
+            .send(ActionResult::LoadedReview { revision, result })
             .await;
     });
 }
@@ -97,66 +87,76 @@ fn spawn_update_status(
     });
 }
 
-pub(super) fn ensure_selected_file_loaded(state: &AppState, ctx: &mut RuntimeContext) {
-    let Some(detail_state) = state.detail.as_ref() else {
-        return;
-    };
-    let Some(meta) = selected_file_meta(detail_state) else {
-        return;
-    };
-    if !meta.omitted_reason.is_empty() {
-        return;
-    }
-    let key = FileCacheKey {
-        review_id: detail_state.review_id.clone(),
-        revision: detail_state.viewed_revision,
-        compare_revision: detail_state.compare_revision,
-        path: meta.path.clone(),
-    };
-    if detail_state.file_cache.contains_key(&key) || ctx.in_flight_files.contains(&key) {
-        return;
-    }
-    ctx.in_flight_files.insert(key.clone());
-    let client = ctx.client.clone();
-    let highlighter = Arc::clone(&ctx.highlighter);
-    let tx = ctx.action_tx.clone();
-    let review_id = detail_state.review_id.clone();
-    let file_id = meta.id;
-    let compare_rev = detail_state.compare_revision;
-    let viewed_rev = detail_state.viewed_revision;
-    let path = meta.path.clone();
-
-    tokio::spawn(async move {
-        let raw_doc = if compare_rev > 0 {
-            client
-                .compare_review_file(CompareReviewFileParams {
-                    review_id,
-                    base_revision: compare_rev,
-                    head_revision: viewed_rev,
-                    path,
+pub(super) fn apply_workspace_delta_and_react(
+    delta: pb::WorkspaceDelta,
+    state: &mut AppState,
+    ctx: &mut RuntimeContext,
+) {
+    let candidate = match delta.change.as_ref() {
+        Some(pb::workspace_delta::Change::ReviewUpserted(pb_rev))
+            if delta.seq == 0 || delta.seq >= state.inbox.last_seq =>
+        {
+            pb_rev.review.as_ref().and_then(|review| {
+                let is_archived = review.status == pb::ReviewStatus::Archived as i32;
+                let is_new = !review.id.is_empty()
+                    && !state
+                        .inbox
+                        .reviews
+                        .iter()
+                        .any(|existing| existing.review.id == review.id);
+                (!is_archived && is_new).then(|| NewReviewNotice {
+                    id: review.id.clone(),
+                    project: review.project.clone(),
+                    title: review.title.clone(),
                 })
-                .await
-                .map(|cmp| build_diff_from_compare(&cmp))
-                .map_err(|e| e.to_string())
-        } else {
-            client
-                .get_review_file(&review_id, file_id)
-                .await
-                .map(|file| build_diff_from_review(&file))
-                .map_err(|e| e.to_string())
-        };
-        let result = match raw_doc {
-            Ok(Some(doc)) => {
-                tokio::task::spawn_blocking(move || CachedFile::with_highlights(doc, &highlighter))
-                    .await
-                    .map(Some)
-                    .map_err(|e| e.to_string())
-            }
-            Ok(None) => Ok(None),
-            Err(err) => Err(err),
-        };
-        let _ = tx.send(ActionResult::LoadedFile { key, result }).await;
+            })
+        }
+        _ => None,
+    };
+    let on_detail_other = candidate.as_ref().is_some_and(|notice| {
+        matches!(
+            &state.route,
+            Route::Detail { review_id } if review_id != &notice.id
+        )
     });
+    let should_auto_switch = on_detail_other
+        && state
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.active_tab == DetailTab::Graph)
+        && !state.has_active_audit();
+
+    state.apply_workspace_delta(delta);
+
+    let Some(notice) = candidate else {
+        return;
+    };
+    if should_auto_switch {
+        state.route = Route::Detail {
+            review_id: notice.id.clone(),
+        };
+        state.detail = Some(DetailState::new(notice.id.clone()));
+        state.modal = None;
+        state.focus = FocusPane::Main;
+        start_review_stream(ctx, notice.id.clone());
+        spawn_get_review(ctx, notice.id, 0);
+        push_timed_toast(
+            state,
+            ctx,
+            ToastLevel::Info,
+            format!(
+                "Switched to new review {}: {}",
+                notice.project, notice.title
+            ),
+        );
+    } else if on_detail_other {
+        push_timed_toast(
+            state,
+            ctx,
+            ToastLevel::Info,
+            format!("New review pushed: {} ({})", notice.project, notice.id),
+        );
+    }
 }
 
 pub(super) fn dispatch_effects(
@@ -170,11 +170,10 @@ pub(super) fn dispatch_effects(
             RuntimeEffect::Quit => should_quit = true,
             RuntimeEffect::OpenDetail { review_id } => {
                 start_review_stream(ctx, review_id.clone());
-                spawn_get_review(ctx, review_id, 0, 0);
+                spawn_get_review(ctx, review_id, 0);
             }
             RuntimeEffect::BackToInbox => {
                 ctx.review_stream = None;
-                ctx.in_flight_files.clear();
             }
             RuntimeEffect::FetchListReviews { filter } => {
                 let client = ctx.client.clone();
@@ -194,12 +193,8 @@ pub(super) fn dispatch_effects(
             RuntimeEffect::FetchReview {
                 review_id,
                 revision,
-                compare_revision,
             } => {
-                spawn_get_review(ctx, review_id, revision, compare_revision);
-            }
-            RuntimeEffect::EnsureSelectedFileLoaded => {
-                ensure_selected_file_loaded(state, ctx);
+                spawn_get_review(ctx, review_id, revision);
             }
             RuntimeEffect::ApproveReview {
                 review_id,
@@ -430,110 +425,9 @@ pub(super) fn dispatch_effects(
                         .await;
                 });
             }
-            RuntimeEffect::AskFinding {
-                review_id,
-                audit_id,
-                finding_id,
-                body_md,
-            } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .ask_review_finding(&review_id, &audit_id, finding_id, &body_md)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::AskedFinding {
-                            review_id,
-                            audit_id,
-                            finding_id,
-                            result,
-                        })
-                        .await;
-                });
-            }
-            RuntimeEffect::ToggleFileViewed {
-                review_id,
-                file_id,
-                viewed,
-            } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .set_review_file_viewed(&review_id, file_id, viewed)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::ToggledFileViewed {
-                            review_id,
-                            file_id,
-                            result,
-                        })
-                        .await;
-                });
-            }
-            RuntimeEffect::CreateComment { target, params } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                let review_id = params.review_id.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .create_review_comment(params)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::CreatedComment {
-                            review_id,
-                            target,
-                            result,
-                        })
-                        .await;
-                });
-            }
-            RuntimeEffect::UpdateCommentStatus {
-                review_id,
-                comment_id,
-                status,
-            } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .update_review_comment_status(&review_id, comment_id, status)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::UpdatedCommentStatus { review_id, result })
-                        .await;
-                });
-            }
         }
     }
     should_quit
-}
-
-fn finish_composer(state: &mut AppState, review_id: &str, target: &ComposerTarget, clear: bool) {
-    let Some(detail_state) = state.detail.as_mut() else {
-        return;
-    };
-    if detail_state.review_id != review_id {
-        return;
-    }
-    let matches_target = detail_state
-        .composer
-        .as_ref()
-        .is_some_and(|c| c.submitting && &c.target == target);
-    if !matches_target {
-        return;
-    }
-    if clear {
-        detail_state.composer = None;
-        state.focus = FocusPane::Main;
-    } else if let Some(composer) = detail_state.composer.as_mut() {
-        composer.submitting = false;
-    }
 }
 
 pub(super) fn apply_action_result(
@@ -552,11 +446,7 @@ pub(super) fn apply_action_result(
                 Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
             }
         }
-        ActionResult::LoadedReview {
-            revision,
-            compare_revision,
-            result,
-        } => match result {
+        ActionResult::LoadedReview { revision, result } => match result {
             Ok(detail) => {
                 let matches_route = matches!(
                     &state.route,
@@ -566,80 +456,15 @@ pub(super) fn apply_action_result(
                     return;
                 }
                 let matches_request = state.detail.as_ref().is_none_or(|d| {
-                    let rev_ok =
-                        (revision == 0 && d.viewed_revision == 0) || d.viewed_revision == revision;
-                    let cmp_ok = d.compare_revision == compare_revision;
-                    rev_ok && cmp_ok
+                    (revision == 0 && d.follow_latest) || d.viewed_revision == revision
                 });
                 if !matches_request {
                     return;
                 }
                 state.apply_review_detail(*detail);
-                ensure_selected_file_loaded(state, ctx);
             }
             Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
         },
-        ActionResult::LoadedFile { key, result } => {
-            ctx.in_flight_files.remove(&key);
-            match result {
-                Ok(Some(cached)) => {
-                    let Some(detail_state) = state
-                        .detail
-                        .as_mut()
-                        .filter(|d| d.review_id == key.review_id)
-                    else {
-                        return;
-                    };
-                    if let Some(jump) = detail_state.pending_jump.as_ref()
-                        && jump.key == key
-                    {
-                        let active_path_matches = selected_file_meta(detail_state)
-                            .is_some_and(|meta| meta.path == key.path);
-                        let is_active_target = active_path_matches
-                            && detail_state.viewed_revision == key.revision
-                            && detail_state.compare_revision == key.compare_revision;
-                        if is_active_target {
-                            detail_state.diff_scroll = resolve_line_row(
-                                &cached.doc,
-                                detail_state.hunk_only,
-                                &mut detail_state.expanded_folds,
-                                jump.side,
-                                jump.line,
-                            );
-                        }
-                        detail_state.pending_jump = None;
-                    }
-                    detail_state.file_cache.insert(key, cached);
-                }
-                Ok(None) => {
-                    if let Some(detail_state) = state
-                        .detail
-                        .as_mut()
-                        .filter(|d| d.review_id == key.review_id)
-                        && detail_state
-                            .pending_jump
-                            .as_ref()
-                            .is_some_and(|jump| jump.key == key)
-                    {
-                        detail_state.pending_jump = None;
-                    }
-                }
-                Err(err) => {
-                    if let Some(detail_state) = state
-                        .detail
-                        .as_mut()
-                        .filter(|d| d.review_id == key.review_id)
-                        && detail_state
-                            .pending_jump
-                            .as_ref()
-                            .is_some_and(|jump| jump.key == key)
-                    {
-                        detail_state.pending_jump = None;
-                    }
-                    push_timed_toast(state, ctx, ToastLevel::Error, err);
-                }
-            }
-        }
         ActionResult::UpdatedReviewStatus { result } => match result {
             Ok(info) => {
                 if let Some(detail_state) = state.detail.as_mut()
@@ -656,7 +481,6 @@ pub(super) fn apply_action_result(
             Ok(_) => {
                 if state.clear_deleted_review(&review_id) {
                     ctx.review_stream = None;
-                    ctx.in_flight_files.clear();
                 }
                 push_timed_toast(state, ctx, ToastLevel::Info, "Review deleted.");
             }
@@ -671,35 +495,6 @@ pub(super) fn apply_action_result(
             }
             Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
         },
-        ActionResult::AskedFinding {
-            review_id,
-            audit_id,
-            finding_id,
-            result,
-        } => {
-            let target = ComposerTarget::AskFinding {
-                finding_id,
-                audit_id,
-            };
-            match result {
-                Ok(audit) => {
-                    if let Some(detail_state) = state.detail.as_mut() {
-                        detail_state.apply_audit_detail(audit);
-                    }
-                    finish_composer(state, &review_id, &target, true);
-                    push_timed_toast(
-                        state,
-                        ctx,
-                        ToastLevel::Success,
-                        "Question sent to reviewer.",
-                    );
-                }
-                Err(err) => {
-                    finish_composer(state, &review_id, &target, false);
-                    push_timed_toast(state, ctx, ToastLevel::Error, err);
-                }
-            }
-        }
         ActionResult::LoadedPrompts { result } => {
             if let Some(ModalState::Prompts { .. }) = state.modal {
                 state.modal = Some(match result {
@@ -720,50 +515,6 @@ pub(super) fn apply_action_result(
                 });
             }
         }
-        ActionResult::ToggledFileViewed {
-            review_id,
-            file_id,
-            result,
-        } => match result {
-            Ok(viewed) => {
-                if let Some(detail_state) =
-                    state.detail.as_mut().filter(|d| d.review_id == review_id)
-                {
-                    detail_state.apply_file_viewed(file_id, viewed);
-                }
-            }
-            Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
-        },
-        ActionResult::CreatedComment {
-            review_id,
-            target,
-            result,
-        } => match result {
-            Ok(comment) => {
-                if let Some(detail_state) =
-                    state.detail.as_mut().filter(|d| d.review_id == review_id)
-                {
-                    detail_state.apply_comment_delta(comment, None);
-                }
-                finish_composer(state, &review_id, &target, true);
-                push_timed_toast(state, ctx, ToastLevel::Success, "Comment posted.");
-            }
-            Err(err) => {
-                finish_composer(state, &review_id, &target, false);
-                push_timed_toast(state, ctx, ToastLevel::Error, err);
-            }
-        },
-        ActionResult::UpdatedCommentStatus { review_id, result } => match result {
-            Ok(comment) => {
-                if let Some(detail_state) =
-                    state.detail.as_mut().filter(|d| d.review_id == review_id)
-                {
-                    detail_state.apply_comment_delta(comment, None);
-                }
-                push_timed_toast(state, ctx, ToastLevel::Success, "Comment updated.");
-            }
-            Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
-        },
         ActionResult::LoadedTemporalFallback { url } => {
             if !url.is_empty() {
                 ctx.temporal_ui_fallback = Some(url);
@@ -805,11 +556,11 @@ pub(super) async fn recv_review_event(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
-    use krakozhia_tui::api::{ApiClient, ReviewComment, ReviewDetail, ReviewInfo, ReviewRevision};
-    use krakozhia_tui::diff::{DiffDocument, SyntaxHighlighter};
-    use krakozhia_tui::state::{ComposerState, DetailState};
+    use krakozhia_tui::api::{
+        ApiClient, ReviewAudit, ReviewAuditDetail, ReviewDetail, ReviewInfo, ReviewRevision,
+        ReviewRevisionInfo, ReviewStreamEvent, ReviewStreamItem,
+    };
+    use krakozhia_tui::state::{RevisionNotice, StreamEffect};
     use tokio::sync::mpsc;
 
     use super::*;
@@ -819,9 +570,7 @@ mod tests {
         let (action_tx, _rx) = mpsc::channel(4);
         RuntimeContext {
             client,
-            highlighter: Arc::new(SyntaxHighlighter::new()),
             action_tx,
-            in_flight_files: HashSet::new(),
             review_stream: None,
             temporal_ui_fallback: None,
             toast_expires_at: None,
@@ -832,33 +581,81 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn stale_loaded_review_does_not_overwrite_active_review() {
+    fn detail_state_on(
+        review_id: &str,
+        rev: i32,
+        tab: DetailTab,
+        audit: Option<pb::AuditStatus>,
+    ) -> AppState {
         let mut state = AppState::new();
         state.route = Route::Detail {
-            review_id: "rev_active".to_string(),
+            review_id: review_id.to_string(),
         };
-        let mut active = DetailState::new("rev_active");
-        active.apply_detail(ReviewDetail {
+        let mut detail = DetailState::new(review_id);
+        detail.select_tab(tab);
+        detail.apply_detail(ReviewDetail {
             review: ReviewInfo {
-                id: "rev_active".to_string(),
+                id: review_id.to_string(),
                 title: "Active".to_string(),
-                current_revision: 1,
+                current_revision: rev,
                 ..Default::default()
             },
+            revisions: vec![ReviewRevisionInfo {
+                revision: rev,
+                ..Default::default()
+            }],
             revision: ReviewRevision {
-                revision: 1,
+                revision: rev,
                 ..Default::default()
             },
+            latest_audit: audit.map(|status| ReviewAuditDetail {
+                audit: ReviewAudit {
+                    id: "aud_1".to_string(),
+                    review_id: review_id.to_string(),
+                    revision: rev,
+                    status,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
             ..Default::default()
         });
-        state.detail = Some(active);
+        state.detail = Some(detail);
+        state
+    }
 
+    fn upsert_delta(
+        seq: u64,
+        id: &str,
+        project: &str,
+        title: &str,
+        status: pb::ReviewStatus,
+    ) -> pb::WorkspaceDelta {
+        pb::WorkspaceDelta {
+            seq,
+            change: Some(pb::workspace_delta::Change::ReviewUpserted(
+                pb::ReviewSummary {
+                    review: Some(pb::Review {
+                        id: id.to_string(),
+                        project: project.to_string(),
+                        title: title.to_string(),
+                        status: status as i32,
+                        current_revision: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_loaded_review_does_not_overwrite_active_review() {
+        let mut state = detail_state_on("rev_active", 1, DetailTab::Graph, None);
         let mut ctx = test_ctx();
         apply_action_result(
             ActionResult::LoadedReview {
                 revision: 1,
-                compare_revision: 0,
                 result: Ok(Box::new(ReviewDetail {
                     review: ReviewInfo {
                         id: "rev_stale".to_string(),
@@ -888,328 +685,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loaded_file_ignores_cross_review_cache_entry() {
-        let mut state = AppState::new();
-        state.route = Route::Detail {
-            review_id: "rev_active".to_string(),
-        };
-        state.detail = Some(DetailState::new("rev_active"));
-
-        let mut ctx = test_ctx();
-        let stale_key = FileCacheKey {
-            review_id: "rev_other".to_string(),
-            revision: 1,
-            compare_revision: 0,
-            path: "src/lib.rs".to_string(),
-        };
-        ctx.in_flight_files.insert(stale_key.clone());
-
-        apply_action_result(
-            ActionResult::LoadedFile {
-                key: stale_key.clone(),
-                result: Ok(Some(CachedFile::from_doc(DiffDocument::unchanged(
-                    "src/lib.rs",
-                    "rust",
-                    "pub fn x() {}\n",
-                )))),
-            },
-            &mut state,
-            &mut ctx,
-        );
-
-        assert!(!ctx.in_flight_files.contains(&stale_key));
-        assert!(
-            state
-                .detail
-                .as_ref()
-                .is_some_and(|d| d.file_cache.is_empty())
-        );
-    }
-
-    #[tokio::test]
-    async fn comment_rpc_failure_preserves_draft_and_success_clears_it() {
-        let mut state = AppState::new();
-        state.route = Route::Detail {
-            review_id: "rev_1".to_string(),
-        };
-        let mut detail = DetailState::new("rev_1");
-        detail.apply_detail(ReviewDetail {
-            review: ReviewInfo {
-                id: "rev_1".to_string(),
-                current_revision: 1,
-                ..Default::default()
-            },
-            revision: ReviewRevision {
-                revision: 1,
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-        detail.composer = Some(ComposerState {
-            target: ComposerTarget::GeneralComment,
-            body: "Important draft".to_string(),
-            submitting: true,
-        });
-        state.detail = Some(detail);
-        state.focus = FocusPane::Composer;
-
-        let mut ctx = test_ctx();
-        apply_action_result(
-            ActionResult::CreatedComment {
-                review_id: "rev_1".to_string(),
-                target: ComposerTarget::GeneralComment,
-                result: Err("server unavailable".to_string()),
-            },
-            &mut state,
-            &mut ctx,
-        );
-
-        let after_err = state
-            .detail
-            .as_ref()
-            .and_then(|d| d.composer.as_ref())
-            .expect("draft preserved on error");
-        assert_eq!(after_err.body, "Important draft");
-        assert!(!after_err.submitting);
-
-        if let Some(composer) = state.detail.as_mut().and_then(|d| d.composer.as_mut()) {
-            composer.submitting = true;
-        }
-        apply_action_result(
-            ActionResult::CreatedComment {
-                review_id: "rev_1".to_string(),
-                target: ComposerTarget::GeneralComment,
-                result: Ok(ReviewComment {
-                    id: 10,
-                    review_id: "rev_1".to_string(),
-                    revision: 1,
-                    body: "Important draft".to_string(),
-                    ..Default::default()
-                }),
-            },
-            &mut state,
-            &mut ctx,
-        );
-
-        assert!(
-            state
-                .detail
-                .as_ref()
-                .and_then(|d| d.composer.as_ref())
-                .is_none()
-        );
-        assert_eq!(state.focus, FocusPane::Main);
-    }
-
-    fn folded_doc(path: &str) -> DiffDocument {
-        let before = (1..=14)
-            .map(|i| format!("let line_{i} = {i};"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let after = (1..=14)
-            .map(|i| {
-                if i == 1 {
-                    "let line_1 = 99;".to_string()
-                } else {
-                    format!("let line_{i} = {i};")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        DiffDocument::from_snapshots(
-            path,
-            None,
-            krakozhia_tui::diff::DiffFileStatus::Modified,
-            "rust",
-            &before,
-            &after,
-        )
-    }
-
-    fn state_with_two_files() -> AppState {
-        use krakozhia_tui::api::{ReviewFileMeta, ReviewRevisionInfo};
-        use krakozhia_tui::state::DetailTab;
-
-        let mut state = AppState::new();
-        state.route = Route::Detail {
-            review_id: "rev_1".to_string(),
-        };
-        let mut detail = DetailState::new("rev_1");
-        detail.select_tab(DetailTab::Changes);
-        detail.apply_detail(ReviewDetail {
-            review: ReviewInfo {
-                id: "rev_1".to_string(),
-                current_revision: 2,
-                ..Default::default()
-            },
-            revisions: vec![
-                ReviewRevisionInfo {
-                    revision: 1,
-                    ..Default::default()
-                },
-                ReviewRevisionInfo {
-                    revision: 2,
-                    ..Default::default()
-                },
-            ],
-            revision: ReviewRevision {
-                revision: 2,
-                reading_order: vec!["src/b.rs".to_string()],
-                ..Default::default()
-            },
-            files_meta: vec![
-                ReviewFileMeta {
-                    id: 1,
-                    path: "src/a.rs".to_string(),
-                    ..Default::default()
-                },
-                ReviewFileMeta {
-                    id: 2,
-                    path: "src/b.rs".to_string(),
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        });
-        state.detail = Some(detail);
-        state
-    }
-
-    #[tokio::test]
-    async fn stale_pending_jump_after_file_selection_does_not_clobber_scroll_or_folds() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        use krakozhia_tui::state::PendingJump;
-
-        use crate::runtime::keys::handle_key_event;
-
-        let mut state = state_with_two_files();
-        let stale_key = FileCacheKey {
-            review_id: "rev_1".to_string(),
-            revision: 2,
-            compare_revision: 0,
-            path: "src/a.rs".to_string(),
-        };
-        if let Some(detail) = state.detail.as_mut() {
-            detail.pending_jump = Some(PendingJump {
-                key: stale_key.clone(),
-                side: pb::CommentSide::After,
-                line: 8,
-            });
-            detail.changes_focus_tree = true;
-            // Tree rows: 0 = Dir("src"), 1 = File("a.rs"), 2 = File("b.rs").
-            detail.tree_cursor = 2;
-        }
-        let _ = handle_key_event(
-            &mut state,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        );
-        assert_eq!(
-            state.detail.as_ref().map(|d| d.selected_file_index),
-            Some(1)
-        );
-        assert!(
-            state
-                .detail
-                .as_ref()
-                .is_some_and(|d| d.pending_jump.is_none())
-        );
-
-        // Even if pending_jump remained set, LoadedFile ignores stale file targets.
-        if let Some(detail) = state.detail.as_mut() {
-            detail.diff_scroll = 3;
-            detail.pending_jump = Some(PendingJump {
-                key: stale_key.clone(),
-                side: pb::CommentSide::After,
-                line: 8,
+    async fn loaded_review_accepts_latest_zero_when_following_and_rejects_when_pinned() {
+        let mut state = detail_state_on("rev_1", 2, DetailTab::Graph, None);
+        if let Some(d) = state.detail.as_mut() {
+            d.pending_revision_notice = Some(RevisionNotice {
+                revision: 3,
+                message: "ready".to_string(),
             });
         }
         let mut ctx = test_ctx();
+
         apply_action_result(
-            ActionResult::LoadedFile {
-                key: stale_key,
-                result: Ok(Some(CachedFile::from_doc(folded_doc("src/a.rs")))),
+            ActionResult::LoadedReview {
+                revision: 0,
+                result: Ok(Box::new(ReviewDetail {
+                    review: ReviewInfo {
+                        id: "rev_1".to_string(),
+                        title: "Rev 3".to_string(),
+                        current_revision: 3,
+                        ..Default::default()
+                    },
+                    revision: ReviewRevision {
+                        revision: 3,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })),
             },
             &mut state,
             &mut ctx,
         );
-
         let detail = state.detail.as_ref().expect("detail");
-        assert_eq!(detail.diff_scroll, 3);
-        assert!(detail.expanded_folds.is_empty());
-        assert!(detail.pending_jump.is_none());
-    }
+        assert_eq!(detail.viewed_revision, 3);
+        assert!(detail.pending_revision_notice.is_none());
 
-    #[tokio::test]
-    async fn stale_pending_jump_after_revision_switch_does_not_clobber_scroll_or_folds() {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        use krakozhia_tui::state::PendingJump;
-
-        use crate::runtime::keys::handle_key_event;
-
-        let mut state = state_with_two_files();
-        let stale_key = FileCacheKey {
-            review_id: "rev_1".to_string(),
-            revision: 2,
-            compare_revision: 0,
-            path: "src/a.rs".to_string(),
-        };
-        if let Some(detail) = state.detail.as_mut() {
-            detail.pending_jump = Some(PendingJump {
-                key: stale_key.clone(),
-                side: pb::CommentSide::After,
-                line: 8,
-            });
+        // When pinned to older revision, revision == 0 responses must be ignored.
+        if let Some(d) = state.detail.as_mut() {
+            d.viewed_revision = 1;
+            d.follow_latest = false;
         }
-        state.modal = Some(ModalState::RevisionPicker {
-            compare: false,
-            selected_index: 0,
-        });
-        let _ = handle_key_event(
+        apply_action_result(
+            ActionResult::LoadedReview {
+                revision: 0,
+                result: Ok(Box::new(ReviewDetail {
+                    review: ReviewInfo {
+                        id: "rev_1".to_string(),
+                        title: "Rev 4".to_string(),
+                        current_revision: 4,
+                        ..Default::default()
+                    },
+                    revision: ReviewRevision {
+                        revision: 4,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })),
+            },
             &mut state,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut ctx,
         );
         assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(1));
-        assert!(
-            state
-                .detail
-                .as_ref()
-                .is_some_and(|d| d.pending_jump.is_none())
-        );
-
-        // Even if pending_jump remained set, LoadedFile ignores stale revision targets.
-        if let Some(detail) = state.detail.as_mut() {
-            detail.diff_scroll = 4;
-            detail.pending_jump = Some(PendingJump {
-                key: stale_key.clone(),
-                side: pb::CommentSide::After,
-                line: 8,
-            });
-        }
-        let mut ctx = test_ctx();
-        apply_action_result(
-            ActionResult::LoadedFile {
-                key: stale_key,
-                result: Ok(Some(CachedFile::from_doc(folded_doc("src/a.rs")))),
-            },
-            &mut state,
-            &mut ctx,
-        );
-
-        let detail = state.detail.as_ref().expect("detail");
-        assert_eq!(detail.diff_scroll, 4);
-        assert!(detail.expanded_folds.is_empty());
-        assert!(detail.pending_jump.is_none());
     }
 
     #[tokio::test]
-    async fn stale_loaded_review_revision_and_compare_are_discarded() {
-        let mut state = state_with_two_files();
+    async fn stale_loaded_review_revision_is_discarded() {
+        let mut state = detail_state_on("rev_1", 2, DetailTab::Graph, None);
         let mut ctx = test_ctx();
 
         apply_action_result(
             ActionResult::LoadedReview {
                 revision: 1,
-                compare_revision: 0,
                 result: Ok(Box::new(ReviewDetail {
                     review: ReviewInfo {
                         id: "rev_1".to_string(),
@@ -1234,95 +779,19 @@ mod tests {
                 .as_ref()
                 .and_then(|d| d.detail.as_ref())
                 .map(|d| d.review.title.as_str()),
-            Some("")
-        );
-
-        apply_action_result(
-            ActionResult::LoadedReview {
-                revision: 2,
-                compare_revision: 1,
-                result: Ok(Box::new(ReviewDetail {
-                    review: ReviewInfo {
-                        id: "rev_1".to_string(),
-                        title: "Wrong compare".to_string(),
-                        current_revision: 2,
-                        ..Default::default()
-                    },
-                    revision: ReviewRevision {
-                        revision: 2,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                })),
-            },
-            &mut state,
-            &mut ctx,
-        );
-        assert_eq!(
-            state
-                .detail
-                .as_ref()
-                .and_then(|d| d.detail.as_ref())
-                .map(|d| d.review.title.as_str()),
-            Some("")
+            Some("Active")
         );
     }
 
     #[tokio::test]
-    async fn loaded_file_clears_pending_jump_on_ok_none_and_err() {
-        use krakozhia_tui::state::PendingJump;
-
-        for is_err in [false, true] {
-            let mut state = state_with_two_files();
-            let key = FileCacheKey {
-                review_id: "rev_1".to_string(),
-                revision: 2,
-                compare_revision: 0,
-                path: "src/a.rs".to_string(),
-            };
-            if let Some(detail) = state.detail.as_mut() {
-                detail.pending_jump = Some(PendingJump {
-                    key: key.clone(),
-                    side: pb::CommentSide::After,
-                    line: 5,
-                });
-            }
-            let mut ctx = test_ctx();
-            let result = if is_err {
-                Err("rpc failed".to_string())
-            } else {
-                Ok(None)
-            };
-            apply_action_result(
-                ActionResult::LoadedFile { key, result },
-                &mut state,
-                &mut ctx,
-            );
-            assert!(
-                state
-                    .detail
-                    .as_ref()
-                    .is_some_and(|d| d.pending_jump.is_none()),
-                "pending_jump not cleared when is_err={is_err}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn deleted_review_clears_in_flight_files_focus_and_modal() {
-        let mut state = state_with_two_files();
+    async fn deleted_review_clears_focus_and_modal() {
+        let mut state = detail_state_on("rev_1", 2, DetailTab::Graph, None);
         state.focus = FocusPane::Modal;
         state.modal = Some(ModalState::ConfirmDelete {
             review_id: "rev_1".to_string(),
             title: "Test".to_string(),
         });
         let mut ctx = test_ctx();
-        ctx.in_flight_files.insert(FileCacheKey {
-            review_id: "rev_1".to_string(),
-            revision: 2,
-            compare_revision: 0,
-            path: "src/a.rs".to_string(),
-        });
 
         apply_action_result(
             ActionResult::DeletedReview {
@@ -1337,77 +806,193 @@ mod tests {
         assert!(state.detail.is_none());
         assert_eq!(state.focus, FocusPane::Main);
         assert!(state.modal.is_none());
-        assert!(ctx.in_flight_files.is_empty());
         assert!(ctx.toast_expires_at.is_some());
     }
 
     #[tokio::test]
-    async fn stale_toggle_file_viewed_and_comment_status_are_ignored() {
-        use krakozhia_tui::api::ReviewCommentThread;
-
-        let mut state = state_with_two_files();
-        if let Some(detail) = state.detail.as_mut().and_then(|d| d.detail.as_mut()) {
-            detail.comments.push(ReviewCommentThread {
-                root: ReviewComment {
-                    id: 1,
-                    review_id: "rev_1".to_string(),
-                    revision: 2,
-                    body: "orig".to_string(),
-                    status: pb::CommentStatus::Open,
-                    ..Default::default()
-                },
-                replies: Vec::new(),
-            });
-        }
+    async fn workspace_delta_auto_switches_on_idle_graph_and_toasts_otherwise() {
         let mut ctx = test_ctx();
 
-        apply_action_result(
-            ActionResult::ToggledFileViewed {
-                review_id: "rev_other".to_string(),
-                file_id: 1,
-                result: Ok(true),
-            },
-            &mut state,
-            &mut ctx,
-        );
-        assert!(
-            state
-                .detail
-                .as_ref()
-                .and_then(|d| d.detail.as_ref())
-                .is_some_and(|d| !d.files_meta[0].viewed)
-        );
-
-        apply_action_result(
-            ActionResult::UpdatedCommentStatus {
-                review_id: "rev_other".to_string(),
-                result: Ok(ReviewComment {
-                    id: 1,
-                    review_id: "rev_1".to_string(),
-                    revision: 2,
-                    body: "corrupted".to_string(),
-                    status: pb::CommentStatus::Resolved,
+        // Snapshot must never auto-switch or emit toast.
+        let mut snap_state = detail_state_on("rev_1", 1, DetailTab::Graph, None);
+        snap_state.apply_workspace_snapshot(pb::WorkspaceSnapshot {
+            seq: 10,
+            reviews: vec![pb::ReviewSummary {
+                review: Some(pb::Review {
+                    id: "rev_snap".to_string(),
+                    project: "krakozhia".to_string(),
+                    title: "Existing".to_string(),
+                    status: pb::ReviewStatus::Open as i32,
+                    current_revision: 1,
                     ..Default::default()
                 }),
-            },
-            &mut state,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(
+            snap_state.route,
+            Route::Detail {
+                review_id: "rev_1".to_string()
+            }
+        );
+        assert!(snap_state.toast.is_none());
+
+        // Brand-new review on idle Graph switches automatically and clears stale modal.
+        let mut graph_state = detail_state_on("rev_1", 1, DetailTab::Graph, None);
+        graph_state.apply_workspace_snapshot(pb::WorkspaceSnapshot {
+            seq: 10,
+            ..Default::default()
+        });
+        graph_state.modal = Some(ModalState::ConfirmDelete {
+            review_id: "rev_1".to_string(),
+            title: "Active".to_string(),
+        });
+        graph_state.focus = FocusPane::Modal;
+        apply_workspace_delta_and_react(
+            upsert_delta(
+                11,
+                "rev_new",
+                "krakozhia",
+                "New Push",
+                pb::ReviewStatus::Open,
+            ),
+            &mut graph_state,
             &mut ctx,
         );
         assert_eq!(
-            state
-                .detail
+            graph_state.route,
+            Route::Detail {
+                review_id: "rev_new".to_string()
+            }
+        );
+        assert_eq!(
+            graph_state.detail.as_ref().map(|d| d.active_tab),
+            Some(DetailTab::Graph)
+        );
+        assert!(graph_state.modal.is_none());
+        assert_eq!(graph_state.focus, FocusPane::Main);
+        assert!(
+            ctx.review_stream
                 .as_ref()
-                .and_then(|d| d.detail.as_ref())
-                .map(|d| d.comments[0].root.status),
-            Some(pb::CommentStatus::Open)
+                .is_some_and(|s| s.review_id == "rev_new")
+        );
+        assert_eq!(
+            graph_state.toast.as_ref().map(|t| t.message.as_str()),
+            Some("Switched to new review krakozhia: New Push")
+        );
+
+        // Existing review upsert does not re-switch or toast.
+        graph_state.toast = None;
+        apply_workspace_delta_and_react(
+            upsert_delta(
+                12,
+                "rev_new",
+                "krakozhia",
+                "Updated",
+                pb::ReviewStatus::Open,
+            ),
+            &mut graph_state,
+            &mut ctx,
+        );
+        assert!(graph_state.toast.is_none());
+
+        // On Findings tab, brand-new review stays put and emits toast.
+        let mut findings_state = detail_state_on("rev_1", 1, DetailTab::Findings, None);
+        apply_workspace_delta_and_react(
+            upsert_delta(13, "rev_2", "krakozhia", "Second", pb::ReviewStatus::Open),
+            &mut findings_state,
+            &mut ctx,
+        );
+        assert_eq!(
+            findings_state.route,
+            Route::Detail {
+                review_id: "rev_1".to_string()
+            }
+        );
+        assert_eq!(
+            findings_state.toast.as_ref().map(|t| t.message.as_str()),
+            Some("New review pushed: krakozhia (rev_2)")
+        );
+
+        // On Graph with an active audit, brand-new review stays put and emits toast.
+        let mut active_state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Graph,
+            Some(pb::AuditStatus::Reviewing),
+        );
+        apply_workspace_delta_and_react(
+            upsert_delta(14, "rev_3", "krakozhia", "Third", pb::ReviewStatus::Open),
+            &mut active_state,
+            &mut ctx,
+        );
+        assert_eq!(
+            active_state.route,
+            Route::Detail {
+                review_id: "rev_1".to_string()
+            }
+        );
+        assert_eq!(
+            active_state.toast.as_ref().map(|t| t.message.as_str()),
+            Some("New review pushed: krakozhia (rev_3)")
+        );
+
+        // Archived review upsert does not auto-switch or toast.
+        let mut arch_state = detail_state_on("rev_1", 1, DetailTab::Graph, None);
+        apply_workspace_delta_and_react(
+            upsert_delta(
+                15,
+                "rev_arch",
+                "krakozhia",
+                "Old",
+                pb::ReviewStatus::Archived,
+            ),
+            &mut arch_state,
+            &mut ctx,
+        );
+        assert_eq!(
+            arch_state.route,
+            Route::Detail {
+                review_id: "rev_1".to_string()
+            }
+        );
+        assert!(arch_state.toast.is_none());
+
+        // Brand-new review that itself carries an active audit still switches idle Graph.
+        let mut idle_state = detail_state_on("rev_1", 1, DetailTab::Graph, None);
+        let new_with_active_audit = pb::WorkspaceDelta {
+            seq: 16,
+            change: Some(pb::workspace_delta::Change::ReviewUpserted(
+                pb::ReviewSummary {
+                    review: Some(pb::Review {
+                        id: "rev_4".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Queued Audit".to_string(),
+                        status: pb::ReviewStatus::Open as i32,
+                        current_revision: 1,
+                        ..Default::default()
+                    }),
+                    audit_summary: Some(pb::ReviewAuditSummary {
+                        status: pb::AuditStatus::Queued as i32,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        };
+        apply_workspace_delta_and_react(new_with_active_audit, &mut idle_state, &mut ctx);
+        assert_eq!(
+            idle_state.route,
+            Route::Detail {
+                review_id: "rev_4".to_string()
+            }
         );
     }
 
     #[tokio::test]
     async fn sync_toast_expiry_arms_for_stream_and_key_toasts_and_clears_when_none() {
-        use krakozhia_tui::api::{ReviewStreamEvent, ReviewStreamItem};
-
-        let mut state = state_with_two_files();
+        let mut state = detail_state_on("rev_1", 2, DetailTab::Graph, None);
         let mut ctx = test_ctx();
 
         // Key-triggered toast arms expiry.
@@ -1426,12 +1011,13 @@ mod tests {
         assert!(ctx.toast_expires_at.is_none());
 
         // Stream review.deleted toast arms expiry.
-        let _ =
+        let effect =
             state.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ReviewStreamEvent {
                 event: "review.deleted".to_string(),
                 review_id: "rev_1".to_string(),
                 ..Default::default()
             })));
+        assert_eq!(effect, StreamEffect::Deleted);
         sync_toast_expiry(&state, &mut ctx);
         assert!(state.toast.is_some());
         assert!(ctx.toast_expires_at.is_some());
