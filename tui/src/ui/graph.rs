@@ -178,7 +178,6 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(canvas_block, chunks[1]);
 
     let now_secs = current_epoch_secs();
-    let pulse_phase = state.anim.edge_pulse_phase();
     let nodes = flattened_nodes(&layout);
     if nodes.is_empty() || inner.width < 4 || inner.height < 3 {
         render_selected_bar(frame, chunks[2], None, now_secs);
@@ -241,7 +240,6 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             node,
             idx == selected_idx,
             state.anim.spinner_char(),
-            pulse_phase,
             now_secs,
         );
     }
@@ -517,10 +515,6 @@ fn node_status_glyph(status: pb::AuditRunStatus, spinner: char) -> char {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "rendering a graph card needs viewport, geometry, animation state, and clock"
-)]
 fn draw_node_card(
     buf: &mut Buffer,
     vp: ViewportTransform,
@@ -528,20 +522,13 @@ fn draw_node_card(
     node: &GraphNodeView,
     selected: bool,
     spinner: char,
-    pulse_phase: usize,
     now_secs: i64,
 ) {
     let top_left = node_top_left(geom, node.column, node.row);
     let w = i32::from(geom.node_width);
     let h = i32::from(geom.node_height);
     let color = run_status_color(node.status);
-    let border_st = if node.status == pb::AuditRunStatus::Running {
-        if pulse_phase.is_multiple_of(2) {
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
-        } else {
-            Style::new().fg(FG_WARNING)
-        }
-    } else if selected {
+    let border_st = if selected {
         Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
     } else {
         Style::new().fg(color)

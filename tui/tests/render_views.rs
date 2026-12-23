@@ -468,8 +468,8 @@ fn graph_renders_safely_at_80x24_with_self_loop_and_animates_across_ticks_at_160
         "narrow graph missing active content:\n{narrow_text}"
     );
 
-    // Wide 160x45 across two animation ticks: spinner, `▸` edge pulse, and running border pulse move,
-    // while completed (`✓`) and skipped (`⊘`) markers stay static.
+    // Wide 160x45 across two animation ticks: spinner and `▸` edge pulse move,
+    // while running node borders, completed (`✓`), and skipped (`⊘`) markers stay static.
     let mut wide_state = sample_detail_with_graph(true);
     if let Some(detail) = wide_state.detail.as_mut() {
         // Select Security node (index 3 in flattened order: gate, planner, agy:security, agy:perf, synthesizer -> 2).
@@ -533,9 +533,13 @@ fn graph_renders_safely_at_80x24_with_self_loop_and_animates_across_ticks_at_160
         pulse_t0, pulse_t1,
         "edge pulse marker did not advance across ticks"
     );
-    assert_ne!(
+    assert!(
+        running_border_t0.is_some(),
+        "tick 0 missing selected running node border"
+    );
+    assert_eq!(
         running_border_t0, running_border_t1,
-        "running node border style did not pulse across ticks"
+        "running node border style must stay steady across ticks"
     );
     assert_eq!(
         checks_t0, checks_t1,
