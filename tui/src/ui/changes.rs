@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -8,10 +8,13 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 
 use crate::api::{ReviewCommentThread, ReviewFileMeta};
 use crate::diff::{
-    DiffDocument, DiffLine, DiffLineKind, DiffLineSpan, DisplayRow, HighlightedSegment,
+    DiffDocument, DiffLine, DiffLineKind, DiffLineSpan, DisplayRow, FoldKey, HighlightedSegment,
     SyntaxHighlighter, build_folded_rows,
 };
-use crate::state::{AppState, ComposerTarget, DetailState, FileCacheKey, is_actionable_finding};
+use crate::pb;
+use crate::state::{
+    AppState, CachedFile, ComposerTarget, DetailState, FileCacheKey, is_actionable_finding,
+};
 
 use super::theme::{
     BG_ADDED, BG_ADDED_EMPH, BG_COMMENT_CARD, BG_DELETED, BG_DELETED_EMPH, BG_FINDING_TINT,
@@ -69,7 +72,8 @@ fn finding_counts_by_path(detail_state: &DetailState) -> HashMap<String, usize> 
     map
 }
 
-fn active_files_meta(detail_state: &DetailState) -> &[ReviewFileMeta] {
+/// Returns the active file metadata slice (`compare_files_meta` when comparing).
+pub fn active_files_meta(detail_state: &DetailState) -> &[ReviewFileMeta] {
     let Some(detail) = detail_state.detail.as_ref() else {
         return &[];
     };
@@ -165,7 +169,80 @@ fn flatten_dir(
     }
 }
 
-/// Returns the active file list metadata and currently selected file index.
+fn line_matches_side(line: &DiffLine, side: pb::CommentSide, target_line: usize) -> bool {
+    match side {
+        pb::CommentSide::Before => line.old_line == Some(target_line),
+        pb::CommentSide::After | pb::CommentSide::Unspecified => line.new_line == Some(target_line),
+        pb::CommentSide::File | pb::CommentSide::General => false,
+    }
+}
+
+/// Returns the display row index matching `target_line` on `side`.
+pub fn row_index_for_line(
+    doc: &DiffDocument,
+    rows: &[DisplayRow],
+    side: pb::CommentSide,
+    target_line: usize,
+) -> Option<usize> {
+    if target_line == 0 {
+        return Some(0);
+    }
+    rows.iter().position(|row| match row {
+        DisplayRow::Line {
+            segment_ix,
+            line_ix,
+        } => doc
+            .segments
+            .get(*segment_ix)
+            .and_then(|seg| seg.lines.get(*line_ix))
+            .is_some_and(|line| line_matches_side(line, side, target_line)),
+        DisplayRow::HunkHeader { .. } | DisplayRow::Fold { .. } => false,
+    })
+}
+
+/// Resolves the row index for `target_line` on `side`, expanding its fold if hidden.
+pub fn resolve_line_row(
+    doc: &DiffDocument,
+    hunk_only: bool,
+    expanded_folds: &mut HashSet<FoldKey>,
+    side: pb::CommentSide,
+    target_line: usize,
+) -> usize {
+    let context = hunk_only.then_some(3);
+    let rows = build_folded_rows(doc, context, expanded_folds);
+    if let Some(idx) = row_index_for_line(doc, &rows, side, target_line) {
+        return idx;
+    }
+
+    let fold_to_expand = rows.iter().find_map(|row| match row {
+        DisplayRow::Fold {
+            key,
+            segment_ix,
+            start_line_ix,
+            end_line_ix,
+            ..
+        } => doc.segments.get(*segment_ix).and_then(|seg| {
+            let end = (*end_line_ix).min(seg.lines.len());
+            seg.lines[*start_line_ix..end]
+                .iter()
+                .any(|line| line_matches_side(line, side, target_line))
+                .then_some(*key)
+        }),
+        DisplayRow::HunkHeader { .. } | DisplayRow::Line { .. } => None,
+    });
+
+    if let Some(key) = fold_to_expand {
+        expanded_folds.insert(key);
+        let expanded_rows = build_folded_rows(doc, context, expanded_folds);
+        return row_index_for_line(doc, &expanded_rows, side, target_line)
+            .unwrap_or(0)
+            .min(expanded_rows.len().saturating_sub(1));
+    }
+
+    0
+}
+
+/// Returns the active file metadata entry selected by `selected_file_index`.
 pub fn selected_file_meta(detail_state: &DetailState) -> Option<&ReviewFileMeta> {
     let files = active_files_meta(detail_state);
     files.get(detail_state.selected_file_index)
@@ -248,7 +325,13 @@ pub fn render_changes(
                 file_path,
                 start_line,
                 ..
-            } => format!(" Comment {file_path}:{start_line} [Ctrl+S:Send | Esc:Cancel] "),
+            } => {
+                if composer.submitting {
+                    format!(" Comment {file_path}:{start_line} [Sending…] ")
+                } else {
+                    format!(" Comment {file_path}:{start_line} [Ctrl+S:Send | Esc:Cancel] ")
+                }
+            }
             _ => " Comment ".to_string(),
         };
         let block = Block::default()
@@ -462,11 +545,12 @@ fn render_diff_pane(
     }
 
     let key = FileCacheKey {
+        review_id: detail_state.review_id.clone(),
         revision: detail_state.viewed_revision,
         compare_revision: detail_state.compare_revision,
         path: meta.path.clone(),
     };
-    let Some(doc) = detail_state.file_cache.get(&key) else {
+    let Some(cached) = detail_state.file_cache.get(&key) else {
         frame.render_widget(
             Paragraph::new("Loading diff…")
                 .style(muted_style())
@@ -476,31 +560,51 @@ fn render_diff_pane(
         return;
     };
 
-    let finding_ranges = active_finding_ranges(detail_state, &doc.path);
-    let comment_map = comments_by_line(comments, &doc.path);
+    let finding_ranges = active_finding_ranges(detail_state, &cached.doc.path);
+    let comment_map = comments_by_anchor(comments, &cached.doc.path);
     let rows = build_folded_rows(
-        doc,
+        &cached.doc,
         detail_state.hunk_only.then_some(3),
         &detail_state.expanded_folds,
     );
-    let rendered = build_diff_lines(doc, &rows, highlighter, &finding_ranges, &comment_map);
-    let scroll_y = detail_state
-        .diff_scroll
-        .min(rendered.len().saturating_sub(1))
-        .min(u16::MAX as usize) as u16;
-
-    frame.render_widget(
-        Paragraph::new(rendered).scroll((scroll_y, 0)).block(block),
-        area,
+    let viewport_height = area.height.saturating_sub(2) as usize;
+    let start_row = detail_state.diff_scroll.min(rows.len().saturating_sub(1));
+    let rendered = build_visible_diff_lines(
+        cached,
+        &rows,
+        start_row,
+        viewport_height,
+        highlighter,
+        &finding_ranges,
+        &comment_map,
     );
+
+    frame.render_widget(Paragraph::new(rendered).block(block), area);
 }
 
-struct LineRange {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct LineAnchor {
+    side: pb::CommentSide,
+    line: usize,
+}
+
+struct FindingRange {
+    side: pb::CommentSide,
     start: usize,
     end: usize,
 }
 
-fn active_finding_ranges(detail_state: &DetailState, path: &str) -> Vec<LineRange> {
+fn normalize_comment_side(side: pb::CommentSide) -> pb::CommentSide {
+    match side {
+        pb::CommentSide::Before => pb::CommentSide::Before,
+        pb::CommentSide::File => pb::CommentSide::File,
+        pb::CommentSide::After | pb::CommentSide::General | pb::CommentSide::Unspecified => {
+            pb::CommentSide::After
+        }
+    }
+}
+
+fn active_finding_ranges(detail_state: &DetailState, path: &str) -> Vec<FindingRange> {
     let Some(findings) = detail_state
         .detail
         .as_ref()
@@ -515,58 +619,83 @@ fn active_finding_ranges(detail_state: &DetailState, path: &str) -> Vec<LineRang
         .map(|f| {
             let start = f.start_line as usize;
             let end = f.end_line.max(f.start_line) as usize;
-            LineRange { start, end }
+            FindingRange {
+                side: normalize_comment_side(f.side),
+                start,
+                end,
+            }
         })
         .collect()
 }
 
-fn has_finding_on_line(ranges: &[LineRange], line_no: Option<usize>) -> bool {
-    let Some(line_no) = line_no else {
-        return false;
-    };
-    ranges
-        .iter()
-        .any(|r| line_no >= r.start && line_no <= r.end)
+fn has_finding_on_line(ranges: &[FindingRange], line: &DiffLine) -> bool {
+    ranges.iter().any(|r| match r.side {
+        pb::CommentSide::Before => line.old_line.is_some_and(|n| n >= r.start && n <= r.end),
+        pb::CommentSide::After | pb::CommentSide::General | pb::CommentSide::Unspecified => {
+            line.new_line.is_some_and(|n| n >= r.start && n <= r.end)
+        }
+        pb::CommentSide::File => false,
+    })
 }
 
-fn comments_by_line<'a>(
-    threads: &'a [ReviewCommentThread],
-    path: &str,
-) -> HashMap<usize, Vec<&'a ReviewCommentThread>> {
-    let mut map: HashMap<usize, Vec<&'a ReviewCommentThread>> = HashMap::new();
+struct CommentIndex<'a> {
+    file_level: Vec<&'a ReviewCommentThread>,
+    by_line: HashMap<LineAnchor, Vec<&'a ReviewCommentThread>>,
+}
+
+fn comments_by_anchor<'a>(threads: &'a [ReviewCommentThread], path: &str) -> CommentIndex<'a> {
+    let mut file_level = Vec::new();
+    let mut by_line: HashMap<LineAnchor, Vec<&'a ReviewCommentThread>> = HashMap::new();
     for thread in threads {
-        if thread.root.file_path == path {
-            let line = thread.root.end_line.max(thread.root.start_line).max(0) as usize;
-            map.entry(line).or_default().push(thread);
+        if thread.root.file_path != path {
+            continue;
+        }
+        let side = normalize_comment_side(thread.root.side);
+        let line = thread.root.end_line.max(thread.root.start_line).max(0) as usize;
+        if side == pb::CommentSide::File || line == 0 {
+            file_level.push(thread);
+        } else {
+            by_line
+                .entry(LineAnchor { side, line })
+                .or_default()
+                .push(thread);
         }
     }
-    map
+    CommentIndex {
+        file_level,
+        by_line,
+    }
 }
 
-fn build_diff_lines(
-    doc: &DiffDocument,
+fn build_visible_diff_lines(
+    cached: &CachedFile,
     rows: &[DisplayRow],
+    start_row: usize,
+    viewport_height: usize,
     highlighter: &SyntaxHighlighter,
-    finding_ranges: &[LineRange],
-    comment_map: &HashMap<usize, Vec<&ReviewCommentThread>>,
+    finding_ranges: &[FindingRange],
+    comments: &CommentIndex<'_>,
 ) -> Vec<Line<'static>> {
-    let mut out = Vec::with_capacity(rows.len() + 8);
-    if let Some(file_threads) = comment_map.get(&0) {
-        for thread in file_threads {
+    if viewport_height == 0 {
+        return Vec::new();
+    }
+    let doc = &cached.doc;
+    let use_cached = cached.has_matching_highlights();
+    let mut out = Vec::with_capacity(viewport_height + 4);
+
+    if start_row == 0 {
+        for thread in &comments.file_level {
+            if out.len() >= viewport_height {
+                break;
+            }
             append_comment_card(&mut out, thread);
         }
     }
 
-    let highlighted_segments: Vec<Vec<Vec<HighlightedSegment>>> = doc
-        .segments
-        .iter()
-        .map(|seg| {
-            let texts: Vec<&str> = seg.lines.iter().map(|line| line.text.as_str()).collect();
-            highlighter.highlight_lines(&doc.language, &doc.path, &texts)
-        })
-        .collect();
-
-    for row in rows {
+    for row in rows.iter().skip(start_row) {
+        if out.len() >= viewport_height {
+            break;
+        }
         match row {
             DisplayRow::HunkHeader { header, .. } => {
                 out.push(Line::from(Span::styled(
@@ -591,17 +720,36 @@ fn build_diff_lines(
                 else {
                     continue;
                 };
-                let hl = highlighted_segments
-                    .get(*segment_ix)
-                    .and_then(|seg| seg.get(*line_ix))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let has_finding =
-                    has_finding_on_line(finding_ranges, line.new_line.or(line.old_line));
-                out.push(render_code_line(line, hl, has_finding));
+                let owned_hl;
+                let hl_slice = if use_cached {
+                    cached
+                        .highlighted
+                        .get(*segment_ix)
+                        .and_then(|seg| seg.get(*line_ix))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                } else {
+                    owned_hl = highlighter.highlight_line(&doc.language, &doc.path, &line.text);
+                    owned_hl.as_slice()
+                };
+                let has_finding = has_finding_on_line(finding_ranges, line);
+                out.push(render_code_line(line, hl_slice, has_finding));
 
+                if let Some(old_line) = line.old_line
+                    && let Some(threads) = comments.by_line.get(&LineAnchor {
+                        side: pb::CommentSide::Before,
+                        line: old_line,
+                    })
+                {
+                    for thread in threads {
+                        append_comment_card(&mut out, thread);
+                    }
+                }
                 if let Some(new_line) = line.new_line
-                    && let Some(threads) = comment_map.get(&new_line)
+                    && let Some(threads) = comments.by_line.get(&LineAnchor {
+                        side: pb::CommentSide::After,
+                        line: new_line,
+                    })
                 {
                     for thread in threads {
                         append_comment_card(&mut out, thread);
@@ -610,6 +758,7 @@ fn build_diff_lines(
             }
         }
     }
+    out.truncate(viewport_height);
     out
 }
 

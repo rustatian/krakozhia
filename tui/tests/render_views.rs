@@ -7,7 +7,7 @@ use krakozhia_tui::api::{
 use krakozhia_tui::diff::{DiffDocument, DiffFileStatus, SyntaxHighlighter};
 use krakozhia_tui::pb;
 use krakozhia_tui::state::{
-    AppState, ComposerState, ComposerTarget, DetailState, DetailTab, FileCacheKey,
+    AppState, CachedFile, ComposerState, ComposerTarget, DetailState, DetailTab, FileCacheKey,
     InboxStatusFilter, ModalState, PendingLeaveAction, Route, SPINNER_FRAMES,
 };
 use krakozhia_tui::ui::render;
@@ -370,19 +370,24 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
 
     let mut detail_state = DetailState::new("rev_1");
     detail_state.apply_detail(detail);
+    let highlighter = SyntaxHighlighter::new();
     detail_state.file_cache.insert(
         FileCacheKey {
+            review_id: "rev_1".to_string(),
             revision: 2,
             compare_revision: 0,
             path: "tui/src/auth/token.rs".to_string(),
         },
-        DiffDocument::from_snapshots(
-            "tui/src/auth/token.rs",
-            None,
-            DiffFileStatus::Modified,
-            "rust",
-            "pub fn check(token: &str) -> bool {\n    !token.is_empty()\n}\n",
-            "pub fn check(token: &str) -> bool {\n    let trimmed = token.trim();\n    !trimmed.is_empty()\n}\n",
+        CachedFile::with_highlights(
+            DiffDocument::from_snapshots(
+                "tui/src/auth/token.rs",
+                None,
+                DiffFileStatus::Modified,
+                "rust",
+                "pub fn check(token: &str) -> bool {\n    !token.is_empty()\n}\n",
+                "pub fn check(token: &str) -> bool {\n    let trimmed = token.trim();\n    !trimmed.is_empty()\n}\n",
+            ),
+            &highlighter,
         ),
     );
     state.detail = Some(detail_state);
@@ -554,6 +559,7 @@ fn overview_view_renders_summary_tests_reading_order_thread_and_reply_composer()
         detail.composer = Some(ComposerState {
             target: ComposerTarget::ThreadReply { parent_id: 50 },
             body: "Draft reply text".to_string(),
+            submitting: false,
         });
     }
 
@@ -656,6 +662,156 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
                 text.contains(expected),
                 "modal '{name}' missing '{expected}' at {w}x{h}:\n{text}"
             );
+            if name == "help overlay" {
+                assert!(
+                    text.contains("3:Changes") && text.contains("4:Overview"),
+                    "help modal truncated sections at {w}x{h}:\n{text}"
+                );
+            }
         }
     }
+}
+
+#[test]
+fn changes_view_attaches_before_comment_and_finding_only_to_deleted_line() {
+    let mut state = sample_detail_with_graph(false);
+    if let Some(detail_state) = state.detail.as_mut() {
+        detail_state.select_tab(DetailTab::Changes);
+        detail_state.hunk_only = false;
+        if let Some(detail) = detail_state.detail.as_mut() {
+            detail.comments = vec![
+                ReviewCommentThread {
+                    root: ReviewComment {
+                        id: 90,
+                        review_id: "rev_1".to_string(),
+                        revision: 2,
+                        file_path: "tui/src/auth/token.rs".to_string(),
+                        side: pb::CommentSide::Before,
+                        start_line: 2,
+                        end_line: 2,
+                        author: pb::CommentAuthor::Human,
+                        body: "BEFORE_COMMENT_LINE_2".to_string(),
+                        status: pb::CommentStatus::Open,
+                        ..Default::default()
+                    },
+                    replies: Vec::new(),
+                },
+                ReviewCommentThread {
+                    root: ReviewComment {
+                        id: 91,
+                        review_id: "rev_1".to_string(),
+                        revision: 2,
+                        file_path: "tui/src/auth/token.rs".to_string(),
+                        side: pb::CommentSide::After,
+                        start_line: 2,
+                        end_line: 2,
+                        author: pb::CommentAuthor::Human,
+                        body: "AFTER_COMMENT_LINE_2".to_string(),
+                        status: pb::CommentStatus::Open,
+                        ..Default::default()
+                    },
+                    replies: Vec::new(),
+                },
+            ];
+            if let Some(audit) = detail.latest_audit.as_mut() {
+                audit.findings = vec![ReviewFinding {
+                    id: 99,
+                    audit_id: "aud_1".to_string(),
+                    review_id: "rev_1".to_string(),
+                    revision: 2,
+                    file_path: "tui/src/auth/token.rs".to_string(),
+                    side: pb::CommentSide::Before,
+                    start_line: 2,
+                    end_line: 2,
+                    title: "Before-only finding".to_string(),
+                    triage_status: pb::FindingTriageStatus::Confirmed,
+                    human_decision: pb::FindingFixDecision::Pending,
+                    ..Default::default()
+                }];
+            }
+        }
+        // Use uncached highlights to also cover the visible-viewport fallback path.
+        detail_state.file_cache.insert(
+            FileCacheKey {
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                compare_revision: 0,
+                path: "tui/src/auth/token.rs".to_string(),
+            },
+            CachedFile::from_doc(DiffDocument::from_snapshots(
+                "tui/src/auth/token.rs",
+                None,
+                DiffFileStatus::Modified,
+                "rust",
+                "fn demo() {\n    old_line();\n}\n",
+                "fn demo() {\n    new_line();\n}\n",
+            )),
+        );
+    }
+
+    let buf = render_to_buffer(&state, 160, 45);
+    let text = buffer_text(&buf);
+    let lines: Vec<&str> = text.lines().collect();
+
+    let deleted_idx = lines
+        .iter()
+        .position(|l| l.contains("old_line()"))
+        .expect("deleted line rendered");
+    let before_comment_idx = lines
+        .iter()
+        .position(|l| l.contains("BEFORE_COMMENT_LINE_2"))
+        .expect("before comment rendered");
+    let added_idx = lines
+        .iter()
+        .position(|l| l.contains("new_line()"))
+        .expect("added line rendered");
+    let after_comment_idx = lines
+        .iter()
+        .position(|l| l.contains("AFTER_COMMENT_LINE_2"))
+        .expect("after comment rendered");
+
+    assert_eq!(before_comment_idx, deleted_idx + 1);
+    assert_eq!(after_comment_idx, added_idx + 1);
+    assert!(
+        lines[deleted_idx].contains("!- "),
+        "expected finding gutter on deleted line:\n{}",
+        lines[deleted_idx]
+    );
+    assert!(
+        !lines[added_idx].contains("!+ "),
+        "did not expect finding gutter on added line:\n{}",
+        lines[added_idx]
+    );
+}
+
+#[test]
+fn overview_discussion_scrolls_selected_thread_into_view_at_80x24() {
+    let mut state = sample_detail_with_graph(false);
+    if let Some(detail_state) = state.detail.as_mut() {
+        detail_state.select_tab(DetailTab::OverviewDiscussion);
+        if let Some(detail) = detail_state.detail.as_mut() {
+            detail.comments = (0..10)
+                .map(|i| ReviewCommentThread {
+                    root: ReviewComment {
+                        id: 200 + i,
+                        review_id: "rev_1".to_string(),
+                        revision: 2,
+                        author: pb::CommentAuthor::Human,
+                        body: format!("THREAD_BODY_{i}"),
+                        status: pb::CommentStatus::Open,
+                        ..Default::default()
+                    },
+                    replies: Vec::new(),
+                })
+                .collect();
+        }
+        detail_state.selected_thread_index = 9;
+    }
+
+    let buf = render_to_buffer(&state, 80, 24);
+    let text = buffer_text(&buf);
+    assert!(
+        text.contains("THREAD_BODY_9"),
+        "selected last thread is not visible at 80x24:\n{text}"
+    );
 }

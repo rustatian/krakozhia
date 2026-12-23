@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::api::{
     ReviewAuditDetail, ReviewComment, ReviewCommentThread, ReviewDetail, ReviewSummary,
 };
-use crate::diff::{DiffDocument, FoldKey};
+use crate::diff::{DiffDocument, FoldKey, HighlightedSegment, SyntaxHighlighter};
 use crate::pb;
 
 use super::guards::is_blocking_audit_status;
@@ -40,9 +40,59 @@ impl DetailTab {
 /// Cache key identifying one loaded file snapshot or inter-revision diff.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FileCacheKey {
+    pub review_id: String,
     pub revision: i32,
     pub compare_revision: i32,
     pub path: String,
+}
+
+/// Cached diff document with optional precomputed syntax-highlighted segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedFile {
+    pub doc: DiffDocument,
+    /// Per-segment, per-line highlighted spans aligned with `doc.segments`.
+    pub highlighted: Vec<Vec<Vec<HighlightedSegment>>>,
+}
+
+impl CachedFile {
+    /// Wraps a `DiffDocument` without precomputed syntax highlights.
+    pub fn from_doc(doc: DiffDocument) -> Self {
+        Self {
+            doc,
+            highlighted: Vec::new(),
+        }
+    }
+
+    /// Precomputes syntax-highlighted segments once for all lines in `doc`.
+    pub fn with_highlights(doc: DiffDocument, highlighter: &SyntaxHighlighter) -> Self {
+        let highlighted = doc
+            .segments
+            .iter()
+            .map(|seg| {
+                let texts: Vec<&str> = seg.lines.iter().map(|line| line.text.as_str()).collect();
+                highlighter.highlight_lines(&doc.language, &doc.path, &texts)
+            })
+            .collect();
+        Self { doc, highlighted }
+    }
+
+    /// Returns true when cached highlights match every segment and line in `doc`.
+    pub fn has_matching_highlights(&self) -> bool {
+        self.highlighted.len() == self.doc.segments.len()
+            && self
+                .highlighted
+                .iter()
+                .zip(self.doc.segments.iter())
+                .all(|(hl_seg, doc_seg)| hl_seg.len() == doc_seg.lines.len())
+    }
+}
+
+/// Deferred navigation target applied once an uncached file finishes loading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingJump {
+    pub key: FileCacheKey,
+    pub side: pb::CommentSide,
+    pub line: usize,
 }
 
 /// Target attached to an open draft composer.
@@ -70,6 +120,7 @@ pub enum ComposerTarget {
 pub struct ComposerState {
     pub target: ComposerTarget,
     pub body: String,
+    pub submitting: bool,
 }
 
 impl ComposerState {
@@ -111,7 +162,8 @@ pub struct DetailState {
     pub tree_cursor: usize,
     pub collapsed_dirs: HashSet<String>,
     pub expanded_folds: HashSet<FoldKey>,
-    pub file_cache: HashMap<FileCacheKey, DiffDocument>,
+    pub file_cache: HashMap<FileCacheKey, CachedFile>,
+    pub pending_jump: Option<PendingJump>,
     pub diff_scroll: usize,
     pub detail_scroll: usize,
     pub composer: Option<ComposerState>,
@@ -151,6 +203,7 @@ impl DetailState {
             collapsed_dirs: HashSet::new(),
             expanded_folds: HashSet::new(),
             file_cache: HashMap::new(),
+            pending_jump: None,
             diff_scroll: 0,
             detail_scroll: 0,
             composer: None,
@@ -194,22 +247,15 @@ impl DetailState {
         self.prune_stale_findings_node_filter();
     }
 
-    /// Applies an audit detail delta when it matches the viewed revision or audit ID.
+    /// Applies an audit detail delta when it matches this review and viewed revision.
     pub fn apply_audit_detail(&mut self, audit_detail: ReviewAuditDetail) -> bool {
         let is_active = is_blocking_audit_status(audit_detail.audit.status);
         let Some(detail) = &mut self.detail else {
             return false;
         };
-        let matches_target = audit_detail.audit.revision == detail.revision.revision
-            || detail
-                .latest_audit
-                .as_ref()
-                .is_some_and(|cur| cur.audit.id == audit_detail.audit.id);
-        let not_older = detail.latest_audit.as_ref().is_none_or(|cur| {
-            audit_detail.audit.revision >= cur.audit.revision
-                || cur.audit.id == audit_detail.audit.id
-        });
-        if !matches_target || !not_older {
+        let matches_review = audit_detail.audit.review_id == detail.review.id;
+        let matches_revision = audit_detail.audit.revision == detail.revision.revision;
+        if !matches_review || !matches_revision {
             return false;
         }
         detail.latest_audit = Some(audit_detail);
@@ -380,13 +426,83 @@ mod tests {
         state.composer = Some(ComposerState {
             target: ComposerTarget::GeneralComment,
             body: "   \n\t ".to_string(),
+            submitting: false,
         });
         assert!(!state.has_unsaved_drafts());
 
         state.composer = Some(ComposerState {
             target: ComposerTarget::GeneralComment,
             body: "Check error return.".to_string(),
+            submitting: false,
         });
         assert!(state.has_unsaved_drafts());
+    }
+
+    #[test]
+    fn apply_audit_detail_rejects_mismatched_review_id_or_revision() {
+        let mut state = DetailState::new("rev_1");
+        state.apply_detail(ReviewDetail {
+            review: ReviewInfo {
+                id: "rev_1".to_string(),
+                current_revision: 2,
+                ..Default::default()
+            },
+            revision: ReviewRevision {
+                revision: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let wrong_review = ReviewAuditDetail {
+            audit: ReviewAudit {
+                id: "aud_other".to_string(),
+                review_id: "rev_2".to_string(),
+                revision: 2,
+                status: pb::AuditStatus::Reviewing,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!state.apply_audit_detail(wrong_review));
+        assert!(
+            state
+                .detail
+                .as_ref()
+                .and_then(|d| d.latest_audit.as_ref())
+                .is_none()
+        );
+
+        let wrong_revision = ReviewAuditDetail {
+            audit: ReviewAudit {
+                id: "aud_old".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 1,
+                status: pb::AuditStatus::Reviewing,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!state.apply_audit_detail(wrong_revision));
+
+        let matching = ReviewAuditDetail {
+            audit: ReviewAudit {
+                id: "aud_ok".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                status: pb::AuditStatus::Completed,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(state.apply_audit_detail(matching));
+        assert_eq!(
+            state
+                .detail
+                .as_ref()
+                .and_then(|d| d.latest_audit.as_ref())
+                .map(|a| a.audit.id.as_str()),
+            Some("aud_ok")
+        );
     }
 }

@@ -756,6 +756,7 @@ mod tests {
             detail.composer = Some(ComposerState {
                 target: ComposerTarget::GeneralComment,
                 body: "Draft comment".to_string(),
+                submitting: false,
             });
         }
         assert!(app.has_unsaved_drafts());

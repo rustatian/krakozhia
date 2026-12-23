@@ -160,10 +160,15 @@ pub fn render_findings(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 
     if has_ask_composer && let Some(composer) = detail_state.composer.as_ref() {
+        let title = if composer.submitting {
+            " Ask Reviewer [Sending…] "
+        } else {
+            " Ask Reviewer [Ctrl+S:Send | Esc:Cancel] "
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(focused_border_style())
-            .title(" Ask Reviewer [Ctrl+S:Send | Esc:Cancel] ");
+            .title(title);
         frame.render_widget(
             Paragraph::new(composer.body.as_str())
                 .wrap(Wrap { trim: false })

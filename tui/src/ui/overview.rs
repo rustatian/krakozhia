@@ -69,9 +69,19 @@ pub fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     if has_composer && let Some(composer) = detail_state.composer.as_ref() {
         let title = match composer.target {
             ComposerTarget::ThreadReply { parent_id } => {
-                format!(" Reply to #{parent_id} [Ctrl+S:Send | Esc:Cancel] ")
+                if composer.submitting {
+                    format!(" Reply to #{parent_id} [Sending…] ")
+                } else {
+                    format!(" Reply to #{parent_id} [Ctrl+S:Send | Esc:Cancel] ")
+                }
             }
-            _ => " New Comment [Ctrl+S:Send | Esc:Cancel] ".to_string(),
+            _ => {
+                if composer.submitting {
+                    " New Comment [Sending…] ".to_string()
+                } else {
+                    " New Comment [Ctrl+S:Send | Esc:Cancel] ".to_string()
+                }
+            }
         };
         let block = Block::default()
             .borders(Borders::ALL)
@@ -331,10 +341,15 @@ fn render_discussion_column(frame: &mut Frame<'_>, area: Rect, state: &AppState)
         return;
     }
 
+    struct ThreadSpan {
+        end: usize,
+    }
+
     let selected = detail_state
         .selected_thread_index
         .min(detail.comments.len() - 1);
     let mut lines = Vec::new();
+    let mut selected_span = ThreadSpan { end: 0 };
     for (idx, thread) in detail.comments.iter().enumerate() {
         let (st_label, st_color) = comment_status_badge(thread.root.status);
         let anchor = if thread.root.file_path.is_empty() {
@@ -381,11 +396,25 @@ fn render_discussion_column(frame: &mut Frame<'_>, area: Rect, state: &AppState)
             ]));
         }
         lines.push(Line::default());
+        if idx == selected {
+            selected_span = ThreadSpan { end: lines.len() };
+        }
     }
+
+    let inner_height = area.height.saturating_sub(2) as usize;
+    let scroll_y = if inner_height > 0 && selected_span.end > inner_height {
+        selected_span
+            .end
+            .saturating_sub(inner_height)
+            .min(lines.len().saturating_sub(1))
+    } else {
+        0
+    };
 
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
+            .scroll((scroll_y.min(u16::MAX as usize) as u16, 0))
             .block(block),
         area,
     );

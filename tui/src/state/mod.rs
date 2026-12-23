@@ -9,7 +9,8 @@ pub use app::{
     ModalState, PendingLeaveAction, Route, SPINNER_FRAMES, StreamEffect, ToastLevel, ToastState,
 };
 pub use detail::{
-    ComposerState, ComposerTarget, DetailState, DetailTab, FileCacheKey, RevisionNotice,
+    CachedFile, ComposerState, ComposerTarget, DetailState, DetailTab, FileCacheKey, PendingJump,
+    RevisionNotice,
 };
 pub use graph::{
     GraphColumn, GraphEdgeView, GraphLayout, GraphNodeView, build_review_graph_layout,

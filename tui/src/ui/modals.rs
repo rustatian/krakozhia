@@ -80,50 +80,71 @@ fn modal_frame(
 }
 
 fn render_help(frame: &mut Frame<'_>, area: Rect) {
-    let inner = modal_frame(frame, area, 76, 78, "Keybindings");
-    let lines = vec![
+    let inner = modal_frame(frame, area, 96, 92, "Keybindings");
+    let left = vec![
         Line::from(Span::styled(
             "Global / Detail",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  1-4: Switch tab   Esc: Inbox   q: Quit   ?: Help"),
-        Line::from("  a: Approve   R: Reopen   A: Archive   D: Delete"),
-        Line::from("  u: Audit   x: Cancel Audit   o: Temporal UI   p: Prompts"),
+        Line::from("  1-4: Tab   Esc: Inbox   q: Quit"),
+        Line::from("  a: Approve  R: Reopen  A: Archive"),
+        Line::from("  D: Del  u: Audit  x: Cancel"),
+        Line::from("  o: Temporal  p: Prompts  ?: Help"),
         Line::default(),
         Line::from(Span::styled(
             "Inbox",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Tab/h/l: Status tab   /: Filter   j/k: Move   Enter: Open"),
+        Line::from("  Tab/h/l: Status   /: Filter"),
+        Line::from("  j/k: Move   Enter: Open"),
         Line::default(),
         Line::from(Span::styled(
             "1:Graph",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  hjkl/Arrows: Select node   Enter: Filter Findings   r: Retry"),
+        Line::from("  hjkl/Arrows: Select node"),
+        Line::from("  Enter: Filter Findings  r: Retry"),
         Line::default(),
         Line::from(Span::styled(
             "2:Findings",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  f: Queue fix   s: Skip   0: Reset   S: Stage confirmed"),
-        Line::from("  F: Submit fix plan   m: Ask reviewer   g: Jump   h: Hidden"),
-        Line::default(),
+        Line::from("  f: Queue  s: Skip  0: Reset"),
+        Line::from("  S: Stage  F: Plan  m: Ask"),
+        Line::from("  g: Jump   h: Hidden  c: Clear"),
+    ];
+    let right = vec![
         Line::from(Span::styled(
             "3:Changes",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Tab: Tree/Diff   t: All/Findings   /: Filter   H: Hunk/Full"),
-        Line::from("  n/N: Next/Prev hunk   r: Rev   c: Compare   v: Viewed   i: Comment"),
+        Line::from("  Tab: Tree/Diff  t: All/Findings"),
+        Line::from("  /: Filter  H: Hunk/Full  z: Fold"),
+        Line::from("  n/N: Next/Prev hunk  v: Viewed"),
+        Line::from("  r: Rev  c: Compare  i: Comment"),
         Line::default(),
         Line::from(Span::styled(
             "4:Overview & Discussion",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  d: Design doc   n: New comment   r: Reply   e: Resolve/Reopen"),
-        Line::from("  J/K: Reading order   Enter: Jump file"),
+        Line::from("  d: Design doc   n: New comment"),
+        Line::from("  r: Reply   e: Resolve/Reopen"),
+        Line::from("  J/K: Reading order"),
+        Line::from("  Enter: Jump file"),
+        Line::default(),
+        Line::from(Span::styled(
+            "Composer / Modals",
+            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  Ctrl+S: Send   Enter: Newline"),
+        Line::from("  Esc: Close (guards drafts)"),
     ];
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(inner);
+    frame.render_widget(Paragraph::new(left).wrap(Wrap { trim: false }), cols[0]);
+    frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }), cols[1]);
 }
 
 fn render_confirm_delete(frame: &mut Frame<'_>, area: Rect, review_id: &str, title: &str) {
