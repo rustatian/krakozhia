@@ -48,6 +48,8 @@ logs:
 
 test:
 	go vet ./...
+	golangci-lint run
+	GOOS=windows GOARCH=amd64 golangci-lint run
 	go test -race ./...
 	cargo fmt --manifest-path tui/Cargo.toml --check
 	cargo clippy --manifest-path tui/Cargo.toml --all-targets -- -D warnings
