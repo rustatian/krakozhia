@@ -933,6 +933,27 @@ fn untrusted_terminal_escape_sequences_are_stripped_before_rendering() {
         text.contains("CommentClean"),
         "clean comment missing:\n{text}"
     );
+
+    let mut overview_state = sample_detail_with_graph(false);
+    if let Some(detail_state) = overview_state.detail.as_mut() {
+        detail_state.select_tab(DetailTab::OverviewDiscussion);
+        if let Some(detail) = detail_state.detail.as_mut() {
+            detail.revision.tests[0].scope = "tui\x1b]7501;state=error\x1b\\unit\x07".to_string();
+        }
+    }
+    let ov_text = buffer_text(&render_to_buffer(&overview_state, 80, 24));
+    assert!(
+        !ov_text.contains('\x1b') && !ov_text.contains('\x07'),
+        "control char leaked into compact overview:\n{ov_text}"
+    );
+    assert!(
+        !ov_text.contains("7501;state=error"),
+        "OSC payload leaked into compact overview:\n{ov_text}"
+    );
+    assert!(
+        ov_text.contains("(tuiunit)"),
+        "sanitized test scope missing in compact overview:\n{ov_text}"
+    );
 }
 
 #[test]

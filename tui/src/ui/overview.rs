@@ -159,7 +159,7 @@ fn render_notes_column(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Span::styled(
                     format!(
                         " ({}) {}",
-                        entry.scope,
+                        sanitize_terminal_text(&entry.scope),
                         single_line_excerpt(&entry.summary, 20)
                     ),
                     muted_style(),
