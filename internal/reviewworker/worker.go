@@ -59,7 +59,7 @@ type WorkflowCallbacks interface {
 	ValidateAuditAnchors(ctx context.Context, in reviewwf.ValidateAnchorsInput) (reviewwf.AnchorValidationResult, error)
 	ApplyAuditSynthesis(ctx context.Context, in reviewwf.ApplyAuditSynthesisInput) error
 	SkipAuditSynthesizer(ctx context.Context, in reviewwf.SkipSynthesizerInput) error
-	FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error)
+	FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) (store.ReviewAuditDetail, error)
 	CancelAudit(ctx context.Context, reviewID, auditID, reason string) error
 }
 
@@ -89,14 +89,14 @@ func (apiWorkflowCallbacks) SkipAuditSynthesizer(context.Context, reviewwf.SkipS
 	return errServerWorkflowWorkerRequired
 }
 
-func (c apiWorkflowCallbacks) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
+func (c apiWorkflowCallbacks) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) (store.ReviewAuditDetail, error) {
 	res, err := c.client.FinalizeReviewAudit(ctx, in.ReviewID, in.AuditID, &api.FinalizeReviewAuditRequest{
 		FailedReviewers: in.FailedReviewers,
 	})
 	if err != nil {
-		return nil, err
+		return store.ReviewAuditDetail{}, err
 	}
-	return res.Runs, nil
+	return res.ReviewAuditDetail, nil
 }
 
 func (c apiWorkflowCallbacks) CancelAudit(ctx context.Context, reviewID, auditID, reason string) error {
@@ -870,7 +870,7 @@ func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.Fina
 			Error:    fr.Error,
 		})
 	}
-	runs, err := a.callbacks.FinalizeAudit(ctx, &store.FinalizeReviewAuditInput{
+	detail, err := a.callbacks.FinalizeAudit(ctx, &store.FinalizeReviewAuditInput{
 		ReviewID:        in.ReviewID,
 		AuditID:         in.AuditID,
 		FailedReviewers: failed,
@@ -879,8 +879,8 @@ func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.Fina
 		return reviewwf.FinalizeAuditResult{}, classifyAPIError(ctx, err)
 	}
 	var completedNodeSessions map[string]string
-	for i := range runs {
-		run := &runs[i]
+	for i := range detail.Runs {
+		run := &detail.Runs[i]
 		if run.Status != store.AuditRunStatusCompleted {
 			continue
 		}
@@ -890,15 +890,23 @@ func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.Fina
 			continue
 		}
 		if completedNodeSessions == nil {
-			completedNodeSessions = make(map[string]string, len(runs))
+			completedNodeSessions = make(map[string]string, len(detail.Runs))
 		}
 		sid := strings.TrimSpace(run.SessionID)
 		if nk := cmp.Or(strings.TrimSpace(run.NodeKey), run.Reviewer); nk != "" {
 			completedNodeSessions[nk] = sid
 		}
 	}
+	outcome := reviewwf.FinalizeOutcomeInteractive
+	switch detail.Audit.Status {
+	case store.AuditStatusCompleted:
+		outcome = reviewwf.FinalizeOutcomeCompleted
+	case store.AuditStatusCancelled:
+		outcome = reviewwf.FinalizeOutcomeCancelled
+	}
 	return reviewwf.FinalizeAuditResult{
 		CompletedNodeSessions: completedNodeSessions,
+		Outcome:               outcome,
 	}, nil
 }
 

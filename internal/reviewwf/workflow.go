@@ -345,6 +345,22 @@ func (r *auditWorkflowRunner) finalizePass(targetCtx workflow.Context) error {
 		delete(r.failedErrors, nk)
 		r.setNodeSession(nk, sid)
 	}
+	if !r.done && r.activeRetries == 0 && !r.needsResynth {
+		switch finRes.Outcome {
+		case FinalizeOutcomeInteractive:
+		case FinalizeOutcomeCompleted:
+			r.closing = true
+			r.state.CompletedReason = "completed"
+			r.done = true
+			r.notifyLoop()
+		case FinalizeOutcomeCancelled:
+			r.closing = true
+			r.state.Phase = WorkflowPhaseCancelled
+			r.state.CompletedReason = "cancelled"
+			r.done = true
+			r.notifyLoop()
+		}
+	}
 	return nil
 }
 
@@ -751,7 +767,9 @@ func (r *auditWorkflowRunner) handleRetry(uCtx workflow.Context, req RetryReview
 }
 
 func (r *auditWorkflowRunner) runInteractiveLoop(ctx workflow.Context) (AuditWorkflowState, error) {
-	r.state.Phase = WorkflowPhaseInteractive
+	if !r.done {
+		r.state.Phase = WorkflowPhaseInteractive
+	}
 	completeCh := workflow.GetSignalChannel(ctx, SignalCompleteAudit)
 
 	for !r.done {
@@ -849,6 +867,8 @@ func (r *auditWorkflowRunner) runInteractiveLoop(ctx workflow.Context) (AuditWor
 		r.cancelAudit(ctx, "audit workflow expired after idle timeout")
 	}
 
-	r.state.Phase = WorkflowPhaseCompleted
+	if r.state.Phase != WorkflowPhaseCancelled {
+		r.state.Phase = WorkflowPhaseCompleted
+	}
 	return r.state, nil
 }

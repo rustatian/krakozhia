@@ -1208,3 +1208,139 @@ func TestFinalizeReviewAuditPassKeepsReviewingWhileExecutionNodeActive(t *testin
 		t.Fatalf("status = %q, want reviewing while specialist is running", fin.Audit.Status)
 	}
 }
+
+func TestStoreListFailedReviewAuditsAndFinalizeCompletedGuard(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	if _, err := s.ListFailedReviewAudits(ctx, "   ", 0); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("ListFailedReviewAudits(blank) err = %v, want %v", err, store.ErrInvalidInput)
+	}
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "feat: failed audit listing",
+		Branch:  "feat/failed-list",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc a() {}\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, SummaryMD: "Rev 1."}); err != nil {
+		t.Fatalf("SaveReviewNotes(rev1): %v", err)
+	}
+	aud1, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{ReviewID: rev.ID, Revision: 1, Mode: store.AuditModeFull})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit(rev1): %v", err)
+	}
+	fin1, err := s.FinalizeReviewAuditPassWithFailures(ctx, &store.FinalizeReviewAuditInput{
+		ReviewID: rev.ID,
+		AuditID:  aud1.Detail.Audit.ID,
+		FailedReviewers: []store.FailedReviewerRun{
+			{Reviewer: store.ReviewerAgy, Error: "agy failed"},
+			{Reviewer: store.ReviewerCodex, Error: "codex failed"},
+		},
+	})
+	if err != nil || fin1.Audit.Status != store.AuditStatusFailed {
+		t.Fatalf("Finalize(rev1) status=%q err=%v, want failed", fin1.Audit.Status, err)
+	}
+
+	rev2, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: rev.ID,
+		Files: []store.ReviewFileInput{
+			{Path: "main.go", ChangeType: store.FileChangeModified, BeforeContent: "package main\nfunc a() {}\n", AfterContent: "package main\nfunc a() { _ = 1 }\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddReviewRevision(rev2): %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, Revision: rev2.Revision, SummaryMD: "Rev 2.", StepSummaryMD: "Update a."}); err != nil {
+		t.Fatalf("SaveReviewNotes(rev2): %v", err)
+	}
+	aud2, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{ReviewID: rev.ID, Revision: 2, Mode: store.AuditModeDelta})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit(rev2): %v", err)
+	}
+	for _, rv := range []string{store.ReviewerAgy, store.ReviewerCodex} {
+		if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+			ReviewID:  rev.ID,
+			AuditID:   aud2.Detail.Audit.ID,
+			Reviewer:  rv,
+			SummaryMD: "Clean.",
+		}); err != nil {
+			t.Fatalf("CompleteReviewAuditRun(%s): %v", rv, err)
+		}
+	}
+	fin2, err := s.FinalizeReviewAuditPass(ctx, rev.ID, aud2.Detail.Audit.ID)
+	if err != nil || fin2.Audit.Status != store.AuditStatusCompleted {
+		t.Fatalf("Finalize(rev2) status=%q err=%v, want completed", fin2.Audit.Status, err)
+	}
+
+	rev3, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: rev.ID,
+		Files: []store.ReviewFileInput{
+			{Path: "main.go", ChangeType: store.FileChangeModified, BeforeContent: "package main\nfunc a() { _ = 1 }\n", AfterContent: "package main\nfunc a() { _ = 2 }\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddReviewRevision(rev3): %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, Revision: rev3.Revision, SummaryMD: "Rev 3.", StepSummaryMD: "Update a again."}); err != nil {
+		t.Fatalf("SaveReviewNotes(rev3): %v", err)
+	}
+	aud3, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{ReviewID: rev.ID, Revision: 3, Mode: store.AuditModeDelta})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit(rev3): %v", err)
+	}
+	fin3, err := s.FinalizeReviewAuditPassWithFailures(ctx, &store.FinalizeReviewAuditInput{
+		ReviewID: rev.ID,
+		AuditID:  aud3.Detail.Audit.ID,
+		FailedReviewers: []store.FailedReviewerRun{
+			{Reviewer: store.ReviewerAgy, Error: "agy failed"},
+			{Reviewer: store.ReviewerCodex, Error: "codex failed"},
+		},
+	})
+	if err != nil || fin3.Audit.Status != store.AuditStatusFailed {
+		t.Fatalf("Finalize(rev3) status=%q err=%v, want failed", fin3.Audit.Status, err)
+	}
+
+	allFailed, err := s.ListFailedReviewAudits(ctx, rev.ID, 0)
+	if err != nil {
+		t.Fatalf("ListFailedReviewAudits(0): %v", err)
+	}
+	if len(allFailed) != 2 || allFailed[0].ID != aud3.Detail.Audit.ID || allFailed[1].ID != aud1.Detail.Audit.ID {
+		t.Fatalf("ListFailedReviewAudits(0) = %+v, want [%s, %s]", allFailed, aud3.Detail.Audit.ID, aud1.Detail.Audit.ID)
+	}
+
+	beforeRev2, err := s.ListFailedReviewAudits(ctx, rev.ID, 2)
+	if err != nil {
+		t.Fatalf("ListFailedReviewAudits(2): %v", err)
+	}
+	if len(beforeRev2) != 1 || beforeRev2[0].ID != aud1.Detail.Audit.ID {
+		t.Fatalf("ListFailedReviewAudits(2) = %+v, want [%s]", beforeRev2, aud1.Detail.Audit.ID)
+	}
+
+	// Simulate a queued run seen by a late finalization call on an already-completed audit.
+	if _, err := s.UpdateReviewAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
+		ReviewID: rev.ID,
+		AuditID:  aud2.Detail.Audit.ID,
+		Reviewer: store.ReviewerCodex,
+		Status:   store.AuditRunStatusQueued,
+	}); err != nil {
+		t.Fatalf("UpdateReviewAuditRunStatus(rev2 codex queued): %v", err)
+	}
+	lateFin, err := s.FinalizeReviewAuditPassWithFailures(ctx, &store.FinalizeReviewAuditInput{
+		ReviewID:        rev.ID,
+		AuditID:         aud2.Detail.Audit.ID,
+		FailedReviewers: []store.FailedReviewerRun{{Reviewer: store.ReviewerCodex, Error: "late failure"}},
+	})
+	if err != nil {
+		t.Fatalf("late FinalizeReviewAuditPassWithFailures(rev2): %v", err)
+	}
+	if lateFin.Audit.Status != store.AuditStatusCompleted {
+		t.Fatalf("late finalize status = %q, want %q", lateFin.Audit.Status, store.AuditStatusCompleted)
+	}
+}

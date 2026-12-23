@@ -26,24 +26,32 @@ type startedAuditCall struct {
 	input      reviewwf.ReviewAuditInput
 }
 
+type completedAuditCall struct {
+	workflowID string
+	reason     string
+}
+
 type fakeAuditWorkflowClient struct {
-	mu           sync.Mutex
-	started      []startedAuditCall
-	retries      []string
-	completes    []string
-	cancelled    []string
-	retryErr     error
-	startNotify  chan startedAuditCall
-	startBlock   <-chan struct{}
-	cancelNotify chan string
-	uiURL        string
+	mu               sync.Mutex
+	started          []startedAuditCall
+	retries          []string
+	completes        []string
+	completedSignals []completedAuditCall
+	cancelled        []string
+	retryErr         error
+	startNotify      chan startedAuditCall
+	startBlock       <-chan struct{}
+	cancelNotify     chan string
+	completeNotify   chan completedAuditCall
+	uiURL            string
 }
 
 func newFakeAuditWorkflowClient() *fakeAuditWorkflowClient {
 	return &fakeAuditWorkflowClient{
-		startNotify:  make(chan startedAuditCall, 8),
-		cancelNotify: make(chan string, 8),
-		uiURL:        "https://temporal.example.com",
+		startNotify:    make(chan startedAuditCall, 8),
+		cancelNotify:   make(chan string, 8),
+		completeNotify: make(chan completedAuditCall, 8),
+		uiURL:          "https://temporal.example.com",
 	}
 }
 
@@ -77,10 +85,16 @@ func (f *fakeAuditWorkflowClient) RequestRetryNode(_ context.Context, _, _, node
 	return nil
 }
 
-func (f *fakeAuditWorkflowClient) SignalComplete(_ context.Context, _, _, reason string) error {
+func (f *fakeAuditWorkflowClient) SignalComplete(_ context.Context, workflowID, _, reason string) error {
+	call := completedAuditCall{workflowID: workflowID, reason: reason}
 	f.mu.Lock()
 	f.completes = append(f.completes, reason)
+	f.completedSignals = append(f.completedSignals, call)
 	f.mu.Unlock()
+	select {
+	case f.completeNotify <- call:
+	default:
+	}
 	return nil
 }
 
@@ -1225,5 +1239,159 @@ func TestServerReviewAuditGraphEndToEnd(t *testing.T) {
 		Plan:     plan,
 	}); err != nil {
 		t.Fatalf("ApplyAuditPlan on cancelled audit returned error: %v", err)
+	}
+}
+
+func TestServerFailedAuditWorkflowClosesOnReviewLifecycle(t *testing.T) {
+	cases := []struct {
+		name       string
+		action     func(t *testing.T, h *auditTestHarness, reviewID string)
+		wantReason string
+		checkDB    bool
+	}{
+		{
+			name: "archive_review",
+			action: func(t *testing.T, h *auditTestHarness, reviewID string) {
+				t.Helper()
+				if _, err := h.srv.Reviews().UpdateStatus(t.Context(), reviewID, store.ReviewStatusArchived, 0); err != nil {
+					t.Fatalf("UpdateStatus(archived): %v", err)
+				}
+			},
+			wantReason: "review archived",
+			checkDB:    true,
+		},
+		{
+			name: "approve_review",
+			action: func(t *testing.T, h *auditTestHarness, reviewID string) {
+				t.Helper()
+				if _, err := h.srv.Reviews().UpdateStatus(t.Context(), reviewID, store.ReviewStatusApproved, 1); err != nil {
+					t.Fatalf("UpdateStatus(approved): %v", err)
+				}
+			},
+			wantReason: "review_approved",
+			checkDB:    true,
+		},
+		{
+			name: "delete_review",
+			action: func(t *testing.T, h *auditTestHarness, reviewID string) {
+				t.Helper()
+				if err := h.srv.Reviews().Delete(t.Context(), reviewID); err != nil {
+					t.Fatalf("Delete: %v", err)
+				}
+			},
+			wantReason: "review deleted",
+		},
+		{
+			name: "supersede_by_new_revision",
+			action: func(t *testing.T, h *auditTestHarness, reviewID string) {
+				t.Helper()
+				if _, err := h.srv.Reviews().AddRevision(t.Context(), &store.AddReviewRevisionInput{
+					ReviewID: reviewID,
+					HeadSHA:  "333",
+					Files: []store.ReviewFileInput{
+						{
+							Path:         "worker.go",
+							ChangeType:   store.FileChangeAdded,
+							Language:     "go",
+							AddedLines:   1,
+							AfterContent: "package worker\n",
+							UnifiedDiff:  "--- /dev/null\n+++ b/worker.go\n@@ -0,0 +1,1 @@\n+package worker\n",
+						},
+					},
+				}); err != nil {
+					t.Fatalf("AddRevision(2): %v", err)
+				}
+			},
+			wantReason: "superseded by revision 2",
+			checkDB:    true,
+		},
+		{
+			name: "supersede_by_manual_rerun",
+			action: func(t *testing.T, h *auditTestHarness, reviewID string) {
+				t.Helper()
+				if _, err := h.srv.Reviews().StartAudit(t.Context(), reviewID, &api.StartReviewAuditRequest{
+					Revision: 1,
+					Mode:     store.AuditModeFull,
+				}); err != nil {
+					t.Fatalf("StartAudit(rerun): %v", err)
+				}
+			},
+			wantReason: "superseded by new audit run",
+			checkDB:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAuditTestHarness(t)
+			ctx := t.Context()
+			created := h.createSampleReview()
+
+			notesRes := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
+				ReviewID:  created.ReviewID,
+				SummaryMD: "Initial revision.",
+				SkipAudit: true,
+			})
+			if notesRes.IsError {
+				t.Fatalf("save_review_notes failed: %+v", notesRes.Content)
+			}
+
+			audResp, err := h.srv.Reviews().StartAudit(ctx, created.ReviewID, &api.StartReviewAuditRequest{
+				Revision: 1,
+				Mode:     store.AuditModeFull,
+			})
+			if err != nil {
+				t.Fatalf("StartAudit: %v", err)
+			}
+			finResp, err := h.srv.Reviews().FinalizeAudit(ctx, &store.FinalizeReviewAuditInput{
+				ReviewID: created.ReviewID,
+				AuditID:  audResp.Audit.ID,
+				FailedReviewers: []store.FailedReviewerRun{
+					{Reviewer: store.ReviewerCodex, NodeKey: reviewwf.NodeKeyCodexFull, Error: "codex failed"},
+					{Reviewer: store.ReviewerAgy, NodeKey: reviewwf.NodeKeyPlanner, Error: "planner failed"},
+				},
+			})
+			if err != nil {
+				t.Fatalf("FinalizeAudit: %v", err)
+			}
+			if finResp.Audit.Status != store.AuditStatusFailed {
+				t.Fatalf("audit status = %q, want %q", finResp.Audit.Status, store.AuditStatusFailed)
+			}
+
+			tc.action(t, h, created.ReviewID)
+
+			want := completedAuditCall{workflowID: audResp.Audit.WorkflowID, reason: tc.wantReason}
+			deadline := time.After(3 * time.Second)
+			for {
+				h.wf.mu.Lock()
+				signals := slices.Clone(h.wf.completedSignals)
+				h.wf.mu.Unlock()
+				if slices.Contains(signals, want) {
+					break
+				}
+				select {
+				case <-h.wf.completeNotify:
+				case <-deadline:
+					t.Fatalf("timed out waiting for SignalComplete %+v, got %+v", want, signals)
+				}
+			}
+
+			h.wf.mu.Lock()
+			cancelled := slices.Clone(h.wf.cancelled)
+			h.wf.mu.Unlock()
+			if len(cancelled) != 0 {
+				t.Fatalf("expected zero CancelAudit calls, got %v", cancelled)
+			}
+
+			if tc.checkDB {
+				got, err := h.srv.Reviews().GetAudit(ctx, created.ReviewID, audResp.Audit.ID)
+				if err != nil {
+					t.Fatalf("GetAudit: %v", err)
+				}
+				if got.Audit.Status != store.AuditStatusFailed || got.Audit.ErrorMessage != "all reviewers failed" {
+					t.Fatalf("DB audit = (status=%q err=%q), want (failed, \"all reviewers failed\")", got.Audit.Status, got.Audit.ErrorMessage)
+				}
+			}
+		})
 	}
 }

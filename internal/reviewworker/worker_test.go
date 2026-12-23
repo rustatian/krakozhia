@@ -995,6 +995,80 @@ func TestReviewWorkerFinalizeActivity(t *testing.T) {
 	}
 }
 
+func TestReviewWorkerFinalizeActivityMapsAuditStatusToOutcome(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		status      pb.AuditStatus
+		wantOutcome reviewwf.FinalizeOutcome
+	}{
+		{
+			name:        "completed",
+			status:      pb.AuditStatus_AUDIT_STATUS_COMPLETED,
+			wantOutcome: reviewwf.FinalizeOutcomeCompleted,
+		},
+		{
+			name:        "cancelled",
+			status:      pb.AuditStatus_AUDIT_STATUS_CANCELLED,
+			wantOutcome: reviewwf.FinalizeOutcomeCancelled,
+		},
+		{
+			name:        "awaiting_triage",
+			status:      pb.AuditStatus_AUDIT_STATUS_AWAITING_TRIAGE,
+			wantOutcome: reviewwf.FinalizeOutcomeInteractive,
+		},
+		{
+			name:        "awaiting_human",
+			status:      pb.AuditStatus_AUDIT_STATUS_AWAITING_HUMAN,
+			wantOutcome: reviewwf.FinalizeOutcomeInteractive,
+		},
+		{
+			name:        "failed",
+			status:      pb.AuditStatus_AUDIT_STATUS_FAILED,
+			wantOutcome: reviewwf.FinalizeOutcomeInteractive,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+				strictUnexpected: true,
+				finalizeAudit: func(_ context.Context, _ *pb.FinalizeReviewAuditRequest) (*pb.FinalizeReviewAuditResponse, error) {
+					return &pb.FinalizeReviewAuditResponse{
+						Audit: &pb.ReviewAuditDetail{
+							Audit: &pb.ReviewAudit{Status: tc.status},
+						},
+					}, nil
+				},
+			})
+
+			acts := &workflowActivities{callbacks: apiWorkflowCallbacks{client: apiClient}}
+
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestActivityEnvironment()
+			env.RegisterActivityWithOptions(acts.FinalizeAudit, activity.RegisterOptions{Name: reviewwf.ActivityFinalizeAudit})
+
+			val, err := env.ExecuteActivity(reviewwf.ActivityFinalizeAudit, reviewwf.FinalizeAuditInput{
+				ReviewID: "rev_1",
+				AuditID:  "aud_1",
+			})
+			if err != nil {
+				t.Fatalf("ExecuteActivity(FinalizeAudit): %v", err)
+			}
+			var finRes reviewwf.FinalizeAuditResult
+			if err := val.Get(&finRes); err != nil {
+				t.Fatalf("decode FinalizeAuditResult: %v", err)
+			}
+			if finRes.Outcome != tc.wantOutcome {
+				t.Fatalf("Outcome = %q, want %q", finRes.Outcome, tc.wantOutcome)
+			}
+		})
+	}
+}
+
 func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 	t.Parallel()
 
@@ -1334,8 +1408,8 @@ func (stubWorkflowCallbacks) SkipAuditSynthesizer(context.Context, reviewwf.Skip
 	return nil
 }
 
-func (s stubWorkflowCallbacks) FinalizeAudit(context.Context, *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
-	return nil, s.finalizeErr
+func (s stubWorkflowCallbacks) FinalizeAudit(context.Context, *store.FinalizeReviewAuditInput) (store.ReviewAuditDetail, error) {
+	return store.ReviewAuditDetail{}, s.finalizeErr
 }
 
 func (s stubWorkflowCallbacks) CancelAudit(context.Context, string, string, string) error {

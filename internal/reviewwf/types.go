@@ -240,10 +240,21 @@ type FinalizeAuditInput struct {
 	FailedReviewers []FailedReviewerError `json:"failed_reviewers,omitempty"`
 }
 
-// FinalizeAuditResult returns reconciled completed reviewer sessions from Krakozhia so workflow
-// state stays aligned if a reviewer committed results before a Temporal activity timeout.
+// FinalizeOutcome reports whether finalization closed the audit or left it open for interactive actions.
+type FinalizeOutcome string
+
+// Finalization outcomes returned by ActivityFinalizeAudit.
+const (
+	FinalizeOutcomeInteractive FinalizeOutcome = ""
+	FinalizeOutcomeCompleted   FinalizeOutcome = "completed"
+	FinalizeOutcomeCancelled   FinalizeOutcome = "cancelled"
+)
+
+// FinalizeAuditResult returns the finalization outcome and reconciled completed reviewer sessions.
+// Workflow state uses these fields to stay aligned with Krakozhia and exit when the audit is closed.
 type FinalizeAuditResult struct {
 	CompletedNodeSessions map[string]string `json:"completed_node_sessions,omitempty"`
+	Outcome               FinalizeOutcome   `json:"outcome,omitempty"`
 }
 
 // CancelAuditInput marks the audit cancelled in Krakozhia on workflow cancellation or idle expiration.

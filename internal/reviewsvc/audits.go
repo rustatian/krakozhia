@@ -321,7 +321,17 @@ func (s *Service) cancelActiveAuditsForReview(ctx context.Context, reviewID stri
 			toCancel = append(toCancel, *a)
 		}
 	}
-	if len(toCancel) > 0 {
+	var toSignal []store.ReviewAudit
+	if s.auditWF != nil {
+		failed, listErr := s.store.ListFailedReviewAudits(ctx, reviewID, beforeRevision)
+		if listErr != nil {
+			slog.Warn("list failed review audits in store", "review_id", reviewID, "error", listErr)
+		} else {
+			toSignal = failed
+		}
+	}
+	if len(toCancel) > 0 || len(toSignal) > 0 {
+		sigReason := cmp.Or(strings.TrimSpace(reason), "cancelled")
 		// Detached from the HTTP request context so status updates return immediately; cancelled via Service.Close.
 		s.startBackground(func(bgCtx context.Context) { //nolint:contextcheck // uses Service lifecycle bgCtx intentionally
 			for i := range toCancel {
@@ -329,6 +339,14 @@ func (s *Service) cancelActiveAuditsForReview(ctx context.Context, reviewID stri
 				cancelCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
 				if err := s.auditWF.CancelAudit(cancelCtx, a.WorkflowID, a.WorkflowRunID); err != nil {
 					slog.Warn("cancel temporal audit workflow", "audit_id", a.ID, "workflow_id", a.WorkflowID, "error", err)
+				}
+				cancel()
+			}
+			for i := range toSignal {
+				a := &toSignal[i]
+				sigCtx, cancel := context.WithTimeout(bgCtx, 5*time.Second)
+				if err := s.auditWF.SignalComplete(sigCtx, a.WorkflowID, a.WorkflowRunID, sigReason); err != nil {
+					slog.Warn("signal temporal audit complete", "audit_id", a.ID, "workflow_id", a.WorkflowID, "reason", sigReason, "error", err)
 				}
 				cancel()
 			}
@@ -352,6 +370,14 @@ func (s *Service) completeActiveAuditsForReview(ctx context.Context, reviewID, r
 		s.publishAuditEvent(ctx, "audit.updated", a.ReviewID, a.Revision, a.ID, a.Status, 0, auditPublishOpts{skipWorkspace: true})
 		if s.auditWF != nil && a.WorkflowID != "" {
 			toComplete = append(toComplete, *a)
+		}
+	}
+	if s.auditWF != nil {
+		failed, listErr := s.store.ListFailedReviewAudits(ctx, reviewID, 0)
+		if listErr != nil {
+			slog.Warn("list failed review audits in store", "review_id", reviewID, "error", listErr)
+		} else {
+			toComplete = append(toComplete, failed...)
 		}
 	}
 	if len(toComplete) == 0 {

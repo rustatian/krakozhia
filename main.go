@@ -212,12 +212,12 @@ func (c serverWorkflowCallbacks) SkipAuditSynthesizer(ctx context.Context, in re
 	return c.reviews.SkipAuditSynthesizer(ctx, in)
 }
 
-func (c serverWorkflowCallbacks) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
+func (c serverWorkflowCallbacks) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) (store.ReviewAuditDetail, error) {
 	res, err := c.reviews.FinalizeAudit(ctx, in)
 	if err != nil {
-		return nil, err
+		return store.ReviewAuditDetail{}, err
 	}
-	return res.Runs, nil
+	return res.ReviewAuditDetail, nil
 }
 
 func (c serverWorkflowCallbacks) CancelAudit(ctx context.Context, reviewID, auditID, reason string) error {

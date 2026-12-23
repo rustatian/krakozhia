@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
@@ -679,5 +680,270 @@ func TestReviewAuditWorkflowFinalizeReconcilesCompletedReviewer(t *testing.T) {
 	}
 	if out.NodeStatus[NodeKeyCodexFull] != ReviewerStatusCompleted || out.NodeSessions[NodeKeyCodexFull] != "codex-db-sess" {
 		t.Fatalf("expected codex reconciled to completed with codex-db-sess, got status=%q session=%q", out.NodeStatus[NodeKeyCodexFull], out.NodeSessions[NodeKeyCodexFull])
+	}
+}
+
+func TestReviewAuditWorkflowFinalizeOutcomeClosesImmediately(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		outcome    FinalizeOutcome
+		sendSignal bool
+		wantPhase  WorkflowPhase
+		wantReason string
+	}{
+		{
+			name:       "completed_after_initial_pass",
+			outcome:    FinalizeOutcomeCompleted,
+			wantPhase:  WorkflowPhaseCompleted,
+			wantReason: "completed",
+		},
+		{
+			name:       "cancelled_after_initial_pass",
+			outcome:    FinalizeOutcomeCancelled,
+			wantPhase:  WorkflowPhaseCancelled,
+			wantReason: "cancelled",
+		},
+		{
+			name:       "interactive_stays_open_until_signal",
+			outcome:    FinalizeOutcomeInteractive,
+			sendSignal: true,
+			wantPhase:  WorkflowPhaseCompleted,
+			wantReason: "approved",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestWorkflowEnvironment()
+			registerGraphPassThroughActivities(env)
+
+			var (
+				mu          sync.Mutex
+				cancelCalls int
+			)
+			env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
+				return ReviewerTaskResult{Reviewer: in.Reviewer, SessionID: string(in.Reviewer) + "-s1"}, nil
+			}, activity.RegisterOptions{Name: ActivityRunReviewer})
+			env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
+				return FinalizeAuditResult{Outcome: tc.outcome}, nil
+			}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
+			env.RegisterActivityWithOptions(func(_ context.Context, _ CancelAuditInput) error {
+				mu.Lock()
+				cancelCalls++
+				mu.Unlock()
+				return nil
+			}, activity.RegisterOptions{Name: ActivityCancelAudit})
+
+			if tc.sendSignal {
+				env.RegisterDelayedCallback(func() {
+					raw, err := env.QueryWorkflow(QueryAuditState)
+					if err != nil {
+						t.Errorf("QueryWorkflow(get_state): %v", err)
+						return
+					}
+					var st AuditWorkflowState
+					if err := raw.Get(&st); err != nil {
+						t.Errorf("decode AuditWorkflowState: %v", err)
+						return
+					}
+					if st.Phase != WorkflowPhaseInteractive {
+						t.Errorf("phase = %q, want %q", st.Phase, WorkflowPhaseInteractive)
+					}
+					env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "approved"})
+				}, time.Second)
+			}
+
+			startTime := env.Now()
+			env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
+				AuditID:     "aud_outcome_" + tc.name,
+				ReviewID:    "rev_outcome",
+				Revision:    1,
+				Mode:        AuditModeFull,
+				Reviewers:   []Reviewer{ReviewerAgy, ReviewerCodex},
+				IdleTimeout: time.Hour,
+			})
+
+			if !env.IsWorkflowCompleted() {
+				t.Fatal("expected workflow to complete")
+			}
+			if err := env.GetWorkflowError(); err != nil {
+				t.Fatalf("workflow error: %v", err)
+			}
+			var out AuditWorkflowState
+			if err := env.GetWorkflowResult(&out); err != nil {
+				t.Fatalf("GetWorkflowResult: %v", err)
+			}
+			if out.Phase != tc.wantPhase || out.CompletedReason != tc.wantReason {
+				t.Fatalf("final state = %+v, want phase=%q reason=%q", out, tc.wantPhase, tc.wantReason)
+			}
+			if elapsed := env.Now().Sub(startTime); elapsed >= time.Minute {
+				t.Fatalf("elapsed = %v, expected immediate completion without idle timer", elapsed)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if cancelCalls != 0 {
+				t.Fatalf("cancelCalls = %d, want 0", cancelCalls)
+			}
+		})
+	}
+}
+
+func TestReviewAuditWorkflowRetryFinalizeCompletedClosesLoop(t *testing.T) {
+	t.Parallel()
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	registerGraphPassThroughActivities(env)
+
+	var (
+		mu            sync.Mutex
+		codexAttempts int
+		finalizeCalls int
+		cancelCalls   int
+	)
+	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
+		if in.Reviewer == ReviewerCodex {
+			mu.Lock()
+			codexAttempts++
+			attempt := codexAttempts
+			mu.Unlock()
+			if attempt == 1 {
+				return ReviewerTaskResult{}, temporal.NewNonRetryableApplicationError("login expired", ErrTypeAuthExpired, nil)
+			}
+		}
+		return ReviewerTaskResult{Reviewer: in.Reviewer, SessionID: string(in.Reviewer) + "-s1"}, nil
+	}, activity.RegisterOptions{Name: ActivityRunReviewer})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
+		mu.Lock()
+		finalizeCalls++
+		call := finalizeCalls
+		mu.Unlock()
+		if call == 1 {
+			return FinalizeAuditResult{Outcome: FinalizeOutcomeInteractive}, nil
+		}
+		return FinalizeAuditResult{Outcome: FinalizeOutcomeCompleted}, nil
+	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
+	env.RegisterActivityWithOptions(func(_ context.Context, _ CancelAuditInput) error {
+		mu.Lock()
+		cancelCalls++
+		mu.Unlock()
+		return nil
+	}, activity.RegisterOptions{Name: ActivityCancelAudit})
+
+	retryCB := &testUpdateCallbacks{}
+	env.RegisterDelayedCallback(func() {
+		env.UpdateWorkflow(UpdateRetryReviewer, "retry-codex-complete", retryCB, RetryReviewerRequest{Reviewer: ReviewerCodex})
+	}, time.Second)
+
+	startTime := env.Now()
+	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
+		AuditID:     "aud_retry_close",
+		ReviewID:    "rev_retry_close",
+		Revision:    1,
+		Mode:        AuditModeFull,
+		Reviewers:   []Reviewer{ReviewerAgy, ReviewerCodex},
+		IdleTimeout: time.Hour,
+	})
+
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("expected workflow to complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var out AuditWorkflowState
+	if err := env.GetWorkflowResult(&out); err != nil {
+		t.Fatalf("GetWorkflowResult: %v", err)
+	}
+	if out.Phase != WorkflowPhaseCompleted || out.CompletedReason != "completed" {
+		t.Fatalf("final state = %+v, want phase=completed reason=completed", out)
+	}
+	if elapsed := env.Now().Sub(startTime); elapsed >= time.Minute {
+		t.Fatalf("elapsed = %v, expected immediate close after retry finalization", elapsed)
+	}
+	if acc, rejErr, comp, compErr := retryCB.snapshot(); !acc || rejErr != nil || !comp || compErr != nil {
+		t.Fatalf("retry update callback = (acc=%v rej=%v comp=%v compErr=%v), want accepted and completed nil", acc, rejErr, comp, compErr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if cancelCalls != 0 {
+		t.Fatalf("cancelCalls = %d, want 0", cancelCalls)
+	}
+}
+
+type fakeTemporalCloseClient struct {
+	client.Client
+	signalErr error
+	cancelErr error
+}
+
+func (f *fakeTemporalCloseClient) SignalWorkflow(_ context.Context, _, _, _ string, _ any) error {
+	return f.signalErr
+}
+
+func (f *fakeTemporalCloseClient) CancelWorkflowWithOptions(_ context.Context, _ client.CancelWorkflowOptions) error {
+	return f.cancelErr
+}
+
+func TestClientCloseMethodsIgnoreAlreadyClosedErrors(t *testing.T) {
+	t.Parallel()
+
+	unavailableErr := serviceerror.NewUnavailable("frontend down")
+	cases := []struct {
+		name      string
+		call      func(c *Client) error
+		signalErr error
+		cancelErr error
+		wantErr   error
+	}{
+		{
+			name:      "signal_not_found_returns_nil",
+			call:      func(c *Client) error { return c.SignalComplete(t.Context(), "wf-1", "run-1", "done") },
+			signalErr: serviceerror.NewNotFound("workflow execution already completed"),
+		},
+		{
+			name:      "signal_unavailable_propagates",
+			call:      func(c *Client) error { return c.SignalComplete(t.Context(), "wf-1", "run-1", "done") },
+			signalErr: unavailableErr,
+			wantErr:   unavailableErr,
+		},
+		{
+			name:      "cancel_not_found_returns_nil",
+			call:      func(c *Client) error { return c.CancelAudit(t.Context(), "wf-1", "run-1") },
+			cancelErr: serviceerror.NewNotFound("workflow execution already completed"),
+		},
+		{
+			name:      "cancel_already_requested_returns_nil",
+			call:      func(c *Client) error { return c.CancelAudit(t.Context(), "wf-1", "run-1") },
+			cancelErr: serviceerror.NewCancellationAlreadyRequested("already requested"),
+		},
+		{
+			name:      "cancel_unavailable_propagates",
+			call:      func(c *Client) error { return c.CancelAudit(t.Context(), "wf-1", "run-1") },
+			cancelErr: unavailableErr,
+			wantErr:   unavailableErr,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := &Client{tc: &fakeTemporalCloseClient{signalErr: tc.signalErr, cancelErr: tc.cancelErr}}
+			got := tc.call(c)
+			if tc.wantErr == nil {
+				if got != nil {
+					t.Fatalf("unexpected error: %v", got)
+				}
+				return
+			}
+			if !errors.Is(got, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", got, tc.wantErr)
+			}
+		})
 	}
 }

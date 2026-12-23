@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
 	temporallog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
@@ -181,9 +182,13 @@ func (c *Client) SignalComplete(ctx context.Context, workflowID, _, reason strin
 	if c == nil || c.tc == nil {
 		return errors.New("temporal client is not configured")
 	}
-	return c.tc.SignalWorkflow(ctx, strings.TrimSpace(workflowID), "", SignalCompleteAudit, CompleteAuditSignal{
+	err := c.tc.SignalWorkflow(ctx, strings.TrimSpace(workflowID), "", SignalCompleteAudit, CompleteAuditSignal{
 		Reason: reason,
 	})
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return nil
+	}
+	return err
 }
 
 // CancelAudit requests Temporal cancellation for an active audit workflow chain.
@@ -197,5 +202,12 @@ func (c *Client) CancelAudit(ctx context.Context, workflowID, firstExecutionRunI
 	if rid := strings.TrimSpace(firstExecutionRunID); rid != "" {
 		opts.FirstExecutionRunID = rid
 	}
-	return c.tc.CancelWorkflowWithOptions(ctx, opts)
+	err := c.tc.CancelWorkflowWithOptions(ctx, opts)
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return nil
+	}
+	if _, ok := errors.AsType[*serviceerror.CancellationAlreadyRequested](err); ok {
+		return nil
+	}
+	return err
 }

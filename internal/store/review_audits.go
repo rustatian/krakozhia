@@ -848,7 +848,7 @@ func (s *Store) FailReviewAuditNode(ctx context.Context, reviewID, auditID, node
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
-	if auditStatus == AuditStatusCancelled {
+	if auditStatus == AuditStatusCancelled || auditStatus == AuditStatusCompleted {
 		detail, err := loadReviewAuditDetailTx(ctx, tx, cleanAudit)
 		if err != nil {
 			return ReviewAuditDetail{}, err
@@ -938,7 +938,7 @@ func (s *Store) FinalizeReviewAuditPassWithFailures(ctx context.Context, in *Fin
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
-	if auditStatus == AuditStatusCancelled {
+	if auditStatus == AuditStatusCancelled || auditStatus == AuditStatusCompleted {
 		detail, err := loadReviewAuditDetailTx(ctx, tx, cleanAudit)
 		if err != nil {
 			return ReviewAuditDetail{}, err
@@ -1199,6 +1199,41 @@ func (s *Store) CancelReviewAudit(ctx context.Context, reviewID, auditID, reason
 		return ReviewAuditDetail{}, err
 	}
 	return detail, nil
+}
+
+// ListFailedReviewAudits returns failed audits with a Temporal workflow ID for a review.
+// When beforeRevision is greater than 0, only audits from earlier revisions are returned.
+func (s *Store) ListFailedReviewAudits(ctx context.Context, reviewID string, beforeRevision int) ([]ReviewAudit, error) {
+	cleanReview := strings.TrimSpace(reviewID)
+	if cleanReview == "" {
+		return nil, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+reviewAuditColumns+`
+		FROM review_audits
+		WHERE review_id = $1
+		  AND ($2 <= 0 OR revision < $2)
+		  AND status = $3
+		  AND workflow_id <> ''
+		ORDER BY created_at DESC, id DESC`,
+		cleanReview, beforeRevision, AuditStatusFailed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	failed := make([]ReviewAudit, 0)
+	for rows.Next() {
+		a, err := scanReviewAudit(rows)
+		if err != nil {
+			return nil, err
+		}
+		failed = append(failed, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return failed, nil
 }
 
 // CancelActiveReviewAudits cancels every non-terminal audit on a review (optionally restricted to revisions < maxRevision).
