@@ -186,12 +186,15 @@ impl fmt::Debug for RexResumeToken {
 impl RexResumeToken {
     /// Captures and immediately removes `OSC7577_TOKEN` from the process environment.
     ///
-    /// Call this once during single-threaded startup before spawning Tokio worker
-    /// threads or child processes so `OSC7577_TOKEN` never leaks.
-    pub fn take_from_env() -> Option<Self> {
+    /// # Safety
+    ///
+    /// The caller must invoke this function once during single-threaded process
+    /// startup before spawning any threads, Tokio runtimes, or child processes.
+    /// Concurrent environment access from other threads is undefined behavior on POSIX.
+    pub unsafe fn take_from_env() -> Option<Self> {
         let raw = std::env::var(OSC_7577_TOKEN_ENV).ok();
-        // SAFETY: Called once at single-threaded process startup before spawning
-        // Tokio worker threads or child processes.
+        // SAFETY: Caller guarantees single-threaded startup before spawning
+        // any threads, Tokio runtimes, or child processes.
         unsafe {
             std::env::remove_var(OSC_7577_TOKEN_ENV);
         }
@@ -244,24 +247,56 @@ struct OpenCommand {
     args: Vec<String>,
 }
 
+fn is_valid_http_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.starts_with('-')
+        || url.bytes().any(|b| b.is_ascii_whitespace())
+        || has_control_chars(url)
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((addr, after_close)) = after_open.split_once(']') else {
+            return false;
+        };
+        if addr.is_empty() {
+            return false;
+        }
+        after_close.is_empty() || after_close.starts_with(':')
+    } else {
+        let host = host_port.split(':').next().unwrap_or_default();
+        !host.is_empty()
+    }
+}
+
 fn build_open_command(url: &str, rex_block: Option<&OsStr>) -> Result<OpenCommand, io::Error> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
+    if !is_valid_http_url(url) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "url must be non-empty and must not start with '-'",
+            "url must be a valid http:// or https:// URL",
         ));
     }
     let in_rex = rex_block.is_some_and(|value| !value.is_empty());
     if in_rex {
         Ok(OpenCommand {
             program: "rex",
-            args: vec!["open".to_string(), trimmed.to_string()],
+            args: vec!["open".to_string(), url.to_string()],
         })
     } else {
         Ok(OpenCommand {
             program: "open",
-            args: vec![trimmed.to_string()],
+            args: vec![url.to_string()],
         })
     }
 }
@@ -395,35 +430,130 @@ mod tests {
     }
 
     #[test]
-    fn build_open_command_selects_rex_or_open_and_rejects_flags() {
-        assert_eq!(
-            build_open_command("http://127.0.0.1:8233", Some(OsStr::new("blk_1"))).expect("rex"),
-            OpenCommand {
-                program: "rex",
-                args: vec!["open".to_string(), "http://127.0.0.1:8233".to_string()],
+    fn build_open_command_selects_rex_or_open_and_validates_http_urls() {
+        struct UrlCase {
+            name: &'static str,
+            url: &'static str,
+            rex_block: Option<&'static str>,
+            expected: Option<OpenCommand>,
+        }
+
+        let cases = [
+            UrlCase {
+                name: "http inside rex",
+                url: "http://127.0.0.1:8233",
+                rex_block: Some("blk_1"),
+                expected: Some(OpenCommand {
+                    program: "rex",
+                    args: vec!["open".to_string(), "http://127.0.0.1:8233".to_string()],
+                }),
+            },
+            UrlCase {
+                name: "mixed-case https outside rex",
+                url: "HtTpS://example.com/reviews/1?tab=graph#top",
+                rex_block: None,
+                expected: Some(OpenCommand {
+                    program: "open",
+                    args: vec!["HtTpS://example.com/reviews/1?tab=graph#top".to_string()],
+                }),
+            },
+            UrlCase {
+                name: "empty REX_BLOCK falls back to open",
+                url: "http://[::1]:8233/path",
+                rex_block: Some(""),
+                expected: Some(OpenCommand {
+                    program: "open",
+                    args: vec!["http://[::1]:8233/path".to_string()],
+                }),
+            },
+            UrlCase {
+                name: "rejects file scheme",
+                url: "file:///etc/passwd",
+                rex_block: Some("blk_1"),
+                expected: None,
+            },
+            UrlCase {
+                name: "rejects javascript scheme",
+                url: "javascript:alert(1)",
+                rex_block: None,
+                expected: None,
+            },
+            UrlCase {
+                name: "rejects bare local path",
+                url: "/Applications/Calculator.app",
+                rex_block: None,
+                expected: None,
+            },
+            UrlCase {
+                name: "rejects missing host on https",
+                url: "https://",
+                rex_block: Some("blk_1"),
+                expected: None,
+            },
+            UrlCase {
+                name: "rejects missing host before path",
+                url: "http:///path",
+                rex_block: None,
+                expected: None,
+            },
+            UrlCase {
+                name: "rejects missing host before port",
+                url: "http://:8080/path",
+                rex_block: None,
+                expected: None,
+            },
+            UrlCase {
+                name: "rejects leading dash",
+                url: "--flag",
+                rex_block: Some("blk_1"),
+                expected: None,
+            },
+            UrlCase {
+                name: "rejects ascii whitespace",
+                url: "https://example.com/a b",
+                rex_block: Some("blk_1"),
+                expected: None,
+            },
+            UrlCase {
+                name: "rejects control character",
+                url: "https://example.com/a\nb",
+                rex_block: None,
+                expected: None,
+            },
+            UrlCase {
+                name: "rejects del control character",
+                url: "https://example.com/a\x7fb",
+                rex_block: None,
+                expected: None,
+            },
+        ];
+
+        for case in cases {
+            let actual = build_open_command(case.url, case.rex_block.map(OsStr::new));
+            match case.expected {
+                Some(expected) => {
+                    let got = actual.unwrap_or_else(|err| {
+                        panic!("case '{}' failed unexpectedly: {err}", case.name)
+                    });
+                    assert_eq!(got, expected, "case '{}'", case.name);
+                }
+                None => {
+                    assert!(
+                        actual.is_err(),
+                        "case '{}' expected error, got {actual:?}",
+                        case.name
+                    );
+                }
             }
-        );
-        assert_eq!(
-            build_open_command("http://127.0.0.1:8233", None).expect("open"),
-            OpenCommand {
-                program: "open",
-                args: vec!["http://127.0.0.1:8233".to_string()],
-            }
-        );
-        assert_eq!(
-            build_open_command("http://127.0.0.1:8233", Some(OsStr::new(""))).expect("empty env"),
-            OpenCommand {
-                program: "open",
-                args: vec!["http://127.0.0.1:8233".to_string()],
-            }
-        );
-        assert!(build_open_command("--flag", Some(OsStr::new("blk_1"))).is_err());
+        }
     }
 
     #[test]
     fn take_from_env_captures_and_removes_token_before_child_spawn() {
         if std::env::var_os("KRAKOZHIA_REX_ENV_CHILD").is_some() {
-            let token = RexResumeToken::take_from_env();
+            // SAFETY: This branch runs in an isolated child process invoked with
+            // `--exact` and `--test-threads=1`, before spawning any child process.
+            let token = unsafe { RexResumeToken::take_from_env() };
             assert!(token.is_some());
             assert!(std::env::var_os(OSC_7577_TOKEN_ENV).is_none());
             let output = Command::new("/usr/bin/env")
