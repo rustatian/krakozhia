@@ -1,0 +1,39 @@
+[package]
+name = "krakozhia-tui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "0.29.0"
+imara-diff = { version = "0.2", default-features = false }
+prost = "0.14.6"
+prost-types = "0.14.6"
+ratatui = "0.30.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.3"
+syntect = "5.3.0"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "process"] }
+tonic = { version = "0.14.11", features = ["gzip"] }
+tonic-prost = "0.14.11"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+prost = "0.14.6"
+tonic-prost-build = "0.14.11"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "sync"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+large_enum_variant = "warn"
+needless_collect = "warn"
+redundant_clone = "warn"
