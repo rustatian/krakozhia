@@ -261,8 +261,15 @@ impl InboxState {
                 let rev = ReviewSummary::from(pb_rev);
                 self.reviews.retain(|r| r.review.id != rev.review.id);
                 if rev.review.status != pb::ReviewStatus::Archived {
-                    self.reviews.push(rev);
+                    self.reviews.push(rev.clone());
                     self.reviews.sort_by(cmp_review_summary_desc);
+                }
+                if let Some(listed) = &mut self.listed_reviews {
+                    listed.retain(|r| r.review.id != rev.review.id);
+                    if self.status_filter.matches(&rev) {
+                        listed.push(rev);
+                        listed.sort_by(cmp_review_summary_desc);
+                    }
                 }
             }
             DeltaChange::ReviewRemovedId(id) => {
@@ -526,5 +533,70 @@ mod tests {
             .map(|r| r.review.id.as_str())
             .collect();
         assert_eq!(ids, vec!["r2"]);
+    }
+
+    #[test]
+    fn review_upserted_syncs_listed_reviews_for_all_and_archived_tabs() {
+        let mut all_inbox = InboxState::default();
+        all_inbox.set_status_filter(InboxStatusFilter::All);
+        all_inbox.set_listed_reviews(vec![make_summary(
+            "r1",
+            "krakozhia",
+            pb::ReviewStatus::Open,
+            10,
+        )]);
+        all_inbox.apply_delta(pb::WorkspaceDelta {
+            seq: 1,
+            change: Some(DeltaChange::ReviewUpserted(make_pb_summary(
+                "r1",
+                pb::ReviewStatus::Archived,
+                20,
+            ))),
+        });
+        assert_eq!(
+            all_inbox
+                .filtered_reviews()
+                .iter()
+                .map(|r| (r.review.id.as_str(), r.review.status))
+                .collect::<Vec<_>>(),
+            vec![("r1", pb::ReviewStatus::Archived)]
+        );
+
+        let mut archived_inbox = InboxState::default();
+        archived_inbox.set_status_filter(InboxStatusFilter::Archived);
+        archived_inbox.set_listed_reviews(vec![make_summary(
+            "r2",
+            "krakozhia",
+            pb::ReviewStatus::Archived,
+            10,
+        )]);
+        // Reopening evicts from Archived tab.
+        archived_inbox.apply_delta(pb::WorkspaceDelta {
+            seq: 2,
+            change: Some(DeltaChange::ReviewUpserted(make_pb_summary(
+                "r2",
+                pb::ReviewStatus::Open,
+                20,
+            ))),
+        });
+        assert!(archived_inbox.filtered_reviews().is_empty());
+
+        // Archiving another review adds it to Archived tab.
+        archived_inbox.apply_delta(pb::WorkspaceDelta {
+            seq: 3,
+            change: Some(DeltaChange::ReviewUpserted(make_pb_summary(
+                "r3",
+                pb::ReviewStatus::Archived,
+                30,
+            ))),
+        });
+        assert_eq!(
+            archived_inbox
+                .filtered_reviews()
+                .iter()
+                .map(|r| r.review.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r3"]
+        );
     }
 }

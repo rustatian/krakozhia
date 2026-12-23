@@ -9,8 +9,8 @@ use crate::state::{AppState, InboxStatusFilter, can_approve_summary, is_blocking
 
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, audit_status_badge,
-    border_style, focused_border_style, muted_style, review_status_badge, selected_style,
-    single_line_excerpt, truncate_chars,
+    border_style, focused_border_style, muted_style, review_status_badge, sanitize_terminal_text,
+    selected_style, single_line_excerpt, truncate_chars,
 };
 
 /// Renders the Reviews inbox with status tabs, filter bar, table, and optional sidebar.
@@ -56,7 +56,7 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
     if let Some(project) = state.inbox.selected_project.as_deref() {
         spans.push(Span::styled(
-            format!("[project:{project}] "),
+            format!("[project:{}] ", sanitize_terminal_text(project)),
             Style::new().fg(FG_SUCCESS),
         ));
     }
@@ -143,7 +143,7 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 
     let wide = area.width >= 96;
-    let title_width = area.width.saturating_sub(if wide { 44 } else { 32 }) as usize;
+    let title_width = area.width.saturating_sub(if wide { 49 } else { 35 }) as usize;
     let header_cells = if wide {
         vec!["St", "Title", "Branch", "Audit", "Diff", "Info"]
     } else {
@@ -177,19 +177,36 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 "{title_prefix}{}",
                 truncate_chars(&summary.review.title, title_width.max(10))
             );
+            let confirmed_count = summary
+                .audit_summary
+                .as_ref()
+                .map_or(0, |a| a.confirmed_count.max(0));
             let mut info_parts = Vec::new();
+            if confirmed_count > 0 {
+                info_parts.push(Span::styled(
+                    format!("f:{confirmed_count}"),
+                    Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
+                ));
+            }
             if summary.open_comment_count > 0 {
-                info_parts.push(format!("c:{}", summary.open_comment_count));
+                if !info_parts.is_empty() {
+                    info_parts.push(Span::raw(" "));
+                }
+                info_parts.push(Span::styled(
+                    format!("c:{}", summary.open_comment_count),
+                    Style::new().fg(FG_WARNING),
+                ));
             }
             if !wide && (summary.added_lines > 0 || summary.deleted_lines > 0) {
-                info_parts.push(format!("+{}", summary.added_lines));
+                if !info_parts.is_empty() {
+                    info_parts.push(Span::raw(" "));
+                }
+                info_parts.push(Span::styled(
+                    format!("+{}", summary.added_lines),
+                    muted_style(),
+                ));
             }
-            let info_text = info_parts.join(" ");
-            let info_color = if summary.open_comment_count > 0 {
-                FG_WARNING
-            } else {
-                FG_MUTED
-            };
+            let info_line = Line::from(info_parts);
 
             let style = if idx == selected {
                 selected_style()
@@ -199,23 +216,26 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
             if wide {
                 Row::new(vec![
-                    Span::styled(st_label, Style::new().fg(st_color)),
-                    Span::raw(title),
-                    Span::styled(truncate_chars(&summary.review.branch, 16), muted_style()),
-                    audit_cell(summary, state),
-                    Span::styled(
+                    Line::from(Span::styled(st_label, Style::new().fg(st_color))),
+                    Line::from(Span::raw(title)),
+                    Line::from(Span::styled(
+                        truncate_chars(&summary.review.branch, 16),
+                        muted_style(),
+                    )),
+                    Line::from(audit_cell(summary, state)),
+                    Line::from(Span::styled(
                         format!("+{}/-{}", summary.added_lines, summary.deleted_lines),
                         muted_style(),
-                    ),
-                    Span::styled(info_text, Style::new().fg(info_color)),
+                    )),
+                    info_line,
                 ])
                 .style(style)
             } else {
                 Row::new(vec![
-                    Span::styled(st_label, Style::new().fg(st_color)),
-                    Span::raw(title),
-                    audit_cell(summary, state),
-                    Span::styled(info_text, Style::new().fg(info_color)),
+                    Line::from(Span::styled(st_label, Style::new().fg(st_color))),
+                    Line::from(Span::raw(title)),
+                    Line::from(audit_cell(summary, state)),
+                    info_line,
                 ])
                 .style(style)
             }
@@ -229,14 +249,14 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             Constraint::Length(17),
             Constraint::Length(8),
             Constraint::Length(11),
-            Constraint::Length(7),
+            Constraint::Length(12),
         ]
     } else {
         vec![
             Constraint::Length(5),
             Constraint::Min(16),
             Constraint::Length(8),
-            Constraint::Length(10),
+            Constraint::Length(13),
         ]
     };
 

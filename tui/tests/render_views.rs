@@ -1,8 +1,8 @@
 use krakozhia_tui::api::{
-    InjectedContextItem, ReviewAudit, ReviewAuditDetail, ReviewAuditRun, ReviewAuditRunPrompt,
-    ReviewAuditSummary, ReviewComment, ReviewCommentThread, ReviewDetail, ReviewFileMeta,
-    ReviewFinding, ReviewFindingMessage, ReviewGraphEdge, ReviewInfo, ReviewRevision,
-    ReviewRevisionInfo, ReviewSummary, ReviewTestEntry,
+    CodeReference, InjectedContextItem, ReviewAudit, ReviewAuditDetail, ReviewAuditRun,
+    ReviewAuditRunPrompt, ReviewAuditSummary, ReviewComment, ReviewCommentThread, ReviewDetail,
+    ReviewFileMeta, ReviewFinding, ReviewFindingMessage, ReviewGraphEdge, ReviewInfo,
+    ReviewRevision, ReviewRevisionInfo, ReviewSummary, ReviewTestEntry,
 };
 use krakozhia_tui::diff::{DiffDocument, DiffFileStatus, SyntaxHighlighter};
 use krakozhia_tui::pb;
@@ -82,6 +82,7 @@ fn sample_inbox_state() -> AppState {
                 total_reviewers: 3,
                 done_reviewers: 1,
                 failed_reviewers: 0,
+                confirmed_count: 2,
                 ..Default::default()
             }),
             ..Default::default()
@@ -278,6 +279,8 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
                     node_kind: "gate".to_string(),
                     label: "Gate".to_string(),
                     status: pb::AuditRunStatus::Completed,
+                    started_at: Some(1_760_000_000),
+                    finished_at: Some(1_760_000_003),
                     ..Default::default()
                 },
                 ReviewAuditRun {
@@ -285,7 +288,11 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
                     node_key: "planner".to_string(),
                     node_kind: "planner".to_string(),
                     label: "Planner".to_string(),
+                    model: "gemini-flash".to_string(),
+                    reasoning_effort: "low".to_string(),
                     status: pb::AuditRunStatus::Completed,
+                    started_at: Some(1_760_000_003),
+                    finished_at: Some(1_760_000_010),
                     ..Default::default()
                 },
                 ReviewAuditRun {
@@ -294,9 +301,13 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
                     node_kind: "specialist".to_string(),
                     label: "Security".to_string(),
                     model: "gemini-pro".to_string(),
+                    reasoning_effort: "high".to_string(),
+                    assigned_skills: vec!["code-security".to_string(), "rust-c-rules".to_string()],
+                    target_bundles: vec!["B1".to_string(), "B2".to_string()],
                     status: pb::AuditRunStatus::Running,
                     stage_message: "Scanning auth flow".to_string(),
                     raw_finding_count: 2,
+                    started_at: Some(1_760_000_010),
                     ..Default::default()
                 },
                 ReviewAuditRun {
@@ -337,6 +348,13 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
                     body_md: "Empty tokens bypass verification.".to_string(),
                     trigger_md: "Pass an empty header string.".to_string(),
                     suggested_fix_md: "Return Err when token.is_empty().".to_string(),
+                    references: vec![CodeReference {
+                        file_path: "tui/src/auth/token.rs".to_string(),
+                        symbol: "check".to_string(),
+                        start_line: 2,
+                        end_line: 3,
+                        snippet: String::new(),
+                    }],
                     triage_status: pb::FindingTriageStatus::Confirmed,
                     human_decision: pb::FindingFixDecision::Approved,
                     messages: vec![ReviewFindingMessage {
@@ -413,6 +431,10 @@ fn inbox_renders_tabs_spinner_comment_badge_and_filter_at_both_sizes() {
             "missing running spinner at {w}x{h}:\n{text}"
         );
         assert!(
+            text.contains("f:2"),
+            "missing confirmed finding count badge at {w}x{h}:\n{text}"
+        );
+        assert!(
             text.contains("c:3"),
             "missing open comment badge at {w}x{h}:\n{text}"
         );
@@ -434,19 +456,47 @@ fn graph_renders_safely_at_80x24_with_self_loop_and_animates_across_ticks_at_160
         "narrow graph missing Gate:\n{narrow_text}"
     );
     assert!(
+        narrow_text.contains("deterministic"),
+        "narrow graph missing deterministic badge for gate:\n{narrow_text}"
+    );
+    assert!(
+        narrow_text.contains("3s"),
+        "narrow graph missing gate elapsed time:\n{narrow_text}"
+    );
+    assert!(
         narrow_text.contains("Security") || narrow_text.contains("Graph"),
         "narrow graph missing active content:\n{narrow_text}"
     );
 
-    // Wide 160x45 across two animation ticks: spinner and `▸` edge pulse move,
+    // Wide 160x45 across two animation ticks: spinner, `▸` edge pulse, and running border pulse move,
     // while completed (`✓`) and skipped (`⊘`) markers stay static.
     let mut wide_state = sample_detail_with_graph(true);
+    if let Some(detail) = wide_state.detail.as_mut() {
+        // Select Security node (index 3 in flattened order: gate, planner, agy:security, agy:perf, synthesizer -> 2).
+        detail.selected_graph_node_index = 2;
+    }
     let buf_t0 = render_to_buffer(&wide_state, 160, 45);
     let text_t0 = buffer_text(&buf_t0);
     let pulse_t0 = find_char_positions(&buf_t0, '▸');
     let checks_t0 = find_char_positions(&buf_t0, '✓');
     let skips_t0 = find_char_positions(&buf_t0, '⊘');
+    let running_border_t0 = find_char_positions(&buf_t0, '┏')
+        .first()
+        .and_then(|pos| buf_t0.cell(*pos))
+        .map(|c| c.style().fg);
 
+    assert!(
+        text_t0.contains("effort:high"),
+        "tick 0 missing reasoning_effort in selected footer:\n{text_t0}"
+    );
+    assert!(
+        text_t0.contains("skills:code-security,rust-c-rules"),
+        "tick 0 missing assigned_skills in selected footer:\n{text_t0}"
+    );
+    assert!(
+        text_t0.contains("bundles:B1,B2"),
+        "tick 0 missing target_bundles in selected footer:\n{text_t0}"
+    );
     assert!(
         text_t0.contains(SPINNER_FRAMES[0]),
         "tick 0 missing frame 0 spinner:\n{text_t0}"
@@ -470,6 +520,10 @@ fn graph_renders_safely_at_80x24_with_self_loop_and_animates_across_ticks_at_160
     let pulse_t1 = find_char_positions(&buf_t1, '▸');
     let checks_t1 = find_char_positions(&buf_t1, '✓');
     let skips_t1 = find_char_positions(&buf_t1, '⊘');
+    let running_border_t1 = find_char_positions(&buf_t1, '┏')
+        .first()
+        .and_then(|pos| buf_t1.cell(*pos))
+        .map(|c| c.style().fg);
 
     assert!(
         text_t1.contains(SPINNER_FRAMES[1]),
@@ -478,6 +532,10 @@ fn graph_renders_safely_at_80x24_with_self_loop_and_animates_across_ticks_at_160
     assert_ne!(
         pulse_t0, pulse_t1,
         "edge pulse marker did not advance across ticks"
+    );
+    assert_ne!(
+        running_border_t0, running_border_t1,
+        "running node border style did not pulse across ticks"
     );
     assert_eq!(
         checks_t0, checks_t1,
@@ -506,6 +564,16 @@ fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
             text.contains("agy:security"),
             "missing node filter pill at {w}x{h}:\n{text}"
         );
+        assert!(
+            text.contains("All:1") && text.contains("agy:security:1"),
+            "missing per-node actionable count pills at {w}x{h}:\n{text}"
+        );
+        if w >= 110 {
+            assert!(
+                text.contains("tui/src/auth/token.rs:2-3 (check)"),
+                "missing finding code reference at {w}x{h}:\n{text}"
+            );
+        }
         assert!(
             text.contains("Duplicate token warning"),
             "missing hidden finding when show_hidden_findings is true at {w}x{h}:\n{text}"
@@ -603,6 +671,7 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
                 loading: false,
                 error: None,
                 selected_index: 0,
+                scroll: 0,
                 prompts: vec![ReviewAuditRunPrompt {
                     reviewer: "agy:security".to_string(),
                     status: pb::AuditRunStatus::Completed,
@@ -813,5 +882,134 @@ fn overview_discussion_scrolls_selected_thread_into_view_at_80x24() {
     assert!(
         text.contains("THREAD_BODY_9"),
         "selected last thread is not visible at 80x24:\n{text}"
+    );
+}
+
+#[test]
+fn untrusted_terminal_escape_sequences_are_stripped_before_rendering() {
+    let mut state = sample_detail_with_graph(false);
+    if let Some(detail_state) = state.detail.as_mut() {
+        detail_state.select_tab(DetailTab::Changes);
+        detail_state.hunk_only = false;
+        if let Some(detail) = detail_state.detail.as_mut() {
+            detail.review.title = "Title\x1b]7501;state=error\x1b\\Safe\x07".to_string();
+            detail.comments[0].root.start_line = 1;
+            detail.comments[0].root.end_line = 1;
+            detail.comments[0].root.body =
+                "Comment\x1b]7501;state=error\x1b\\\u{9b}31mClean\x07".to_string();
+        }
+        detail_state.file_cache.insert(
+            FileCacheKey {
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                compare_revision: 0,
+                path: "tui/src/auth/token.rs".to_string(),
+            },
+            CachedFile::from_doc(DiffDocument::from_snapshots(
+                "tui/src/auth/token.rs",
+                None,
+                DiffFileStatus::Modified,
+                "rust",
+                "fn a() {}\n",
+                "fn a() { let x = \"\x1b]7501;state=error\x1b\\ok\x07\"; }\n",
+            )),
+        );
+    }
+
+    let buf = render_to_buffer(&state, 160, 45);
+    let text = buffer_text(&buf);
+    assert!(!text.contains('\x1b'), "ESC leaked into buffer:\n{text}");
+    assert!(!text.contains('\x07'), "BEL leaked into buffer:\n{text}");
+    assert!(
+        !text.contains('\u{9b}'),
+        "CSI C1 leaked into buffer:\n{text}"
+    );
+    assert!(
+        !text.contains("7501;state=error"),
+        "OSC payload leaked into buffer:\n{text}"
+    );
+    assert!(text.contains("TitleSafe"), "clean title missing:\n{text}");
+    assert!(
+        text.contains("CommentClean"),
+        "clean comment missing:\n{text}"
+    );
+}
+
+#[test]
+fn finding_detail_and_prompts_modal_scroll_lower_content_into_view_at_80x24() {
+    let mut findings_state = sample_detail_with_graph(false);
+    let long_body = (0..30)
+        .map(|i| format!("DETAIL_LINE_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(detail_state) = findings_state.detail.as_mut() {
+        detail_state.select_tab(DetailTab::Findings);
+        if let Some(audit) = detail_state
+            .detail
+            .as_mut()
+            .and_then(|d| d.latest_audit.as_mut())
+        {
+            audit.findings[0].body_md = long_body;
+        }
+        detail_state.detail_scroll = 0;
+    }
+    let before = buffer_text(&render_to_buffer(&findings_state, 80, 24));
+    assert!(!before.contains("References:"));
+    assert!(!before.contains("DETAIL_LINE_29"));
+
+    if let Some(detail_state) = findings_state.detail.as_mut() {
+        detail_state.detail_scroll = 30;
+    }
+    let mid = buffer_text(&render_to_buffer(&findings_state, 80, 24));
+    assert!(
+        mid.contains("DETAIL_LINE_29"),
+        "finding detail scroll did not reveal bottom body line:\n{mid}"
+    );
+
+    if let Some(detail_state) = findings_state.detail.as_mut() {
+        detail_state.detail_scroll = 80;
+    }
+    let after = buffer_text(&render_to_buffer(&findings_state, 80, 24));
+    assert!(
+        after.contains("References:") && after.contains("tui/src/auth/token.rs:2-3 (check)"),
+        "finding detail max scroll did not clamp to References/Discussion:\n{after}"
+    );
+
+    let long_prompt = (0..30)
+        .map(|i| format!("PROMPT_LINE_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut prompts_state = sample_detail_with_graph(false);
+    prompts_state.modal = Some(ModalState::Prompts {
+        loading: false,
+        error: None,
+        selected_index: 0,
+        scroll: 0,
+        prompts: vec![ReviewAuditRunPrompt {
+            reviewer: "agy:security".to_string(),
+            status: pb::AuditRunStatus::Completed,
+            prompt_md: long_prompt.clone(),
+            ..Default::default()
+        }],
+    });
+    let p_before = buffer_text(&render_to_buffer(&prompts_state, 80, 24));
+    assert!(!p_before.contains("PROMPT_LINE_29"));
+
+    prompts_state.modal = Some(ModalState::Prompts {
+        loading: false,
+        error: None,
+        selected_index: 0,
+        scroll: 40,
+        prompts: vec![ReviewAuditRunPrompt {
+            reviewer: "agy:security".to_string(),
+            status: pb::AuditRunStatus::Completed,
+            prompt_md: long_prompt,
+            ..Default::default()
+        }],
+    });
+    let p_after = buffer_text(&render_to_buffer(&prompts_state, 80, 24));
+    assert!(
+        p_after.contains("PROMPT_LINE_29"),
+        "prompts modal scroll did not reveal bottom line:\n{p_after}"
     );
 }

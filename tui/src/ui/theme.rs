@@ -55,24 +55,74 @@ pub fn badge_span<'a>(label: &'a str, fg: Color) -> Span<'a> {
     Span::styled(label, Style::new().fg(fg).add_modifier(Modifier::BOLD))
 }
 
-/// Truncates `input` to at most `max_chars` Unicode scalar values.
+/// Removes terminal escape sequences (OSC, CSI, DCS, C1) and control characters from untrusted text.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
+                Some(']') | Some('P') | Some('^') | Some('_') | Some('X') => {
+                    let _ = chars.next();
+                    while let Some(esc_ch) = chars.next() {
+                        if esc_ch == '\x07' {
+                            break;
+                        }
+                        if esc_ch == '\x1b' {
+                            if chars.peek() == Some(&'\\') {
+                                let _ = chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some('[') => {
+                    let _ = chars.next();
+                    for csi_ch in chars.by_ref() {
+                        if ('@'..='~').contains(&csi_ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(next) if next != '\n' => {
+                    let _ = chars.next();
+                }
+                _ => {}
+            },
+            '\u{9b}' => {
+                for csi_ch in chars.by_ref() {
+                    if ('@'..='~').contains(&csi_ch) {
+                        break;
+                    }
+                }
+            }
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Sanitizes and truncates `input` to at most `max_chars` Unicode scalar values.
 pub fn truncate_chars(input: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let count = input.chars().count();
+    let clean = sanitize_terminal_text(input);
+    let count = clean.chars().count();
     if count <= max_chars {
-        return input.to_string();
+        return clean;
     }
     if max_chars == 1 {
         return "…".to_string();
     }
-    let mut out: String = input.chars().take(max_chars - 1).collect();
+    let mut out: String = clean.chars().take(max_chars - 1).collect();
     out.push('…');
     out
 }
 
-/// Truncates `input` and flattens newlines to spaces for single-line labels.
+/// Sanitizes, flattens whitespace to spaces, and truncates `input` for single-line labels.
 pub fn single_line_excerpt(input: &str, max_chars: usize) -> String {
     let flat: String = input
         .chars()
@@ -84,7 +134,8 @@ pub fn single_line_excerpt(input: &str, max_chars: usize) -> String {
             }
         })
         .collect();
-    truncate_chars(flat.trim(), max_chars)
+    let clean = sanitize_terminal_text(&flat);
+    truncate_chars(clean.trim(), max_chars)
 }
 
 /// Returns a short display label and color for a review status.
@@ -182,6 +233,15 @@ pub const fn file_change_badge(change_type: pb::FileChangeType) -> (&'static str
     }
 }
 
+/// Returns the wrapped row count for `lines` inside a viewport of `width` columns.
+pub fn wrapped_line_count(lines: &[ratatui::text::Line<'_>], width: u16) -> usize {
+    let w = width.max(1) as usize;
+    lines
+        .iter()
+        .map(|line| line.width().div_ceil(w).max(1))
+        .sum()
+}
+
 /// Returns a centered sub-rectangle clamped safely inside `area`.
 pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     let clamped_x = percent_x.clamp(20, 100);
@@ -202,4 +262,25 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
             Constraint::Percentage(100 - clamped_x - (100 - clamped_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_terminal_text_strips_escape_sequences_and_controls() {
+        assert_eq!(
+            sanitize_terminal_text("ok\x1b]7501;state=error\x1b\\done\x07"),
+            "okdone"
+        );
+        assert_eq!(
+            sanitize_terminal_text("a\x1b[31mred\x1b[0m\u{9b}1mb\t\rc"),
+            "aredb    c"
+        );
+        assert_eq!(
+            single_line_excerpt("hi\n\x1b]0;title\x07there\x08", 20),
+            "hi there"
+        );
+    }
 }

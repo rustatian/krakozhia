@@ -19,8 +19,8 @@ use crate::state::{
 use super::theme::{
     BG_ADDED, BG_ADDED_EMPH, BG_COMMENT_CARD, BG_DELETED, BG_DELETED_EMPH, BG_FINDING_TINT,
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, border_style,
-    comment_status_badge, file_change_badge, focused_border_style, muted_style, selected_style,
-    single_line_excerpt, truncate_chars,
+    comment_status_badge, file_change_badge, focused_border_style, muted_style,
+    sanitize_terminal_text, selected_style, single_line_excerpt, truncate_chars,
 };
 
 /// Single row rendered in the compacted file tree.
@@ -172,8 +172,10 @@ fn flatten_dir(
 fn line_matches_side(line: &DiffLine, side: pb::CommentSide, target_line: usize) -> bool {
     match side {
         pb::CommentSide::Before => line.old_line == Some(target_line),
-        pb::CommentSide::After | pb::CommentSide::Unspecified => line.new_line == Some(target_line),
-        pb::CommentSide::File | pb::CommentSide::General => false,
+        pb::CommentSide::After | pb::CommentSide::General | pb::CommentSide::Unspecified => {
+            line.new_line == Some(target_line)
+        }
+        pb::CommentSide::File => false,
     }
 }
 
@@ -288,7 +290,7 @@ pub fn render_changes(
     if let Some(notice) = detail_state.pending_revision_notice.as_ref() {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                format!(" {} ", notice.message),
+                format!(" {} ", sanitize_terminal_text(&notice.message)),
                 Style::new().fg(FG_WARNING).bg(BG_PANEL),
             ))),
             outer[0],
@@ -326,10 +328,11 @@ pub fn render_changes(
                 start_line,
                 ..
             } => {
+                let clean_path = sanitize_terminal_text(file_path);
                 if composer.submitting {
-                    format!(" Comment {file_path}:{start_line} [Sending…] ")
+                    format!(" Comment {clean_path}:{start_line} [Sending…] ")
                 } else {
-                    format!(" Comment {file_path}:{start_line} [Ctrl+S:Send | Esc:Cancel] ")
+                    format!(" Comment {clean_path}:{start_line} [Ctrl+S:Send | Esc:Cancel] ")
                 }
             }
             _ => " Comment ".to_string(),
@@ -338,8 +341,13 @@ pub fn render_changes(
             .borders(Borders::ALL)
             .border_style(focused_border_style())
             .title(title);
+        let body_lines: Vec<Line<'_>> = composer
+            .body
+            .lines()
+            .map(|l| Line::from(sanitize_terminal_text(l)))
+            .collect();
         frame.render_widget(
-            Paragraph::new(composer.body.as_str())
+            Paragraph::new(body_lines)
                 .wrap(Wrap { trim: false })
                 .block(block),
             outer[2],
@@ -536,9 +544,12 @@ fn render_diff_pane(
 
     if !meta.omitted_reason.is_empty() {
         frame.render_widget(
-            Paragraph::new(format!("Diff omitted: {}", meta.omitted_reason))
-                .style(muted_style())
-                .block(block),
+            Paragraph::new(format!(
+                "Diff omitted: {}",
+                sanitize_terminal_text(&meta.omitted_reason)
+            ))
+            .style(muted_style())
+            .block(block),
             area,
         );
         return;
@@ -699,7 +710,7 @@ fn build_visible_diff_lines(
         match row {
             DisplayRow::HunkHeader { header, .. } => {
                 out.push(Line::from(Span::styled(
-                    header.clone(),
+                    sanitize_terminal_text(header),
                     Style::new().fg(FG_ACCENT).bg(BG_PANEL),
                 )));
             }
@@ -833,7 +844,7 @@ fn append_highlighted_with_emphasis(
         let fg = seg.fg.unwrap_or(FG_TEXT);
         if emphasis_ranges.is_empty() {
             spans.push(Span::styled(
-                seg.text.clone(),
+                sanitize_terminal_text(&seg.text),
                 Style::new().fg(fg).bg(base_bg),
             ));
             byte_pos += seg.text.len();
@@ -846,7 +857,7 @@ fn append_highlighted_with_emphasis(
             if next_emph != cur_emph {
                 if rel_idx > start {
                     spans.push(Span::styled(
-                        seg.text[start..rel_idx].to_string(),
+                        sanitize_terminal_text(&seg.text[start..rel_idx]),
                         Style::new()
                             .fg(fg)
                             .bg(if cur_emph { emph_bg } else { base_bg }),
@@ -858,7 +869,7 @@ fn append_highlighted_with_emphasis(
         }
         if start < seg.text.len() {
             spans.push(Span::styled(
-                seg.text[start..].to_string(),
+                sanitize_terminal_text(&seg.text[start..]),
                 Style::new()
                     .fg(fg)
                     .bg(if cur_emph { emph_bg } else { base_bg }),

@@ -52,7 +52,6 @@ pub enum ToastLevel {
 pub struct ToastState {
     pub level: ToastLevel,
     pub message: String,
-    pub remaining_ticks: u16,
 }
 
 /// Action deferred while confirming whether to discard unsaved draft text.
@@ -83,6 +82,7 @@ pub enum ModalState {
         loading: bool,
         error: Option<String>,
         selected_index: usize,
+        scroll: usize,
         prompts: Vec<ReviewAuditRunPrompt>,
     },
     Search {
@@ -163,6 +163,7 @@ pub struct AppState {
     pub detail: Option<DetailState>,
     pub modal: Option<ModalState>,
     pub toast: Option<ToastState>,
+    pub toast_seq: u64,
     pub anim: AnimClock,
     pub connected: bool,
     pub last_error: Option<String>,
@@ -253,6 +254,49 @@ impl AppState {
         self.inbox.apply_delta(delta);
     }
 
+    /// Stores a transient toast and advances `toast_seq` so runtime expiry re-arms.
+    pub fn set_toast(&mut self, level: ToastLevel, message: impl Into<String>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.toast = Some(ToastState {
+            level,
+            message: message.into(),
+        });
+    }
+
+    /// Removes `deleted_id` from inbox state and clears active detail state when it matches.
+    pub fn clear_deleted_review(&mut self, deleted_id: &str) -> bool {
+        if !deleted_id.is_empty() {
+            self.inbox.remove_review(deleted_id);
+        }
+        let matches_active = self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.review_id == deleted_id)
+            || matches!(&self.route, Route::Detail { review_id } if review_id == deleted_id);
+        if !matches_active {
+            return false;
+        }
+        self.detail = None;
+        self.route = Route::Inbox;
+        self.focus = FocusPane::Main;
+        if matches!(
+            self.modal,
+            Some(
+                ModalState::ConfirmDelete { .. }
+                    | ModalState::ConfirmApprove { .. }
+                    | ModalState::StartAudit { .. }
+                    | ModalState::Prompts { .. }
+                    | ModalState::DesignDoc { .. }
+                    | ModalState::SubmitFixPlan { .. }
+                    | ModalState::RevisionPicker { .. }
+                    | ModalState::UnsavedDrafts { .. }
+            )
+        ) {
+            self.modal = None;
+        }
+        true
+    }
+
     /// Stores a loaded `ReviewDetail` and auto-selects `DetailTab::Graph` on active audits.
     pub fn apply_review_detail(&mut self, detail: ReviewDetail) {
         let target_id = detail.review.id.clone();
@@ -270,10 +314,16 @@ impl AppState {
                 if let Some(detail_state) = &mut self.detail
                     && (init.review_id.is_empty() || detail_state.review_id == init.review_id)
                 {
-                    detail_state.agent_status = init.agent_status;
+                    if init.agent_status != pb::AgentPresenceStatus::Unspecified {
+                        detail_state.agent_status = init.agent_status;
+                    }
                     detail_state.watchers = init.watchers;
                     detail_state.replying_comment_id = init.replying_comment_id;
+                    let next_online = is_detail_agent_online(detail_state);
                     if let Some(detail) = &mut detail_state.detail {
+                        if init.agent_status != pb::AgentPresenceStatus::Unspecified {
+                            detail.agent_online = next_online;
+                        }
                         if init.review_status != pb::ReviewStatus::Unspecified {
                             detail.review.status = init.review_status;
                         }
@@ -309,32 +359,8 @@ impl AppState {
             } else {
                 active_review_id.unwrap_or_default().to_string()
             };
-            if !deleted_id.is_empty() {
-                self.inbox.remove_review(&deleted_id);
-            }
-            self.detail = None;
-            self.route = Route::Inbox;
-            self.focus = FocusPane::Main;
-            if matches!(
-                self.modal,
-                Some(
-                    ModalState::ConfirmDelete { .. }
-                        | ModalState::ConfirmApprove { .. }
-                        | ModalState::StartAudit { .. }
-                        | ModalState::Prompts { .. }
-                        | ModalState::DesignDoc { .. }
-                        | ModalState::SubmitFixPlan { .. }
-                        | ModalState::RevisionPicker { .. }
-                        | ModalState::UnsavedDrafts { .. }
-                )
-            ) {
-                self.modal = None;
-            }
-            self.toast = Some(ToastState {
-                level: ToastLevel::Info,
-                message: "Review was deleted.".to_string(),
-                remaining_ticks: 4,
-            });
+            self.clear_deleted_review(&deleted_id);
+            self.set_toast(ToastLevel::Info, "Review was deleted.");
             return StreamEffect::Deleted;
         }
 
@@ -1139,5 +1165,41 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn initial_state_guards_unspecified_presence_and_syncs_agent_online() {
+        use crate::api::ReviewInitialState;
+
+        let mut app = AppState::new();
+        app.route = Route::Detail {
+            review_id: "rev_1".to_string(),
+        };
+        let mut detail = detail_with_audit(pb::ReviewStatus::Open, false, None, Vec::new());
+        detail.agent_online = true;
+        app.apply_review_detail(detail);
+        if let Some(d) = app.detail.as_mut() {
+            d.agent_status = pb::AgentPresenceStatus::Listening;
+        }
+
+        let _ = app.apply_review_stream_item(ReviewStreamItem::InitialState(ReviewInitialState {
+            review_id: "rev_1".to_string(),
+            agent_status: pb::AgentPresenceStatus::Unspecified,
+            watchers: 2,
+            ..Default::default()
+        }));
+        let d = app.detail.as_ref().expect("detail");
+        assert_eq!(d.agent_status, pb::AgentPresenceStatus::Listening);
+        assert!(d.detail.as_ref().is_some_and(|det| det.agent_online));
+
+        let _ = app.apply_review_stream_item(ReviewStreamItem::InitialState(ReviewInitialState {
+            review_id: "rev_1".to_string(),
+            agent_status: pb::AgentPresenceStatus::Offline,
+            watchers: 0,
+            ..Default::default()
+        }));
+        let d = app.detail.as_ref().expect("detail");
+        assert_eq!(d.agent_status, pb::AgentPresenceStatus::Offline);
+        assert!(d.detail.as_ref().is_some_and(|det| !det.agent_online));
     }
 }

@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -12,8 +14,8 @@ use crate::state::{
 
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, badge_span, border_style,
-    decision_badge, focused_border_style, muted_style, selected_style, severity_badge,
-    single_line_excerpt, triage_badge, truncate_chars,
+    decision_badge, focused_border_style, muted_style, sanitize_terminal_text, selected_style,
+    severity_badge, single_line_excerpt, triage_badge, truncate_chars, wrapped_line_count,
 };
 
 /// Counts findings grouped by fix-queue decision.
@@ -137,7 +139,7 @@ pub fn render_findings(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     .min(findings.len().saturating_sub(1)),
             )
             .copied();
-        render_finding_detail(frame, split[1], selected);
+        render_finding_detail(frame, split[1], selected, detail_state.detail_scroll);
     } else {
         let split = Layout::default()
             .direction(Direction::Vertical)
@@ -156,7 +158,7 @@ pub fn render_findings(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     .min(findings.len().saturating_sub(1)),
             )
             .copied();
-        render_finding_detail(frame, split[1], selected);
+        render_finding_detail(frame, split[1], selected, detail_state.detail_scroll);
     }
 
     if has_ask_composer && let Some(composer) = detail_state.composer.as_ref() {
@@ -169,8 +171,13 @@ pub fn render_findings(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             .borders(Borders::ALL)
             .border_style(focused_border_style())
             .title(title);
+        let body_lines: Vec<Line<'_>> = composer
+            .body
+            .lines()
+            .map(|l| Line::from(sanitize_terminal_text(l)))
+            .collect();
         frame.render_widget(
-            Paragraph::new(composer.body.as_str())
+            Paragraph::new(body_lines)
                 .wrap(Wrap { trim: false })
                 .block(block),
             chunks[2],
@@ -198,16 +205,76 @@ fn render_summary_strip(
     } else {
         single_line_excerpt(triage_summary_md, area.width.saturating_sub(4) as usize)
     };
-    let mut pills = Vec::new();
-    if let Some(node_key) = detail_state.findings_node_filter.as_deref() {
+    let mut actionable_total = 0usize;
+    let mut node_counts: BTreeMap<String, usize> = BTreeMap::new();
+    if let Some(findings) = detail_state
+        .detail
+        .as_ref()
+        .and_then(|d| d.latest_audit.as_ref())
+        .map(|a| a.findings.as_slice())
+    {
+        for finding in findings {
+            if !is_actionable_finding(finding) {
+                continue;
+            }
+            actionable_total += 1;
+            let mut producers = BTreeSet::new();
+            let primary = finding.effective_node_key().trim();
+            if !primary.is_empty() {
+                producers.insert(primary);
+            }
+            for node in &finding.found_by_nodes {
+                let trimmed = node.trim();
+                if !trimmed.is_empty() {
+                    producers.insert(trimmed);
+                }
+            }
+            for node in producers {
+                *node_counts.entry(node.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let active_filter = detail_state.findings_node_filter.as_deref();
+    let active_style = Style::new()
+        .fg(BG_PANEL)
+        .bg(FG_ACCENT)
+        .add_modifier(Modifier::BOLD);
+    let mut pills = vec![
+        Span::styled(
+            format!(" All:{actionable_total} "),
+            if active_filter.is_none() {
+                active_style
+            } else {
+                muted_style()
+            },
+        ),
+        Span::raw(" "),
+    ];
+    for (node, count) in &node_counts {
+        let selected = active_filter == Some(node.as_str());
+        let label = format!(" {}:{count} ", sanitize_terminal_text(node));
         pills.push(Span::styled(
-            format!(" [node: {node_key} | c:clear] "),
-            Style::new()
-                .fg(BG_PANEL)
-                .bg(FG_ACCENT)
-                .add_modifier(Modifier::BOLD),
+            label,
+            if selected {
+                active_style
+            } else {
+                Style::new().fg(FG_ACCENT)
+            },
         ));
         pills.push(Span::raw(" "));
+    }
+    if let Some(node_key) = active_filter
+        && !node_counts.contains_key(node_key)
+    {
+        pills.push(Span::styled(
+            format!(" {} ", sanitize_terminal_text(node_key)),
+            active_style,
+        ));
+        pills.push(Span::raw(" "));
+    }
+    if active_filter.is_some() {
+        pills.push(Span::styled("[c:clear] ", muted_style()));
     }
     let hidden_label = if detail_state.show_hidden_findings {
         "[h: hiding none]"
@@ -289,11 +356,16 @@ fn render_findings_list(
     frame.render_widget(List::new(items).block(block), area);
 }
 
-fn render_finding_detail(frame: &mut Frame<'_>, area: Rect, finding: Option<&ReviewFinding>) {
+fn render_finding_detail(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    finding: Option<&ReviewFinding>,
+    scroll: usize,
+) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style())
-        .title(" Finding Detail ");
+        .title(" Finding Detail [J/K/PgUp/PgDn:Scroll] ");
     let Some(finding) = finding else {
         frame.render_widget(
             Paragraph::new("Select a finding to inspect details.")
@@ -307,9 +379,10 @@ fn render_finding_detail(frame: &mut Frame<'_>, area: Rect, finding: Option<&Rev
     let (sev_label, sev_color) = severity_badge(finding.severity);
     let (tri_label, tri_color) = triage_badge(finding.triage_status);
     let (dec_label, dec_color) = decision_badge(finding.human_decision);
+    let clean_path = sanitize_terminal_text(&finding.file_path);
     let mut lines = vec![
         Line::from(Span::styled(
-            finding.title.as_str(),
+            sanitize_terminal_text(&finding.title),
             Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
         )),
         Line::from(vec![
@@ -319,18 +392,18 @@ fn render_finding_detail(frame: &mut Frame<'_>, area: Rect, finding: Option<&Rev
             Span::raw("  "),
             Span::styled(format!("fix:{dec_label}"), Style::new().fg(dec_color)),
             Span::styled(
-                format!("  node:{}", finding.effective_node_key()),
+                format!(
+                    "  node:{}",
+                    sanitize_terminal_text(finding.effective_node_key())
+                ),
                 muted_style(),
             ),
         ]),
         Line::from(Span::styled(
             if finding.end_line > finding.start_line {
-                format!(
-                    "{}:{}-{}",
-                    finding.file_path, finding.start_line, finding.end_line
-                )
+                format!("{clean_path}:{}-{}", finding.start_line, finding.end_line)
             } else {
-                format!("{}:{}", finding.file_path, finding.start_line)
+                format!("{clean_path}:{}", finding.start_line)
             },
             Style::new().fg(FG_ACCENT),
         )),
@@ -339,7 +412,7 @@ fn render_finding_detail(frame: &mut Frame<'_>, area: Rect, finding: Option<&Rev
     if !finding.body_md.trim().is_empty() {
         lines.push(Line::default());
         for line in finding.body_md.lines() {
-            lines.push(Line::from(line.to_string()));
+            lines.push(Line::from(sanitize_terminal_text(line)));
         }
     }
     if !finding.trigger_md.trim().is_empty() {
@@ -349,7 +422,7 @@ fn render_finding_detail(frame: &mut Frame<'_>, area: Rect, finding: Option<&Rev
             Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD),
         )));
         for line in finding.trigger_md.lines() {
-            lines.push(Line::from(line.to_string()));
+            lines.push(Line::from(sanitize_terminal_text(line)));
         }
     }
     if !finding.suggested_fix_md.trim().is_empty() {
@@ -359,7 +432,30 @@ fn render_finding_detail(frame: &mut Frame<'_>, area: Rect, finding: Option<&Rev
             Style::new().fg(FG_SUCCESS).add_modifier(Modifier::BOLD),
         )));
         for line in finding.suggested_fix_md.lines() {
-            lines.push(Line::from(line.to_string()));
+            lines.push(Line::from(sanitize_terminal_text(line)));
+        }
+    }
+    if !finding.references.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "References:",
+            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
+        )));
+        for r in &finding.references {
+            let ref_path = sanitize_terminal_text(&r.file_path);
+            let loc = if r.start_line > 0 && r.end_line > r.start_line {
+                format!("{ref_path}:{}-{}", r.start_line, r.end_line)
+            } else if r.start_line > 0 {
+                format!("{ref_path}:{}", r.start_line)
+            } else {
+                ref_path
+            };
+            let label = if r.symbol.trim().is_empty() {
+                format!("  - {loc}")
+            } else {
+                format!("  - {loc} ({})", sanitize_terminal_text(r.symbol.trim()))
+            };
+            lines.push(Line::from(Span::styled(label, Style::new().fg(FG_ACCENT))));
         }
     }
     if !finding.main_agent_note.trim().is_empty() {
@@ -389,9 +485,14 @@ fn render_finding_detail(frame: &mut Frame<'_>, area: Rect, finding: Option<&Rev
         }
     }
 
+    let inner = block.inner(area);
+    let total_lines = wrapped_line_count(&lines, inner.width);
+    let max_scroll = total_lines.saturating_sub(inner.height as usize);
+    let scroll_y = scroll.min(max_scroll).min(u16::MAX as usize) as u16;
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
+            .scroll((scroll_y, 0))
             .block(block),
         area,
     );

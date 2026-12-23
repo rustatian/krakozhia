@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -14,12 +15,40 @@ use crate::state::{
 
 use super::theme::{
     FG_ACCENT, FG_BORDER, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, audit_status_badge,
-    border_style, focused_border_style, muted_style, run_status_color, single_line_excerpt,
-    truncate_chars,
+    border_style, focused_border_style, muted_style, run_status_color, sanitize_terminal_text,
+    single_line_excerpt, truncate_chars,
 };
 
 const NODE_HEIGHT: u16 = 4;
 const ROW_GAP: u16 = 1;
+
+fn current_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn format_elapsed(
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+    status: pb::AuditRunStatus,
+    now_secs: i64,
+) -> Option<String> {
+    let start = started_at?;
+    let end = match (finished_at, status) {
+        (Some(fin), _) => fin,
+        (None, pb::AuditRunStatus::Running) => now_secs,
+        (None, _) => return None,
+    };
+    let secs = end.saturating_sub(start).max(0);
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        Some(format!("{}m{:02}s", secs / 60, secs % 60))
+    } else {
+        Some(format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60))
+    }
+}
 
 #[derive(Clone, Copy)]
 struct GraphGeometry {
@@ -103,12 +132,13 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         return;
     }
 
+    let selected_height = if area.height >= 12 { 3 } else { 2 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Min(4),
-            Constraint::Length(2),
+            Constraint::Length(selected_height),
         ])
         .split(area);
 
@@ -147,9 +177,11 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let inner = canvas_block.inner(chunks[1]);
     frame.render_widget(canvas_block, chunks[1]);
 
+    let now_secs = current_epoch_secs();
+    let pulse_phase = state.anim.edge_pulse_phase();
     let nodes = flattened_nodes(&layout);
     if nodes.is_empty() || inner.width < 4 || inner.height < 3 {
-        render_selected_bar(frame, chunks[2], None);
+        render_selected_bar(frame, chunks[2], None, now_secs);
         return;
     }
 
@@ -209,10 +241,12 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             node,
             idx == selected_idx,
             state.anim.spinner_char(),
+            pulse_phase,
+            now_secs,
         );
     }
 
-    render_selected_bar(frame, chunks[2], Some(selected_node));
+    render_selected_bar(frame, chunks[2], Some(selected_node), now_secs);
 }
 
 fn render_summary_line(
@@ -483,6 +517,10 @@ fn node_status_glyph(status: pb::AuditRunStatus, spinner: char) -> char {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rendering a graph card needs viewport, geometry, animation state, and clock"
+)]
 fn draw_node_card(
     buf: &mut Buffer,
     vp: ViewportTransform,
@@ -490,12 +528,20 @@ fn draw_node_card(
     node: &GraphNodeView,
     selected: bool,
     spinner: char,
+    pulse_phase: usize,
+    now_secs: i64,
 ) {
     let top_left = node_top_left(geom, node.column, node.row);
     let w = i32::from(geom.node_width);
     let h = i32::from(geom.node_height);
     let color = run_status_color(node.status);
-    let border_st = if selected {
+    let border_st = if node.status == pb::AuditRunStatus::Running {
+        if pulse_phase.is_multiple_of(2) {
+            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().fg(FG_WARNING)
+        }
+    } else if selected {
         Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)
     } else {
         Style::new().fg(color)
@@ -537,15 +583,31 @@ fn draw_node_card(
     );
 
     if h >= 4 {
-        let meta = if let Some(note) = node.note.as_deref() {
-            single_line_excerpt(note, inner_w)
-        } else if node.raw_finding_count > 0 {
-            format!("{} · {}f", node.node_kind, node.raw_finding_count)
-        } else if !node.model.is_empty() {
-            truncate_chars(&node.model, inner_w)
+        let elapsed = format_elapsed(node.started_at, node.finished_at, node.status, now_secs);
+        let mut meta_parts = Vec::new();
+        if node.node_kind == "gate" {
+            meta_parts.push("deterministic".to_string());
+        } else if let Some(note) = node.note.as_deref() {
+            meta_parts.push(single_line_excerpt(note, inner_w));
         } else {
-            truncate_chars(&node.node_kind, inner_w)
-        };
+            if node.raw_finding_count > 0 {
+                meta_parts.push(format!("{}f", node.raw_finding_count));
+            }
+            if !node.assigned_skills.is_empty() {
+                meta_parts.push(format!("sk:{}", node.assigned_skills.len()));
+            }
+            if !node.reasoning_effort.is_empty() {
+                meta_parts.push(sanitize_terminal_text(&node.reasoning_effort));
+            } else if !node.model.is_empty() {
+                meta_parts.push(sanitize_terminal_text(&node.model));
+            } else if meta_parts.is_empty() {
+                meta_parts.push(sanitize_terminal_text(&node.node_kind));
+            }
+        }
+        if let Some(el) = elapsed {
+            meta_parts.push(el);
+        }
+        let meta = truncate_chars(&meta_parts.join(" "), inner_w);
         vp.put_str(
             buf,
             top_left.x + 1,
@@ -556,32 +618,100 @@ fn draw_node_card(
     }
 }
 
-fn render_selected_bar(frame: &mut Frame<'_>, area: Rect, selected: Option<&GraphNodeView>) {
-    let text = match selected {
-        Some(node) => {
-            let mut parts = vec![format!("{} ({})", node.node_key, node.node_kind)];
-            if !node.model.is_empty() {
-                parts.push(format!("model:{}", node.model));
-            }
-            if let Some(note) = node.note.as_deref() {
-                parts.push(single_line_excerpt(note, 48));
-            }
-            if node.can_filter_findings {
-                parts.push("Enter:Filter Findings".to_string());
-            }
-            if node.can_retry {
-                parts.push("r:Retry".to_string());
-            }
-            parts.push("hjkl/arrows:Move  p:Prompts".to_string());
-            parts.join("  |  ")
-        }
-        None => "No audit runs to display.".to_string(),
-    };
+fn render_selected_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    selected: Option<&GraphNodeView>,
+    now_secs: i64,
+) {
     let block = Block::default()
         .borders(Borders::TOP)
         .border_style(border_style());
+    let inner = block.inner(area);
+    let Some(node) = selected else {
+        frame.render_widget(
+            Paragraph::new("No audit runs to display.")
+                .style(Style::new().fg(FG_TEXT))
+                .block(block),
+            area,
+        );
+        return;
+    };
+
+    let mut line1_parts = vec![if node.node_kind == "gate" {
+        format!(
+            "{} (gate, deterministic)",
+            sanitize_terminal_text(&node.node_key)
+        )
+    } else {
+        format!(
+            "{} ({})",
+            sanitize_terminal_text(&node.node_key),
+            sanitize_terminal_text(&node.node_kind)
+        )
+    }];
+    if !node.model.is_empty() {
+        line1_parts.push(format!("model:{}", sanitize_terminal_text(&node.model)));
+    }
+    if !node.reasoning_effort.is_empty() {
+        line1_parts.push(format!(
+            "effort:{}",
+            sanitize_terminal_text(&node.reasoning_effort)
+        ));
+    }
+    if let Some(elapsed) = format_elapsed(node.started_at, node.finished_at, node.status, now_secs)
+    {
+        line1_parts.push(format!("elapsed:{elapsed}"));
+    }
+    if let Some(note) = node.note.as_deref() {
+        line1_parts.push(single_line_excerpt(note, 48));
+    }
+
+    let mut line2_parts = Vec::new();
+    if !node.assigned_skills.is_empty() {
+        let skills: Vec<String> = node
+            .assigned_skills
+            .iter()
+            .map(|s| sanitize_terminal_text(s))
+            .collect();
+        line2_parts.push(format!("skills:{}", skills.join(",")));
+    }
+    if !node.target_bundles.is_empty() {
+        let bundles: Vec<String> = node
+            .target_bundles
+            .iter()
+            .map(|b| sanitize_terminal_text(b))
+            .collect();
+        line2_parts.push(format!("bundles:{}", bundles.join(",")));
+    }
+    if node.can_filter_findings {
+        line2_parts.push("Enter:Filter".to_string());
+    }
+    if node.can_retry {
+        line2_parts.push("r:Retry".to_string());
+    }
+    line2_parts.push("hjkl/arrows:Move  p:Prompts".to_string());
+
+    let lines = if inner.height >= 2 {
+        vec![
+            Line::from(truncate_chars(
+                &line1_parts.join(" | "),
+                inner.width as usize,
+            )),
+            Line::from(Span::styled(
+                truncate_chars(&line2_parts.join(" | "), inner.width as usize),
+                muted_style(),
+            )),
+        ]
+    } else {
+        line1_parts.extend(line2_parts);
+        vec![Line::from(truncate_chars(
+            &line1_parts.join(" | "),
+            inner.width as usize,
+        ))]
+    };
     frame.render_widget(
-        Paragraph::new(truncate_chars(&text, area.width as usize))
+        Paragraph::new(lines)
             .style(Style::new().fg(FG_TEXT))
             .block(block),
         area,

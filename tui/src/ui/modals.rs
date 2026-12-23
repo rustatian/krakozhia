@@ -9,7 +9,8 @@ use crate::state::{AppState, ModalState, PendingLeaveAction};
 
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_TEXT, FG_WARNING, centered_rect,
-    focused_border_style, muted_style, run_status_color, selected_style, truncate_chars,
+    focused_border_style, muted_style, run_status_color, sanitize_terminal_text, selected_style,
+    truncate_chars, wrapped_line_count,
 };
 
 /// Renders the active modal dialog over the current screen.
@@ -37,6 +38,7 @@ pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             loading,
             error,
             selected_index,
+            scroll,
             prompts,
         } => render_prompts(
             frame,
@@ -44,6 +46,7 @@ pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             *loading,
             error.as_deref(),
             *selected_index,
+            *scroll,
             prompts,
         ),
         ModalState::Search { query } => render_search(frame, area, query),
@@ -155,7 +158,11 @@ fn render_confirm_delete(frame: &mut Frame<'_>, area: Rect, review_id: &str, tit
             Style::new().fg(FG_ERROR).add_modifier(Modifier::BOLD),
         )),
         Line::default(),
-        Line::from(format!("{} ({review_id})", truncate_chars(title, 48))),
+        Line::from(format!(
+            "{} ({})",
+            truncate_chars(title, 48),
+            sanitize_terminal_text(review_id)
+        )),
         Line::default(),
         Line::from(Span::styled(
             "[y / Enter: Delete]   [n / Esc: Cancel]",
@@ -173,7 +180,11 @@ fn render_confirm_approve(frame: &mut Frame<'_>, area: Rect, review_id: &str, ti
             Style::new().fg(FG_SUCCESS).add_modifier(Modifier::BOLD),
         )),
         Line::default(),
-        Line::from(format!("{} ({review_id})", truncate_chars(title, 48))),
+        Line::from(format!(
+            "{} ({})",
+            truncate_chars(title, 48),
+            sanitize_terminal_text(review_id)
+        )),
         Line::default(),
         Line::from(Span::styled(
             "[y / Enter: Approve]   [n / Esc: Cancel]",
@@ -225,9 +236,16 @@ fn render_prompts(
     loading: bool,
     error: Option<&str>,
     selected_index: usize,
+    scroll: usize,
     prompts: &[crate::api::ReviewAuditRunPrompt],
 ) {
-    let inner = modal_frame(frame, area, 88, 80, "Audit Prompts");
+    let inner = modal_frame(
+        frame,
+        area,
+        88,
+        80,
+        "Audit Prompts [j/k:Node PgUp/PgDn:Scroll]",
+    );
     if loading {
         frame.render_widget(
             Paragraph::new("Loading prompts…").style(muted_style()),
@@ -236,7 +254,10 @@ fn render_prompts(
         return;
     }
     if let Some(err) = error {
-        frame.render_widget(Paragraph::new(err).style(Style::new().fg(FG_ERROR)), inner);
+        frame.render_widget(
+            Paragraph::new(sanitize_terminal_text(err)).style(Style::new().fg(FG_ERROR)),
+            inner,
+        );
         return;
     }
     if prompts.is_empty() {
@@ -272,14 +293,14 @@ fn render_prompts(
 
     let active = &prompts[selected];
     let mut lines = vec![Line::from(Span::styled(
-        active.reviewer.as_str(),
+        sanitize_terminal_text(&active.reviewer),
         Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
     ))];
     if !active.injected_context.is_empty() {
-        let names: Vec<&str> = active
+        let names: Vec<String> = active
             .injected_context
             .iter()
-            .map(|ctx| ctx.name.as_str())
+            .map(|ctx| sanitize_terminal_text(&ctx.name))
             .collect();
         lines.push(Line::from(Span::styled(
             format!("Context: {}", names.join(", ")),
@@ -288,15 +309,23 @@ fn render_prompts(
     }
     lines.push(Line::default());
     for line in active.prompt_md.lines() {
-        lines.push(Line::from(line.to_string()));
+        lines.push(Line::from(sanitize_terminal_text(line)));
     }
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), split[1]);
+    let total_lines = wrapped_line_count(&lines, split[1].width);
+    let max_scroll = total_lines.saturating_sub(split[1].height as usize);
+    let scroll_y = scroll.min(max_scroll).min(u16::MAX as usize) as u16;
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll_y, 0)),
+        split[1],
+    );
 }
 
 fn render_search(frame: &mut Frame<'_>, area: Rect, query: &str) {
     let inner = modal_frame(frame, area, 56, 26, "Filter Reviews");
     let lines = vec![
-        Line::from(format!("/{query}_")),
+        Line::from(format!("/{}_", sanitize_terminal_text(query))),
         Line::default(),
         Line::from(Span::styled(
             "[Enter: Apply]   [Esc: Clear/Close]",
@@ -319,9 +348,15 @@ fn render_design_doc(frame: &mut Frame<'_>, area: Rect, state: &AppState, scroll
     } else {
         content
     };
-    let scroll_y = scroll.min(u16::MAX as usize) as u16;
+    let lines: Vec<Line<'_>> = body
+        .lines()
+        .map(|l| Line::from(sanitize_terminal_text(l)))
+        .collect();
+    let total_lines = wrapped_line_count(&lines, inner.width);
+    let max_scroll = total_lines.saturating_sub(inner.height as usize);
+    let scroll_y = scroll.min(max_scroll).min(u16::MAX as usize) as u16;
     frame.render_widget(
-        Paragraph::new(body)
+        Paragraph::new(lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll_y, 0)),
         inner,

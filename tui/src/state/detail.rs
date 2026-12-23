@@ -153,7 +153,6 @@ pub struct DetailState {
     pub reading_order_index: usize,
     pub findings_node_filter: Option<String>,
     pub show_hidden_findings: bool,
-    pub focused_mode: bool,
     pub findings_only: bool,
     pub hunk_only: bool,
     pub file_filter: String,
@@ -193,7 +192,6 @@ impl DetailState {
             reading_order_index: 0,
             findings_node_filter: None,
             show_hidden_findings: false,
-            focused_mode: false,
             findings_only: false,
             hunk_only: true,
             file_filter: String::new(),
@@ -275,6 +273,9 @@ impl DetailState {
         let Some(detail) = &mut self.detail else {
             return false;
         };
+        if comment.review_id != detail.review.id {
+            return false;
+        }
         if comment.revision > 0 && comment.revision != detail.revision.revision {
             return false;
         }
@@ -504,5 +505,42 @@ mod tests {
                 .map(|a| a.audit.id.as_str()),
             Some("aud_ok")
         );
+    }
+
+    #[test]
+    fn apply_comment_delta_rejects_cross_review_comment() {
+        let mut state = DetailState::new("rev_1");
+        state.apply_detail(ReviewDetail {
+            review: ReviewInfo {
+                id: "rev_1".to_string(),
+                current_revision: 2,
+                ..Default::default()
+            },
+            revision: ReviewRevision {
+                revision: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let foreign = ReviewComment {
+            id: 1,
+            review_id: "rev_other".to_string(),
+            revision: 2,
+            body: "Wrong review".to_string(),
+            ..Default::default()
+        };
+        assert!(!state.apply_comment_delta(foreign, None));
+        assert!(state.detail.as_ref().is_some_and(|d| d.comments.is_empty()));
+
+        let matching = ReviewComment {
+            id: 2,
+            review_id: "rev_1".to_string(),
+            revision: 2,
+            body: "Correct review".to_string(),
+            ..Default::default()
+        };
+        assert!(state.apply_comment_delta(matching, None));
+        assert_eq!(state.detail.as_ref().map(|d| d.comments.len()), Some(1));
     }
 }

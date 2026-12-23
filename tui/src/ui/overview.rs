@@ -8,8 +8,8 @@ use crate::state::{AppState, ComposerTarget};
 
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING,
-    border_style, comment_status_badge, focused_border_style, muted_style, selected_style,
-    single_line_excerpt, truncate_chars,
+    border_style, comment_status_badge, focused_border_style, muted_style, sanitize_terminal_text,
+    selected_style, single_line_excerpt, truncate_chars,
 };
 
 /// Renders the `4:Overview & Discussion` view with notes, tests, reading order, and threads.
@@ -87,8 +87,13 @@ pub fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             .borders(Borders::ALL)
             .border_style(focused_border_style())
             .title(title);
+        let body_lines: Vec<Line<'_>> = composer
+            .body
+            .lines()
+            .map(|l| Line::from(sanitize_terminal_text(l)))
+            .collect();
         frame.render_widget(
-            Paragraph::new(composer.body.as_str())
+            Paragraph::new(body_lines)
                 .wrap(Wrap { trim: false })
                 .block(block),
             outer[1],
@@ -171,7 +176,7 @@ fn render_notes_column(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Style::new().fg(FG_TEXT)
             };
             lines.push(Line::from(Span::styled(
-                format!("{}. {path}", idx + 1),
+                format!("{}. {}", idx + 1, sanitize_terminal_text(path)),
                 style,
             )));
         }
@@ -203,7 +208,7 @@ fn render_notes_column(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )));
         for line in rev.step_summary_md.lines() {
-            summary_lines.push(Line::from(line.to_string()));
+            summary_lines.push(Line::from(sanitize_terminal_text(line)));
         }
         summary_lines.push(Line::default());
     }
@@ -218,7 +223,7 @@ fn render_notes_column(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         )));
     } else {
         for line in rev.summary_md.lines() {
-            summary_lines.push(Line::from(line.to_string()));
+            summary_lines.push(Line::from(sanitize_terminal_text(line)));
         }
     }
     let doc_hint = if detail.review.design_doc_md.trim().is_empty() {
@@ -303,7 +308,12 @@ fn render_notes_column(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 } else {
                     Style::new().fg(FG_TEXT)
                 };
-                ListItem::new(Line::from(format!("{}. {path}", idx + 1))).style(style)
+                ListItem::new(Line::from(format!(
+                    "{}. {}",
+                    idx + 1,
+                    sanitize_terminal_text(path)
+                )))
+                .style(style)
             })
             .collect()
     };
@@ -355,9 +365,13 @@ fn render_discussion_column(frame: &mut Frame<'_>, area: Rect, state: &AppState)
         let anchor = if thread.root.file_path.is_empty() {
             "general".to_string()
         } else if thread.root.start_line > 0 {
-            format!("{}:{}", thread.root.file_path, thread.root.start_line)
+            format!(
+                "{}:{}",
+                sanitize_terminal_text(&thread.root.file_path),
+                thread.root.start_line
+            )
         } else {
-            thread.root.file_path.clone()
+            sanitize_terminal_text(&thread.root.file_path)
         };
         let replying_tag = if detail_state.replying_comment_id == thread.root.id
             && detail_state.replying_comment_id > 0
@@ -378,22 +392,34 @@ fn render_discussion_column(frame: &mut Frame<'_>, area: Rect, state: &AppState)
                 header_style,
             ),
         ]));
-        lines.push(Line::from(Span::styled(
-            format!("  {}", thread.root.body),
-            if idx == selected {
-                Style::new().fg(FG_TEXT)
-            } else {
-                muted_style()
-            },
-        )));
+        let body_style = if idx == selected {
+            Style::new().fg(FG_TEXT)
+        } else {
+            muted_style()
+        };
+        for line in thread.root.body.lines() {
+            lines.push(Line::from(Span::styled(
+                format!("  {}", sanitize_terminal_text(line)),
+                body_style,
+            )));
+        }
+        if thread.root.body.is_empty() {
+            lines.push(Line::from(Span::styled("  ", body_style)));
+        }
         for reply in &thread.replies {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  ↳ {:?}: ", reply.author),
-                    Style::new().fg(FG_WARNING),
-                ),
-                Span::raw(reply.body.clone()),
-            ]));
+            for (r_idx, line) in reply.body.lines().enumerate() {
+                if r_idx == 0 {
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("  ↳ {:?}: ", reply.author),
+                            Style::new().fg(FG_WARNING),
+                        ),
+                        Span::raw(sanitize_terminal_text(line)),
+                    ]));
+                } else {
+                    lines.push(Line::from(format!("    {}", sanitize_terminal_text(line))));
+                }
+            }
         }
         lines.push(Line::default());
         if idx == selected {

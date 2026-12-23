@@ -4,7 +4,7 @@ use krakozhia_tui::diff::{DiffDocument, DiffLineKind, DisplayRow, build_folded_r
 use krakozhia_tui::pb;
 use krakozhia_tui::state::{
     AppState, ComposerState, ComposerTarget, DetailState, DetailTab, FileCacheKey, FocusPane,
-    InboxStatusFilter, ModalState, PendingJump, PendingLeaveAction, Route, ToastLevel, ToastState,
+    InboxStatusFilter, ModalState, PendingJump, PendingLeaveAction, Route, ToastLevel,
     approve_disabled_reason, build_review_graph_layout, can_approve_summary,
     can_interact_with_fix_queue, is_blocking_audit_status,
 };
@@ -14,15 +14,7 @@ use krakozhia_tui::ui::changes::{
 use krakozhia_tui::ui::findings::{queue_counts, visible_findings};
 use krakozhia_tui::ui::graph::flattened_nodes;
 
-use super::RuntimeEffect;
-
-pub(super) fn set_toast(state: &mut AppState, level: ToastLevel, message: impl Into<String>) {
-    state.toast = Some(ToastState {
-        level,
-        message: message.into(),
-        remaining_ticks: 10,
-    });
-}
+use super::{ExternalUrlKind, RuntimeEffect};
 
 fn request_quit(state: &mut AppState, effects: &mut Vec<RuntimeEffect>) {
     if state.has_unsaved_drafts() {
@@ -108,45 +100,97 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
     };
 
     match modal {
-        ModalState::Help | ModalState::Prompts { .. } => match key.code {
+        ModalState::Help => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => close_focus(state),
+            _ => state.modal = Some(ModalState::Help),
+        },
+        ModalState::Prompts {
+            loading,
+            error,
+            mut selected_index,
+            mut scroll,
+            prompts,
+        } => match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => close_focus(state),
             KeyCode::Down | KeyCode::Char('j') => {
-                if let ModalState::Prompts {
+                if !prompts.is_empty() {
+                    let next = (selected_index + 1).min(prompts.len() - 1);
+                    if next != selected_index {
+                        selected_index = next;
+                        scroll = 0;
+                    }
+                }
+                state.modal = Some(ModalState::Prompts {
                     loading,
                     error,
-                    mut selected_index,
+                    selected_index,
+                    scroll,
                     prompts,
-                } = modal
-                {
-                    if !prompts.is_empty() {
-                        selected_index = (selected_index + 1).min(prompts.len() - 1);
-                    }
-                    state.modal = Some(ModalState::Prompts {
-                        loading,
-                        error,
-                        selected_index,
-                        prompts,
-                    });
-                }
+                });
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                if let ModalState::Prompts {
+                let next = selected_index.saturating_sub(1);
+                if next != selected_index {
+                    selected_index = next;
+                    scroll = 0;
+                }
+                state.modal = Some(ModalState::Prompts {
                     loading,
                     error,
-                    mut selected_index,
+                    selected_index,
+                    scroll,
                     prompts,
-                } = modal
-                {
-                    selected_index = selected_index.saturating_sub(1);
-                    state.modal = Some(ModalState::Prompts {
-                        loading,
-                        error,
-                        selected_index,
-                        prompts,
-                    });
-                }
+                });
             }
-            _ => state.modal = Some(modal),
+            KeyCode::PageDown | KeyCode::Char('J') => {
+                scroll = scroll.saturating_add(8);
+                state.modal = Some(ModalState::Prompts {
+                    loading,
+                    error,
+                    selected_index,
+                    scroll,
+                    prompts,
+                });
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                scroll = scroll.saturating_add(8);
+                state.modal = Some(ModalState::Prompts {
+                    loading,
+                    error,
+                    selected_index,
+                    scroll,
+                    prompts,
+                });
+            }
+            KeyCode::PageUp | KeyCode::Char('K') => {
+                scroll = scroll.saturating_sub(8);
+                state.modal = Some(ModalState::Prompts {
+                    loading,
+                    error,
+                    selected_index,
+                    scroll,
+                    prompts,
+                });
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                scroll = scroll.saturating_sub(8);
+                state.modal = Some(ModalState::Prompts {
+                    loading,
+                    error,
+                    selected_index,
+                    scroll,
+                    prompts,
+                });
+            }
+            _ => {
+                state.modal = Some(ModalState::Prompts {
+                    loading,
+                    error,
+                    selected_index,
+                    scroll,
+                    prompts,
+                });
+            }
         },
         ModalState::ConfirmDelete { review_id, title } => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -291,7 +335,13 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                     PendingLeaveAction::DiscardComposer => {}
                 }
             }
-            KeyCode::Esc | KeyCode::Char('n' | 'N') => close_focus(state),
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => {
+                state.focus = if state.detail.as_ref().is_some_and(|d| d.composer.is_some()) {
+                    FocusPane::Composer
+                } else {
+                    FocusPane::Main
+                };
+            }
             _ => state.modal = Some(ModalState::UnsavedDrafts { action }),
         },
         ModalState::SubmitFixPlan {
@@ -416,11 +466,7 @@ fn handle_composer_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Ru
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
         let body = composer.body.trim().to_string();
         if body.is_empty() {
-            set_toast(
-                state,
-                ToastLevel::Warning,
-                "Cannot submit an empty message.",
-            );
+            state.set_toast(ToastLevel::Warning, "Cannot submit an empty message.");
             return;
         }
         composer.submitting = true;
@@ -598,8 +644,7 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                         expected_revision: summary.review.current_revision,
                     });
                 } else {
-                    set_toast(
-                        state,
+                    state.set_toast(
                         ToastLevel::Warning,
                         "Open review to resolve comments or wait for audit before approving.",
                     );
@@ -672,7 +717,7 @@ fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runt
         KeyCode::Char('a') => {
             if let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref()) {
                 if let Some(reason) = approve_disabled_reason(detail) {
-                    set_toast(state, ToastLevel::Warning, reason);
+                    state.set_toast(ToastLevel::Warning, reason);
                 } else {
                     state.modal = Some(ModalState::ConfirmApprove {
                         review_id: detail.review.id.clone(),
@@ -735,30 +780,33 @@ fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runt
                         audit_id: audit.audit.id.clone(),
                     });
                 } else {
-                    set_toast(state, ToastLevel::Info, "No running audit to cancel.");
+                    state.set_toast(ToastLevel::Info, "No running audit to cancel.");
                 }
             }
             return;
         }
         KeyCode::Char('o') => {
-            let url = state
+            let (url, kind) = state
                 .detail
                 .as_ref()
                 .and_then(|d| d.detail.as_ref())
-                .and_then(|detail| {
+                .map_or((None, ExternalUrlKind::Temporal), |detail| {
                     if !detail.audit_workflow_url.is_empty() {
-                        Some(detail.audit_workflow_url.clone())
+                        (
+                            Some(detail.audit_workflow_url.clone()),
+                            ExternalUrlKind::Temporal,
+                        )
                     } else if let Some(audit) = detail.latest_audit.as_ref()
                         && !audit.workflow_url.is_empty()
                     {
-                        Some(audit.workflow_url.clone())
+                        (Some(audit.workflow_url.clone()), ExternalUrlKind::Temporal)
                     } else if !detail.url.is_empty() {
-                        Some(detail.url.clone())
+                        (Some(detail.url.clone()), ExternalUrlKind::Review)
                     } else {
-                        None
+                        (None, ExternalUrlKind::Temporal)
                     }
                 });
-            effects.push(RuntimeEffect::OpenExternalUrl { url });
+            effects.push(RuntimeEffect::OpenExternalUrl { url, kind });
             return;
         }
         KeyCode::Char('p') => {
@@ -769,6 +817,7 @@ fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runt
                     loading: true,
                     error: None,
                     selected_index: 0,
+                    scroll: 0,
                     prompts: Vec::new(),
                 });
                 state.focus = FocusPane::Modal;
@@ -777,7 +826,7 @@ fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runt
                     audit_id: audit.audit.id.clone(),
                 });
             } else {
-                set_toast(state, ToastLevel::Info, "No audit prompts yet.");
+                state.set_toast(ToastLevel::Info, "No audit prompts yet.");
             }
             return;
         }
@@ -871,10 +920,10 @@ fn handle_graph_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                 let node_key = current.node_key.clone();
                 detail_state.findings_node_filter = Some(node_key);
                 detail_state.selected_finding_index = 0;
+                detail_state.detail_scroll = 0;
                 detail_state.select_tab(DetailTab::Findings);
             } else {
-                set_toast(
-                    state,
+                state.set_toast(
                     ToastLevel::Info,
                     "Only completed reviewer or specialist nodes filter Findings.",
                 );
@@ -897,7 +946,7 @@ fn handle_graph_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                     reviewer,
                 });
             } else {
-                set_toast(state, ToastLevel::Info, "Selected node cannot be retried.");
+                state.set_toast(ToastLevel::Info, "Selected node cannot be retried.");
             }
         }
         _ => {}
@@ -908,7 +957,7 @@ fn require_fix_queue_writable(state: &mut AppState) -> Option<String> {
     let detail_state = state.detail.as_ref()?;
     let detail = detail_state.detail.as_ref()?;
     let Some(audit) = detail.latest_audit.as_ref() else {
-        set_toast(state, ToastLevel::Info, "No audit available for fix queue.");
+        state.set_toast(ToastLevel::Info, "No audit available for fix queue.");
         return None;
     };
     let counts = queue_counts(detail_state);
@@ -918,7 +967,7 @@ fn require_fix_queue_writable(state: &mut AppState) -> Option<String> {
         counts.eligible,
         detail.agent_online,
     ) {
-        set_toast(state, ToastLevel::Warning, "Fix queue is read-only.");
+        state.set_toast(ToastLevel::Warning, "Fix queue is read-only.");
         return None;
     }
     Some(audit.audit.id.clone())
@@ -959,26 +1008,44 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Ru
             if let Some(detail_state) = state.detail.as_mut()
                 && finding_count > 0
             {
-                detail_state.selected_finding_index =
-                    (detail_state.selected_finding_index + 1).min(finding_count - 1);
+                let next = (detail_state.selected_finding_index + 1).min(finding_count - 1);
+                if next != detail_state.selected_finding_index {
+                    detail_state.selected_finding_index = next;
+                    detail_state.detail_scroll = 0;
+                }
             }
         }
         KeyCode::Up | KeyCode::Char('k') => {
             if let Some(detail_state) = state.detail.as_mut() {
-                detail_state.selected_finding_index =
-                    detail_state.selected_finding_index.saturating_sub(1);
+                let next = detail_state.selected_finding_index.saturating_sub(1);
+                if next != detail_state.selected_finding_index {
+                    detail_state.selected_finding_index = next;
+                    detail_state.detail_scroll = 0;
+                }
+            }
+        }
+        KeyCode::PageDown | KeyCode::Char('J') => {
+            if let Some(detail_state) = state.detail.as_mut() {
+                detail_state.detail_scroll = detail_state.detail_scroll.saturating_add(5);
+            }
+        }
+        KeyCode::PageUp | KeyCode::Char('K') => {
+            if let Some(detail_state) = state.detail.as_mut() {
+                detail_state.detail_scroll = detail_state.detail_scroll.saturating_sub(5);
             }
         }
         KeyCode::Char('h') => {
             if let Some(detail_state) = state.detail.as_mut() {
                 detail_state.show_hidden_findings = !detail_state.show_hidden_findings;
                 detail_state.selected_finding_index = 0;
+                detail_state.detail_scroll = 0;
             }
         }
         KeyCode::Char('c') => {
             if let Some(detail_state) = state.detail.as_mut() {
                 detail_state.findings_node_filter = None;
                 detail_state.selected_finding_index = 0;
+                detail_state.detail_scroll = 0;
             }
         }
         KeyCode::Char('f') | KeyCode::Char('s') | KeyCode::Char('0') => {
@@ -1045,7 +1112,7 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Ru
                 .iter()
                 .position(|f| f.path == target.file_path);
             let Some(idx) = target_idx else {
-                set_toast(state, ToastLevel::Warning, "Finding file not in revision.");
+                state.set_toast(ToastLevel::Warning, "Finding file not in revision.");
                 return;
             };
             detail_state.selected_file_index = idx;
@@ -1294,6 +1361,9 @@ fn handle_changes_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Run
                         detail_state.expanded_folds.insert(fold_key);
                     } else {
                         detail_state.expanded_folds.clear();
+                        detail_state.diff_scroll = detail_state
+                            .diff_scroll
+                            .min(current_diff_max_scroll(detail_state));
                     }
                 }
             }
@@ -1332,12 +1402,24 @@ fn handle_changes_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Run
                             detail_state.collapsed_dirs.insert(path.clone());
                         }
                     }
-                    TreeRow::File { meta_index, .. } => {
-                        detail_state.selected_file_index = *meta_index;
-                        detail_state.diff_scroll = 0;
-                        detail_state.pending_jump = None;
-                        detail_state.changes_focus_tree = false;
-                        effects.push(RuntimeEffect::EnsureSelectedFileLoaded);
+                    TreeRow::File {
+                        meta_index, depth, ..
+                    } => {
+                        if key.code == KeyCode::Left {
+                            if let Some(parent_idx) =
+                                rows[..detail_state.tree_cursor].iter().rposition(
+                                    |r| matches!(r, TreeRow::Dir { depth: d, .. } if *d < *depth),
+                                )
+                            {
+                                detail_state.tree_cursor = parent_idx;
+                            }
+                        } else {
+                            detail_state.selected_file_index = *meta_index;
+                            detail_state.diff_scroll = 0;
+                            detail_state.pending_jump = None;
+                            detail_state.changes_focus_tree = false;
+                            effects.push(RuntimeEffect::EnsureSelectedFileLoaded);
+                        }
                     }
                 }
             }
@@ -1741,5 +1823,171 @@ mod tests {
                 action: PendingLeaveAction::Quit
             })
         );
+    }
+
+    #[test]
+    fn help_modal_stays_open_on_navigation_keys_and_closes_on_dismiss_keys() {
+        for keep_key in [
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Up,
+            KeyCode::Down,
+        ] {
+            let mut state = AppState::new();
+            state.modal = Some(ModalState::Help);
+            state.focus = FocusPane::Modal;
+            let _ = handle_key_event(&mut state, key(keep_key));
+            assert_eq!(
+                state.modal,
+                Some(ModalState::Help),
+                "Help modal closed on {keep_key:?}"
+            );
+        }
+
+        for close_key in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('?')] {
+            let mut state = AppState::new();
+            state.modal = Some(ModalState::Help);
+            state.focus = FocusPane::Modal;
+            let _ = handle_key_event(&mut state, key(close_key));
+            assert!(
+                state.modal.is_none(),
+                "Help modal stayed open on {close_key:?}"
+            );
+            assert_eq!(state.focus, FocusPane::Main);
+        }
+    }
+
+    #[test]
+    fn unsaved_drafts_cancel_restores_composer_focus() {
+        let mut state = state_with_findings(
+            pb::ReviewStatus::Open,
+            Some(pb::AuditStatus::AwaitingHuman),
+            true,
+        );
+        if let Some(detail) = state.detail.as_mut() {
+            detail.composer = Some(ComposerState {
+                target: ComposerTarget::GeneralComment,
+                body: "Keep editing".to_string(),
+                submitting: false,
+            });
+        }
+        state.modal = Some(ModalState::UnsavedDrafts {
+            action: PendingLeaveAction::DiscardComposer,
+        });
+        state.focus = FocusPane::Modal;
+        let _ = handle_key_event(&mut state, key(KeyCode::Esc));
+        assert!(state.modal.is_none());
+        assert_eq!(state.focus, FocusPane::Composer);
+    }
+
+    #[test]
+    fn changes_z_collapse_clamps_scroll_and_left_on_file_moves_to_parent() {
+        let mut state = state_with_findings(
+            pb::ReviewStatus::Open,
+            Some(pb::AuditStatus::AwaitingHuman),
+            true,
+        );
+        let before = (1..=14)
+            .map(|i| format!("let line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let after = (1..=14)
+            .map(|i| {
+                if i == 1 {
+                    "let line_1 = 99;".to_string()
+                } else {
+                    format!("let line_{i} = {i};")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(detail) = state.detail.as_mut() {
+            detail.select_tab(DetailTab::Changes);
+            detail.hunk_only = true;
+            detail.file_cache.insert(
+                FileCacheKey {
+                    review_id: "rev_1".to_string(),
+                    revision: 2,
+                    compare_revision: 0,
+                    path: "src/old.rs".to_string(),
+                },
+                CachedFile::from_doc(DiffDocument::from_snapshots(
+                    "src/old.rs",
+                    None,
+                    DiffFileStatus::Modified,
+                    "rust",
+                    &before,
+                    &after,
+                )),
+            );
+        }
+        // Expand fold then scroll to bottom, then collapse and verify clamp.
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('z')));
+        if let Some(detail) = state.detail.as_mut() {
+            detail.diff_scroll = 14;
+        }
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('z')));
+        let max_after_collapse = state.detail.as_ref().map_or(0, current_diff_max_scroll);
+        assert!(
+            state
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.diff_scroll <= max_after_collapse)
+        );
+
+        // Focus tree on file row 1 under dir row 0; Left moves to parent without opening.
+        if let Some(detail) = state.detail.as_mut() {
+            detail.changes_focus_tree = true;
+            detail.tree_cursor = 1;
+        }
+        let effects = handle_key_event(&mut state, key(KeyCode::Left));
+        assert!(effects.is_empty());
+        let detail = state.detail.as_ref().expect("detail");
+        assert!(detail.changes_focus_tree);
+        assert_eq!(detail.tree_cursor, 0);
+    }
+
+    #[test]
+    fn prompts_modal_scrolls_and_resets_on_prompt_switch() {
+        use krakozhia_tui::api::ReviewAuditRunPrompt;
+
+        let mut state = AppState::new();
+        state.modal = Some(ModalState::Prompts {
+            loading: false,
+            error: None,
+            selected_index: 0,
+            scroll: 0,
+            prompts: vec![
+                ReviewAuditRunPrompt {
+                    reviewer: "a".to_string(),
+                    ..Default::default()
+                },
+                ReviewAuditRunPrompt {
+                    reviewer: "b".to_string(),
+                    ..Default::default()
+                },
+            ],
+        });
+        state.focus = FocusPane::Modal;
+
+        let _ = handle_key_event(&mut state, key(KeyCode::PageDown));
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::Prompts {
+                selected_index: 0,
+                scroll: 8,
+                ..
+            })
+        ));
+
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('j')));
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::Prompts {
+                selected_index: 1,
+                scroll: 0,
+                ..
+            })
+        ));
     }
 }

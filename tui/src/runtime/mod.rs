@@ -30,7 +30,7 @@ use tokio::sync::mpsc;
 use self::keys::handle_key_event;
 use self::rpc::{
     ReviewStreamHandle, apply_action_result, dispatch_effects, recv_review_event, spawn_get_review,
-    start_review_stream, sync_rex_reports,
+    start_review_stream, sync_rex_reports, sync_toast_expiry,
 };
 use self::terminal::{
     ExitReason, TerminalGuard, build_exit_sequences, current_unix_secs, emit_raw_sequences,
@@ -41,6 +41,12 @@ pub(super) const TOAST_DURATION: Duration = Duration::from_secs(4);
 const ACTION_CHANNEL_CAPACITY: usize = 64;
 const DEFAULT_LIST_LIMIT: i32 = 100;
 const DEFAULT_WATCH_LIMIT: i32 = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExternalUrlKind {
+    Temporal,
+    Review,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RuntimeEffect {
@@ -92,6 +98,7 @@ pub(super) enum RuntimeEffect {
     },
     OpenExternalUrl {
         url: Option<String>,
+        kind: ExternalUrlKind,
     },
     SetFindingDecision {
         review_id: String,
@@ -136,6 +143,8 @@ pub(super) enum ActionResult {
         result: Result<Vec<ReviewSummary>, String>,
     },
     LoadedReview {
+        revision: i32,
+        compare_revision: i32,
         result: Result<Box<ReviewDetail>, String>,
     },
     LoadedFile {
@@ -163,6 +172,7 @@ pub(super) enum ActionResult {
         result: Result<Vec<ReviewAuditRunPrompt>, String>,
     },
     ToggledFileViewed {
+        review_id: String,
         file_id: i64,
         result: Result<bool, String>,
     },
@@ -172,6 +182,7 @@ pub(super) enum ActionResult {
         result: Result<ReviewComment, String>,
     },
     UpdatedCommentStatus {
+        review_id: String,
         result: Result<ReviewComment, String>,
     },
     LoadedTemporalFallback {
@@ -187,6 +198,7 @@ struct RuntimeContext {
     review_stream: Option<ReviewStreamHandle>,
     temporal_ui_fallback: Option<String>,
     toast_expires_at: Option<Instant>,
+    last_toast_seq: u64,
     last_rex_status: Option<RexStatusReport>,
     last_route: Option<Route>,
     resume_token: Option<RexResumeToken>,
@@ -225,6 +237,7 @@ pub async fn run(
         review_stream: None,
         temporal_ui_fallback: None,
         toast_expires_at: None,
+        last_toast_seq: 0,
         last_rex_status: None,
         last_route: None,
         resume_token,
@@ -360,6 +373,7 @@ pub async fn run(
             }
         }
 
+        sync_toast_expiry(&state, &mut ctx);
         sync_rex_reports(&state, &mut ctx);
     };
 

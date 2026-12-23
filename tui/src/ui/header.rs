@@ -12,7 +12,7 @@ use crate::state::{
 
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING,
-    badge_span, muted_style, review_status_badge, truncate_chars,
+    badge_span, muted_style, review_status_badge, sanitize_terminal_text, truncate_chars,
 };
 
 fn agent_presence_label(detail_state: &DetailState) -> (&'static str, ratatui::style::Color) {
@@ -82,7 +82,10 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
         spans
     } else {
         vec![Span::styled(
-            format!("Review {} (loading…)", detail_state.review_id),
+            format!(
+                "Review {} (loading…)",
+                sanitize_terminal_text(&detail_state.review_id)
+            ),
             muted_style(),
         )]
     };

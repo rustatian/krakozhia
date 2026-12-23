@@ -14,13 +14,27 @@ use krakozhia_tui::state::{
 };
 use krakozhia_tui::ui::changes::{resolve_line_row, selected_file_meta};
 
-use super::keys::set_toast;
 use super::terminal::{current_unix_secs, emit_raw_sequences, emit_route_resume_record};
-use super::{ActionResult, DEFAULT_LIST_LIMIT, RuntimeContext, RuntimeEffect, TOAST_DURATION};
+use super::{
+    ActionResult, DEFAULT_LIST_LIMIT, ExternalUrlKind, RuntimeContext, RuntimeEffect,
+    TOAST_DURATION,
+};
 
 pub(in crate::runtime) struct ReviewStreamHandle {
     pub(super) review_id: String,
     pub(super) sub: StreamSubscription<ReviewStreamItem>,
+}
+
+pub(super) fn sync_toast_expiry(state: &AppState, ctx: &mut RuntimeContext) {
+    if state.toast.is_none() {
+        ctx.toast_expires_at = None;
+        ctx.last_toast_seq = state.toast_seq;
+        return;
+    }
+    if ctx.toast_expires_at.is_none() || ctx.last_toast_seq != state.toast_seq {
+        ctx.toast_expires_at = Some(Instant::now() + TOAST_DURATION);
+        ctx.last_toast_seq = state.toast_seq;
+    }
 }
 
 pub(super) fn push_timed_toast(
@@ -29,8 +43,8 @@ pub(super) fn push_timed_toast(
     level: ToastLevel,
     message: impl Into<String>,
 ) {
-    set_toast(state, level, message);
-    ctx.toast_expires_at = Some(Instant::now() + TOAST_DURATION);
+    state.set_toast(level, message);
+    sync_toast_expiry(state, ctx);
 }
 
 pub(super) fn start_review_stream(ctx: &mut RuntimeContext, review_id: String) {
@@ -56,7 +70,13 @@ pub(super) fn spawn_get_review(
             .await
             .map(Box::new)
             .map_err(|e| e.to_string());
-        let _ = tx.send(ActionResult::LoadedReview { result }).await;
+        let _ = tx
+            .send(ActionResult::LoadedReview {
+                revision,
+                compare_revision,
+                result,
+            })
+            .await;
     });
 }
 
@@ -293,8 +313,11 @@ pub(super) fn dispatch_effects(
                     let _ = tx.send(ActionResult::LoadedPrompts { result }).await;
                 });
             }
-            RuntimeEffect::OpenExternalUrl { url } => {
-                let target = url.or_else(|| ctx.temporal_ui_fallback.clone());
+            RuntimeEffect::OpenExternalUrl { url, kind } => {
+                let target = match kind {
+                    ExternalUrlKind::Temporal => url.or_else(|| ctx.temporal_ui_fallback.clone()),
+                    ExternalUrlKind::Review => url,
+                };
                 match target {
                     Some(resolved) => {
                         if let Err(err) = open_external_url(&resolved) {
@@ -305,16 +328,19 @@ pub(super) fn dispatch_effects(
                                 format!("Open URL failed: {err}"),
                             );
                         } else {
-                            push_timed_toast(state, ctx, ToastLevel::Info, "Opened Temporal UI.");
+                            let message = match kind {
+                                ExternalUrlKind::Temporal => "Opened Temporal UI.",
+                                ExternalUrlKind::Review => "Opened review link.",
+                            };
+                            push_timed_toast(state, ctx, ToastLevel::Info, message);
                         }
                     }
                     None => {
-                        push_timed_toast(
-                            state,
-                            ctx,
-                            ToastLevel::Warning,
-                            "No Temporal UI URL available.",
-                        );
+                        let message = match kind {
+                            ExternalUrlKind::Temporal => "No Temporal UI URL available.",
+                            ExternalUrlKind::Review => "No review link available.",
+                        };
+                        push_timed_toast(state, ctx, ToastLevel::Warning, message);
                     }
                 }
             }
@@ -440,7 +466,11 @@ pub(super) fn dispatch_effects(
                         .await
                         .map_err(|e| e.to_string());
                     let _ = tx
-                        .send(ActionResult::ToggledFileViewed { file_id, result })
+                        .send(ActionResult::ToggledFileViewed {
+                            review_id,
+                            file_id,
+                            result,
+                        })
                         .await;
                 });
             }
@@ -474,7 +504,9 @@ pub(super) fn dispatch_effects(
                         .update_review_comment_status(&review_id, comment_id, status)
                         .await
                         .map_err(|e| e.to_string());
-                    let _ = tx.send(ActionResult::UpdatedCommentStatus { result }).await;
+                    let _ = tx
+                        .send(ActionResult::UpdatedCommentStatus { review_id, result })
+                        .await;
                 });
             }
         }
@@ -520,13 +552,26 @@ pub(super) fn apply_action_result(
                 Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
             }
         }
-        ActionResult::LoadedReview { result } => match result {
+        ActionResult::LoadedReview {
+            revision,
+            compare_revision,
+            result,
+        } => match result {
             Ok(detail) => {
                 let matches_route = matches!(
                     &state.route,
                     Route::Detail { review_id } if review_id == &detail.review.id
                 );
                 if !matches_route {
+                    return;
+                }
+                let matches_request = state.detail.as_ref().is_none_or(|d| {
+                    let rev_ok =
+                        (revision == 0 && d.viewed_revision == 0) || d.viewed_revision == revision;
+                    let cmp_ok = d.compare_revision == compare_revision;
+                    rev_ok && cmp_ok
+                });
+                if !matches_request {
                     return;
                 }
                 state.apply_review_detail(*detail);
@@ -566,8 +611,33 @@ pub(super) fn apply_action_result(
                     }
                     detail_state.file_cache.insert(key, cached);
                 }
-                Ok(None) => {}
-                Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
+                Ok(None) => {
+                    if let Some(detail_state) = state
+                        .detail
+                        .as_mut()
+                        .filter(|d| d.review_id == key.review_id)
+                        && detail_state
+                            .pending_jump
+                            .as_ref()
+                            .is_some_and(|jump| jump.key == key)
+                    {
+                        detail_state.pending_jump = None;
+                    }
+                }
+                Err(err) => {
+                    if let Some(detail_state) = state
+                        .detail
+                        .as_mut()
+                        .filter(|d| d.review_id == key.review_id)
+                        && detail_state
+                            .pending_jump
+                            .as_ref()
+                            .is_some_and(|jump| jump.key == key)
+                    {
+                        detail_state.pending_jump = None;
+                    }
+                    push_timed_toast(state, ctx, ToastLevel::Error, err);
+                }
             }
         }
         ActionResult::UpdatedReviewStatus { result } => match result {
@@ -584,11 +654,9 @@ pub(super) fn apply_action_result(
         },
         ActionResult::DeletedReview { review_id, result } => match result {
             Ok(_) => {
-                state.inbox.remove_review(&review_id);
-                if matches!(&state.route, Route::Detail { review_id: cur } if cur == &review_id) {
-                    state.route = Route::Inbox;
-                    state.detail = None;
+                if state.clear_deleted_review(&review_id) {
                     ctx.review_stream = None;
+                    ctx.in_flight_files.clear();
                 }
                 push_timed_toast(state, ctx, ToastLevel::Info, "Review deleted.");
             }
@@ -639,20 +707,28 @@ pub(super) fn apply_action_result(
                         loading: false,
                         error: None,
                         selected_index: 0,
+                        scroll: 0,
                         prompts,
                     },
                     Err(err) => ModalState::Prompts {
                         loading: false,
                         error: Some(err),
                         selected_index: 0,
+                        scroll: 0,
                         prompts: Vec::new(),
                     },
                 });
             }
         }
-        ActionResult::ToggledFileViewed { file_id, result } => match result {
+        ActionResult::ToggledFileViewed {
+            review_id,
+            file_id,
+            result,
+        } => match result {
             Ok(viewed) => {
-                if let Some(detail_state) = state.detail.as_mut() {
+                if let Some(detail_state) =
+                    state.detail.as_mut().filter(|d| d.review_id == review_id)
+                {
                     detail_state.apply_file_viewed(file_id, viewed);
                 }
             }
@@ -677,9 +753,11 @@ pub(super) fn apply_action_result(
                 push_timed_toast(state, ctx, ToastLevel::Error, err);
             }
         },
-        ActionResult::UpdatedCommentStatus { result } => match result {
+        ActionResult::UpdatedCommentStatus { review_id, result } => match result {
             Ok(comment) => {
-                if let Some(detail_state) = state.detail.as_mut() {
+                if let Some(detail_state) =
+                    state.detail.as_mut().filter(|d| d.review_id == review_id)
+                {
                     detail_state.apply_comment_delta(comment, None);
                 }
                 push_timed_toast(state, ctx, ToastLevel::Success, "Comment updated.");
@@ -747,6 +825,7 @@ mod tests {
             review_stream: None,
             temporal_ui_fallback: None,
             toast_expires_at: None,
+            last_toast_seq: 0,
             last_rex_status: None,
             last_route: None,
             resume_token: None,
@@ -778,6 +857,8 @@ mod tests {
         let mut ctx = test_ctx();
         apply_action_result(
             ActionResult::LoadedReview {
+                revision: 1,
+                compare_revision: 0,
                 result: Ok(Box::new(ReviewDetail {
                     review: ReviewInfo {
                         id: "rev_stale".to_string(),
@@ -900,6 +981,7 @@ mod tests {
                 target: ComposerTarget::GeneralComment,
                 result: Ok(ReviewComment {
                     id: 10,
+                    review_id: "rev_1".to_string(),
                     revision: 1,
                     body: "Important draft".to_string(),
                     ..Default::default()
@@ -1117,5 +1199,241 @@ mod tests {
         assert_eq!(detail.diff_scroll, 4);
         assert!(detail.expanded_folds.is_empty());
         assert!(detail.pending_jump.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_loaded_review_revision_and_compare_are_discarded() {
+        let mut state = state_with_two_files();
+        let mut ctx = test_ctx();
+
+        apply_action_result(
+            ActionResult::LoadedReview {
+                revision: 1,
+                compare_revision: 0,
+                result: Ok(Box::new(ReviewDetail {
+                    review: ReviewInfo {
+                        id: "rev_1".to_string(),
+                        title: "Old revision".to_string(),
+                        current_revision: 2,
+                        ..Default::default()
+                    },
+                    revision: ReviewRevision {
+                        revision: 1,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })),
+            },
+            &mut state,
+            &mut ctx,
+        );
+        assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(2));
+        assert_eq!(
+            state
+                .detail
+                .as_ref()
+                .and_then(|d| d.detail.as_ref())
+                .map(|d| d.review.title.as_str()),
+            Some("")
+        );
+
+        apply_action_result(
+            ActionResult::LoadedReview {
+                revision: 2,
+                compare_revision: 1,
+                result: Ok(Box::new(ReviewDetail {
+                    review: ReviewInfo {
+                        id: "rev_1".to_string(),
+                        title: "Wrong compare".to_string(),
+                        current_revision: 2,
+                        ..Default::default()
+                    },
+                    revision: ReviewRevision {
+                        revision: 2,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })),
+            },
+            &mut state,
+            &mut ctx,
+        );
+        assert_eq!(
+            state
+                .detail
+                .as_ref()
+                .and_then(|d| d.detail.as_ref())
+                .map(|d| d.review.title.as_str()),
+            Some("")
+        );
+    }
+
+    #[tokio::test]
+    async fn loaded_file_clears_pending_jump_on_ok_none_and_err() {
+        use krakozhia_tui::state::PendingJump;
+
+        for is_err in [false, true] {
+            let mut state = state_with_two_files();
+            let key = FileCacheKey {
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                compare_revision: 0,
+                path: "src/a.rs".to_string(),
+            };
+            if let Some(detail) = state.detail.as_mut() {
+                detail.pending_jump = Some(PendingJump {
+                    key: key.clone(),
+                    side: pb::CommentSide::After,
+                    line: 5,
+                });
+            }
+            let mut ctx = test_ctx();
+            let result = if is_err {
+                Err("rpc failed".to_string())
+            } else {
+                Ok(None)
+            };
+            apply_action_result(
+                ActionResult::LoadedFile { key, result },
+                &mut state,
+                &mut ctx,
+            );
+            assert!(
+                state
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.pending_jump.is_none()),
+                "pending_jump not cleared when is_err={is_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deleted_review_clears_in_flight_files_focus_and_modal() {
+        let mut state = state_with_two_files();
+        state.focus = FocusPane::Modal;
+        state.modal = Some(ModalState::ConfirmDelete {
+            review_id: "rev_1".to_string(),
+            title: "Test".to_string(),
+        });
+        let mut ctx = test_ctx();
+        ctx.in_flight_files.insert(FileCacheKey {
+            review_id: "rev_1".to_string(),
+            revision: 2,
+            compare_revision: 0,
+            path: "src/a.rs".to_string(),
+        });
+
+        apply_action_result(
+            ActionResult::DeletedReview {
+                review_id: "rev_1".to_string(),
+                result: Ok("rev_1".to_string()),
+            },
+            &mut state,
+            &mut ctx,
+        );
+
+        assert_eq!(state.route, Route::Inbox);
+        assert!(state.detail.is_none());
+        assert_eq!(state.focus, FocusPane::Main);
+        assert!(state.modal.is_none());
+        assert!(ctx.in_flight_files.is_empty());
+        assert!(ctx.toast_expires_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn stale_toggle_file_viewed_and_comment_status_are_ignored() {
+        use krakozhia_tui::api::ReviewCommentThread;
+
+        let mut state = state_with_two_files();
+        if let Some(detail) = state.detail.as_mut().and_then(|d| d.detail.as_mut()) {
+            detail.comments.push(ReviewCommentThread {
+                root: ReviewComment {
+                    id: 1,
+                    review_id: "rev_1".to_string(),
+                    revision: 2,
+                    body: "orig".to_string(),
+                    status: pb::CommentStatus::Open,
+                    ..Default::default()
+                },
+                replies: Vec::new(),
+            });
+        }
+        let mut ctx = test_ctx();
+
+        apply_action_result(
+            ActionResult::ToggledFileViewed {
+                review_id: "rev_other".to_string(),
+                file_id: 1,
+                result: Ok(true),
+            },
+            &mut state,
+            &mut ctx,
+        );
+        assert!(
+            state
+                .detail
+                .as_ref()
+                .and_then(|d| d.detail.as_ref())
+                .is_some_and(|d| !d.files_meta[0].viewed)
+        );
+
+        apply_action_result(
+            ActionResult::UpdatedCommentStatus {
+                review_id: "rev_other".to_string(),
+                result: Ok(ReviewComment {
+                    id: 1,
+                    review_id: "rev_1".to_string(),
+                    revision: 2,
+                    body: "corrupted".to_string(),
+                    status: pb::CommentStatus::Resolved,
+                    ..Default::default()
+                }),
+            },
+            &mut state,
+            &mut ctx,
+        );
+        assert_eq!(
+            state
+                .detail
+                .as_ref()
+                .and_then(|d| d.detail.as_ref())
+                .map(|d| d.comments[0].root.status),
+            Some(pb::CommentStatus::Open)
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_toast_expiry_arms_for_stream_and_key_toasts_and_clears_when_none() {
+        use krakozhia_tui::api::{ReviewStreamEvent, ReviewStreamItem};
+
+        let mut state = state_with_two_files();
+        let mut ctx = test_ctx();
+
+        // Key-triggered toast arms expiry.
+        state.set_toast(ToastLevel::Warning, "key warning");
+        sync_toast_expiry(&state, &mut ctx);
+        let first_expiry = ctx.toast_expires_at.expect("first toast expiry");
+
+        // Repeated identical toast still bumps toast_seq and re-arms expiry.
+        state.set_toast(ToastLevel::Warning, "key warning");
+        sync_toast_expiry(&state, &mut ctx);
+        assert!(ctx.toast_expires_at.is_some_and(|t| t >= first_expiry));
+
+        // Clearing toast clears expiry.
+        state.toast = None;
+        sync_toast_expiry(&state, &mut ctx);
+        assert!(ctx.toast_expires_at.is_none());
+
+        // Stream review.deleted toast arms expiry.
+        let _ =
+            state.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ReviewStreamEvent {
+                event: "review.deleted".to_string(),
+                review_id: "rev_1".to_string(),
+                ..Default::default()
+            })));
+        sync_toast_expiry(&state, &mut ctx);
+        assert!(state.toast.is_some());
+        assert!(ctx.toast_expires_at.is_some());
     }
 }
