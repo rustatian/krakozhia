@@ -1,6 +1,6 @@
 ---
 name: krakozhia
-description: Publish interactive pre-push code reviews with multi-agent Temporal audits, triage findings, reply to review comments, and sync database-backed review skills using krakozhia MCP tools or the krakozhia CLI.
+description: Publish interactive pre-push code reviews with multi-agent Temporal audits, triage findings, and sync database-backed review skills using krakozhia MCP tools or the krakozhia CLI.
 ---
 
 # Krakozhia Code Reviews
@@ -12,10 +12,9 @@ Read the generated `<tool>.json` schema before calling nested MCP tools (`save_r
 ## Review Workflow
 
 1. **Simplify first:** Apply net-less-code simplification and verify tests before pushing a review.
-2. **Push snapshot:** Run `krakozhia review push [--review ID] [--project P] [--base REF] [--range A..B] [--working-tree] [--title TEXT] [--design-doc FILE] [--context PATHS] [--agent A] [--json]` to upload diffs and full-file snapshots as a draft revision. `--design-doc` reads a local Markdown file, scans it for secrets, and stores it inline in `design_doc_md`.
-3. **Publish overview:** Call MCP `save_review_notes` with required `review_id`, `summary_md`, and `reading_order`, plus optional `design_doc_md`, `step_summary_md` (required for `revision > 1`), `tests`, `skip_audit`, and `diagram`. Omitting `design_doc_md` preserves the existing value across revisions. Promoting Revision 1 starts a full Temporal multi-agent audit (`agy` + `codex`); promoting Revision 2+ starts a delta audit when a prior audited revision exists.
-4. **Watch and triage:** Start `krakozhia review watch --timeout 0 [--after-comment ID] <id>` in the background. On `agent_review.ready_for_triage`, load the `receiving-code-review` skill if installed, call `get_review_findings`, follow `## Triage Verification Rules` below, optionally rebut weak `critical` or `high` findings with `challenge_review_finding` (max 1 round), then call `triage_review_findings` (`duplicate_of_id`, `confirmed` or `dismissed`, concise `main_agent_note`). On `findings.fix_approved`, apply only approved fixes, push Revision `N+1`, call `save_review_notes`, and call `mark_findings_fixed`.
-5. **Answer questions:** On `comment.created` or `comment.replied`, call `get_review_comments` and answer with `reply_review_comment`. Pushing Revision `N+1` revokes prior `approved` status and cancels stale audits; omit `--ignore-approved` after pushing. Keep watching until merge, `review.deleted`, or `review.status` `archived`.
+2. **Push snapshot:** Run `krakozhia review push [--review ID] [--project P] [--base REF] [--range A..B] [--working-tree] [--title TEXT] [--design-doc FILE] [--context PATHS] [--agent A] [--json]` to upload diffs and full-file snapshots into `review_files` as a draft revision. `--design-doc` reads a local Markdown file, scans it for secrets, and stores it inline in `design_doc_md`.
+3. **Publish overview:** Call MCP `save_review_notes` with required `review_id` and `summary_md`, plus optional `design_doc_md`, `step_summary_md` (required for `revision > 1`), `tests`, `skip_audit`, and `diagram`. Omitting `design_doc_md` preserves the existing value across revisions. Promoting Revision 1 starts a full Temporal multi-agent audit (`agy` + `codex`). Promoting Revision 2+ starts a delta audit when a prior audited revision exists.
+4. **Watch and triage:** Start `krakozhia review watch --timeout 0 <id>` in the background. On `agent_review.ready_for_triage`, load the `receiving-code-review` skill if installed, call `get_review_findings`, follow `## Triage Verification Rules` below, and then call `triage_review_findings` (`duplicate_of_id`, `confirmed` or `dismissed`, concise `main_agent_note`). On `findings.fix_approved`, apply only approved fixes, push Revision `N+1`, call `save_review_notes` with `step_summary_md`, and call `mark_findings_fixed`. Pushing Revision `N+1` revokes prior `approved` status and cancels stale audits. Omit `--ignore-approved` after pushing. Keep watching until merge, `review.deleted`, or `review.status` `archived`.
 
 ## Triage Verification Rules
 
@@ -24,7 +23,6 @@ Read the generated `<tool>.json` schema before calling nested MCP tools (`save_r
 - Set `confirmed` only for reproducible defects on real code paths or concrete violations of project rules, security boundaries, or specs. State the real trigger and fix scope in `main_agent_note`.
 - Set `dismissed` for false positives, misread code, already-guarded paths or caller invariants, speculative edge cases, YAGNI suggestions, out-of-scope refactors, and cosmetic nits. Cite exact `file:line` evidence in `main_agent_note`.
 - Set `duplicate_of_id` when two or more findings share one root cause.
-- Call `challenge_review_finding` (max 1 round per finding) before dismissing a questionable `critical` or `high` finding when the reviewer missed an invariant.
 - Wait for `findings.fix_approved` and apply only the findings that the human approved in the Fix Queue.
 
 ## Other Commands

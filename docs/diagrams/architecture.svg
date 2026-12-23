@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 500" width="1120" height="500" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Local architecture diagram showing coding agents with MCP review tools and plain Markdown kb/ rules and skills, the krakozhia-tui Rex terminal client, and CLI with isolated native agy and codex review workers connected over no-auth localhost HTTP port 8080 and plaintext gRPC port 9090 to a Docker Compose boundary containing krakozhia serve, stock PostgreSQL 19 (11 review and skill tables), and Temporal Server, plus optional read-only host repository checkouts outside Compose.</desc>
+  <desc id="arch-desc">Local architecture diagram showing coding agents with 5 MCP review tools and plain Markdown kb/ rules and skills, the krakozhia-tui Rex terminal client (Inbox, Graph, Findings, Overview), and CLI with isolated native agy and codex review workers connected over no-auth localhost HTTP port 8080 and plaintext gRPC port 9090 to a Docker Compose boundary containing krakozhia serve, stock PostgreSQL 19 (9 review and skill tables), and Temporal Server, plus optional read-only host repository checkouts outside Compose.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -53,17 +53,18 @@
   <path d="M 28 122 Q 28 112 38 112 L 332 112 Q 342 112 342 122 L 342 140 L 28 140 Z" fill="#e4f1ef"/>
   <text x="42" y="130" class="sans card-title" fill="#185c56">Coding Agents (MCP)</text>
   <text x="328" y="130" text-anchor="end" class="mono" font-size="10" fill="#185c56">/mcp (no auth)</text>
-  <text x="42" y="158" class="sans body">Claude Code, Antigravity, Codex, OpenCode</text>
-  <text x="42" y="176" class="mono code">save_review_notes  get_review(_comments)</text>
-  <text x="42" y="193" class="mono code">get/triage/challenge_review_findings</text>
-  <text x="42" y="210" class="sans muted">Local symlinks: kb/AGENTS.md &amp; kb/skills/*</text>
+  <text x="42" y="155" class="sans body">Claude Code, Antigravity, Codex, OpenCode</text>
+  <text x="42" y="170" class="mono code">save_review_notes  get_review</text>
+  <text x="42" y="184" class="mono code">get_review_findings  mark_findings_fixed</text>
+  <text x="42" y="198" class="mono code">triage_review_findings</text>
+  <text x="42" y="214" class="sans muted">Local symlinks: kb/AGENTS.md &amp; kb/skills/*</text>
 
   <!-- Column 1B: krakozhia-tui (Rex) -->
   <rect x="28" y="238" width="314" height="98" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
   <path d="M 28 248 Q 28 238 38 238 L 332 238 Q 342 238 342 248 L 342 266 L 28 266 Z" fill="#e7f0fb"/>
   <text x="42" y="256" class="sans card-title" fill="#1c559c">krakozhia-tui (Rex)</text>
   <text x="328" y="256" text-anchor="end" class="mono" font-size="10" fill="#1c559c">gRPC :9090</text>
-  <text x="42" y="284" class="sans body">Inbox, Graph, Findings, Changes, Overview</text>
+  <text x="42" y="284" class="sans body">Inbox, Graph, Findings, Overview</text>
   <text x="42" y="302" class="sans muted">OSC 7501 status, signed OSC 7577 resume</text>
   <text x="42" y="319" class="sans muted">External URLs via rex open (if REX_BLOCK)</text>
 
@@ -85,7 +86,7 @@
 
   <rect x="424" y="148" width="272" height="54" rx="7" fill="#f6f9fd" stroke="#bfd4ef" stroke-width="1"/>
   <text x="436" y="165" class="sans card-title" font-size="11.5" fill="#1c559c">HTTP Listener (127.0.0.1:8080)</text>
-  <text x="436" y="181" class="mono code">/mcp (8 review tools, no auth)</text>
+  <text x="436" y="181" class="mono code">/mcp (5 review tools, no auth)</text>
   <text x="436" y="195" class="mono code">/reviews/{id}  /healthz  /metrics</text>
 
   <rect x="424" y="212" width="272" height="68" rx="7" fill="#f6f9fd" stroke="#bfd4ef" stroke-width="1"/>
@@ -103,12 +104,12 @@
   <rect x="766" y="112" width="310" height="126" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>
   <path d="M 766 122 Q 766 112 776 112 L 1066 112 Q 1076 112 1076 122 L 1076 140 L 766 140 Z" fill="#efe9f9"/>
   <text x="780" y="130" class="sans card-title" fill="#5b3491">PostgreSQL 19 (stock)</text>
-  <text x="1062" y="130" text-anchor="end" class="mono" font-size="10" fill="#5b3491">11 tables</text>
-  <text x="780" y="158" class="mono code">reviews (inline design_doc_md)</text>
-  <text x="780" y="174" class="mono code">review_revisions  review_files</text>
-  <text x="780" y="190" class="mono code">review_comments  review_audits</text>
-  <text x="780" y="206" class="mono code">review_audit_runs  review_findings</text>
-  <text x="780" y="222" class="mono code">review_skills  review_skill_files</text>
+  <text x="1062" y="130" text-anchor="end" class="mono" font-size="10" fill="#5b3491">9 tables</text>
+  <text x="780" y="156" class="mono code">reviews  review_revisions  review_files</text>
+  <text x="780" y="172" class="mono code">review_audits  review_audit_runs</text>
+  <text x="780" y="188" class="mono code">review_findings</text>
+  <text x="780" y="204" class="mono code">review_audit_prompt_history</text>
+  <text x="780" y="220" class="mono code">review_skills  review_skill_files</text>
 
   <!-- Column 3B (Compose): Temporal Server -->
   <rect x="766" y="254" width="310" height="102" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>

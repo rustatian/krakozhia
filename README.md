@@ -11,12 +11,16 @@ Self-hosted local pre-push code review server with durable multi-agent Temporal 
 
 ## Interactive Code Reviews
 
-`krakozhia` hosts interactive pre-push code reviews on localhost with durable multi-agent audits orchestrated on Temporal.
+`krakozhia` hosts interactive pre-push code reviews on localhost with a one-way multi-agent audit pipeline orchestrated on Temporal: `Gate -> Planner + Codex -> Specialists -> Synthesizer -> Main Agent Triage -> Human Fix Queue -> Approve`.
 
-1. Run `krakozhia review push` on a feature branch to upload Git diffs and full before/after file snapshots as a draft revision over plaintext gRPC with gzip compression. Pass `--design-doc <file.md>` to store a secret-scanned inline design document in `reviews.design_doc_md`.
-2. Call MCP `save_review_notes` to attach `summary_md` for `Base -> HEAD`, `step_summary_md` for `Rev N -> Rev N+1` on revision 2 and later, test results, file reading order, optional inline `design_doc_md`, and an optional structured `diagram`. Promoting Revision 1 marks the revision ready, returns its `http://127.0.0.1:8080/reviews/<id>` link, and starts a full Temporal `ReviewAuditWorkflow` when `KRAKOZHIA_TEMPORAL_ADDRESS` is set. Promoting Revision 2 or later starts a delta audit against the latest audited prior revision when one exists; pass `skip_audit: true` to opt out.
-3. Run `krakozhia review watch --timeout 0 <id>` to receive live human comments, AI triage wakeups, approved fix lists, and status changes over the gRPC event stream.
-4. Read findings with MCP `get_review_findings`, challenge weak findings with up to 1 rebuttal round via `challenge_review_finding`, and submit a deduplicated triage shortlist via `triage_review_findings`. After you apply approved fixes, push revision N+1, call `save_review_notes` with `step_summary_md`, call `mark_findings_fixed`, and reply with `reply_review_comment`.
+1. Run `krakozhia review push` on a feature branch to upload Git diffs and full before/after file snapshots into `review_files` as a draft revision over plaintext gRPC with gzip compression. Pass `--design-doc <file.md>` to store a secret-scanned inline design document in `reviews.design_doc_md`.
+2. Call MCP `save_review_notes` to attach `summary_md` for `Base -> HEAD`, `step_summary_md` for `Rev N -> Rev N+1` on revision 2 and later, test results, optional inline `design_doc_md`, and an optional structured `diagram`. Promoting Revision 1 marks the revision ready, returns its `http://127.0.0.1:8080/reviews/<id>` link, and starts a full Temporal `ReviewAuditWorkflow` when `KRAKOZHIA_TEMPORAL_ADDRESS` is set. Promoting Revision 2 or later starts a delta audit against the latest audited prior revision when one exists. Pass `skip_audit: true` to opt out.
+3. Run `krakozhia review watch --timeout 0 <id>` to receive AI triage wakeups, approved fix lists, and status changes over the gRPC event stream.
+4. Read findings with MCP `get_review_findings`, verify each claim against the real code, and submit a deduplicated triage shortlist via `triage_review_findings`. After you apply approved fixes, push revision N+1, call `save_review_notes` with `step_summary_md`, and call `mark_findings_fixed`.
+
+Use `lazygit` or local git tools to view line-by-line diffs outside the TUI.
+
+The database uses 9 PostgreSQL 19 tables: `reviews`, `review_revisions`, `review_files`, `review_audits`, `review_audit_runs`, `review_findings`, `review_audit_prompt_history`, `review_skills`, and `review_skill_files`. `review_files` stores diffs and full-file snapshots for `agy` and `codex` audits.
 
 When `KRAKOZHIA_TEMPORAL_ADDRESS` and `KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true` are set on `krakozhia serve`, the server runs the pure-Go `krakozhia-review-workflow` worker in-process using direct service callbacks. Standalone workers run `krakozhia review worker --workflow-worker=false --reviewers agy,codex` and poll only their assigned activity queues. Each audit runs a multi-stage Review Graph stored in `review_audit_runs`, `review_audits.graph_edges_json`, and `review_findings`.
 
@@ -48,7 +52,7 @@ All local listeners bind to `127.0.0.1` with no authentication and no TLS.
 
 | Endpoint | Auth | Purpose |
 | :--- | :--- | :--- |
-| `http://127.0.0.1:8080/mcp` | None | Streamable HTTP MCP server exposing the 8 code review and audit tools (`save_review_notes`, `get_review`, `get_review_comments`, `reply_review_comment`, `get_review_findings`, `challenge_review_finding`, `triage_review_findings`, `mark_findings_fixed`) |
+| `http://127.0.0.1:8080/mcp` | None | Streamable HTTP MCP server exposing the 5 code review and audit tools (`save_review_notes`, `get_review`, `get_review_findings`, `triage_review_findings`, `mark_findings_fixed`) |
 | `grpc://127.0.0.1:9090` (`krakozhia.v1.*`) | None | Plaintext HTTP/2 gRPC server for `krakozhia-tui`, the CLI binary, and workers (`OpsService`, `WorkspaceService`, `ReviewService`), generated from `proto/krakozhia/v1/` and canonical Buf image `proto/krakozhia.binpb` |
 | `grpc://127.0.0.1:9090` (`grpc.health.v1.Health`) | None | Standard gRPC health checks |
 | `http://127.0.0.1:8080/reviews/{id}` | None | Plain-text review link that prints `Open this review in Rex: krakozhia-tui <id>` |
@@ -104,7 +108,15 @@ The CLI uses `http://127.0.0.1:8080` and `grpc://127.0.0.1:9090` with no configu
 
 ### Terminal UI (`krakozhia-tui` for Rex)
 
-The Rust `ratatui` client in `tui/` connects to plaintext gRPC at `grpc://127.0.0.1:9090`. It renders the review inbox and the review detail view (`Graph`, `Findings`, `Changes`, and `Overview` tabs plus modal overlays).
+The Rust `ratatui` client in `tui/` connects to plaintext gRPC at `grpc://127.0.0.1:9090`. It renders the review inbox and the review detail view with 3 tabs (`Graph`, `Findings`, and `Overview`) plus modal overlays. Use `lazygit` or local git tools for line-by-line diffs outside the TUI.
+
+Key TUI controls and live refresh behavior:
+
+- Press `v` in the detail view to open the Revision Picker and inspect or jump to any revision.
+- Press `r` on a failed retryable node in `Graph` to retry that node.
+- The TUI refreshes automatically when a new revision or a brand-new review is pushed.
+- When a brand-new review arrives while you view `Graph` with no active audit, the TUI switches to the new review automatically. In all other states, it shows a toast notification.
+- When you pin the detail view to an older revision and a newer revision becomes ready, the header shows a `[new rN]` notice.
 
 `krakozhia-tui` integrates directly with Rex:
 
