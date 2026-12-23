@@ -51,7 +51,7 @@ All local listeners bind to `127.0.0.1` with no authentication and no TLS.
 | `http://127.0.0.1:8080/mcp` | None | Streamable HTTP MCP server exposing the 8 code review and audit tools (`save_review_notes`, `get_review`, `get_review_comments`, `reply_review_comment`, `get_review_findings`, `challenge_review_finding`, `triage_review_findings`, `mark_findings_fixed`) |
 | `grpc://127.0.0.1:9090` (`krakozhia.v1.*`) | None | Plaintext HTTP/2 gRPC server for `krakozhia-tui`, the CLI binary, and workers (`OpsService`, `WorkspaceService`, `ReviewService`), generated from `proto/krakozhia/v1/` and canonical Buf image `proto/krakozhia.binpb` |
 | `grpc://127.0.0.1:9090` (`grpc.health.v1.Health`) | None | Standard gRPC health checks |
-| `http://127.0.0.1:8080/reviews/{id}` | None | Plain-text review link that prints `krakozhia-tui <id>` |
+| `http://127.0.0.1:8080/reviews/{id}` | None | Plain-text review link that prints `Open this review in Rex: krakozhia-tui <id>` |
 | `http://127.0.0.1:8080/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 
 ## Quick Start
@@ -90,7 +90,7 @@ Install the CLI binary into your default `GOBIN`:
 go install .
 ```
 
-The CLI uses `http://127.0.0.1:8080` and `grpc://127.0.0.1:9090` with no configuration file required. To override defaults, create `~/.config/krakozhia/config.json` (or set `KRAKOZHIA_CONFIG`):
+The CLI uses `http://127.0.0.1:8080` and `grpc://127.0.0.1:9090` with no configuration file required. To override defaults, create `~/Library/Application Support/krakozhia/config.json` on macOS or `~/.config/krakozhia/config.json` on Linux (or set `KRAKOZHIA_CONFIG`):
 
 ```json
 {
@@ -100,15 +100,15 @@ The CLI uses `http://127.0.0.1:8080` and `grpc://127.0.0.1:9090` with no configu
 }
 ```
 
-`grpc_url` (or `KRAKOZHIA_GRPC_URL`) is optional and defaults to `grpc://127.0.0.1:9090`. Unknown legacy keys such as `token` in existing config files are ignored.
+`grpc_url` (or `KRAKOZHIA_GRPC_URL`) is optional and defaults to `grpc://127.0.0.1:9090`. The CLI and TUI ignore unknown legacy keys such as `token` in existing config files.
 
 ### Terminal UI (`krakozhia-tui` for Rex)
 
-The Rust `ratatui` client in `tui/` connects to plaintext gRPC at `grpc://127.0.0.1:9090`. It renders the review inbox and the review detail view (`Graph`, `Findings`, `Changes`, and `OverviewDiscussion` tabs plus modal overlays).
+The Rust `ratatui` client in `tui/` connects to plaintext gRPC at `grpc://127.0.0.1:9090`. It renders the review inbox and the review detail view (`Graph`, `Findings`, `Changes`, and `Overview` tabs plus modal overlays).
 
 `krakozhia-tui` integrates directly with Rex:
 
-- Emits `OSC 7501` status sequences bounded to 4096 bytes for running, blocked, and clear states.
+- Emits `OSC 7501` status sequences bounded to 4096 bytes for `idle`, `working`, `blocked`, `done`, `error`, and `clear` states.
 - Captures and removes `OSC7577_TOKEN` from the process environment at single-threaded startup before spawning threads or child processes, and emits signed `OSC 7577` resume records with `mac=<sha256>` appended last.
 - Opens external URLs with `rex open` when `REX_BLOCK` is set, and falls back to `open` outside Rex.
 
