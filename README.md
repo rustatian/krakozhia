@@ -35,7 +35,11 @@ Multi-file review skills live in PostgreSQL (`review_skills` and `review_skill_f
 Personal engineering rules and domain skills live as plain Git-tracked Markdown inside `kb/` instead of a database:
 
 - `kb/AGENTS.md`: compact always-on global rules (symlink to `~/.gemini/AGENTS.md`).
+- `kb/rules/language-skills.md`: compact always-on rule for loading Rust, Go, and Swift skills and passing exact paths to subagents (symlink to `~/.gemini/config/rules/language-skills.md`).
+- `kb/hooks/require-language-skills.py`: `PreToolUse` hook that blocks Rust, Go, and Swift edits until the required skills are loaded in the current context (symlink to `~/.gemini/config/hooks/require-language-skills.py`).
 - `kb/skills/<name>/SKILL.md`: focused on-demand skills for Go, Rust/C, Python, Swift, docs/PR rules, Rapira, Redlamp, and RoadRunner (symlink into `~/.agents/skills/<name>`).
+- `kb/overlays/<name>.md`: per-skill overlay notes appended to database-backed review skills during sync.
+- `kb/sync-review-skills.sh`: POSIX shell script that deletes obsolete review skills and syncs curated personal, domain, and Xcode review skills into PostgreSQL.
 - `skills/krakozhia/SKILL.md`: lean MCP and CLI workflow skill for pre-push code reviews.
 
 ## Interfaces
