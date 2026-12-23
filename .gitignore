@@ -1,5 +1,4 @@
 /krakozhia
 .env
 .claude/settings.local.json
-/desktop/target
 .DS_Store

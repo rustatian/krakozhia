@@ -5,7 +5,7 @@ description: Publish interactive pre-push code reviews with multi-agent Temporal
 
 # Krakozhia Code Reviews
 
-Use `krakozhia` MCP tools when connected and the `krakozhia` CLI otherwise. Run `krakozhia help --all` or `krakozhia <command> --help` for exact flags. Use the short repository name as `project`.
+Use `krakozhia` MCP tools when connected and the `krakozhia` CLI otherwise. Local Compose endpoints run on `http://127.0.0.1:8080` and `grpc://127.0.0.1:9090` with no authentication. Run `krakozhia help --all` or `krakozhia <command> --help` for exact flags. Use the short repository name as `project`.
 
 Read the generated `<tool>.json` schema before calling nested MCP tools (`save_review_notes`). Omit unused optional fields instead of passing `null`.
 
@@ -19,6 +19,7 @@ Read the generated `<tool>.json` schema before calling nested MCP tools (`save_r
 
 ## Other Commands
 
+- **Local stack and TUI:** Run `make deploy` to start Docker Compose (PostgreSQL 19, Temporal, `krakozhia`), install `krakozhia`, sync 35 skills, and install `krakozhia-tui`. Run `make redeploy` after server or TUI changes, `make sync-skills` to refresh skills, `make workers` to start isolated native `agy` and `codex` workers, and `make tui` (or `krakozhia-tui [review_id]`) to open reviews inside Rex (`OSC 7501`, `OSC 7577`, `rex open`).
 - **Inspect or delete reviews:** MCP `get_review`; CLI `krakozhia review list [--project P] [--status S] [-k N]`, `krakozhia review audit <id> [--mode full|delta] [--revision N]`, `krakozhia review delete <id>`.
 - **Review skills:** `krakozhia skills sync [skill-names...] [--from DIR] [--only L1,L2] [--project P] [--languages L1,L2] [--path-pattern GLOB]... [--lens LENS]... [--overlay FILE] [--enabled=true|false] [--prune] [--dry-run] [--json]`, `krakozhia skills list`, `krakozhia skills show <name>`, `krakozhia skills delete <name>`.
-- **Run reviewer worker:** `krakozhia review worker --temporal-address <host:port> --workflow-worker=false --reviewers <agy|codex> [--repo-map P=PATH] [--skills-dir DIR]`.
+- **Run reviewer worker:** `krakozhia review worker --temporal-address 127.0.0.1:7233 --workflow-worker=false --reviewers agy,codex [--repo-root DIR]... [--repo-map P=PATH]... [--work-root DIR] [--skills-dir DIR]`. Isolated workers symlink only required host auth files into `--work-root` and pass `--ignore-user-config` and `--ignore-rules` to `codex`.

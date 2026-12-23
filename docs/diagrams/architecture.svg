@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 488" width="1120" height="488" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Three-column architecture diagram showing coding agents with MCP review tools and plain Markdown kb/ rules and skills, CLI and Temporal review workers (agy and codex), and the macOS GPUI desktop workbench connected to krakozhia serve (HTTP port 8080, gRPC port 9090 or optional internal plaintext port 9091, and optional in-process review workflow worker), backed by stock PostgreSQL 19 (11 review and skill tables), Temporal Server, and optional read-only GitHub base_sha fetch.</desc>
+  <desc id="arch-desc">Three-column local architecture diagram showing coding agents with MCP review tools and plain Markdown kb/ rules and skills, the krakozhia-tui Rex terminal client, and CLI with isolated native agy and codex review workers connected over no-auth localhost HTTP port 8080 and plaintext gRPC port 9090 to krakozhia serve in Docker Compose, backed by stock PostgreSQL 19 (11 review and skill tables), Temporal Server, and optional local read-only repository checkouts.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -33,61 +33,61 @@
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">System Architecture</text>
-  <text x="28" y="53" class="sans subtitle">Pre-push code reviews, Temporal multi-agent audits, review skills, and plain Markdown kb/ rules and skills.</text>
+  <text x="28" y="53" class="sans subtitle">Local Docker Compose stack, isolated Temporal workers, Rex TUI, and plain Markdown kb/ rules and skills.</text>
   <line x1="28" y1="66" x2="1092" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column Headers -->
   <rect x="28" y="78" width="186" height="22" rx="11" fill="#e4f1ef" stroke="#8fc4be" stroke-width="1"/>
   <text x="121" y="92.5" text-anchor="middle" class="sans col-label" fill="#185c56">CLIENTS &amp; WORKERS</text>
 
-  <rect x="410" y="78" width="150" height="22" rx="11" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="1"/>
-  <text x="485" y="92.5" text-anchor="middle" class="sans col-label" fill="#1c559c">SERVER</text>
+  <rect x="410" y="78" width="194" height="22" rx="11" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="1"/>
+  <text x="507" y="92.5" text-anchor="middle" class="sans col-label" fill="#1c559c">DOCKER COMPOSE STACK</text>
 
-  <rect x="786" y="78" width="196" height="22" rx="11" fill="#efe9f9" stroke="#b69cd9" stroke-width="1"/>
-  <text x="884" y="92.5" text-anchor="middle" class="sans col-label" fill="#5b3491">STORAGE &amp; ORCHESTRATION</text>
+  <rect x="786" y="78" width="214" height="22" rx="11" fill="#efe9f9" stroke="#b69cd9" stroke-width="1"/>
+  <text x="893" y="92.5" text-anchor="middle" class="sans col-label" fill="#5b3491">DATA &amp; LOCAL CHECKOUTS</text>
 
   <!-- Column 1A: Coding Agents (MCP + kb/) -->
   <rect x="28" y="110" width="314" height="114" rx="10" fill="#ffffff" stroke="#8fc4be" stroke-width="1.5"/>
   <path d="M 28 120 Q 28 110 38 110 L 332 110 Q 342 110 342 120 L 342 138 L 28 138 Z" fill="#e4f1ef"/>
   <text x="42" y="128" class="sans card-title" fill="#185c56">Coding Agents (MCP)</text>
-  <text x="328" y="128" text-anchor="end" class="mono" font-size="10" fill="#185c56">/mcp</text>
+  <text x="328" y="128" text-anchor="end" class="mono" font-size="10" fill="#185c56">/mcp (no auth)</text>
   <text x="42" y="156" class="sans body">Claude Code, Antigravity, Codex, OpenCode</text>
   <text x="42" y="174" class="mono code">save_review_notes  get_review(_comments)</text>
   <text x="42" y="191" class="mono code">get/triage/challenge_review_findings</text>
   <text x="42" y="208" class="sans muted">Local symlinks: kb/AGENTS.md &amp; kb/skills/*</text>
 
-  <!-- Column 1B: CLI & Temporal Review Workers -->
-  <rect x="28" y="238" width="314" height="112" rx="10" fill="#ffffff" stroke="#96c7b1" stroke-width="1.5"/>
-  <path d="M 28 248 Q 28 238 38 238 L 332 238 Q 342 238 342 248 L 342 266 L 28 266 Z" fill="#e7f5ed"/>
-  <text x="42" y="256" class="sans card-title" fill="#1b6e42">CLI &amp; Review Workers</text>
-  <text x="328" y="256" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">gRPC :9090/:9091</text>
-  <text x="42" y="284" class="mono code">krakozhia review push|list|watch|audit</text>
-  <text x="42" y="301" class="mono code">krakozhia skills sync|list|show|delete</text>
-  <text x="42" y="318" class="mono code">krakozhia review worker --reviewers agy|codex</text>
-  <text x="42" y="336" class="sans muted">SHA-256 skill cache, allowlisted CLI env</text>
+  <!-- Column 1B: krakozhia-tui (Rex) -->
+  <rect x="28" y="238" width="314" height="98" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
+  <path d="M 28 248 Q 28 238 38 238 L 332 238 Q 342 238 342 248 L 342 266 L 28 266 Z" fill="#e7f0fb"/>
+  <text x="42" y="256" class="sans card-title" fill="#1c559c">krakozhia-tui (Rex)</text>
+  <text x="328" y="256" text-anchor="end" class="mono" font-size="10" fill="#1c559c">gRPC :9090</text>
+  <text x="42" y="284" class="sans body">Inbox, Graph, Findings, Changes, Overview</text>
+  <text x="42" y="302" class="sans muted">OSC 7501 status, signed OSC 7577 resume</text>
+  <text x="42" y="319" class="sans muted">External URLs via rex open (if REX_BLOCK)</text>
 
-  <!-- Column 1C: macOS GPUI Desktop App -->
-  <rect x="28" y="364" width="314" height="96" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
-  <path d="M 28 374 Q 28 364 38 364 L 332 364 Q 342 364 342 374 L 342 392 L 28 392 Z" fill="#e7f0fb"/>
-  <text x="42" y="382" class="sans card-title" fill="#1c559c">macOS Desktop App (GPUI)</text>
-  <text x="328" y="382" text-anchor="end" class="mono" font-size="10" fill="#1c559c">gRPC :9090</text>
-  <text x="42" y="410" class="sans body">Dashboard, Reviews, Prompts, Settings</text>
-  <text x="42" y="427" class="sans muted">Unified/split diffs, inline design_doc_md,</text>
-  <text x="42" y="443" class="sans muted">Review Graph, Mermaid DAG, WatchReviewEvents</text>
+  <!-- Column 1C: CLI & Isolated Workers -->
+  <rect x="28" y="350" width="314" height="110" rx="10" fill="#ffffff" stroke="#96c7b1" stroke-width="1.5"/>
+  <path d="M 28 360 Q 28 350 38 350 L 332 350 Q 342 350 342 360 L 342 378 L 28 378 Z" fill="#e7f5ed"/>
+  <text x="42" y="368" class="sans card-title" fill="#1b6e42">CLI &amp; Isolated Workers</text>
+  <text x="328" y="368" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">gRPC :9090</text>
+  <text x="42" y="395" class="mono code">krakozhia review push|list|watch|audit</text>
+  <text x="42" y="412" class="mono code">krakozhia skills sync|list|show|delete</text>
+  <text x="42" y="429" class="mono code">review worker --reviewers agy,codex</text>
+  <text x="42" y="446" class="sans muted">Isolated home, allowlisted env, SHA-256 cache</text>
 
   <!-- Column 2: krakozhia serve -->
   <rect x="410" y="136" width="300" height="292" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.8"/>
   <path d="M 410 146 Q 410 136 420 136 L 700 136 Q 710 136 710 146 L 710 166 L 410 166 Z" fill="#e7f0fb"/>
   <text x="426" y="155" class="mono card-title" fill="#1c559c">krakozhia serve</text>
-  <text x="694" y="155" text-anchor="end" class="sans muted" fill="#1c559c">Go 1.27</text>
+  <text x="694" y="155" text-anchor="end" class="sans muted" fill="#1c559c">Go 1.27 (localhost)</text>
 
   <rect x="424" y="182" width="272" height="58" rx="7" fill="#f6f9fd" stroke="#bfd4ef" stroke-width="1"/>
-  <text x="436" y="200" class="sans card-title" font-size="11.5" fill="#1c559c">HTTP Listener (:8080)</text>
-  <text x="436" y="217" class="mono code">/mcp (Bearer, 8 review tools)</text>
-  <text x="436" y="232" class="mono code">/healthz  /metrics</text>
+  <text x="436" y="200" class="sans card-title" font-size="11.5" fill="#1c559c">HTTP Listener (127.0.0.1:8080)</text>
+  <text x="436" y="217" class="mono code">/mcp (8 review tools, no auth)</text>
+  <text x="436" y="232" class="mono code">/reviews/{id}  /healthz  /metrics</text>
 
   <rect x="424" y="252" width="272" height="78" rx="7" fill="#f6f9fd" stroke="#bfd4ef" stroke-width="1"/>
-  <text x="436" y="270" class="sans card-title" font-size="11.5" fill="#1c559c">gRPC Listeners (:9090 / :9091)</text>
+  <text x="436" y="270" class="sans card-title" font-size="11.5" fill="#1c559c">gRPC Listener (127.0.0.1:9090)</text>
   <text x="436" y="287" class="mono code">OpsService (GetMeta, GetPrompts)</text>
   <text x="436" y="302" class="mono code">WorkspaceService (WatchWorkspace)</text>
   <text x="436" y="317" class="mono code">ReviewService + grpc.health.v1.Health</text>
@@ -113,29 +113,29 @@
   <rect x="786" y="254" width="306" height="96" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
   <path d="M 786 264 Q 786 254 796 254 L 1082 254 Q 1092 254 1092 264 L 1092 282 L 786 282 Z" fill="#e7f0fb"/>
   <text x="800" y="272" class="sans card-title" fill="#1c559c">Temporal Server</text>
-  <text x="1078" y="272" text-anchor="end" class="mono" font-size="10" fill="#1c559c">optional</text>
+  <text x="1078" y="272" text-anchor="end" class="mono" font-size="10" fill="#1c559c">127.0.0.1:7233</text>
   <text x="800" y="300" class="mono code">krakozhia-review-workflow</text>
   <text x="800" y="317" class="mono code">krakozhia-review-agy / -codex</text>
-  <text x="800" y="334" class="sans muted">Durable retries, heartbeats, follow-ups</text>
+  <text x="800" y="334" class="sans muted">UI on 127.0.0.1:8233, retries, heartbeats</text>
 
-  <!-- Column 3C: GitHub base_sha fetch -->
+  <!-- Column 3C: Local Repo Checkouts -->
   <rect x="786" y="366" width="306" height="94" rx="10" fill="#ffffff" stroke="#96c7b1" stroke-width="1.5"/>
   <path d="M 786 376 Q 786 366 796 366 L 1082 366 Q 1092 366 1092 376 L 1092 394 L 786 394 Z" fill="#e7f5ed"/>
-  <text x="800" y="384" class="sans card-title" fill="#1b6e42">GitHub Read-Only Fetch</text>
-  <text x="1078" y="384" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">optional</text>
-  <text x="800" y="412" class="sans body">Shallow base_sha overlay by workers</text>
-  <text x="800" y="429" class="sans muted">Parent GIT_ASKPASS process strips .git/</text>
-  <text x="800" y="446" class="sans muted">Tokens stay out of child CLI env</text>
+  <text x="800" y="384" class="sans card-title" fill="#1b6e42">Local Repo Checkouts</text>
+  <text x="1078" y="384" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">read-only</text>
+  <text x="800" y="412" class="sans body">Optional --repo-root / --repo-map dirs</text>
+  <text x="800" y="429" class="sans muted">Fallback: materialized diff snapshot</text>
+  <text x="800" y="446" class="sans muted">Codex uses --ignore-user-config/rules</text>
 
   <!-- Edges: Col 1 -> Col 2 -->
   <path d="M 342 167 L 376 167 L 376 211 L 424 211" fill="none" stroke="#185c56" stroke-width="1.5" marker-end="url(#arr-teal)"/>
-  <text x="376" y="160" text-anchor="middle" class="sans edge-lbl">HTTPS /mcp</text>
+  <text x="376" y="159" text-anchor="middle" class="sans edge-lbl">HTTP /mcp</text>
 
-  <path d="M 342 294 L 424 294" fill="none" stroke="#1b6e42" stroke-width="1.5" marker-end="url(#arr-slate)"/>
-  <text x="383" y="287" text-anchor="middle" class="sans edge-lbl">gRPC</text>
+  <path d="M 342 287 L 424 287" fill="none" stroke="#1c559c" stroke-width="1.5" marker-end="url(#arr-blue)"/>
+  <text x="383" y="280" text-anchor="middle" class="sans edge-lbl">gRPC</text>
 
-  <path d="M 342 412 L 376 412 L 376 306 L 424 306" fill="none" stroke="#1c559c" stroke-width="1.5" marker-end="url(#arr-blue)"/>
-  <text x="376" y="425" text-anchor="middle" class="sans edge-lbl">gRPC TLS</text>
+  <path d="M 342 390 L 376 390 L 376 306 L 424 306" fill="none" stroke="#1b6e42" stroke-width="1.5" marker-end="url(#arr-slate)"/>
+  <text x="376" y="405" text-anchor="middle" class="sans edge-lbl">gRPC</text>
 
   <!-- Edges: Col 2 -> Col 3 -->
   <path d="M 710 218 L 748 218 L 748 174 L 786 174" fill="none" stroke="#5b3491" stroke-width="1.5" marker-end="url(#arr-purple)"/>
@@ -144,6 +144,6 @@
   <path d="M 710 374 L 748 374 L 748 302 L 786 302" fill="none" stroke="#1c559c" stroke-width="1.5" marker-end="url(#arr-blue)"/>
   <text x="748" y="294" text-anchor="middle" class="sans edge-lbl">Temporal</text>
 
-  <path d="M 786 332 L 760 332 L 760 456 L 342 456" fill="none" stroke="#4a5552" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-slate)"/>
-  <text x="560" y="470" text-anchor="middle" class="sans edge-lbl">activity tasks (agy / codex workers poll queues; optional base_sha fetch from GitHub)</text>
+  <path d="M 786 332 L 760 332 L 760 448 L 342 448" fill="none" stroke="#4a5552" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-slate)"/>
+  <text x="556" y="466" text-anchor="middle" class="sans edge-lbl">activity tasks (isolated agy and codex workers poll queues and read local repos)</text>
 </svg>

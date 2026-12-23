@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: krakozhia
       POSTGRES_DB: krakozhia
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${KRAKOZHIA_PG_PORT:-5433}:5432"
     volumes:
       - pgdata:/var/lib/postgresql
     healthcheck:
@@ -17,12 +17,12 @@ services:
 
   temporal:
     image: temporalio/temporal
-    command: ["server", "start-dev", "--ip", "0.0.0.0", "--db-filename", "/data/temporal.db"]
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--db-filename", "/home/temporal/temporal.db"]
     ports:
       - "127.0.0.1:7233:7233"
       - "127.0.0.1:8233:8233"
     volumes:
-      - temporaldata:/data
+      - temporaldata:/home/temporal
     healthcheck:
       test: ["CMD-SHELL", "temporal operator cluster health"]
       interval: 10s
