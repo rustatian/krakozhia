@@ -370,6 +370,7 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                             detail_state.compare_revision = next_compare;
                             detail_state.selected_file_index = 0;
                             detail_state.diff_scroll = 0;
+                            detail_state.pending_jump = None;
                             effects.push(RuntimeEffect::FetchReview {
                                 review_id,
                                 revision: detail_state.viewed_revision,
@@ -379,6 +380,7 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                             detail_state.viewed_revision = rev.revision;
                             detail_state.selected_file_index = 0;
                             detail_state.diff_scroll = 0;
+                            detail_state.pending_jump = None;
                             detail_state.pending_revision_notice = None;
                             effects.push(RuntimeEffect::FetchReview {
                                 review_id,
@@ -1333,6 +1335,7 @@ fn handle_changes_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Run
                     TreeRow::File { meta_index, .. } => {
                         detail_state.selected_file_index = *meta_index;
                         detail_state.diff_scroll = 0;
+                        detail_state.pending_jump = None;
                         detail_state.changes_focus_tree = false;
                         effects.push(RuntimeEffect::EnsureSelectedFileLoaded);
                     }
@@ -1391,6 +1394,7 @@ fn handle_overview_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Ru
             {
                 detail_state.selected_file_index = idx;
                 detail_state.diff_scroll = 0;
+                detail_state.pending_jump = None;
                 detail_state.select_tab(DetailTab::Changes);
                 effects.push(RuntimeEffect::EnsureSelectedFileLoaded);
             }

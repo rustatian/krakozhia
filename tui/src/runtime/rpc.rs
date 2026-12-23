@@ -548,13 +548,20 @@ pub(super) fn apply_action_result(
                     if let Some(jump) = detail_state.pending_jump.as_ref()
                         && jump.key == key
                     {
-                        detail_state.diff_scroll = resolve_line_row(
-                            &cached.doc,
-                            detail_state.hunk_only,
-                            &mut detail_state.expanded_folds,
-                            jump.side,
-                            jump.line,
-                        );
+                        let active_path_matches = selected_file_meta(detail_state)
+                            .is_some_and(|meta| meta.path == key.path);
+                        let is_active_target = active_path_matches
+                            && detail_state.viewed_revision == key.revision
+                            && detail_state.compare_revision == key.compare_revision;
+                        if is_active_target {
+                            detail_state.diff_scroll = resolve_line_row(
+                                &cached.doc,
+                                detail_state.hunk_only,
+                                &mut detail_state.expanded_folds,
+                                jump.side,
+                                jump.line,
+                            );
+                        }
                         detail_state.pending_jump = None;
                     }
                     detail_state.file_cache.insert(key, cached);
@@ -910,5 +917,205 @@ mod tests {
                 .is_none()
         );
         assert_eq!(state.focus, FocusPane::Main);
+    }
+
+    fn folded_doc(path: &str) -> DiffDocument {
+        let before = (1..=14)
+            .map(|i| format!("let line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let after = (1..=14)
+            .map(|i| {
+                if i == 1 {
+                    "let line_1 = 99;".to_string()
+                } else {
+                    format!("let line_{i} = {i};")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        DiffDocument::from_snapshots(
+            path,
+            None,
+            krakozhia_tui::diff::DiffFileStatus::Modified,
+            "rust",
+            &before,
+            &after,
+        )
+    }
+
+    fn state_with_two_files() -> AppState {
+        use krakozhia_tui::api::{ReviewFileMeta, ReviewRevisionInfo};
+        use krakozhia_tui::state::DetailTab;
+
+        let mut state = AppState::new();
+        state.route = Route::Detail {
+            review_id: "rev_1".to_string(),
+        };
+        let mut detail = DetailState::new("rev_1");
+        detail.select_tab(DetailTab::Changes);
+        detail.apply_detail(ReviewDetail {
+            review: ReviewInfo {
+                id: "rev_1".to_string(),
+                current_revision: 2,
+                ..Default::default()
+            },
+            revisions: vec![
+                ReviewRevisionInfo {
+                    revision: 1,
+                    ..Default::default()
+                },
+                ReviewRevisionInfo {
+                    revision: 2,
+                    ..Default::default()
+                },
+            ],
+            revision: ReviewRevision {
+                revision: 2,
+                reading_order: vec!["src/b.rs".to_string()],
+                ..Default::default()
+            },
+            files_meta: vec![
+                ReviewFileMeta {
+                    id: 1,
+                    path: "src/a.rs".to_string(),
+                    ..Default::default()
+                },
+                ReviewFileMeta {
+                    id: 2,
+                    path: "src/b.rs".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        state.detail = Some(detail);
+        state
+    }
+
+    #[tokio::test]
+    async fn stale_pending_jump_after_file_selection_does_not_clobber_scroll_or_folds() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use krakozhia_tui::state::PendingJump;
+
+        use crate::runtime::keys::handle_key_event;
+
+        let mut state = state_with_two_files();
+        let stale_key = FileCacheKey {
+            review_id: "rev_1".to_string(),
+            revision: 2,
+            compare_revision: 0,
+            path: "src/a.rs".to_string(),
+        };
+        if let Some(detail) = state.detail.as_mut() {
+            detail.pending_jump = Some(PendingJump {
+                key: stale_key.clone(),
+                side: pb::CommentSide::After,
+                line: 8,
+            });
+            detail.changes_focus_tree = true;
+            // Tree rows: 0 = Dir("src"), 1 = File("a.rs"), 2 = File("b.rs").
+            detail.tree_cursor = 2;
+        }
+        let _ = handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.selected_file_index),
+            Some(1)
+        );
+        assert!(
+            state
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.pending_jump.is_none())
+        );
+
+        // Even if pending_jump remained set, LoadedFile ignores stale file targets.
+        if let Some(detail) = state.detail.as_mut() {
+            detail.diff_scroll = 3;
+            detail.pending_jump = Some(PendingJump {
+                key: stale_key.clone(),
+                side: pb::CommentSide::After,
+                line: 8,
+            });
+        }
+        let mut ctx = test_ctx();
+        apply_action_result(
+            ActionResult::LoadedFile {
+                key: stale_key,
+                result: Ok(Some(CachedFile::from_doc(folded_doc("src/a.rs")))),
+            },
+            &mut state,
+            &mut ctx,
+        );
+
+        let detail = state.detail.as_ref().expect("detail");
+        assert_eq!(detail.diff_scroll, 3);
+        assert!(detail.expanded_folds.is_empty());
+        assert!(detail.pending_jump.is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_pending_jump_after_revision_switch_does_not_clobber_scroll_or_folds() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use krakozhia_tui::state::PendingJump;
+
+        use crate::runtime::keys::handle_key_event;
+
+        let mut state = state_with_two_files();
+        let stale_key = FileCacheKey {
+            review_id: "rev_1".to_string(),
+            revision: 2,
+            compare_revision: 0,
+            path: "src/a.rs".to_string(),
+        };
+        if let Some(detail) = state.detail.as_mut() {
+            detail.pending_jump = Some(PendingJump {
+                key: stale_key.clone(),
+                side: pb::CommentSide::After,
+                line: 8,
+            });
+        }
+        state.modal = Some(ModalState::RevisionPicker {
+            compare: false,
+            selected_index: 0,
+        });
+        let _ = handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(1));
+        assert!(
+            state
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.pending_jump.is_none())
+        );
+
+        // Even if pending_jump remained set, LoadedFile ignores stale revision targets.
+        if let Some(detail) = state.detail.as_mut() {
+            detail.diff_scroll = 4;
+            detail.pending_jump = Some(PendingJump {
+                key: stale_key.clone(),
+                side: pb::CommentSide::After,
+                line: 8,
+            });
+        }
+        let mut ctx = test_ctx();
+        apply_action_result(
+            ActionResult::LoadedFile {
+                key: stale_key,
+                result: Ok(Some(CachedFile::from_doc(folded_doc("src/a.rs")))),
+            },
+            &mut state,
+            &mut ctx,
+        );
+
+        let detail = state.detail.as_ref().expect("detail");
+        assert_eq!(detail.diff_scroll, 4);
+        assert!(detail.expanded_folds.is_empty());
+        assert!(detail.pending_jump.is_none());
     }
 }
