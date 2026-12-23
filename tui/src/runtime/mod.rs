@@ -118,6 +118,7 @@ pub(super) enum ActionResult {
         result: Result<Vec<ReviewSummary>, String>,
     },
     LoadedReview {
+        seq: u64,
         revision: i32,
         result: Result<Box<ReviewDetail>, String>,
     },
@@ -144,6 +145,7 @@ struct RuntimeContext {
     client: ApiClient,
     action_tx: mpsc::Sender<ActionResult>,
     review_stream: Option<ReviewStreamHandle>,
+    review_fetch_seq: u64,
     temporal_ui_fallback: Option<String>,
     toast_expires_at: Option<Instant>,
     last_toast_seq: u64,
@@ -180,6 +182,7 @@ pub async fn run(
         client: client.clone(),
         action_tx: action_tx.clone(),
         review_stream: None,
+        review_fetch_seq: 0,
         temporal_ui_fallback: None,
         toast_expires_at: None,
         last_toast_seq: 0,
@@ -209,7 +212,7 @@ pub async fn run(
         };
         state.detail = Some(DetailState::new(review_id.clone()));
         start_review_stream(&mut ctx, review_id.clone());
-        spawn_get_review(&ctx, review_id, 0);
+        spawn_get_review(&mut ctx, review_id, 0);
     }
 
     let mut sigterm = signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
@@ -296,10 +299,11 @@ pub async fn run(
                                         .as_ref()
                                         .filter(|d| !d.follow_latest)
                                         .map_or(0, |d| d.viewed_revision);
-                                    spawn_get_review(&ctx, stream_review_id, rev);
+                                    spawn_get_review(&mut ctx, stream_review_id, rev);
                                 }
                                 StreamEffect::Deleted => {
                                     ctx.review_stream = None;
+                                    ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
                                 }
                                 StreamEffect::None => {}
                             }

@@ -309,12 +309,14 @@ pub struct ReviewInfo {
     pub status: pb::ReviewStatus,
     pub current_revision: i32,
     pub created_at: Option<i64>,
+    pub created_at_nanos: i32,
     pub updated_at: Option<i64>,
     pub updated_at_nanos: i32,
 }
 
 impl From<pb::Review> for ReviewInfo {
     fn from(r: pb::Review) -> Self {
+        let created_at_nanos = r.created_at.as_ref().map_or(0, |ts| ts.nanos);
         let updated_at_nanos = r.updated_at.as_ref().map_or(0, |ts| ts.nanos);
         Self {
             id: r.id,
@@ -328,6 +330,7 @@ impl From<pb::Review> for ReviewInfo {
             status: proto_enum(r.status),
             current_revision: r.current_revision,
             created_at: ts_seconds(r.created_at),
+            created_at_nanos,
             updated_at: ts_seconds(r.updated_at),
             updated_at_nanos,
         }

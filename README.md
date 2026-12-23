@@ -115,7 +115,7 @@ Key TUI controls and live refresh behavior:
 - Press `v` in the detail view to open the Revision Picker and inspect or jump to any revision.
 - Press `r` on a failed retryable node in `Graph` to retry that node.
 - The TUI refreshes automatically when a new revision or a brand-new review is pushed.
-- When a brand-new review arrives while you view `Graph` with no active audit, the TUI switches to the new review automatically. In all other states, it shows a toast notification.
+- When a brand-new review arrives while you view `Graph` with no active audit, the TUI switches to the new review automatically. In other detail views, it shows a toast notification.
 - When you pin the detail view to an older revision and a newer revision becomes ready, the header shows a `[new rN]` notice.
 
 `krakozhia-tui` integrates directly with Rex:

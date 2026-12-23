@@ -17,5 +17,6 @@ pub use guards::{
     is_actionable_finding, is_blocking_audit_status, is_terminal_audit_status,
 };
 pub use inbox::{
-    ActivityEntry, InboxState, InboxStatusFilter, ProjectEntry, cmp_review_summary_desc,
+    ActivityEntry, InboxState, InboxStatusFilter, ProjectEntry, TimestampKey,
+    cmp_review_summary_desc,
 };

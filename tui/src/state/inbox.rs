@@ -158,18 +158,41 @@ pub struct InboxState {
     pub stats: Option<StoreSummary>,
     pub has_snapshot: bool,
     pub reviews_snapshot_capped: bool,
+    pub max_seen_created_at: Option<TimestampKey>,
     pub last_seq: u64,
     pub loading: bool,
     pub error: Option<String>,
 }
 
+/// Comparable timestamp pair `(seconds, nanos)` for review ordering and watermarks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct TimestampKey {
-    seconds: i64,
-    nanos: i32,
+pub struct TimestampKey {
+    pub seconds: i64,
+    pub nanos: i32,
 }
 
 impl TimestampKey {
+    /// Builds a positive timestamp key, rejecting missing, zero, or negative values.
+    pub const fn from_parts(seconds: i64, nanos: i32) -> Option<Self> {
+        if nanos >= 0 && (seconds > 0 || (seconds == 0 && nanos > 0)) {
+            Some(Self { seconds, nanos })
+        } else {
+            None
+        }
+    }
+
+    /// Converts an optional protobuf timestamp into a positive `TimestampKey`.
+    pub fn from_proto(ts: Option<&prost_types::Timestamp>) -> Option<Self> {
+        ts.and_then(|t| Self::from_parts(t.seconds, t.nanos))
+    }
+
+    fn from_created_at(summary: &ReviewSummary) -> Option<Self> {
+        summary
+            .review
+            .created_at
+            .and_then(|seconds| Self::from_parts(seconds, summary.review.created_at_nanos))
+    }
+
     fn from_summary(summary: &ReviewSummary) -> Self {
         match summary.review.updated_at {
             Some(seconds) => Self {
@@ -223,16 +246,28 @@ impl InboxState {
         self.clamp_selection();
     }
 
+    fn record_created_at(&mut self, summary: &ReviewSummary) {
+        if let Some(created) = TimestampKey::from_created_at(summary) {
+            self.max_seen_created_at = Some(
+                self.max_seen_created_at
+                    .map_or(created, |prev| prev.max(created)),
+            );
+        }
+    }
+
     /// Replaces workspace reviews and metadata from a `WorkspaceSnapshot`.
     pub fn apply_snapshot(&mut self, snap: pb::WorkspaceSnapshot) {
         self.has_snapshot = true;
         self.reviews_snapshot_capped = snap.reviews.len() >= DEFAULT_WATCH_LIMIT;
         self.last_seq = snap.seq;
         self.stats = snap.stats.map(Into::into);
-        self.reviews = snap
-            .reviews
+        let mapped: Vec<ReviewSummary> =
+            snap.reviews.into_iter().map(ReviewSummary::from).collect();
+        for summary in &mapped {
+            self.record_created_at(summary);
+        }
+        self.reviews = mapped
             .into_iter()
-            .map(ReviewSummary::from)
             .filter(|summary| summary.review.status != pb::ReviewStatus::Archived)
             .collect();
         self.reviews.sort_by(cmp_review_summary_desc);
@@ -259,6 +294,7 @@ impl InboxState {
         match change {
             DeltaChange::ReviewUpserted(pb_rev) => {
                 let rev = ReviewSummary::from(pb_rev);
+                self.record_created_at(&rev);
                 self.reviews.retain(|r| r.review.id != rev.review.id);
                 if rev.review.status != pb::ReviewStatus::Archived {
                     self.reviews.push(rev.clone());
@@ -301,6 +337,9 @@ impl InboxState {
 
     /// Replaces explicit `ListReviews` results for `All`, `Archived`, or capped views.
     pub fn set_listed_reviews(&mut self, mut reviews: Vec<ReviewSummary>) {
+        for summary in &reviews {
+            self.record_created_at(summary);
+        }
         reviews.sort_by(cmp_review_summary_desc);
         self.listed_reviews = Some(reviews);
         self.clamp_selection();

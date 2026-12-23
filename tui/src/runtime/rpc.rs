@@ -7,9 +7,10 @@ use krakozhia_tui::api::{
 use krakozhia_tui::pb;
 use krakozhia_tui::rex::{format_osc_7501, open_external_url};
 use krakozhia_tui::state::{
-    AppState, DetailState, DetailTab, FocusPane, ModalState, Route, ToastLevel,
+    AppState, DetailState, DetailTab, FocusPane, ModalState, Route, TimestampKey, ToastLevel,
     is_actionable_finding,
 };
+use krakozhia_tui::ui::theme::sanitize_terminal_text;
 
 use super::terminal::{current_unix_secs, emit_raw_sequences, emit_route_resume_record};
 use super::{
@@ -55,7 +56,9 @@ pub(super) fn start_review_stream(ctx: &mut RuntimeContext, review_id: String) {
     ctx.review_stream = Some(ReviewStreamHandle { review_id, sub });
 }
 
-pub(super) fn spawn_get_review(ctx: &RuntimeContext, review_id: String, revision: i32) {
+pub(super) fn spawn_get_review(ctx: &mut RuntimeContext, review_id: String, revision: i32) {
+    ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
+    let seq = ctx.review_fetch_seq;
     let client = ctx.client.clone();
     let tx = ctx.action_tx.clone();
     tokio::spawn(async move {
@@ -65,7 +68,11 @@ pub(super) fn spawn_get_review(ctx: &RuntimeContext, review_id: String, revision
             .map(Box::new)
             .map_err(|e| e.to_string());
         let _ = tx
-            .send(ActionResult::LoadedReview { revision, result })
+            .send(ActionResult::LoadedReview {
+                seq,
+                revision,
+                result,
+            })
             .await;
     });
 }
@@ -94,17 +101,26 @@ pub(super) fn apply_workspace_delta_and_react(
 ) {
     let candidate = match delta.change.as_ref() {
         Some(pb::workspace_delta::Change::ReviewUpserted(pb_rev))
-            if delta.seq == 0 || delta.seq >= state.inbox.last_seq =>
+            if state.inbox.has_snapshot
+                && (delta.seq == 0 || delta.seq >= state.inbox.last_seq) =>
         {
             pb_rev.review.as_ref().and_then(|review| {
                 let is_archived = review.status == pb::ReviewStatus::Archived as i32;
-                let is_new = !review.id.is_empty()
+                let created_at = TimestampKey::from_proto(review.created_at.as_ref());
+                let is_strictly_newer = created_at
+                    .is_some_and(|ts| state.inbox.max_seen_created_at.is_none_or(|max| ts > max));
+                let is_unseen = !review.id.is_empty()
                     && !state
                         .inbox
                         .reviews
                         .iter()
-                        .any(|existing| existing.review.id == review.id);
-                (!is_archived && is_new).then(|| NewReviewNotice {
+                        .any(|existing| existing.review.id == review.id)
+                    && !state.inbox.listed_reviews.as_deref().is_some_and(|listed| {
+                        listed
+                            .iter()
+                            .any(|existing| existing.review.id == review.id)
+                    });
+                (!is_archived && is_unseen && is_strictly_newer).then(|| NewReviewNotice {
                     id: review.id.clone(),
                     project: review.project.clone(),
                     title: review.title.clone(),
@@ -124,7 +140,7 @@ pub(super) fn apply_workspace_delta_and_react(
             .detail
             .as_ref()
             .is_some_and(|d| d.active_tab == DetailTab::Graph)
-        && !state.has_active_audit();
+        && !state.has_active_audit_for_current_review();
 
     state.apply_workspace_delta(delta);
 
@@ -146,7 +162,8 @@ pub(super) fn apply_workspace_delta_and_react(
             ToastLevel::Info,
             format!(
                 "Switched to new review {}: {}",
-                notice.project, notice.title
+                sanitize_terminal_text(&notice.project),
+                sanitize_terminal_text(&notice.title)
             ),
         );
     } else if on_detail_other {
@@ -154,7 +171,11 @@ pub(super) fn apply_workspace_delta_and_react(
             state,
             ctx,
             ToastLevel::Info,
-            format!("New review pushed: {} ({})", notice.project, notice.id),
+            format!(
+                "New review pushed: {} ({})",
+                sanitize_terminal_text(&notice.project),
+                sanitize_terminal_text(&notice.id)
+            ),
         );
     }
 }
@@ -174,6 +195,7 @@ pub(super) fn dispatch_effects(
             }
             RuntimeEffect::BackToInbox => {
                 ctx.review_stream = None;
+                ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
             }
             RuntimeEffect::FetchListReviews { filter } => {
                 let client = ctx.client.clone();
@@ -446,25 +468,34 @@ pub(super) fn apply_action_result(
                 Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
             }
         }
-        ActionResult::LoadedReview { revision, result } => match result {
-            Ok(detail) => {
-                let matches_route = matches!(
-                    &state.route,
-                    Route::Detail { review_id } if review_id == &detail.review.id
-                );
-                if !matches_route {
-                    return;
-                }
-                let matches_request = state.detail.as_ref().is_none_or(|d| {
-                    (revision == 0 && d.follow_latest) || d.viewed_revision == revision
-                });
-                if !matches_request {
-                    return;
-                }
-                state.apply_review_detail(*detail);
+        ActionResult::LoadedReview {
+            seq,
+            revision,
+            result,
+        } => {
+            if seq != ctx.review_fetch_seq {
+                return;
             }
-            Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
-        },
+            match result {
+                Ok(detail) => {
+                    let matches_route = matches!(
+                        &state.route,
+                        Route::Detail { review_id } if review_id == &detail.review.id
+                    );
+                    if !matches_route {
+                        return;
+                    }
+                    let matches_request = state.detail.as_ref().is_none_or(|d| {
+                        (revision == 0 && d.follow_latest) || d.viewed_revision == revision
+                    });
+                    if !matches_request {
+                        return;
+                    }
+                    state.apply_review_detail(*detail);
+                }
+                Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
+            }
+        }
         ActionResult::UpdatedReviewStatus { result } => match result {
             Ok(info) => {
                 if let Some(detail_state) = state.detail.as_mut()
@@ -481,6 +512,7 @@ pub(super) fn apply_action_result(
             Ok(_) => {
                 if state.clear_deleted_review(&review_id) {
                     ctx.review_stream = None;
+                    ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
                 }
                 push_timed_toast(state, ctx, ToastLevel::Info, "Review deleted.");
             }
@@ -572,6 +604,7 @@ mod tests {
             client,
             action_tx,
             review_stream: None,
+            review_fetch_seq: 0,
             temporal_ui_fallback: None,
             toast_expires_at: None,
             last_toast_seq: 0,
@@ -630,6 +663,7 @@ mod tests {
         project: &str,
         title: &str,
         status: pb::ReviewStatus,
+        created_secs: i64,
     ) -> pb::WorkspaceDelta {
         pb::WorkspaceDelta {
             seq,
@@ -641,11 +675,37 @@ mod tests {
                         title: title.to_string(),
                         status: status as i32,
                         current_revision: 1,
+                        created_at: (created_secs > 0).then_some(prost_types::Timestamp {
+                            seconds: created_secs,
+                            nanos: 0,
+                        }),
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
             )),
+        }
+    }
+
+    fn snapshot_with_review(seq: u64, id: &str, created_secs: i64) -> pb::WorkspaceSnapshot {
+        pb::WorkspaceSnapshot {
+            seq,
+            reviews: vec![pb::ReviewSummary {
+                review: Some(pb::Review {
+                    id: id.to_string(),
+                    project: "krakozhia".to_string(),
+                    title: "Existing".to_string(),
+                    status: pb::ReviewStatus::Open as i32,
+                    current_revision: 1,
+                    created_at: Some(prost_types::Timestamp {
+                        seconds: created_secs,
+                        nanos: 0,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
         }
     }
 
@@ -655,6 +715,7 @@ mod tests {
         let mut ctx = test_ctx();
         apply_action_result(
             ActionResult::LoadedReview {
+                seq: 0,
                 revision: 1,
                 result: Ok(Box::new(ReviewDetail {
                     review: ReviewInfo {
@@ -697,6 +758,7 @@ mod tests {
 
         apply_action_result(
             ActionResult::LoadedReview {
+                seq: 0,
                 revision: 0,
                 result: Ok(Box::new(ReviewDetail {
                     review: ReviewInfo {
@@ -726,6 +788,7 @@ mod tests {
         }
         apply_action_result(
             ActionResult::LoadedReview {
+                seq: 0,
                 revision: 0,
                 result: Ok(Box::new(ReviewDetail {
                     review: ReviewInfo {
@@ -754,6 +817,7 @@ mod tests {
 
         apply_action_result(
             ActionResult::LoadedReview {
+                seq: 0,
                 revision: 1,
                 result: Ok(Box::new(ReviewDetail {
                     review: ReviewInfo {
@@ -781,6 +845,55 @@ mod tests {
                 .map(|d| d.review.title.as_str()),
             Some("Active")
         );
+    }
+
+    #[tokio::test]
+    async fn out_of_order_loaded_review_seq_mismatch_is_ignored_for_ok_and_err() {
+        let mut state = detail_state_on("rev_1", 3, DetailTab::Graph, None);
+        let mut ctx = test_ctx();
+        ctx.review_fetch_seq = 5;
+
+        apply_action_result(
+            ActionResult::LoadedReview {
+                seq: 4,
+                revision: 0,
+                result: Ok(Box::new(ReviewDetail {
+                    review: ReviewInfo {
+                        id: "rev_1".to_string(),
+                        title: "Stale r2".to_string(),
+                        current_revision: 2,
+                        ..Default::default()
+                    },
+                    revision: ReviewRevision {
+                        revision: 2,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })),
+            },
+            &mut state,
+            &mut ctx,
+        );
+        assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(3));
+        assert_eq!(
+            state
+                .detail
+                .as_ref()
+                .and_then(|d| d.detail.as_ref())
+                .map(|d| d.review.title.as_str()),
+            Some("Active")
+        );
+
+        apply_action_result(
+            ActionResult::LoadedReview {
+                seq: 4,
+                revision: 0,
+                result: Err("stale network error".to_string()),
+            },
+            &mut state,
+            &mut ctx,
+        );
+        assert!(state.toast.is_none());
     }
 
     #[tokio::test]
@@ -815,21 +928,7 @@ mod tests {
 
         // Snapshot must never auto-switch or emit toast.
         let mut snap_state = detail_state_on("rev_1", 1, DetailTab::Graph, None);
-        snap_state.apply_workspace_snapshot(pb::WorkspaceSnapshot {
-            seq: 10,
-            reviews: vec![pb::ReviewSummary {
-                review: Some(pb::Review {
-                    id: "rev_snap".to_string(),
-                    project: "krakozhia".to_string(),
-                    title: "Existing".to_string(),
-                    status: pb::ReviewStatus::Open as i32,
-                    current_revision: 1,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
+        snap_state.apply_workspace_snapshot(snapshot_with_review(10, "rev_snap", 1_000));
         assert_eq!(
             snap_state.route,
             Route::Detail {
@@ -840,10 +939,7 @@ mod tests {
 
         // Brand-new review on idle Graph switches automatically and clears stale modal.
         let mut graph_state = detail_state_on("rev_1", 1, DetailTab::Graph, None);
-        graph_state.apply_workspace_snapshot(pb::WorkspaceSnapshot {
-            seq: 10,
-            ..Default::default()
-        });
+        graph_state.apply_workspace_snapshot(snapshot_with_review(10, "rev_1", 1_000));
         graph_state.modal = Some(ModalState::ConfirmDelete {
             review_id: "rev_1".to_string(),
             title: "Active".to_string(),
@@ -856,6 +952,7 @@ mod tests {
                 "krakozhia",
                 "New Push",
                 pb::ReviewStatus::Open,
+                1_010,
             ),
             &mut graph_state,
             &mut ctx,
@@ -891,6 +988,7 @@ mod tests {
                 "krakozhia",
                 "Updated",
                 pb::ReviewStatus::Open,
+                1_010,
             ),
             &mut graph_state,
             &mut ctx,
@@ -899,8 +997,16 @@ mod tests {
 
         // On Findings tab, brand-new review stays put and emits toast.
         let mut findings_state = detail_state_on("rev_1", 1, DetailTab::Findings, None);
+        findings_state.apply_workspace_snapshot(snapshot_with_review(12, "rev_1", 1_000));
         apply_workspace_delta_and_react(
-            upsert_delta(13, "rev_2", "krakozhia", "Second", pb::ReviewStatus::Open),
+            upsert_delta(
+                13,
+                "rev_2",
+                "krakozhia",
+                "Second",
+                pb::ReviewStatus::Open,
+                1_020,
+            ),
             &mut findings_state,
             &mut ctx,
         );
@@ -922,8 +1028,16 @@ mod tests {
             DetailTab::Graph,
             Some(pb::AuditStatus::Reviewing),
         );
+        active_state.apply_workspace_snapshot(snapshot_with_review(13, "rev_1", 1_000));
         apply_workspace_delta_and_react(
-            upsert_delta(14, "rev_3", "krakozhia", "Third", pb::ReviewStatus::Open),
+            upsert_delta(
+                14,
+                "rev_3",
+                "krakozhia",
+                "Third",
+                pb::ReviewStatus::Open,
+                1_030,
+            ),
             &mut active_state,
             &mut ctx,
         );
@@ -940,6 +1054,7 @@ mod tests {
 
         // Archived review upsert does not auto-switch or toast.
         let mut arch_state = detail_state_on("rev_1", 1, DetailTab::Graph, None);
+        arch_state.apply_workspace_snapshot(snapshot_with_review(14, "rev_1", 1_000));
         apply_workspace_delta_and_react(
             upsert_delta(
                 15,
@@ -947,6 +1062,7 @@ mod tests {
                 "krakozhia",
                 "Old",
                 pb::ReviewStatus::Archived,
+                1_040,
             ),
             &mut arch_state,
             &mut ctx,
@@ -961,6 +1077,7 @@ mod tests {
 
         // Brand-new review that itself carries an active audit still switches idle Graph.
         let mut idle_state = detail_state_on("rev_1", 1, DetailTab::Graph, None);
+        idle_state.apply_workspace_snapshot(snapshot_with_review(15, "rev_1", 1_000));
         let new_with_active_audit = pb::WorkspaceDelta {
             seq: 16,
             change: Some(pb::workspace_delta::Change::ReviewUpserted(
@@ -971,6 +1088,10 @@ mod tests {
                         title: "Queued Audit".to_string(),
                         status: pb::ReviewStatus::Open as i32,
                         current_revision: 1,
+                        created_at: Some(prost_types::Timestamp {
+                            seconds: 1_050,
+                            nanos: 0,
+                        }),
                         ..Default::default()
                     }),
                     audit_summary: Some(pb::ReviewAuditSummary {
@@ -987,6 +1108,153 @@ mod tests {
             Route::Detail {
                 review_id: "rev_4".to_string()
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn unrelated_inbox_audit_does_not_block_auto_switch_on_idle_graph() {
+        let mut ctx = test_ctx();
+        let mut state = detail_state_on("rev_1", 1, DetailTab::Graph, None);
+        state.apply_workspace_snapshot(pb::WorkspaceSnapshot {
+            seq: 10,
+            reviews: vec![pb::ReviewSummary {
+                review: Some(pb::Review {
+                    id: "rev_other".to_string(),
+                    project: "krakozhia".to_string(),
+                    title: "Other active".to_string(),
+                    status: pb::ReviewStatus::Open as i32,
+                    current_revision: 1,
+                    created_at: Some(prost_types::Timestamp {
+                        seconds: 1_000,
+                        nanos: 0,
+                    }),
+                    ..Default::default()
+                }),
+                audit_summary: Some(pb::ReviewAuditSummary {
+                    status: pb::AuditStatus::Reviewing as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        apply_workspace_delta_and_react(
+            upsert_delta(
+                11,
+                "rev_fresh",
+                "krakozhia",
+                "Fresh",
+                pb::ReviewStatus::Open,
+                1_010,
+            ),
+            &mut state,
+            &mut ctx,
+        );
+        assert_eq!(
+            state.route,
+            Route::Detail {
+                review_id: "rev_fresh".to_string()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn delta_without_snapshot_or_older_created_at_does_not_switch_or_toast() {
+        let mut ctx = test_ctx();
+
+        // Missing snapshot blocks auto-switch and toast.
+        let mut no_snap = detail_state_on("rev_1", 1, DetailTab::Graph, None);
+        apply_workspace_delta_and_react(
+            upsert_delta(
+                1,
+                "rev_unseen",
+                "krakozhia",
+                "Early",
+                pb::ReviewStatus::Open,
+                2_000,
+            ),
+            &mut no_snap,
+            &mut ctx,
+        );
+        assert_eq!(
+            no_snap.route,
+            Route::Detail {
+                review_id: "rev_1".to_string()
+            }
+        );
+        assert!(no_snap.toast.is_none());
+
+        // Reopened archived review or capped-snapshot update (created_at <= watermark) is ignored.
+        let mut snap_state = detail_state_on("rev_1", 1, DetailTab::Graph, None);
+        snap_state.apply_workspace_snapshot(snapshot_with_review(10, "rev_1", 1_000));
+        for (seq, id, created_secs) in [
+            (11, "rev_reopened", 900),
+            (12, "rev_capped_equal", 1_000),
+            (13, "rev_zero_ts", 0),
+        ] {
+            apply_workspace_delta_and_react(
+                upsert_delta(
+                    seq,
+                    id,
+                    "krakozhia",
+                    "Old",
+                    pb::ReviewStatus::Open,
+                    created_secs,
+                ),
+                &mut snap_state,
+                &mut ctx,
+            );
+        }
+        assert_eq!(
+            snap_state.route,
+            Route::Detail {
+                review_id: "rev_1".to_string()
+            }
+        );
+        assert!(snap_state.toast.is_none());
+    }
+
+    #[tokio::test]
+    async fn new_review_toasts_sanitize_untrusted_fields_individually() {
+        let mut ctx = test_ctx();
+
+        let mut graph_state = detail_state_on("rev_1", 1, DetailTab::Graph, None);
+        graph_state.apply_workspace_snapshot(snapshot_with_review(10, "rev_1", 1_000));
+        apply_workspace_delta_and_react(
+            upsert_delta(
+                11,
+                "rev_safe",
+                "proj\x1b]7501;state=error",
+                "Visible Title\x1b[31m",
+                pb::ReviewStatus::Open,
+                1_010,
+            ),
+            &mut graph_state,
+            &mut ctx,
+        );
+        assert_eq!(
+            graph_state.toast.as_ref().map(|t| t.message.as_str()),
+            Some("Switched to new review proj: Visible Title")
+        );
+
+        let mut findings_state = detail_state_on("rev_1", 1, DetailTab::Findings, None);
+        findings_state.apply_workspace_snapshot(snapshot_with_review(10, "rev_1", 1_000));
+        apply_workspace_delta_and_react(
+            upsert_delta(
+                11,
+                "rev_2\x1b[2J",
+                "proj\x1b]0;spoof",
+                "Title",
+                pb::ReviewStatus::Open,
+                1_010,
+            ),
+            &mut findings_state,
+            &mut ctx,
+        );
+        assert_eq!(
+            findings_state.toast.as_ref().map(|t| t.message.as_str()),
+            Some("New review pushed: proj (rev_2)")
         );
     }
 

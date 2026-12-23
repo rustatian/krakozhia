@@ -295,6 +295,7 @@ impl AppState {
                     }
                     detail_state.watchers = init.watchers;
                     let next_online = is_detail_agent_online(detail_state);
+                    let mut should_refresh = false;
                     if let Some(detail) = &mut detail_state.detail {
                         if init.agent_status != pb::AgentPresenceStatus::Unspecified {
                             detail.agent_online = next_online;
@@ -303,8 +304,28 @@ impl AppState {
                             detail.review.status = init.review_status;
                         }
                         if init.current_revision > 0 {
+                            let is_newer = detail.revision.revision < init.current_revision;
                             detail.review.current_revision = init.current_revision;
+                            if is_newer {
+                                if !detail_state.follow_latest
+                                    && detail_state.pending_revision_notice.as_ref().is_none_or(
+                                        |notice| init.current_revision > notice.revision,
+                                    )
+                                {
+                                    detail_state.pending_revision_notice = Some(RevisionNotice {
+                                        revision: init.current_revision,
+                                        message: format!(
+                                            "New revision r{} is ready.",
+                                            init.current_revision
+                                        ),
+                                    });
+                                }
+                                should_refresh = true;
+                            }
                         }
+                    }
+                    if should_refresh {
+                        return StreamEffect::RefreshDetail;
                     }
                 }
                 StreamEffect::None
@@ -390,25 +411,43 @@ impl AppState {
                     .map_or(detail_state.viewed_revision, |d| d.revision.revision);
                 if detail_state.follow_latest {
                     detail_state.pending_revision_notice = None;
-                    StreamEffect::RefreshDetail
-                } else if ev.revision > current_rev {
-                    if detail_state
+                } else if ev.revision > current_rev
+                    && detail_state
                         .pending_revision_notice
                         .as_ref()
                         .is_none_or(|notice| ev.revision > notice.revision)
-                    {
-                        detail_state.pending_revision_notice = Some(RevisionNotice {
-                            revision: ev.revision,
-                            message: format!("New revision r{} is ready.", ev.revision),
-                        });
-                    }
-                    StreamEffect::None
-                } else {
-                    StreamEffect::RefreshDetail
+                {
+                    detail_state.pending_revision_notice = Some(RevisionNotice {
+                        revision: ev.revision,
+                        message: format!("New revision r{} is ready.", ev.revision),
+                    });
                 }
+                StreamEffect::RefreshDetail
             }
             _ => StreamEffect::None,
         }
+    }
+
+    /// Returns true when the currently viewed review has a blocking audit.
+    pub fn has_active_audit_for_current_review(&self) -> bool {
+        if !matches!(self.route, Route::Detail { .. }) {
+            return false;
+        }
+        let Some(detail_state) = self.detail.as_ref() else {
+            return false;
+        };
+        if let Some(detail) = detail_state.detail.as_ref() {
+            return detail
+                .latest_audit
+                .as_ref()
+                .is_some_and(|audit| is_blocking_audit_status(audit.audit.status));
+        }
+        self.inbox
+            .reviews
+            .iter()
+            .find(|summary| summary.review.id == detail_state.review_id)
+            .and_then(|summary| summary.audit_summary.as_ref())
+            .is_some_and(|audit| is_blocking_audit_status(audit.status))
     }
 
     /// Returns true when either the viewed review or an inbox review has a blocking audit.
@@ -728,7 +767,7 @@ mod tests {
                 revision: 4,
                 ..Default::default()
             })));
-        assert_eq!(pinned_ready, StreamEffect::None);
+        assert_eq!(pinned_ready, StreamEffect::RefreshDetail);
         assert_eq!(app.detail.as_ref().map(|d| d.viewed_revision), Some(2));
         assert_eq!(
             app.detail
@@ -745,7 +784,7 @@ mod tests {
                 revision: 3,
                 ..Default::default()
             })));
-        assert_eq!(older_ready, StreamEffect::None);
+        assert_eq!(older_ready, StreamEffect::RefreshDetail);
         assert_eq!(
             app.detail
                 .as_ref()
@@ -1143,5 +1182,103 @@ mod tests {
         let d = app.detail.as_ref().expect("detail");
         assert_eq!(d.agent_status, pb::AgentPresenceStatus::Offline);
         assert!(d.detail.as_ref().is_some_and(|det| !det.agent_online));
+    }
+
+    #[test]
+    fn initial_state_refreshes_stale_revision_when_following_or_pinned() {
+        use crate::api::ReviewInitialState;
+
+        let mut following = AppState::new();
+        following.route = Route::Detail {
+            review_id: "rev_1".to_string(),
+        };
+        following.apply_review_detail(detail_with_audit(pb::ReviewStatus::Open, None, Vec::new()));
+        let effect = following.apply_review_stream_item(ReviewStreamItem::InitialState(
+            ReviewInitialState {
+                review_id: "rev_1".to_string(),
+                current_revision: 3,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(effect, StreamEffect::RefreshDetail);
+        assert_eq!(
+            following
+                .detail
+                .as_ref()
+                .and_then(|d| d.detail.as_ref())
+                .map(|d| d.review.current_revision),
+            Some(3)
+        );
+        assert!(
+            following
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.pending_revision_notice.is_none())
+        );
+
+        let mut pinned = AppState::new();
+        pinned.route = Route::Detail {
+            review_id: "rev_1".to_string(),
+        };
+        pinned.apply_review_detail(detail_with_audit(pb::ReviewStatus::Open, None, Vec::new()));
+        if let Some(detail_state) = pinned.detail.as_mut() {
+            detail_state.follow_latest = false;
+        }
+        let pinned_effect =
+            pinned.apply_review_stream_item(ReviewStreamItem::InitialState(ReviewInitialState {
+                review_id: "rev_1".to_string(),
+                current_revision: 4,
+                ..Default::default()
+            }));
+        assert_eq!(pinned_effect, StreamEffect::RefreshDetail);
+        assert_eq!(
+            pinned
+                .detail
+                .as_ref()
+                .and_then(|d| d.detail.as_ref())
+                .map(|d| d.review.current_revision),
+            Some(4)
+        );
+        assert_eq!(
+            pinned
+                .detail
+                .as_ref()
+                .and_then(|d| d.pending_revision_notice.as_ref())
+                .map(|n| n.revision),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn has_active_audit_for_current_review_ignores_unrelated_inbox_audits() {
+        let mut app = AppState::new();
+        app.inbox.reviews.push(ReviewSummary {
+            review: ReviewInfo {
+                id: "rev_other".to_string(),
+                status: pb::ReviewStatus::Open,
+                ..Default::default()
+            },
+            audit_summary: Some(ReviewAuditSummary {
+                status: pb::AuditStatus::Reviewing,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(!app.has_active_audit_for_current_review());
+        assert!(app.has_active_audit());
+
+        app.route = Route::Detail {
+            review_id: "rev_1".to_string(),
+        };
+        app.apply_review_detail(detail_with_audit(pb::ReviewStatus::Open, None, Vec::new()));
+        assert!(!app.has_active_audit_for_current_review());
+        assert!(app.has_active_audit());
+
+        app.apply_review_detail(detail_with_audit(
+            pb::ReviewStatus::Open,
+            Some(pb::AuditStatus::Queued),
+            Vec::new(),
+        ));
+        assert!(app.has_active_audit_for_current_review());
     }
 }
