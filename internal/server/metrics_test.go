@@ -14,12 +14,11 @@ func TestMetricsEndpoint(t *testing.T) {
 	t.Parallel()
 
 	srv := server.New(server.Config{
-		Token:   "tok",
 		Version: "test",
 	})
 	h := srv.Handler()
 
-	// Trigger /healthz (503 since store is nil) and unauthorized /mcp (401).
+	// Trigger /healthz (503 since store is nil) and /mcp without auth.
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", http.NoBody))
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{}`)))
 

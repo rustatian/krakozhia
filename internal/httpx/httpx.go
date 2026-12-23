@@ -9,8 +9,8 @@ import (
 	"strings"
 )
 
-// DefaultPublicURL is the default desktop deep-link scheme for review and tutorial links.
-const DefaultPublicURL = "krakozhia://"
+// DefaultPublicURL is the default localhost HTTP base URL for review and tutorial links.
+const DefaultPublicURL = "http://127.0.0.1:8080"
 
 // BadRequestError reports a client validation error.
 type BadRequestError struct {
@@ -26,7 +26,7 @@ type ServiceUnavailableError struct {
 
 func (e ServiceUnavailableError) Error() string { return e.Msg }
 
-// NormalizePublicURL trims whitespace and trailing slashes while preserving a scheme-only DefaultPublicURL base.
+// NormalizePublicURL trims whitespace and trailing slashes while preserving scheme-only krakozhia:// and DefaultPublicURL casing.
 func NormalizePublicURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -34,6 +34,9 @@ func NormalizePublicURL(raw string) string {
 	}
 	if strings.EqualFold(trimmed, DefaultPublicURL) {
 		return DefaultPublicURL
+	}
+	if strings.EqualFold(trimmed, "krakozhia://") {
+		return "krakozhia://"
 	}
 	return strings.TrimRight(trimmed, "/")
 }

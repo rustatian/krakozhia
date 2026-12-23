@@ -3,30 +3,15 @@ package cli_test
 import (
 	"context"
 	"net"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
-	"google.golang.org/grpc/status"
 )
 
-func hasBearerToken(ctx context.Context, wantToken string) bool {
-	if wantToken == "" {
-		return true
-	}
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return false
-	}
-	return slices.Contains(md.Get("authorization"), "Bearer "+wantToken)
-}
-
-func startCLITestGRPC(t *testing.T, token string, register func(*grpc.Server), extraOpts ...grpc.ServerOption) string {
+func startCLITestGRPC(t *testing.T, register func(*grpc.Server), extraOpts ...grpc.ServerOption) string {
 	t.Helper()
 	t.Setenv("KRAKOZHIA_GRPC_URL", "")
 
@@ -36,23 +21,7 @@ func startCLITestGRPC(t *testing.T, token string, register func(*grpc.Server), e
 		t.Fatalf("listen tcp: %v", err)
 	}
 
-	opts := []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-			if !hasBearerToken(ctx, token) {
-				return nil, status.Error(codes.Unauthenticated, "unauthorized")
-			}
-			return handler(ctx, req)
-		}),
-		grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-			if !hasBearerToken(ss.Context(), token) {
-				return status.Error(codes.Unauthenticated, "unauthorized")
-			}
-			return handler(srv, ss)
-		}),
-	}
-	opts = append(opts, extraOpts...)
-
-	srv := grpc.NewServer(opts...)
+	srv := grpc.NewServer(extraOpts...)
 	if register != nil {
 		register(srv)
 	}

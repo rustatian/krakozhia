@@ -299,8 +299,8 @@ func TestReviewServiceValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			env := newGRPCTestEnv(t, server.Config{}, testGRPCToken)
-			err := tc.call(authedCtx(t.Context(), testGRPCToken), env.reviews)
+			env := newGRPCTestEnv(t, server.Config{})
+			err := tc.call(t.Context(), env.reviews)
 			if gotCode := status.Code(err); gotCode != tc.wantCode {
 				t.Fatalf("code = %s (%v), want %s", gotCode, err, tc.wantCode)
 			}
@@ -315,8 +315,8 @@ func TestReviewServiceIntegration(t *testing.T) {
 		Store:         st,
 		AuditWorkflow: wf,
 		PublicURL:     "https://kb.example.com",
-	}, testGRPCToken)
-	ctx := authedCtx(t.Context(), testGRPCToken)
+	})
+	ctx := t.Context()
 
 	const designDocMD = "# Design\n\nDetails.\n"
 
@@ -920,16 +920,13 @@ func TestReviewServiceIntegration(t *testing.T) {
 	}
 }
 
-func TestReviewSkillsGRPCAuthAndRoundTrip(t *testing.T) {
+func TestReviewSkillsGRPCRoundTrip(t *testing.T) {
 	t.Parallel()
 
-	t.Run("auth_and_store_unavailable", func(t *testing.T) {
+	t.Run("store_unavailable", func(t *testing.T) {
 		t.Parallel()
-		env := newGRPCTestEnv(t, server.Config{}, testGRPCToken)
-		if _, err := env.reviews.ListReviewSkills(t.Context(), &pb.ListReviewSkillsRequest{}); status.Code(err) != codes.Unauthenticated {
-			t.Fatalf("unauthenticated ListReviewSkills code = %s (%v), want Unauthenticated", status.Code(err), err)
-		}
-		ctx := authedCtx(t.Context(), testGRPCToken)
+		env := newGRPCTestEnv(t, server.Config{})
+		ctx := t.Context()
 		if _, err := env.reviews.ListReviewSkills(ctx, &pb.ListReviewSkillsRequest{}); status.Code(err) != codes.Unavailable {
 			t.Fatalf("storeless ListReviewSkills code = %s (%v), want Unavailable", status.Code(err), err)
 		}
@@ -947,8 +944,8 @@ func TestReviewSkillsGRPCAuthAndRoundTrip(t *testing.T) {
 	t.Run("round_trip_and_audit_context_scoping", func(t *testing.T) {
 		t.Parallel()
 		st := openGRPCTestStore(t)
-		env := newGRPCTestEnv(t, server.Config{Store: st}, testGRPCToken)
-		ctx := authedCtx(t.Context(), testGRPCToken)
+		env := newGRPCTestEnv(t, server.Config{Store: st})
+		ctx := t.Context()
 
 		if _, err := env.reviews.GetReviewSkill(ctx, &pb.GetReviewSkillRequest{Name: "missing-skill"}); status.Code(err) != codes.NotFound {
 			t.Fatalf("missing GetReviewSkill code = %s (%v), want NotFound", status.Code(err), err)

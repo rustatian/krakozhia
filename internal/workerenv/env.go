@@ -66,7 +66,6 @@ var baseAllowedEnvKeys = map[string]struct{}{
 	"KRAKOZHIA_CONFIG":            {},
 	"KRAKOZHIA_GRPC_URL":          {},
 	"KRAKOZHIA_URL":               {},
-	"KRAKOZHIA_API_TOKEN":         {},
 	"KRAKOZHIA_STATE_DIR":         {},
 	"AGY_CLI_DISABLE_AUTO_UPDATE": {},
 	"AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX": {},

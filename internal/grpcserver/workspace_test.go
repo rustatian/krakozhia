@@ -73,35 +73,25 @@ func recvWorkspaceDeltaUntil(
 }
 
 func TestWatchWorkspaceValidation(t *testing.T) {
-	env := newGRPCTestEnv(t, server.Config{}, testGRPCToken)
+	env := newGRPCTestEnv(t, server.Config{})
 
 	cases := []struct {
 		name     string
-		authed   bool
 		req      *pb.WatchWorkspaceRequest
 		wantCode codes.Code
 	}{
 		{
-			name:     "unauthenticated returns Unauthenticated",
-			authed:   false,
-			req:      &pb.WatchWorkspaceRequest{},
-			wantCode: codes.Unauthenticated,
-		},
-		{
 			name:     "negative reviews_limit returns InvalidArgument",
-			authed:   true,
 			req:      &pb.WatchWorkspaceRequest{ReviewsLimit: -1},
 			wantCode: codes.InvalidArgument,
 		},
 		{
 			name:     "negative activity_limit returns InvalidArgument",
-			authed:   true,
 			req:      &pb.WatchWorkspaceRequest{ActivityLimit: -1},
 			wantCode: codes.InvalidArgument,
 		},
 		{
 			name:     "nil store returns Unavailable",
-			authed:   true,
 			req:      &pb.WatchWorkspaceRequest{},
 			wantCode: codes.Unavailable,
 		},
@@ -109,11 +99,7 @@ func TestWatchWorkspaceValidation(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			if tc.authed {
-				ctx = authedCtx(ctx, testGRPCToken)
-			}
-			stream, err := env.workspace.WatchWorkspace(ctx, tc.req)
+			stream, err := env.workspace.WatchWorkspace(t.Context(), tc.req)
 			if err != nil {
 				if got := status.Code(err); got != tc.wantCode {
 					t.Fatalf("WatchWorkspace open code = %s, want %s (%v)", got, tc.wantCode, err)
@@ -288,8 +274,8 @@ func TestWorkspaceStream(t *testing.T) {
 	env := newGRPCTestEnv(t, server.Config{
 		Store:     st,
 		PublicURL: "https://kb.lab.rustatian.me",
-	}, testGRPCToken)
-	ctx := authedCtx(t.Context(), testGRPCToken)
+	})
+	ctx := t.Context()
 
 	healthResp, err := env.health.Check(t.Context(), &healthpb.HealthCheckRequest{
 		Service: pb.WorkspaceService_ServiceDesc.ServiceName,

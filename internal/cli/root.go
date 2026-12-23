@@ -2,10 +2,14 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -51,12 +55,11 @@ Agent Quick Start:
 - Prefer the krakozhia MCP tools when connected; use this CLI when pushing git snapshots, managing review skills, running workers, or watching live gRPC event streams.
 
 Client Configuration:
-- Config file: ~/.config/krakozhia/config.json (override with KRAKOZHIA_CONFIG).
-  JSON keys: url, grpc_url (optional, defaults to url), token, source_agent.
+- Config file (optional): ~/.config/krakozhia/config.json (override with KRAKOZHIA_CONFIG).
+  JSON keys: url (default http://127.0.0.1:8080), grpc_url (default grpc://127.0.0.1:9090), source_agent.
 - Environment variables:
   KRAKOZHIA_CONFIG     Path to client config JSON file
-  KRAKOZHIA_GRPC_URL   Optional gRPC target URL override (defaults to grpc_url or url)
-  KRAKOZHIA_API_TOKEN  Bearer token fallback when token is omitted or config file does not exist
+  KRAKOZHIA_GRPC_URL   Optional gRPC target URL override (defaults to grpc_url or grpc://127.0.0.1:9090)
   KRAKOZHIA_STATE_DIR  Local state directory (default $XDG_STATE_HOME/krakozhia or ~/.local/state/krakozhia)`,
 		Example: `  # Print the complete CLI reference for an agent session
   krakozhia help --all
@@ -81,6 +84,7 @@ Client Configuration:
 		review.NewCmd(env),
 		review.NewSkillsCmd(env),
 		newServeCmd(env),
+		newHealthcheckCmd(),
 	)
 
 	root.SetHelpCommand(newHelpCmd(root))
@@ -167,33 +171,72 @@ func orderedAvailableChildren(parent *cobra.Command) []*cobra.Command {
 	return out
 }
 
+func newHealthcheckCmd() *cobra.Command {
+	var targetURL string
+	cmd := &cobra.Command{
+		Use:     "healthcheck",
+		GroupID: clibase.GroupOps,
+		Short:   "Check the HTTP health endpoint of the krakozhia server",
+		Long:    "Send a GET request to --url (default http://127.0.0.1:8080/healthz) and exit 0 only on HTTP 200.",
+		Args:    clibase.NoArgsUsage,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			raw := strings.TrimSpace(targetURL)
+			u, err := url.Parse(raw)
+			if err != nil {
+				return fmt.Errorf("invalid --url %q: %w", raw, err)
+			}
+			scheme := strings.ToLower(u.Scheme)
+			if (scheme != "http" && scheme != "https") || u.Hostname() == "" {
+				return fmt.Errorf("invalid --url %q: http or https URL with host is required", raw)
+			}
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, http.NoBody)
+			if err != nil {
+				return fmt.Errorf("build healthcheck request: %w", err)
+			}
+			client := &http.Client{Timeout: 3 * time.Second}
+			resp, err := client.Do(req)
+			if err != nil {
+				return fmt.Errorf("healthcheck %s: %w", raw, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			if resp.StatusCode != http.StatusOK {
+				return fmt.Errorf("healthcheck %s returned status %d", raw, resp.StatusCode)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&targetURL, "url", clibase.DefaultURL+"/healthz", "Health endpoint URL to probe")
+	return cmd
+}
+
 func newServeCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "serve",
 		GroupID: clibase.GroupOps,
 		Short:   "Start the krakozhia gRPC server, MCP server, and optional Temporal workflow worker",
-		Long: `Start the krakozhia gRPC server (:9090), optional internal plaintext gRPC server (:9091), HTTP MCP/health/metrics server (:8080), and optional Temporal review workflow worker.
+		Long: `Start the plaintext krakozhia gRPC server (127.0.0.1:9090), HTTP MCP/review-link/health/metrics server (127.0.0.1:8080), and optional Temporal review workflow worker.
 Configure the server with environment variables:
 
 Required environment variables:
   KRAKOZHIA_DB_DSN                      PostgreSQL connection string
-  KRAKOZHIA_API_TOKEN                   Bearer token for /mcp and krakozhia.v1.* gRPC services
 
 Optional server environment variables:
-  KRAKOZHIA_LISTEN                      HTTP listen address (default ":8080")
-  KRAKOZHIA_GRPC_LISTEN                 gRPC listen address (default ":9090")
-  KRAKOZHIA_GRPC_INTERNAL_LISTEN        Optional plaintext ClusterIP-only gRPC listen address (for example ":9091", Bearer auth)
-  KRAKOZHIA_GRPC_TLS_CERT               Optional PEM TLS certificate file for :9090 gRPC (hot-reloaded on renewal)
-  KRAKOZHIA_GRPC_TLS_KEY                Optional PEM TLS private key file for :9090 gRPC (hot-reloaded on renewal)
-  KRAKOZHIA_PUBLIC_URL                  Canonical base URL for review links (default "krakozhia://"; also accepts http or https URLs)
+  KRAKOZHIA_LISTEN                      HTTP listen address (default "127.0.0.1:8080")
+  KRAKOZHIA_GRPC_LISTEN                 Plaintext gRPC listen address (default "127.0.0.1:9090")
+  KRAKOZHIA_PUBLIC_URL                  Canonical base URL for review links (default "http://127.0.0.1:8080"; also accepts https or krakozhia:// URLs)
 
 Optional Temporal review audit environment variables:
-  KRAKOZHIA_TEMPORAL_ADDRESS            Temporal frontend host:port (for example "temporal-frontend.temporal.svc.cluster.local:7233")
+  KRAKOZHIA_TEMPORAL_ADDRESS            Temporal frontend host:port (for example "temporal:7233")
   KRAKOZHIA_TEMPORAL_NAMESPACE          Temporal namespace (default "default")
   KRAKOZHIA_TEMPORAL_TASK_QUEUE         Temporal workflow task queue (default "krakozhia-review-workflow")
   KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER    Run the review workflow Temporal worker in-process ("true" or "false", default "false"; requires KRAKOZHIA_TEMPORAL_ADDRESS)
   KRAKOZHIA_TEMPORAL_UI_URL             Optional Temporal Web UI base URL for deep links`,
-		Example: `  KRAKOZHIA_DB_DSN="postgres://..." KRAKOZHIA_API_TOKEN="secret" krakozhia serve`,
+		Example: `  KRAKOZHIA_DB_DSN="postgres://..." krakozhia serve`,
 		Args:    clibase.NoArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if env.ServeFn == nil {

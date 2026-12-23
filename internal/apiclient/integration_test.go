@@ -101,16 +101,13 @@ func openIntegrationTestStore(t *testing.T) *store.Store {
 func TestAPIClientPostgresRoundTrip(t *testing.T) {
 	st := openIntegrationTestStore(t)
 
-	const token = "it-secret-token"
 	srv := server.New(server.Config{
 		Store:     st,
-		Token:     token,
 		Version:   "test",
 		PublicURL: "https://kb.test",
 	})
 	grpcSrv := grpcserver.New(grpcserver.Config{
 		Server: srv,
-		Token:  token,
 	})
 
 	var lc net.ListenConfig
@@ -137,7 +134,7 @@ func TestAPIClientPostgresRoundTrip(t *testing.T) {
 	})
 
 	readyH := newWatchReadyStatsHandler()
-	client, err := apiclient.New("grpc://"+lis.Addr().String(), token, apiclient.WithBaseURL("https://kb.test"), apiclient.WithDialOptions(grpc.WithStatsHandler(readyH)))
+	client, err := apiclient.New("grpc://"+lis.Addr().String(), apiclient.WithBaseURL("https://kb.test"), apiclient.WithDialOptions(grpc.WithStatsHandler(readyH)))
 	if err != nil {
 		t.Fatalf("apiclient.New: %v", err)
 	}

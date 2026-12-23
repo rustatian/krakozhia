@@ -144,7 +144,7 @@ func startFakeReviewWorkerClient(t *testing.T, srv *fakeReviewWorkerServer) *api
 	go func() {
 		_ = grpcSrv.Serve(lis)
 	}()
-	client, err := apiclient.New("grpc://"+lis.Addr().String(), "tok")
+	client, err := apiclient.New("grpc://" + lis.Addr().String())
 	if err != nil {
 		grpcSrv.Stop()
 		_ = lis.Close()
@@ -2800,12 +2800,12 @@ func TestRunReviewerCLIScrubsEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runReviewerCLI: %v", err)
 	}
-	for _, want := range []string{"KRAKOZHIA_API_TOKEN=krk_keep_token", "HOME=", "PATH="} {
+	for _, want := range []string{"HOME=", "PATH="} {
 		if !strings.Contains(res.FinalText, want) {
 			t.Errorf("reviewer env missing %q\noutput:\n%s", want, res.FinalText)
 		}
 	}
-	for _, bad := range []string{"KRAKOZHIA_WORKER_GITHUB_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY"} {
+	for _, bad := range []string{"KRAKOZHIA_API_TOKEN=krk_keep_token", "KRAKOZHIA_WORKER_GITHUB_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY"} {
 		if strings.Contains(res.FinalText, bad) {
 			t.Errorf("reviewer env leaked %q\noutput:\n%s", bad, res.FinalText)
 		}

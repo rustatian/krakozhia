@@ -13,14 +13,17 @@ import (
 	"github.com/rustatian/krakozhia/internal/apiclient"
 )
 
-// DefaultURL is the default server URL when omitted from client config.
-const DefaultURL = "https://kb.lab.rustatian.me"
+const (
+	// DefaultURL is the default HTTP server URL when omitted from client config.
+	DefaultURL = "http://127.0.0.1:8080"
+	// DefaultGRPCURL is the default gRPC target URL when omitted from client config.
+	DefaultGRPCURL = "grpc://127.0.0.1:9090"
+)
 
 // Config configures the krakozhia CLI gRPC client.
 type Config struct {
 	URL         string `json:"url"`
 	GRPCURL     string `json:"grpc_url"`
-	Token       string `json:"token"`
 	SourceAgent string `json:"source_agent"`
 }
 
@@ -50,10 +53,8 @@ func LoadConfig() (Config, error) {
 
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) && strings.TrimSpace(os.Getenv("KRAKOZHIA_API_TOKEN")) != "" {
-			cfg.URL = strings.TrimSpace(cfg.URL)
-			cfg.GRPCURL = strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_URL"))
-			cfg.Token = strings.TrimSpace(os.Getenv("KRAKOZHIA_API_TOKEN"))
+		if errors.Is(err, os.ErrNotExist) {
+			cfg.GRPCURL = cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_URL")), DefaultGRPCURL)
 			return cfg, validateConfig(cfg)
 		}
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
@@ -64,7 +65,9 @@ func LoadConfig() (Config, error) {
 	}
 	cfg.URL = strings.TrimSpace(cfg.URL)
 	cfg.GRPCURL = cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_URL")), strings.TrimSpace(cfg.GRPCURL))
-	cfg.Token = cmp.Or(strings.TrimSpace(cfg.Token), strings.TrimSpace(os.Getenv("KRAKOZHIA_API_TOKEN")))
+	if cfg.GRPCURL == "" && strings.TrimRight(cfg.URL, "/") == DefaultURL {
+		cfg.GRPCURL = DefaultGRPCURL
+	}
 	if err := validateConfig(cfg); err != nil {
 		return Config{}, err
 	}
@@ -88,9 +91,6 @@ func validateConfig(cfg Config) error {
 				return fmt.Errorf("config url: %w", err)
 			}
 		}
-	}
-	if cfg.Token == "" {
-		return errors.New("config token or KRAKOZHIA_API_TOKEN is required")
 	}
 	return nil
 }

@@ -4,7 +4,7 @@ package server
 import (
 	"cmp"
 	"context"
-	"crypto/subtle"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -21,7 +21,6 @@ import (
 type Config struct {
 	Store         *store.Store
 	AuditWorkflow reviewsvc.AuditWorkflowClient
-	Token         string
 	Version       string
 	PublicURL     string
 	EventBus      *eventbus.Bus
@@ -32,7 +31,6 @@ type Server struct {
 	store     *store.Store
 	reviews   *reviewsvc.Service
 	bus       *eventbus.Bus
-	token     string
 	version   string
 	publicURL string
 	mcpServer *mcp.Server
@@ -55,7 +53,6 @@ func New(cfg Config) *Server {
 			EventBus:  bus,
 		}),
 		bus:       bus,
-		token:     cfg.Token,
 		version:   cmp.Or(cfg.Version, "dev"),
 		publicURL: publicURL,
 		metrics:   newMetricsRegistry(),
@@ -101,27 +98,26 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /healthz", s.wrapRoute("GET /healthz", http.HandlerFunc(s.handleHealthz)))
 	mux.Handle("GET /metrics", s.wrapRoute("GET /metrics", http.HandlerFunc(s.handleMetrics)))
+	mux.Handle("GET /reviews/{id}", s.wrapRoute("GET /reviews/{id}", http.HandlerFunc(s.handleReviewLink)))
 
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return s.mcpServer
 	}, &mcp.StreamableHTTPOptions{
 		Stateless: true,
 	})
-	mux.Handle("/mcp", s.wrapRoute("/mcp", s.requireAuth(mcpHandler)))
+	mux.Handle("/mcp", s.wrapRoute("/mcp", mcpHandler))
 
 	return gzipMiddleware(mux)
 }
 
-func (s *Server) requireAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok || s.token == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) != 1 {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="krakozhia"`)
-			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+func (s *Server) handleReviewLink(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		http.Error(w, "review id is required", http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = fmt.Fprintf(w, "Open this review in Rex: krakozhia-tui %s\n", id)
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {

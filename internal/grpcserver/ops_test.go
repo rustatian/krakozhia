@@ -19,9 +19,9 @@ func TestGetMetaAndPrompts(t *testing.T) {
 		env := newGRPCTestEnv(t, server.Config{
 			Version:   "0.9.1",
 			PublicURL: "https://kb.example.com/",
-		}, testGRPCToken)
+		})
 
-		resp, err := env.ops.GetMeta(authedCtx(t.Context(), testGRPCToken), &pb.GetMetaRequest{})
+		resp, err := env.ops.GetMeta(t.Context(), &pb.GetMetaRequest{})
 		if err != nil {
 			t.Fatalf("GetMeta: %v", err)
 		}
@@ -45,8 +45,8 @@ func TestGetMetaAndPrompts(t *testing.T) {
 	t.Run("prompts include categorized templates and builtin skill", func(t *testing.T) {
 		t.Parallel()
 
-		env := newGRPCTestEnv(t, server.Config{}, testGRPCToken)
-		resp, err := env.ops.GetPrompts(authedCtx(t.Context(), testGRPCToken), &pb.GetPromptsRequest{})
+		env := newGRPCTestEnv(t, server.Config{})
+		resp, err := env.ops.GetPrompts(t.Context(), &pb.GetPromptsRequest{})
 		if err != nil {
 			t.Fatalf("GetPrompts: %v", err)
 		}
@@ -79,8 +79,8 @@ func TestGetMetaAndPrompts(t *testing.T) {
 
 func TestOpsGetPromptsWithReviewSkillsIntegration(t *testing.T) {
 	st := openGRPCTestStore(t)
-	env := newGRPCTestEnv(t, server.Config{Store: st}, testGRPCToken)
-	ctx := authedCtx(t.Context(), testGRPCToken)
+	env := newGRPCTestEnv(t, server.Config{Store: st})
+	ctx := t.Context()
 
 	skillFile := func(name, desc string) []store.ReviewSkillFileInput {
 		return []store.ReviewSkillFileInput{
@@ -144,8 +144,8 @@ func TestOpsGetMetaIntegration(t *testing.T) {
 	env := newGRPCTestEnv(t, server.Config{
 		Store:   st,
 		Version: "0.9.2",
-	}, testGRPCToken)
-	ctx := authedCtx(t.Context(), testGRPCToken)
+	})
+	ctx := t.Context()
 
 	metaResp, err := env.ops.GetMeta(ctx, &pb.GetMetaRequest{})
 	if err != nil {

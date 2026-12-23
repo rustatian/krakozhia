@@ -896,7 +896,7 @@ func TestClientSetTimeout(t *testing.T) {
 	lis := startFakeGRPCServer(t, func(gs *grpc.Server) {
 		pb.RegisterReviewServiceServer(gs, srv)
 	})
-	c, err := New("passthrough:///bufnet", "tok", WithDialOptions(newBufconnDialer(lis)))
+	c, err := New("passthrough:///bufnet", WithDialOptions(newBufconnDialer(lis)))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -922,7 +922,7 @@ func TestAuditRPCsAndValidation(t *testing.T) {
 	lis := startFakeGRPCServer(t, func(gs *grpc.Server) {
 		pb.RegisterReviewServiceServer(gs, srv)
 	})
-	c, err := New("passthrough:///bufnet", "tok", WithBaseURL("https://kb.example"), WithDialOptions(newBufconnDialer(lis)))
+	c, err := New("passthrough:///bufnet", WithBaseURL("https://kb.example"), WithDialOptions(newBufconnDialer(lis)))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

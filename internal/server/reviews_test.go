@@ -78,7 +78,6 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:     s,
-		Token:     "secret-token-123",
 		PublicURL: "https://kb.example.com",
 		Version:   "test",
 	})
@@ -118,9 +117,6 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0"}, nil)
 	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: ts.URL + "/mcp",
-		HTTPClient: &http.Client{
-			Transport: bearerTransport{token: "secret-token-123"},
-		},
 	}, nil)
 	if err != nil {
 		t.Fatalf("connect MCP: %v", err)
@@ -290,7 +286,6 @@ func TestReviewURLDefaultDeepLink(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:   s,
-		Token:   "secret-token-123",
 		Version: "test",
 	})
 	ctx := t.Context()
@@ -303,7 +298,7 @@ func TestReviewURLDefaultDeepLink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create review: %v", err)
 	}
-	wantURL := "krakozhia://reviews/" + created.ReviewID
+	wantURL := "http://127.0.0.1:8080/reviews/" + created.ReviewID
 	if created.URL != wantURL {
 		t.Fatalf("service URL = %q, want %q", created.URL, wantURL)
 	}
@@ -314,9 +309,6 @@ func TestReviewURLDefaultDeepLink(t *testing.T) {
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "deeplink-client", Version: "1.0"}, nil)
 	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: ts.URL + "/mcp",
-		HTTPClient: &http.Client{
-			Transport: bearerTransport{token: "secret-token-123"},
-		},
 	}, nil)
 	if err != nil {
 		t.Fatalf("connect MCP: %v", err)
@@ -341,13 +333,13 @@ func TestReviewURLDefaultDeepLink(t *testing.T) {
 
 	explicitSrv := server.New(server.Config{
 		Store:     s,
-		Token:     "secret-token-123",
 		PublicURL: "krakozhia://",
 		Version:   "test",
 	})
 	t.Cleanup(explicitSrv.Close)
-	if got := explicitSrv.Reviews().ReviewURL(created.ReviewID); got != wantURL {
-		t.Fatalf("explicit krakozhia:// ReviewURL = %q, want %q", got, wantURL)
+	wantExplicitURL := "krakozhia://reviews/" + created.ReviewID
+	if got := explicitSrv.Reviews().ReviewURL(created.ReviewID); got != wantExplicitURL {
+		t.Fatalf("explicit krakozhia:// ReviewURL = %q, want %q", got, wantExplicitURL)
 	}
 }
 
@@ -355,7 +347,6 @@ func TestServerReviewsLiveWatch(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:     s,
-		Token:     "secret-token-123",
 		PublicURL: "https://kb.example.com",
 		Version:   "test",
 	})
@@ -494,8 +485,7 @@ func TestServerReviewsLiveWatch(t *testing.T) {
 	// Agent replies via MCP with an inline code reference -> viewer sees live comment.replied and clears replying_comment_id.
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "watch-agent", Version: "1.0"}, nil)
 	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint:   ts.URL + "/mcp",
-		HTTPClient: &http.Client{Transport: bearerTransport{token: "secret-token-123"}},
+		Endpoint: ts.URL + "/mcp",
 	}, nil)
 	if err != nil {
 		t.Fatalf("connect MCP: %v", err)
@@ -747,7 +737,6 @@ func TestServerReviewViewedPersistenceAndStepSummary(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:     s,
-		Token:     "secret-token-123",
 		PublicURL: "https://kb.example.com",
 		Version:   "test",
 	})
@@ -758,9 +747,6 @@ func TestServerReviewViewedPersistenceAndStepSummary(t *testing.T) {
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0"}, nil)
 	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: ts.URL + "/mcp",
-		HTTPClient: &http.Client{
-			Transport: bearerTransport{token: "secret-token-123"},
-		},
 	}, nil)
 	if err != nil {
 		t.Fatalf("connect MCP: %v", err)
@@ -926,7 +912,6 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:     s,
-		Token:     "secret-token-123",
 		PublicURL: "https://kb.example.com",
 		Version:   "test",
 	})
@@ -1102,7 +1087,6 @@ func TestServerReviewApproveRequiresCurrentReadyRevision(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:     s,
-		Token:     "secret-token-123",
 		PublicURL: "https://kb.example.com",
 		Version:   "test",
 	})

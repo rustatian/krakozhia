@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
 
 	"github.com/rustatian/krakozhia/internal/cli"
 	"github.com/rustatian/krakozhia/internal/eventbus"
@@ -57,27 +56,17 @@ func run(args []string) error {
 
 func runServe() error {
 	dsn := os.Getenv("KRAKOZHIA_DB_DSN")
-	token := os.Getenv("KRAKOZHIA_API_TOKEN")
-	if dsn == "" || token == "" {
-		return errors.New("KRAKOZHIA_DB_DSN and KRAKOZHIA_API_TOKEN are required")
+	if dsn == "" {
+		return errors.New("KRAKOZHIA_DB_DSN is required")
 	}
 
-	listen := cmp.Or(os.Getenv("KRAKOZHIA_LISTEN"), ":8080")
-	grpcListen := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_LISTEN")), ":9090")
-	grpcInternalListen := strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_INTERNAL_LISTEN"))
+	listen := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_LISTEN")), "127.0.0.1:8080")
+	grpcListen := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_LISTEN")), "127.0.0.1:9090")
 	workflowWorkerEnabled, err := parseOptionalBoolEnv("KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER", os.Getenv("KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER"))
 	if err != nil {
 		return err
 	}
-	if err := validateServeOptions(grpcListen, grpcInternalListen, os.Getenv("KRAKOZHIA_TEMPORAL_ADDRESS"), workflowWorkerEnabled); err != nil {
-		return err
-	}
-	grpcTLSCreds, err := loadGRPCTLSCredentials(
-		os.Getenv("KRAKOZHIA_GRPC_TLS_CERT"),
-		os.Getenv("KRAKOZHIA_GRPC_TLS_KEY"),
-		slog.Default(),
-	)
-	if err != nil {
+	if err := validateServeOptions(os.Getenv("KRAKOZHIA_TEMPORAL_ADDRESS"), workflowWorkerEnabled); err != nil {
 		return err
 	}
 	publicURL, err := normalizePublicURL(os.Getenv("KRAKOZHIA_PUBLIC_URL"))
@@ -112,7 +101,6 @@ func runServe() error {
 
 	srvCfg := server.Config{
 		Store:     st,
-		Token:     token,
 		Version:   "0.1.0",
 		PublicURL: publicURL,
 		EventBus:  bus,
@@ -121,7 +109,7 @@ func runServe() error {
 	srv := server.New(srvCfg)
 	defer srv.Close()
 
-	grpcPair, err := newGRPCListenerPair(ctx, srv, token, grpcListen, grpcInternalListen, grpcTLSCreds)
+	grpcLis, grpcSrv, err := newGRPCListener(ctx, srv, grpcListen)
 	if err != nil {
 		return err
 	}
@@ -146,14 +134,14 @@ func runServe() error {
 	}
 	httpSrv.RegisterOnShutdown(srv.CloseStreams)
 
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 2)
 	wg.Go(func() {
 		_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve http listening on %s\n", listen)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- fmt.Errorf("http serve: %w", err)
 		}
 	})
-	grpcPair.serve(&wg, errCh, os.Stderr)
+	serveGRPC(&wg, errCh, os.Stderr, grpcSrv, grpcLis, grpcListen)
 
 	shutdownAll := func() error {
 		stop()
@@ -166,7 +154,7 @@ func runServe() error {
 			httpErr = httpSrv.Shutdown(shutCtx)
 		})
 		shutWG.Go(func() {
-			grpcPair.shutdown(shutCtx)
+			grpcSrv.Shutdown(shutCtx)
 		})
 		shutWG.Wait()
 		wg.Wait()
@@ -183,86 +171,21 @@ func runServe() error {
 	}
 }
 
-type grpcListenerPair struct {
-	externalSrv    *grpcserver.Server
-	externalLis    net.Listener
-	externalListen string
-	externalTLS    bool
-	internalSrv    *grpcserver.Server
-	internalLis    net.Listener
-	internalListen string
-}
-
-func newGRPCListenerPair(
-	ctx context.Context,
-	srv *server.Server,
-	token string,
-	grpcListen string,
-	grpcInternalListen string,
-	tlsCreds credentials.TransportCredentials,
-) (*grpcListenerPair, error) {
-	extLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcListen)
+func newGRPCListener(ctx context.Context, srv *server.Server, grpcListen string) (net.Listener, *grpcserver.Server, error) {
+	lis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcListen)
 	if err != nil {
-		return nil, fmt.Errorf("listen grpc %s: %w", grpcListen, err)
+		return nil, nil, fmt.Errorf("listen grpc %s: %w", grpcListen, err)
 	}
-	pair := &grpcListenerPair{
-		externalSrv: grpcserver.New(grpcserver.Config{
-			Server:         srv,
-			Token:          token,
-			TLSCredentials: tlsCreds,
-		}),
-		externalLis:    extLis,
-		externalListen: grpcListen,
-		externalTLS:    tlsCreds != nil,
-	}
-	if grpcInternalListen != "" {
-		intLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcInternalListen)
-		if err != nil {
-			_ = extLis.Close()
-			return nil, fmt.Errorf("listen internal grpc %s: %w", grpcInternalListen, err)
-		}
-		pair.internalLis = intLis
-		pair.internalListen = grpcInternalListen
-		pair.internalSrv = grpcserver.New(grpcserver.Config{
-			Server: srv,
-			Token:  token,
-		})
-	}
-	return pair, nil
+	return lis, grpcserver.New(grpcserver.Config{Server: srv}), nil
 }
 
-func (p *grpcListenerPair) serve(wg *sync.WaitGroup, errCh chan<- error, logOut io.Writer) {
+func serveGRPC(wg *sync.WaitGroup, errCh chan<- error, logOut io.Writer, grpcSrv *grpcserver.Server, lis net.Listener, addr string) {
 	wg.Go(func() {
-		if p.externalTLS {
-			_, _ = fmt.Fprintf(logOut, "krakozhia serve grpc (tls) listening on %s\n", p.externalListen)
-		} else {
-			_, _ = fmt.Fprintf(logOut, "krakozhia serve grpc listening on %s\n", p.externalListen)
-		}
-		if err := p.externalSrv.Serve(p.externalLis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+		_, _ = fmt.Fprintf(logOut, "krakozhia serve grpc listening on %s\n", addr)
+		if err := grpcSrv.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			errCh <- fmt.Errorf("grpc serve: %w", err)
 		}
 	})
-	if p.internalSrv != nil {
-		wg.Go(func() {
-			_, _ = fmt.Fprintf(logOut, "krakozhia serve internal grpc (plaintext) listening on %s\n", p.internalListen)
-			if err := p.internalSrv.Serve(p.internalLis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-				errCh <- fmt.Errorf("internal grpc serve: %w", err)
-			}
-		})
-	}
-}
-
-func (p *grpcListenerPair) shutdown(ctx context.Context) {
-	var shutWG sync.WaitGroup
-	shutWG.Go(func() {
-		p.externalSrv.Shutdown(ctx)
-	})
-	if p.internalSrv != nil {
-		shutWG.Go(func() {
-			p.internalSrv.Shutdown(ctx)
-		})
-	}
-	shutWG.Wait()
 }
 
 type serverWorkflowCallbacks struct {
@@ -319,10 +242,7 @@ func parseOptionalBoolEnv(envName, raw string) (bool, error) {
 	return val, nil
 }
 
-func validateServeOptions(grpcListen, grpcInternalListen, temporalAddr string, workflowWorker bool) error {
-	if grpcInternalListen != "" && grpcInternalListen == grpcListen {
-		return errors.New("KRAKOZHIA_GRPC_INTERNAL_LISTEN must differ from KRAKOZHIA_GRPC_LISTEN")
-	}
+func validateServeOptions(temporalAddr string, workflowWorker bool) error {
 	if workflowWorker && strings.TrimSpace(temporalAddr) == "" {
 		return errors.New("KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER requires KRAKOZHIA_TEMPORAL_ADDRESS")
 	}
@@ -378,25 +298,13 @@ func buildReviewAuditClient() (*reviewwf.Client, error) {
 	})
 }
 
-func loadGRPCTLSCredentials(certFile, keyFile string, logger *slog.Logger) (credentials.TransportCredentials, error) {
-	cleanCert := strings.TrimSpace(certFile)
-	cleanKey := strings.TrimSpace(keyFile)
-	if cleanCert == "" && cleanKey == "" {
-		return nil, nil
-	}
-	if cleanCert == "" || cleanKey == "" {
-		return nil, errors.New("KRAKOZHIA_GRPC_TLS_CERT and KRAKOZHIA_GRPC_TLS_KEY must both be set")
-	}
-	return grpcserver.NewTLSCredentials(cleanCert, cleanKey, logger)
-}
-
 func normalizePublicURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return "", nil
-	}
-	if strings.EqualFold(trimmed, httpx.DefaultPublicURL) {
 		return httpx.DefaultPublicURL, nil
+	}
+	if strings.EqualFold(trimmed, "krakozhia://") {
+		return "krakozhia://", nil
 	}
 	return normalizeHTTPURL("KRAKOZHIA_PUBLIC_URL", trimmed)
 }

@@ -1,11 +1,10 @@
-// Package apiclient provides an authenticated gRPC client for the krakozhia API.
+// Package apiclient provides a gRPC client for the krakozhia API.
 package apiclient
 
 import (
 	"cmp"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -20,11 +19,9 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
-	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/secrets"
 )
 
@@ -45,7 +42,6 @@ var watchBackoffs = []time.Duration{
 
 type clientOptions struct {
 	baseURL  string
-	rootCAs  *x509.CertPool
 	dialOpts []grpc.DialOption
 }
 
@@ -66,7 +62,7 @@ func WithDialOptions(opts ...grpc.DialOption) Option {
 	}
 }
 
-// Client calls the krakozhia gRPC API with bearer metadata authentication.
+// Client calls the krakozhia gRPC API.
 type Client struct {
 	conn      *grpc.ClientConn
 	baseURL   string
@@ -154,8 +150,8 @@ func parseBaseURL(raw string) (string, error) {
 	if trimmed == "" {
 		return "", errors.New("base url is required")
 	}
-	if strings.EqualFold(trimmed, httpx.DefaultPublicURL) {
-		return httpx.DefaultPublicURL, nil
+	if strings.EqualFold(trimmed, "krakozhia://") {
+		return "krakozhia://", nil
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
@@ -194,8 +190,8 @@ func normalizeBaseURL(raw string) string {
 	return normalized
 }
 
-// New constructs a lazy gRPC API client for target and bearer token.
-func New(target, token string, opts ...Option) (*Client, error) {
+// New constructs a lazy gRPC API client for target.
+func New(target string, opts ...Option) (*Client, error) {
 	var o clientOptions
 	for _, opt := range opts {
 		if opt != nil {
@@ -212,7 +208,6 @@ func New(target, token string, opts ...Option) (*Client, error) {
 	if useTLS {
 		tlsCfg := &tls.Config{
 			MinVersion: tls.VersionTLS12,
-			RootCAs:    o.rootCAs,
 		}
 		if serverName != "" && net.ParseIP(serverName) == nil {
 			tlsCfg.ServerName = serverName
@@ -220,9 +215,8 @@ func New(target, token string, opts ...Option) (*Client, error) {
 		creds = credentials.NewTLS(tlsCfg)
 	}
 
-	cleanToken := strings.TrimSpace(token)
 	baseURL := cmp.Or(normalizeBaseURL(o.baseURL), normalizeBaseURL(target))
-	dialOpts := make([]grpc.DialOption, 0, 5+len(o.dialOpts))
+	dialOpts := make([]grpc.DialOption, 0, 3+len(o.dialOpts))
 	dialOpts = append(dialOpts,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
@@ -234,8 +228,6 @@ func New(target, token string, opts ...Option) (*Client, error) {
 			grpc.MaxCallRecvMsgSize(defaultMaxMsgBytes),
 			grpc.MaxCallSendMsgSize(defaultMaxMsgBytes),
 		),
-		grpc.WithChainUnaryInterceptor(authUnaryInterceptor(cleanToken)),
-		grpc.WithChainStreamInterceptor(authStreamInterceptor(cleanToken)),
 	)
 	dialOpts = append(dialOpts, o.dialOpts...)
 
@@ -282,39 +274,6 @@ func (c *Client) resolveURL(raw string) string {
 		return c.baseURL + trimmed
 	}
 	return trimmed
-}
-
-func withBearerMetadata(ctx context.Context, token string) context.Context {
-	if token == "" {
-		return ctx
-	}
-	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+token)
-}
-
-func authUnaryInterceptor(token string) grpc.UnaryClientInterceptor {
-	return func(
-		ctx context.Context,
-		method string,
-		req, reply any,
-		cc *grpc.ClientConn,
-		invoker grpc.UnaryInvoker,
-		opts ...grpc.CallOption,
-	) error {
-		return invoker(withBearerMetadata(ctx, token), method, req, reply, cc, opts...)
-	}
-}
-
-func authStreamInterceptor(token string) grpc.StreamClientInterceptor {
-	return func(
-		ctx context.Context,
-		desc *grpc.StreamDesc,
-		cc *grpc.ClientConn,
-		method string,
-		streamer grpc.Streamer,
-		opts ...grpc.CallOption,
-	) (grpc.ClientStream, error) {
-		return streamer(withBearerMetadata(ctx, token), desc, cc, method, opts...)
-	}
 }
 
 // APIError represents a non-OK gRPC status returned by the krakozhia API.

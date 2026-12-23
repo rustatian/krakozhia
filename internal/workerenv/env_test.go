@@ -53,12 +53,12 @@ func TestFilterAllowlistAndOverrides(t *testing.T) {
 		"CLAUDE_CONFIG_DIR=/home/worker/.claude",
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 		"AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX=true",
-		"KRAKOZHIA_API_TOKEN=krk-tok",
 		"KRAKOZHIA_GRPC_URL=grpc://krakozhia:9091",
 		"all_proxy=socks5://proxy-lower:1080",
 		"HTTP_PROXY=http://new-proxy:8080",
 	}
 	reviewWantLack := []string{
+		"KRAKOZHIA_API_TOKEN=krk-tok",
 		"KRAKOZHIA_WORKER_GITHUB_TOKEN=ghp_worker",
 		"KRAKOZHIA_WORKER_GITHUB_TOKENS=org=ghp_org",
 		"KRAKOZHIA_GITHUB_TOKEN=ghp_srv",

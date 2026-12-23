@@ -12,6 +12,10 @@ import (
 func TestNormalizePublicURL(t *testing.T) {
 	t.Parallel()
 
+	if httpx.DefaultPublicURL != "http://127.0.0.1:8080" {
+		t.Fatalf("DefaultPublicURL = %q, want http://127.0.0.1:8080", httpx.DefaultPublicURL)
+	}
+
 	cases := []struct {
 		name string
 		raw  string
@@ -19,6 +23,7 @@ func TestNormalizePublicURL(t *testing.T) {
 	}{
 		{name: "empty", raw: "", want: ""},
 		{name: "whitespace", raw: "   ", want: ""},
+		{name: "default_url_case_trimmed", raw: "  HTTP://127.0.0.1:8080 ", want: "http://127.0.0.1:8080"},
 		{name: "krakozhia_scheme_preserved", raw: "krakozhia://", want: "krakozhia://"},
 		{name: "krakozhia_scheme_case_trimmed", raw: "  KRAKOZHIA:// ", want: "krakozhia://"},
 		{name: "https_trailing_slash_trimmed", raw: "https://pub.example.com/", want: "https://pub.example.com"},
@@ -45,11 +50,11 @@ func TestEntityURL(t *testing.T) {
 		want      string
 	}{
 		{
-			name:      "empty_defaults_to_desktop_scheme_review",
+			name:      "empty_defaults_to_localhost_http_review",
 			publicURL: "",
 			prefix:    "/reviews/",
 			id:        "rev_1",
-			want:      "krakozhia://reviews/rev_1",
+			want:      "http://127.0.0.1:8080/reviews/rev_1",
 		},
 		{
 			name:      "explicit_krakozhia_scheme_no_triple_slash",

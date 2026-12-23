@@ -2,13 +2,7 @@ package apiclient
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
-	"math/big"
 	"net"
 	"slices"
 	"strings"
@@ -19,7 +13,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
@@ -194,7 +187,7 @@ func TestClientBaseURLDefaults(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			c, err := New(tc.target, "tok", tc.opts...)
+			c, err := New(tc.target, tc.opts...)
 			if err != nil {
 				t.Fatalf("New(%q): %v", tc.target, err)
 			}
@@ -240,7 +233,7 @@ func TestClientAuthAndErrorMapping(t *testing.T) {
 		pb.RegisterReviewServiceServer(s, &fakeReviewServer{
 			onGetReview: func(ctx context.Context, req *pb.GetReviewRequest) (*pb.GetReviewResponse, error) {
 				md, _ := metadata.FromIncomingContext(ctx)
-				if vals := md.Get("authorization"); len(vals) == 1 && vals[0] == "Bearer test-secret" {
+				if len(md.Get("authorization")) > 0 {
 					sawUnaryAuth.Store(true)
 				}
 				switch req.GetReviewId() {
@@ -264,7 +257,7 @@ func TestClientAuthAndErrorMapping(t *testing.T) {
 			},
 			onWatchReviewEvts: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 				md, _ := metadata.FromIncomingContext(stream.Context())
-				if vals := md.Get("authorization"); len(vals) == 1 && vals[0] == "Bearer test-secret" {
+				if len(md.Get("authorization")) > 0 {
 					sawStreamAuth.Store(true)
 				}
 				return status.Error(codes.Unauthenticated, "invalid token")
@@ -272,7 +265,7 @@ func TestClientAuthAndErrorMapping(t *testing.T) {
 		})
 	})
 
-	client, err := New("passthrough:///bufnet", "test-secret", WithDialOptions(newBufconnDialer(lis)))
+	client, err := New("passthrough:///bufnet", WithDialOptions(newBufconnDialer(lis)))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -281,8 +274,8 @@ func TestClientAuthAndErrorMapping(t *testing.T) {
 	if _, err := client.GetReviewDetail(t.Context(), "rev-1", 0); err != nil {
 		t.Fatalf("GetReviewDetail(rev-1): %v", err)
 	}
-	if !sawUnaryAuth.Load() {
-		t.Fatal("expected Bearer token on unary metadata")
+	if sawUnaryAuth.Load() {
+		t.Fatal("unexpected authorization metadata on unary RPC")
 	}
 
 	_, err = client.GetReviewDetail(t.Context(), "secret-finding", 0)
@@ -317,8 +310,8 @@ func TestClientAuthAndErrorMapping(t *testing.T) {
 	if !ok || watchAPI.Code != codes.Unauthenticated {
 		t.Fatalf("expected Unauthenticated *APIError from WatchReview, got %v", watchErr)
 	}
-	if !sawStreamAuth.Load() {
-		t.Fatal("expected Bearer token on stream metadata")
+	if sawStreamAuth.Load() {
+		t.Fatal("unexpected authorization metadata on stream RPC")
 	}
 }
 
@@ -439,7 +432,7 @@ func TestClientCompressionAndLargeMessages(t *testing.T) {
 		grpc.MaxSendMsgSize(defaultMaxMsgBytes),
 	)
 
-	client, err := New("passthrough:///bufnet", "tok", WithBaseURL("https://kb.example.com"), WithDialOptions(newBufconnDialer(lis)))
+	client, err := New("passthrough:///bufnet", WithBaseURL("https://kb.example.com"), WithDialOptions(newBufconnDialer(lis)))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -483,7 +476,6 @@ func TestClientCompressionAndLargeMessages(t *testing.T) {
 
 	smallClient, err := New(
 		"passthrough:///bufnet",
-		"tok",
 		WithDialOptions(
 			newBufconnDialer(lis),
 			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(1024), grpc.MaxCallSendMsgSize(1024)),
@@ -570,7 +562,7 @@ func TestClientWatchStreams(t *testing.T) {
 			})
 		})
 
-		client, err := New("passthrough:///bufnet", "tok", WithDialOptions(newBufconnDialer(lis)))
+		client, err := New("passthrough:///bufnet", WithDialOptions(newBufconnDialer(lis)))
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -683,7 +675,7 @@ func TestWatchBackoffWithoutLiveEvents(t *testing.T) {
 				})
 			})
 
-			client, err := New("passthrough:///bufnet", "tok", WithDialOptions(newBufconnDialer(lis)))
+			client, err := New("passthrough:///bufnet", WithDialOptions(newBufconnDialer(lis)))
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -696,108 +688,5 @@ func TestWatchBackoffWithoutLiveEvents(t *testing.T) {
 				t.Fatalf("backoff delays = %v, want %v", delays, wantDelays)
 			}
 		})
-	}
-}
-
-func TestNewTLSDialAndRPC(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatalf("GenerateKey: %v", err)
-	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
-	if err != nil {
-		t.Fatalf("rand.Int: %v", err)
-	}
-	tmpl := x509.Certificate{
-		SerialNumber: serial,
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
-	}
-	derBytes, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
-	if err != nil {
-		t.Fatalf("CreateCertificate: %v", err)
-	}
-	cert, err := x509.ParseCertificate(derBytes)
-	if err != nil {
-		t.Fatalf("ParseCertificate: %v", err)
-	}
-	srvCert := tls.Certificate{
-		Certificate: [][]byte{derBytes},
-		PrivateKey:  key,
-	}
-
-	var lc net.ListenConfig
-	lis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	var sawAuth atomic.Bool
-	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
-		Certificates: []tls.Certificate{srvCert},
-		MinVersion:   tls.VersionTLS12,
-	})))
-	pb.RegisterReviewServiceServer(srv, &fakeReviewServer{
-		onGetReview: func(ctx context.Context, req *pb.GetReviewRequest) (*pb.GetReviewResponse, error) {
-			md, _ := metadata.FromIncomingContext(ctx)
-			if vals := md.Get("authorization"); len(vals) == 1 && vals[0] == "Bearer tls-tok" {
-				sawAuth.Store(true)
-			}
-			return &pb.GetReviewResponse{Review: &pb.Review{Id: req.GetReviewId()}}, nil
-		},
-	})
-	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- srv.Serve(lis)
-	}()
-	t.Cleanup(func() {
-		srv.Stop()
-		_ = lis.Close()
-		if serveErr := <-serveDone; serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) && !errors.Is(serveErr, net.ErrClosed) {
-			t.Errorf("tls Serve error: %v", serveErr)
-		}
-	})
-
-	untrustedClient, err := New("grpcs://"+lis.Addr().String(), "tls-tok")
-	if err != nil {
-		t.Fatalf("New untrusted: %v", err)
-	}
-	defer func() { _ = untrustedClient.Close() }()
-
-	failCtx, failCancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer failCancel()
-	if _, rpcErr := untrustedClient.GetReviewDetail(failCtx, "rev_1", 0); rpcErr == nil {
-		t.Fatal("expected TLS verification failure for untrusted self-signed cert")
-	} else if apiErr, ok := errors.AsType[*APIError](rpcErr); !ok || apiErr.Code != codes.Unavailable || !strings.Contains(apiErr.Error(), "certificate") {
-		t.Fatalf("expected Unavailable TLS certificate error, got %v", rpcErr)
-	}
-
-	_, port, err := net.SplitHostPort(lis.Addr().String())
-	if err != nil {
-		t.Fatalf("SplitHostPort: %v", err)
-	}
-	pool := x509.NewCertPool()
-	pool.AddCert(cert)
-	trustedClient, err := New(
-		"grpcs://localhost:"+port,
-		"tls-tok",
-		func(o *clientOptions) {
-			o.rootCAs = pool
-		},
-	)
-	if err != nil {
-		t.Fatalf("New trusted: %v", err)
-	}
-	defer func() { _ = trustedClient.Close() }()
-
-	detail, err := trustedClient.GetReviewDetail(t.Context(), "rev_1", 0)
-	if err != nil {
-		t.Fatalf("trusted GetReviewDetail: %v", err)
-	}
-	if !sawAuth.Load() || detail.Review.ID != "rev_1" {
-		t.Fatalf("unexpected TLS RPC result: sawAuth=%v reviewID=%q", sawAuth.Load(), detail.Review.ID)
 	}
 }

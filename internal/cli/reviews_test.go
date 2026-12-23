@@ -142,7 +142,7 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 
 	var gotReq *pb.CreateReviewRequest
 	gzipStats := newGzipStatsRecorder()
-	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+	target := startCLITestGRPC(t, func(srv *grpc.Server) {
 		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 			createReview: func(_ context.Context, req *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error) {
 				gotReq = req
@@ -249,7 +249,7 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	var deletedID string
 	gzipStats := newGzipStatsRecorder()
 
-	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+	target := startCLITestGRPC(t, func(srv *grpc.Server) {
 		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 			createReview: func(_ context.Context, _ *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error) {
 				serverCalls.Add(1)
@@ -405,7 +405,7 @@ func TestReviewCLIIgnoresExternalDiffConfig(t *testing.T) {
 	runGitTest(t, repo, "commit", "-m", "feat: update app")
 
 	var gotReq *pb.CreateReviewRequest
-	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+	target := startCLITestGRPC(t, func(srv *grpc.Server) {
 		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 			createReview: func(_ context.Context, req *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error) {
 				gotReq = req
@@ -447,7 +447,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 
 	// 1. Retry on Unavailable and early EOF, ignore presence/agent events, then wake on human comment.
 	var attempts atomic.Int32
-	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+	target := startCLITestGRPC(t, func(srv *grpc.Server) {
 		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 			watchEvents: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 				if req.GetReviewId() != "rev_watch" || req.GetAfterComment() != 5 {
@@ -537,7 +537,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 	}
 
 	// 2. Timeout emits structured timeout JSON with next_after_comment preserved.
-	hangTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+	hangTarget := startCLITestGRPC(t, func(srv *grpc.Server) {
 		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 			watchEvents: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 				if err := stream.Send(&pb.WatchReviewEventsResponse{
@@ -572,7 +572,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 
 	// 3. Non-retryable NotFound fails on first attempt without retrying.
 	var notFoundCalls atomic.Int32
-	nfTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+	nfTarget := startCLITestGRPC(t, func(srv *grpc.Server) {
 		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 			watchEvents: func(_ *pb.WatchReviewEventsRequest, _ grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 				notFoundCalls.Add(1)
@@ -591,7 +591,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 	// 4. Non-retryable Unauthenticated fails immediately; retryable ResourceExhausted retries cleanly; >1 MiB payload and status/delete wakeups succeed.
 	t.Run("non_retryable_unauthenticated", func(t *testing.T) {
 		var calls atomic.Int32
-		authTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		authTarget := startCLITestGRPC(t, func(srv *grpc.Server) {
 			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 				watchEvents: func(_ *pb.WatchReviewEventsRequest, _ grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 					calls.Add(1)
@@ -610,7 +610,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 
 	t.Run("retryable_resource_exhausted_and_status_preserves_after_comment", func(t *testing.T) {
 		var calls atomic.Int32
-		rlTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		rlTarget := startCLITestGRPC(t, func(srv *grpc.Server) {
 			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 				watchEvents: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 					if calls.Add(1) == 1 {
@@ -649,7 +649,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 
 	t.Run("large_payload_over_1mib_and_deleted", func(t *testing.T) {
 		bigBody := strings.Repeat("a", 1200<<10)
-		bigTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		bigTarget := startCLITestGRPC(t, func(srv *grpc.Server) {
 			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 				watchEvents: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 					if err := stream.Send(&pb.WatchReviewEventsResponse{
@@ -690,7 +690,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 			t.Fatalf("unexpected large comment body len=%v", ev.Comment)
 		}
 
-		delTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		delTarget := startCLITestGRPC(t, func(srv *grpc.Server) {
 			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 				watchEvents: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 					if err := stream.Send(&pb.WatchReviewEventsResponse{
@@ -844,7 +844,7 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotIgnoreApproved atomic.Bool
 			var gotAfterComment atomic.Int64
-			target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+			target := startCLITestGRPC(t, func(srv *grpc.Server) {
 				pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 					watchEvents: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 						gotIgnoreApproved.Store(req.GetIgnoreApproved())
@@ -902,7 +902,7 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 	t.Run("ignore_approved_reconnect_drops_flag_after_revision_created", func(t *testing.T) {
 		var calls atomic.Int32
 		var firstIgnore, secondIgnore atomic.Bool
-		target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		target := startCLITestGRPC(t, func(srv *grpc.Server) {
 			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 				watchEvents: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 					n := calls.Add(1)
@@ -964,7 +964,7 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 	t.Run("ignore_approved_reconnect_scopes_to_original_revision", func(t *testing.T) {
 		var calls atomic.Int32
 		var secondIgnoreRev atomic.Int32
-		target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		target := startCLITestGRPC(t, func(srv *grpc.Server) {
 			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 				watchEvents: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 					n := calls.Add(1)
@@ -1039,7 +1039,7 @@ func TestReviewPushWorkingTreeVsCleanCheckoutOrigin(t *testing.T) {
 	runGitTest(t, repo, "commit", "-m", "feat: published")
 
 	var lastReq *pb.CreateReviewRequest
-	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+	target := startCLITestGRPC(t, func(srv *grpc.Server) {
 		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 			createReview: func(_ context.Context, req *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error) {
 				lastReq = req

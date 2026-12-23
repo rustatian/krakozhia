@@ -3,6 +3,8 @@ package cli_test
 import (
 	"bytes"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -25,12 +27,12 @@ func (r failReader) Read(_ []byte) (int, error) {
 
 func TestCLIHelpWithoutConfig(t *testing.T) {
 	t.Setenv("KRAKOZHIA_CONFIG", filepath.Join(t.TempDir(), "missing-config.json"))
-	t.Setenv("KRAKOZHIA_API_TOKEN", "")
 
 	cases := []struct {
-		name         string
-		args         []string
-		wantContains []string
+		name           string
+		args           []string
+		wantContains   []string
+		wantNotContain []string
 	}{
 		{
 			name: "root_no_args",
@@ -39,11 +41,12 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 				"krakozhia",
 				"help --all",
 				"KRAKOZHIA_CONFIG",
-				"KRAKOZHIA_API_TOKEN",
 				"review",
 				"skills",
 				"serve",
+				"healthcheck",
 			},
+			wantNotContain: []string{"KRAKOZHIA_API_TOKEN"},
 		},
 		{
 			name: "root_help_cmd",
@@ -150,10 +153,15 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 			args: []string{"serve", "--help"},
 			wantContains: []string{
 				"KRAKOZHIA_DB_DSN",
-				"KRAKOZHIA_API_TOKEN",
 				"KRAKOZHIA_LISTEN",
-				"KRAKOZHIA_GRPC_INTERNAL_LISTEN",
+				"KRAKOZHIA_GRPC_LISTEN",
 				"KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER",
+			},
+			wantNotContain: []string{
+				"KRAKOZHIA_API_TOKEN",
+				"KRAKOZHIA_GRPC_INTERNAL_LISTEN",
+				"KRAKOZHIA_GRPC_TLS_CERT",
+				"KRAKOZHIA_GRPC_TLS_KEY",
 			},
 		},
 		{
@@ -161,6 +169,8 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 			args: []string{"help", "serve"},
 			wantContains: []string{
 				"KRAKOZHIA_DB_DSN",
+			},
+			wantNotContain: []string{
 				"KRAKOZHIA_API_TOKEN",
 			},
 		},
@@ -182,6 +192,40 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 					t.Errorf("cli.Run(%v) stdout missing %q\noutput:\n%s", tc.args, want, out)
 				}
 			}
+			for _, bad := range tc.wantNotContain {
+				if strings.Contains(out, bad) {
+					t.Errorf("cli.Run(%v) stdout unexpectedly contains %q\noutput:\n%s", tc.args, bad, out)
+				}
+			}
+		})
+	}
+}
+
+func TestHealthcheckCommand(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		wantErr bool
+	}{
+		{name: "ok_200_succeeds", status: http.StatusOK, wantErr: false},
+		{name: "unavailable_503_fails", status: http.StatusServiceUnavailable, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/healthz" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(ts.Close)
+
+			var stdout, stderr bytes.Buffer
+			err := cli.Run([]string{"healthcheck", "--url", ts.URL + "/healthz"}, nil, &stdout, &stderr)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("healthcheck err = %v, wantErr %v", err, tc.wantErr)
+			}
 		})
 	}
 }
@@ -190,7 +234,6 @@ func TestCLIHelpNeverCallsGRPC(t *testing.T) {
 	rpcStats := newGzipStatsRecorder()
 	target := startCLITestGRPC(
 		t,
-		"secret-token",
 		nil,
 		grpc.StatsHandler(rpcStats),
 		grpc.UnknownServiceHandler(func(_ any, ss grpc.ServerStream) error {
@@ -204,7 +247,7 @@ func TestCLIHelpNeverCallsGRPC(t *testing.T) {
 			t.Errorf("expected 0 RPC calls during help, got %d", calls)
 		}
 	})
-	setupTestEnv(t, target, "secret-token")
+	setupTestEnv(t, target)
 
 	cases := []struct {
 		name string
@@ -235,7 +278,6 @@ func TestCLIHelpNeverCallsGRPC(t *testing.T) {
 
 func TestCLIHelpAll(t *testing.T) {
 	t.Setenv("KRAKOZHIA_CONFIG", filepath.Join(t.TempDir(), "missing-config.json"))
-	t.Setenv("KRAKOZHIA_API_TOKEN", "")
 
 	t.Run("full_tree", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
@@ -285,7 +327,6 @@ func TestCLIHelpAll(t *testing.T) {
 
 func TestCLIUnknownCommandsAndFlagsReturnError(t *testing.T) {
 	t.Setenv("KRAKOZHIA_CONFIG", filepath.Join(t.TempDir(), "missing-config.json"))
-	t.Setenv("KRAKOZHIA_API_TOKEN", "")
 
 	cases := []struct {
 		name string

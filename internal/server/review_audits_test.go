@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -132,7 +131,6 @@ func newAuditTestHarness(t *testing.T) *auditTestHarness {
 	srv := server.New(server.Config{
 		Store:         s,
 		AuditWorkflow: fakeWF,
-		Token:         "secret-token-123",
 		PublicURL:     "https://kb.example.com",
 		Version:       "test",
 	})
@@ -145,9 +143,6 @@ func newAuditTestHarness(t *testing.T) *auditTestHarness {
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-main-agent", Version: "1.0"}, nil)
 	session, err := mcpClient.Connect(t.Context(), &mcp.StreamableClientTransport{
 		Endpoint: ts.URL + "/mcp",
-		HTTPClient: &http.Client{
-			Transport: bearerTransport{token: "secret-token-123"},
-		},
 	}, nil)
 	if err != nil {
 		t.Fatalf("connect MCP: %v", err)

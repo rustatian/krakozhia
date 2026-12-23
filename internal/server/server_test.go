@@ -18,21 +18,6 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-type bearerTransport struct {
-	base  http.RoundTripper
-	token string
-}
-
-func (b bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	cloned := r.Clone(r.Context())
-	cloned.Header.Set("Authorization", "Bearer "+b.token)
-	rt := b.base
-	if rt == nil {
-		rt = http.DefaultTransport
-	}
-	return rt.RoundTrip(cloned)
-}
-
 func openServerTestStore(t *testing.T) *store.Store {
 	t.Helper()
 	dsn := os.Getenv("KRAKOZHIA_TEST_DSN")
@@ -86,74 +71,49 @@ var expectedMCPTools = []string{
 	"triage_review_findings",
 }
 
-func TestBearerAuth(t *testing.T) {
+func TestMCPAndReviewLinkWithoutAuth(t *testing.T) {
 	t.Parallel()
 
 	srv := server.New(server.Config{
-		Token:   "secret-token-123",
 		Version: "test",
 	})
-	emptyTokenSrv := server.New(server.Config{
-		Token:   "",
-		Version: "test",
-	})
+	t.Cleanup(srv.Close)
 	h := srv.Handler()
-	emptyTokenH := emptyTokenSrv.Handler()
 
 	cases := []struct {
-		name       string
-		handler    http.Handler
-		method     string
-		path       string
-		authHeader string
-		wantStatus int
-		wantAuthOK bool
+		name            string
+		method          string
+		path            string
+		wantStatus      int
+		wantNotStatus   int
+		wantContentType string
+		wantBody        string
 	}{
 		{
 			name:       "healthz requires no auth",
-			handler:    h,
 			method:     http.MethodGet,
 			path:       "/healthz",
 			wantStatus: http.StatusServiceUnavailable, // store is nil, proves auth did not block
 		},
 		{
-			name:       "missing authorization header rejected",
-			handler:    h,
-			method:     http.MethodPost,
-			path:       "/mcp",
-			wantStatus: http.StatusUnauthorized,
+			name:            "review link returns plain text rex instruction",
+			method:          http.MethodGet,
+			path:            "/reviews/rev_1",
+			wantStatus:      http.StatusOK,
+			wantContentType: "text/plain; charset=utf-8",
+			wantBody:        "Open this review in Rex: krakozhia-tui rev_1\n",
 		},
 		{
-			name:       "wrong token rejected",
-			handler:    h,
-			method:     http.MethodPost,
-			path:       "/mcp",
-			authHeader: "Bearer wrong",
-			wantStatus: http.StatusUnauthorized,
+			name:       "review link rejects whitespace id",
+			method:     http.MethodGet,
+			path:       "/reviews/%20%20",
+			wantStatus: http.StatusBadRequest,
 		},
 		{
-			name:       "basic scheme rejected",
-			handler:    h,
-			method:     http.MethodPost,
-			path:       "/mcp",
-			authHeader: "Basic dXNlcjpwYXNz",
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:       "empty server token rejected",
-			handler:    emptyTokenH,
-			method:     http.MethodPost,
-			path:       "/mcp",
-			authHeader: "Bearer ",
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:       "valid bearer token passes auth check",
-			handler:    h,
-			method:     http.MethodPost,
-			path:       "/mcp",
-			authHeader: "Bearer secret-token-123",
-			wantAuthOK: true,
+			name:          "mcp accepts requests without authorization",
+			method:        http.MethodPost,
+			path:          "/mcp",
+			wantNotStatus: http.StatusUnauthorized,
 		},
 	}
 
@@ -161,25 +121,25 @@ func TestBearerAuth(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, http.NoBody)
-			if tc.authHeader != "" {
-				req.Header.Set("Authorization", tc.authHeader)
-			}
 			rec := httptest.NewRecorder()
-			tc.handler.ServeHTTP(rec, req)
-			if tc.wantAuthOK {
-				if rec.Code == http.StatusUnauthorized {
-					t.Fatalf("%s %s unexpectedly returned 401 (body=%s)", tc.method, tc.path, rec.Body.String())
+			h.ServeHTTP(rec, req)
+			if tc.wantNotStatus != 0 {
+				if rec.Code == tc.wantNotStatus {
+					t.Fatalf("%s %s unexpectedly returned %d (body=%s)", tc.method, tc.path, rec.Code, rec.Body.String())
 				}
 				if got := rec.Header().Get("WWW-Authenticate"); got != "" {
-					t.Fatalf("unexpected WWW-Authenticate header %q when auth passed", got)
+					t.Fatalf("unexpected WWW-Authenticate header %q", got)
 				}
 				return
 			}
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("%s %s status = %d, want %d (body=%s)", tc.method, tc.path, rec.Code, tc.wantStatus, rec.Body.String())
 			}
-			if tc.wantStatus == http.StatusUnauthorized && rec.Header().Get("WWW-Authenticate") == "" {
-				t.Fatalf("expected WWW-Authenticate header on 401")
+			if tc.wantContentType != "" && rec.Header().Get("Content-Type") != tc.wantContentType {
+				t.Fatalf("%s %s Content-Type = %q, want %q", tc.method, tc.path, rec.Header().Get("Content-Type"), tc.wantContentType)
+			}
+			if tc.wantBody != "" && rec.Body.String() != tc.wantBody {
+				t.Fatalf("%s %s body = %q, want %q", tc.method, tc.path, rec.Body.String(), tc.wantBody)
 			}
 		})
 	}
@@ -189,7 +149,6 @@ func TestRemovedHTTPRoutesReturnNotFound(t *testing.T) {
 	t.Parallel()
 
 	srv := server.New(server.Config{
-		Token:   "test-token",
 		Version: "test",
 	})
 	t.Cleanup(srv.Close)
@@ -232,10 +191,10 @@ func TestPublicURLPreservedThroughConstructors(t *testing.T) {
 		wantReview   string
 	}{
 		{
-			name:         "empty_defaults_to_krakozhia_scheme",
+			name:         "empty_defaults_to_localhost_http",
 			cfgPublicURL: "",
 			wantPublic:   "",
-			wantReview:   "krakozhia://reviews/rev_1",
+			wantReview:   "http://127.0.0.1:8080/reviews/rev_1",
 		},
 		{
 			name:         "explicit_krakozhia_scheme_preserved",
@@ -262,7 +221,6 @@ func TestPublicURLPreservedThroughConstructors(t *testing.T) {
 			t.Parallel()
 			srv := server.New(server.Config{
 				PublicURL: tc.cfgPublicURL,
-				Token:     "tok",
 				Version:   "test",
 			})
 			t.Cleanup(srv.Close)
@@ -279,10 +237,8 @@ func TestPublicURLPreservedThroughConstructors(t *testing.T) {
 func TestMCPRegisteredReviewTools(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	const token = "mcp-tools-token"
 
 	srv := server.New(server.Config{
-		Token:   token,
 		Version: "test",
 	})
 	t.Cleanup(srv.Close)
@@ -292,7 +248,6 @@ func TestMCPRegisteredReviewTools(t *testing.T) {
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
 	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             ts.URL + "/mcp",
-		HTTPClient:           &http.Client{Transport: bearerTransport{token: token}},
 		DisableStandaloneSSE: true,
 	}, nil)
 	if err != nil {
@@ -318,7 +273,6 @@ func TestHealthzWithStore(t *testing.T) {
 	st := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:   st,
-		Token:   "integration-bearer-token",
 		Version: "test",
 	})
 	t.Cleanup(srv.Close)

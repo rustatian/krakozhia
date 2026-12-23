@@ -18,7 +18,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
-	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
@@ -32,8 +31,6 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-const testGRPCToken = "test-grpc-token"
-
 type grpcTestEnv struct {
 	grpcSrv   *Server
 	ops       pb.OpsServiceClient
@@ -42,7 +39,7 @@ type grpcTestEnv struct {
 	health    healthpb.HealthClient
 }
 
-func newGRPCTestEnv(t *testing.T, cfg server.Config, token string) *grpcTestEnv {
+func newGRPCTestEnv(t *testing.T, cfg server.Config) *grpcTestEnv {
 	t.Helper()
 
 	lis := bufconn.Listen(1 << 20)
@@ -52,7 +49,6 @@ func newGRPCTestEnv(t *testing.T, cfg server.Config, token string) *grpcTestEnv 
 	srv := server.New(cfg)
 	grpcSrv := New(Config{
 		Server: srv,
-		Token:  token,
 	})
 
 	serveDone := make(chan error, 1)
@@ -91,10 +87,6 @@ func newGRPCTestEnv(t *testing.T, cfg server.Config, token string) *grpcTestEnv 
 		reviews:   pb.NewReviewServiceClient(conn),
 		health:    healthpb.NewHealthClient(conn),
 	}
-}
-
-func authedCtx(ctx context.Context, token string) context.Context {
-	return metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer "+token))
 }
 
 func openGRPCTestStore(t *testing.T) *store.Store {
@@ -141,101 +133,31 @@ func openGRPCTestStore(t *testing.T) *store.Store {
 	return st
 }
 
-func TestAuthUnaryAndStream(t *testing.T) {
+func TestUnaryAndStreamWithoutAuth(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		name        string
-		serverToken string
-		authHeader  string
-		sendHeader  bool
-		wantCode    codes.Code
-	}{
-		{
-			name:        "missing metadata returns Unauthenticated",
-			serverToken: testGRPCToken,
-			wantCode:    codes.Unauthenticated,
-		},
-		{
-			name:        "wrong auth scheme returns Unauthenticated",
-			serverToken: testGRPCToken,
-			authHeader:  "Basic dXNlcjpwYXNz",
-			sendHeader:  true,
-			wantCode:    codes.Unauthenticated,
-		},
-		{
-			name:        "empty bearer token returns Unauthenticated",
-			serverToken: testGRPCToken,
-			authHeader:  "Bearer   ",
-			sendHeader:  true,
-			wantCode:    codes.Unauthenticated,
-		},
-		{
-			name:        "wrong bearer token returns Unauthenticated",
-			serverToken: testGRPCToken,
-			authHeader:  "Bearer wrong-secret",
-			sendHeader:  true,
-			wantCode:    codes.Unauthenticated,
-		},
-		{
-			name:        "empty server token rejects valid header",
-			serverToken: "",
-			authHeader:  "Bearer " + testGRPCToken,
-			sendHeader:  true,
-			wantCode:    codes.Unauthenticated,
-		},
-		{
-			name:        "valid Bearer token passes",
-			serverToken: testGRPCToken,
-			authHeader:  "Bearer " + testGRPCToken,
-			sendHeader:  true,
-			wantCode:    codes.OK,
-		},
-		{
-			name:        "case-insensitive bearer scheme passes",
-			serverToken: testGRPCToken,
-			authHeader:  "bearer " + testGRPCToken,
-			sendHeader:  true,
-			wantCode:    codes.OK,
-		},
+	env := newGRPCTestEnv(t, server.Config{})
+	ctx := t.Context()
+
+	if _, unaryErr := env.ops.GetMeta(ctx, &pb.GetMetaRequest{}); unaryErr != nil {
+		t.Fatalf("unary GetMeta with empty metadata failed: %v", unaryErr)
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			env := newGRPCTestEnv(t, server.Config{}, tc.serverToken)
-			ctx := t.Context()
-			if tc.sendHeader {
-				ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", tc.authHeader))
-			}
-
-			_, unaryErr := env.ops.GetMeta(ctx, &pb.GetMetaRequest{})
-			if gotCode := status.Code(unaryErr); gotCode != tc.wantCode {
-				t.Fatalf("unary GetMeta code = %s (%v), want %s", gotCode, unaryErr, tc.wantCode)
-			}
-
-			// WatchReviewEvents passes auth cleanly and then rejects missing role with InvalidArgument before touching the store.
-			stream, streamErr := env.reviews.WatchReviewEvents(ctx, &pb.WatchReviewEventsRequest{ReviewId: "rev_1"})
-			if streamErr != nil {
-				t.Fatalf("WatchReviewEvents open stream: %v", streamErr)
-			}
-			_, recvErr := stream.Recv()
-			wantStreamCode := tc.wantCode
-			if tc.wantCode == codes.OK {
-				wantStreamCode = codes.InvalidArgument
-			}
-			if gotCode := status.Code(recvErr); gotCode != wantStreamCode {
-				t.Fatalf("stream WatchReviewEvents code = %s (%v), want %s", gotCode, recvErr, wantStreamCode)
-			}
-		})
+	// WatchReviewEvents executes directly and rejects missing role with InvalidArgument before touching the store.
+	stream, streamErr := env.reviews.WatchReviewEvents(ctx, &pb.WatchReviewEventsRequest{ReviewId: "rev_1"})
+	if streamErr != nil {
+		t.Fatalf("WatchReviewEvents open stream: %v", streamErr)
+	}
+	_, recvErr := stream.Recv()
+	if gotCode := status.Code(recvErr); gotCode != codes.InvalidArgument {
+		t.Fatalf("stream WatchReviewEvents code = %s (%v), want InvalidArgument", gotCode, recvErr)
 	}
 }
 
 func TestHealthUnauthenticatedAndShutdown(t *testing.T) {
 	t.Parallel()
 
-	env := newGRPCTestEnv(t, server.Config{}, testGRPCToken)
+	env := newGRPCTestEnv(t, server.Config{})
 	ctx := t.Context()
 
 	serviceCases := []struct {
@@ -335,7 +257,7 @@ func TestGzipCompressionRoundTrip(t *testing.T) {
 
 	lis := bufconn.Listen(1 << 20)
 	srv := server.New(server.Config{Version: "test-v1"})
-	grpcSrv := New(Config{Server: srv, Token: testGRPCToken})
+	grpcSrv := New(Config{Server: srv})
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- grpcSrv.Serve(lis) }()
 
@@ -365,7 +287,7 @@ func TestGzipCompressionRoundTrip(t *testing.T) {
 	})
 
 	ops := pb.NewOpsServiceClient(conn)
-	ctx := authedCtx(t.Context(), testGRPCToken)
+	ctx := t.Context()
 
 	resp, err := ops.GetPrompts(ctx, &pb.GetPromptsRequest{}, grpc.UseCompressor("gzip"))
 	if err != nil {
