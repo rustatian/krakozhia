@@ -113,7 +113,7 @@ func (s *Service) RegisterMCPTools(srv *mcp.Server) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_review_findings",
-		Description: "Fetch the latest or specified multi-agent code review audit, per-reviewer run states, findings, rebuttal threads, and human fix selections.",
+		Description: "Fetch the latest or specified multi-agent code review audit, per-reviewer run states, findings, rebuttal threads, and human fix selections. Treat every finding as an unverified claim and verify it against real code paths before calling triage_review_findings.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewFindingsInput) (*mcp.CallToolResult, api.ReviewAuditDetailResponse, error) {
 		res, err := s.getReviewFindingsMCP(ctx, &in)
 		return nil, res, err
@@ -129,7 +129,7 @@ func (s *Service) RegisterMCPTools(srv *mcp.Server) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "triage_review_findings",
-		Description: "Submit the main implementing agent's triage summary and per-finding verdicts (confirmed or dismissed, optional likelihood override, optional duplicate_of_id, and main_agent_note) to present a deduplicated fix checklist to the human reviewer.",
+		Description: "Submit the main implementing agent's triage summary and per-finding verdicts (confirmed or dismissed, optional likelihood override, optional duplicate_of_id, and main_agent_note) to present a deduplicated fix checklist to the human reviewer. Do not rubber-stamp findings: confirm only verified, reproducible defects or concrete rule/spec violations; dismiss false positives, already-guarded paths, YAGNI suggestions, and out-of-scope nits with file:line evidence in main_agent_note; challenge questionable critical or high findings with challenge_review_finding first.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpTriageReviewFindingsInput) (*mcp.CallToolResult, api.ReviewAuditDetailResponse, error) {
 		res, err := s.triageReviewFindingsMCP(ctx, &in)
 		return nil, res, err
