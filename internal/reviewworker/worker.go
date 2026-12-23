@@ -61,7 +61,6 @@ type WorkflowCallbacks interface {
 	SkipAuditSynthesizer(ctx context.Context, in reviewwf.SkipSynthesizerInput) error
 	FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error)
 	CancelAudit(ctx context.Context, reviewID, auditID, reason string) error
-	RecordFailedFollowup(ctx context.Context, in *store.RecordReviewFindingReplyInput) error
 }
 
 var errServerWorkflowWorkerRequired = fmt.Errorf("%w: review graph workflow activities must run inside krakozhia server (KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true); run standalone workers with --workflow-worker=false", store.ErrInvalidInput)
@@ -93,7 +92,6 @@ func (apiWorkflowCallbacks) SkipAuditSynthesizer(context.Context, reviewwf.SkipS
 func (c apiWorkflowCallbacks) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) ([]store.ReviewAuditRun, error) {
 	res, err := c.client.FinalizeReviewAudit(ctx, in.ReviewID, in.AuditID, &api.FinalizeReviewAuditRequest{
 		FailedReviewers: in.FailedReviewers,
-		RebuttalFailure: in.RebuttalFailure,
 	})
 	if err != nil {
 		return nil, err
@@ -103,16 +101,6 @@ func (c apiWorkflowCallbacks) FinalizeAudit(ctx context.Context, in *store.Final
 
 func (c apiWorkflowCallbacks) CancelAudit(ctx context.Context, reviewID, auditID, reason string) error {
 	_, err := c.client.CancelReviewAudit(ctx, reviewID, auditID, reason)
-	return err
-}
-
-func (c apiWorkflowCallbacks) RecordFailedFollowup(ctx context.Context, in *store.RecordReviewFindingReplyInput) error {
-	_, err := c.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &api.ReplyReviewFindingRequest{
-		ReplyToMessageID: in.ReplyToMessageID,
-		Reviewer:         in.Reviewer,
-		Stance:           in.Stance,
-		BodyMD:           in.BodyMD,
-	})
 	return err
 }
 
@@ -227,7 +215,6 @@ func newWorkflowWorker(
 	wfWorker.RegisterActivityWithOptions(acts.SkipAuditSynthesizer, activity.RegisterOptions{Name: reviewwf.ActivitySkipSynthesizer})
 	wfWorker.RegisterActivityWithOptions(acts.FinalizeAudit, activity.RegisterOptions{Name: reviewwf.ActivityFinalizeAudit})
 	wfWorker.RegisterActivityWithOptions(acts.CancelAudit, activity.RegisterOptions{Name: reviewwf.ActivityCancelAudit})
-	wfWorker.RegisterActivityWithOptions(acts.FailFollowup, activity.RegisterOptions{Name: reviewwf.ActivityFailFollowup})
 	return wfWorker
 }
 
@@ -354,7 +341,6 @@ func Run(ctx context.Context, apiClient *apiclient.Client, cfg *Config) error {
 			DisableRegistrationAliasing:        true,
 		})
 		rw.RegisterActivityWithOptions(acts.RunReviewer, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewer})
-		rw.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
 		if reviewer == store.ReviewerAgy {
 			rw.RegisterActivityWithOptions(acts.PlanAudit, activity.RegisterOptions{Name: reviewwf.ActivityPlanAudit})
 			rw.RegisterActivityWithOptions(acts.SynthesizeAudit, activity.RegisterOptions{Name: reviewwf.ActivitySynthesizeAudit})
@@ -843,257 +829,6 @@ func (a *reviewWorkerActivities) SynthesizeAudit(ctx context.Context, in revieww
 	return synth, nil
 }
 
-func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in reviewwf.FollowupTaskInput) (reviewwf.FollowupTaskResult, error) {
-	reviewer := string(in.Reviewer)
-	nodeKey := cmp.Or(strings.TrimSpace(in.NodeKey), reviewer)
-	bin, ok := a.resolvedBins[reviewer]
-	if !ok {
-		return reviewwf.FollowupTaskResult{}, temporal.NewNonRetryableApplicationError(
-			fmt.Sprintf("reviewer %q is not configured on this worker", reviewer),
-			reviewwf.ErrTypeInvalidInput,
-			nil,
-		)
-	}
-
-	resumeSession := loadHeartbeatSession(ctx, in.SessionID)
-	hb := startActivityHeartbeater(ctx, nil, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, "Loading follow-up context")
-	defer hb.Close()
-
-	auditDetail, err := a.client.GetReviewAudit(ctx, in.ReviewID, in.AuditID)
-	if err != nil {
-		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, err)
-	}
-	var targetFinding *store.ReviewFinding
-	for i := range auditDetail.Findings {
-		if auditDetail.Findings[i].ID == in.FindingID {
-			targetFinding = &auditDetail.Findings[i]
-			break
-		}
-	}
-	if targetFinding == nil {
-		return reviewwf.FollowupTaskResult{}, temporal.NewNonRetryableApplicationError(
-			fmt.Sprintf("finding %d not found in audit %s", in.FindingID, in.AuditID),
-			reviewwf.ErrTypeInvalidInput,
-			nil,
-		)
-	}
-
-	// Idempotency fast-path: if a previous attempt already persisted a reply for this prompt message, return immediately.
-	for i := range targetFinding.Messages {
-		m := &targetFinding.Messages[i]
-		if m.Author == store.FindingMessageAuthorReviewer && in.MessageID > 0 && m.ReplyToMessageID == in.MessageID {
-			persistedSession := ""
-			for j := range auditDetail.Runs {
-				if cmp.Or(auditDetail.Runs[j].NodeKey, auditDetail.Runs[j].Reviewer) == nodeKey {
-					persistedSession = strings.TrimSpace(auditDetail.Runs[j].SessionID)
-					break
-				}
-			}
-			return reviewwf.FollowupTaskResult{
-				Reviewer:  in.Reviewer,
-				NodeKey:   nodeKey,
-				SessionID: cmp.Or(persistedSession, resumeSession),
-			}, nil
-		}
-	}
-
-	promptText := ""
-	for i := range targetFinding.Messages {
-		if targetFinding.Messages[i].ID == in.MessageID {
-			promptText = strings.TrimSpace(targetFinding.Messages[i].BodyMD)
-			break
-		}
-	}
-	if promptText == "" {
-		return reviewwf.FollowupTaskResult{}, temporal.NewNonRetryableApplicationError(
-			fmt.Sprintf("follow-up message %d not found on finding %d", in.MessageID, in.FindingID),
-			reviewwf.ErrTypeInvalidInput,
-			nil,
-		)
-	}
-
-	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.RepoRoots, a.cfg.SkillsDirs, workspaceRequest{
-		auditID:      in.AuditID,
-		reviewer:     reviewer,
-		nodeKey:      nodeKey,
-		lens:         cmp.Or(strings.TrimSpace(in.Lens), reviewwf.LensSlugForNodeKey(nodeKey)),
-		reviewID:     in.ReviewID,
-		revision:     in.Revision,
-		mode:         auditDetail.Audit.Mode,
-		baseRevision: auditDetail.Audit.BaseRevision,
-	})
-	if err != nil {
-		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, err)
-	}
-	defer func() { _ = ws.Close() }()
-
-	iso, err := PrepareIsolatedReviewerEnv(ws.workRoot, "", reviewer)
-	if err != nil {
-		return reviewwf.FollowupTaskResult{}, err
-	}
-	defer func() {
-		if syncErr := iso.SyncBackAuth(); syncErr != nil {
-			slog.Warn("failed to sync back isolated reviewer auth", "reviewer", reviewer, "error", syncErr)
-		}
-	}()
-
-	schemaPath := filepath.Join(ws.jobDir, "followup_schema.json")
-	if err := os.WriteFile(schemaPath, []byte(reviewFollowupOutputSchemaJSON), 0o600); err != nil {
-		return reviewwf.FollowupTaskResult{}, err
-	}
-	outFile := filepath.Join(ws.jobDir, "followup_output.json")
-
-	codexProfile := ""
-	if resumeSession == "" {
-		var profErr error
-		codexProfile, profErr = resolveFreshCodexProfile(reviewer, bin, iso.CodexProfileDir(), in.ReasoningEffort, "")
-		if profErr != nil {
-			return reviewwf.FollowupTaskResult{}, classifyCodexProfileError(profErr)
-		}
-	}
-	recordFollowup := func(promptMD string) error {
-		promptCtx, promptCancel := context.WithTimeout(ctx, reviewPromptPushTimeout)
-		_, promptErr := a.client.RecordReviewAuditPrompt(promptCtx, &store.RecordReviewAuditPromptInput{
-			ReviewID:        in.ReviewID,
-			AuditID:         in.AuditID,
-			NodeKey:         nodeKey,
-			Phase:           store.ReviewAuditPromptPhaseFollowup,
-			FindingID:       new(in.FindingID),
-			MessageID:       new(in.MessageID),
-			PromptMD:        promptMD,
-			InjectedContext: ws.injectedContext,
-		})
-		promptCancel()
-		if promptErr != nil {
-			slog.Warn("failed to record follow-up prompt history",
-				"review_id", in.ReviewID,
-				"audit_id", in.AuditID,
-				"node_key", nodeKey,
-				"finding_id", in.FindingID,
-				"message_id", in.MessageID,
-				"error", promptErr,
-			)
-		}
-		return promptErr
-	}
-
-	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws)
-	if promptErr := recordFollowup(prompt); promptErr != nil {
-		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
-	}
-	hb.Update(ctx, resumeSession, "Running follow-up on "+nodeKey)
-	cliRes, runErr := runReviewerCLI(ctx, &reviewerRunOptions{
-		Reviewer:        reviewer,
-		Binary:          bin,
-		AgyMode:         a.cfg.AgyMode,
-		Model:           in.Model,
-		CodexProfile:    codexProfile,
-		Prompt:          prompt,
-		WorkDir:         ws.workDir,
-		RefDir:          ws.refDir,
-		RepoMapDir:      ws.repoMapDir,
-		SkillDirs:       ws.skillDirs,
-		SchemaPath:      schemaPath,
-		OutFile:         outFile,
-		ResumeSessionID: resumeSession,
-		Env:             iso.Env,
-	}, func(sessionID, stage string) {
-		hb.Update(ctx, sessionID, stage)
-	})
-	if runErr != nil && resumeSession != "" && ctx.Err() == nil && canFallbackToFreshSession(runErr, cliRes.Stderr, cliRes.FinalText) {
-		if isWorkerStopping(ctx) {
-			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
-		}
-		_ = os.Remove(outFile)
-		hb.ResetSession(ctx, "Starting fresh follow-up session")
-		if isWorkerStopping(ctx) {
-			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
-		}
-		if syncErr := iso.SyncBackAuth(); syncErr != nil {
-			slog.Warn("failed to sync back isolated reviewer auth before fresh follow-up", "reviewer", reviewer, "error", syncErr)
-		}
-		freshProfile, profErr := resolveFreshCodexProfile(reviewer, bin, iso.CodexProfileDir(), in.ReasoningEffort, "")
-		if profErr != nil {
-			return reviewwf.FollowupTaskResult{}, classifyCodexProfileError(profErr)
-		}
-		freshPrompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws)
-		if promptErr := recordFollowup(freshPrompt); promptErr != nil {
-			return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, promptErr)
-		}
-		cliRes, runErr = runReviewerCLI(ctx, &reviewerRunOptions{
-			Reviewer:     reviewer,
-			Binary:       bin,
-			AgyMode:      a.cfg.AgyMode,
-			Model:        in.Model,
-			CodexProfile: freshProfile,
-			Prompt:       freshPrompt,
-			WorkDir:      ws.workDir,
-			RefDir:       ws.refDir,
-			RepoMapDir:   ws.repoMapDir,
-			SkillDirs:    ws.skillDirs,
-			SchemaPath:   schemaPath,
-			OutFile:      outFile,
-			Env:          iso.Env,
-		}, func(sessionID, stage string) {
-			hb.Update(ctx, sessionID, stage)
-		})
-	}
-	sessionID := cmp.Or(cliRes.SessionID, resumeSession)
-	if runErr != nil {
-		if ctx.Err() != nil {
-			return reviewwf.FollowupTaskResult{}, context.Cause(ctx)
-		}
-		hints := classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText)
-		errText := secrets.FormatRedactedError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText), secrets.DefaultErrorExcerptRunes)
-		return reviewwf.FollowupTaskResult{}, wrapCLIFailureError(errText, nil, hints)
-	}
-
-	redactedOutputErr := func(err error) error {
-		return errors.New(secrets.FormatRedactedError(err, cmp.Or(cliRes.FinalText, cliRes.Stderr), secrets.DefaultErrorExcerptRunes))
-	}
-	payload, err := decodeStructuredJSON[reviewerFollowupPayload](cliRes.FinalText)
-	if err != nil {
-		return reviewwf.FollowupTaskResult{}, redactedOutputErr(err)
-	}
-	stance := strings.ToLower(strings.TrimSpace(payload.Stance))
-	switch stance {
-	case store.FindingStanceMaintained, store.FindingStanceRevised, store.FindingStanceWithdrawn:
-	default:
-		return reviewwf.FollowupTaskResult{}, redactedOutputErr(fmt.Errorf("reviewer returned unsupported follow-up stance %q", payload.Stance))
-	}
-	bodyMD := strings.TrimSpace(payload.BodyMD)
-	if bodyMD == "" {
-		return reviewwf.FollowupTaskResult{}, redactedOutputErr(errors.New("reviewer returned empty follow-up body_md"))
-	}
-	hb.Update(ctx, sessionID, "Uploading follow-up reply")
-	if _, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &api.ReplyReviewFindingRequest{
-		ReplyToMessageID:  in.MessageID,
-		Reviewer:          reviewer,
-		SessionID:         sessionID,
-		Stance:            stance,
-		BodyMD:            bodyMD,
-		UpdatedSeverity:   normalizeFollowupOverride(payload.UpdatedSeverity),
-		UpdatedLikelihood: normalizeFollowupOverride(payload.UpdatedLikelihood),
-		References:        payload.References,
-	}); err != nil {
-		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, err)
-	}
-
-	return reviewwf.FollowupTaskResult{
-		Reviewer:  in.Reviewer,
-		NodeKey:   nodeKey,
-		SessionID: sessionID,
-	}, nil
-}
-
-func normalizeFollowupOverride(raw string) string {
-	clean := strings.ToLower(strings.TrimSpace(raw))
-	if clean == "" || clean == followupFieldUnchanged {
-		return ""
-	}
-	return clean
-}
-
 type workflowActivities struct {
 	callbacks WorkflowCallbacks
 }
@@ -1139,7 +874,6 @@ func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.Fina
 		ReviewID:        in.ReviewID,
 		AuditID:         in.AuditID,
 		FailedReviewers: failed,
-		RebuttalFailure: in.RebuttalFailure,
 	})
 	if err != nil {
 		return reviewwf.FinalizeAuditResult{}, classifyAPIError(ctx, err)
@@ -1166,20 +900,6 @@ func (a *workflowActivities) FinalizeAudit(ctx context.Context, in reviewwf.Fina
 	return reviewwf.FinalizeAuditResult{
 		CompletedNodeSessions: completedNodeSessions,
 	}, nil
-}
-
-func (a *workflowActivities) FailFollowup(ctx context.Context, in reviewwf.FailFollowupInput) error {
-	errText := cmp.Or(strings.TrimSpace(in.Error), "reviewer follow-up activity failed")
-	err := a.callbacks.RecordFailedFollowup(ctx, &store.RecordReviewFindingReplyInput{
-		ReviewID:         in.ReviewID,
-		AuditID:          in.AuditID,
-		FindingID:        in.FindingID,
-		ReplyToMessageID: in.MessageID,
-		Reviewer:         string(in.Reviewer),
-		Stance:           store.FindingStanceFailed,
-		BodyMD:           "Follow-up failed: " + errText,
-	})
-	return classifyAPIError(ctx, err)
 }
 
 func (a *workflowActivities) CancelAudit(ctx context.Context, in reviewwf.CancelAuditInput) error {
@@ -1547,13 +1267,6 @@ func resolveFreshCodexProfile(reviewer, bin, codexHome, effort, fallbackProfile 
 		return strings.TrimSpace(fallbackProfile), nil
 	}
 	return ensureCodexEffortProfile(codexHome, cleanEffort)
-}
-
-func classifyCodexProfileError(err error) error {
-	if strings.Contains(err.Error(), "invalid codex reasoning effort") {
-		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
-	}
-	return err
 }
 
 func validateSynthesisFindingIDs(synth *reviewwf.SynthesizeAuditResult, validIDs map[int64]struct{}) error {

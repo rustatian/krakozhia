@@ -30,7 +30,6 @@ import (
 const (
 	maxReviewerJSONLLineBytes = 4 << 20
 	maxReviewerStderrBytes    = 64 << 10
-	followupFieldUnchanged    = "unchanged"
 )
 
 // Strict JSON Schema for Pass 1 and delta code review output.
@@ -93,45 +92,9 @@ const reviewAuditOutputSchemaJSON = `{
   }
 }`
 
-// Strict JSON Schema for reviewer follow-up / rebuttal turns.
-const reviewFollowupOutputSchemaJSON = `{
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["stance", "body_md", "updated_severity", "updated_likelihood", "references"],
-  "properties": {
-    "stance": { "type": "string", "enum": ["maintained", "revised", "withdrawn"] },
-    "body_md": { "type": "string" },
-    "updated_severity": { "type": "string", "enum": ["unchanged", "critical", "high", "medium", "low"] },
-    "updated_likelihood": { "type": "string", "enum": ["unchanged", "high", "medium", "low"] },
-    "references": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["file_path", "symbol", "start_line", "end_line", "snippet"],
-        "properties": {
-          "file_path": { "type": "string" },
-          "symbol": { "type": "string" },
-          "start_line": { "type": "integer" },
-          "end_line": { "type": "integer" },
-          "snippet": { "type": "string" }
-        }
-      }
-    }
-  }
-}`
-
 type reviewerAuditPayload struct {
 	SummaryMD string                     `json:"summary_md"`
 	Findings  []store.ReviewFindingInput `json:"findings"`
-}
-
-type reviewerFollowupPayload struct {
-	Stance            string                      `json:"stance"`
-	BodyMD            string                      `json:"body_md"`
-	UpdatedSeverity   string                      `json:"updated_severity,omitempty"`
-	UpdatedLikelihood string                      `json:"updated_likelihood,omitempty"`
-	References        []store.ReviewCodeReference `json:"references,omitempty"`
 }
 
 // Strict JSON Schema for Stage 1 Planner output.
@@ -914,56 +877,4 @@ func isDeterministicCLIError(err error, stderr, output string) bool {
 	return slices.ContainsFunc(markers, func(m string) bool {
 		return strings.Contains(combined, m)
 	})
-}
-
-func buildReviewerFollowupPrompt(
-	detail *api.ReviewDetailResponse,
-	finding *store.ReviewFinding,
-	author string,
-	messageID int64,
-	question string,
-	ws *auditWorkspace,
-) string {
-	reviewSnapshotDir := filepath.Join(ws.refDir, "review")
-	prior := make([]reviewwf.FollowupMessageInput, 0, len(finding.Messages))
-	for i := range finding.Messages {
-		m := &finding.Messages[i]
-		if messageID > 0 && m.ID == messageID {
-			continue
-		}
-		prior = append(prior, reviewwf.FollowupMessageInput{
-			Author: m.Author,
-			Stance: m.Stance,
-			BodyMD: m.BodyMD,
-		})
-	}
-	in := reviewwf.FollowupPromptInput{
-		ReviewID:            detail.Review.ID,
-		RevisionLabel:       strconv.Itoa(detail.Revision.Revision),
-		FindingIDLabel:      strconv.FormatInt(finding.ID, 10),
-		FindingTitle:        finding.Title,
-		FilePath:            finding.FilePath,
-		Side:                finding.Side,
-		LineRangeLabel:      fmt.Sprintf("L%d-%d", finding.StartLine, finding.EndLine),
-		Severity:            finding.Severity,
-		Likelihood:          finding.Likelihood,
-		BodyMD:              finding.BodyMD,
-		TriggerMD:           finding.TriggerMD,
-		PriorMessages:       prior,
-		Author:              author,
-		Question:            question,
-		SnapshotDir:         reviewSnapshotDir,
-		KrakozhiaSkillPath:  filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"),
-		HostSkillCountLabel: strconv.Itoa(ws.hostSkillCount),
-		HostSkillsPath:      cmp.Or(ws.hostSkillsPath, filepath.Join(reviewSnapshotDir, "HOST_SKILLS.md")),
-		SkillDirs:           ws.skillDirs,
-		RepoMapDir:          ws.repoMapDir,
-	}
-	if ws.hasDesignDoc {
-		in.DesignDocPath = filepath.Join(reviewSnapshotDir, "DESIGN_DOC.md")
-	}
-	if ws.hasPriorTriage {
-		in.PriorTriagePath = filepath.Join(reviewSnapshotDir, "PRIOR_TRIAGE.md")
-	}
-	return reviewwf.BuildFollowupPrompt(&in)
 }

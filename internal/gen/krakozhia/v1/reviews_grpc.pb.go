@@ -23,13 +23,8 @@ const (
 	ReviewService_AddReviewRevision_FullMethodName          = "/krakozhia.v1.ReviewService/AddReviewRevision"
 	ReviewService_ListReviews_FullMethodName                = "/krakozhia.v1.ReviewService/ListReviews"
 	ReviewService_GetReview_FullMethodName                  = "/krakozhia.v1.ReviewService/GetReview"
-	ReviewService_GetReviewFile_FullMethodName              = "/krakozhia.v1.ReviewService/GetReviewFile"
-	ReviewService_CompareReviewFile_FullMethodName          = "/krakozhia.v1.ReviewService/CompareReviewFile"
-	ReviewService_SetReviewFileViewed_FullMethodName        = "/krakozhia.v1.ReviewService/SetReviewFileViewed"
 	ReviewService_UpdateReviewStatus_FullMethodName         = "/krakozhia.v1.ReviewService/UpdateReviewStatus"
 	ReviewService_DeleteReview_FullMethodName               = "/krakozhia.v1.ReviewService/DeleteReview"
-	ReviewService_CreateReviewComment_FullMethodName        = "/krakozhia.v1.ReviewService/CreateReviewComment"
-	ReviewService_UpdateReviewCommentStatus_FullMethodName  = "/krakozhia.v1.ReviewService/UpdateReviewCommentStatus"
 	ReviewService_GetReviewAuditContext_FullMethodName      = "/krakozhia.v1.ReviewService/GetReviewAuditContext"
 	ReviewService_StartReviewAudit_FullMethodName           = "/krakozhia.v1.ReviewService/StartReviewAudit"
 	ReviewService_ListReviewAudits_FullMethodName           = "/krakozhia.v1.ReviewService/ListReviewAudits"
@@ -42,8 +37,6 @@ const (
 	ReviewService_FailReviewAuditRun_FullMethodName         = "/krakozhia.v1.ReviewService/FailReviewAuditRun"
 	ReviewService_RetryReviewAuditRun_FullMethodName        = "/krakozhia.v1.ReviewService/RetryReviewAuditRun"
 	ReviewService_FinalizeReviewAudit_FullMethodName        = "/krakozhia.v1.ReviewService/FinalizeReviewAudit"
-	ReviewService_AskReviewFinding_FullMethodName           = "/krakozhia.v1.ReviewService/AskReviewFinding"
-	ReviewService_ReplyReviewFinding_FullMethodName         = "/krakozhia.v1.ReviewService/ReplyReviewFinding"
 	ReviewService_SetReviewFindingDecision_FullMethodName   = "/krakozhia.v1.ReviewService/SetReviewFindingDecision"
 	ReviewService_StageConfirmedFindings_FullMethodName     = "/krakozhia.v1.ReviewService/StageConfirmedFindings"
 	ReviewService_SubmitReviewFixPlan_FullMethodName        = "/krakozhia.v1.ReviewService/SubmitReviewFixPlan"
@@ -62,13 +55,8 @@ type ReviewServiceClient interface {
 	AddReviewRevision(ctx context.Context, in *AddReviewRevisionRequest, opts ...grpc.CallOption) (*AddReviewRevisionResponse, error)
 	ListReviews(ctx context.Context, in *ListReviewsRequest, opts ...grpc.CallOption) (*ListReviewsResponse, error)
 	GetReview(ctx context.Context, in *GetReviewRequest, opts ...grpc.CallOption) (*GetReviewResponse, error)
-	GetReviewFile(ctx context.Context, in *GetReviewFileRequest, opts ...grpc.CallOption) (*GetReviewFileResponse, error)
-	CompareReviewFile(ctx context.Context, in *CompareReviewFileRequest, opts ...grpc.CallOption) (*CompareReviewFileResponse, error)
-	SetReviewFileViewed(ctx context.Context, in *SetReviewFileViewedRequest, opts ...grpc.CallOption) (*SetReviewFileViewedResponse, error)
 	UpdateReviewStatus(ctx context.Context, in *UpdateReviewStatusRequest, opts ...grpc.CallOption) (*UpdateReviewStatusResponse, error)
 	DeleteReview(ctx context.Context, in *DeleteReviewRequest, opts ...grpc.CallOption) (*DeleteReviewResponse, error)
-	CreateReviewComment(ctx context.Context, in *CreateReviewCommentRequest, opts ...grpc.CallOption) (*CreateReviewCommentResponse, error)
-	UpdateReviewCommentStatus(ctx context.Context, in *UpdateReviewCommentStatusRequest, opts ...grpc.CallOption) (*UpdateReviewCommentStatusResponse, error)
 	GetReviewAuditContext(ctx context.Context, in *GetReviewAuditContextRequest, opts ...grpc.CallOption) (*GetReviewAuditContextResponse, error)
 	StartReviewAudit(ctx context.Context, in *StartReviewAuditRequest, opts ...grpc.CallOption) (*StartReviewAuditResponse, error)
 	ListReviewAudits(ctx context.Context, in *ListReviewAuditsRequest, opts ...grpc.CallOption) (*ListReviewAuditsResponse, error)
@@ -81,8 +69,6 @@ type ReviewServiceClient interface {
 	FailReviewAuditRun(ctx context.Context, in *FailReviewAuditRunRequest, opts ...grpc.CallOption) (*FailReviewAuditRunResponse, error)
 	RetryReviewAuditRun(ctx context.Context, in *RetryReviewAuditRunRequest, opts ...grpc.CallOption) (*RetryReviewAuditRunResponse, error)
 	FinalizeReviewAudit(ctx context.Context, in *FinalizeReviewAuditRequest, opts ...grpc.CallOption) (*FinalizeReviewAuditResponse, error)
-	AskReviewFinding(ctx context.Context, in *AskReviewFindingRequest, opts ...grpc.CallOption) (*AskReviewFindingResponse, error)
-	ReplyReviewFinding(ctx context.Context, in *ReplyReviewFindingRequest, opts ...grpc.CallOption) (*ReplyReviewFindingResponse, error)
 	SetReviewFindingDecision(ctx context.Context, in *SetReviewFindingDecisionRequest, opts ...grpc.CallOption) (*SetReviewFindingDecisionResponse, error)
 	StageConfirmedFindings(ctx context.Context, in *StageConfirmedFindingsRequest, opts ...grpc.CallOption) (*StageConfirmedFindingsResponse, error)
 	SubmitReviewFixPlan(ctx context.Context, in *SubmitReviewFixPlanRequest, opts ...grpc.CallOption) (*SubmitReviewFixPlanResponse, error)
@@ -141,36 +127,6 @@ func (c *reviewServiceClient) GetReview(ctx context.Context, in *GetReviewReques
 	return out, nil
 }
 
-func (c *reviewServiceClient) GetReviewFile(ctx context.Context, in *GetReviewFileRequest, opts ...grpc.CallOption) (*GetReviewFileResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(GetReviewFileResponse)
-	err := c.cc.Invoke(ctx, ReviewService_GetReviewFile_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *reviewServiceClient) CompareReviewFile(ctx context.Context, in *CompareReviewFileRequest, opts ...grpc.CallOption) (*CompareReviewFileResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(CompareReviewFileResponse)
-	err := c.cc.Invoke(ctx, ReviewService_CompareReviewFile_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *reviewServiceClient) SetReviewFileViewed(ctx context.Context, in *SetReviewFileViewedRequest, opts ...grpc.CallOption) (*SetReviewFileViewedResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SetReviewFileViewedResponse)
-	err := c.cc.Invoke(ctx, ReviewService_SetReviewFileViewed_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *reviewServiceClient) UpdateReviewStatus(ctx context.Context, in *UpdateReviewStatusRequest, opts ...grpc.CallOption) (*UpdateReviewStatusResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(UpdateReviewStatusResponse)
@@ -185,26 +141,6 @@ func (c *reviewServiceClient) DeleteReview(ctx context.Context, in *DeleteReview
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(DeleteReviewResponse)
 	err := c.cc.Invoke(ctx, ReviewService_DeleteReview_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *reviewServiceClient) CreateReviewComment(ctx context.Context, in *CreateReviewCommentRequest, opts ...grpc.CallOption) (*CreateReviewCommentResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(CreateReviewCommentResponse)
-	err := c.cc.Invoke(ctx, ReviewService_CreateReviewComment_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *reviewServiceClient) UpdateReviewCommentStatus(ctx context.Context, in *UpdateReviewCommentStatusRequest, opts ...grpc.CallOption) (*UpdateReviewCommentStatusResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(UpdateReviewCommentStatusResponse)
-	err := c.cc.Invoke(ctx, ReviewService_UpdateReviewCommentStatus_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -331,26 +267,6 @@ func (c *reviewServiceClient) FinalizeReviewAudit(ctx context.Context, in *Final
 	return out, nil
 }
 
-func (c *reviewServiceClient) AskReviewFinding(ctx context.Context, in *AskReviewFindingRequest, opts ...grpc.CallOption) (*AskReviewFindingResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(AskReviewFindingResponse)
-	err := c.cc.Invoke(ctx, ReviewService_AskReviewFinding_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *reviewServiceClient) ReplyReviewFinding(ctx context.Context, in *ReplyReviewFindingRequest, opts ...grpc.CallOption) (*ReplyReviewFindingResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(ReplyReviewFindingResponse)
-	err := c.cc.Invoke(ctx, ReviewService_ReplyReviewFinding_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *reviewServiceClient) SetReviewFindingDecision(ctx context.Context, in *SetReviewFindingDecisionRequest, opts ...grpc.CallOption) (*SetReviewFindingDecisionResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SetReviewFindingDecisionResponse)
@@ -448,13 +364,8 @@ type ReviewServiceServer interface {
 	AddReviewRevision(context.Context, *AddReviewRevisionRequest) (*AddReviewRevisionResponse, error)
 	ListReviews(context.Context, *ListReviewsRequest) (*ListReviewsResponse, error)
 	GetReview(context.Context, *GetReviewRequest) (*GetReviewResponse, error)
-	GetReviewFile(context.Context, *GetReviewFileRequest) (*GetReviewFileResponse, error)
-	CompareReviewFile(context.Context, *CompareReviewFileRequest) (*CompareReviewFileResponse, error)
-	SetReviewFileViewed(context.Context, *SetReviewFileViewedRequest) (*SetReviewFileViewedResponse, error)
 	UpdateReviewStatus(context.Context, *UpdateReviewStatusRequest) (*UpdateReviewStatusResponse, error)
 	DeleteReview(context.Context, *DeleteReviewRequest) (*DeleteReviewResponse, error)
-	CreateReviewComment(context.Context, *CreateReviewCommentRequest) (*CreateReviewCommentResponse, error)
-	UpdateReviewCommentStatus(context.Context, *UpdateReviewCommentStatusRequest) (*UpdateReviewCommentStatusResponse, error)
 	GetReviewAuditContext(context.Context, *GetReviewAuditContextRequest) (*GetReviewAuditContextResponse, error)
 	StartReviewAudit(context.Context, *StartReviewAuditRequest) (*StartReviewAuditResponse, error)
 	ListReviewAudits(context.Context, *ListReviewAuditsRequest) (*ListReviewAuditsResponse, error)
@@ -467,8 +378,6 @@ type ReviewServiceServer interface {
 	FailReviewAuditRun(context.Context, *FailReviewAuditRunRequest) (*FailReviewAuditRunResponse, error)
 	RetryReviewAuditRun(context.Context, *RetryReviewAuditRunRequest) (*RetryReviewAuditRunResponse, error)
 	FinalizeReviewAudit(context.Context, *FinalizeReviewAuditRequest) (*FinalizeReviewAuditResponse, error)
-	AskReviewFinding(context.Context, *AskReviewFindingRequest) (*AskReviewFindingResponse, error)
-	ReplyReviewFinding(context.Context, *ReplyReviewFindingRequest) (*ReplyReviewFindingResponse, error)
 	SetReviewFindingDecision(context.Context, *SetReviewFindingDecisionRequest) (*SetReviewFindingDecisionResponse, error)
 	StageConfirmedFindings(context.Context, *StageConfirmedFindingsRequest) (*StageConfirmedFindingsResponse, error)
 	SubmitReviewFixPlan(context.Context, *SubmitReviewFixPlanRequest) (*SubmitReviewFixPlanResponse, error)
@@ -499,26 +408,11 @@ func (UnimplementedReviewServiceServer) ListReviews(context.Context, *ListReview
 func (UnimplementedReviewServiceServer) GetReview(context.Context, *GetReviewRequest) (*GetReviewResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetReview not implemented")
 }
-func (UnimplementedReviewServiceServer) GetReviewFile(context.Context, *GetReviewFileRequest) (*GetReviewFileResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetReviewFile not implemented")
-}
-func (UnimplementedReviewServiceServer) CompareReviewFile(context.Context, *CompareReviewFileRequest) (*CompareReviewFileResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method CompareReviewFile not implemented")
-}
-func (UnimplementedReviewServiceServer) SetReviewFileViewed(context.Context, *SetReviewFileViewedRequest) (*SetReviewFileViewedResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method SetReviewFileViewed not implemented")
-}
 func (UnimplementedReviewServiceServer) UpdateReviewStatus(context.Context, *UpdateReviewStatusRequest) (*UpdateReviewStatusResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method UpdateReviewStatus not implemented")
 }
 func (UnimplementedReviewServiceServer) DeleteReview(context.Context, *DeleteReviewRequest) (*DeleteReviewResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteReview not implemented")
-}
-func (UnimplementedReviewServiceServer) CreateReviewComment(context.Context, *CreateReviewCommentRequest) (*CreateReviewCommentResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method CreateReviewComment not implemented")
-}
-func (UnimplementedReviewServiceServer) UpdateReviewCommentStatus(context.Context, *UpdateReviewCommentStatusRequest) (*UpdateReviewCommentStatusResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method UpdateReviewCommentStatus not implemented")
 }
 func (UnimplementedReviewServiceServer) GetReviewAuditContext(context.Context, *GetReviewAuditContextRequest) (*GetReviewAuditContextResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetReviewAuditContext not implemented")
@@ -555,12 +449,6 @@ func (UnimplementedReviewServiceServer) RetryReviewAuditRun(context.Context, *Re
 }
 func (UnimplementedReviewServiceServer) FinalizeReviewAudit(context.Context, *FinalizeReviewAuditRequest) (*FinalizeReviewAuditResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method FinalizeReviewAudit not implemented")
-}
-func (UnimplementedReviewServiceServer) AskReviewFinding(context.Context, *AskReviewFindingRequest) (*AskReviewFindingResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method AskReviewFinding not implemented")
-}
-func (UnimplementedReviewServiceServer) ReplyReviewFinding(context.Context, *ReplyReviewFindingRequest) (*ReplyReviewFindingResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method ReplyReviewFinding not implemented")
 }
 func (UnimplementedReviewServiceServer) SetReviewFindingDecision(context.Context, *SetReviewFindingDecisionRequest) (*SetReviewFindingDecisionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SetReviewFindingDecision not implemented")
@@ -679,60 +567,6 @@ func _ReviewService_GetReview_Handler(srv interface{}, ctx context.Context, dec 
 	return interceptor(ctx, in, info, handler)
 }
 
-func _ReviewService_GetReviewFile_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GetReviewFileRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ReviewServiceServer).GetReviewFile(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: ReviewService_GetReviewFile_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ReviewServiceServer).GetReviewFile(ctx, req.(*GetReviewFileRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _ReviewService_CompareReviewFile_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(CompareReviewFileRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ReviewServiceServer).CompareReviewFile(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: ReviewService_CompareReviewFile_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ReviewServiceServer).CompareReviewFile(ctx, req.(*CompareReviewFileRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _ReviewService_SetReviewFileViewed_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(SetReviewFileViewedRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ReviewServiceServer).SetReviewFileViewed(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: ReviewService_SetReviewFileViewed_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ReviewServiceServer).SetReviewFileViewed(ctx, req.(*SetReviewFileViewedRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _ReviewService_UpdateReviewStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(UpdateReviewStatusRequest)
 	if err := dec(in); err != nil {
@@ -765,42 +599,6 @@ func _ReviewService_DeleteReview_Handler(srv interface{}, ctx context.Context, d
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ReviewServiceServer).DeleteReview(ctx, req.(*DeleteReviewRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _ReviewService_CreateReviewComment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(CreateReviewCommentRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ReviewServiceServer).CreateReviewComment(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: ReviewService_CreateReviewComment_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ReviewServiceServer).CreateReviewComment(ctx, req.(*CreateReviewCommentRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _ReviewService_UpdateReviewCommentStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(UpdateReviewCommentStatusRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ReviewServiceServer).UpdateReviewCommentStatus(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: ReviewService_UpdateReviewCommentStatus_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ReviewServiceServer).UpdateReviewCommentStatus(ctx, req.(*UpdateReviewCommentStatusRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1021,42 +819,6 @@ func _ReviewService_FinalizeReviewAudit_Handler(srv interface{}, ctx context.Con
 	return interceptor(ctx, in, info, handler)
 }
 
-func _ReviewService_AskReviewFinding_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(AskReviewFindingRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ReviewServiceServer).AskReviewFinding(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: ReviewService_AskReviewFinding_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ReviewServiceServer).AskReviewFinding(ctx, req.(*AskReviewFindingRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _ReviewService_ReplyReviewFinding_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(ReplyReviewFindingRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ReviewServiceServer).ReplyReviewFinding(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: ReviewService_ReplyReviewFinding_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ReviewServiceServer).ReplyReviewFinding(ctx, req.(*ReplyReviewFindingRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _ReviewService_SetReviewFindingDecision_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SetReviewFindingDecisionRequest)
 	if err := dec(in); err != nil {
@@ -1218,32 +980,12 @@ var ReviewService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _ReviewService_GetReview_Handler,
 		},
 		{
-			MethodName: "GetReviewFile",
-			Handler:    _ReviewService_GetReviewFile_Handler,
-		},
-		{
-			MethodName: "CompareReviewFile",
-			Handler:    _ReviewService_CompareReviewFile_Handler,
-		},
-		{
-			MethodName: "SetReviewFileViewed",
-			Handler:    _ReviewService_SetReviewFileViewed_Handler,
-		},
-		{
 			MethodName: "UpdateReviewStatus",
 			Handler:    _ReviewService_UpdateReviewStatus_Handler,
 		},
 		{
 			MethodName: "DeleteReview",
 			Handler:    _ReviewService_DeleteReview_Handler,
-		},
-		{
-			MethodName: "CreateReviewComment",
-			Handler:    _ReviewService_CreateReviewComment_Handler,
-		},
-		{
-			MethodName: "UpdateReviewCommentStatus",
-			Handler:    _ReviewService_UpdateReviewCommentStatus_Handler,
 		},
 		{
 			MethodName: "GetReviewAuditContext",
@@ -1292,14 +1034,6 @@ var ReviewService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "FinalizeReviewAudit",
 			Handler:    _ReviewService_FinalizeReviewAudit_Handler,
-		},
-		{
-			MethodName: "AskReviewFinding",
-			Handler:    _ReviewService_AskReviewFinding_Handler,
-		},
-		{
-			MethodName: "ReplyReviewFinding",
-			Handler:    _ReviewService_ReplyReviewFinding_Handler,
 		},
 		{
 			MethodName: "SetReviewFindingDecision",

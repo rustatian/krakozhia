@@ -129,45 +129,6 @@ func reviewDiagramToProto(d *store.ReviewDiagram) *pb.ReviewDiagram {
 	}
 }
 
-func commentAuthorToProto(raw string) pb.CommentAuthor {
-	switch raw {
-	case store.CommentAuthorHuman:
-		return pb.CommentAuthor_COMMENT_AUTHOR_HUMAN
-	case store.CommentAuthorAgent:
-		return pb.CommentAuthor_COMMENT_AUTHOR_AGENT
-	default:
-		return pb.CommentAuthor_COMMENT_AUTHOR_UNSPECIFIED
-	}
-}
-
-func commentStatusToProto(raw string) pb.CommentStatus {
-	switch raw {
-	case store.CommentStatusOpen:
-		return pb.CommentStatus_COMMENT_STATUS_OPEN
-	case store.CommentStatusAddressed:
-		return pb.CommentStatus_COMMENT_STATUS_ADDRESSED
-	case store.CommentStatusResolved:
-		return pb.CommentStatus_COMMENT_STATUS_RESOLVED
-	default:
-		return pb.CommentStatus_COMMENT_STATUS_UNSPECIFIED
-	}
-}
-
-func commentStatusFromProto(st pb.CommentStatus) (string, error) {
-	switch st {
-	case pb.CommentStatus_COMMENT_STATUS_UNSPECIFIED:
-		return "", nil
-	case pb.CommentStatus_COMMENT_STATUS_OPEN:
-		return store.CommentStatusOpen, nil
-	case pb.CommentStatus_COMMENT_STATUS_ADDRESSED:
-		return store.CommentStatusAddressed, nil
-	case pb.CommentStatus_COMMENT_STATUS_RESOLVED:
-		return store.CommentStatusResolved, nil
-	default:
-		return "", fmt.Errorf("%w: invalid comment status %d", store.ErrInvalidInput, st)
-	}
-}
-
 func commentSideToProto(raw string) pb.CommentSide {
 	switch raw {
 	case store.SideAfter:
@@ -176,8 +137,6 @@ func commentSideToProto(raw string) pb.CommentSide {
 		return pb.CommentSide_COMMENT_SIDE_BEFORE
 	case store.SideGeneral:
 		return pb.CommentSide_COMMENT_SIDE_GENERAL
-	case store.SideFile:
-		return pb.CommentSide_COMMENT_SIDE_FILE
 	default:
 		return pb.CommentSide_COMMENT_SIDE_UNSPECIFIED
 	}
@@ -193,8 +152,6 @@ func commentSideFromProto(side pb.CommentSide) (string, error) {
 		return store.SideBefore, nil
 	case pb.CommentSide_COMMENT_SIDE_GENERAL:
 		return store.SideGeneral, nil
-	case pb.CommentSide_COMMENT_SIDE_FILE:
-		return store.SideFile, nil
 	default:
 		return "", fmt.Errorf("%w: invalid comment side %d", store.ErrInvalidInput, side)
 	}

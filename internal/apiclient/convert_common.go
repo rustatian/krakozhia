@@ -127,30 +127,6 @@ func reviewDiagramFromProto(d *pb.ReviewDiagram) *store.ReviewDiagram {
 	}
 }
 
-func commentAuthorFromProto(a pb.CommentAuthor) string {
-	switch a {
-	case pb.CommentAuthor_COMMENT_AUTHOR_HUMAN:
-		return store.CommentAuthorHuman
-	case pb.CommentAuthor_COMMENT_AUTHOR_AGENT:
-		return store.CommentAuthorAgent
-	default:
-		return ""
-	}
-}
-
-func commentStatusFromProto(st pb.CommentStatus) string {
-	switch st {
-	case pb.CommentStatus_COMMENT_STATUS_OPEN:
-		return store.CommentStatusOpen
-	case pb.CommentStatus_COMMENT_STATUS_ADDRESSED:
-		return store.CommentStatusAddressed
-	case pb.CommentStatus_COMMENT_STATUS_RESOLVED:
-		return store.CommentStatusResolved
-	default:
-		return ""
-	}
-}
-
 func commentSideFromProto(s pb.CommentSide) string {
 	switch s {
 	case pb.CommentSide_COMMENT_SIDE_AFTER:
@@ -159,8 +135,6 @@ func commentSideFromProto(s pb.CommentSide) string {
 		return store.SideBefore
 	case pb.CommentSide_COMMENT_SIDE_GENERAL:
 		return store.SideGeneral
-	case pb.CommentSide_COMMENT_SIDE_FILE:
-		return store.SideFile
 	default:
 		return ""
 	}
@@ -176,8 +150,6 @@ func commentSideToProto(raw string) (pb.CommentSide, error) {
 		return pb.CommentSide_COMMENT_SIDE_BEFORE, nil
 	case store.SideGeneral:
 		return pb.CommentSide_COMMENT_SIDE_GENERAL, nil
-	case store.SideFile:
-		return pb.CommentSide_COMMENT_SIDE_FILE, nil
 	default:
 		return pb.CommentSide_COMMENT_SIDE_UNSPECIFIED, &APIError{
 			Code:    codes.InvalidArgument,

@@ -9,8 +9,8 @@ func TestBasePromptTemplatesUseSharedBuildersAndRules(t *testing.T) {
 	t.Parallel()
 
 	templates := BasePromptTemplates()
-	if len(templates) != 10 {
-		t.Fatalf("len(BasePromptTemplates()) = %d, want 10", len(templates))
+	if len(templates) != 9 {
+		t.Fatalf("len(BasePromptTemplates()) = %d, want 9", len(templates))
 	}
 	wantByID := map[string]struct {
 		category string
@@ -23,10 +23,6 @@ func TestBasePromptTemplatesUseSharedBuildersAndRules(t *testing.T) {
 		"delta-audit": {
 			category: "review",
 			markers:  []string{"DESIGN_DOC.md", "database-backed review skills", "PRIOR_TRIAGE.md", "Host skill directories (read-only):", "Previous revision <base_revision> snapshot (read-only):"},
-		},
-		"finding-followup": {
-			category: "review",
-			markers:  []string{"Read-only snapshot:", "Design document:", "Prior revision triage verdicts:", "Krakozhia skill:", "Available host skills catalog", "Host skill directories (read-only):"},
 		},
 		"review-planner": {
 			category: "review",

@@ -136,29 +136,6 @@ func (c *Client) StartAudit(ctx context.Context, workflowID string, in ReviewAud
 	return run.GetID(), run.GetFirstExecutionRunID(), nil
 }
 
-// RequestFollowup delivers a validated rebuttal or human question Update to the active run of an audit workflow chain.
-// It returns once the workflow Validator accepts the Update rather than blocking until the CLI activity completes.
-func (c *Client) RequestFollowup(ctx context.Context, workflowID, firstExecutionRunID string, req FollowupRequest) error {
-	if c == nil || c.tc == nil {
-		return errors.New("temporal client is not configured")
-	}
-	opts := client.UpdateWorkflowOptions{
-		UpdateID:     fmt.Sprintf("followup-%d-%d", req.FindingID, req.MessageID),
-		WorkflowID:   strings.TrimSpace(workflowID),
-		UpdateName:   UpdateFollowupRequest,
-		Args:         []any{req},
-		WaitForStage: client.WorkflowUpdateStageAccepted,
-	}
-	if rid := strings.TrimSpace(firstExecutionRunID); rid != "" {
-		opts.FirstExecutionRunID = rid
-	}
-	handle, err := c.tc.UpdateWorkflow(ctx, opts)
-	if err != nil {
-		return err
-	}
-	return checkAcceptedUpdateHandle(ctx, handle)
-}
-
 // RequestRetryNode delivers a validated retry Update for one failed graph node to the active run of an audit workflow chain.
 func (c *Client) RequestRetryNode(ctx context.Context, workflowID, firstExecutionRunID, nodeKey string, reviewer Reviewer) error {
 	if c == nil || c.tc == nil {

@@ -12,13 +12,8 @@ service ReviewService {
   rpc AddReviewRevision(AddReviewRevisionRequest) returns (AddReviewRevisionResponse);
   rpc ListReviews(ListReviewsRequest) returns (ListReviewsResponse);
   rpc GetReview(GetReviewRequest) returns (GetReviewResponse);
-  rpc GetReviewFile(GetReviewFileRequest) returns (GetReviewFileResponse);
-  rpc CompareReviewFile(CompareReviewFileRequest) returns (CompareReviewFileResponse);
-  rpc SetReviewFileViewed(SetReviewFileViewedRequest) returns (SetReviewFileViewedResponse);
   rpc UpdateReviewStatus(UpdateReviewStatusRequest) returns (UpdateReviewStatusResponse);
   rpc DeleteReview(DeleteReviewRequest) returns (DeleteReviewResponse);
-  rpc CreateReviewComment(CreateReviewCommentRequest) returns (CreateReviewCommentResponse);
-  rpc UpdateReviewCommentStatus(UpdateReviewCommentStatusRequest) returns (UpdateReviewCommentStatusResponse);
 
   rpc GetReviewAuditContext(GetReviewAuditContextRequest) returns (GetReviewAuditContextResponse);
   rpc StartReviewAudit(StartReviewAuditRequest) returns (StartReviewAuditResponse);
@@ -33,8 +28,6 @@ service ReviewService {
   rpc RetryReviewAuditRun(RetryReviewAuditRunRequest) returns (RetryReviewAuditRunResponse);
   rpc FinalizeReviewAudit(FinalizeReviewAuditRequest) returns (FinalizeReviewAuditResponse);
 
-  rpc AskReviewFinding(AskReviewFindingRequest) returns (AskReviewFindingResponse);
-  rpc ReplyReviewFinding(ReplyReviewFindingRequest) returns (ReplyReviewFindingResponse);
   rpc SetReviewFindingDecision(SetReviewFindingDecisionRequest) returns (SetReviewFindingDecisionResponse);
   rpc StageConfirmedFindings(StageConfirmedFindingsRequest) returns (StageConfirmedFindingsResponse);
   rpc SubmitReviewFixPlan(SubmitReviewFixPlanRequest) returns (SubmitReviewFixPlanResponse);
@@ -101,13 +94,13 @@ message ReviewTestEntry {
 }
 
 message ReviewRevision {
+  reserved 7;
   string review_id = 1;
   int32 revision = 2;
   string head_sha = 3;
   string summary_md = 4;
   string step_summary_md = 5;
   repeated ReviewTestEntry tests = 6;
-  repeated string reading_order = 7;
   ReviewDiagram diagram = 8;
   string diagram_mermaid = 9;
   int32 guidance_from_revision = 10;
@@ -119,6 +112,7 @@ message ReviewRevision {
 }
 
 message ReviewFile {
+  reserved 16;
   int64 id = 1;
   string review_id = 2;
   int32 revision = 3;
@@ -134,10 +128,10 @@ message ReviewFile {
   string after_sha = 13;
   string unified_diff = 14;
   string omitted_reason = 15;
-  bool viewed = 16;
 }
 
 message ReviewFileMeta {
+  reserved 13;
   int64 id = 1;
   string review_id = 2;
   int32 revision = 3;
@@ -150,31 +144,6 @@ message ReviewFileMeta {
   string before_sha = 10;
   string after_sha = 11;
   string omitted_reason = 12;
-  bool viewed = 13;
-}
-
-message ReviewComment {
-  int64 id = 1;
-  string review_id = 2;
-  int32 revision = 3;
-  optional int64 parent_id = 4;
-  string file_path = 5;
-  CommentSide side = 6;
-  int32 start_line = 7;
-  int32 end_line = 8;
-  string code_snippet = 9;
-  CommentAuthor author = 10;
-  string body = 11;
-  CommentStatus status = 12;
-  repeated CodeReference references = 13;
-  google.protobuf.Timestamp created_at = 14;
-  google.protobuf.Timestamp updated_at = 15;
-}
-
-message ReviewCommentThread {
-  reserved 3;
-  ReviewComment root = 1;
-  repeated ReviewComment replies = 2;
 }
 
 message ReviewGraphEdge {
@@ -225,19 +194,8 @@ message ReviewAuditRun {
   string skip_reason = 22;
 }
 
-message ReviewFindingMessage {
-  int64 id = 1;
-  int64 finding_id = 2;
-  int64 reply_to_message_id = 3;
-  FindingMessageAuthor author = 4;
-  string reviewer = 5;
-  FindingStance stance = 6;
-  string body_md = 7;
-  repeated CodeReference references = 8;
-  google.protobuf.Timestamp created_at = 9;
-}
-
 message ReviewFinding {
+  reserved 22, 25;
   int64 id = 1;
   string audit_id = 2;
   string review_id = 3;
@@ -259,10 +217,8 @@ message ReviewFinding {
   repeated CodeReference references = 19;
   FindingTriageStatus triage_status = 20;
   string main_agent_note = 21;
-  int32 main_agent_rebuttals = 22;
   FindingFixDecision human_decision = 23;
   int32 fixed_in_revision = 24;
-  repeated ReviewFindingMessage messages = 25;
   google.protobuf.Timestamp created_at = 26;
   google.protobuf.Timestamp updated_at = 27;
   string node_key = 28;
@@ -351,14 +307,14 @@ message ListReviewsResponse {
 }
 
 message GetReviewRequest {
+  reserved 4;
   string review_id = 1;
   int32 revision = 2;
   FilesMode files_mode = 3;
-  int32 compare_revision = 4;
 }
 
 message GetReviewResponse {
-  reserved 6, 12;
+  reserved 6, 11, 12, 13;
   string url = 1;
   string audit_workflow_url = 2;
   string temporal_ui_url = 3;
@@ -368,47 +324,7 @@ message GetReviewResponse {
   ReviewRevision revision = 8;
   repeated ReviewFile files = 9;
   repeated ReviewFileMeta files_meta = 10;
-  repeated ReviewFileMeta compare_files_meta = 11;
-  repeated ReviewCommentThread comments = 13;
   ReviewAuditDetail latest_audit = 14;
-}
-
-message GetReviewFileRequest {
-  string review_id = 1;
-  int64 file_id = 2;
-}
-
-message GetReviewFileResponse {
-  ReviewFile file = 1;
-}
-
-message CompareReviewFileRequest {
-  string review_id = 1;
-  int32 base_revision = 2;
-  int32 head_revision = 3;
-  string path = 4;
-}
-
-message CompareReviewFileResponse {
-  string path = 1;
-  string old_path = 2;
-  FileChangeType change_type = 3;
-  string language = 4;
-  string before_content = 5;
-  string after_content = 6;
-  string omitted_reason = 7;
-  bool unchanged = 8;
-}
-
-message SetReviewFileViewedRequest {
-  string review_id = 1;
-  int64 file_id = 2;
-  bool viewed = 3;
-}
-
-message SetReviewFileViewedResponse {
-  int64 file_id = 1;
-  bool viewed = 2;
 }
 
 message UpdateReviewStatusRequest {
@@ -429,42 +345,14 @@ message DeleteReviewResponse {
   string deleted = 1;
 }
 
-message CreateReviewCommentRequest {
-  string review_id = 1;
-  int32 revision = 2;
-  optional int64 parent_id = 3;
-  string file_path = 4;
-  CommentSide side = 5;
-  int32 start_line = 6;
-  int32 end_line = 7;
-  string code_snippet = 8;
-  string body = 9;
-  repeated CodeReference references = 10;
-}
-
-message CreateReviewCommentResponse {
-  ReviewComment comment = 1;
-}
-
-message UpdateReviewCommentStatusRequest {
-  string review_id = 1;
-  int64 comment_id = 2;
-  CommentStatus status = 3;
-}
-
-message UpdateReviewCommentStatusResponse {
-  ReviewComment comment = 1;
-}
-
 message ReviewAuditDetailPayload {
-  reserved 7;
+  reserved 7, 8;
   string url = 1;
   string audit_workflow_url = 2;
   Review review = 3;
   repeated ReviewRevisionInfo revisions = 4;
   ReviewRevision revision = 5;
   repeated ReviewFile files = 6;
-  repeated ReviewCommentThread comments = 8;
   ReviewAuditDetail latest_audit = 9;
 }
 
@@ -531,33 +419,31 @@ message GetReviewAuditPromptsRequest {
 }
 
 enum ReviewAuditPromptPhase {
+  reserved 2;
   REVIEW_AUDIT_PROMPT_PHASE_UNSPECIFIED = 0;
   REVIEW_AUDIT_PROMPT_PHASE_PASS1 = 1;
-  REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP = 2;
   REVIEW_AUDIT_PROMPT_PHASE_PLANNER = 3;
   REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER = 4;
 }
 
 message ReviewAuditPromptHistoryEntry {
+  reserved 6, 7;
   int64 id = 1;
   string audit_id = 2;
   string node_key = 3;
   int32 attempt = 4;
   ReviewAuditPromptPhase phase = 5;
-  optional int64 finding_id = 6;
-  optional int64 message_id = 7;
   string prompt_md = 8;
   repeated InjectedContextItem injected_context = 9;
   google.protobuf.Timestamp created_at = 10;
 }
 
 message RecordReviewAuditPromptRequest {
+  reserved 5, 6;
   string review_id = 1;
   string audit_id = 2;
   string node_key = 3;
   ReviewAuditPromptPhase phase = 4;
-  optional int64 finding_id = 5;
-  optional int64 message_id = 6;
   string prompt_md = 7;
   repeated InjectedContextItem injected_context = 8;
 }
@@ -649,42 +535,13 @@ message FailedReviewerRun {
 }
 
 message FinalizeReviewAuditRequest {
+  reserved 4;
   string review_id = 1;
   string audit_id = 2;
   repeated FailedReviewerRun failed_reviewers = 3;
-  string rebuttal_failure = 4;
 }
 
 message FinalizeReviewAuditResponse {
-  ReviewAuditDetail audit = 1;
-}
-
-message AskReviewFindingRequest {
-  string review_id = 1;
-  string audit_id = 2;
-  int64 finding_id = 3;
-  string body_md = 4;
-}
-
-message AskReviewFindingResponse {
-  ReviewAuditDetail audit = 1;
-}
-
-message ReplyReviewFindingRequest {
-  string review_id = 1;
-  string audit_id = 2;
-  int64 finding_id = 3;
-  int64 reply_to_message_id = 4;
-  string reviewer = 5;
-  string session_id = 6;
-  FindingStance stance = 7;
-  string body_md = 8;
-  FindingSeverity updated_severity = 9;
-  FindingLikelihood updated_likelihood = 10;
-  repeated CodeReference references = 11;
-}
-
-message ReplyReviewFindingResponse {
   ReviewAuditDetail audit = 1;
 }
 
@@ -720,23 +577,24 @@ message SubmitReviewFixPlanResponse {
 }
 
 message WatchReviewEventsRequest {
+  reserved 3;
   string review_id = 1;
   StreamRole role = 2;
-  int64 after_comment = 3;
   bool ignore_approved = 4;
   int32 ignore_approved_revision = 5;
 }
 
 message ReviewInitialState {
+  reserved 6;
   string review_id = 1;
   ReviewStatus review_status = 2;
   int32 current_revision = 3;
   AgentPresenceStatus agent_status = 4;
   int32 watchers = 5;
-  int64 replying_comment_id = 6;
 }
 
 message ReviewEvent {
+  reserved 8, 9, 10, 13, 14;
   string event = 1;
   string review_id = 2;
   int32 revision = 3;
@@ -744,13 +602,8 @@ message ReviewEvent {
   string audit_id = 5;
   string audit_status = 6;
   int64 finding_id = 7;
-  ReviewComment comment = 8;
-  int64 file_id = 9;
-  optional bool viewed = 10;
   AgentPresenceStatus agent_status = 11;
   int32 watchers = 12;
-  int64 replying_comment_id = 13;
-  int64 next_after_comment = 14;
   ReviewAuditDetail audit_detail = 15;
   ReviewSummary review_summary = 16;
 }

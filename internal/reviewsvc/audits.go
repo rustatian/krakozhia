@@ -616,72 +616,6 @@ func (s *Service) RetryAuditNode(ctx context.Context, reviewID, auditID, nodeKey
 	return detail, nil
 }
 
-// AskFinding posts a human follow-up question on an audit finding and dispatches a Temporal reviewer followup.
-func (s *Service) AskFinding(ctx context.Context, reviewID, auditID string, findingID int64, bodyMD string) (store.ReviewAuditDetail, error) {
-	if s.auditWF == nil {
-		return store.ReviewAuditDetail{}, httpx.ServiceUnavailableError{Msg: "temporal audit workflow is not configured"}
-	}
-	res, err := s.store.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
-		ReviewID:  reviewID,
-		AuditID:   auditID,
-		FindingID: findingID,
-		Author:    store.FindingMessageAuthorHuman,
-		BodyMD:    bodyMD,
-	})
-	if err != nil {
-		return store.ReviewAuditDetail{}, err
-	}
-	if err := s.auditWF.RequestFollowup(ctx, res.Audit.WorkflowID, res.Audit.WorkflowRunID, reviewwf.FollowupRequest{
-		FindingID:       res.Finding.ID,
-		Reviewer:        reviewwf.NodeQueueReviewer(res.NodeKey, reviewwf.Reviewer(res.Finding.Reviewer)),
-		NodeKey:         res.NodeKey,
-		Model:           res.Model,
-		ReasoningEffort: res.ReasoningEffort,
-		Author:          reviewwf.FollowupAuthorHuman,
-		MessageID:       res.Message.ID,
-		SessionID:       res.SessionID,
-	}); err != nil {
-		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if revErr := s.store.RevertReviewFindingChallenge(revertCtx, res.Audit.ReviewID, res.Audit.ID, res.Finding.ID, res.Message.ID, store.FindingMessageAuthorHuman, res.PreviousAuditError); revErr != nil {
-			slog.Warn("revert human question after temporal update failure", "audit_id", res.Audit.ID, "finding_id", res.Finding.ID, "error", revErr)
-		}
-		return store.ReviewAuditDetail{}, wrapTemporalUpdateErr("request temporal followup", err)
-	}
-	detail, err := s.store.GetReviewAudit(ctx, reviewID, res.Audit.ID)
-	if err != nil {
-		s.publishAuditEvent(ctx, "audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID, auditPublishOpts{
-			detailLoaded: true,
-		})
-		return store.ReviewAuditDetail{}, err
-	}
-	s.publishAuditEvent(ctx, "audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID, auditPublishOpts{
-		detail:       &detail,
-		detailLoaded: true,
-	})
-	return detail, nil
-}
-
-// ReplyFinding records a reviewer response to a main-agent rebuttal or human follow-up question.
-func (s *Service) ReplyFinding(ctx context.Context, in *store.RecordReviewFindingReplyInput) (api.ReviewAuditDetailResponse, error) {
-	detail, err := s.store.RecordReviewFindingReply(ctx, in)
-	if err != nil {
-		return api.ReviewAuditDetailResponse{}, err
-	}
-	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, in.FindingID, auditPublishOpts{
-		detail:       &detail,
-		detailLoaded: true,
-	})
-	if detail.Audit.Status == store.AuditStatusAwaitingTriage {
-		s.publishAuditEvent(ctx, "agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, in.FindingID, auditPublishOpts{
-			detail:        &detail,
-			detailLoaded:  true,
-			skipWorkspace: true,
-		})
-	}
-	return s.auditDetailResponse(&detail), nil
-}
-
 // SetFindingDecision persists one primary finding's fix-queue decision and notifies SSE watchers.
 func (s *Service) SetFindingDecision(ctx context.Context, reviewID, auditID string, findingID int64, decision string) (store.ReviewAuditDetail, error) {
 	detail, err := s.store.SetReviewFindingHumanDecision(ctx, &store.SetReviewFindingDecisionInput{
@@ -786,49 +720,6 @@ func (s *Service) getReviewFindingsMCP(ctx context.Context, in *mcpGetReviewFind
 		return api.ReviewAuditDetailResponse{}, store.ErrNotFound
 	}
 	return s.auditDetailResponse(latest), nil
-}
-
-func (s *Service) challengeReviewFindingMCP(ctx context.Context, in *mcpChallengeReviewFindingInput) (mcpChallengeReviewFindingOutput, error) {
-	if in == nil {
-		return mcpChallengeReviewFindingOutput{}, httpx.BadRequestError{Msg: "challenge input is required"}
-	}
-	if s.auditWF == nil {
-		return mcpChallengeReviewFindingOutput{}, httpx.ServiceUnavailableError{Msg: "temporal audit workflow is not configured"}
-	}
-	res, err := s.store.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
-		ReviewID:   in.ReviewID,
-		FindingID:  in.FindingID,
-		Author:     store.FindingMessageAuthorMainAgent,
-		BodyMD:     in.BodyMD,
-		References: in.References,
-	})
-	if err != nil {
-		return mcpChallengeReviewFindingOutput{}, err
-	}
-	if err := s.auditWF.RequestFollowup(ctx, res.Audit.WorkflowID, res.Audit.WorkflowRunID, reviewwf.FollowupRequest{
-		FindingID:       res.Finding.ID,
-		Reviewer:        reviewwf.NodeQueueReviewer(res.NodeKey, reviewwf.Reviewer(res.Finding.Reviewer)),
-		NodeKey:         res.NodeKey,
-		Model:           res.Model,
-		ReasoningEffort: res.ReasoningEffort,
-		Author:          reviewwf.FollowupAuthorMainAgent,
-		MessageID:       res.Message.ID,
-		SessionID:       res.SessionID,
-	}); err != nil {
-		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		if revErr := s.store.RevertReviewFindingChallenge(revertCtx, res.Audit.ReviewID, res.Audit.ID, res.Finding.ID, res.Message.ID, store.FindingMessageAuthorMainAgent, res.PreviousAuditError); revErr != nil {
-			slog.Warn("revert main agent challenge after temporal update failure", "audit_id", res.Audit.ID, "finding_id", res.Finding.ID, "error", revErr)
-		}
-		return mcpChallengeReviewFindingOutput{}, wrapTemporalUpdateErr("request temporal followup", err)
-	}
-	s.hub.noteAgentActivity(res.Audit.ReviewID)
-	s.publishAuditEvent(ctx, "audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID, auditPublishOpts{})
-	return mcpChallengeReviewFindingOutput{
-		Audit:   res.Audit,
-		Finding: res.Finding,
-		Message: res.Message,
-	}, nil
 }
 
 func (s *Service) triageReviewFindingsMCP(ctx context.Context, in *mcpTriageReviewFindingsInput) (api.ReviewAuditDetailResponse, error) {

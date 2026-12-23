@@ -46,8 +46,6 @@ func auditStatusFromProto(st pb.AuditStatus) string {
 		return store.AuditStatusReviewing
 	case pb.AuditStatus_AUDIT_STATUS_AWAITING_TRIAGE:
 		return store.AuditStatusAwaitingTriage
-	case pb.AuditStatus_AUDIT_STATUS_REBUTTAL_RUNNING:
-		return store.AuditStatusRebuttalRunning
 	case pb.AuditStatus_AUDIT_STATUS_AWAITING_HUMAN:
 		return store.AuditStatusAwaitingHuman
 	case pb.AuditStatus_AUDIT_STATUS_FIXES_APPROVED:
@@ -241,8 +239,6 @@ func findingTriageStatusFromProto(st pb.FindingTriageStatus) string {
 		return store.FindingTriagePending
 	case pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_CONFIRMED:
 		return store.FindingTriageConfirmed
-	case pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_DISPUTED:
-		return store.FindingTriageDisputed
 	case pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_DISMISSED:
 		return store.FindingTriageDismissed
 	default:
@@ -260,62 +256,6 @@ func findingFixDecisionFromProto(d pb.FindingFixDecision) string {
 		return store.FindingHumanRejected
 	default:
 		return ""
-	}
-}
-
-func findingMessageAuthorFromProto(a pb.FindingMessageAuthor) string {
-	switch a {
-	case pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT:
-		return store.FindingMessageAuthorMainAgent
-	case pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_HUMAN:
-		return store.FindingMessageAuthorHuman
-	case pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_REVIEWER:
-		return store.FindingMessageAuthorReviewer
-	default:
-		return ""
-	}
-}
-
-func findingStanceFromProto(st pb.FindingStance) string {
-	switch st {
-	case pb.FindingStance_FINDING_STANCE_CHALLENGE:
-		return store.FindingStanceChallenge
-	case pb.FindingStance_FINDING_STANCE_QUESTION:
-		return store.FindingStanceQuestion
-	case pb.FindingStance_FINDING_STANCE_MAINTAINED:
-		return store.FindingStanceMaintained
-	case pb.FindingStance_FINDING_STANCE_REVISED:
-		return store.FindingStanceRevised
-	case pb.FindingStance_FINDING_STANCE_WITHDRAWN:
-		return store.FindingStanceWithdrawn
-	case pb.FindingStance_FINDING_STANCE_FAILED:
-		return store.FindingStanceFailed
-	default:
-		return ""
-	}
-}
-
-func findingStanceToProto(raw string) (pb.FindingStance, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "":
-		return pb.FindingStance_FINDING_STANCE_UNSPECIFIED, nil
-	case store.FindingStanceChallenge:
-		return pb.FindingStance_FINDING_STANCE_CHALLENGE, nil
-	case store.FindingStanceQuestion:
-		return pb.FindingStance_FINDING_STANCE_QUESTION, nil
-	case store.FindingStanceMaintained:
-		return pb.FindingStance_FINDING_STANCE_MAINTAINED, nil
-	case store.FindingStanceRevised:
-		return pb.FindingStance_FINDING_STANCE_REVISED, nil
-	case store.FindingStanceWithdrawn:
-		return pb.FindingStance_FINDING_STANCE_WITHDRAWN, nil
-	case store.FindingStanceFailed:
-		return pb.FindingStance_FINDING_STANCE_FAILED, nil
-	default:
-		return pb.FindingStance_FINDING_STANCE_UNSPECIFIED, &APIError{
-			Code:    codes.InvalidArgument,
-			Message: fmt.Sprintf("invalid finding stance %q", raw),
-		}
 	}
 }
 
@@ -412,54 +352,35 @@ func reviewFindingFromProto(f *pb.ReviewFinding) store.ReviewFinding {
 	if f == nil {
 		return store.ReviewFinding{}
 	}
-	msgs := make([]store.ReviewFindingMessage, 0, len(f.GetMessages()))
-	for _, m := range f.GetMessages() {
-		if m == nil {
-			continue
-		}
-		msgs = append(msgs, store.ReviewFindingMessage{
-			ID:               m.GetId(),
-			FindingID:        m.GetFindingId(),
-			ReplyToMessageID: m.GetReplyToMessageId(),
-			Author:           findingMessageAuthorFromProto(m.GetAuthor()),
-			Reviewer:         m.GetReviewer(),
-			Stance:           findingStanceFromProto(m.GetStance()),
-			BodyMD:           m.GetBodyMd(),
-			References:       codeReferencesFromProto(m.GetReferences()),
-			CreatedAt:        fromTimestamp(m.GetCreatedAt()),
-		})
-	}
 	return store.ReviewFinding{
-		ID:                 f.GetId(),
-		AuditID:            f.GetAuditId(),
-		ReviewID:           f.GetReviewId(),
-		Revision:           int(f.GetRevision()),
-		Reviewer:           f.GetReviewer(),
-		NodeKey:            f.GetNodeKey(),
-		DuplicateOfID:      f.DuplicateOfId,
-		Severity:           findingSeverityFromProto(f.GetSeverity()),
-		Likelihood:         findingLikelihoodFromProto(f.GetLikelihood()),
-		Category:           findingCategoryFromProto(f.GetCategory()),
-		FilePath:           f.GetFilePath(),
-		Side:               commentSideFromProto(f.GetSide()),
-		StartLine:          int(f.GetStartLine()),
-		EndLine:            int(f.GetEndLine()),
-		CodeSnippet:        f.GetCodeSnippet(),
-		Title:              f.GetTitle(),
-		BodyMD:             f.GetBodyMd(),
-		TriggerMD:          f.GetTriggerMd(),
-		SuggestedFixMD:     f.GetSuggestedFixMd(),
-		References:         codeReferencesFromProto(f.GetReferences()),
-		TriageStatus:       findingTriageStatusFromProto(f.GetTriageStatus()),
-		MainAgentNote:      f.GetMainAgentNote(),
-		MainAgentRebuttals: int(f.GetMainAgentRebuttals()),
-		HumanDecision:      findingFixDecisionFromProto(f.GetHumanDecision()),
-		FixedInRevision:    int(f.GetFixedInRevision()),
-		FoundByNodes:       f.GetFoundByNodes(),
-		AnchorVerified:     f.AnchorVerified,
-		Messages:           msgs,
-		CreatedAt:          fromTimestamp(f.GetCreatedAt()),
-		UpdatedAt:          fromTimestamp(f.GetUpdatedAt()),
+		ID:              f.GetId(),
+		AuditID:         f.GetAuditId(),
+		ReviewID:        f.GetReviewId(),
+		Revision:        int(f.GetRevision()),
+		Reviewer:        f.GetReviewer(),
+		NodeKey:         f.GetNodeKey(),
+		DuplicateOfID:   f.DuplicateOfId,
+		Severity:        findingSeverityFromProto(f.GetSeverity()),
+		Likelihood:      findingLikelihoodFromProto(f.GetLikelihood()),
+		Category:        findingCategoryFromProto(f.GetCategory()),
+		FilePath:        f.GetFilePath(),
+		Side:            commentSideFromProto(f.GetSide()),
+		StartLine:       int(f.GetStartLine()),
+		EndLine:         int(f.GetEndLine()),
+		CodeSnippet:     f.GetCodeSnippet(),
+		Title:           f.GetTitle(),
+		BodyMD:          f.GetBodyMd(),
+		TriggerMD:       f.GetTriggerMd(),
+		SuggestedFixMD:  f.GetSuggestedFixMd(),
+		References:      codeReferencesFromProto(f.GetReferences()),
+		TriageStatus:    findingTriageStatusFromProto(f.GetTriageStatus()),
+		MainAgentNote:   f.GetMainAgentNote(),
+		HumanDecision:   findingFixDecisionFromProto(f.GetHumanDecision()),
+		FixedInRevision: int(f.GetFixedInRevision()),
+		FoundByNodes:    f.GetFoundByNodes(),
+		AnchorVerified:  f.AnchorVerified,
+		CreatedAt:       fromTimestamp(f.GetCreatedAt()),
+		UpdatedAt:       fromTimestamp(f.GetUpdatedAt()),
 	}
 }
 
@@ -504,7 +425,6 @@ func reviewAuditDetailPayloadFromProto(urlResolver func(string) string, p *pb.Re
 		Revisions:        reviewRevisionInfosFromProto(p.GetRevisions()),
 		Revision:         reviewRevisionFromProto(p.GetRevision()),
 		Files:            reviewFilesFromProto(p.GetFiles()),
-		Comments:         reviewCommentThreadsFromProto(p.GetComments()),
 		LatestAudit:      reviewAuditDetailFromProto(p.GetLatestAudit()),
 	}
 }
@@ -530,8 +450,6 @@ func reviewAuditPromptPhaseToProto(phase string) (pb.ReviewAuditPromptPhase, err
 	switch phase {
 	case store.ReviewAuditPromptPhasePass1:
 		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PASS1, nil
-	case store.ReviewAuditPromptPhaseFollowup:
-		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP, nil
 	case store.ReviewAuditPromptPhasePlanner:
 		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PLANNER, nil
 	case store.ReviewAuditPromptPhaseSynthesizer:

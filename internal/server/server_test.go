@@ -62,12 +62,9 @@ func openServerTestStore(t *testing.T) *store.Store {
 }
 
 var expectedMCPTools = []string{
-	"challenge_review_finding",
 	"get_review",
-	"get_review_comments",
 	"get_review_findings",
 	"mark_findings_fixed",
-	"reply_review_comment",
 	"save_review_notes",
 	"triage_review_findings",
 }

@@ -39,19 +39,6 @@ type FailReviewAuditRunRequest struct {
 // FinalizeReviewAuditRequest reconciles workflow-observed failures when finalizing an audit pass.
 type FinalizeReviewAuditRequest struct {
 	FailedReviewers []store.FailedReviewerRun `json:"failed_reviewers,omitempty"`
-	RebuttalFailure string                    `json:"rebuttal_failure,omitempty"`
-}
-
-// ReplyReviewFindingRequest persists one reviewer's response to a main-agent rebuttal or human question.
-type ReplyReviewFindingRequest struct {
-	ReplyToMessageID  int64                       `json:"reply_to_message_id,omitzero"`
-	Reviewer          string                      `json:"reviewer"`
-	SessionID         string                      `json:"session_id,omitempty"`
-	Stance            string                      `json:"stance"`
-	BodyMD            string                      `json:"body_md"`
-	UpdatedSeverity   string                      `json:"updated_severity,omitempty"`
-	UpdatedLikelihood string                      `json:"updated_likelihood,omitempty"`
-	References        []store.ReviewCodeReference `json:"references,omitempty"`
 }
 
 // ReviewAuditContextResponse bundles review snapshots, prior revision triage verdicts, and matching review skills for review workers.

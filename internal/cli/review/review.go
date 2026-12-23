@@ -37,9 +37,9 @@ func NewCmd(env *clibase.Env) *cobra.Command {
 
 Standard Pre-Push Review Workflow:
 1. Run "krakozhia review push" on your feature branch to upload diffs and full-file snapshots as a draft revision.
-2. Call MCP "save_review_notes" to attach summary_md, tests, reading_order, and optional architecture diagram. Promoting Revision 1 starts the multi-agent Temporal audit when configured.
-3. Start "krakozhia review watch --timeout 0 <id>" in the background to receive live human questions, AI triage wakeups (agent_review.ready_for_triage), approved fix lists (findings.fix_approved), and status changes over the gRPC stream.
-4. Triage AI findings with MCP "get_review_findings", "challenge_review_finding", and "triage_review_findings". When fixes are approved or code changes are needed, push revision N+1 with "krakozhia review push --review <id>", update review notes with step_summary_md, call "mark_findings_fixed", and reply via MCP "reply_review_comment".`,
+2. Call MCP "save_review_notes" to attach summary_md, tests, and optional architecture diagram. Promoting Revision 1 starts the multi-agent Temporal audit when configured.
+3. Start "krakozhia review watch --timeout 0 <id>" in the background to receive AI triage wakeups (agent_review.ready_for_triage), approved fix lists (findings.fix_approved), and status changes over the gRPC stream.
+4. Triage AI findings with MCP "get_review_findings" and "triage_review_findings". When fixes are approved or code changes are needed, push revision N+1 with "krakozhia review push --review <id>", update review notes with step_summary_md, and call "mark_findings_fixed".`,
 		Example: `  krakozhia review push
   krakozhia review push --review rev_123
   krakozhia review watch --timeout 0 rev_123
@@ -235,8 +235,8 @@ func newReviewListCmd(env *clibase.Env) *cobra.Command {
 			for i := range rows {
 				r := &rows[i]
 				reviewURL := cmp.Or(r.URL, httpx.EntityURL("", "/reviews/", r.ID))
-				if _, err := fmt.Fprintf(env.Stdout, "%s  [%s rev=%d %s]  %s  (+%d -%d open_comments=%d)  %s  %s\n",
-					r.ID, r.Project, r.CurrentRevision, r.Status, r.Title, r.AddedLines, r.DeletedLines, r.OpenCommentCount, r.Branch, reviewURL); err != nil {
+				if _, err := fmt.Fprintf(env.Stdout, "%s  [%s rev=%d %s]  %s  (+%d -%d)  %s  %s\n",
+					r.ID, r.Project, r.CurrentRevision, r.Status, r.Title, r.AddedLines, r.DeletedLines, r.Branch, reviewURL); err != nil {
 					return err
 				}
 			}
@@ -251,25 +251,19 @@ func newReviewListCmd(env *clibase.Env) *cobra.Command {
 
 func newReviewWatchCmd(env *clibase.Env) *cobra.Command {
 	var (
-		afterComment   int64
 		timeout        time.Duration
 		ignoreApproved bool
 	)
 	cmd := &cobra.Command{
 		Use:   "watch <id>",
-		Short: "Wait for the next human comment, AI audit milestone, or status event on a review",
-		Long: `Connect to the review gRPC event stream, reconnect automatically on transient failures, print one JSON event when a human comments, an AI audit finishes Pass 1 (agent_review.ready_for_triage), a human approves fixes (findings.fix_approved), or the review status changes, and exit 0.
+		Short: "Wait for the next AI audit milestone or status event on a review",
+		Long: `Connect to the review gRPC event stream, reconnect automatically on transient failures, print one JSON event when an AI audit finishes Pass 1 (agent_review.ready_for_triage), a human approves fixes (findings.fix_approved), or the review status changes, and exit 0.
 Pass --timeout 0 to wait indefinitely (recommended for background agent watchers).
-After handling an event, restart watch with --after-comment <next_after_comment>.
-Omit --ignore-approved after pushing a new revision; use --ignore-approved only when watching an already-approved revision for late comments.`,
+Omit --ignore-approved after pushing a new revision; use --ignore-approved only when watching an already-approved revision for late status events.`,
 		Example: `  krakozhia review watch --timeout 0 rev_123
-  krakozhia review watch --after-comment 42 --timeout 0 rev_123
-  krakozhia review watch --after-comment 42 --ignore-approved --timeout 0 rev_123`,
+  krakozhia review watch --ignore-approved --timeout 0 rev_123`,
 		Args: clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			if afterComment < 0 {
-				return errors.New("--after-comment must be non-negative")
-			}
 			if timeout < 0 {
 				return errors.New("--timeout must be non-negative")
 			}
@@ -290,15 +284,14 @@ Omit --ignore-approved after pushing a new revision; use --ignore-approved only 
 				defer cancel()
 			}
 
-			ev, err := client.WatchReview(ctx, reviewID, afterComment, ignoreApproved)
+			ev, err := client.WatchReview(ctx, reviewID, ignoreApproved)
 			if err != nil {
 				if !errors.Is(err, context.DeadlineExceeded) || sigCtx.Err() != nil {
 					return err
 				}
 				ev = api.ReviewEvent{
-					Event:        "timeout",
-					ReviewID:     reviewID,
-					AfterComment: afterComment,
+					Event:    "timeout",
+					ReviewID: reviewID,
 				}
 			}
 
@@ -307,7 +300,6 @@ Omit --ignore-approved after pushing a new revision; use --ignore-approved only 
 			return enc.Encode(ev)
 		},
 	}
-	cmd.Flags().Int64Var(&afterComment, "after-comment", 0, "Only wake on human comments created after this comment ID")
 	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "Maximum wait duration before emitting timeout JSON (0 waits without timeout)")
 	cmd.Flags().BoolVar(&ignoreApproved, "ignore-approved", false, "Keep watching when the current revision is already approved; resets if a new revision is pushed")
 	return cmd
@@ -317,7 +309,7 @@ func newReviewDeleteCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "delete <id>",
 		Short:   "Permanently delete a code review",
-		Long:    "Delete a code review, all of its revisions, notes, and comments from the server.",
+		Long:    "Delete a code review, all of its revisions, notes, and audits from the server.",
 		Example: "  krakozhia review delete rev_123",
 		Args:    clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {

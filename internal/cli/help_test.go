@@ -109,9 +109,11 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 			name: "review_watch_help",
 			args: []string{"review", "watch", "--help"},
 			wantContains: []string{
-				"--after-comment",
 				"--timeout",
 				"--ignore-approved",
+			},
+			wantNotContain: []string{
+				"--after-comment",
 			},
 		},
 		{

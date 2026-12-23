@@ -214,9 +214,6 @@ type stubReviewAuditWF struct{}
 func (*stubReviewAuditWF) StartAudit(context.Context, string, reviewwf.ReviewAuditInput) (string, string, error) {
 	return "", "", nil
 }
-func (*stubReviewAuditWF) RequestFollowup(context.Context, string, string, reviewwf.FollowupRequest) error {
-	return nil
-}
 func (*stubReviewAuditWF) RequestRetryNode(context.Context, string, string, string, reviewwf.Reviewer) error {
 	return nil
 }

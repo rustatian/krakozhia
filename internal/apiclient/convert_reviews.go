@@ -195,7 +195,6 @@ func reviewSummaryFromProto(urlResolver func(string) string, s *pb.ReviewSummary
 		FileCount:            int(s.GetFileCount()),
 		AddedLines:           int(s.GetAddedLines()),
 		DeletedLines:         int(s.GetDeletedLines()),
-		OpenCommentCount:     int(s.GetOpenCommentCount()),
 		LatestRevisionStatus: revisionStatusFromProto(s.GetLatestRevisionStatus()),
 		AuditSummary:         reviewAuditSummaryFromProto(s.GetAuditSummary()),
 	}
@@ -243,7 +242,6 @@ func reviewRevisionFromProto(r *pb.ReviewRevision) store.ReviewRevision {
 		SummaryMD:            r.GetSummaryMd(),
 		StepSummaryMD:        r.GetStepSummaryMd(),
 		Tests:                tests,
-		ReadingOrder:         r.GetReadingOrder(),
 		Diagram:              reviewDiagramFromProto(r.GetDiagram()),
 		DiagramMermaid:       r.GetDiagramMermaid(),
 		GuidanceFromRevision: int(r.GetGuidanceFromRevision()),
@@ -276,54 +274,6 @@ func reviewFilesFromProto(in []*pb.ReviewFile) []store.ReviewFile {
 			AfterSHA:      f.GetAfterSha(),
 			UnifiedDiff:   f.GetUnifiedDiff(),
 			OmittedReason: f.GetOmittedReason(),
-			Viewed:        f.GetViewed(),
-		})
-	}
-	return out
-}
-
-func reviewCommentFromProto(c *pb.ReviewComment) *store.ReviewComment {
-	if c == nil {
-		return nil
-	}
-	return &store.ReviewComment{
-		ID:          c.GetId(),
-		ReviewID:    c.GetReviewId(),
-		Revision:    int(c.GetRevision()),
-		ParentID:    c.ParentId,
-		FilePath:    c.GetFilePath(),
-		Side:        commentSideFromProto(c.GetSide()),
-		StartLine:   int(c.GetStartLine()),
-		EndLine:     int(c.GetEndLine()),
-		CodeSnippet: c.GetCodeSnippet(),
-		Author:      commentAuthorFromProto(c.GetAuthor()),
-		Body:        c.GetBody(),
-		Status:      commentStatusFromProto(c.GetStatus()),
-		References:  codeReferencesFromProto(c.GetReferences()),
-		CreatedAt:   fromTimestamp(c.GetCreatedAt()),
-		UpdatedAt:   fromTimestamp(c.GetUpdatedAt()),
-	}
-}
-
-func reviewCommentThreadsFromProto(in []*pb.ReviewCommentThread) []store.ReviewCommentThread {
-	out := make([]store.ReviewCommentThread, 0, len(in))
-	for _, th := range in {
-		if th == nil {
-			continue
-		}
-		var root store.ReviewComment
-		if r := reviewCommentFromProto(th.GetRoot()); r != nil {
-			root = *r
-		}
-		replies := make([]store.ReviewComment, 0, len(th.GetReplies()))
-		for _, rep := range th.GetReplies() {
-			if rc := reviewCommentFromProto(rep); rc != nil {
-				replies = append(replies, *rc)
-			}
-		}
-		out = append(out, store.ReviewCommentThread{
-			Root:    root,
-			Replies: replies,
 		})
 	}
 	return out
@@ -340,7 +290,6 @@ func reviewDetailResponseFromProto(urlResolver func(string) string, resp *pb.Get
 		Revisions:        reviewRevisionInfosFromProto(resp.GetRevisions()),
 		Revision:         reviewRevisionFromProto(resp.GetRevision()),
 		Files:            reviewFilesFromProto(resp.GetFiles()),
-		Comments:         reviewCommentThreadsFromProto(resp.GetComments()),
 		LatestAudit:      reviewAuditDetailFromProto(resp.GetLatestAudit()),
 	}
 }
@@ -350,19 +299,14 @@ func reviewEventFromProto(ev *pb.ReviewEvent) api.ReviewEvent {
 		return api.ReviewEvent{}
 	}
 	return api.ReviewEvent{
-		Event:             ev.GetEvent(),
-		ReviewID:          ev.GetReviewId(),
-		Revision:          int(ev.GetRevision()),
-		Status:            ev.GetStatus(),
-		AuditID:           ev.GetAuditId(),
-		AuditStatus:       ev.GetAuditStatus(),
-		FindingID:         ev.GetFindingId(),
-		Comment:           reviewCommentFromProto(ev.GetComment()),
-		FileID:            ev.GetFileId(),
-		Viewed:            ev.Viewed,
-		AgentStatus:       agentPresenceFromProto(ev.GetAgentStatus()),
-		Watchers:          int(ev.GetWatchers()),
-		ReplyingCommentID: ev.GetReplyingCommentId(),
-		AfterComment:      ev.GetNextAfterComment(),
+		Event:       ev.GetEvent(),
+		ReviewID:    ev.GetReviewId(),
+		Revision:    int(ev.GetRevision()),
+		Status:      ev.GetStatus(),
+		AuditID:     ev.GetAuditId(),
+		AuditStatus: ev.GetAuditStatus(),
+		FindingID:   ev.GetFindingId(),
+		AgentStatus: agentPresenceFromProto(ev.GetAgentStatus()),
+		Watchers:    int(ev.GetWatchers()),
 	}
 }

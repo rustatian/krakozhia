@@ -15,7 +15,6 @@ import (
 // AuditWorkflowClient abstracts Temporal workflow orchestration so review handlers stay testable without a cluster.
 type AuditWorkflowClient interface {
 	StartAudit(ctx context.Context, workflowID string, in reviewwf.ReviewAuditInput) (string, string, error)
-	RequestFollowup(ctx context.Context, workflowID, firstExecutionRunID string, req reviewwf.FollowupRequest) error
 	RequestRetryNode(ctx context.Context, workflowID, firstExecutionRunID, nodeKey string, reviewer reviewwf.Reviewer) error
 	SignalComplete(ctx context.Context, workflowID, runID, reason string) error
 	CancelAudit(ctx context.Context, workflowID, firstExecutionRunID string) error

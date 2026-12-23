@@ -27,22 +27,10 @@ func TestWorkspaceSummariesAndRecentActivity(t *testing.T) {
 		t.Fatalf("CreateReview open: %v", err)
 	}
 	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
-		ReviewID:     rev.ID,
-		SummaryMD:    "Ready for audit.",
-		ReadingOrder: []string{"main.go"},
+		ReviewID:  rev.ID,
+		SummaryMD: "Ready for audit.",
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes open: %v", err)
-	}
-	if _, err := s.AddReviewComment(ctx, &store.AddReviewCommentInput{
-		ReviewID:  rev.ID,
-		Author:    store.CommentAuthorHuman,
-		FilePath:  "main.go",
-		Side:      store.SideAfter,
-		StartLine: 1,
-		EndLine:   1,
-		Body:      "Explain main",
-	}); err != nil {
-		t.Fatalf("AddReviewComment: %v", err)
 	}
 	if _, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
 		ReviewID: rev.ID,
@@ -55,7 +43,7 @@ func TestWorkspaceSummariesAndRecentActivity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetReviewSummary: %v", err)
 	}
-	if rs.ID != rev.ID || rs.FileCount != 1 || rs.OpenCommentCount != 1 || rs.AuditSummary == nil || rs.Project != "review-proj" {
+	if rs.ID != rev.ID || rs.FileCount != 1 || rs.AuditSummary == nil || rs.Project != "review-proj" {
 		t.Fatalf("unexpected GetReviewSummary result: %+v", rs)
 	}
 	if _, err := s.GetReviewSummary(ctx, "rev_missing"); !errors.Is(err, store.ErrNotFound) {

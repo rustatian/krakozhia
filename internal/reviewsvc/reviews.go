@@ -3,10 +3,7 @@ package reviewsvc
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
-	"slices"
-	"strings"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/eventbus"
@@ -14,81 +11,20 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-// ReviewPagePayload bundles lightweight workbench review metadata and optional compare file summaries.
+// ReviewPagePayload bundles lightweight workbench review metadata and runtime status.
 type ReviewPagePayload struct {
 	URL              string
 	AuditWorkflowURL string
 	TemporalUIURL    string
 	AgentOnline      bool
 	Page             store.ReviewPageData
-	CompareFilesMeta []store.ReviewFileMeta
 }
 
-// ReviewDetailPayload bundles full review detail with compare metadata and runtime status.
+// ReviewDetailPayload bundles full review detail and runtime status.
 type ReviewDetailPayload struct {
-	Detail           api.ReviewDetailResponse
-	CompareFilesMeta []store.ReviewFileMeta
-	TemporalUIURL    string
-	AgentOnline      bool
-}
-
-// BuildCompareFilesMeta computes file change metadata between a base revision and a head revision.
-func BuildCompareFilesMeta(baseFiles, headFiles []store.ReviewFileMeta) []store.ReviewFileMeta {
-	baseByPath := make(map[string]store.ReviewFileMeta, len(baseFiles))
-	for i := range baseFiles {
-		baseByPath[baseFiles[i].Path] = baseFiles[i]
-	}
-	headByPath := make(map[string]store.ReviewFileMeta, len(headFiles))
-	out := make([]store.ReviewFileMeta, 0, len(headFiles))
-	for i := range headFiles {
-		hf := headFiles[i]
-		headByPath[hf.Path] = hf
-		bf, existed := baseByPath[hf.Path]
-		if !existed {
-			hf.AddedLines = 0
-			hf.DeletedLines = 0
-			out = append(out, hf)
-			continue
-		}
-		// When AfterSHA is missing in both revisions, treat the file as potentially changed so compare never drops edits.
-		sameContent := bf.AfterSHA != "" && hf.AfterSHA != "" && bf.AfterSHA == hf.AfterSHA && bf.ChangeType == hf.ChangeType
-		if sameContent {
-			continue
-		}
-		switch {
-		case bf.ChangeType == store.FileChangeDeleted && hf.ChangeType != store.FileChangeDeleted:
-			hf.ChangeType = store.FileChangeAdded
-		case bf.ChangeType != store.FileChangeDeleted && hf.ChangeType == store.FileChangeDeleted:
-			hf.ChangeType = store.FileChangeDeleted
-		default:
-			hf.ChangeType = store.FileChangeModified
-		}
-		hf.AddedLines = 0
-		hf.DeletedLines = 0
-		out = append(out, hf)
-	}
-	for i := range baseFiles {
-		bf := baseFiles[i]
-		if _, exists := headByPath[bf.Path]; exists {
-			continue
-		}
-		// File was changed in baseRev and reverted to base_sha in headRev.
-		switch bf.ChangeType {
-		case store.FileChangeAdded:
-			bf.ChangeType = store.FileChangeDeleted
-		case store.FileChangeDeleted:
-			bf.ChangeType = store.FileChangeAdded
-		default:
-			bf.ChangeType = store.FileChangeModified
-		}
-		bf.AddedLines = 0
-		bf.DeletedLines = 0
-		out = append(out, bf)
-	}
-	slices.SortFunc(out, func(a, b store.ReviewFileMeta) int {
-		return strings.Compare(a.Path, b.Path)
-	})
-	return out
+	Detail        api.ReviewDetailResponse
+	TemporalUIURL string
+	AgentOnline   bool
 }
 
 type reviewBusOpts struct {
@@ -210,24 +146,10 @@ func (s *Service) List(ctx context.Context, filter *store.ReviewFilter) ([]api.R
 	return out, nil
 }
 
-func (s *Service) compareFilesMeta(ctx context.Context, reviewID string, targetRev, compareRev int, headMeta []store.ReviewFileMeta) ([]store.ReviewFileMeta, error) {
-	if compareRev <= 0 {
-		return nil, nil
-	}
-	if compareRev >= targetRev {
-		return nil, fmt.Errorf("%w: compare_revision (%d) must be less than target revision (%d)", store.ErrInvalidInput, compareRev, targetRev)
-	}
-	baseFiles, err := s.store.GetReviewFilesMeta(ctx, reviewID, compareRev)
-	if err != nil {
-		return nil, err
-	}
-	return BuildCompareFilesMeta(baseFiles, headMeta), nil
-}
-
-// GetDetail fetches a complete review revision payload including file contents, compare metadata, comments, and latest audit.
-func (s *Service) GetDetail(ctx context.Context, id string, revision, compareRevision int) (ReviewDetailPayload, error) {
-	if revision < 0 || compareRevision < 0 {
-		return ReviewDetailPayload{}, fmt.Errorf("%w: revision and compare_revision must be non-negative", store.ErrInvalidInput)
+// GetDetail fetches a complete review revision payload including file contents and latest audit.
+func (s *Service) GetDetail(ctx context.Context, id string, revision int) (ReviewDetailPayload, error) {
+	if revision < 0 {
+		return ReviewDetailPayload{}, fmt.Errorf("%w: revision must be non-negative", store.ErrInvalidInput)
 	}
 	if s.store == nil {
 		return ReviewDetailPayload{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
@@ -236,53 +158,22 @@ func (s *Service) GetDetail(ctx context.Context, id string, revision, compareRev
 	if err != nil {
 		return ReviewDetailPayload{}, err
 	}
-	var compareMeta []store.ReviewFileMeta
-	if compareRevision > 0 {
-		headMeta := make([]store.ReviewFileMeta, 0, len(detail.Files))
-		for i := range detail.Files {
-			f := &detail.Files[i]
-			headMeta = append(headMeta, store.ReviewFileMeta{
-				ID:            f.ID,
-				ReviewID:      f.ReviewID,
-				Revision:      f.Revision,
-				Path:          f.Path,
-				OldPath:       f.OldPath,
-				ChangeType:    f.ChangeType,
-				Language:      f.Language,
-				AddedLines:    f.AddedLines,
-				DeletedLines:  f.DeletedLines,
-				BeforeSHA:     f.BeforeSHA,
-				AfterSHA:      f.AfterSHA,
-				OmittedReason: f.OmittedReason,
-				Viewed:        f.Viewed,
-			})
-		}
-		compareMeta, err = s.compareFilesMeta(ctx, detail.Review.ID, detail.Revision.Revision, compareRevision, headMeta)
-		if err != nil {
-			return ReviewDetailPayload{}, err
-		}
-	}
 	return ReviewDetailPayload{
-		Detail:           s.buildReviewDetailResponse(detail.Review.ID, detail),
-		CompareFilesMeta: compareMeta,
-		TemporalUIURL:    s.TemporalUIURL(),
-		AgentOnline:      s.IsAgentOnline(detail.Review.ID),
+		Detail:        s.buildReviewDetailResponse(detail.Review.ID, detail),
+		TemporalUIURL: s.TemporalUIURL(),
+		AgentOnline:   s.IsAgentOnline(detail.Review.ID),
 	}, nil
 }
 
-// GetPageData fetches lightweight review metadata without full file bodies, plus optional cross-revision compare files.
-func (s *Service) GetPageData(ctx context.Context, id string, revision, compareRevision int) (ReviewPagePayload, error) {
-	if revision < 0 || compareRevision < 0 {
-		return ReviewPagePayload{}, fmt.Errorf("%w: revision and compare_revision must be non-negative", store.ErrInvalidInput)
+// GetPageData fetches lightweight review metadata without full file bodies.
+func (s *Service) GetPageData(ctx context.Context, id string, revision int) (ReviewPagePayload, error) {
+	if revision < 0 {
+		return ReviewPagePayload{}, fmt.Errorf("%w: revision must be non-negative", store.ErrInvalidInput)
 	}
 	if s.store == nil {
 		return ReviewPagePayload{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
 	page, err := s.store.GetReviewPageData(ctx, id, revision)
-	if err != nil {
-		return ReviewPagePayload{}, err
-	}
-	compareMeta, err := s.compareFilesMeta(ctx, page.Review.ID, page.Revision.Revision, compareRevision, page.Files)
 	if err != nil {
 		return ReviewPagePayload{}, err
 	}
@@ -296,132 +187,7 @@ func (s *Service) GetPageData(ctx context.Context, id string, revision, compareR
 		TemporalUIURL:    s.TemporalUIURL(),
 		AgentOnline:      s.IsAgentOnline(page.Review.ID),
 		Page:             page,
-		CompareFilesMeta: compareMeta,
 	}, nil
-}
-
-// GetFile loads a single review file snapshot by ID.
-func (s *Service) GetFile(ctx context.Context, reviewID string, fileID int64) (store.ReviewFile, error) {
-	if fileID <= 0 {
-		return store.ReviewFile{}, fmt.Errorf("%w: fileID must be a positive integer", store.ErrInvalidInput)
-	}
-	return s.store.GetReviewFile(ctx, reviewID, fileID)
-}
-
-// CompareFile returns before/after snapshots for one file path across two review revisions.
-func (s *Service) CompareFile(ctx context.Context, reviewID string, baseRev, headRev int, filePath string) (api.ReviewCompareFileResponse, error) {
-	id := strings.TrimSpace(reviewID)
-	if id == "" {
-		return api.ReviewCompareFileResponse{}, httpx.BadRequestError{Msg: "review_id is required"}
-	}
-	if baseRev <= 0 {
-		return api.ReviewCompareFileResponse{}, httpx.BadRequestError{Msg: "base revision must be a positive integer"}
-	}
-	if headRev <= baseRev {
-		return api.ReviewCompareFileResponse{}, httpx.BadRequestError{Msg: "head revision must be greater than base revision"}
-	}
-	cleanPath := strings.TrimSpace(filePath)
-	if cleanPath == "" {
-		return api.ReviewCompareFileResponse{}, httpx.BadRequestError{Msg: "path is required"}
-	}
-
-	baseFile, baseErr := s.store.GetReviewFileByPath(ctx, id, baseRev, cleanPath)
-	if baseErr != nil && !errors.Is(baseErr, store.ErrNotFound) {
-		return api.ReviewCompareFileResponse{}, baseErr
-	}
-	headFile, headErr := s.store.GetReviewFileByPath(ctx, id, headRev, cleanPath)
-	if headErr != nil && !errors.Is(headErr, store.ErrNotFound) {
-		return api.ReviewCompareFileResponse{}, headErr
-	}
-	hasBase := baseErr == nil
-	hasHead := headErr == nil
-	if !hasBase && !hasHead {
-		return api.ReviewCompareFileResponse{}, store.ErrNotFound
-	}
-
-	switch {
-	case hasBase && hasHead:
-		bfDeleted := baseFile.ChangeType == store.FileChangeDeleted
-		hfDeleted := headFile.ChangeType == store.FileChangeDeleted
-		before := baseFile.AfterContent
-		if bfDeleted {
-			before = ""
-		}
-		after := headFile.AfterContent
-		if hfDeleted {
-			after = ""
-		}
-		omitted := cmp.Or(headFile.OmittedReason, baseFile.OmittedReason)
-		changeType := store.FileChangeModified
-		switch {
-		case bfDeleted && !hfDeleted:
-			changeType = store.FileChangeAdded
-		case hfDeleted:
-			changeType = store.FileChangeDeleted
-		}
-		unchanged := false
-		switch {
-		case omitted == "":
-			unchanged = before == after && bfDeleted == hfDeleted
-		case bfDeleted && hfDeleted:
-			unchanged = true
-		case baseFile.AfterSHA != "" && headFile.AfterSHA != "":
-			unchanged = baseFile.AfterSHA == headFile.AfterSHA && bfDeleted == hfDeleted
-		}
-		return api.ReviewCompareFileResponse{
-			Path:          headFile.Path,
-			ChangeType:    changeType,
-			Language:      headFile.Language,
-			BeforeContent: before,
-			AfterContent:  after,
-			OmittedReason: omitted,
-			Unchanged:     unchanged,
-		}, nil
-	case hasHead:
-		before := headFile.BeforeContent
-		if headFile.ChangeType == store.FileChangeAdded {
-			before = ""
-		}
-		after := headFile.AfterContent
-		if headFile.ChangeType == store.FileChangeDeleted {
-			after = ""
-		}
-		return api.ReviewCompareFileResponse{
-			Path:          headFile.Path,
-			OldPath:       headFile.OldPath,
-			ChangeType:    headFile.ChangeType,
-			Language:      headFile.Language,
-			BeforeContent: before,
-			AfterContent:  after,
-			OmittedReason: headFile.OmittedReason,
-		}, nil
-	default:
-		// File existed in base revision diff and was reverted back to base_sha in head revision.
-		before := baseFile.AfterContent
-		if baseFile.ChangeType == store.FileChangeDeleted {
-			before = ""
-		}
-		after := baseFile.BeforeContent
-		if baseFile.ChangeType == store.FileChangeAdded {
-			after = ""
-		}
-		revertType := store.FileChangeModified
-		switch baseFile.ChangeType {
-		case store.FileChangeAdded:
-			revertType = store.FileChangeDeleted
-		case store.FileChangeDeleted:
-			revertType = store.FileChangeAdded
-		}
-		return api.ReviewCompareFileResponse{
-			Path:          baseFile.Path,
-			OldPath:       baseFile.OldPath,
-			ChangeType:    revertType,
-			Language:      baseFile.Language,
-			BeforeContent: before,
-			AfterContent:  after,
-			OmittedReason: baseFile.OmittedReason,
-		}, nil
-	}
 }
 
 // Delete removes a review, cancels any active audit workflows, and notifies live SSE watchers.
@@ -454,92 +220,6 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 		activityDetail:  "deleted",
 	})
 	return nil
-}
-
-func newCommentLifecycleEvent(evType, status string, comment store.ReviewComment) *api.ReviewEvent {
-	return &api.ReviewEvent{
-		Event:        evType,
-		ReviewID:     comment.ReviewID,
-		Revision:     comment.Revision,
-		Status:       status,
-		Comment:      &comment,
-		AfterComment: comment.ID,
-	}
-}
-
-// CreateComment persists a human review comment or reply and publishes a live SSE notification.
-func (s *Service) CreateComment(ctx context.Context, in *store.AddReviewCommentInput) (store.ReviewComment, error) {
-	if in == nil {
-		return store.ReviewComment{}, httpx.BadRequestError{Msg: "comment input is required"}
-	}
-	if in.ParentID != nil && *in.ParentID <= 0 {
-		return store.ReviewComment{}, fmt.Errorf("%w: parent_id must be positive", store.ErrInvalidInput)
-	}
-	if strings.TrimSpace(in.Side) == "" {
-		if strings.TrimSpace(in.FilePath) == "" {
-			in.Side = store.SideGeneral
-		} else {
-			in.Side = store.SideAfter
-		}
-	}
-	if in.ParentID != nil {
-		in.SetParentStatus = store.CommentStatusOpen
-	}
-	in.Author = store.CommentAuthorHuman
-	created, err := s.store.AddReviewComment(ctx, in)
-	if err != nil {
-		return store.ReviewComment{}, err
-	}
-	evType := "comment.created"
-	actAction := "commented"
-	if in.ParentID != nil {
-		evType = "comment.replied"
-		actAction = "replied"
-	}
-	s.publishReviewLifecycleEvent(ctx, newCommentLifecycleEvent(evType, in.SetParentStatus, created), "", reviewBusOpts{
-		affectsProjects: true,
-		activityAction:  actAction,
-		activityDetail:  cmp.Or(created.FilePath, fmt.Sprintf("rev %d", created.Revision)),
-	})
-	return created, nil
-}
-
-// UpdateCommentStatus updates a review comment thread's status and notifies live SSE watchers.
-func (s *Service) UpdateCommentStatus(ctx context.Context, reviewID string, commentID int64, status string) (store.ReviewComment, error) {
-	cleanStatus := strings.TrimSpace(status)
-	if cleanStatus != store.CommentStatusResolved && cleanStatus != store.CommentStatusOpen {
-		return store.ReviewComment{}, fmt.Errorf("%w: status must be resolved or open", store.ErrInvalidInput)
-	}
-	updated, err := s.store.UpdateReviewCommentStatus(ctx, reviewID, commentID, cleanStatus)
-	if err != nil {
-		return store.ReviewComment{}, err
-	}
-	s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
-		Event:    "comment.status",
-		ReviewID: reviewID,
-		Revision: updated.Revision,
-		Status:   updated.Status,
-		Comment:  &updated,
-	}, "", reviewBusOpts{affectsProjects: true})
-	return updated, nil
-}
-
-// SetFileViewed toggles a file's viewed state and notifies live watchers.
-func (s *Service) SetFileViewed(ctx context.Context, reviewID string, fileID int64, viewed bool) (bool, error) {
-	if fileID <= 0 {
-		return false, httpx.BadRequestError{Msg: "valid file_id is required"}
-	}
-	res, err := s.store.SetReviewFileViewed(ctx, reviewID, fileID, viewed)
-	if err != nil {
-		return false, err
-	}
-	s.hub.publish(&api.ReviewEvent{
-		Event:    "file.viewed",
-		ReviewID: reviewID,
-		FileID:   fileID,
-		Viewed:   &res,
-	})
-	return res, nil
 }
 
 // UpdateStatus updates the overall review status, reconciles active audits, and publishes an SSE event.
@@ -580,7 +260,6 @@ func (s *Service) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesR
 		SummaryMD:      req.SummaryMD,
 		StepSummaryMD:  req.StepSummaryMD,
 		Tests:          req.Tests,
-		ReadingOrder:   req.ReadingOrder,
 		Diagram:        req.Diagram,
 		DiagramMermaid: req.DiagramMermaid,
 		SourceAgent:    req.SourceAgent,
@@ -610,35 +289,6 @@ func (s *Service) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesR
 	}, nil
 }
 
-func (s *Service) replyReviewComment(ctx context.Context, in *mcpReplyReviewCommentInput) (store.ReviewComment, error) {
-	if in == nil {
-		return store.ReviewComment{}, httpx.BadRequestError{Msg: "reply input is required"}
-	}
-	if in.CommentID <= 0 {
-		return store.ReviewComment{}, httpx.BadRequestError{Msg: "positive comment_id is required"}
-	}
-	cleanID := strings.TrimSpace(in.ReviewID)
-	cleanStatus := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusAddressed)
-	reply, err := s.store.AddReviewComment(ctx, &store.AddReviewCommentInput{
-		ReviewID:        cleanID,
-		ParentID:        new(in.CommentID),
-		Author:          store.CommentAuthorAgent,
-		Body:            in.Body,
-		References:      in.References,
-		SetParentStatus: cleanStatus,
-	})
-	if err != nil {
-		return store.ReviewComment{}, err
-	}
-	s.hub.noteAgentActivity(cleanID)
-	s.publishReviewLifecycleEvent(ctx, newCommentLifecycleEvent("comment.replied", cleanStatus, reply), "", reviewBusOpts{
-		affectsProjects: true,
-		activityAction:  "replied",
-		activityDetail:  cmp.Or(reply.FilePath, fmt.Sprintf("rev %d", reply.Revision)),
-	})
-	return reply, nil
-}
-
 func toMCPGetReviewResponse(reviewURL string, detail *store.ReviewDetail) api.MCPGetReviewResponse {
 	files := make([]api.MCPReviewFileStats, 0, len(detail.Files))
 	for i := range detail.Files {
@@ -656,7 +306,6 @@ func toMCPGetReviewResponse(reviewURL string, detail *store.ReviewDetail) api.MC
 			AddedLines:    f.AddedLines,
 			DeletedLines:  f.DeletedLines,
 			OmittedReason: f.OmittedReason,
-			Viewed:        f.Viewed,
 			Hunks:         hunks,
 		})
 	}
@@ -666,6 +315,5 @@ func toMCPGetReviewResponse(reviewURL string, detail *store.ReviewDetail) api.MC
 		Revisions: detail.Revisions,
 		Revision:  detail.Revision,
 		Files:     files,
-		Comments:  detail.Comments,
 	}
 }

@@ -145,7 +145,7 @@ func TestAPIClientPostgresRoundTrip(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	// Reviews and WatchReview woken by CreateComment.
+	// Reviews and WatchReview woken by review status change.
 	createdRev, err := client.CreateReview(ctx, &api.CreateReviewRequest{
 		Project:        "itproj",
 		Title:          "Integration Review",
@@ -186,7 +186,7 @@ func TestAPIClientPostgresRoundTrip(t *testing.T) {
 	go func() {
 		watchCtx, watchCancel := context.WithTimeout(ctx, 10*time.Second)
 		defer watchCancel()
-		ev, wErr := client.WatchReview(watchCtx, createdRev.ReviewID, 0, false)
+		ev, wErr := client.WatchReview(watchCtx, createdRev.ReviewID, false)
 		revWatchCh <- reviewWatchOutcome{ev: ev, err: wErr}
 	}()
 
@@ -195,20 +195,15 @@ func TestAPIClientPostgresRoundTrip(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatalf("timed out waiting for WatchReview initial frame: %v", ctx.Err())
 	}
-	if _, err := srv.Reviews().CreateComment(ctx, &store.AddReviewCommentInput{
-		ReviewID: createdRev.ReviewID,
-		Revision: 1,
-		Side:     "general",
-		Body:     "Check error return.",
-	}); err != nil {
-		t.Fatalf("Reviews().CreateComment: %v", err)
+	if _, err := srv.Reviews().UpdateStatus(ctx, createdRev.ReviewID, store.ReviewStatusChangesRequested, 1); err != nil {
+		t.Fatalf("Reviews().UpdateStatus: %v", err)
 	}
 
 	revOut := <-revWatchCh
 	if revOut.err != nil {
 		t.Fatalf("WatchReview: %v", revOut.err)
 	}
-	if revOut.ev.Event != "comment.created" || revOut.ev.Comment == nil || revOut.ev.Comment.Body != "Check error return." || revOut.ev.AfterComment <= 0 {
+	if revOut.ev.Event != "review.status" || revOut.ev.Status != store.ReviewStatusChangesRequested {
 		t.Fatalf("unexpected WatchReview event: %+v", revOut.ev)
 	}
 }

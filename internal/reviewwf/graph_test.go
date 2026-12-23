@@ -175,14 +175,13 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 	env := suite.NewTestWorkflowEnvironment()
 
 	var (
-		mu             sync.Mutex
-		ranNodes       []string
-		ranInputs      = make(map[string]ReviewerTaskInput)
-		synthCalled    bool
-		skipCalled     bool
-		appliedPlan    ApplyAuditPlanInput
-		appliedSynth   ApplyAuditSynthesisInput
-		followupInputs []FollowupTaskInput
+		mu           sync.Mutex
+		ranNodes     []string
+		ranInputs    = make(map[string]ReviewerTaskInput)
+		synthCalled  bool
+		skipCalled   bool
+		appliedPlan  ApplyAuditPlanInput
+		appliedSynth ApplyAuditSynthesisInput
 	)
 
 	env.RegisterActivityWithOptions(func(_ context.Context, _ PlanAuditGateInput) (AuditGateResult, error) {
@@ -258,13 +257,6 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 		return nil
 	}, activity.RegisterOptions{Name: ActivitySkipSynthesizer})
 
-	env.RegisterActivityWithOptions(func(_ context.Context, in FollowupTaskInput) (FollowupTaskResult, error) {
-		mu.Lock()
-		followupInputs = append(followupInputs, in)
-		mu.Unlock()
-		return FollowupTaskResult{Reviewer: in.Reviewer, NodeKey: in.NodeKey, SessionID: in.SessionID}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
-
 	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
 		return FinalizeAuditResult{}, nil
 	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
@@ -273,19 +265,9 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 		return nil
 	}, activity.RegisterOptions{Name: ActivityCancelAudit})
 
-	followCB := &testUpdateCallbacks{}
-	env.RegisterDelayedCallback(func() {
-		env.UpdateWorkflow(UpdateFollowupRequest, "followup-sec", followCB, FollowupRequest{
-			FindingID: 10,
-			Reviewer:  ReviewerAgy,
-			NodeKey:   "agy:correctness-security",
-			Author:    FollowupAuthorHuman,
-			MessageID: 20,
-		})
-	}, time.Second)
 	env.RegisterDelayedCallback(func() {
 		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "approved"})
-	}, 2*time.Second)
+	}, time.Second)
 
 	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
 		AuditID:     "aud_graph1",
@@ -305,9 +287,6 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 		out.NodeSessions["agy:standards-simplification"] != "agy:standards-simplification-sess" ||
 		out.NodeSessions[NodeKeyCodexFull] != "codex:full-sess" {
 		t.Fatalf("unexpected NodeSessions: %+v", out.NodeSessions)
-	}
-	if acc, rejErr, comp, compErr := followCB.snapshot(); !acc || rejErr != nil || !comp || compErr != nil {
-		t.Fatalf("followup update failed: acc=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -339,9 +318,6 @@ func TestReviewAuditWorkflowStandardGraphAndSynthesizer(t *testing.T) {
 			t.Fatalf("%s input = {lens:%q model:%q effort:%q}, want {lens:%q model:%q effort:%q}",
 				want.nodeKey, in.Lens, in.Model, in.ReasoningEffort, want.lens, want.model, want.effort)
 		}
-	}
-	if len(followupInputs) != 1 || followupInputs[0].SessionID != "agy:correctness-security-sess" || followupInputs[0].Lens != LensCorrectnessSecurity {
-		t.Fatalf("followup did not resume specialist session: %+v", followupInputs)
 	}
 }
 

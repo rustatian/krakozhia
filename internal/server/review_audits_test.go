@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"go.temporal.io/sdk/temporal"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/reviewsvc"
@@ -30,11 +29,9 @@ type startedAuditCall struct {
 type fakeAuditWorkflowClient struct {
 	mu           sync.Mutex
 	started      []startedAuditCall
-	followups    []reviewwf.FollowupRequest
 	retries      []string
 	completes    []string
 	cancelled    []string
-	followupErr  error
 	retryErr     error
 	startNotify  chan startedAuditCall
 	startBlock   <-chan struct{}
@@ -64,16 +61,6 @@ func (f *fakeAuditWorkflowClient) StartAudit(_ context.Context, workflowID strin
 		<-f.startBlock
 	}
 	return workflowID, runID, nil
-}
-
-func (f *fakeAuditWorkflowClient) RequestFollowup(_ context.Context, _, _ string, req reviewwf.FollowupRequest) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.followupErr != nil {
-		return f.followupErr
-	}
-	f.followups = append(f.followups, req)
-	return nil
 }
 
 func (f *fakeAuditWorkflowClient) RequestRetryNode(_ context.Context, _, _, nodeKey string, reviewer reviewwf.Reviewer) error {
@@ -194,10 +181,9 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 
 	// Promote Rev 1 -> auto-starts Rev 1 full audit once.
 	notesRes := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
-		ReviewID:     created.ReviewID,
-		SummaryMD:    "Adds worker entry point.",
-		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
-		ReadingOrder: []string{"worker.go"},
+		ReviewID:  created.ReviewID,
+		SummaryMD: "Adds worker entry point.",
+		Tests:     []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
 	})
 	if notesRes.IsError {
 		t.Fatalf("save_review_notes failed: %+v", notesRes.Content)
@@ -215,10 +201,9 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 
 	// Re-saving Rev 1 notes must not launch a duplicate audit.
 	h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
-		ReviewID:     created.ReviewID,
-		SummaryMD:    "Updated summary.",
-		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
-		ReadingOrder: []string{"worker.go"},
+		ReviewID:  created.ReviewID,
+		SummaryMD: "Updated summary.",
+		Tests:     []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
 	})
 	select {
 	case dup := <-h.wf.startNotify:
@@ -315,7 +300,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	}, "reconnecting agent watcher replays agent_review.ready_for_triage")
 	cancelReconn()
 
-	detailPayload, err := h.srv.Reviews().GetDetail(ctx, created.ReviewID, 0, 0)
+	detailPayload, err := h.srv.Reviews().GetDetail(ctx, created.ReviewID, 0)
 	if err != nil || detailPayload.Detail.LatestAudit == nil || !strings.Contains(detailPayload.Detail.AuditWorkflowURL, "https://temporal.example.com/") {
 		t.Fatalf("unexpected review detail audit fields: err=%v wfURL=%q latest=%+v", err, detailPayload.Detail.AuditWorkflowURL, detailPayload.Detail.LatestAudit)
 	}
@@ -324,37 +309,6 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		ReviewID string `json:"review_id"`
 	}{ReviewID: created.ReviewID}); res.IsError {
 		t.Fatalf("get_review_findings failed: %+v", res.Content)
-	}
-
-	type challengeArgs struct {
-		ReviewID  string `json:"review_id"`
-		FindingID int64  `json:"finding_id"`
-		BodyMD    string `json:"body_md"`
-	}
-	if res := h.callMCP("challenge_review_finding", challengeArgs{
-		ReviewID:  created.ReviewID,
-		FindingID: findingID,
-		BodyMD:    "Callers bound n < 1000; please confirm.",
-	}); res.IsError {
-		t.Fatalf("first challenge_review_finding failed: %+v", res.Content)
-	}
-	if res := h.callMCP("challenge_review_finding", challengeArgs{
-		ReviewID:  created.ReviewID,
-		FindingID: findingID,
-		BodyMD:    "Second rebuttal must fail.",
-	}); !res.IsError {
-		t.Fatalf("expected second main-agent challenge to fail due to 1-round cap")
-	}
-
-	if _, err := h.srv.Reviews().ReplyFinding(ctx, &store.RecordReviewFindingReplyInput{
-		ReviewID:  created.ReviewID,
-		AuditID:   auditID,
-		FindingID: findingID,
-		Reviewer:  store.ReviewerAgy,
-		Stance:    store.FindingStanceMaintained,
-		BodyMD:    "Run is exported, so external callers can still pass math.MaxInt.",
-	}); err != nil {
-		t.Fatalf("ReplyFinding: %v", err)
 	}
 
 	if res := h.callMCP("triage_review_findings", struct {
@@ -376,49 +330,6 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		},
 	}); res.IsError {
 		t.Fatalf("triage_review_findings failed: %+v", res.Content)
-	}
-
-	// Ask validates auditID match and works even after main-agent rebuttal cap.
-	if _, err := h.srv.Reviews().AskFinding(ctx, created.ReviewID, "aud_wrong", findingID, "Wrong audit ID"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("AskFinding with mismatched auditID err = %v, want %v", err, store.ErrNotFound)
-	}
-	// Human ask rolls back its message cleanly when Temporal rejects the Update.
-	h.wf.mu.Lock()
-	h.wf.followupErr = temporal.NewNonRetryableApplicationError("reviewer has not completed review yet", reviewwf.ErrTypeUpdateRejected, nil)
-	h.wf.mu.Unlock()
-	if _, err := h.srv.Reviews().AskFinding(ctx, created.ReviewID, auditID, findingID, "Rejected question."); !errors.Is(err, store.ErrConflict) {
-		t.Fatalf("AskFinding on Temporal validation rejection err = %v, want %v", err, store.ErrConflict)
-	}
-	h.wf.mu.Lock()
-	h.wf.followupErr = temporal.NewNonRetryableApplicationError("unexpected activity invalid input", reviewwf.ErrTypeInvalidInput, nil)
-	h.wf.mu.Unlock()
-	if _, err := h.srv.Reviews().AskFinding(ctx, created.ReviewID, auditID, findingID, "InvalidInput non-rejection question."); err == nil || errors.Is(err, store.ErrConflict) {
-		t.Fatalf("AskFinding on non-rejection InvalidInput err = %v, want non-conflict ApplicationError", err)
-	} else if appErr, ok := errors.AsType[*temporal.ApplicationError](err); !ok || appErr.Type() != reviewwf.ErrTypeInvalidInput {
-		t.Fatalf("AskFinding on non-rejection InvalidInput err = %v, want ApplicationError(%s)", err, reviewwf.ErrTypeInvalidInput)
-	}
-	errTemporalUnavailable := errors.New("temporal unavailable")
-	h.wf.mu.Lock()
-	h.wf.followupErr = errTemporalUnavailable
-	h.wf.mu.Unlock()
-	if _, err := h.srv.Reviews().AskFinding(ctx, created.ReviewID, auditID, findingID, "Transient failed question."); !errors.Is(err, errTemporalUnavailable) || errors.Is(err, store.ErrConflict) {
-		t.Fatalf("AskFinding on update error err = %v, want %v", err, errTemporalUnavailable)
-	}
-	h.wf.mu.Lock()
-	h.wf.followupErr = nil
-	h.wf.mu.Unlock()
-	afterFailedAsk, err := h.srv.Reviews().GetAudit(ctx, created.ReviewID, auditID)
-	if err != nil {
-		t.Fatalf("GetAudit after failed ask: %v", err)
-	}
-	for _, m := range afterFailedAsk.Findings[0].Messages {
-		if m.BodyMD == "Transient failed question." || m.BodyMD == "Rejected question." || m.BodyMD == "InvalidInput non-rejection question." {
-			t.Fatalf("expected failed human question to roll back, found %+v", m)
-		}
-	}
-
-	if _, err := h.srv.Reviews().AskFinding(ctx, created.ReviewID, auditID, findingID, "Should we return an error or saturate?"); err != nil {
-		t.Fatalf("AskFinding: %v", err)
 	}
 
 	// Fix plan wakes live & reconnecting watchers, and Rev 2 push preserves fixes_approved for mark_findings_fixed.
@@ -472,10 +383,9 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 
 	h.wf.mu.Lock()
 	completesCount := len(h.wf.completes)
-	followupsCount := len(h.wf.followups)
 	h.wf.mu.Unlock()
-	if completesCount != 1 || followupsCount != 2 {
-		t.Fatalf("expected 1 workflow complete and 2 followups, got completes=%d followups=%d", completesCount, followupsCount)
+	if completesCount != 1 {
+		t.Fatalf("expected 1 workflow complete, got %d", completesCount)
 	}
 	cancelWatch()
 }
@@ -486,10 +396,9 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	created := h.createSampleReview()
 
 	h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
-		ReviewID:     created.ReviewID,
-		SummaryMD:    "Initial rev.",
-		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
-		ReadingOrder: []string{"worker.go"},
+		ReviewID:  created.ReviewID,
+		SummaryMD: "Initial rev.",
+		Tests:     []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
 	})
 	select {
 	case <-h.wf.startNotify:
@@ -520,7 +429,6 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 		SummaryMD:     "Simplified Run.",
 		StepSummaryMD: "Return n directly.",
 		Tests:         []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
-		ReadingOrder:  []string{"worker.go"},
 	})
 
 	// Start manual delta audit on Rev 2, complete agy with 0 findings, and reconcile timed-out codex via FinalizeReviewAuditInput.
@@ -653,10 +561,9 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 
 	created := h.createSampleReview()
 	h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
-		ReviewID:     created.ReviewID,
-		SummaryMD:    "Rev 1 worker entry.",
-		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
-		ReadingOrder: []string{"worker.go"},
+		ReviewID:  created.ReviewID,
+		SummaryMD: "Rev 1 worker entry.",
+		Tests:     []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
 	})
 	var rev1Audit startedAuditCall
 	select {
@@ -753,21 +660,13 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		t.Fatalf("AddRevision(2): %v", err)
 	}
 
-	// Verify granular page data (no file bodies), single-file lookup, and compare-file lookup.
+	// Verify granular page data (no file bodies).
 	pageData, err := h.store.GetReviewPageData(ctx, created.ReviewID, 2)
 	if err != nil {
 		t.Fatalf("GetReviewPageData: %v", err)
 	}
 	if len(pageData.Files) != 1 || pageData.Files[0].Path != "worker.go" {
 		t.Fatalf("unexpected pageData.Files: %+v", pageData.Files)
-	}
-	fetchedFile, err := h.srv.Reviews().GetFile(ctx, created.ReviewID, pageData.Files[0].ID)
-	if err != nil || !strings.Contains(fetchedFile.AfterContent, "func Run") {
-		t.Fatalf("GetFile err=%v file=%+v", err, fetchedFile)
-	}
-	comparedFile, err := h.srv.Reviews().CompareFile(ctx, created.ReviewID, 1, 2, "worker.go")
-	if err != nil || comparedFile.ChangeType != store.FileChangeModified || comparedFile.Unchanged {
-		t.Fatalf("CompareFile err=%v resp=%+v", err, comparedFile)
 	}
 
 	bundle, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 2, 1, "", false)
@@ -804,10 +703,9 @@ func TestServerCloseClosesReviewStreamsBeforeWaitingReviewTasks(t *testing.T) {
 
 	// Promote Rev 1 via MCP so triggerAutoAudit blocks inside wf.StartAudit.
 	notesRes := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
-		ReviewID:     created.ReviewID,
-		Revision:     1,
-		SummaryMD:    "Promote rev 1",
-		ReadingOrder: []string{"worker.go"},
+		ReviewID:  created.ReviewID,
+		Revision:  1,
+		SummaryMD: "Promote rev 1",
 	})
 	if notesRes.IsError {
 		t.Fatalf("save_review_notes failed: %+v", notesRes)
@@ -879,10 +777,9 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 	promoteAndCompleteRev1 := func(t *testing.T, h *auditTestHarness, reviewID string) {
 		t.Helper()
 		res := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
-			ReviewID:     reviewID,
-			Revision:     1,
-			SummaryMD:    "Promote rev 1.",
-			ReadingOrder: []string{"worker.go"},
+			ReviewID:  reviewID,
+			Revision:  1,
+			SummaryMD: "Promote rev 1.",
 		})
 		if res.IsError {
 			t.Fatalf("save_review_notes rev 1 failed: %+v", res.Content)
@@ -922,11 +819,10 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 		created := h.createSampleReview()
 
 		res := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
-			ReviewID:     created.ReviewID,
-			Revision:     1,
-			SummaryMD:    "Promote rev 1 without audit.",
-			ReadingOrder: []string{"worker.go"},
-			SkipAudit:    true,
+			ReviewID:  created.ReviewID,
+			Revision:  1,
+			SummaryMD: "Promote rev 1 without audit.",
+			SkipAudit: true,
 		})
 		if res.IsError {
 			t.Fatalf("save_review_notes rev 1 failed: %+v", res.Content)
@@ -939,7 +835,6 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 			Revision:      2,
 			SummaryMD:     "Promote rev 2.",
 			StepSummaryMD: "Simplify Run.",
-			ReadingOrder:  []string{"worker.go"},
 		})
 		if res.IsError {
 			t.Fatalf("save_review_notes rev 2 failed: %+v", res.Content)
@@ -952,10 +847,9 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 		created := h.createSampleReview()
 
 		res := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
-			ReviewID:     created.ReviewID,
-			Revision:     1,
-			SummaryMD:    "Promote rev 1.",
-			ReadingOrder: []string{"worker.go"},
+			ReviewID:  created.ReviewID,
+			Revision:  1,
+			SummaryMD: "Promote rev 1.",
 		})
 		if res.IsError {
 			t.Fatalf("save_review_notes rev 1 failed: %+v", res.Content)
@@ -973,7 +867,6 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 			Revision:      2,
 			SummaryMD:     "Promote rev 2.",
 			StepSummaryMD: "Simplify Run.",
-			ReadingOrder:  []string{"worker.go"},
 		})
 		if res.IsError {
 			t.Fatalf("save_review_notes rev 2 failed: %+v", res.Content)
@@ -992,7 +885,6 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 			Revision:      2,
 			SummaryMD:     "Promote rev 2.",
 			StepSummaryMD: "Simplify Run.",
-			ReadingOrder:  []string{"worker.go"},
 		})
 		if res.IsError {
 			t.Fatalf("save_review_notes rev 2 failed: %+v", res.Content)
@@ -1012,7 +904,6 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 			Revision:      2,
 			SummaryMD:     "Updated rev 2 summary.",
 			StepSummaryMD: "Simplify Run.",
-			ReadingOrder:  []string{"worker.go"},
 		})
 		if res.IsError {
 			t.Fatalf("save_review_notes rev 2 repeat failed: %+v", res.Content)
@@ -1031,7 +922,6 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 			Revision:      2,
 			SummaryMD:     "Promote rev 2 without audit.",
 			StepSummaryMD: "Format only.",
-			ReadingOrder:  []string{"worker.go"},
 			SkipAudit:     true,
 		})
 		if res.IsError {
@@ -1045,7 +935,6 @@ func TestServerAutoAuditDeltaTriggersAndSkipOptOut(t *testing.T) {
 			Revision:      3,
 			SummaryMD:     "Promote rev 3.",
 			StepSummaryMD: "Real fix.",
-			ReadingOrder:  []string{"worker.go"},
 		})
 		if res.IsError {
 			t.Fatalf("save_review_notes rev 3 failed: %+v", res.Content)
@@ -1096,11 +985,10 @@ func TestServerReviewAuditGraphEndToEnd(t *testing.T) {
 		t.Fatalf("Create review: %v", err)
 	}
 	if res := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
-		ReviewID:     created.ReviewID,
-		Revision:     1,
-		SummaryMD:    "Graph e2e review.",
-		ReadingOrder: []string{"internal/store/a.go"},
-		SkipAudit:    true,
+		ReviewID:  created.ReviewID,
+		Revision:  1,
+		SummaryMD: "Graph e2e review.",
+		SkipAudit: true,
 	}); res.IsError {
 		t.Fatalf("save_review_notes failed: %+v", res.Content)
 	}
@@ -1264,7 +1152,6 @@ func TestServerReviewAuditGraphEndToEnd(t *testing.T) {
 		Revision:      2,
 		SummaryMD:     "Tiny 1-line fix.",
 		StepSummaryMD: "Return 42 in A.",
-		ReadingOrder:  []string{"internal/store/a.go"},
 		SkipAudit:     true,
 	}); res.IsError {
 		t.Fatalf("save_review_notes rev 2 failed: %+v", res.Content)

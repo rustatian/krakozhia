@@ -167,3 +167,126 @@ func TestMigrateFromLegacyV40ToReviewsOnly(t *testing.T) {
 		t.Fatalf("Stats().Reviews = %d, want 1", st.Reviews)
 	}
 }
+
+func TestMigrate042DropDiscussionsAndFollowups(t *testing.T) {
+	dsn := os.Getenv("KRAKOZHIA_TEST_DSN")
+	if dsn == "" {
+		t.Skip("KRAKOZHIA_TEST_DSN is not set")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	var raw [6]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	schema := "krakozhia_mig042_" + hex.EncodeToString(raw[:])
+
+	admin, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("Open admin: %v", err)
+	}
+	if err := admin.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", schema)); err != nil {
+		admin.Close()
+		t.Fatalf("create schema: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(t.Context()), 15*time.Second)
+		defer cleanCancel()
+		_ = admin.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
+		admin.Close()
+	})
+
+	s, err := store.OpenWithSearchPath(ctx, dsn, schema)
+	if err != nil {
+		t.Fatalf("OpenWithSearchPath: %v", err)
+	}
+	t.Cleanup(s.Close)
+
+	// Run full migrations, then downgrade schema back to pre-042 shape to test data normalization and constraint updates.
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("initial Migrate: %v", err)
+	}
+	pre042SQL := `
+		DELETE FROM schema_migrations WHERE version = '042_drop_discussions_and_followups.sql';
+		ALTER TABLE review_revisions ADD COLUMN reading_order JSONB NOT NULL DEFAULT '[]'::jsonb;
+		ALTER TABLE review_files ADD COLUMN viewed BOOLEAN NOT NULL DEFAULT FALSE;
+		ALTER TABLE review_findings ADD COLUMN main_agent_rebuttals INT NOT NULL DEFAULT 0;
+		CREATE TABLE review_comments (id BIGSERIAL PRIMARY KEY);
+		CREATE TABLE review_finding_messages (id BIGSERIAL PRIMARY KEY);
+		ALTER TABLE review_audit_prompt_history
+			ADD COLUMN finding_id BIGINT,
+			ADD COLUMN message_id BIGINT REFERENCES review_finding_messages(id) ON DELETE SET NULL;
+		ALTER TABLE review_audits DROP CONSTRAINT review_audits_status_check;
+		ALTER TABLE review_audits ADD CONSTRAINT review_audits_status_check CHECK (status IN (
+			'queued', 'reviewing', 'awaiting_triage', 'rebuttal_running', 'awaiting_human', 'fixes_approved', 'completed', 'failed', 'cancelled'
+		));
+		ALTER TABLE review_findings DROP CONSTRAINT review_findings_triage_status_check;
+		ALTER TABLE review_findings ADD CONSTRAINT review_findings_triage_status_check CHECK (
+			triage_status IN ('pending', 'confirmed', 'disputed', 'dismissed')
+		);
+		ALTER TABLE review_audit_prompt_history DROP CONSTRAINT review_audit_prompt_history_phase_check;
+		ALTER TABLE review_audit_prompt_history ADD CONSTRAINT review_audit_prompt_history_phase_check CHECK (
+			phase IN ('pass1', 'planner', 'synthesizer', 'followup')
+		);
+		INSERT INTO reviews (id, project, title, status) VALUES ('rev_042', 'proj', 'Legacy 042', 'open');
+		INSERT INTO review_revisions (review_id, revision, status, summary_md) VALUES ('rev_042', 1, 'ready', 'sum');
+		INSERT INTO review_audits (id, review_id, revision, mode, status) VALUES ('aud_042', 'rev_042', 1, 'full', 'rebuttal_running');
+		INSERT INTO review_findings (audit_id, review_id, revision, reviewer, severity, title, body_md, triage_status)
+			VALUES ('aud_042', 'rev_042', 1, 'agy', 'low', 'T', 'B', 'disputed');
+		INSERT INTO review_audit_prompt_history (audit_id, node_key, phase, attempt, prompt_md)
+			VALUES ('aud_042', 'agy:general', 'followup', 1, 'old followup'),
+			       ('aud_042', 'agy:general', 'pass1', 1, 'keep pass1');
+	`
+	if err := s.Exec(ctx, pre042SQL); err != nil {
+		t.Fatalf("seed pre-042 schema: %v", err)
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate 042: %v", err)
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("second Migrate 042: %v", err)
+	}
+
+	aud, err := s.GetReviewAudit(ctx, "rev_042", "aud_042")
+	if err != nil {
+		t.Fatalf("GetReviewAudit: %v", err)
+	}
+	if aud.Audit.Status != store.AuditStatusAwaitingTriage {
+		t.Fatalf("migrated audit status = %q, want %q", aud.Audit.Status, store.AuditStatusAwaitingTriage)
+	}
+	if len(aud.Findings) != 1 || aud.Findings[0].TriageStatus != store.FindingTriagePending {
+		t.Fatalf("migrated findings = %+v, want 1 pending finding", aud.Findings)
+	}
+	hist, err := s.ListReviewAuditPromptHistory(ctx, "rev_042", "aud_042")
+	if err != nil || len(hist) != 1 || hist[0].Phase != store.ReviewAuditPromptPhasePass1 {
+		t.Fatalf("migrated prompt history = %+v err=%v, want only pass1 entry", hist, err)
+	}
+
+	for _, droppedTbl := range []string{"review_comments", "review_finding_messages"} {
+		if err := s.Exec(ctx, "SELECT 1 FROM "+droppedTbl+" LIMIT 0"); err == nil {
+			t.Fatalf("expected table %s dropped", droppedTbl)
+		}
+	}
+	for _, stmt := range []string{
+		"SELECT reading_order FROM review_revisions LIMIT 0",
+		"SELECT viewed FROM review_files LIMIT 0",
+		"SELECT main_agent_rebuttals FROM review_findings LIMIT 0",
+		"SELECT finding_id FROM review_audit_prompt_history LIMIT 0",
+		"SELECT message_id FROM review_audit_prompt_history LIMIT 0",
+	} {
+		if err := s.Exec(ctx, stmt); err == nil {
+			t.Fatalf("expected dropped column query to fail: %s", stmt)
+		}
+	}
+	for _, badStmt := range []string{
+		"UPDATE review_audits SET status = 'rebuttal_running' WHERE id = 'aud_042'",
+		"UPDATE review_findings SET triage_status = 'disputed' WHERE audit_id = 'aud_042'",
+		"INSERT INTO review_audit_prompt_history (audit_id, node_key, phase, attempt, prompt_md) VALUES ('aud_042', 'agy:general', 'followup', 2, 'bad')",
+	} {
+		if err := s.Exec(ctx, badStmt); err == nil {
+			t.Fatalf("expected CHECK constraint rejection: %s", badStmt)
+		}
+	}
+}

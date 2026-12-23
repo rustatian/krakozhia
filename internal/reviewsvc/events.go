@@ -19,22 +19,20 @@ import (
 type WatchOptions struct {
 	ReviewID               string
 	IsAgent                bool
-	AfterComment           int64
 	IgnoreApproved         bool
 	IgnoreApprovedRevision int
 }
 
 // WatchInitialState describes the initial review and presence state emitted when a watch stream starts.
 type WatchInitialState struct {
-	ReviewID          string
-	ReviewStatus      string
-	CurrentRevision   int
-	AgentStatus       string
-	Watchers          int
-	ReplyingCommentID int64
+	ReviewID        string
+	ReviewStatus    string
+	CurrentRevision int
+	AgentStatus     string
+	Watchers        int
 }
 
-// Watch streams review lifecycle, presence, and comment events for an agent or passive viewer.
+// Watch streams review lifecycle, audit, and presence events for an agent or passive viewer.
 func (s *Service) Watch(
 	ctx context.Context,
 	opts WatchOptions,
@@ -44,9 +42,6 @@ func (s *Service) Watch(
 	reviewID := strings.TrimSpace(opts.ReviewID)
 	if reviewID == "" {
 		return httpx.BadRequestError{Msg: "review_id is required"}
-	}
-	if opts.AfterComment < 0 {
-		return httpx.BadRequestError{Msg: "after_comment must be non-negative"}
 	}
 	if opts.IgnoreApprovedRevision < 0 {
 		return httpx.BadRequestError{Msg: "ignore_approved_revision must be non-negative"}
@@ -60,7 +55,6 @@ func (s *Service) Watch(
 	return s.watchAgentStream(ctx, WatchOptions{
 		ReviewID:               reviewID,
 		IsAgent:                true,
-		AfterComment:           opts.AfterComment,
 		IgnoreApproved:         opts.IgnoreApproved,
 		IgnoreApprovedRevision: opts.IgnoreApprovedRevision,
 	}, emitInitial, emitEvent)
@@ -72,18 +66,17 @@ func (s *Service) watchAgentStream(
 	emitInitial func(WatchInitialState) error,
 	emitEvent func(api.ReviewEvent) error,
 ) error {
-	// Subscribe before reading Postgres so concurrent comments cannot slip between query and stream attach.
+	// Subscribe before reading Postgres so concurrent updates cannot slip between query and stream attach.
 	sub, initialPresence := s.hub.subscribe(opts.ReviewID, true)
 	if sub == nil {
 		return nil
 	}
 	defer s.hub.unsubscribe(sub)
 
-	watchState, err := s.store.ListHumanReviewCommentsAfter(ctx, opts.ReviewID, opts.AfterComment)
+	watchState, err := s.store.GetReviewWatchState(ctx, opts.ReviewID)
 	if err != nil {
 		return err
 	}
-	missed := watchState.Comments
 	reviewStatus := watchState.Status
 	currentRevision := watchState.CurrentRevision
 
@@ -96,7 +89,7 @@ func (s *Service) watchAgentStream(
 	}
 
 	var pendingAudit *store.ReviewAuditWakeup
-	if len(missed) == 0 && reviewStatus != store.ReviewStatusArchived && (reviewStatus != store.ReviewStatusApproved || ignoreApproved) {
+	if reviewStatus != store.ReviewStatusArchived && (reviewStatus != store.ReviewStatusApproved || ignoreApproved) {
 		pendingAudit, err = s.store.GetPendingReviewAuditWakeup(ctx, opts.ReviewID)
 		if err != nil {
 			return err
@@ -105,64 +98,36 @@ func (s *Service) watchAgentStream(
 
 	if emitInitial != nil {
 		if err := emitInitial(WatchInitialState{
-			ReviewID:          opts.ReviewID,
-			ReviewStatus:      reviewStatus,
-			CurrentRevision:   currentRevision,
-			AgentStatus:       initialPresence.AgentStatus,
-			Watchers:          initialPresence.Watchers,
-			ReplyingCommentID: initialPresence.ReplyingCommentID,
+			ReviewID:        opts.ReviewID,
+			ReviewStatus:    reviewStatus,
+			CurrentRevision: currentRevision,
+			AgentStatus:     initialPresence.AgentStatus,
+			Watchers:        initialPresence.Watchers,
 		}); err != nil {
 			return err
 		}
 	}
 
-	replayMaxID := opts.AfterComment
-	lastCursor := opts.AfterComment
-	if len(missed) > 0 {
-		for i := range missed {
-			c := missed[i]
-			evType := "comment.created"
-			if c.ParentID != nil {
-				evType = "comment.replied"
-			}
-			if emitEvent != nil {
-				if err := emitEvent(api.ReviewEvent{
-					Event:        evType,
-					ReviewID:     opts.ReviewID,
-					Revision:     c.Revision,
-					Comment:      &c,
-					AfterComment: c.ID,
-				}); err != nil {
-					return err
-				}
-			}
-			replayMaxID = max(replayMaxID, c.ID)
+	if reviewStatus == store.ReviewStatusArchived || (reviewStatus == store.ReviewStatusApproved && !ignoreApproved) {
+		if emitEvent != nil {
+			return emitEvent(api.ReviewEvent{
+				Event:    "review.status",
+				ReviewID: opts.ReviewID,
+				Revision: currentRevision,
+				Status:   reviewStatus,
+			})
 		}
-		lastCursor = replayMaxID
-	} else {
-		if reviewStatus == store.ReviewStatusArchived || (reviewStatus == store.ReviewStatusApproved && !ignoreApproved) {
-			if emitEvent != nil {
-				return emitEvent(api.ReviewEvent{
-					Event:        "review.status",
-					ReviewID:     opts.ReviewID,
-					Revision:     currentRevision,
-					Status:       reviewStatus,
-					AfterComment: opts.AfterComment,
-				})
-			}
-			return nil
-		}
-		if pendingAudit != nil && emitEvent != nil {
-			if err := emitEvent(api.ReviewEvent{
-				Event:        pendingAudit.Event,
-				ReviewID:     opts.ReviewID,
-				Revision:     pendingAudit.Revision,
-				AuditID:      pendingAudit.AuditID,
-				AuditStatus:  pendingAudit.AuditStatus,
-				AfterComment: opts.AfterComment,
-			}); err != nil {
-				return err
-			}
+		return nil
+	}
+	if pendingAudit != nil && emitEvent != nil {
+		if err := emitEvent(api.ReviewEvent{
+			Event:       pendingAudit.Event,
+			ReviewID:    opts.ReviewID,
+			Revision:    pendingAudit.Revision,
+			AuditID:     pendingAudit.AuditID,
+			AuditStatus: pendingAudit.AuditStatus,
+		}); err != nil {
+			return err
 		}
 	}
 
@@ -182,15 +147,6 @@ func (s *Service) watchAgentStream(
 			}
 			if ignoreApproved && ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved {
 				continue
-			}
-			if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
-				if ev.Comment.ID <= replayMaxID {
-					continue
-				}
-				lastCursor = max(lastCursor, ev.Comment.ID)
-			}
-			if ev.AfterComment == 0 && lastCursor > 0 {
-				ev.AfterComment = lastCursor
 			}
 			if emitEvent != nil {
 				if err := emitEvent(ev); err != nil {
@@ -224,12 +180,11 @@ func (s *Service) watchViewerStream(
 
 	if emitInitial != nil {
 		if err := emitInitial(WatchInitialState{
-			ReviewID:          reviewID,
-			ReviewStatus:      state.Status,
-			CurrentRevision:   state.CurrentRevision,
-			AgentStatus:       initialPresence.AgentStatus,
-			Watchers:          initialPresence.Watchers,
-			ReplyingCommentID: initialPresence.ReplyingCommentID,
+			ReviewID:        reviewID,
+			ReviewStatus:    state.Status,
+			CurrentRevision: state.CurrentRevision,
+			AgentStatus:     initialPresence.AgentStatus,
+			Watchers:        initialPresence.Watchers,
 		}); err != nil {
 			return err
 		}
@@ -254,10 +209,7 @@ func (s *Service) watchViewerStream(
 	}
 }
 
-const (
-	humanCommentReplyGrace = 90 * time.Second
-	agentActivityGrace     = 15 * time.Second
-)
+const agentActivityGrace = 15 * time.Second
 
 type reviewSubscriber struct {
 	reviewID string
@@ -266,12 +218,11 @@ type reviewSubscriber struct {
 }
 
 type reviewRoom struct {
-	subs              map[*reviewSubscriber]struct{}
-	agentWatchers     int
-	replyingUntil     time.Time
-	replyingCommentID int64
-	timer             *time.Timer
-	timerGen          uint64
+	subs          map[*reviewSubscriber]struct{}
+	agentWatchers int
+	replyingUntil time.Time
+	timer         *time.Timer
+	timerGen      uint64
 }
 
 func (r *reviewRoom) presenceStatus(now time.Time) string {
@@ -284,18 +235,10 @@ func (r *reviewRoom) presenceStatus(now time.Time) string {
 	return api.AgentStatusOffline
 }
 
-func (r *reviewRoom) activeReplyingCommentID(now time.Time) int64 {
-	if r.presenceStatus(now) != api.AgentStatusReplying {
-		return 0
-	}
-	return r.replyingCommentID
-}
-
 type reviewEventHub struct {
 	mu           sync.Mutex
 	rooms        map[string]*reviewRoom
 	bus          *eventbus.Bus
-	humanGrace   time.Duration
 	activityTTL  time.Duration
 	nextTimerGen uint64
 	done         chan struct{}
@@ -306,7 +249,6 @@ type reviewEventHub struct {
 func newReviewEventHub() *reviewEventHub {
 	return &reviewEventHub{
 		rooms:       map[string]*reviewRoom{},
-		humanGrace:  humanCommentReplyGrace,
 		activityTTL: agentActivityGrace,
 		done:        make(chan struct{}),
 	}
@@ -384,7 +326,6 @@ func (h *reviewEventHub) onGraceExpired(reviewID string, gen uint64) {
 	now := time.Now()
 	wasOnline := room.agentWatchers > 0 || !room.replyingUntil.IsZero()
 	room.replyingUntil = time.Time{}
-	room.replyingCommentID = 0
 	room.timer = nil
 	if len(room.subs) == 0 && room.agentWatchers == 0 {
 		delete(h.rooms, reviewID)
@@ -394,11 +335,10 @@ func (h *reviewEventHub) onGraceExpired(reviewID string, gen uint64) {
 	}
 	nextStatus := room.presenceStatus(now)
 	presence := api.ReviewEvent{
-		Event:             "presence",
-		ReviewID:          reviewID,
-		AgentStatus:       nextStatus,
-		Watchers:          room.agentWatchers,
-		ReplyingCommentID: room.activeReplyingCommentID(now),
+		Event:       "presence",
+		ReviewID:    reviewID,
+		AgentStatus: nextStatus,
+		Watchers:    room.agentWatchers,
 	}
 	subs := slices.Collect(maps.Keys(room.subs))
 	h.mu.Unlock()
@@ -486,11 +426,10 @@ func (h *reviewEventHub) subscribe(reviewID string, isAgent bool) (*reviewSubscr
 	room.subs[sub] = struct{}{}
 
 	presence := api.ReviewEvent{
-		Event:             "presence",
-		ReviewID:          reviewID,
-		AgentStatus:       room.presenceStatus(now),
-		Watchers:          room.agentWatchers,
-		ReplyingCommentID: room.activeReplyingCommentID(now),
+		Event:       "presence",
+		ReviewID:    reviewID,
+		AgentStatus: room.presenceStatus(now),
+		Watchers:    room.agentWatchers,
 	}
 	h.mu.Unlock()
 
@@ -539,11 +478,10 @@ func (h *reviewEventHub) unsubscribe(sub *reviewSubscriber) {
 	if nextStatus != prevStatus {
 		subs = slices.Collect(maps.Keys(room.subs))
 		presence = api.ReviewEvent{
-			Event:             "presence",
-			ReviewID:          sub.reviewID,
-			AgentStatus:       nextStatus,
-			Watchers:          room.agentWatchers,
-			ReplyingCommentID: room.activeReplyingCommentID(now),
+			Event:       "presence",
+			ReviewID:    sub.reviewID,
+			AgentStatus: nextStatus,
+			Watchers:    room.agentWatchers,
 		}
 	}
 	h.mu.Unlock()
@@ -579,11 +517,10 @@ func (h *reviewEventHub) noteAgentActivity(reviewID string) {
 	if nextStatus != prevStatus {
 		subs = slices.Collect(maps.Keys(room.subs))
 		presence = api.ReviewEvent{
-			Event:             "presence",
-			ReviewID:          reviewID,
-			AgentStatus:       nextStatus,
-			Watchers:          room.agentWatchers,
-			ReplyingCommentID: room.activeReplyingCommentID(now),
+			Event:       "presence",
+			ReviewID:    reviewID,
+			AgentStatus: nextStatus,
+			Watchers:    room.agentWatchers,
 		}
 	}
 	h.mu.Unlock()
@@ -609,35 +546,6 @@ func (h *reviewEventHub) publish(ev *api.ReviewEvent) {
 		return
 	}
 	now := time.Now()
-	prevReplying := room.activeReplyingCommentID(now)
-	switch ev.Event {
-	case "comment.created", "comment.replied":
-		if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
-			rootID := ev.Comment.ID
-			if ev.Comment.ParentID != nil {
-				rootID = *ev.Comment.ParentID
-			}
-			if room.agentWatchers > 0 || room.presenceStatus(now) == api.AgentStatusReplying {
-				h.setGraceLocked(ev.ReviewID, room, now, h.humanGrace)
-				room.replyingCommentID = rootID
-			}
-		} else if ev.Event == "comment.replied" && ev.Comment != nil && ev.Comment.Author == store.CommentAuthorAgent {
-			if ev.Comment.ParentID != nil && *ev.Comment.ParentID == room.replyingCommentID {
-				room.replyingCommentID = 0
-			}
-		}
-	}
-	var extraPresence *api.ReviewEvent
-	nextReplying := room.activeReplyingCommentID(now)
-	if room.presenceStatus(now) == api.AgentStatusReplying && nextReplying != prevReplying {
-		extraPresence = &api.ReviewEvent{
-			Event:             "presence",
-			ReviewID:          ev.ReviewID,
-			AgentStatus:       api.AgentStatusReplying,
-			Watchers:          room.agentWatchers,
-			ReplyingCommentID: nextReplying,
-		}
-	}
 	subs := slices.Collect(maps.Keys(room.subs))
 	var wasOnline bool
 	if ev.Event == "review.deleted" {
@@ -647,15 +555,11 @@ func (h *reviewEventHub) publish(ev *api.ReviewEvent) {
 			room.timer = nil
 		}
 		room.replyingUntil = time.Time{}
-		room.replyingCommentID = 0
 		delete(h.rooms, ev.ReviewID)
 	}
 	h.mu.Unlock()
 
 	fanOutReviewEvent(subs, ev)
-	if extraPresence != nil {
-		fanOutReviewEvent(subs, extraPresence)
-	}
 	if ev.Event == "review.deleted" {
 		h.publishPresenceHealthIfChanged(wasOnline, false, ev.ReviewID)
 	}

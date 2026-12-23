@@ -68,15 +68,13 @@ func WriteReviewSnapshotDir(root string, rev *store.ReviewDetail, mode os.FileMo
 	}
 
 	metaBytes, err := json.Marshal(struct {
-		Review   store.Review                `json:"review"`
-		Revision store.ReviewRevision        `json:"revision"`
-		Files    []reviewFileSummary         `json:"files"`
-		Comments []store.ReviewCommentThread `json:"comments"`
+		Review   store.Review         `json:"review"`
+		Revision store.ReviewRevision `json:"revision"`
+		Files    []reviewFileSummary  `json:"files"`
 	}{
 		Review:   rev.Review,
 		Revision: rev.Revision,
 		Files:    fileSummaries,
-		Comments: rev.Comments,
 	})
 	if err != nil {
 		return err

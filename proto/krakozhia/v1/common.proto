@@ -36,25 +36,12 @@ enum FileChangeType {
   FILE_CHANGE_TYPE_CONTEXT = 5;
 }
 
-enum CommentAuthor {
-  COMMENT_AUTHOR_UNSPECIFIED = 0;
-  COMMENT_AUTHOR_HUMAN = 1;
-  COMMENT_AUTHOR_AGENT = 2;
-}
-
-enum CommentStatus {
-  COMMENT_STATUS_UNSPECIFIED = 0;
-  COMMENT_STATUS_OPEN = 1;
-  COMMENT_STATUS_ADDRESSED = 2;
-  COMMENT_STATUS_RESOLVED = 3;
-}
-
 enum CommentSide {
+  reserved 4;
   COMMENT_SIDE_UNSPECIFIED = 0;
   COMMENT_SIDE_AFTER = 1;
   COMMENT_SIDE_BEFORE = 2;
   COMMENT_SIDE_GENERAL = 3;
-  COMMENT_SIDE_FILE = 4;
 }
 
 enum AuditMode {
@@ -64,11 +51,11 @@ enum AuditMode {
 }
 
 enum AuditStatus {
+  reserved 4;
   AUDIT_STATUS_UNSPECIFIED = 0;
   AUDIT_STATUS_QUEUED = 1;
   AUDIT_STATUS_REVIEWING = 2;
   AUDIT_STATUS_AWAITING_TRIAGE = 3;
-  AUDIT_STATUS_REBUTTAL_RUNNING = 4;
   AUDIT_STATUS_AWAITING_HUMAN = 5;
   AUDIT_STATUS_FIXES_APPROVED = 6;
   AUDIT_STATUS_COMPLETED = 7;
@@ -117,10 +104,10 @@ enum FindingCategory {
 }
 
 enum FindingTriageStatus {
+  reserved 3;
   FINDING_TRIAGE_STATUS_UNSPECIFIED = 0;
   FINDING_TRIAGE_STATUS_PENDING = 1;
   FINDING_TRIAGE_STATUS_CONFIRMED = 2;
-  FINDING_TRIAGE_STATUS_DISPUTED = 3;
   FINDING_TRIAGE_STATUS_DISMISSED = 4;
 }
 
@@ -129,23 +116,6 @@ enum FindingFixDecision {
   FINDING_FIX_DECISION_PENDING = 1;
   FINDING_FIX_DECISION_APPROVED = 2;
   FINDING_FIX_DECISION_REJECTED = 3;
-}
-
-enum FindingMessageAuthor {
-  FINDING_MESSAGE_AUTHOR_UNSPECIFIED = 0;
-  FINDING_MESSAGE_AUTHOR_MAIN_AGENT = 1;
-  FINDING_MESSAGE_AUTHOR_HUMAN = 2;
-  FINDING_MESSAGE_AUTHOR_REVIEWER = 3;
-}
-
-enum FindingStance {
-  FINDING_STANCE_UNSPECIFIED = 0;
-  FINDING_STANCE_CHALLENGE = 1;
-  FINDING_STANCE_QUESTION = 2;
-  FINDING_STANCE_MAINTAINED = 3;
-  FINDING_STANCE_REVISED = 4;
-  FINDING_STANCE_WITHDRAWN = 5;
-  FINDING_STANCE_FAILED = 6;
 }
 
 enum AgentPresenceStatus {
@@ -252,12 +222,12 @@ message Review {
 }
 
 message ReviewSummary {
+  reserved 6;
   string url = 1;
   Review review = 2;
   int32 file_count = 3;
   int32 added_lines = 4;
   int32 deleted_lines = 5;
-  int32 open_comment_count = 6;
   RevisionStatus latest_revision_status = 7;
   ReviewAuditSummary audit_summary = 8;
 }

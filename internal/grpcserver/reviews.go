@@ -115,13 +115,13 @@ func (s *reviewServer) ListReviews(ctx context.Context, req *pb.ListReviewsReque
 }
 
 func (s *reviewServer) GetReview(ctx context.Context, req *pb.GetReviewRequest) (*pb.GetReviewResponse, error) {
-	if req.GetRevision() < 0 || req.GetCompareRevision() < 0 {
-		return nil, status.Error(codes.InvalidArgument, "revision and compare_revision must be non-negative")
+	if req.GetRevision() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "revision must be non-negative")
 	}
 	svc := s.srv.Reviews()
 	switch req.GetFilesMode() {
 	case pb.FilesMode_FILES_MODE_METADATA:
-		payload, err := svc.GetPageData(ctx, req.GetReviewId(), int(req.GetRevision()), int(req.GetCompareRevision()))
+		payload, err := svc.GetPageData(ctx, req.GetReviewId(), int(req.GetRevision()))
 		if err != nil {
 			return nil, toGRPCError(err)
 		}
@@ -134,8 +134,6 @@ func (s *reviewServer) GetReview(ctx context.Context, req *pb.GetReviewRequest) 
 			Revisions:        reviewRevisionInfosToProto(payload.Page.Revisions),
 			Revision:         reviewRevisionToProto(&payload.Page.Revision),
 			FilesMeta:        reviewFilesMetaToProto(payload.Page.Files),
-			CompareFilesMeta: reviewFilesMetaToProto(payload.CompareFilesMeta),
-			Comments:         reviewCommentThreadsToProto(payload.Page.Comments),
 			LatestAudit:      reviewAuditDetailToProto(svc, payload.Page.LatestAudit, payload.AuditWorkflowURL),
 		}, nil
 	case pb.FilesMode_FILES_MODE_UNSPECIFIED, pb.FilesMode_FILES_MODE_FULL:
@@ -143,7 +141,7 @@ func (s *reviewServer) GetReview(ctx context.Context, req *pb.GetReviewRequest) 
 		return nil, status.Errorf(codes.InvalidArgument, "invalid files_mode %d", req.GetFilesMode())
 	}
 
-	payload, err := svc.GetDetail(ctx, req.GetReviewId(), int(req.GetRevision()), int(req.GetCompareRevision()))
+	payload, err := svc.GetDetail(ctx, req.GetReviewId(), int(req.GetRevision()))
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -156,51 +154,7 @@ func (s *reviewServer) GetReview(ctx context.Context, req *pb.GetReviewRequest) 
 		Revisions:        reviewRevisionInfosToProto(payload.Detail.Revisions),
 		Revision:         reviewRevisionToProto(&payload.Detail.Revision),
 		Files:            reviewFilesToProto(payload.Detail.Files),
-		CompareFilesMeta: reviewFilesMetaToProto(payload.CompareFilesMeta),
-		Comments:         reviewCommentThreadsToProto(payload.Detail.Comments),
 		LatestAudit:      reviewAuditDetailToProto(svc, payload.Detail.LatestAudit, payload.Detail.AuditWorkflowURL),
-	}, nil
-}
-
-func (s *reviewServer) GetReviewFile(ctx context.Context, req *pb.GetReviewFileRequest) (*pb.GetReviewFileResponse, error) {
-	file, err := s.srv.Reviews().GetFile(ctx, req.GetReviewId(), req.GetFileId())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	return &pb.GetReviewFileResponse{File: reviewFileToProto(&file)}, nil
-}
-
-func (s *reviewServer) CompareReviewFile(ctx context.Context, req *pb.CompareReviewFileRequest) (*pb.CompareReviewFileResponse, error) {
-	res, err := s.srv.Reviews().CompareFile(
-		ctx,
-		req.GetReviewId(),
-		int(req.GetBaseRevision()),
-		int(req.GetHeadRevision()),
-		req.GetPath(),
-	)
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	return &pb.CompareReviewFileResponse{
-		Path:          res.Path,
-		OldPath:       res.OldPath,
-		ChangeType:    fileChangeTypeToProto(res.ChangeType),
-		Language:      res.Language,
-		BeforeContent: res.BeforeContent,
-		AfterContent:  res.AfterContent,
-		OmittedReason: res.OmittedReason,
-		Unchanged:     res.Unchanged,
-	}, nil
-}
-
-func (s *reviewServer) SetReviewFileViewed(ctx context.Context, req *pb.SetReviewFileViewedRequest) (*pb.SetReviewFileViewedResponse, error) {
-	viewed, err := s.srv.Reviews().SetFileViewed(ctx, req.GetReviewId(), req.GetFileId(), req.GetViewed())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	return &pb.SetReviewFileViewedResponse{
-		FileId: req.GetFileId(),
-		Viewed: viewed,
 	}, nil
 }
 
@@ -228,50 +182,6 @@ func (s *reviewServer) DeleteReview(ctx context.Context, req *pb.DeleteReviewReq
 		return nil, toGRPCError(err)
 	}
 	return &pb.DeleteReviewResponse{Deleted: id}, nil
-}
-
-func (s *reviewServer) CreateReviewComment(ctx context.Context, req *pb.CreateReviewCommentRequest) (*pb.CreateReviewCommentResponse, error) {
-	if req.GetRevision() < 0 {
-		return nil, status.Error(codes.InvalidArgument, "revision must be non-negative")
-	}
-	if req.ParentId != nil && req.GetParentId() <= 0 {
-		return nil, status.Error(codes.InvalidArgument, "parent_id must be positive")
-	}
-	side, err := commentSideFromProto(req.GetSide())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	created, err := s.srv.Reviews().CreateComment(ctx, &store.AddReviewCommentInput{
-		ReviewID:    req.GetReviewId(),
-		Revision:    int(req.GetRevision()),
-		ParentID:    req.ParentId,
-		FilePath:    req.GetFilePath(),
-		Side:        side,
-		StartLine:   int(req.GetStartLine()),
-		EndLine:     int(req.GetEndLine()),
-		CodeSnippet: req.GetCodeSnippet(),
-		Body:        req.GetBody(),
-		References:  codeReferencesFromProto(req.GetReferences()),
-	})
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	return &pb.CreateReviewCommentResponse{Comment: reviewCommentToProto(&created)}, nil
-}
-
-func (s *reviewServer) UpdateReviewCommentStatus(ctx context.Context, req *pb.UpdateReviewCommentStatusRequest) (*pb.UpdateReviewCommentStatusResponse, error) {
-	if req.GetCommentId() <= 0 {
-		return nil, status.Error(codes.InvalidArgument, "positive comment_id is required")
-	}
-	st, err := commentStatusFromProto(req.GetStatus())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	updated, err := s.srv.Reviews().UpdateCommentStatus(ctx, req.GetReviewId(), req.GetCommentId(), st)
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	return &pb.UpdateReviewCommentStatusResponse{Comment: reviewCommentToProto(&updated)}, nil
 }
 
 func (s *reviewServer) GetReviewAuditContext(ctx context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
@@ -394,8 +304,6 @@ func (s *reviewServer) RecordReviewAuditPrompt(ctx context.Context, req *pb.Reco
 		AuditID:         req.GetAuditId(),
 		NodeKey:         req.GetNodeKey(),
 		Phase:           phase,
-		FindingID:       req.FindingId,
-		MessageID:       req.MessageId,
 		PromptMD:        req.GetPromptMd(),
 		InjectedContext: injectedContextItemsFromProto(req.GetInjectedContext()),
 	})
@@ -522,64 +430,11 @@ func (s *reviewServer) FinalizeReviewAudit(ctx context.Context, req *pb.Finalize
 		ReviewID:        req.GetReviewId(),
 		AuditID:         req.GetAuditId(),
 		FailedReviewers: failed,
-		RebuttalFailure: req.GetRebuttalFailure(),
 	})
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
 	return &pb.FinalizeReviewAuditResponse{
-		Audit: reviewAuditDetailToProto(svc, &res.ReviewAuditDetail, res.WorkflowURL),
-	}, nil
-}
-
-func (s *reviewServer) AskReviewFinding(ctx context.Context, req *pb.AskReviewFindingRequest) (*pb.AskReviewFindingResponse, error) {
-	if req.GetFindingId() <= 0 {
-		return nil, status.Error(codes.InvalidArgument, "positive finding_id is required")
-	}
-	svc := s.srv.Reviews()
-	detail, err := svc.AskFinding(ctx, req.GetReviewId(), req.GetAuditId(), req.GetFindingId(), req.GetBodyMd())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	return &pb.AskReviewFindingResponse{
-		Audit: reviewAuditDetailToProto(svc, &detail, ""),
-	}, nil
-}
-
-func (s *reviewServer) ReplyReviewFinding(ctx context.Context, req *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error) {
-	if req.GetFindingId() <= 0 {
-		return nil, status.Error(codes.InvalidArgument, "positive finding_id is required")
-	}
-	stance, err := findingStanceFromProto(req.GetStance())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	updatedSeverity, err := findingSeverityFromProto(req.GetUpdatedSeverity())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	updatedLikelihood, err := findingLikelihoodFromProto(req.GetUpdatedLikelihood())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	svc := s.srv.Reviews()
-	res, err := svc.ReplyFinding(ctx, &store.RecordReviewFindingReplyInput{
-		ReviewID:          req.GetReviewId(),
-		AuditID:           req.GetAuditId(),
-		FindingID:         req.GetFindingId(),
-		ReplyToMessageID:  req.GetReplyToMessageId(),
-		Reviewer:          req.GetReviewer(),
-		SessionID:         req.GetSessionId(),
-		Stance:            stance,
-		BodyMD:            req.GetBodyMd(),
-		UpdatedSeverity:   updatedSeverity,
-		UpdatedLikelihood: updatedLikelihood,
-		References:        codeReferencesFromProto(req.GetReferences()),
-	})
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	return &pb.ReplyReviewFindingResponse{
 		Audit: reviewAuditDetailToProto(svc, &res.ReviewAuditDetail, res.WorkflowURL),
 	}, nil
 }
@@ -716,7 +571,6 @@ func (s *reviewServer) WatchReviewEvents(req *pb.WatchReviewEventsRequest, strea
 		reviewsvc.WatchOptions{
 			ReviewID:               req.GetReviewId(),
 			IsAgent:                isAgent,
-			AfterComment:           req.GetAfterComment(),
 			IgnoreApproved:         req.GetIgnoreApproved(),
 			IgnoreApprovedRevision: int(req.GetIgnoreApprovedRevision()),
 		},
@@ -724,12 +578,11 @@ func (s *reviewServer) WatchReviewEvents(req *pb.WatchReviewEventsRequest, strea
 			return stream.Send(&pb.WatchReviewEventsResponse{
 				Payload: &pb.WatchReviewEventsResponse_InitialState{
 					InitialState: &pb.ReviewInitialState{
-						ReviewId:          init.ReviewID,
-						ReviewStatus:      reviewStatusToProto(init.ReviewStatus),
-						CurrentRevision:   clampInt32(init.CurrentRevision),
-						AgentStatus:       agentPresenceToProto(init.AgentStatus),
-						Watchers:          clampInt32(init.Watchers),
-						ReplyingCommentId: init.ReplyingCommentID,
+						ReviewId:        init.ReviewID,
+						ReviewStatus:    reviewStatusToProto(init.ReviewStatus),
+						CurrentRevision: clampInt32(init.CurrentRevision),
+						AgentStatus:     agentPresenceToProto(init.AgentStatus),
+						Watchers:        clampInt32(init.Watchers),
 					},
 				},
 			})

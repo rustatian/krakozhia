@@ -48,22 +48,12 @@ const (
 	AuditModeDelta AuditMode = "delta"
 )
 
-// FollowupAuthor identifies who initiated a finding follow-up turn.
-type FollowupAuthor string
-
-// Supported follow-up authors.
-const (
-	FollowupAuthorMainAgent FollowupAuthor = "main_agent"
-	FollowupAuthorHuman     FollowupAuthor = "human"
-)
-
 // Default Temporal task queues, update names, signal names, query names, and activity identifiers.
 const (
 	DefaultWorkflowTaskQueue = "krakozhia-review-workflow"
 	ReviewerTaskQueuePrefix  = "krakozhia-review-"
 
-	UpdateFollowupRequest = "followup_request"
-	UpdateRetryReviewer   = "retry_reviewer"
+	UpdateRetryReviewer = "retry_reviewer"
 
 	SignalCompleteAudit = "complete_audit"
 
@@ -73,14 +63,12 @@ const (
 	ActivityPlanAudit           = "PlanAudit"
 	ActivityApplyAuditPlan      = "ApplyAuditPlan"
 	ActivityRunReviewer         = "RunReviewer"
-	ActivityRunReviewerFollowup = "RunReviewerFollowup"
 	ActivityValidateAnchors     = "ValidateAnchors"
 	ActivitySynthesizeAudit     = "SynthesizeAudit"
 	ActivityApplyAuditSynthesis = "ApplyAuditSynthesis"
 	ActivitySkipSynthesizer     = "SkipSynthesizer"
 	ActivityFinalizeAudit       = "FinalizeAudit"
 	ActivityCancelAudit         = "CancelAudit"
-	ActivityFailFollowup        = "FailFollowup"
 
 	DefaultAuditIdleTimeout           = 7 * 24 * time.Hour
 	DefaultReviewerRunTimeout         = 30 * time.Minute
@@ -89,8 +77,6 @@ const (
 	DefaultPlannerScheduleTimeout     = 12 * time.Minute
 	DefaultSynthesizerRunTimeout      = 5 * time.Minute
 	DefaultSynthesizerScheduleTimeout = 12 * time.Minute
-	DefaultFollowupRunTimeout         = 15 * time.Minute
-	DefaultFollowupScheduleTimeout    = 45 * time.Minute
 	DefaultGateScheduleTimeout        = 2 * time.Minute
 	DefaultFinalizeHTTPTimeout        = time.Minute
 	DefaultFinalizeScheduleTimeout    = 30 * time.Minute
@@ -229,42 +215,6 @@ type ReviewerTaskResult struct {
 	SessionID string   `json:"session_id,omitempty"`
 }
 
-// FollowupRequest triggers a validated follow-up turn for a main-agent rebuttal or human question.
-// Message body text stays in PostgreSQL and is loaded by MessageID on the worker.
-type FollowupRequest struct {
-	FindingID       int64          `json:"finding_id"`
-	Reviewer        Reviewer       `json:"reviewer"`
-	NodeKey         string         `json:"node_key,omitempty"`
-	Model           string         `json:"model,omitempty"`
-	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
-	Author          FollowupAuthor `json:"author"`
-	MessageID       int64          `json:"message_id"`
-	SessionID       string         `json:"session_id,omitempty"`
-}
-
-// FollowupTaskInput passes Claim-Check identifiers for one finding follow-up turn to a reviewer activity.
-type FollowupTaskInput struct {
-	AuditID         string         `json:"audit_id"`
-	ReviewID        string         `json:"review_id"`
-	Revision        int            `json:"revision"`
-	FindingID       int64          `json:"finding_id"`
-	Reviewer        Reviewer       `json:"reviewer"`
-	NodeKey         string         `json:"node_key,omitempty"`
-	Lens            string         `json:"lens,omitempty"`
-	Model           string         `json:"model,omitempty"`
-	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
-	Author          FollowupAuthor `json:"author"`
-	MessageID       int64          `json:"message_id"`
-	SessionID       string         `json:"session_id,omitempty"`
-}
-
-// FollowupTaskResult returns compact session state after a reviewer rebuttal or Q&A turn is persisted.
-type FollowupTaskResult struct {
-	Reviewer  Reviewer `json:"reviewer"`
-	NodeKey   string   `json:"node_key,omitempty"`
-	SessionID string   `json:"session_id,omitempty"`
-}
-
 // RetryReviewerRequest re-runs one failed reviewer or specialist node inside the active audit workflow.
 type RetryReviewerRequest struct {
 	Reviewer Reviewer `json:"reviewer"`
@@ -283,29 +233,17 @@ type FailedReviewerError struct {
 	Error    string   `json:"error,omitempty"`
 }
 
-// FinalizeAuditInput instructs the workflow callback activity to finalize Pass 1 or recover a failed rebuttal in Krakozhia.
+// FinalizeAuditInput instructs the workflow callback activity to finalize Pass 1 in Krakozhia.
 type FinalizeAuditInput struct {
 	ReviewID        string                `json:"review_id"`
 	AuditID         string                `json:"audit_id"`
 	FailedReviewers []FailedReviewerError `json:"failed_reviewers,omitempty"`
-	RebuttalFailure string                `json:"rebuttal_failure,omitempty"`
 }
 
 // FinalizeAuditResult returns reconciled completed reviewer sessions from Krakozhia so workflow
 // state stays aligned if a reviewer committed results before a Temporal activity timeout.
 type FinalizeAuditResult struct {
 	CompletedNodeSessions map[string]string `json:"completed_node_sessions,omitempty"`
-}
-
-// FailFollowupInput records a terminal human follow-up activity failure in Krakozhia.
-type FailFollowupInput struct {
-	ReviewID  string   `json:"review_id"`
-	AuditID   string   `json:"audit_id"`
-	FindingID int64    `json:"finding_id"`
-	MessageID int64    `json:"message_id"`
-	Reviewer  Reviewer `json:"reviewer"`
-	NodeKey   string   `json:"node_key,omitempty"`
-	Error     string   `json:"error,omitempty"`
 }
 
 // CancelAuditInput marks the audit cancelled in Krakozhia on workflow cancellation or idle expiration.
@@ -323,12 +261,12 @@ type ReviewerHeartbeat struct {
 
 // AuditWorkflowState is returned by the read-only get_state Query and on workflow completion.
 type AuditWorkflowState struct {
-	AuditID          string                    `json:"audit_id"`
-	ReviewID         string                    `json:"review_id"`
-	Revision         int                       `json:"revision"`
-	Phase            WorkflowPhase             `json:"phase"`
-	NodeSessions     map[string]string         `json:"node_sessions,omitempty"`
-	NodeStatus       map[string]ReviewerStatus `json:"node_status,omitempty"`
-	PendingFollowups int                       `json:"pending_followups,omitzero"`
-	CompletedReason  string                    `json:"completed_reason,omitempty"`
+	AuditID         string                    `json:"audit_id"`
+	ReviewID        string                    `json:"review_id"`
+	Revision        int                       `json:"revision"`
+	Phase           WorkflowPhase             `json:"phase"`
+	NodeSessions    map[string]string         `json:"node_sessions,omitempty"`
+	NodeStatus      map[string]ReviewerStatus `json:"node_status,omitempty"`
+	ActiveRetries   int                       `json:"active_retries,omitzero"`
+	CompletedReason string                    `json:"completed_reason,omitempty"`
 }

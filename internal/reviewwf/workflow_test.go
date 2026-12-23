@@ -3,7 +3,6 @@ package reviewwf
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -64,7 +63,7 @@ func registerGraphPassThroughActivities(env *testsuite.TestWorkflowEnvironment) 
 	}, activity.RegisterOptions{Name: ActivitySkipSynthesizer})
 }
 
-func TestReviewAuditWorkflowFanoutFollowupAndComplete(t *testing.T) {
+func TestReviewAuditWorkflowFanoutAndComplete(t *testing.T) {
 	t.Parallel()
 
 	var suite testsuite.WorkflowTestSuite
@@ -74,7 +73,6 @@ func TestReviewAuditWorkflowFanoutFollowupAndComplete(t *testing.T) {
 	var (
 		mu             sync.Mutex
 		ranReviewers   []Reviewer
-		followupInputs []FollowupTaskInput
 		finalizedCalls int
 	)
 
@@ -88,16 +86,6 @@ func TestReviewAuditWorkflowFanoutFollowupAndComplete(t *testing.T) {
 		}, nil
 	}, activity.RegisterOptions{Name: ActivityRunReviewer})
 
-	env.RegisterActivityWithOptions(func(_ context.Context, in FollowupTaskInput) (FollowupTaskResult, error) {
-		mu.Lock()
-		followupInputs = append(followupInputs, in)
-		mu.Unlock()
-		return FollowupTaskResult{
-			Reviewer:  in.Reviewer,
-			SessionID: in.SessionID,
-		}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
-
 	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
 		mu.Lock()
 		finalizedCalls++
@@ -108,23 +96,6 @@ func TestReviewAuditWorkflowFanoutFollowupAndComplete(t *testing.T) {
 	env.RegisterActivityWithOptions(func(_ context.Context, _ CancelAuditInput) error {
 		return nil
 	}, activity.RegisterOptions{Name: ActivityCancelAudit})
-
-	invalidCB := &testUpdateCallbacks{}
-	validCB := &testUpdateCallbacks{}
-
-	env.RegisterDelayedCallback(func() {
-		env.UpdateWorkflow(UpdateFollowupRequest, "upd-invalid", invalidCB, FollowupRequest{
-			FindingID: 0,
-			Reviewer:  "",
-			MessageID: 0,
-		})
-		env.UpdateWorkflow(UpdateFollowupRequest, "upd-valid", validCB, FollowupRequest{
-			FindingID: 42,
-			Reviewer:  ReviewerCodex,
-			Author:    FollowupAuthorMainAgent,
-			MessageID: 7,
-		})
-	}, time.Second)
 
 	env.RegisterDelayedCallback(func() {
 		raw, err := env.QueryWorkflow(QueryAuditState)
@@ -141,7 +112,7 @@ func TestReviewAuditWorkflowFanoutFollowupAndComplete(t *testing.T) {
 			t.Errorf("unexpected node sessions in query: %+v", st.NodeSessions)
 		}
 		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "approved"})
-	}, 2*time.Second)
+	}, time.Second)
 
 	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
 		AuditID:     "aud_test1",
@@ -166,20 +137,10 @@ func TestReviewAuditWorkflowFanoutFollowupAndComplete(t *testing.T) {
 		t.Fatalf("unexpected final state: %+v", out)
 	}
 
-	if acc, rejErr, _, _ := invalidCB.snapshot(); acc || rejErr == nil {
-		t.Fatalf("expected invalid followup Update to be rejected, accepted=%v err=%v", acc, rejErr)
-	}
-	if acc, rejErr, comp, compErr := validCB.snapshot(); !acc || rejErr != nil || !comp || compErr != nil {
-		t.Fatalf("expected valid followup Update to complete, accepted=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
-	}
-
 	mu.Lock()
 	defer mu.Unlock()
 	if len(ranReviewers) != 2 || finalizedCalls != 1 {
 		t.Fatalf("ranReviewers=%v finalizedCalls=%d, want 2 and 1", ranReviewers, finalizedCalls)
-	}
-	if len(followupInputs) != 1 || followupInputs[0].SessionID != "codex-sess-1" || followupInputs[0].FindingID != 42 || followupInputs[0].MessageID != 7 {
-		t.Fatalf("unexpected followup inputs: %+v", followupInputs)
 	}
 }
 
@@ -211,10 +172,6 @@ func TestReviewAuditWorkflowPartialFailureAndSingleReviewerRetry(t *testing.T) {
 			SessionID: string(in.Reviewer) + "-sess-ok",
 		}, nil
 	}, activity.RegisterOptions{Name: ActivityRunReviewer})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, _ FollowupTaskInput) (FollowupTaskResult, error) {
-		return FollowupTaskResult{}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
 
 	env.RegisterActivityWithOptions(func(_ context.Context, in FinalizeAuditInput) (FinalizeAuditResult, error) {
 		mu.Lock()
@@ -285,16 +242,23 @@ func TestReviewAuditWorkflowContinueAsNewCarriesStateAndResumes(t *testing.T) {
 	env := suite.NewTestWorkflowEnvironment()
 	registerGraphPassThroughActivities(env)
 
+	var (
+		mu            sync.Mutex
+		codexAttempts int
+	)
 	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
 		if in.Reviewer == ReviewerCodex {
-			return ReviewerTaskResult{}, temporal.NewNonRetryableApplicationError("codex auth expired", ErrTypeAuthExpired, nil)
+			mu.Lock()
+			codexAttempts++
+			attempt := codexAttempts
+			mu.Unlock()
+			if attempt == 1 {
+				return ReviewerTaskResult{}, temporal.NewNonRetryableApplicationError("codex auth expired", ErrTypeAuthExpired, nil)
+			}
+			return ReviewerTaskResult{Reviewer: in.Reviewer, SessionID: "codex-sess-2"}, nil
 		}
 		return ReviewerTaskResult{Reviewer: in.Reviewer, SessionID: "agy-sess-1"}, nil
 	}, activity.RegisterOptions{Name: ActivityRunReviewer})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, in FollowupTaskInput) (FollowupTaskResult, error) {
-		return FollowupTaskResult{Reviewer: in.Reviewer, SessionID: "agy-sess-2"}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
 
 	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
 		return FinalizeAuditResult{}, nil
@@ -304,14 +268,12 @@ func TestReviewAuditWorkflowContinueAsNewCarriesStateAndResumes(t *testing.T) {
 		return nil
 	}, activity.RegisterOptions{Name: ActivityCancelAudit})
 
-	followCB := &testUpdateCallbacks{}
+	retryCB := &testUpdateCallbacks{}
 	env.RegisterDelayedCallback(func() {
 		env.SetContinueAsNewSuggested(true)
-		env.UpdateWorkflow(UpdateFollowupRequest, "upd-can", followCB, FollowupRequest{
-			FindingID: 9,
-			Reviewer:  ReviewerAgy,
-			Author:    FollowupAuthorHuman,
-			MessageID: 15,
+		env.UpdateWorkflow(UpdateRetryReviewer, "upd-can", retryCB, RetryReviewerRequest{
+			NodeKey:  NodeKeyCodexFull,
+			Reviewer: ReviewerCodex,
 		})
 	}, time.Second)
 
@@ -329,15 +291,15 @@ func TestReviewAuditWorkflowContinueAsNewCarriesStateAndResumes(t *testing.T) {
 	if !errors.As(wfErr, &canErr) {
 		t.Fatalf("expected ContinueAsNewError after interactive update finishes, got %v", wfErr)
 	}
-	if acc, rejErr, comp, compErr := followCB.snapshot(); !acc || rejErr != nil || !comp || compErr != nil {
-		t.Fatalf("expected followup Update finished before ContinueAsNew, accepted=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
+	if acc, rejErr, comp, compErr := retryCB.snapshot(); !acc || rejErr != nil || !comp || compErr != nil {
+		t.Fatalf("expected retry Update finished before ContinueAsNew, accepted=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
 	}
 
 	var nextIn ReviewAuditInput
 	if err := converter.GetDefaultDataConverter().FromPayloads(canErr.Input, &nextIn); err != nil {
 		t.Fatalf("decode ContinueAsNew input: %v", err)
 	}
-	if !nextIn.Continued || nextIn.PriorSessions != nil || nextIn.NodeStatus[NodeKeyCodexFull] != ReviewerStatusFailed || nextIn.NodeFailedErrors[NodeKeyCodexFull] == "" || nextIn.NodeSessions[NodeKeyAgyGeneral] != "agy-sess-2" {
+	if !nextIn.Continued || nextIn.PriorSessions != nil || nextIn.NodeStatus[NodeKeyCodexFull] != ReviewerStatusCompleted || nextIn.NodeSessions[NodeKeyCodexFull] != "codex-sess-2" || nextIn.NodeSessions[NodeKeyAgyGeneral] != "agy-sess-1" {
 		t.Fatalf("unexpected ContinueAsNew handoff input: %+v", nextIn)
 	}
 	if _, hasBareCodex := nextIn.NodeStatus[string(ReviewerCodex)]; hasBareCodex {
@@ -354,9 +316,6 @@ func TestReviewAuditWorkflowContinueAsNewCarriesStateAndResumes(t *testing.T) {
 		pass1Called = true
 		return ReviewerTaskResult{Reviewer: in.Reviewer}, nil
 	}, activity.RegisterOptions{Name: ActivityRunReviewer})
-	env2.RegisterActivityWithOptions(func(_ context.Context, _ FollowupTaskInput) (FollowupTaskResult, error) {
-		return FollowupTaskResult{Reviewer: ReviewerAgy, SessionID: "agy-sess-3"}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
 	env2.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
 		return FinalizeAuditResult{}, nil
 	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
@@ -379,7 +338,7 @@ func TestReviewAuditWorkflowContinueAsNewCarriesStateAndResumes(t *testing.T) {
 	if err := env2.GetWorkflowResult(&out2); err != nil {
 		t.Fatalf("GetWorkflowResult(continued): %v", err)
 	}
-	if out2.Phase != WorkflowPhaseCompleted || out2.CompletedReason != "done_after_can" || out2.NodeSessions[NodeKeyAgyGeneral] != "agy-sess-2" {
+	if out2.Phase != WorkflowPhaseCompleted || out2.CompletedReason != "done_after_can" || out2.NodeSessions[NodeKeyAgyGeneral] != "agy-sess-1" || out2.NodeSessions[NodeKeyCodexFull] != "codex-sess-2" {
 		t.Fatalf("unexpected continued final state: %+v", out2)
 	}
 }
@@ -400,9 +359,6 @@ func TestReviewAuditWorkflowIdleTimeoutCancelsAudit(t *testing.T) {
 	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
 		return ReviewerTaskResult{Reviewer: in.Reviewer, SessionID: "agy-s1"}, nil
 	}, activity.RegisterOptions{Name: ActivityRunReviewer})
-	env.RegisterActivityWithOptions(func(_ context.Context, _ FollowupTaskInput) (FollowupTaskResult, error) {
-		return FollowupTaskResult{}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
 	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
 		return FinalizeAuditResult{}, nil
 	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
@@ -459,9 +415,6 @@ func TestReviewAuditWorkflowActivityCanceledDoesNotCancelWorkflow(t *testing.T) 
 		}
 		return ReviewerTaskResult{Reviewer: in.Reviewer, SessionID: "agy-s1"}, nil
 	}, activity.RegisterOptions{Name: ActivityRunReviewer})
-	env.RegisterActivityWithOptions(func(_ context.Context, _ FollowupTaskInput) (FollowupTaskResult, error) {
-		return FollowupTaskResult{}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
 	env.RegisterActivityWithOptions(func(_ context.Context, in FinalizeAuditInput) (FinalizeAuditResult, error) {
 		mu.Lock()
 		finalizedInputs = append(finalizedInputs, in)
@@ -524,10 +477,6 @@ func TestReviewAuditWorkflowCancelCallsCleanup(t *testing.T) {
 	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
 		return ReviewerTaskResult{Reviewer: in.Reviewer, SessionID: string(in.Reviewer) + "-s1"}, nil
 	}, activity.RegisterOptions{Name: ActivityRunReviewer})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, _ FollowupTaskInput) (FollowupTaskResult, error) {
-		return FollowupTaskResult{}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
 
 	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
 		return FinalizeAuditResult{}, nil
@@ -667,258 +616,17 @@ func TestClientUpdateMethodsDetectValidatorRejection(t *testing.T) {
 			t.Parallel()
 			c := &Client{tc: &fakeTemporalUpdateClient{handle: tc.handle, err: tc.updateErr}}
 
-			gotFollow := c.RequestFollowup(t.Context(), "wf-1", "run-1", FollowupRequest{
-				FindingID: 3,
-				Reviewer:  ReviewerCodex,
-				Author:    FollowupAuthorHuman,
-				MessageID: 1,
-			})
-			gotRetry := c.RequestRetryNode(t.Context(), "wf-1", "run-1", NodeKeyCodexFull, ReviewerCodex)
-
-			for label, got := range map[string]error{"RequestFollowup": gotFollow, "RequestRetryNode": gotRetry} {
-				if tc.wantErr == nil {
-					if got != nil {
-						t.Fatalf("%s() unexpected error: %v", label, got)
-					}
-					continue
+			got := c.RequestRetryNode(t.Context(), "wf-1", "run-1", NodeKeyCodexFull, ReviewerCodex)
+			if tc.wantErr == nil {
+				if got != nil {
+					t.Fatalf("RequestRetryNode() unexpected error: %v", got)
 				}
-				if !errors.Is(got, tc.wantErr) {
-					t.Fatalf("%s() err = %v, want %v", label, got, tc.wantErr)
-				}
+				return
+			}
+			if !errors.Is(got, tc.wantErr) {
+				t.Fatalf("RequestRetryNode() err = %v, want %v", got, tc.wantErr)
 			}
 		})
-	}
-}
-
-func TestReviewAuditWorkflowHumanFollowupWhileOtherReviewerRunning(t *testing.T) {
-	t.Parallel()
-
-	var suite testsuite.WorkflowTestSuite
-	env := suite.NewTestWorkflowEnvironment()
-	registerGraphPassThroughActivities(env)
-
-	var (
-		mu             sync.Mutex
-		agyTaskToken   []byte
-		followupInputs []FollowupTaskInput
-		finalizedCalls int
-	)
-
-	env.RegisterActivityWithOptions(func(ctx context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
-		if in.Reviewer == ReviewerAgy {
-			mu.Lock()
-			agyTaskToken = slices.Clone(activity.GetInfo(ctx).TaskToken)
-			mu.Unlock()
-			return ReviewerTaskResult{}, activity.ErrResultPending
-		}
-		return ReviewerTaskResult{
-			Reviewer:  ReviewerCodex,
-			SessionID: "codex-fast-1",
-		}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewer})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, in FollowupTaskInput) (FollowupTaskResult, error) {
-		mu.Lock()
-		followupInputs = append(followupInputs, in)
-		mu.Unlock()
-		return FollowupTaskResult{
-			Reviewer:  in.Reviewer,
-			SessionID: in.SessionID,
-		}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
-		mu.Lock()
-		finalizedCalls++
-		mu.Unlock()
-		return FinalizeAuditResult{}, nil
-	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, _ CancelAuditInput) error {
-		return nil
-	}, activity.RegisterOptions{Name: ActivityCancelAudit})
-
-	humanCodexCB := &testUpdateCallbacks{}
-	humanAgyCB := &testUpdateCallbacks{}
-	mainRebutCodexCB := &testUpdateCallbacks{}
-
-	env.RegisterDelayedCallback(func() {
-		env.UpdateWorkflow(UpdateFollowupRequest, "human-codex-early", humanCodexCB, FollowupRequest{
-			FindingID: 3,
-			Reviewer:  ReviewerCodex,
-			Author:    FollowupAuthorHuman,
-			MessageID: 1,
-		})
-		env.UpdateWorkflow(UpdateFollowupRequest, "human-agy-running", humanAgyCB, FollowupRequest{
-			FindingID: 4,
-			Reviewer:  ReviewerAgy,
-			Author:    FollowupAuthorHuman,
-			MessageID: 2,
-		})
-		env.UpdateWorkflow(UpdateFollowupRequest, "main-rebut-early", mainRebutCodexCB, FollowupRequest{
-			FindingID: 3,
-			Reviewer:  ReviewerCodex,
-			Author:    FollowupAuthorMainAgent,
-			MessageID: 3,
-		})
-	}, time.Second)
-
-	env.RegisterDelayedCallback(func() {
-		mu.Lock()
-		tok := slices.Clone(agyTaskToken)
-		mu.Unlock()
-		if len(tok) == 0 {
-			t.Error("expected agy task token captured before async completion")
-			return
-		}
-		if err := env.CompleteActivity(tok, ReviewerTaskResult{
-			Reviewer:  ReviewerAgy,
-			SessionID: "agy-slow-1",
-		}, nil); err != nil {
-			t.Errorf("CompleteActivity(agy): %v", err)
-		}
-	}, 2*time.Second)
-
-	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "approved"})
-	}, 3*time.Second)
-
-	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
-		AuditID:     "aud_early_ask",
-		ReviewID:    "rev_early_ask",
-		Revision:    1,
-		Mode:        AuditModeFull,
-		Reviewers:   []Reviewer{ReviewerAgy, ReviewerCodex},
-		IdleTimeout: time.Hour,
-	})
-
-	if err := env.GetWorkflowError(); err != nil {
-		t.Fatalf("workflow error: %v", err)
-	}
-
-	if acc, rejErr, comp, compErr := humanCodexCB.snapshot(); !acc || rejErr != nil || !comp || compErr != nil {
-		t.Fatalf("expected human question on completed codex accepted during Pass 1, accepted=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
-	}
-	if acc, rejErr, _, _ := humanAgyCB.snapshot(); acc || rejErr == nil {
-		t.Fatalf("expected human question on still-running agy rejected, accepted=%v err=%v", acc, rejErr)
-	} else if appErr, ok := errors.AsType[*temporal.ApplicationError](rejErr); !ok || appErr.Type() != ErrTypeUpdateRejected {
-		t.Fatalf("expected ErrTypeUpdateRejected for running agy, got %v", rejErr)
-	}
-	if acc, rejErr, _, _ := mainRebutCodexCB.snapshot(); acc || rejErr == nil {
-		t.Fatalf("expected main_agent rebuttal during Pass 1 rejected, accepted=%v err=%v", acc, rejErr)
-	} else if appErr, ok := errors.AsType[*temporal.ApplicationError](rejErr); !ok || appErr.Type() != ErrTypeUpdateRejected {
-		t.Fatalf("expected ErrTypeUpdateRejected for early main_agent rebuttal, got %v", rejErr)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if finalizedCalls != 1 {
-		t.Fatalf("finalizedCalls = %d, want 1", finalizedCalls)
-	}
-	if len(followupInputs) != 1 || followupInputs[0].Reviewer != ReviewerCodex || followupInputs[0].SessionID != "codex-fast-1" {
-		t.Fatalf("unexpected followupInputs: %+v", followupInputs)
-	}
-}
-
-func TestReviewAuditWorkflowDrainsEarlyHumanFollowupWhenFinalizeFails(t *testing.T) {
-	t.Parallel()
-
-	var suite testsuite.WorkflowTestSuite
-	env := suite.NewTestWorkflowEnvironment()
-	registerGraphPassThroughActivities(env)
-
-	var (
-		mu                sync.Mutex
-		agyTaskToken      []byte
-		followupTaskToken []byte
-	)
-
-	env.RegisterActivityWithOptions(func(ctx context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
-		if in.Reviewer == ReviewerAgy {
-			mu.Lock()
-			agyTaskToken = slices.Clone(activity.GetInfo(ctx).TaskToken)
-			mu.Unlock()
-			return ReviewerTaskResult{}, activity.ErrResultPending
-		}
-		return ReviewerTaskResult{Reviewer: ReviewerCodex, SessionID: "codex-fast-1"}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewer})
-
-	env.RegisterActivityWithOptions(func(ctx context.Context, _ FollowupTaskInput) (FollowupTaskResult, error) {
-		mu.Lock()
-		followupTaskToken = slices.Clone(activity.GetInfo(ctx).TaskToken)
-		mu.Unlock()
-		return FollowupTaskResult{}, activity.ErrResultPending
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
-		return FinalizeAuditResult{}, temporal.NewNonRetryableApplicationError("finalize auth expired", ErrTypeAuthExpired, nil)
-	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, _ CancelAuditInput) error {
-		return nil
-	}, activity.RegisterOptions{Name: ActivityCancelAudit})
-
-	humanCB := &testUpdateCallbacks{}
-	lateCB := &testUpdateCallbacks{}
-
-	env.RegisterDelayedCallback(func() {
-		env.UpdateWorkflow(UpdateFollowupRequest, "human-early-drain", humanCB, FollowupRequest{
-			FindingID: 5,
-			Reviewer:  ReviewerCodex,
-			Author:    FollowupAuthorHuman,
-			MessageID: 11,
-		})
-	}, time.Second)
-
-	env.RegisterDelayedCallback(func() {
-		mu.Lock()
-		tok := slices.Clone(agyTaskToken)
-		mu.Unlock()
-		if len(tok) == 0 {
-			t.Error("expected agy task token captured")
-			return
-		}
-		if err := env.CompleteActivity(tok, ReviewerTaskResult{Reviewer: ReviewerAgy, SessionID: "agy-1"}, nil); err != nil {
-			t.Errorf("CompleteActivity(agy): %v", err)
-		}
-	}, 2*time.Second)
-
-	env.RegisterDelayedCallback(func() {
-		env.UpdateWorkflow(UpdateFollowupRequest, "human-while-draining", lateCB, FollowupRequest{
-			FindingID: 5,
-			Reviewer:  ReviewerCodex,
-			Author:    FollowupAuthorHuman,
-			MessageID: 12,
-		})
-		mu.Lock()
-		tok := slices.Clone(followupTaskToken)
-		mu.Unlock()
-		if len(tok) == 0 {
-			t.Error("expected followup task token captured before drain")
-			return
-		}
-		if err := env.CompleteActivity(tok, FollowupTaskResult{Reviewer: ReviewerCodex, SessionID: "codex-fast-2"}, nil); err != nil {
-			t.Errorf("CompleteActivity(followup): %v", err)
-		}
-	}, 3*time.Second)
-
-	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
-		AuditID:     "aud_drain",
-		ReviewID:    "rev_drain",
-		Revision:    1,
-		Mode:        AuditModeFull,
-		Reviewers:   []Reviewer{ReviewerAgy, ReviewerCodex},
-		IdleTimeout: time.Hour,
-	})
-
-	if env.GetWorkflowError() == nil {
-		t.Fatal("expected workflow to return finalize error after draining early followup")
-	}
-	if acc, rejErr, comp, compErr := humanCB.snapshot(); !acc || rejErr != nil || !comp || compErr != nil {
-		t.Fatalf("expected early human followup to drain before workflow exit, accepted=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
-	}
-	if acc, rejErr, _, _ := lateCB.snapshot(); acc || rejErr == nil {
-		t.Fatalf("expected follow-up submitted during drain to be rejected, accepted=%v err=%v", acc, rejErr)
 	}
 }
 
@@ -929,24 +637,12 @@ func TestReviewAuditWorkflowFinalizeReconcilesCompletedReviewer(t *testing.T) {
 	env := suite.NewTestWorkflowEnvironment()
 	registerGraphPassThroughActivities(env)
 
-	var (
-		mu             sync.Mutex
-		followupInputs []FollowupTaskInput
-	)
-
 	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
 		if in.Reviewer == ReviewerCodex {
 			return ReviewerTaskResult{}, temporal.NewNonRetryableApplicationError("activity timeout after server commit", ErrTypeAuthExpired, nil)
 		}
 		return ReviewerTaskResult{Reviewer: ReviewerAgy, SessionID: "agy-s1"}, nil
 	}, activity.RegisterOptions{Name: ActivityRunReviewer})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, in FollowupTaskInput) (FollowupTaskResult, error) {
-		mu.Lock()
-		followupInputs = append(followupInputs, in)
-		mu.Unlock()
-		return FollowupTaskResult{Reviewer: in.Reviewer, SessionID: in.SessionID}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
 
 	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
 		return FinalizeAuditResult{
@@ -961,19 +657,9 @@ func TestReviewAuditWorkflowFinalizeReconcilesCompletedReviewer(t *testing.T) {
 		return nil
 	}, activity.RegisterOptions{Name: ActivityCancelAudit})
 
-	codexCB := &testUpdateCallbacks{}
-	env.RegisterDelayedCallback(func() {
-		env.UpdateWorkflow(UpdateFollowupRequest, "codex-after-reconcile", codexCB, FollowupRequest{
-			FindingID: 8,
-			Reviewer:  ReviewerCodex,
-			Author:    FollowupAuthorHuman,
-			MessageID: 21,
-		})
-	}, time.Second)
-
 	env.RegisterDelayedCallback(func() {
 		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "approved"})
-	}, 2*time.Second)
+	}, time.Second)
 
 	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
 		AuditID:     "aud_reconcile",
@@ -993,242 +679,5 @@ func TestReviewAuditWorkflowFinalizeReconcilesCompletedReviewer(t *testing.T) {
 	}
 	if out.NodeStatus[NodeKeyCodexFull] != ReviewerStatusCompleted || out.NodeSessions[NodeKeyCodexFull] != "codex-db-sess" {
 		t.Fatalf("expected codex reconciled to completed with codex-db-sess, got status=%q session=%q", out.NodeStatus[NodeKeyCodexFull], out.NodeSessions[NodeKeyCodexFull])
-	}
-	if acc, rejErr, comp, compErr := codexCB.snapshot(); !acc || rejErr != nil || !comp || compErr != nil {
-		t.Fatalf("expected codex followup accepted after reconcile, accepted=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(followupInputs) != 1 || followupInputs[0].SessionID != "codex-db-sess" {
-		t.Fatalf("unexpected followupInputs: %+v", followupInputs)
-	}
-}
-
-func TestReviewAuditWorkflowHumanFollowupFailureRecordsFailFollowup(t *testing.T) {
-	t.Parallel()
-
-	var suite testsuite.WorkflowTestSuite
-	env := suite.NewTestWorkflowEnvironment()
-	registerGraphPassThroughActivities(env)
-
-	var (
-		mu              sync.Mutex
-		failInputs      []FailFollowupInput
-		rebuttalFailArg string
-	)
-
-	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
-		return ReviewerTaskResult{Reviewer: in.Reviewer, SessionID: "codex-s1"}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewer})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, _ FollowupTaskInput) (FollowupTaskResult, error) {
-		return FollowupTaskResult{}, temporal.NewNonRetryableApplicationError("codex token expired", ErrTypeAuthExpired, nil)
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, in FinalizeAuditInput) (FinalizeAuditResult, error) {
-		if in.RebuttalFailure != "" {
-			mu.Lock()
-			rebuttalFailArg = in.RebuttalFailure
-			mu.Unlock()
-		}
-		return FinalizeAuditResult{}, nil
-	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, in FailFollowupInput) error {
-		mu.Lock()
-		failInputs = append(failInputs, in)
-		mu.Unlock()
-		return nil
-	}, activity.RegisterOptions{Name: ActivityFailFollowup})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, _ CancelAuditInput) error {
-		return nil
-	}, activity.RegisterOptions{Name: ActivityCancelAudit})
-
-	humanCB := &testUpdateCallbacks{}
-	mainCB := &testUpdateCallbacks{}
-	env.RegisterDelayedCallback(func() {
-		env.UpdateWorkflow(UpdateFollowupRequest, "human-fail", humanCB, FollowupRequest{
-			FindingID: 9,
-			Reviewer:  ReviewerCodex,
-			Author:    FollowupAuthorHuman,
-			MessageID: 44,
-		})
-		env.UpdateWorkflow(UpdateFollowupRequest, "main-fail", mainCB, FollowupRequest{
-			FindingID: 9,
-			Reviewer:  ReviewerCodex,
-			Author:    FollowupAuthorMainAgent,
-			MessageID: 45,
-		})
-	}, time.Second)
-
-	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "done"})
-	}, 2*time.Second)
-
-	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
-		AuditID:     "aud_fail_followup",
-		ReviewID:    "rev_fail_followup",
-		Revision:    1,
-		Mode:        AuditModeFull,
-		Reviewers:   []Reviewer{ReviewerCodex},
-		IdleTimeout: time.Hour,
-	})
-
-	if err := env.GetWorkflowError(); err != nil {
-		t.Fatalf("workflow error: %v", err)
-	}
-	if acc, rejErr, comp, compErr := humanCB.snapshot(); !acc || rejErr != nil || !comp || compErr == nil {
-		t.Fatalf("expected failed human followup accepted and completed with error, accepted=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
-	}
-	if acc, rejErr, comp, compErr := mainCB.snapshot(); !acc || rejErr != nil || !comp || compErr == nil {
-		t.Fatalf("expected failed main_agent rebuttal accepted and completed with error, accepted=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(failInputs) != 1 || failInputs[0].FindingID != 9 || failInputs[0].MessageID != 44 || failInputs[0].Reviewer != ReviewerCodex || failInputs[0].Error == "" {
-		t.Fatalf("expected exactly 1 FailFollowup call for human message 44, got %+v", failInputs)
-	}
-	if rebuttalFailArg == "" {
-		t.Fatal("expected main_agent rebuttal failure to report RebuttalFailure via FinalizeAudit")
-	}
-}
-
-func TestReviewAuditWorkflowDelayedFinalizeDoesNotOverwriteNewerFollowupSession(t *testing.T) {
-	t.Parallel()
-
-	var suite testsuite.WorkflowTestSuite
-	env := suite.NewTestWorkflowEnvironment()
-	registerGraphPassThroughActivities(env)
-
-	var (
-		mu             sync.Mutex
-		agyTaskToken   []byte
-		finTaskToken   []byte
-		followupInputs []FollowupTaskInput
-	)
-
-	env.RegisterActivityWithOptions(func(ctx context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
-		if in.Reviewer == ReviewerAgy {
-			mu.Lock()
-			agyTaskToken = slices.Clone(activity.GetInfo(ctx).TaskToken)
-			mu.Unlock()
-			return ReviewerTaskResult{}, activity.ErrResultPending
-		}
-		return ReviewerTaskResult{Reviewer: ReviewerCodex, SessionID: "codex-sess-A"}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewer})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, in FollowupTaskInput) (FollowupTaskResult, error) {
-		mu.Lock()
-		followupInputs = append(followupInputs, in)
-		count := len(followupInputs)
-		mu.Unlock()
-		if count == 1 {
-			return FollowupTaskResult{Reviewer: in.Reviewer, SessionID: "codex-sess-B"}, nil
-		}
-		return FollowupTaskResult{Reviewer: in.Reviewer, SessionID: in.SessionID}, nil
-	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
-
-	env.RegisterActivityWithOptions(func(ctx context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
-		mu.Lock()
-		finTaskToken = slices.Clone(activity.GetInfo(ctx).TaskToken)
-		mu.Unlock()
-		return FinalizeAuditResult{}, activity.ErrResultPending
-	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
-
-	env.RegisterActivityWithOptions(func(_ context.Context, _ CancelAuditInput) error {
-		return nil
-	}, activity.RegisterOptions{Name: ActivityCancelAudit})
-
-	follow1CB := &testUpdateCallbacks{}
-	follow2CB := &testUpdateCallbacks{}
-
-	env.RegisterDelayedCallback(func() {
-		mu.Lock()
-		tok := slices.Clone(agyTaskToken)
-		mu.Unlock()
-		if err := env.CompleteActivity(tok, ReviewerTaskResult{Reviewer: ReviewerAgy, SessionID: "agy-sess-1"}, nil); err != nil {
-			t.Errorf("CompleteActivity(agy): %v", err)
-		}
-	}, time.Second)
-
-	// While FinalizeAudit is still in flight with stale codex-sess-A, an early human follow-up rotates codex to codex-sess-B.
-	env.RegisterDelayedCallback(func() {
-		env.UpdateWorkflow(UpdateFollowupRequest, "codex-rotate-session", follow1CB, FollowupRequest{
-			FindingID: 3,
-			Reviewer:  ReviewerCodex,
-			Author:    FollowupAuthorHuman,
-			MessageID: 10,
-		})
-	}, 2*time.Second)
-
-	// Delayed FinalizeAudit returns stale codex-sess-A after follow1 already recorded codex-sess-B.
-	env.RegisterDelayedCallback(func() {
-		mu.Lock()
-		tok := slices.Clone(finTaskToken)
-		mu.Unlock()
-		if err := env.CompleteActivity(tok, FinalizeAuditResult{
-			CompletedNodeSessions: map[string]string{
-				NodeKeyAgyGeneral: "agy-sess-1",
-				NodeKeyCodexFull:  "codex-sess-A",
-			},
-		}, nil); err != nil {
-			t.Errorf("CompleteActivity(finalize): %v", err)
-		}
-	}, 3*time.Second)
-
-	env.RegisterDelayedCallback(func() {
-		env.UpdateWorkflow(UpdateFollowupRequest, "codex-second-question", follow2CB, FollowupRequest{
-			FindingID: 3,
-			Reviewer:  ReviewerCodex,
-			Author:    FollowupAuthorHuman,
-			MessageID: 11,
-		})
-	}, 4*time.Second)
-
-	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "done"})
-	}, 5*time.Second)
-
-	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
-		AuditID:     "aud_stale_fin",
-		ReviewID:    "rev_stale_fin",
-		Revision:    1,
-		Mode:        AuditModeFull,
-		Reviewers:   []Reviewer{ReviewerAgy, ReviewerCodex},
-		IdleTimeout: time.Hour,
-	})
-
-	if err := env.GetWorkflowError(); err != nil {
-		t.Fatalf("workflow error: %v", err)
-	}
-	var out AuditWorkflowState
-	if err := env.GetWorkflowResult(&out); err != nil {
-		t.Fatalf("GetWorkflowResult: %v", err)
-	}
-	if out.NodeSessions[NodeKeyCodexFull] != "codex-sess-B" {
-		t.Fatalf("NodeSessions[codex:full] = %q, want codex-sess-B (stale finalize overwrote newer session)", out.NodeSessions[NodeKeyCodexFull])
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(followupInputs) != 2 || followupInputs[1].SessionID != "codex-sess-B" {
-		t.Fatalf("expected second follow-up to use codex-sess-B, got %+v", followupInputs)
-	}
-}
-
-func TestFollowupActivityOptionsHaveFiniteScheduleTimeout(t *testing.T) {
-	t.Parallel()
-
-	r := &auditWorkflowRunner{queuePrefix: ReviewerTaskQueuePrefix}
-	opts := r.followupActivityOptions(ReviewerCodex)
-	if opts.TaskQueue != ReviewerTaskQueue(ReviewerTaskQueuePrefix, ReviewerCodex) {
-		t.Fatalf("TaskQueue = %q, want codex queue", opts.TaskQueue)
-	}
-	if opts.StartToCloseTimeout != DefaultFollowupRunTimeout {
-		t.Fatalf("StartToCloseTimeout = %v, want %v", opts.StartToCloseTimeout, DefaultFollowupRunTimeout)
-	}
-	if opts.ScheduleToCloseTimeout != DefaultFollowupScheduleTimeout {
-		t.Fatalf("ScheduleToCloseTimeout = %v, want %v", opts.ScheduleToCloseTimeout, DefaultFollowupScheduleTimeout)
 	}
 }

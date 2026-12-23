@@ -10,24 +10,19 @@ const (
 	AgentStatusOffline   = "offline"
 )
 
-// ReviewEvent represents one live review lifecycle or comment event.
+// ReviewEvent represents one live review lifecycle or audit event.
 type ReviewEvent struct {
-	Event             string                   `json:"event"`
-	ReviewID          string                   `json:"review_id"`
-	Revision          int                      `json:"revision,omitzero"`
-	Status            string                   `json:"status,omitempty"`
-	AuditID           string                   `json:"audit_id,omitempty"`
-	AuditStatus       string                   `json:"audit_status,omitempty"`
-	FindingID         int64                    `json:"finding_id,omitzero"`
-	Comment           *store.ReviewComment     `json:"comment,omitzero"`
-	FileID            int64                    `json:"file_id,omitzero"`
-	Viewed            *bool                    `json:"viewed,omitzero"`
-	AgentStatus       string                   `json:"agent_status,omitempty"`
-	Watchers          int                      `json:"watchers,omitzero"`
-	ReplyingCommentID int64                    `json:"replying_comment_id,omitzero"`
-	AfterComment      int64                    `json:"next_after_comment,omitzero"`
-	AuditDetail       *store.ReviewAuditDetail `json:"-"`
-	ReviewSummary     *store.ReviewSummary     `json:"-"`
+	Event         string                   `json:"event"`
+	ReviewID      string                   `json:"review_id"`
+	Revision      int                      `json:"revision,omitzero"`
+	Status        string                   `json:"status,omitempty"`
+	AuditID       string                   `json:"audit_id,omitempty"`
+	AuditStatus   string                   `json:"audit_status,omitempty"`
+	FindingID     int64                    `json:"finding_id,omitzero"`
+	AgentStatus   string                   `json:"agent_status,omitempty"`
+	Watchers      int                      `json:"watchers,omitzero"`
+	AuditDetail   *store.ReviewAuditDetail `json:"-"`
+	ReviewSummary *store.ReviewSummary     `json:"-"`
 }
 
 // CreateReviewRequest uploads a new pre-push review snapshot and Revision 1.
@@ -73,7 +68,7 @@ type ReviewSummaryResponse struct {
 	store.ReviewSummary
 }
 
-// SaveReviewNotesRequest attaches agent summary, step summary, verified tests, and reading order.
+// SaveReviewNotesRequest attaches agent summary, step summary, verified tests, and optional diagram.
 type SaveReviewNotesRequest struct {
 	ReviewID       string                  `json:"review_id"`
 	Revision       int                     `json:"revision,omitzero"`
@@ -82,7 +77,6 @@ type SaveReviewNotesRequest struct {
 	SummaryMD      string                  `json:"summary_md" jsonschema:"Structured technical design overview of the full branch diff (Base -> HEAD) with headings, tables, code snippets, and fenced mermaid flowchart/sequence diagrams."`
 	StepSummaryMD  string                  `json:"step_summary_md,omitempty" jsonschema:"Concise Markdown explanation of changes in this step (Rev N-1 -> Rev N) and their reason. Required for revision 2 and later."`
 	Tests          []store.ReviewTestEntry `json:"tests,omitempty"`
-	ReadingOrder   []string                `json:"reading_order"`
 	Diagram        *store.ReviewDiagram    `json:"diagram,omitzero"`
 	DiagramMermaid string                  `json:"diagram_mermaid,omitempty"`
 	SourceAgent    string                  `json:"source_agent,omitempty"`
@@ -114,28 +108,14 @@ type MCPReviewFileStats struct {
 	AddedLines    int              `json:"added_lines"`
 	DeletedLines  int              `json:"deleted_lines"`
 	OmittedReason string           `json:"omitted_reason,omitempty"`
-	Viewed        bool             `json:"viewed"`
 	Hunks         []store.DiffHunk `json:"hunks"`
 }
 
-// MCPGetReviewResponse returns review metadata, summary, file stats, and comments for MCP callers.
+// MCPGetReviewResponse returns review metadata, summary, and file stats for MCP callers.
 type MCPGetReviewResponse struct {
-	URL       string                      `json:"url"`
-	Review    store.Review                `json:"review"`
-	Revisions []store.ReviewRevisionInfo  `json:"revisions"`
-	Revision  store.ReviewRevision        `json:"revision"`
-	Files     []MCPReviewFileStats        `json:"files"`
-	Comments  []store.ReviewCommentThread `json:"comments"`
-}
-
-// ReviewCompareFileResponse returns the before/after snapshots for one file compared between two revisions.
-type ReviewCompareFileResponse struct {
-	Path          string `json:"path"`
-	OldPath       string `json:"old_path,omitempty"`
-	ChangeType    string `json:"change_type"`
-	Language      string `json:"language,omitempty"`
-	BeforeContent string `json:"before_content"`
-	AfterContent  string `json:"after_content"`
-	OmittedReason string `json:"omitted_reason,omitempty"`
-	Unchanged     bool   `json:"unchanged,omitzero"`
+	URL       string                     `json:"url"`
+	Review    store.Review               `json:"review"`
+	Revisions []store.ReviewRevisionInfo `json:"revisions"`
+	Revision  store.ReviewRevision       `json:"revision"`
+	Files     []MCPReviewFileStats       `json:"files"`
 }

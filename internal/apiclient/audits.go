@@ -205,8 +205,6 @@ func (c *Client) RecordReviewAuditPrompt(ctx context.Context, in *store.RecordRe
 		AuditId:         strings.TrimSpace(in.AuditID),
 		NodeKey:         strings.TrimSpace(in.NodeKey),
 		Phase:           phase,
-		FindingId:       in.FindingID,
-		MessageId:       in.MessageID,
 		PromptMd:        in.PromptMD,
 		InjectedContext: injectedContextItemsToProto(in.InjectedContext),
 	})
@@ -372,7 +370,6 @@ func (c *Client) FinalizeReviewAudit(ctx context.Context, reviewID, auditID stri
 		ReviewId:        cleanReview,
 		AuditId:         cleanAudit,
 		FailedReviewers: failed,
-		RebuttalFailure: req.RebuttalFailure,
 	})
 	if err != nil {
 		return api.ReviewAuditDetailResponse{}, wrapGRPCError(callCtx, err)
@@ -394,50 +391,6 @@ func (c *Client) CancelReviewAudit(ctx context.Context, reviewID, auditID, reaso
 		ReviewId: cleanReview,
 		AuditId:  cleanAudit,
 		Reason:   strings.TrimSpace(reason),
-	})
-	if err != nil {
-		return api.ReviewAuditDetailResponse{}, wrapGRPCError(callCtx, err)
-	}
-	return reviewAuditDetailResponseFromProto(resp.GetAudit()), nil
-}
-
-// ReplyReviewFinding posts a reviewer follow-up or rebuttal reply on a finding.
-func (c *Client) ReplyReviewFinding(ctx context.Context, reviewID, auditID string, findingID int64, req *api.ReplyReviewFindingRequest) (api.ReviewAuditDetailResponse, error) {
-	cleanReview := strings.TrimSpace(reviewID)
-	cleanAudit := strings.TrimSpace(auditID)
-	if cleanReview == "" || cleanAudit == "" || findingID <= 0 {
-		return api.ReviewAuditDetailResponse{}, invalidArgError("review id, audit id, and positive finding id are required")
-	}
-	if req == nil {
-		req = &api.ReplyReviewFindingRequest{}
-	}
-	stance, err := findingStanceToProto(req.Stance)
-	if err != nil {
-		return api.ReviewAuditDetailResponse{}, err
-	}
-	sev, err := findingSeverityToProto(req.UpdatedSeverity)
-	if err != nil {
-		return api.ReviewAuditDetailResponse{}, err
-	}
-	lik, err := findingLikelihoodToProto(req.UpdatedLikelihood)
-	if err != nil {
-		return api.ReviewAuditDetailResponse{}, err
-	}
-	callCtx, cancel := c.unaryCtx(ctx)
-	defer cancel()
-
-	resp, err := c.reviews.ReplyReviewFinding(callCtx, &pb.ReplyReviewFindingRequest{
-		ReviewId:          cleanReview,
-		AuditId:           cleanAudit,
-		FindingId:         findingID,
-		ReplyToMessageId:  req.ReplyToMessageID,
-		Reviewer:          req.Reviewer,
-		SessionId:         req.SessionID,
-		Stance:            stance,
-		BodyMd:            req.BodyMD,
-		UpdatedSeverity:   sev,
-		UpdatedLikelihood: lik,
-		References:        codeReferencesToProto(req.References),
 	})
 	if err != nil {
 		return api.ReviewAuditDetailResponse{}, wrapGRPCError(callCtx, err)

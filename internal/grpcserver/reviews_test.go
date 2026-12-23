@@ -24,7 +24,6 @@ type stubAuditWorkflow struct {
 	mu        sync.Mutex
 	uiURL     string
 	started   []string
-	followups []reviewwf.FollowupRequest
 	retried   []reviewwf.Reviewer
 	completed []string
 	cancelled []string
@@ -41,13 +40,6 @@ func (s *stubAuditWorkflow) StartAudit(_ context.Context, workflowID string, _ r
 	defer s.mu.Unlock()
 	s.started = append(s.started, workflowID)
 	return workflowID, fmt.Sprintf("run-%d", len(s.started)), nil
-}
-
-func (s *stubAuditWorkflow) RequestFollowup(_ context.Context, _, _ string, req reviewwf.FollowupRequest) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.followups = append(s.followups, req)
-	return nil
 }
 
 func (s *stubAuditWorkflow) RequestRetryNode(_ context.Context, _, _, _ string, reviewer reviewwf.Reviewer) error {
@@ -83,14 +75,6 @@ func TestReviewServiceValidation(t *testing.T) {
 			name: "GetReview negative revision returns InvalidArgument",
 			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
 				_, err := cli.GetReview(ctx, &pb.GetReviewRequest{ReviewId: "rev_1", Revision: -1})
-				return err
-			},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name: "GetReview negative compare_revision returns InvalidArgument",
-			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
-				_, err := cli.GetReview(ctx, &pb.GetReviewRequest{ReviewId: "rev_1", CompareRevision: -1})
 				return err
 			},
 			wantCode: codes.InvalidArgument,
@@ -135,109 +119,6 @@ func TestReviewServiceValidation(t *testing.T) {
 			wantCode: codes.InvalidArgument,
 		},
 		{
-			name: "CreateReviewComment negative revision returns InvalidArgument",
-			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
-				_, err := cli.CreateReviewComment(ctx, &pb.CreateReviewCommentRequest{
-					ReviewId: "rev_1",
-					Revision: -1,
-					Body:     "Question",
-				})
-				return err
-			},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name: "CreateReviewComment zero parent_id returns InvalidArgument",
-			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
-				_, err := cli.CreateReviewComment(ctx, &pb.CreateReviewCommentRequest{
-					ReviewId: "rev_1",
-					ParentId: new(int64(0)),
-					Body:     "Reply",
-				})
-				return err
-			},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name: "CreateReviewComment negative parent_id returns InvalidArgument",
-			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
-				_, err := cli.CreateReviewComment(ctx, &pb.CreateReviewCommentRequest{
-					ReviewId: "rev_1",
-					ParentId: new(int64(-1)),
-					Body:     "Reply",
-				})
-				return err
-			},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name: "UpdateReviewCommentStatus zero comment_id returns InvalidArgument",
-			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
-				_, err := cli.UpdateReviewCommentStatus(ctx, &pb.UpdateReviewCommentStatusRequest{
-					ReviewId:  "rev_1",
-					CommentId: 0,
-					Status:    pb.CommentStatus_COMMENT_STATUS_RESOLVED,
-				})
-				return err
-			},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name: "AskReviewFinding zero finding_id returns InvalidArgument",
-			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
-				_, err := cli.AskReviewFinding(ctx, &pb.AskReviewFindingRequest{
-					ReviewId:  "rev_1",
-					AuditId:   "aud_1",
-					FindingId: 0,
-					BodyMd:    "Why?",
-				})
-				return err
-			},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name: "ReplyReviewFinding zero finding_id returns InvalidArgument",
-			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
-				_, err := cli.ReplyReviewFinding(ctx, &pb.ReplyReviewFindingRequest{
-					ReviewId:  "rev_1",
-					AuditId:   "aud_1",
-					FindingId: 0,
-				})
-				return err
-			},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name: "ReplyReviewFinding invalid updated_severity returns InvalidArgument",
-			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
-				_, err := cli.ReplyReviewFinding(ctx, &pb.ReplyReviewFindingRequest{
-					ReviewId:        "rev_1",
-					AuditId:         "aud_1",
-					FindingId:       1,
-					Stance:          pb.FindingStance_FINDING_STANCE_MAINTAINED,
-					BodyMd:          "Still valid.",
-					UpdatedSeverity: pb.FindingSeverity(99),
-				})
-				return err
-			},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name: "ReplyReviewFinding invalid updated_likelihood returns InvalidArgument",
-			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
-				_, err := cli.ReplyReviewFinding(ctx, &pb.ReplyReviewFindingRequest{
-					ReviewId:          "rev_1",
-					AuditId:           "aud_1",
-					FindingId:         1,
-					Stance:            pb.FindingStance_FINDING_STANCE_MAINTAINED,
-					BodyMd:            "Still valid.",
-					UpdatedLikelihood: pb.FindingLikelihood(99),
-				})
-				return err
-			},
-			wantCode: codes.InvalidArgument,
-		},
-		{
 			name: "SetReviewFindingDecision zero finding_id returns InvalidArgument",
 			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
 				_, err := cli.SetReviewFindingDecision(ctx, &pb.SetReviewFindingDecisionRequest{
@@ -268,22 +149,6 @@ func TestReviewServiceValidation(t *testing.T) {
 				st, err := cli.WatchReviewEvents(ctx, &pb.WatchReviewEventsRequest{
 					ReviewId: "rev_1",
 					Role:     pb.StreamRole_STREAM_ROLE_WATCHER,
-				})
-				if err != nil {
-					return err
-				}
-				_, err = st.Recv()
-				return err
-			},
-			wantCode: codes.InvalidArgument,
-		},
-		{
-			name: "WatchReviewEvents negative after_comment returns InvalidArgument",
-			call: func(ctx context.Context, cli pb.ReviewServiceClient) error {
-				st, err := cli.WatchReviewEvents(ctx, &pb.WatchReviewEventsRequest{
-					ReviewId:     "rev_1",
-					Role:         pb.StreamRole_STREAM_ROLE_AGENT,
-					AfterComment: -1,
 				})
 				if err != nil {
 					return err
@@ -349,10 +214,9 @@ func TestReviewServiceIntegration(t *testing.T) {
 	reviewID := created.GetReviewId()
 
 	if _, err := st.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
-		ReviewID:     reviewID,
-		DesignDocMD:  designDocMD,
-		SummaryMD:    "Adds gRPC transport.",
-		ReadingOrder: []string{"main.go"},
+		ReviewID:    reviewID,
+		DesignDocMD: designDocMD,
+		SummaryMD:   "Adds gRPC transport.",
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes: %v", err)
 	}
@@ -385,7 +249,6 @@ func TestReviewServiceIntegration(t *testing.T) {
 		Revision:      2,
 		StepSummaryMD: "Adds closeAll.",
 		SummaryMD:     "Adds gRPC transport and shutdown.",
-		ReadingOrder:  []string{"main.go"},
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes rev2: %v", err)
 	}
@@ -396,42 +259,21 @@ func TestReviewServiceIntegration(t *testing.T) {
 	}
 
 	metaView, err := env.reviews.GetReview(ctx, &pb.GetReviewRequest{
-		ReviewId:        reviewID,
-		CompareRevision: 1,
-		FilesMode:       pb.FilesMode_FILES_MODE_METADATA,
+		ReviewId:  reviewID,
+		FilesMode: pb.FilesMode_FILES_MODE_METADATA,
 	})
-	if err != nil || len(metaView.GetFilesMeta()) != 1 || len(metaView.GetFiles()) != 0 || metaView.GetReview().GetDesignDocMd() != strings.TrimSpace(designDocMD) || len(metaView.GetCompareFilesMeta()) != 1 {
+	if err != nil || len(metaView.GetFilesMeta()) != 1 || len(metaView.GetFiles()) != 0 || metaView.GetReview().GetDesignDocMd() != strings.TrimSpace(designDocMD) {
 		t.Fatalf("GetReview METADATA = (%+v, %v)", metaView, err)
 	}
 
 	fullView, err := env.reviews.GetReview(ctx, &pb.GetReviewRequest{
-		ReviewId:        reviewID,
-		CompareRevision: 1,
-		FilesMode:       pb.FilesMode_FILES_MODE_FULL,
+		ReviewId:  reviewID,
+		FilesMode: pb.FilesMode_FILES_MODE_FULL,
 	})
-	if err != nil || len(fullView.GetFiles()) != 1 || fullView.GetReview().GetDesignDocMd() != strings.TrimSpace(designDocMD) || len(fullView.GetCompareFilesMeta()) != 1 {
+	if err != nil || len(fullView.GetFiles()) != 1 || fullView.GetReview().GetDesignDocMd() != strings.TrimSpace(designDocMD) {
 		t.Fatalf("GetReview FULL = (%+v, %v)", fullView, err)
 	}
 
-	fileID := fullView.GetFiles()[0].GetId()
-	if gotFile, err := env.reviews.GetReviewFile(ctx, &pb.GetReviewFileRequest{ReviewId: reviewID, FileId: fileID}); err != nil || gotFile.GetFile().GetPath() != "main.go" {
-		t.Fatalf("GetReviewFile = (%+v, %v)", gotFile, err)
-	}
-	if cmpFile, err := env.reviews.CompareReviewFile(ctx, &pb.CompareReviewFileRequest{
-		ReviewId:     reviewID,
-		BaseRevision: 1,
-		HeadRevision: 2,
-		Path:         "main.go",
-	}); err != nil || cmpFile.GetUnchanged() {
-		t.Fatalf("CompareReviewFile = (%+v, %v)", cmpFile, err)
-	}
-	if viewedResp, err := env.reviews.SetReviewFileViewed(ctx, &pb.SetReviewFileViewedRequest{
-		ReviewId: reviewID,
-		FileId:   fileID,
-		Viewed:   true,
-	}); err != nil || !viewedResp.GetViewed() {
-		t.Fatalf("SetReviewFileViewed = (%+v, %v)", viewedResp, err)
-	}
 	if _, err := env.reviews.UpdateReviewStatus(ctx, &pb.UpdateReviewStatusRequest{
 		ReviewId:         reviewID,
 		Status:           pb.ReviewStatus_REVIEW_STATUS_APPROVED,
@@ -447,7 +289,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 		t.Fatalf("GetReviewAuditContext = (%+v, %v)", auditCtx, err)
 	}
 
-	// Stream test: viewer observes InitialState + live presence + comment.created + review.deleted; agent observes comments, audits, and review.deleted.
+	// Stream test: viewer observes InitialState + live presence + review.status + review.deleted.
 	viewerCtx, cancelViewer := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelViewer()
 
@@ -491,75 +333,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 	if ev := presenceMsg.GetEvent(); ev == nil || ev.GetEvent() != "presence" || ev.GetAgentStatus() != pb.AgentPresenceStatus_AGENT_PRESENCE_STATUS_LISTENING {
 		t.Fatalf("expected listening presence event, got %+v", presenceMsg)
 	}
-
-	// Empty Side defaults: empty FilePath -> GENERAL, non-empty FilePath -> AFTER.
-	generalComment, err := env.reviews.CreateReviewComment(ctx, &pb.CreateReviewCommentRequest{
-		ReviewId: reviewID,
-		Revision: 2,
-		Body:     "General design question?",
-	})
-	if err != nil || generalComment.GetComment().GetId() <= 0 || generalComment.GetComment().GetSide() != pb.CommentSide_COMMENT_SIDE_GENERAL {
-		t.Fatalf("CreateReviewComment general = (%+v, %v)", generalComment, err)
-	}
-	if aMsg, err := agentStream.Recv(); err != nil || aMsg.GetEvent().GetEvent() != "comment.created" || aMsg.GetEvent().GetComment().GetId() != generalComment.GetComment().GetId() {
-		t.Fatalf("agent general comment = (%+v, %v)", aMsg, err)
-	}
-	if vMsg, err := viewerStream.Recv(); err != nil || vMsg.GetEvent().GetEvent() != "comment.created" || vMsg.GetEvent().GetComment().GetId() != generalComment.GetComment().GetId() {
-		t.Fatalf("viewer general comment = (%+v, %v)", vMsg, err)
-	}
-
-	commentResp, err := env.reviews.CreateReviewComment(ctx, &pb.CreateReviewCommentRequest{
-		ReviewId:  reviewID,
-		Revision:  2,
-		FilePath:  "main.go",
-		StartLine: 2,
-		EndLine:   2,
-		Body:      "Why keep old signature?",
-	})
-	if err != nil || commentResp.GetComment().GetId() <= 0 || commentResp.GetComment().GetSide() != pb.CommentSide_COMMENT_SIDE_AFTER {
-		t.Fatalf("CreateReviewComment file = (%+v, %v)", commentResp, err)
-	}
-
-	agentCommentMsg, err := agentStream.Recv()
-	if err != nil {
-		t.Fatalf("agent comment Recv: %v", err)
-	}
-	if ev := agentCommentMsg.GetEvent(); ev == nil || ev.GetEvent() != "comment.created" || ev.GetComment().GetId() != commentResp.GetComment().GetId() {
-		t.Fatalf("expected comment.created event, got %+v", agentCommentMsg)
-	}
-	if vMsg, err := viewerStream.Recv(); err != nil || vMsg.GetEvent().GetEvent() != "comment.created" || vMsg.GetEvent().GetComment().GetId() != commentResp.GetComment().GetId() {
-		t.Fatalf("viewer file comment = (%+v, %v)", vMsg, err)
-	}
-	if _, err := env.reviews.UpdateReviewCommentStatus(ctx, &pb.UpdateReviewCommentStatusRequest{
-		ReviewId:  reviewID,
-		CommentId: commentResp.GetComment().GetId(),
-		Status:    pb.CommentStatus_COMMENT_STATUS_RESOLVED,
-	}); err != nil {
-		t.Fatalf("UpdateReviewCommentStatus: %v", err)
-	}
-
-	// Verify agent reconnect with non-zero AfterComment skips first comment and replays only the second.
-	replayCtx, cancelReplay := context.WithTimeout(ctx, 5*time.Second)
-	defer cancelReplay()
-	replayStream, err := env.reviews.WatchReviewEvents(replayCtx, &pb.WatchReviewEventsRequest{
-		ReviewId:     reviewID,
-		Role:         pb.StreamRole_STREAM_ROLE_AGENT,
-		AfterComment: generalComment.GetComment().GetId(),
-	})
-	if err != nil {
-		t.Fatalf("WatchReviewEvents replay: %v", err)
-	}
-	if _, err := replayStream.Recv(); err != nil {
-		t.Fatalf("replay InitialState: %v", err)
-	}
-	replayed, err := replayStream.Recv()
-	if err != nil {
-		t.Fatalf("replay comment Recv: %v", err)
-	}
-	if ev := replayed.GetEvent(); ev == nil || ev.GetComment().GetId() != commentResp.GetComment().GetId() || ev.GetNextAfterComment() != commentResp.GetComment().GetId() {
-		t.Fatalf("unexpected replayed event: %+v", replayed)
-	}
-	cancelReplay()
+	cancelAgent()
 
 	// Exercise UpdateReviewStatus(APPROVED) and IgnoreApproved/IgnoreApprovedRevision behavior.
 	if approvedRev, err := env.reviews.UpdateReviewStatus(ctx, &pb.UpdateReviewStatusRequest{
@@ -573,9 +347,8 @@ func TestReviewServiceIntegration(t *testing.T) {
 	exitAppCtx, cancelExitApp := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelExitApp()
 	exitAppStream, err := env.reviews.WatchReviewEvents(exitAppCtx, &pb.WatchReviewEventsRequest{
-		ReviewId:     reviewID,
-		Role:         pb.StreamRole_STREAM_ROLE_AGENT,
-		AfterComment: commentResp.GetComment().GetId(),
+		ReviewId: reviewID,
+		Role:     pb.StreamRole_STREAM_ROLE_AGENT,
 	})
 	if err != nil {
 		t.Fatalf("WatchReviewEvents(approved default): %v", err)
@@ -597,7 +370,6 @@ func TestReviewServiceIntegration(t *testing.T) {
 	keepOpenStream, err := env.reviews.WatchReviewEvents(keepOpenCtx, &pb.WatchReviewEventsRequest{
 		ReviewId:               reviewID,
 		Role:                   pb.StreamRole_STREAM_ROLE_AGENT,
-		AfterComment:           commentResp.GetComment().GetId(),
 		IgnoreApproved:         true,
 		IgnoreApprovedRevision: 2,
 	})
@@ -620,7 +392,7 @@ func TestReviewServiceIntegration(t *testing.T) {
 	}
 	cancelKeepOpen()
 
-	// Exercise all audit & finding RPCs, including ReplyReviewFinding enum updates and GetReview Temporal fields.
+	// Exercise audit and finding RPCs plus GetReview Temporal fields.
 	startedAudit, err := env.reviews.StartReviewAudit(ctx, &pb.StartReviewAuditRequest{
 		ReviewId:  reviewID,
 		Revision:  2,
@@ -754,37 +526,16 @@ func TestReviewServiceIntegration(t *testing.T) {
 		t.Fatalf("TriageReviewFindings: %v", err)
 	}
 
-	asked, err := env.reviews.AskReviewFinding(ctx, &pb.AskReviewFindingRequest{
-		ReviewId:  reviewID,
-		AuditId:   auditID,
-		FindingId: findingID,
-		BodyMd:    "Is this reachable during shutdown?",
-	})
-	if err != nil || len(asked.GetAudit().GetFindings()) == 0 || len(asked.GetAudit().GetFindings()[0].GetMessages()) == 0 {
-		t.Fatalf("AskReviewFinding = (%+v, %v)", asked, err)
-	}
-	msgs := asked.GetAudit().GetFindings()[0].GetMessages()
-	questionMsgID := msgs[len(msgs)-1].GetId()
-
 	if _, err := env.reviews.RecordReviewAuditPrompt(ctx, &pb.RecordReviewAuditPromptRequest{
 		ReviewId: reviewID, AuditId: auditID, NodeKey: "agy",
 		Phase: pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_UNSPECIFIED, PromptMd: "bad",
 	}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("expected InvalidArgument for unspecified phase, got %v", err)
 	}
-	if _, err := env.reviews.RecordReviewAuditPrompt(ctx, &pb.RecordReviewAuditPromptRequest{
-		ReviewId: reviewID, AuditId: auditID, NodeKey: "agy",
-		Phase:     pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP,
-		FindingId: new(int64(999999)), PromptMd: "bad",
-	}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("expected InvalidArgument for missing finding_id, got %v", err)
-	}
 	recorded, err := env.reviews.RecordReviewAuditPrompt(ctx, &pb.RecordReviewAuditPromptRequest{
 		ReviewId: reviewID, AuditId: auditID, NodeKey: reviewwf.NodeKeyAgyGeneral,
-		Phase:           pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP,
-		FindingId:       new(findingID),
-		MessageId:       new(questionMsgID),
-		PromptMd:        "Followup revision 2",
+		Phase:           pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER,
+		PromptMd:        "Synthesize revision 2",
 		InjectedContext: []*pb.InjectedContextItem{{Name: "HOST_SKILLS.md", Kind: "skills_catalog", ContentMd: "# Skills"}},
 	})
 	if err != nil || recorded.GetId() <= 0 || recorded.GetAttempt() != 1 {
@@ -792,32 +543,12 @@ func TestReviewServiceIntegration(t *testing.T) {
 	}
 	if promptsResp, err := env.reviews.GetReviewAuditPrompts(ctx, &pb.GetReviewAuditPromptsRequest{ReviewId: reviewID, AuditId: auditID}); err != nil ||
 		!slices.ContainsFunc(promptsResp.GetPrompts(), func(p *pb.ReviewAuditRunPrompt) bool {
-			return p.GetPromptMd() == "Followup revision 2"
+			return p.GetPromptMd() == "Synthesize revision 2"
 		}) ||
 		len(promptsResp.GetHistory()) != 2 ||
 		promptsResp.GetHistory()[0].GetPromptMd() != "Audit revision 2" ||
-		promptsResp.GetHistory()[1].GetId() != recorded.GetId() ||
-		promptsResp.GetHistory()[1].GetFindingId() != findingID ||
-		promptsResp.GetHistory()[1].GetMessageId() != questionMsgID {
-		t.Fatalf("GetReviewAuditPrompts after followup = (%+v, %v)", promptsResp, err)
-	}
-
-	replied, err := env.reviews.ReplyReviewFinding(ctx, &pb.ReplyReviewFindingRequest{
-		ReviewId:          reviewID,
-		AuditId:           auditID,
-		FindingId:         findingID,
-		ReplyToMessageId:  questionMsgID,
-		Reviewer:          "agy",
-		SessionId:         "sess-agy-1",
-		Stance:            pb.FindingStance_FINDING_STANCE_REVISED,
-		BodyMd:            "Reachable on normal shutdown; upgrading severity and likelihood.",
-		UpdatedSeverity:   pb.FindingSeverity_FINDING_SEVERITY_HIGH,
-		UpdatedLikelihood: pb.FindingLikelihood_FINDING_LIKELIHOOD_MEDIUM,
-	})
-	if err != nil || len(replied.GetAudit().GetFindings()) == 0 ||
-		replied.GetAudit().GetFindings()[0].GetSeverity() != pb.FindingSeverity_FINDING_SEVERITY_HIGH ||
-		replied.GetAudit().GetFindings()[0].GetLikelihood() != pb.FindingLikelihood_FINDING_LIKELIHOOD_MEDIUM {
-		t.Fatalf("ReplyReviewFinding = (%+v, %v)", replied, err)
+		promptsResp.GetHistory()[1].GetId() != recorded.GetId() {
+		t.Fatalf("GetReviewAuditPrompts after record = (%+v, %v)", promptsResp, err)
 	}
 
 	if decided, err := env.reviews.SetReviewFindingDecision(ctx, &pb.SetReviewFindingDecisionRequest{
@@ -872,9 +603,8 @@ func TestReviewServiceIntegration(t *testing.T) {
 	agent2Ctx, cancelAgent2 := context.WithTimeout(ctx, 10*time.Second)
 	defer cancelAgent2()
 	agent2Stream, err := env.reviews.WatchReviewEvents(agent2Ctx, &pb.WatchReviewEventsRequest{
-		ReviewId:     reviewID,
-		Role:         pb.StreamRole_STREAM_ROLE_AGENT,
-		AfterComment: commentResp.GetComment().GetId(),
+		ReviewId: reviewID,
+		Role:     pb.StreamRole_STREAM_ROLE_AGENT,
 	})
 	if err != nil {
 		t.Fatalf("WatchReviewEvents agent2: %v", err)

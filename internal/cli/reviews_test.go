@@ -284,9 +284,8 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 								CurrentRevision: 2,
 								UpdatedAt:       timestamppb.Now(),
 							},
-							AddedLines:       5,
-							DeletedLines:     1,
-							OpenCommentCount: 1,
+							AddedLines:   5,
+							DeletedLines: 1,
 						},
 					},
 				}, nil
@@ -438,19 +437,16 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 	if err := cli.Run([]string{"review", "watch"}, bytes.NewReader(nil), &out, &errBuf); err == nil || !strings.Contains(err.Error(), "usage:") {
 		t.Fatalf("expected usage error for missing id, got %v", err)
 	}
-	if err := cli.Run([]string{"review", "watch", "--after-comment", "-1", "rev_1"}, bytes.NewReader(nil), &out, &errBuf); err == nil {
-		t.Fatal("expected error for negative --after-comment")
-	}
 	if err := cli.Run([]string{"review", "watch", "--timeout", "-1s", "rev_1"}, bytes.NewReader(nil), &out, &errBuf); err == nil {
 		t.Fatal("expected error for negative --timeout")
 	}
 
-	// 1. Retry on Unavailable and early EOF, ignore presence/agent events, then wake on human comment.
+	// 1. Retry on Unavailable and early EOF, ignore presence/non-wakeup events, then wake on audit milestone.
 	var attempts atomic.Int32
 	target := startCLITestGRPC(t, func(srv *grpc.Server) {
 		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 			watchEvents: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
-				if req.GetReviewId() != "rev_watch" || req.GetAfterComment() != 5 {
+				if req.GetReviewId() != "rev_watch" {
 					return status.Error(codes.NotFound, "not found")
 				}
 				n := attempts.Add(1)
@@ -472,18 +468,9 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 					if err := stream.Send(&pb.WatchReviewEventsResponse{
 						Payload: &pb.WatchReviewEventsResponse_Event{
 							Event: &pb.ReviewEvent{
-								Event:    "comment.replied",
+								Event:    "audit.updated",
 								ReviewId: "rev_watch",
-								Comment: &pb.ReviewComment{
-									Id:        8,
-									ReviewId:  "rev_watch",
-									Revision:  1,
-									Side:      pb.CommentSide_COMMENT_SIDE_AFTER,
-									StartLine: 1,
-									EndLine:   1,
-									Author:    pb.CommentAuthor_COMMENT_AUTHOR_AGENT,
-									Body:      "ignored",
-								},
+								AuditId:  "aud_1",
 							},
 						},
 					}); err != nil {
@@ -494,20 +481,11 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 					if err := stream.Send(&pb.WatchReviewEventsResponse{
 						Payload: &pb.WatchReviewEventsResponse_Event{
 							Event: &pb.ReviewEvent{
-								Event:            "comment.created",
-								ReviewId:         "rev_watch",
-								Revision:         1,
-								NextAfterComment: 9,
-								Comment: &pb.ReviewComment{
-									Id:        9,
-									ReviewId:  "rev_watch",
-									Revision:  1,
-									Side:      pb.CommentSide_COMMENT_SIDE_AFTER,
-									StartLine: 2,
-									EndLine:   2,
-									Author:    pb.CommentAuthor_COMMENT_AUTHOR_HUMAN,
-									Body:      "Why this guard?",
-								},
+								Event:       "agent_review.ready_for_triage",
+								ReviewId:    "rev_watch",
+								Revision:    1,
+								AuditId:     "aud_1",
+								AuditStatus: store.AuditStatusAwaitingTriage,
 							},
 						},
 					}); err != nil {
@@ -522,21 +500,21 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 	setupCLIConfig(t, target)
 
 	out.Reset()
-	if err := cli.Run([]string{"review", "watch", "--after-comment", "5", "--timeout", "15s", "rev_watch"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
+	if err := cli.Run([]string{"review", "watch", "--timeout", "15s", "rev_watch"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
 		t.Fatalf("review watch failed: %v", err)
 	}
 	var gotEv api.ReviewEvent
 	if err := json.Unmarshal(out.Bytes(), &gotEv); err != nil {
 		t.Fatalf("unmarshal watch output (%s): %v", out.String(), err)
 	}
-	if gotEv.Event != "comment.created" || gotEv.AfterComment != 9 || gotEv.Comment == nil || gotEv.Comment.Body != "Why this guard?" {
+	if gotEv.Event != "agent_review.ready_for_triage" || gotEv.AuditID != "aud_1" || gotEv.AuditStatus != store.AuditStatusAwaitingTriage {
 		t.Fatalf("unexpected watch event: %+v", gotEv)
 	}
 	if attempts.Load() < 3 {
 		t.Fatalf("expected reconnect attempts >= 3, got %d", attempts.Load())
 	}
 
-	// 2. Timeout emits structured timeout JSON with next_after_comment preserved.
+	// 2. Timeout emits structured timeout JSON.
 	hangTarget := startCLITestGRPC(t, func(srv *grpc.Server) {
 		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 			watchEvents: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
@@ -559,14 +537,14 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 	setupCLIConfig(t, hangTarget)
 
 	out.Reset()
-	if err := cli.Run([]string{"review", "watch", "--after-comment", "7", "--timeout", "80ms", "rev_hang"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
+	if err := cli.Run([]string{"review", "watch", "--timeout", "80ms", "rev_hang"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
 		t.Fatalf("review watch timeout returned error: %v", err)
 	}
 	var timeoutEv api.ReviewEvent
 	if err := json.Unmarshal(out.Bytes(), &timeoutEv); err != nil {
 		t.Fatalf("unmarshal timeout output (%s): %v", out.String(), err)
 	}
-	if timeoutEv.Event != "timeout" || timeoutEv.ReviewID != "rev_hang" || timeoutEv.AfterComment != 7 {
+	if timeoutEv.Event != "timeout" || timeoutEv.ReviewID != "rev_hang" {
 		t.Fatalf("unexpected timeout event: %+v", timeoutEv)
 	}
 
@@ -588,7 +566,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 		t.Fatalf("expected immediate NotFound fail (calls=%d), got %v", notFoundCalls.Load(), err)
 	}
 
-	// 4. Non-retryable Unauthenticated fails immediately; retryable ResourceExhausted retries cleanly; >1 MiB payload and status/delete wakeups succeed.
+	// 4. Non-retryable Unauthenticated fails immediately; retryable ResourceExhausted retries cleanly; deleted wakeup succeeds.
 	t.Run("non_retryable_unauthenticated", func(t *testing.T) {
 		var calls atomic.Int32
 		authTarget := startCLITestGRPC(t, func(srv *grpc.Server) {
@@ -608,7 +586,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 		}
 	})
 
-	t.Run("retryable_resource_exhausted_and_status_preserves_after_comment", func(t *testing.T) {
+	t.Run("retryable_resource_exhausted", func(t *testing.T) {
 		var calls atomic.Int32
 		rlTarget := startCLITestGRPC(t, func(srv *grpc.Server) {
 			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
@@ -635,61 +613,19 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 		setupCLIConfig(t, rlTarget)
 
 		var cmdOut, cmdErr bytes.Buffer
-		if err := cli.Run([]string{"review", "watch", "--after-comment", "12", "--timeout", "5s", "rev_429"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
+		if err := cli.Run([]string{"review", "watch", "--timeout", "5s", "rev_429"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
 			t.Fatalf("watch ResourceExhausted retry failed: %v", err)
 		}
 		var ev api.ReviewEvent
 		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
 			t.Fatalf("unmarshal status output: %v", err)
 		}
-		if ev.Event != "review.status" || ev.Status != store.ReviewStatusChangesRequested || ev.AfterComment != 12 || calls.Load() < 2 {
+		if ev.Event != "review.status" || ev.Status != store.ReviewStatusChangesRequested || calls.Load() < 2 {
 			t.Fatalf("unexpected status event (calls=%d): %+v", calls.Load(), ev)
 		}
 	})
 
-	t.Run("large_payload_over_1mib_and_deleted", func(t *testing.T) {
-		bigBody := strings.Repeat("a", 1200<<10)
-		bigTarget := startCLITestGRPC(t, func(srv *grpc.Server) {
-			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
-				watchEvents: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
-					if err := stream.Send(&pb.WatchReviewEventsResponse{
-						Payload: &pb.WatchReviewEventsResponse_Event{
-							Event: &pb.ReviewEvent{
-								Event:            "comment.created",
-								ReviewId:         "rev_big",
-								Revision:         1,
-								NextAfterComment: 42,
-								Comment: &pb.ReviewComment{
-									Id:       42,
-									ReviewId: "rev_big",
-									Revision: 1,
-									Author:   pb.CommentAuthor_COMMENT_AUTHOR_HUMAN,
-									Body:     bigBody,
-								},
-							},
-						},
-					}); err != nil {
-						return err
-					}
-					<-stream.Context().Done()
-					return nil
-				},
-			})
-		})
-		setupCLIConfig(t, bigTarget)
-
-		var cmdOut, cmdErr bytes.Buffer
-		if err := cli.Run([]string{"review", "watch", "--timeout", "5s", "rev_big"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
-			t.Fatalf("watch >1 MiB payload failed: %v", err)
-		}
-		var ev api.ReviewEvent
-		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
-			t.Fatalf("unmarshal large event: %v", err)
-		}
-		if ev.AfterComment != 42 || ev.Comment == nil || len(ev.Comment.Body) != len(bigBody) {
-			t.Fatalf("unexpected large comment body len=%v", ev.Comment)
-		}
-
+	t.Run("deleted_wakeup", func(t *testing.T) {
 		delTarget := startCLITestGRPC(t, func(srv *grpc.Server) {
 			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 				watchEvents: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
@@ -710,13 +646,13 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 		})
 		setupCLIConfig(t, delTarget)
 
-		cmdOut.Reset()
-		if err := cli.Run([]string{"review", "watch", "--after-comment", "9", "--timeout", "5s", "rev_del"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
+		var cmdOut, cmdErr bytes.Buffer
+		if err := cli.Run([]string{"review", "watch", "--timeout", "5s", "rev_del"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
 			t.Fatalf("watch review.deleted failed: %v", err)
 		}
 		var delEv api.ReviewEvent
 		_ = json.Unmarshal(cmdOut.Bytes(), &delEv)
-		if delEv.Event != "review.deleted" || delEv.AfterComment != 9 {
+		if delEv.Event != "review.deleted" {
 			t.Fatalf("unexpected review.deleted event: %+v", delEv)
 		}
 	})
@@ -728,127 +664,105 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		args               []string
 		initStatus         pb.ReviewStatus
 		wantIgnoreApproved bool
-		wantAfterComment   int64
 		events             []*pb.ReviewEvent
 		wantEvent          string
 		wantStatus         string
-		wantCommentBody    string
-		wantOutAfter       int64
 	}{
 		{
-			name:               "ignore_approved_skips_approved_and_wakes_on_comment",
-			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "0", "--ignore-approved", "rev_app"},
+			name:               "ignore_approved_skips_approved_and_wakes_on_audit_ready",
+			args:               []string{"review", "watch", "--timeout", "0", "--ignore-approved", "rev_app"},
 			wantIgnoreApproved: true,
-			wantAfterComment:   12,
 			events: []*pb.ReviewEvent{
-				{Event: "review.status", ReviewId: "rev_app", Status: store.ReviewStatusApproved, NextAfterComment: 12},
-				{Event: "comment.created", ReviewId: "rev_app", Revision: 1, NextAfterComment: 15, Comment: &pb.ReviewComment{Id: 15, ReviewId: "rev_app", Revision: 1, Author: pb.CommentAuthor_COMMENT_AUTHOR_HUMAN, Body: "after approve"}},
+				{Event: "review.status", ReviewId: "rev_app", Status: store.ReviewStatusApproved},
+				{Event: "agent_review.ready_for_triage", ReviewId: "rev_app", Revision: 1, AuditId: "aud_1", AuditStatus: store.AuditStatusAwaitingTriage},
 			},
-			wantEvent:       "comment.created",
-			wantCommentBody: "after approve",
-			wantOutAfter:    15,
+			wantEvent: "agent_review.ready_for_triage",
 		},
 		{
 			name:               "ignore_approved_still_wakes_on_archived",
-			args:               []string{"review", "watch", "--after-comment", "15", "--timeout", "0", "--ignore-approved", "rev_arch"},
+			args:               []string{"review", "watch", "--timeout", "0", "--ignore-approved", "rev_arch"},
 			wantIgnoreApproved: true,
-			wantAfterComment:   15,
 			events: []*pb.ReviewEvent{
-				{Event: "review.status", ReviewId: "rev_arch", Status: store.ReviewStatusArchived, NextAfterComment: 15},
+				{Event: "review.status", ReviewId: "rev_arch", Status: store.ReviewStatusArchived},
 			},
-			wantEvent:    "review.status",
-			wantStatus:   store.ReviewStatusArchived,
-			wantOutAfter: 15,
+			wantEvent:  "review.status",
+			wantStatus: store.ReviewStatusArchived,
 		},
 		{
 			name:               "ignore_approved_still_wakes_on_deleted",
-			args:               []string{"review", "watch", "--after-comment", "15", "--timeout", "0", "--ignore-approved", "rev_del"},
+			args:               []string{"review", "watch", "--timeout", "0", "--ignore-approved", "rev_del"},
 			wantIgnoreApproved: true,
-			wantAfterComment:   15,
 			events: []*pb.ReviewEvent{
-				{Event: "review.deleted", ReviewId: "rev_del", NextAfterComment: 15},
+				{Event: "review.deleted", ReviewId: "rev_del"},
 			},
-			wantEvent:    "review.deleted",
-			wantOutAfter: 15,
+			wantEvent: "review.deleted",
 		},
 		{
 			name:               "default_watch_with_zero_timeout_wakes_on_approved",
-			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "0", "rev_open"},
+			args:               []string{"review", "watch", "--timeout", "0", "rev_open"},
 			wantIgnoreApproved: false,
-			wantAfterComment:   12,
 			events: []*pb.ReviewEvent{
-				{Event: "review.status", ReviewId: "rev_open", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+				{Event: "review.status", ReviewId: "rev_open", Status: store.ReviewStatusApproved},
 			},
-			wantEvent:    "review.status",
-			wantStatus:   store.ReviewStatusApproved,
-			wantOutAfter: 12,
+			wantEvent:  "review.status",
+			wantStatus: store.ReviewStatusApproved,
 		},
 		{
 			name:               "ignore_approved_resets_after_revision_created_and_wakes_on_new_approve",
-			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_rev2"},
+			args:               []string{"review", "watch", "--timeout", "2s", "--ignore-approved", "rev_rev2"},
 			wantIgnoreApproved: true,
-			wantAfterComment:   12,
 			events: []*pb.ReviewEvent{
-				{Event: "review.status", ReviewId: "rev_rev2", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+				{Event: "review.status", ReviewId: "rev_rev2", Status: store.ReviewStatusApproved},
 				{Event: "revision.created", ReviewId: "rev_rev2", Revision: 2, Status: store.ReviewStatusOpen},
-				{Event: "review.status", ReviewId: "rev_rev2", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+				{Event: "review.status", ReviewId: "rev_rev2", Status: store.ReviewStatusApproved},
 			},
-			wantEvent:    "review.status",
-			wantStatus:   store.ReviewStatusApproved,
-			wantOutAfter: 12,
+			wantEvent:  "review.status",
+			wantStatus: store.ReviewStatusApproved,
 		},
 		{
 			name:               "ignore_approved_resets_after_revision_ready_and_wakes_on_new_approve",
-			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_sync"},
+			args:               []string{"review", "watch", "--timeout", "2s", "--ignore-approved", "rev_sync"},
 			wantIgnoreApproved: true,
-			wantAfterComment:   12,
 			events: []*pb.ReviewEvent{
-				{Event: "review.status", ReviewId: "rev_sync", Revision: 1, Status: store.ReviewStatusApproved, NextAfterComment: 12},
+				{Event: "review.status", ReviewId: "rev_sync", Revision: 1, Status: store.ReviewStatusApproved},
 				{Event: "revision.ready", ReviewId: "rev_sync", Revision: 2, Status: store.ReviewStatusOpen},
-				{Event: "review.status", ReviewId: "rev_sync", Revision: 2, Status: store.ReviewStatusApproved, NextAfterComment: 12},
+				{Event: "review.status", ReviewId: "rev_sync", Revision: 2, Status: store.ReviewStatusApproved},
 			},
-			wantEvent:    "review.status",
-			wantStatus:   store.ReviewStatusApproved,
-			wantOutAfter: 12,
+			wantEvent:  "review.status",
+			wantStatus: store.ReviewStatusApproved,
 		},
 		{
 			name:               "ignore_approved_resets_after_status_open_and_wakes_on_new_approve",
-			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_reopen"},
+			args:               []string{"review", "watch", "--timeout", "2s", "--ignore-approved", "rev_reopen"},
 			wantIgnoreApproved: true,
-			wantAfterComment:   12,
 			events: []*pb.ReviewEvent{
-				{Event: "review.status", ReviewId: "rev_reopen", Status: store.ReviewStatusApproved, NextAfterComment: 12},
-				{Event: "review.status", ReviewId: "rev_reopen", Status: store.ReviewStatusOpen, NextAfterComment: 12},
-				{Event: "review.status", ReviewId: "rev_reopen", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+				{Event: "review.status", ReviewId: "rev_reopen", Status: store.ReviewStatusApproved},
+				{Event: "review.status", ReviewId: "rev_reopen", Status: store.ReviewStatusOpen},
+				{Event: "review.status", ReviewId: "rev_reopen", Status: store.ReviewStatusApproved},
 			},
-			wantEvent:    "review.status",
-			wantStatus:   store.ReviewStatusApproved,
-			wantOutAfter: 12,
+			wantEvent:  "review.status",
+			wantStatus: store.ReviewStatusApproved,
 		},
 		{
 			name:               "ignore_approved_cleared_by_non_approved_initial_state",
-			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_hdr"},
+			args:               []string{"review", "watch", "--timeout", "2s", "--ignore-approved", "rev_hdr"},
 			initStatus:         pb.ReviewStatus_REVIEW_STATUS_OPEN,
 			wantIgnoreApproved: true,
-			wantAfterComment:   12,
 			events: []*pb.ReviewEvent{
-				{Event: "review.status", ReviewId: "rev_hdr", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+				{Event: "review.status", ReviewId: "rev_hdr", Status: store.ReviewStatusApproved},
 			},
-			wantEvent:    "review.status",
-			wantStatus:   store.ReviewStatusApproved,
-			wantOutAfter: 12,
+			wantEvent:  "review.status",
+			wantStatus: store.ReviewStatusApproved,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var gotIgnoreApproved atomic.Bool
-			var gotAfterComment atomic.Int64
 			target := startCLITestGRPC(t, func(srv *grpc.Server) {
 				pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
 					watchEvents: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 						gotIgnoreApproved.Store(req.GetIgnoreApproved())
-						gotAfterComment.Store(req.GetAfterComment())
 						if tc.initStatus != pb.ReviewStatus_REVIEW_STATUS_UNSPECIFIED {
 							if err := stream.Send(&pb.WatchReviewEventsResponse{
 								Payload: &pb.WatchReviewEventsResponse_InitialState{
@@ -883,18 +797,12 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 			if got := gotIgnoreApproved.Load(); got != tc.wantIgnoreApproved {
 				t.Fatalf("ignore_approved = %v, want %v", got, tc.wantIgnoreApproved)
 			}
-			if got := gotAfterComment.Load(); got != tc.wantAfterComment {
-				t.Fatalf("after_comment = %d, want %d", got, tc.wantAfterComment)
-			}
 			var ev api.ReviewEvent
 			if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
 				t.Fatalf("unmarshal output: %v", err)
 			}
-			if ev.Event != tc.wantEvent || ev.Status != tc.wantStatus || ev.AfterComment != tc.wantOutAfter {
+			if ev.Event != tc.wantEvent || ev.Status != tc.wantStatus {
 				t.Fatalf("unexpected event: %+v", ev)
-			}
-			if tc.wantCommentBody != "" && (ev.Comment == nil || ev.Comment.Body != tc.wantCommentBody) {
-				t.Fatalf("unexpected comment: %+v", ev.Comment)
 			}
 		})
 	}
@@ -926,10 +834,9 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 					if err := stream.Send(&pb.WatchReviewEventsResponse{
 						Payload: &pb.WatchReviewEventsResponse_Event{
 							Event: &pb.ReviewEvent{
-								Event:            "review.status",
-								ReviewId:         "rev_reconn",
-								Status:           store.ReviewStatusApproved,
-								NextAfterComment: 12,
+								Event:    "review.status",
+								ReviewId: "rev_reconn",
+								Status:   store.ReviewStatusApproved,
 							},
 						},
 					}); err != nil {
@@ -943,7 +850,7 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		setupCLIConfig(t, target)
 
 		var cmdOut, cmdErr bytes.Buffer
-		if err := cli.Run([]string{"review", "watch", "--after-comment", "12", "--timeout", "3s", "--ignore-approved", "rev_reconn"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
+		if err := cli.Run([]string{"review", "watch", "--timeout", "3s", "--ignore-approved", "rev_reconn"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
 			t.Fatalf("watch reconnect failed: %v (stderr=%s)", err, cmdErr.String())
 		}
 		if !firstIgnore.Load() {
@@ -956,7 +863,7 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
 			t.Fatalf("unmarshal output: %v", err)
 		}
-		if ev.Event != "review.status" || ev.Status != store.ReviewStatusApproved || ev.AfterComment != 12 {
+		if ev.Event != "review.status" || ev.Status != store.ReviewStatusApproved {
 			t.Fatalf("unexpected reconnect event: %+v", ev)
 		}
 	})
@@ -997,11 +904,10 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 					if err := stream.Send(&pb.WatchReviewEventsResponse{
 						Payload: &pb.WatchReviewEventsResponse_Event{
 							Event: &pb.ReviewEvent{
-								Event:            "review.status",
-								ReviewId:         "rev_scope",
-								Revision:         2,
-								Status:           store.ReviewStatusApproved,
-								NextAfterComment: 12,
+								Event:    "review.status",
+								ReviewId: "rev_scope",
+								Revision: 2,
+								Status:   store.ReviewStatusApproved,
 							},
 						},
 					}); err != nil {
@@ -1015,7 +921,7 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		setupCLIConfig(t, target)
 
 		var cmdOut, cmdErr bytes.Buffer
-		if err := cli.Run([]string{"review", "watch", "--after-comment", "12", "--timeout", "3s", "--ignore-approved", "rev_scope"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
+		if err := cli.Run([]string{"review", "watch", "--timeout", "3s", "--ignore-approved", "rev_scope"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
 			t.Fatalf("watch scoped reconnect failed: %v (stderr=%s)", err, cmdErr.String())
 		}
 		if got := secondIgnoreRev.Load(); got != 1 {

@@ -81,41 +81,6 @@ func TestConvertTimeAndClampHelpers(t *testing.T) {
 }
 
 func TestConvertCommonEnums(t *testing.T) {
-	authorCases := []struct {
-		name string
-		in   pb.CommentAuthor
-		want string
-	}{
-		{name: "unspecified", in: pb.CommentAuthor_COMMENT_AUTHOR_UNSPECIFIED, want: ""},
-		{name: "human", in: pb.CommentAuthor_COMMENT_AUTHOR_HUMAN, want: store.CommentAuthorHuman},
-		{name: "agent", in: pb.CommentAuthor_COMMENT_AUTHOR_AGENT, want: store.CommentAuthorAgent},
-	}
-	for _, tc := range authorCases {
-		t.Run("author/"+tc.name, func(t *testing.T) {
-			if got := commentAuthorFromProto(tc.in); got != tc.want {
-				t.Fatalf("commentAuthorFromProto(%v) = %q, want %q", tc.in, got, tc.want)
-			}
-		})
-	}
-
-	commentStatusCases := []struct {
-		name string
-		in   pb.CommentStatus
-		want string
-	}{
-		{name: "unspecified", in: pb.CommentStatus_COMMENT_STATUS_UNSPECIFIED, want: ""},
-		{name: "open", in: pb.CommentStatus_COMMENT_STATUS_OPEN, want: store.CommentStatusOpen},
-		{name: "addressed", in: pb.CommentStatus_COMMENT_STATUS_ADDRESSED, want: store.CommentStatusAddressed},
-		{name: "resolved", in: pb.CommentStatus_COMMENT_STATUS_RESOLVED, want: store.CommentStatusResolved},
-	}
-	for _, tc := range commentStatusCases {
-		t.Run("comment_status/"+tc.name, func(t *testing.T) {
-			if got := commentStatusFromProto(tc.in); got != tc.want {
-				t.Fatalf("commentStatusFromProto(%v) = %q, want %q", tc.in, got, tc.want)
-			}
-		})
-	}
-
 	sideCases := []struct {
 		name    string
 		raw     string
@@ -128,7 +93,6 @@ func TestConvertCommonEnums(t *testing.T) {
 		{name: "after", raw: store.SideAfter, proto: pb.CommentSide_COMMENT_SIDE_AFTER, str: store.SideAfter},
 		{name: "after_mixed_case", raw: "  AFTER \t", proto: pb.CommentSide_COMMENT_SIDE_AFTER, str: store.SideAfter},
 		{name: "before_mixed_case", raw: " BeFoRe ", proto: pb.CommentSide_COMMENT_SIDE_BEFORE, str: store.SideBefore},
-		{name: "file_mixed_case", raw: "\tFile ", proto: pb.CommentSide_COMMENT_SIDE_FILE, str: store.SideFile},
 		{name: "general_mixed_case", raw: " General", proto: pb.CommentSide_COMMENT_SIDE_GENERAL, str: store.SideGeneral},
 		{name: "invalid", raw: "sideways", wantErr: true},
 	}
@@ -316,7 +280,6 @@ func TestConvertAuditEnums(t *testing.T) {
 		{proto: pb.AuditStatus_AUDIT_STATUS_QUEUED, want: store.AuditStatusQueued},
 		{proto: pb.AuditStatus_AUDIT_STATUS_REVIEWING, want: store.AuditStatusReviewing},
 		{proto: pb.AuditStatus_AUDIT_STATUS_AWAITING_TRIAGE, want: store.AuditStatusAwaitingTriage},
-		{proto: pb.AuditStatus_AUDIT_STATUS_REBUTTAL_RUNNING, want: store.AuditStatusRebuttalRunning},
 		{proto: pb.AuditStatus_AUDIT_STATUS_AWAITING_HUMAN, want: store.AuditStatusAwaitingHuman},
 		{proto: pb.AuditStatus_AUDIT_STATUS_FIXES_APPROVED, want: store.AuditStatusFixesApproved},
 		{proto: pb.AuditStatus_AUDIT_STATUS_COMPLETED, want: store.AuditStatusCompleted},
@@ -455,37 +418,6 @@ func TestConvertAuditEnums(t *testing.T) {
 		})
 	}
 
-	stanceCases := []struct {
-		raw     string
-		proto   pb.FindingStance
-		str     string
-		wantErr bool
-	}{
-		{raw: "", proto: pb.FindingStance_FINDING_STANCE_UNSPECIFIED, str: ""},
-		{raw: " CHALLENGE ", proto: pb.FindingStance_FINDING_STANCE_CHALLENGE, str: store.FindingStanceChallenge},
-		{raw: store.FindingStanceQuestion, proto: pb.FindingStance_FINDING_STANCE_QUESTION, str: store.FindingStanceQuestion},
-		{raw: store.FindingStanceMaintained, proto: pb.FindingStance_FINDING_STANCE_MAINTAINED, str: store.FindingStanceMaintained},
-		{raw: store.FindingStanceRevised, proto: pb.FindingStance_FINDING_STANCE_REVISED, str: store.FindingStanceRevised},
-		{raw: store.FindingStanceWithdrawn, proto: pb.FindingStance_FINDING_STANCE_WITHDRAWN, str: store.FindingStanceWithdrawn},
-		{raw: store.FindingStanceFailed, proto: pb.FindingStance_FINDING_STANCE_FAILED, str: store.FindingStanceFailed},
-		{raw: "defer", wantErr: true},
-	}
-	for _, tc := range stanceCases {
-		t.Run("finding_stance/"+tc.raw, func(t *testing.T) {
-			got, err := findingStanceToProto(tc.raw)
-			if tc.wantErr {
-				assertInvalidArgumentErr(t, err, "invalid finding stance")
-				return
-			}
-			if err != nil || got != tc.proto {
-				t.Fatalf("findingStanceToProto(%q) = (%v, %v), want (%v, nil)", tc.raw, got, err, tc.proto)
-			}
-			if back := findingStanceFromProto(got); back != tc.str {
-				t.Fatalf("findingStanceFromProto(%v) = %q, want %q", got, back, tc.str)
-			}
-		})
-	}
-
 	triageCases := []struct {
 		proto pb.FindingTriageStatus
 		want  string
@@ -493,7 +425,6 @@ func TestConvertAuditEnums(t *testing.T) {
 		{proto: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_UNSPECIFIED, want: ""},
 		{proto: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_PENDING, want: store.FindingTriagePending},
 		{proto: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_CONFIRMED, want: store.FindingTriageConfirmed},
-		{proto: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_DISPUTED, want: store.FindingTriageDisputed},
 		{proto: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_DISMISSED, want: store.FindingTriageDismissed},
 	}
 	for _, tc := range triageCases {
@@ -517,23 +448,6 @@ func TestConvertAuditEnums(t *testing.T) {
 		t.Run("fix_decision/"+tc.want, func(t *testing.T) {
 			if got := findingFixDecisionFromProto(tc.proto); got != tc.want {
 				t.Fatalf("findingFixDecisionFromProto(%v) = %q, want %q", tc.proto, got, tc.want)
-			}
-		})
-	}
-
-	msgAuthorCases := []struct {
-		proto pb.FindingMessageAuthor
-		want  string
-	}{
-		{proto: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_UNSPECIFIED, want: ""},
-		{proto: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT, want: store.FindingMessageAuthorMainAgent},
-		{proto: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_HUMAN, want: store.FindingMessageAuthorHuman},
-		{proto: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_REVIEWER, want: store.FindingMessageAuthorReviewer},
-	}
-	for _, tc := range msgAuthorCases {
-		t.Run("finding_author/"+tc.want, func(t *testing.T) {
-			if got := findingMessageAuthorFromProto(tc.proto); got != tc.want {
-				t.Fatalf("findingMessageAuthorFromProto(%v) = %q, want %q", tc.proto, got, tc.want)
 			}
 		})
 	}
@@ -584,9 +498,6 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 		return raw
 	}
 
-	if reviewCommentFromProto(nil) != nil {
-		t.Fatal("reviewCommentFromProto(nil) != nil")
-	}
 	if reviewAuditSummaryFromProto(nil) != nil {
 		t.Fatal("reviewAuditSummaryFromProto(nil) != nil")
 	}
@@ -646,14 +557,9 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 		StartLine: 153, EndLine: 179, CodeSnippet: "u.Port()", Title: "Port check",
 		BodyMd: "body", TriggerMd: "trigger", SuggestedFixMd: "fix",
 		TriageStatus: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_CONFIRMED, MainAgentNote: "confirmed",
-		MainAgentRebuttals: 1, HumanDecision: pb.FindingFixDecision_FINDING_FIX_DECISION_APPROVED,
+		HumanDecision:   pb.FindingFixDecision_FINDING_FIX_DECISION_APPROVED,
 		FixedInRevision: 2,
-		Messages: []*pb.ReviewFindingMessage{{
-			Id: 1, FindingId: 380, ReplyToMessageId: 0,
-			Author: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT, Reviewer: "agy",
-			Stance: pb.FindingStance_FINDING_STANCE_REVISED, BodyMd: "ack", CreatedAt: tsPB,
-		}},
-		CreatedAt: tsPB, UpdatedAt: tsPB,
+		CreatedAt:       tsPB, UpdatedAt: tsPB,
 	}
 	pbAuditDetail := &pb.ReviewAuditDetail{
 		Audit: pbAudit, Runs: []*pb.ReviewAuditRun{pbRun}, Findings: []*pb.ReviewFinding{pbFinding}, WorkflowUrl: "https://temporal/wf_1",
@@ -663,8 +569,7 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 	if auditResp.WorkflowURL != "https://temporal/wf_1" || auditResp.Audit.Mode != store.AuditModeDelta ||
 		len(auditResp.Runs) != 1 || auditResp.Runs[0].StartedAt == nil || !auditResp.Runs[0].HasPrompt ||
 		len(auditResp.Findings) != 1 || auditResp.Findings[0].DuplicateOfID == nil || *auditResp.Findings[0].DuplicateOfID != 379 ||
-		auditResp.Findings[0].HumanDecision != store.FindingHumanApproved || len(auditResp.Findings[0].Messages) != 1 ||
-		auditResp.Findings[0].Messages[0].Stance != store.FindingStanceRevised {
+		auditResp.Findings[0].HumanDecision != store.FindingHumanApproved {
 		t.Fatalf("reviewAuditDetailResponseFromProto mismatch: %+v", auditResp)
 	}
 
@@ -675,19 +580,13 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 	}
 	pbRevision := &pb.ReviewRevision{
 		ReviewId: "rev_1", Revision: 2, BaseSha: "base001", HeadSha: "bda0079", SummaryMd: "sum", StepSummaryMd: "step",
-		Tests:        []*pb.ReviewTestEntry{{Command: "go test ./...", Scope: "unit", Passed: true, Summary: "ok"}},
-		ReadingOrder: []string{"client.go"}, SnapshotOrigin: pb.SnapshotOrigin_SNAPSHOT_ORIGIN_COMMIT,
-		Status: pb.RevisionStatus_REVISION_STATUS_READY, SourceAgent: "agy", CreatedAt: tsPB,
-	}
-	pbComment := &pb.ReviewComment{
-		Id: 50, ReviewId: "rev_1", Revision: 2, ParentId: new(int64(49)), FilePath: "client.go",
-		Side: pb.CommentSide_COMMENT_SIDE_AFTER, StartLine: 10, EndLine: 12, CodeSnippet: "x",
-		Author: pb.CommentAuthor_COMMENT_AUTHOR_HUMAN, Body: "fix", Status: pb.CommentStatus_COMMENT_STATUS_OPEN,
-		CreatedAt: tsPB, UpdatedAt: tsPB,
+		Tests:          []*pb.ReviewTestEntry{{Command: "go test ./...", Scope: "unit", Passed: true, Summary: "ok"}},
+		SnapshotOrigin: pb.SnapshotOrigin_SNAPSHOT_ORIGIN_COMMIT,
+		Status:         pb.RevisionStatus_REVISION_STATUS_READY, SourceAgent: "agy", CreatedAt: tsPB,
 	}
 
 	summary := reviewSummaryFromProto(resolve, &pb.ReviewSummary{
-		Review: pbRev, FileCount: 5, AddedLines: 100, DeletedLines: 20, OpenCommentCount: 1,
+		Review: pbRev, FileCount: 5, AddedLines: 100, DeletedLines: 20,
 		LatestRevisionStatus: pb.RevisionStatus_REVISION_STATUS_READY, Url: "/reviews/rev_1", AuditSummary: pbAuditSummary,
 	})
 	if summary.URL != "https://kb.example/reviews/rev_1" || summary.ID != "rev_1" ||
@@ -699,13 +598,11 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 		Url: "/reviews/rev_1", AuditWorkflowUrl: "https://temporal/wf_1", Review: pbRev,
 		Revisions:   []*pb.ReviewRevisionInfo{{Revision: 2, HeadSha: "bda0079", StepSummaryMd: "s", Status: pb.RevisionStatus_REVISION_STATUS_READY, SourceAgent: "agy", CreatedAt: tsPB}},
 		Revision:    pbRevision,
-		Files:       []*pb.ReviewFile{{Id: 1, ReviewId: "rev_1", Revision: 2, Path: "client.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, Language: "go", Viewed: true}},
-		Comments:    []*pb.ReviewCommentThread{{Root: pbComment, Replies: []*pb.ReviewComment{pbComment}}},
+		Files:       []*pb.ReviewFile{{Id: 1, ReviewId: "rev_1", Revision: 2, Path: "client.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, Language: "go"}},
 		LatestAudit: pbAuditDetail,
 	})
 	if detail.URL != "https://kb.example/reviews/rev_1" || detail.Review.DesignDocMD != "# Plan" ||
-		len(detail.Files) != 1 || !detail.Files[0].Viewed || len(detail.Comments) != 1 || detail.Comments[0].Root.ParentID == nil ||
-		detail.LatestAudit == nil {
+		len(detail.Files) != 1 || detail.LatestAudit == nil {
 		t.Fatalf("reviewDetailResponseFromProto mismatch: %+v", detail)
 	}
 
@@ -718,12 +615,12 @@ func TestConvertReviewAndAuditStructs(t *testing.T) {
 	}
 
 	ev := reviewEventFromProto(&pb.ReviewEvent{
-		Event: "comment.added", ReviewId: "rev_1", Revision: 2, Status: "open",
-		AuditId: "aud_1", AuditStatus: "fixes_approved", FindingId: 380, Comment: pbComment,
-		FileId: 1, Viewed: new(true), AgentStatus: pb.AgentPresenceStatus_AGENT_PRESENCE_STATUS_LISTENING,
-		Watchers: 2, ReplyingCommentId: 50, NextAfterComment: 51,
+		Event: "audit.updated", ReviewId: "rev_1", Revision: 2, Status: "open",
+		AuditId: "aud_1", AuditStatus: "fixes_approved", FindingId: 380,
+		AgentStatus: pb.AgentPresenceStatus_AGENT_PRESENCE_STATUS_LISTENING,
+		Watchers:    2,
 	})
-	if ev.ReviewID != "rev_1" || ev.AgentStatus != api.AgentStatusListening || ev.Viewed == nil || !*ev.Viewed || ev.AfterComment != 51 {
+	if ev.ReviewID != "rev_1" || ev.AgentStatus != api.AgentStatusListening || ev.FindingID != 380 || ev.Watchers != 2 {
 		t.Fatalf("reviewEventFromProto mismatch: %+v", ev)
 	}
 
@@ -750,7 +647,6 @@ type fakeAuditServiceServer struct {
 	lastFailReq     atomic.Pointer[pb.FailReviewAuditRunRequest]
 	lastFinalizeReq atomic.Pointer[pb.FinalizeReviewAuditRequest]
 	lastCancelReq   atomic.Pointer[pb.CancelReviewAuditRequest]
-	lastReplyReq    atomic.Pointer[pb.ReplyReviewFindingRequest]
 
 	delayGet time.Duration
 }
@@ -885,12 +781,6 @@ func (f *fakeAuditServiceServer) CancelReviewAudit(_ context.Context, req *pb.Ca
 	return &pb.CancelReviewAuditResponse{Audit: f.sampleDetail()}, nil
 }
 
-func (f *fakeAuditServiceServer) ReplyReviewFinding(_ context.Context, req *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error) {
-	f.calls.Add(1)
-	f.lastReplyReq.Store(req)
-	return &pb.ReplyReviewFindingResponse{Audit: f.sampleDetail()}, nil
-}
-
 func TestClientSetTimeout(t *testing.T) {
 	srv := &fakeAuditServiceServer{delayGet: 45 * time.Millisecond}
 	lis := startFakeGRPCServer(t, func(gs *grpc.Server) {
@@ -942,13 +832,12 @@ func TestAuditRPCsAndValidation(t *testing.T) {
 	}
 
 	promptRes, err := c.RecordReviewAuditPrompt(ctx, &store.RecordReviewAuditPromptInput{
-		ReviewID: " rev_1 ", AuditID: " aud_1 ", NodeKey: " codex ", Phase: store.ReviewAuditPromptPhaseFollowup,
-		FindingID: new(int64(12)), MessageID: new(int64(5)), PromptMD: "followup prompt",
+		ReviewID: " rev_1 ", AuditID: " aud_1 ", NodeKey: " codex ", Phase: store.ReviewAuditPromptPhasePass1,
+		PromptMD:        "pass1 prompt",
 		InjectedContext: []store.InjectedContextItem{{Name: "HOST_SKILLS.md", Kind: "skills_catalog", ContentMD: "# Skills"}},
 	})
 	if err != nil || promptRes.ID != 42 || promptRes.Attempt != 2 ||
-		srv.lastPromptReq.Load().GetPhase() != pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP ||
-		srv.lastPromptReq.Load().GetFindingId() != 12 || srv.lastPromptReq.Load().GetMessageId() != 5 ||
+		srv.lastPromptReq.Load().GetPhase() != pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PASS1 ||
 		len(srv.lastPromptReq.Load().GetInjectedContext()) != 1 {
 		t.Fatalf("RecordReviewAuditPrompt = (%+v, %v), req=%+v", promptRes, err, srv.lastPromptReq.Load())
 	}
@@ -1019,26 +908,15 @@ func TestAuditRPCsAndValidation(t *testing.T) {
 	}
 
 	finalizeResp, err := c.FinalizeReviewAudit(ctx, " rev_1 ", " aud_1 ", &api.FinalizeReviewAuditRequest{
-		FailedReviewers: []store.FailedReviewerRun{{Reviewer: "agy", Error: "timeout"}}, RebuttalFailure: "partial",
+		FailedReviewers: []store.FailedReviewerRun{{Reviewer: "agy", Error: "timeout"}},
 	})
-	if err != nil || finalizeResp.Audit.ID != "aud_1" || len(srv.lastFinalizeReq.Load().GetFailedReviewers()) != 1 || srv.lastFinalizeReq.Load().GetRebuttalFailure() != "partial" {
+	if err != nil || finalizeResp.Audit.ID != "aud_1" || len(srv.lastFinalizeReq.Load().GetFailedReviewers()) != 1 {
 		t.Fatalf("FinalizeReviewAudit = (%+v, %v), req=%+v", finalizeResp, err, srv.lastFinalizeReq.Load())
 	}
 
 	cancelResp, err := c.CancelReviewAudit(ctx, " rev_1 ", " aud_1 ", "  superseded by push  ")
 	if err != nil || cancelResp.Audit.ID != "aud_1" || srv.lastCancelReq.Load().GetReason() != "superseded by push" {
 		t.Fatalf("CancelReviewAudit = (%+v, %v), req=%+v", cancelResp, err, srv.lastCancelReq.Load())
-	}
-
-	replyResp, err := c.ReplyReviewFinding(ctx, " rev_1 ", " aud_1 ", 12, &api.ReplyReviewFindingRequest{
-		ReplyToMessageID: 5, Reviewer: "codex", SessionID: "ses_1", Stance: " maintained ",
-		BodyMD: "still triggers", UpdatedSeverity: " critical ", UpdatedLikelihood: " high ",
-		References: []store.ReviewCodeReference{{FilePath: "client.go", StartLine: 15, EndLine: 16}},
-	})
-	if err != nil || replyResp.Audit.ID != "aud_1" || srv.lastReplyReq.Load().GetFindingId() != 12 ||
-		srv.lastReplyReq.Load().GetStance() != pb.FindingStance_FINDING_STANCE_MAINTAINED ||
-		srv.lastReplyReq.Load().GetUpdatedSeverity() != pb.FindingSeverity_FINDING_SEVERITY_CRITICAL {
-		t.Fatalf("ReplyReviewFinding = (%+v, %v), req=%+v", replyResp, err, srv.lastReplyReq.Load())
 	}
 
 	callsBeforeInvalid := srv.calls.Load()
@@ -1093,14 +971,6 @@ func TestAuditRPCsAndValidation(t *testing.T) {
 		}},
 		{name: "cancel_blank_review", wantSubstr: "review id and audit id are required", call: func() error {
 			_, err := c.CancelReviewAudit(ctx, "", "aud_1", "reason")
-			return err
-		}},
-		{name: "reply_non_positive_finding", wantSubstr: "positive finding id", call: func() error {
-			_, err := c.ReplyReviewFinding(ctx, "rev_1", "aud_1", 0, &api.ReplyReviewFindingRequest{})
-			return err
-		}},
-		{name: "reply_bad_stance", wantSubstr: "invalid finding stance", call: func() error {
-			_, err := c.ReplyReviewFinding(ctx, "rev_1", "aud_1", 12, &api.ReplyReviewFindingRequest{Stance: "maybe"})
 			return err
 		}},
 	}

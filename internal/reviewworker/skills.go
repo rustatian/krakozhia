@@ -75,7 +75,7 @@ func renderPriorTriageMD(prior *store.ReviewAuditDetail) string {
 	)
 	writeFindings(
 		"Other Prior Findings",
-		"Context from prior revision findings that were pending or disputed.",
+		"Context from prior revision findings that were pending.",
 		other,
 	)
 	return b.String()

@@ -15,20 +15,19 @@ import (
 	"github.com/rustatian/krakozhia/internal/secrets"
 )
 
-// Audit lifecycle, run, finding, triage, and message constants.
+// Audit lifecycle, run, finding, and triage constants.
 const (
 	AuditModeFull  = "full"
 	AuditModeDelta = "delta"
 
-	AuditStatusQueued          = "queued"
-	AuditStatusReviewing       = "reviewing"
-	AuditStatusAwaitingTriage  = "awaiting_triage"
-	AuditStatusRebuttalRunning = "rebuttal_running"
-	AuditStatusAwaitingHuman   = "awaiting_human"
-	AuditStatusFixesApproved   = "fixes_approved"
-	AuditStatusCompleted       = "completed"
-	AuditStatusFailed          = "failed"
-	AuditStatusCancelled       = "cancelled"
+	AuditStatusQueued         = "queued"
+	AuditStatusReviewing      = "reviewing"
+	AuditStatusAwaitingTriage = "awaiting_triage"
+	AuditStatusAwaitingHuman  = "awaiting_human"
+	AuditStatusFixesApproved  = "fixes_approved"
+	AuditStatusCompleted      = "completed"
+	AuditStatusFailed         = "failed"
+	AuditStatusCancelled      = "cancelled"
 
 	AuditRunStatusQueued    = "queued"
 	AuditRunStatusRunning   = "running"
@@ -60,34 +59,20 @@ const (
 
 	FindingTriagePending   = "pending"
 	FindingTriageConfirmed = "confirmed"
-	FindingTriageDisputed  = "disputed"
 	FindingTriageDismissed = "dismissed"
 
 	FindingHumanPending  = "pending"
 	FindingHumanApproved = "approved"
 	FindingHumanRejected = "rejected"
 
-	FindingMessageAuthorMainAgent = "main_agent"
-	FindingMessageAuthorHuman     = "human"
-	FindingMessageAuthorReviewer  = "reviewer"
-
-	FindingStanceChallenge  = "challenge"
-	FindingStanceQuestion   = "question"
-	FindingStanceMaintained = "maintained"
-	FindingStanceRevised    = "revised"
-	FindingStanceWithdrawn  = "withdrawn"
-	FindingStanceFailed     = "failed"
-
 	ReviewerAgy   = "agy"
 	ReviewerCodex = "codex"
 
-	MaxMainAgentRebuttalsPerFinding = 1
-	maxAuditErrorExcerpt            = 800
+	maxAuditErrorExcerpt = 800
 
 	reviewAuditColumns = `id, review_id, revision, mode, base_revision, workflow_id, workflow_run_id, status, triage_summary_md, error_message, graph_edges_json, plan_json, created_at, updated_at`
 	reviewRunColumns   = `id, audit_id, reviewer, node_key, node_kind, label, status, stage_message, session_id, summary_md, error_message, model, reasoning_effort, focus_md, target_bundles, assigned_skills, raw_finding_count, skip_reason, (prompt_md <> ''), started_at, finished_at, updated_at`
-	reviewFindColumns  = `id, audit_id, review_id, revision, reviewer, node_key, duplicate_of_id, severity, likelihood, category, file_path, side, start_line, end_line, code_snippet, title, body_md, trigger_md, suggested_fix_md, references_json, triage_status, main_agent_note, main_agent_rebuttals, human_decision, fixed_in_revision, found_by_nodes, anchor_verified, created_at, updated_at`
-	reviewMsgColumns   = `id, finding_id, COALESCE(reply_to_message_id, 0), author, reviewer, stance, body_md, references_json, created_at`
+	reviewFindColumns  = `id, audit_id, review_id, revision, reviewer, node_key, duplicate_of_id, severity, likelihood, category, file_path, side, start_line, end_line, code_snippet, title, body_md, trigger_md, suggested_fix_md, references_json, triage_status, main_agent_note, human_decision, fixed_in_revision, found_by_nodes, anchor_verified, created_at, updated_at`
 )
 
 // DefaultReviewers lists the independent CLI reviewers run on each code review audit.
@@ -137,7 +122,6 @@ type InjectedContextItem struct {
 // Review audit prompt history phase values.
 const (
 	ReviewAuditPromptPhasePass1       = "pass1"
-	ReviewAuditPromptPhaseFollowup    = "followup"
 	ReviewAuditPromptPhasePlanner     = "planner"
 	ReviewAuditPromptPhaseSynthesizer = "synthesizer"
 )
@@ -149,8 +133,6 @@ type ReviewAuditPromptHistoryEntry struct {
 	NodeKey         string                `json:"node_key"`
 	Attempt         int                   `json:"attempt"`
 	Phase           string                `json:"phase"`
-	FindingID       *int64                `json:"finding_id,omitempty"`
-	MessageID       *int64                `json:"message_id,omitempty"`
 	PromptMD        string                `json:"prompt_md"`
 	InjectedContext []InjectedContextItem `json:"injected_context"`
 	CreatedAt       time.Time             `json:"created_at"`
@@ -168,8 +150,6 @@ type RecordReviewAuditPromptInput struct {
 	AuditID         string
 	NodeKey         string
 	Phase           string
-	FindingID       *int64
-	MessageID       *int64
 	PromptMD        string
 	InjectedContext []InjectedContextItem
 }
@@ -210,51 +190,36 @@ type ReviewAuditRun struct {
 	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
-// ReviewFindingMessage stores one rebuttal challenge, human question, or reviewer response on a finding.
-type ReviewFindingMessage struct {
-	ID               int64                 `json:"id"`
-	FindingID        int64                 `json:"finding_id"`
-	ReplyToMessageID int64                 `json:"reply_to_message_id,omitzero"`
-	Author           string                `json:"author"`
-	Reviewer         string                `json:"reviewer,omitempty"`
-	Stance           string                `json:"stance,omitempty"`
-	BodyMD           string                `json:"body_md"`
-	References       []ReviewCodeReference `json:"references,omitempty"`
-	CreatedAt        time.Time             `json:"created_at"`
-}
-
 // ReviewFinding represents one structured finding emitted by a reviewer agent plus triage and human fix state.
 type ReviewFinding struct {
-	ID                 int64                  `json:"id"`
-	AuditID            string                 `json:"audit_id"`
-	ReviewID           string                 `json:"review_id"`
-	Revision           int                    `json:"revision"`
-	Reviewer           string                 `json:"reviewer"`
-	NodeKey            string                 `json:"node_key,omitempty"`
-	DuplicateOfID      *int64                 `json:"duplicate_of_id,omitempty"`
-	Severity           string                 `json:"severity"`
-	Likelihood         string                 `json:"likelihood"`
-	Category           string                 `json:"category"`
-	FilePath           string                 `json:"file_path,omitempty"`
-	Side               string                 `json:"side"`
-	StartLine          int                    `json:"start_line,omitzero"`
-	EndLine            int                    `json:"end_line,omitzero"`
-	CodeSnippet        string                 `json:"code_snippet,omitempty"`
-	Title              string                 `json:"title"`
-	BodyMD             string                 `json:"body_md"`
-	TriggerMD          string                 `json:"trigger_md,omitempty"`
-	SuggestedFixMD     string                 `json:"suggested_fix_md,omitempty"`
-	References         []ReviewCodeReference  `json:"references,omitempty"`
-	TriageStatus       string                 `json:"triage_status"`
-	MainAgentNote      string                 `json:"main_agent_note,omitempty"`
-	MainAgentRebuttals int                    `json:"main_agent_rebuttals,omitzero"`
-	HumanDecision      string                 `json:"human_decision"`
-	FixedInRevision    int                    `json:"fixed_in_revision,omitzero"`
-	FoundByNodes       []string               `json:"found_by_nodes,omitempty"`
-	AnchorVerified     *bool                  `json:"anchor_verified,omitempty"`
-	Messages           []ReviewFindingMessage `json:"messages"`
-	CreatedAt          time.Time              `json:"created_at"`
-	UpdatedAt          time.Time              `json:"updated_at"`
+	ID              int64                 `json:"id"`
+	AuditID         string                `json:"audit_id"`
+	ReviewID        string                `json:"review_id"`
+	Revision        int                   `json:"revision"`
+	Reviewer        string                `json:"reviewer"`
+	NodeKey         string                `json:"node_key,omitempty"`
+	DuplicateOfID   *int64                `json:"duplicate_of_id,omitempty"`
+	Severity        string                `json:"severity"`
+	Likelihood      string                `json:"likelihood"`
+	Category        string                `json:"category"`
+	FilePath        string                `json:"file_path,omitempty"`
+	Side            string                `json:"side"`
+	StartLine       int                   `json:"start_line,omitzero"`
+	EndLine         int                   `json:"end_line,omitzero"`
+	CodeSnippet     string                `json:"code_snippet,omitempty"`
+	Title           string                `json:"title"`
+	BodyMD          string                `json:"body_md"`
+	TriggerMD       string                `json:"trigger_md,omitempty"`
+	SuggestedFixMD  string                `json:"suggested_fix_md,omitempty"`
+	References      []ReviewCodeReference `json:"references,omitempty"`
+	TriageStatus    string                `json:"triage_status"`
+	MainAgentNote   string                `json:"main_agent_note,omitempty"`
+	HumanDecision   string                `json:"human_decision"`
+	FixedInRevision int                   `json:"fixed_in_revision,omitzero"`
+	FoundByNodes    []string              `json:"found_by_nodes,omitempty"`
+	AnchorVerified  *bool                 `json:"anchor_verified,omitempty"`
+	CreatedAt       time.Time             `json:"created_at"`
+	UpdatedAt       time.Time             `json:"updated_at"`
 }
 
 // ReviewAuditDetail combines one audit with its reviewer runs and findings.
@@ -936,7 +901,6 @@ type FinalizeReviewAuditInput struct {
 	ReviewID        string
 	AuditID         string
 	FailedReviewers []FailedReviewerRun
-	RebuttalFailure string
 }
 
 // FinalizeReviewAuditPass transitions an audit after Pass 1 fan-out completes across all reviewers.
@@ -947,7 +911,7 @@ func (s *Store) FinalizeReviewAuditPass(ctx context.Context, reviewID, auditID s
 	})
 }
 
-// FinalizeReviewAuditPassWithFailures reconciles timed-out reviewer runs or failed rebuttals and transitions audit status.
+// FinalizeReviewAuditPassWithFailures reconciles timed-out reviewer runs and transitions audit status.
 func (s *Store) FinalizeReviewAuditPassWithFailures(ctx context.Context, in *FinalizeReviewAuditInput) (ReviewAuditDetail, error) {
 	if in == nil {
 		return ReviewAuditDetail{}, fmt.Errorf("%w: finalize input is required", ErrInvalidInput)
@@ -977,31 +941,6 @@ func (s *Store) FinalizeReviewAuditPassWithFailures(ctx context.Context, in *Fin
 	if auditStatus == AuditStatusCancelled {
 		detail, err := loadReviewAuditDetailTx(ctx, tx, cleanAudit)
 		if err != nil {
-			return ReviewAuditDetail{}, err
-		}
-		return detail, nil
-	}
-
-	if auditStatus == AuditStatusRebuttalRunning && strings.TrimSpace(in.RebuttalFailure) != "" {
-		if _, err := tx.Exec(ctx, `
-			UPDATE review_findings
-			SET triage_status = $2, updated_at = NOW()
-			WHERE audit_id = $1 AND triage_status = $3`,
-			cleanAudit, FindingTriagePending, FindingTriageDisputed); err != nil {
-			return ReviewAuditDetail{}, err
-		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE review_audits
-			SET status = $2, error_message = $3, updated_at = NOW()
-			WHERE id = $1`,
-			cleanAudit, AuditStatusAwaitingTriage, sanitizeAuditError("rebuttal failed: "+in.RebuttalFailure)); err != nil {
-			return ReviewAuditDetail{}, err
-		}
-		detail, err := loadReviewAuditDetailTx(ctx, tx, cleanAudit)
-		if err != nil {
-			return ReviewAuditDetail{}, err
-		}
-		if err := tx.Commit(ctx); err != nil {
 			return ReviewAuditDetail{}, err
 		}
 		return detail, nil
@@ -1376,7 +1315,7 @@ func (s *Store) CompleteActiveReviewAudits(ctx context.Context, reviewID string)
 	return completed, nil
 }
 
-// GetReviewAudit fetches a single audit with its runs, findings, and message threads.
+// GetReviewAudit fetches a single audit with its runs and findings.
 func (s *Store) GetReviewAudit(ctx context.Context, reviewID, auditID string) (ReviewAuditDetail, error) {
 	cleanReview := strings.TrimSpace(reviewID)
 	cleanAudit := strings.TrimSpace(auditID)
@@ -1410,17 +1349,16 @@ func (s *Store) GetLatestAuditedRevisionBefore(ctx context.Context, reviewID str
 		WHERE a.review_id = $1
 		  AND a.revision < $2
 		  AND (
-		      a.status IN ($3, $4, $5, $6, $7)
+		      a.status IN ($3, $4, $5, $6)
 		      OR EXISTS (
 		          SELECT 1 FROM review_audit_runs r
 		          WHERE r.audit_id = a.id
-		            AND r.status = $8
+		            AND r.status = $7
 		            AND r.node_kind IN ('reviewer', 'specialist')
 		      )
 		  )`,
 		cleanReview, beforeRevision,
 		AuditStatusAwaitingTriage,
-		AuditStatusRebuttalRunning,
 		AuditStatusAwaitingHuman,
 		AuditStatusFixesApproved,
 		AuditStatusCompleted,
@@ -1696,44 +1634,14 @@ func listReviewFindingsTx(ctx context.Context, q rowsQuerier, auditID string) ([
 	defer rows.Close()
 
 	out := []ReviewFinding{}
-	ids := make([]int64, 0)
-	byID := map[int64]int{}
 	for rows.Next() {
 		f, err := scanReviewFinding(rows)
 		if err != nil {
 			return nil, err
 		}
-		byID[f.ID] = len(out)
-		ids = append(ids, f.ID)
 		out = append(out, f)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(ids) == 0 {
-		return out, nil
-	}
-
-	msgRows, err := q.Query(ctx, `
-		SELECT `+reviewMsgColumns+`
-		FROM review_finding_messages
-		WHERE finding_id = ANY($1)
-		ORDER BY id ASC`, ids)
-	if err != nil {
-		return nil, err
-	}
-	defer msgRows.Close()
-
-	for msgRows.Next() {
-		m, err := scanReviewFindingMessage(msgRows)
-		if err != nil {
-			return nil, err
-		}
-		if idx, ok := byID[m.FindingID]; ok {
-			out[idx].Messages = append(out[idx].Messages, m)
-		}
-	}
-	return out, msgRows.Err()
+	return out, rows.Err()
 }
 
 func loadReviewAuditSummaries(ctx context.Context, q rowsQuerier, reviewIDs []string) (map[string]*ReviewAuditSummary, error) {
@@ -1833,15 +1741,9 @@ func (s *Store) RecordReviewAuditPrompt(ctx context.Context, in *RecordReviewAud
 		return RecordReviewAuditPromptResult{}, fmt.Errorf("%w: review_id, audit_id, node_key, and prompt_md are required", ErrInvalidInput)
 	}
 	switch phase {
-	case ReviewAuditPromptPhasePass1, ReviewAuditPromptPhaseFollowup, ReviewAuditPromptPhasePlanner, ReviewAuditPromptPhaseSynthesizer:
+	case ReviewAuditPromptPhasePass1, ReviewAuditPromptPhasePlanner, ReviewAuditPromptPhaseSynthesizer:
 	default:
 		return RecordReviewAuditPromptResult{}, fmt.Errorf("%w: invalid prompt phase %q", ErrInvalidInput, in.Phase)
-	}
-	if in.FindingID != nil && *in.FindingID <= 0 {
-		return RecordReviewAuditPromptResult{}, fmt.Errorf("%w: finding_id must be positive", ErrInvalidInput)
-	}
-	if in.MessageID != nil && *in.MessageID <= 0 {
-		return RecordReviewAuditPromptResult{}, fmt.Errorf("%w: message_id must be positive", ErrInvalidInput)
 	}
 	injectedJSON := []byte("[]")
 	var err error
@@ -1867,51 +1769,15 @@ func (s *Store) RecordReviewAuditPrompt(ctx context.Context, in *RecordReviewAud
 	if !exists {
 		return RecordReviewAuditPromptResult{}, ErrNotFound
 	}
-	if in.FindingID != nil {
-		var findingOK bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1 FROM review_findings
-				WHERE id = $1 AND audit_id = $2 AND review_id = $3
-			)`, *in.FindingID, auditID, reviewID).Scan(&findingOK); err != nil {
-			return RecordReviewAuditPromptResult{}, err
-		}
-		if !findingOK {
-			return RecordReviewAuditPromptResult{}, fmt.Errorf("%w: finding %d does not belong to audit %s", ErrInvalidInput, *in.FindingID, auditID)
-		}
-	}
-	if in.MessageID != nil {
-		var messageOK bool
-		if in.FindingID != nil {
-			err = tx.QueryRow(ctx, `
-				SELECT EXISTS (
-					SELECT 1 FROM review_finding_messages
-					WHERE id = $1 AND finding_id = $2
-				)`, *in.MessageID, *in.FindingID).Scan(&messageOK)
-		} else {
-			err = tx.QueryRow(ctx, `
-				SELECT EXISTS (
-					SELECT 1 FROM review_finding_messages m
-					JOIN review_findings f ON f.id = m.finding_id
-					WHERE m.id = $1 AND f.audit_id = $2 AND f.review_id = $3
-				)`, *in.MessageID, auditID, reviewID).Scan(&messageOK)
-		}
-		if err != nil {
-			return RecordReviewAuditPromptResult{}, err
-		}
-		if !messageOK {
-			return RecordReviewAuditPromptResult{}, fmt.Errorf("%w: message %d does not belong to the specified finding or audit", ErrInvalidInput, *in.MessageID)
-		}
-	}
 
 	var res RecordReviewAuditPromptResult
 	if err := tx.QueryRow(ctx, `
-		INSERT INTO review_audit_prompt_history (audit_id, node_key, attempt, phase, finding_id, message_id, prompt_md, injected_context_json)
-		SELECT $1, $2, COALESCE(MAX(attempt), 0) + 1, $3, $4, $5, $6, $7::jsonb
+		INSERT INTO review_audit_prompt_history (audit_id, node_key, attempt, phase, prompt_md, injected_context_json)
+		SELECT $1, $2, COALESCE(MAX(attempt), 0) + 1, $3, $4, $5::jsonb
 		FROM review_audit_prompt_history
 		WHERE audit_id = $1 AND node_key = $2 AND phase = $3
 		RETURNING id, attempt`,
-		auditID, nodeKey, phase, in.FindingID, in.MessageID, promptMD, injectedJSON,
+		auditID, nodeKey, phase, promptMD, injectedJSON,
 	).Scan(&res.ID, &res.Attempt); err != nil {
 		return RecordReviewAuditPromptResult{}, err
 	}
@@ -1948,7 +1814,7 @@ func (s *Store) ListReviewAuditPromptHistory(ctx context.Context, reviewID, audi
 		return nil, ErrNotFound
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, audit_id, node_key, attempt, phase, finding_id, message_id, prompt_md, injected_context_json, created_at
+		SELECT id, audit_id, node_key, attempt, phase, prompt_md, injected_context_json, created_at
 		FROM review_audit_prompt_history
 		WHERE audit_id = $1
 		ORDER BY id ASC`, cleanAudit)
@@ -1963,7 +1829,7 @@ func (s *Store) ListReviewAuditPromptHistory(ctx context.Context, reviewID, audi
 		var rawInjected []byte
 		if err := rows.Scan(
 			&e.ID, &e.AuditID, &e.NodeKey, &e.Attempt, &e.Phase,
-			&e.FindingID, &e.MessageID, &e.PromptMD, &rawInjected, &e.CreatedAt,
+			&e.PromptMD, &rawInjected, &e.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -2041,7 +1907,7 @@ func scanReviewFinding(row pgx.Row) (ReviewFinding, error) {
 		&f.Severity, &f.Likelihood, &f.Category,
 		&f.FilePath, &f.Side, &f.StartLine, &f.EndLine, &f.CodeSnippet,
 		&f.Title, &f.BodyMD, &f.TriggerMD, &f.SuggestedFixMD, &refsRaw,
-		&f.TriageStatus, &f.MainAgentNote, &f.MainAgentRebuttals,
+		&f.TriageStatus, &f.MainAgentNote,
 		&f.HumanDecision, &f.FixedInRevision, &f.FoundByNodes, &f.AnchorVerified, &f.CreatedAt, &f.UpdatedAt,
 	)
 	if err != nil {
@@ -2052,23 +1918,5 @@ func scanReviewFinding(row pgx.Row) (ReviewFinding, error) {
 		return ReviewFinding{}, err
 	}
 	f.References = refs
-	f.Messages = []ReviewFindingMessage{}
 	return f, nil
-}
-
-func scanReviewFindingMessage(row pgx.Row) (ReviewFindingMessage, error) {
-	var m ReviewFindingMessage
-	var refsRaw []byte
-	err := row.Scan(
-		&m.ID, &m.FindingID, &m.ReplyToMessageID, &m.Author, &m.Reviewer, &m.Stance, &m.BodyMD, &refsRaw, &m.CreatedAt,
-	)
-	if err != nil {
-		return ReviewFindingMessage{}, err
-	}
-	refs, err := decodeReviewCodeReferences(refsRaw)
-	if err != nil {
-		return ReviewFindingMessage{}, err
-	}
-	m.References = refs
-	return m, nil
 }

@@ -64,7 +64,7 @@ Client Configuration:
 		Example: `  # Print the complete CLI reference for an agent session
   krakozhia help --all
 
-  # Publish a pre-push code review and watch for human comments
+  # Publish a pre-push code review and watch for audit milestones
   krakozhia review push
   krakozhia review watch --timeout 0 <review-id>
 

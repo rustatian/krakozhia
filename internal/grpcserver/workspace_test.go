@@ -344,9 +344,8 @@ func TestWorkspaceStream(t *testing.T) {
 	})
 
 	if _, err := st.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
-		ReviewID:     createdRev.GetReviewId(),
-		SummaryMD:    "Promotes revision 1 to ready.",
-		ReadingOrder: []string{"main.go"},
+		ReviewID:  createdRev.GetReviewId(),
+		SummaryMD: "Promotes revision 1 to ready.",
 	}); err != nil {
 		cancelAgent()
 		t.Fatalf("SaveReviewNotes: %v", err)

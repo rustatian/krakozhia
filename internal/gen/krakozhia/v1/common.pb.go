@@ -236,107 +236,6 @@ func (FileChangeType) EnumDescriptor() ([]byte, []int) {
 	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{3}
 }
 
-type CommentAuthor int32
-
-const (
-	CommentAuthor_COMMENT_AUTHOR_UNSPECIFIED CommentAuthor = 0
-	CommentAuthor_COMMENT_AUTHOR_HUMAN       CommentAuthor = 1
-	CommentAuthor_COMMENT_AUTHOR_AGENT       CommentAuthor = 2
-)
-
-// Enum value maps for CommentAuthor.
-var (
-	CommentAuthor_name = map[int32]string{
-		0: "COMMENT_AUTHOR_UNSPECIFIED",
-		1: "COMMENT_AUTHOR_HUMAN",
-		2: "COMMENT_AUTHOR_AGENT",
-	}
-	CommentAuthor_value = map[string]int32{
-		"COMMENT_AUTHOR_UNSPECIFIED": 0,
-		"COMMENT_AUTHOR_HUMAN":       1,
-		"COMMENT_AUTHOR_AGENT":       2,
-	}
-)
-
-func (x CommentAuthor) Enum() *CommentAuthor {
-	p := new(CommentAuthor)
-	*p = x
-	return p
-}
-
-func (x CommentAuthor) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (CommentAuthor) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[4].Descriptor()
-}
-
-func (CommentAuthor) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[4]
-}
-
-func (x CommentAuthor) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use CommentAuthor.Descriptor instead.
-func (CommentAuthor) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{4}
-}
-
-type CommentStatus int32
-
-const (
-	CommentStatus_COMMENT_STATUS_UNSPECIFIED CommentStatus = 0
-	CommentStatus_COMMENT_STATUS_OPEN        CommentStatus = 1
-	CommentStatus_COMMENT_STATUS_ADDRESSED   CommentStatus = 2
-	CommentStatus_COMMENT_STATUS_RESOLVED    CommentStatus = 3
-)
-
-// Enum value maps for CommentStatus.
-var (
-	CommentStatus_name = map[int32]string{
-		0: "COMMENT_STATUS_UNSPECIFIED",
-		1: "COMMENT_STATUS_OPEN",
-		2: "COMMENT_STATUS_ADDRESSED",
-		3: "COMMENT_STATUS_RESOLVED",
-	}
-	CommentStatus_value = map[string]int32{
-		"COMMENT_STATUS_UNSPECIFIED": 0,
-		"COMMENT_STATUS_OPEN":        1,
-		"COMMENT_STATUS_ADDRESSED":   2,
-		"COMMENT_STATUS_RESOLVED":    3,
-	}
-)
-
-func (x CommentStatus) Enum() *CommentStatus {
-	p := new(CommentStatus)
-	*p = x
-	return p
-}
-
-func (x CommentStatus) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (CommentStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[5].Descriptor()
-}
-
-func (CommentStatus) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[5]
-}
-
-func (x CommentStatus) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use CommentStatus.Descriptor instead.
-func (CommentStatus) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{5}
-}
-
 type CommentSide int32
 
 const (
@@ -344,7 +243,6 @@ const (
 	CommentSide_COMMENT_SIDE_AFTER       CommentSide = 1
 	CommentSide_COMMENT_SIDE_BEFORE      CommentSide = 2
 	CommentSide_COMMENT_SIDE_GENERAL     CommentSide = 3
-	CommentSide_COMMENT_SIDE_FILE        CommentSide = 4
 )
 
 // Enum value maps for CommentSide.
@@ -354,14 +252,12 @@ var (
 		1: "COMMENT_SIDE_AFTER",
 		2: "COMMENT_SIDE_BEFORE",
 		3: "COMMENT_SIDE_GENERAL",
-		4: "COMMENT_SIDE_FILE",
 	}
 	CommentSide_value = map[string]int32{
 		"COMMENT_SIDE_UNSPECIFIED": 0,
 		"COMMENT_SIDE_AFTER":       1,
 		"COMMENT_SIDE_BEFORE":      2,
 		"COMMENT_SIDE_GENERAL":     3,
-		"COMMENT_SIDE_FILE":        4,
 	}
 )
 
@@ -376,11 +272,11 @@ func (x CommentSide) String() string {
 }
 
 func (CommentSide) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[6].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[4].Descriptor()
 }
 
 func (CommentSide) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[6]
+	return &file_krakozhia_v1_common_proto_enumTypes[4]
 }
 
 func (x CommentSide) Number() protoreflect.EnumNumber {
@@ -389,7 +285,7 @@ func (x CommentSide) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use CommentSide.Descriptor instead.
 func (CommentSide) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{6}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{4}
 }
 
 type AuditMode int32
@@ -425,11 +321,11 @@ func (x AuditMode) String() string {
 }
 
 func (AuditMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[7].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[5].Descriptor()
 }
 
 func (AuditMode) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[7]
+	return &file_krakozhia_v1_common_proto_enumTypes[5]
 }
 
 func (x AuditMode) Number() protoreflect.EnumNumber {
@@ -438,22 +334,21 @@ func (x AuditMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AuditMode.Descriptor instead.
 func (AuditMode) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{7}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{5}
 }
 
 type AuditStatus int32
 
 const (
-	AuditStatus_AUDIT_STATUS_UNSPECIFIED      AuditStatus = 0
-	AuditStatus_AUDIT_STATUS_QUEUED           AuditStatus = 1
-	AuditStatus_AUDIT_STATUS_REVIEWING        AuditStatus = 2
-	AuditStatus_AUDIT_STATUS_AWAITING_TRIAGE  AuditStatus = 3
-	AuditStatus_AUDIT_STATUS_REBUTTAL_RUNNING AuditStatus = 4
-	AuditStatus_AUDIT_STATUS_AWAITING_HUMAN   AuditStatus = 5
-	AuditStatus_AUDIT_STATUS_FIXES_APPROVED   AuditStatus = 6
-	AuditStatus_AUDIT_STATUS_COMPLETED        AuditStatus = 7
-	AuditStatus_AUDIT_STATUS_FAILED           AuditStatus = 8
-	AuditStatus_AUDIT_STATUS_CANCELLED        AuditStatus = 9
+	AuditStatus_AUDIT_STATUS_UNSPECIFIED     AuditStatus = 0
+	AuditStatus_AUDIT_STATUS_QUEUED          AuditStatus = 1
+	AuditStatus_AUDIT_STATUS_REVIEWING       AuditStatus = 2
+	AuditStatus_AUDIT_STATUS_AWAITING_TRIAGE AuditStatus = 3
+	AuditStatus_AUDIT_STATUS_AWAITING_HUMAN  AuditStatus = 5
+	AuditStatus_AUDIT_STATUS_FIXES_APPROVED  AuditStatus = 6
+	AuditStatus_AUDIT_STATUS_COMPLETED       AuditStatus = 7
+	AuditStatus_AUDIT_STATUS_FAILED          AuditStatus = 8
+	AuditStatus_AUDIT_STATUS_CANCELLED       AuditStatus = 9
 )
 
 // Enum value maps for AuditStatus.
@@ -463,7 +358,6 @@ var (
 		1: "AUDIT_STATUS_QUEUED",
 		2: "AUDIT_STATUS_REVIEWING",
 		3: "AUDIT_STATUS_AWAITING_TRIAGE",
-		4: "AUDIT_STATUS_REBUTTAL_RUNNING",
 		5: "AUDIT_STATUS_AWAITING_HUMAN",
 		6: "AUDIT_STATUS_FIXES_APPROVED",
 		7: "AUDIT_STATUS_COMPLETED",
@@ -471,16 +365,15 @@ var (
 		9: "AUDIT_STATUS_CANCELLED",
 	}
 	AuditStatus_value = map[string]int32{
-		"AUDIT_STATUS_UNSPECIFIED":      0,
-		"AUDIT_STATUS_QUEUED":           1,
-		"AUDIT_STATUS_REVIEWING":        2,
-		"AUDIT_STATUS_AWAITING_TRIAGE":  3,
-		"AUDIT_STATUS_REBUTTAL_RUNNING": 4,
-		"AUDIT_STATUS_AWAITING_HUMAN":   5,
-		"AUDIT_STATUS_FIXES_APPROVED":   6,
-		"AUDIT_STATUS_COMPLETED":        7,
-		"AUDIT_STATUS_FAILED":           8,
-		"AUDIT_STATUS_CANCELLED":        9,
+		"AUDIT_STATUS_UNSPECIFIED":     0,
+		"AUDIT_STATUS_QUEUED":          1,
+		"AUDIT_STATUS_REVIEWING":       2,
+		"AUDIT_STATUS_AWAITING_TRIAGE": 3,
+		"AUDIT_STATUS_AWAITING_HUMAN":  5,
+		"AUDIT_STATUS_FIXES_APPROVED":  6,
+		"AUDIT_STATUS_COMPLETED":       7,
+		"AUDIT_STATUS_FAILED":          8,
+		"AUDIT_STATUS_CANCELLED":       9,
 	}
 )
 
@@ -495,11 +388,11 @@ func (x AuditStatus) String() string {
 }
 
 func (AuditStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[8].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[6].Descriptor()
 }
 
 func (AuditStatus) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[8]
+	return &file_krakozhia_v1_common_proto_enumTypes[6]
 }
 
 func (x AuditStatus) Number() protoreflect.EnumNumber {
@@ -508,7 +401,7 @@ func (x AuditStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AuditStatus.Descriptor instead.
 func (AuditStatus) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{8}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{6}
 }
 
 type AuditRunStatus int32
@@ -556,11 +449,11 @@ func (x AuditRunStatus) String() string {
 }
 
 func (AuditRunStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[9].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[7].Descriptor()
 }
 
 func (AuditRunStatus) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[9]
+	return &file_krakozhia_v1_common_proto_enumTypes[7]
 }
 
 func (x AuditRunStatus) Number() protoreflect.EnumNumber {
@@ -569,7 +462,7 @@ func (x AuditRunStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AuditRunStatus.Descriptor instead.
 func (AuditRunStatus) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{9}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{7}
 }
 
 type FindingSeverity int32
@@ -611,11 +504,11 @@ func (x FindingSeverity) String() string {
 }
 
 func (FindingSeverity) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[10].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[8].Descriptor()
 }
 
 func (FindingSeverity) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[10]
+	return &file_krakozhia_v1_common_proto_enumTypes[8]
 }
 
 func (x FindingSeverity) Number() protoreflect.EnumNumber {
@@ -624,7 +517,7 @@ func (x FindingSeverity) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use FindingSeverity.Descriptor instead.
 func (FindingSeverity) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{10}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{8}
 }
 
 type FindingLikelihood int32
@@ -663,11 +556,11 @@ func (x FindingLikelihood) String() string {
 }
 
 func (FindingLikelihood) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[11].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[9].Descriptor()
 }
 
 func (FindingLikelihood) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[11]
+	return &file_krakozhia_v1_common_proto_enumTypes[9]
 }
 
 func (x FindingLikelihood) Number() protoreflect.EnumNumber {
@@ -676,7 +569,7 @@ func (x FindingLikelihood) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use FindingLikelihood.Descriptor instead.
 func (FindingLikelihood) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{11}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{9}
 }
 
 type FindingCategory int32
@@ -739,11 +632,11 @@ func (x FindingCategory) String() string {
 }
 
 func (FindingCategory) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[12].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[10].Descriptor()
 }
 
 func (FindingCategory) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[12]
+	return &file_krakozhia_v1_common_proto_enumTypes[10]
 }
 
 func (x FindingCategory) Number() protoreflect.EnumNumber {
@@ -752,7 +645,7 @@ func (x FindingCategory) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use FindingCategory.Descriptor instead.
 func (FindingCategory) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{12}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{10}
 }
 
 type FindingTriageStatus int32
@@ -761,7 +654,6 @@ const (
 	FindingTriageStatus_FINDING_TRIAGE_STATUS_UNSPECIFIED FindingTriageStatus = 0
 	FindingTriageStatus_FINDING_TRIAGE_STATUS_PENDING     FindingTriageStatus = 1
 	FindingTriageStatus_FINDING_TRIAGE_STATUS_CONFIRMED   FindingTriageStatus = 2
-	FindingTriageStatus_FINDING_TRIAGE_STATUS_DISPUTED    FindingTriageStatus = 3
 	FindingTriageStatus_FINDING_TRIAGE_STATUS_DISMISSED   FindingTriageStatus = 4
 )
 
@@ -771,14 +663,12 @@ var (
 		0: "FINDING_TRIAGE_STATUS_UNSPECIFIED",
 		1: "FINDING_TRIAGE_STATUS_PENDING",
 		2: "FINDING_TRIAGE_STATUS_CONFIRMED",
-		3: "FINDING_TRIAGE_STATUS_DISPUTED",
 		4: "FINDING_TRIAGE_STATUS_DISMISSED",
 	}
 	FindingTriageStatus_value = map[string]int32{
 		"FINDING_TRIAGE_STATUS_UNSPECIFIED": 0,
 		"FINDING_TRIAGE_STATUS_PENDING":     1,
 		"FINDING_TRIAGE_STATUS_CONFIRMED":   2,
-		"FINDING_TRIAGE_STATUS_DISPUTED":    3,
 		"FINDING_TRIAGE_STATUS_DISMISSED":   4,
 	}
 )
@@ -794,11 +684,11 @@ func (x FindingTriageStatus) String() string {
 }
 
 func (FindingTriageStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[13].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[11].Descriptor()
 }
 
 func (FindingTriageStatus) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[13]
+	return &file_krakozhia_v1_common_proto_enumTypes[11]
 }
 
 func (x FindingTriageStatus) Number() protoreflect.EnumNumber {
@@ -807,7 +697,7 @@ func (x FindingTriageStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use FindingTriageStatus.Descriptor instead.
 func (FindingTriageStatus) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{13}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{11}
 }
 
 type FindingFixDecision int32
@@ -846,11 +736,11 @@ func (x FindingFixDecision) String() string {
 }
 
 func (FindingFixDecision) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[14].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[12].Descriptor()
 }
 
 func (FindingFixDecision) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[14]
+	return &file_krakozhia_v1_common_proto_enumTypes[12]
 }
 
 func (x FindingFixDecision) Number() protoreflect.EnumNumber {
@@ -859,120 +749,7 @@ func (x FindingFixDecision) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use FindingFixDecision.Descriptor instead.
 func (FindingFixDecision) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{14}
-}
-
-type FindingMessageAuthor int32
-
-const (
-	FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_UNSPECIFIED FindingMessageAuthor = 0
-	FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT  FindingMessageAuthor = 1
-	FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_HUMAN       FindingMessageAuthor = 2
-	FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_REVIEWER    FindingMessageAuthor = 3
-)
-
-// Enum value maps for FindingMessageAuthor.
-var (
-	FindingMessageAuthor_name = map[int32]string{
-		0: "FINDING_MESSAGE_AUTHOR_UNSPECIFIED",
-		1: "FINDING_MESSAGE_AUTHOR_MAIN_AGENT",
-		2: "FINDING_MESSAGE_AUTHOR_HUMAN",
-		3: "FINDING_MESSAGE_AUTHOR_REVIEWER",
-	}
-	FindingMessageAuthor_value = map[string]int32{
-		"FINDING_MESSAGE_AUTHOR_UNSPECIFIED": 0,
-		"FINDING_MESSAGE_AUTHOR_MAIN_AGENT":  1,
-		"FINDING_MESSAGE_AUTHOR_HUMAN":       2,
-		"FINDING_MESSAGE_AUTHOR_REVIEWER":    3,
-	}
-)
-
-func (x FindingMessageAuthor) Enum() *FindingMessageAuthor {
-	p := new(FindingMessageAuthor)
-	*p = x
-	return p
-}
-
-func (x FindingMessageAuthor) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (FindingMessageAuthor) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[15].Descriptor()
-}
-
-func (FindingMessageAuthor) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[15]
-}
-
-func (x FindingMessageAuthor) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use FindingMessageAuthor.Descriptor instead.
-func (FindingMessageAuthor) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{15}
-}
-
-type FindingStance int32
-
-const (
-	FindingStance_FINDING_STANCE_UNSPECIFIED FindingStance = 0
-	FindingStance_FINDING_STANCE_CHALLENGE   FindingStance = 1
-	FindingStance_FINDING_STANCE_QUESTION    FindingStance = 2
-	FindingStance_FINDING_STANCE_MAINTAINED  FindingStance = 3
-	FindingStance_FINDING_STANCE_REVISED     FindingStance = 4
-	FindingStance_FINDING_STANCE_WITHDRAWN   FindingStance = 5
-	FindingStance_FINDING_STANCE_FAILED      FindingStance = 6
-)
-
-// Enum value maps for FindingStance.
-var (
-	FindingStance_name = map[int32]string{
-		0: "FINDING_STANCE_UNSPECIFIED",
-		1: "FINDING_STANCE_CHALLENGE",
-		2: "FINDING_STANCE_QUESTION",
-		3: "FINDING_STANCE_MAINTAINED",
-		4: "FINDING_STANCE_REVISED",
-		5: "FINDING_STANCE_WITHDRAWN",
-		6: "FINDING_STANCE_FAILED",
-	}
-	FindingStance_value = map[string]int32{
-		"FINDING_STANCE_UNSPECIFIED": 0,
-		"FINDING_STANCE_CHALLENGE":   1,
-		"FINDING_STANCE_QUESTION":    2,
-		"FINDING_STANCE_MAINTAINED":  3,
-		"FINDING_STANCE_REVISED":     4,
-		"FINDING_STANCE_WITHDRAWN":   5,
-		"FINDING_STANCE_FAILED":      6,
-	}
-)
-
-func (x FindingStance) Enum() *FindingStance {
-	p := new(FindingStance)
-	*p = x
-	return p
-}
-
-func (x FindingStance) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (FindingStance) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[16].Descriptor()
-}
-
-func (FindingStance) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[16]
-}
-
-func (x FindingStance) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use FindingStance.Descriptor instead.
-func (FindingStance) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{16}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{12}
 }
 
 type AgentPresenceStatus int32
@@ -1011,11 +788,11 @@ func (x AgentPresenceStatus) String() string {
 }
 
 func (AgentPresenceStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[17].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[13].Descriptor()
 }
 
 func (AgentPresenceStatus) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[17]
+	return &file_krakozhia_v1_common_proto_enumTypes[13]
 }
 
 func (x AgentPresenceStatus) Number() protoreflect.EnumNumber {
@@ -1024,7 +801,7 @@ func (x AgentPresenceStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AgentPresenceStatus.Descriptor instead.
 func (AgentPresenceStatus) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{17}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{13}
 }
 
 type StreamRole int32
@@ -1063,11 +840,11 @@ func (x StreamRole) String() string {
 }
 
 func (StreamRole) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[18].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[14].Descriptor()
 }
 
 func (StreamRole) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[18]
+	return &file_krakozhia_v1_common_proto_enumTypes[14]
 }
 
 func (x StreamRole) Number() protoreflect.EnumNumber {
@@ -1076,7 +853,7 @@ func (x StreamRole) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use StreamRole.Descriptor instead.
 func (StreamRole) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{18}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{14}
 }
 
 type FilesMode int32
@@ -1112,11 +889,11 @@ func (x FilesMode) String() string {
 }
 
 func (FilesMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_krakozhia_v1_common_proto_enumTypes[19].Descriptor()
+	return file_krakozhia_v1_common_proto_enumTypes[15].Descriptor()
 }
 
 func (FilesMode) Type() protoreflect.EnumType {
-	return &file_krakozhia_v1_common_proto_enumTypes[19]
+	return &file_krakozhia_v1_common_proto_enumTypes[15]
 }
 
 func (x FilesMode) Number() protoreflect.EnumNumber {
@@ -1125,7 +902,7 @@ func (x FilesMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use FilesMode.Descriptor instead.
 func (FilesMode) EnumDescriptor() ([]byte, []int) {
-	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{19}
+	return file_krakozhia_v1_common_proto_rawDescGZIP(), []int{15}
 }
 
 type CodeReference struct {
@@ -1903,7 +1680,6 @@ type ReviewSummary struct {
 	FileCount            int32                  `protobuf:"varint,3,opt,name=file_count,json=fileCount,proto3" json:"file_count,omitempty"`
 	AddedLines           int32                  `protobuf:"varint,4,opt,name=added_lines,json=addedLines,proto3" json:"added_lines,omitempty"`
 	DeletedLines         int32                  `protobuf:"varint,5,opt,name=deleted_lines,json=deletedLines,proto3" json:"deleted_lines,omitempty"`
-	OpenCommentCount     int32                  `protobuf:"varint,6,opt,name=open_comment_count,json=openCommentCount,proto3" json:"open_comment_count,omitempty"`
 	LatestRevisionStatus RevisionStatus         `protobuf:"varint,7,opt,name=latest_revision_status,json=latestRevisionStatus,proto3,enum=krakozhia.v1.RevisionStatus" json:"latest_revision_status,omitempty"`
 	AuditSummary         *ReviewAuditSummary    `protobuf:"bytes,8,opt,name=audit_summary,json=auditSummary,proto3" json:"audit_summary,omitempty"`
 	unknownFields        protoimpl.UnknownFields
@@ -1971,13 +1747,6 @@ func (x *ReviewSummary) GetAddedLines() int32 {
 func (x *ReviewSummary) GetDeletedLines() int32 {
 	if x != nil {
 		return x.DeletedLines
-	}
-	return 0
-}
-
-func (x *ReviewSummary) GetOpenCommentCount() int32 {
-	if x != nil {
-		return x.OpenCommentCount
 	}
 	return 0
 }
@@ -2072,7 +1841,7 @@ const file_krakozhia_v1_common_proto_rawDesc = "" +
 	"created_at\x18\v \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
 	"updated_at\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x12\"\n" +
-	"\rdesign_doc_md\x18\r \x01(\tR\vdesignDocMdJ\x04\b\b\x10\t\"\xfd\x02\n" +
+	"\rdesign_doc_md\x18\r \x01(\tR\vdesignDocMdJ\x04\b\b\x10\t\"\xd5\x02\n" +
 	"\rReviewSummary\x12\x10\n" +
 	"\x03url\x18\x01 \x01(\tR\x03url\x12,\n" +
 	"\x06review\x18\x02 \x01(\v2\x14.krakozhia.v1.ReviewR\x06review\x12\x1d\n" +
@@ -2080,10 +1849,9 @@ const file_krakozhia_v1_common_proto_rawDesc = "" +
 	"file_count\x18\x03 \x01(\x05R\tfileCount\x12\x1f\n" +
 	"\vadded_lines\x18\x04 \x01(\x05R\n" +
 	"addedLines\x12#\n" +
-	"\rdeleted_lines\x18\x05 \x01(\x05R\fdeletedLines\x12,\n" +
-	"\x12open_comment_count\x18\x06 \x01(\x05R\x10openCommentCount\x12R\n" +
+	"\rdeleted_lines\x18\x05 \x01(\x05R\fdeletedLines\x12R\n" +
 	"\x16latest_revision_status\x18\a \x01(\x0e2\x1c.krakozhia.v1.RevisionStatusR\x14latestRevisionStatus\x12E\n" +
-	"\raudit_summary\x18\b \x01(\v2 .krakozhia.v1.ReviewAuditSummaryR\fauditSummary*\xbb\x01\n" +
+	"\raudit_summary\x18\b \x01(\v2 .krakozhia.v1.ReviewAuditSummaryR\fauditSummaryJ\x04\b\x06\x10\a*\xbb\x01\n" +
 	"\fReviewStatus\x12\x1d\n" +
 	"\x19REVIEW_STATUS_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13REVIEW_STATUS_DRAFT\x10\x01\x12\x16\n" +
@@ -2105,37 +1873,26 @@ const file_krakozhia_v1_common_proto_rawDesc = "" +
 	"\x19FILE_CHANGE_TYPE_MODIFIED\x10\x02\x12\x1c\n" +
 	"\x18FILE_CHANGE_TYPE_DELETED\x10\x03\x12\x1c\n" +
 	"\x18FILE_CHANGE_TYPE_RENAMED\x10\x04\x12\x1c\n" +
-	"\x18FILE_CHANGE_TYPE_CONTEXT\x10\x05*c\n" +
-	"\rCommentAuthor\x12\x1e\n" +
-	"\x1aCOMMENT_AUTHOR_UNSPECIFIED\x10\x00\x12\x18\n" +
-	"\x14COMMENT_AUTHOR_HUMAN\x10\x01\x12\x18\n" +
-	"\x14COMMENT_AUTHOR_AGENT\x10\x02*\x83\x01\n" +
-	"\rCommentStatus\x12\x1e\n" +
-	"\x1aCOMMENT_STATUS_UNSPECIFIED\x10\x00\x12\x17\n" +
-	"\x13COMMENT_STATUS_OPEN\x10\x01\x12\x1c\n" +
-	"\x18COMMENT_STATUS_ADDRESSED\x10\x02\x12\x1b\n" +
-	"\x17COMMENT_STATUS_RESOLVED\x10\x03*\x8d\x01\n" +
+	"\x18FILE_CHANGE_TYPE_CONTEXT\x10\x05*|\n" +
 	"\vCommentSide\x12\x1c\n" +
 	"\x18COMMENT_SIDE_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12COMMENT_SIDE_AFTER\x10\x01\x12\x17\n" +
 	"\x13COMMENT_SIDE_BEFORE\x10\x02\x12\x18\n" +
-	"\x14COMMENT_SIDE_GENERAL\x10\x03\x12\x15\n" +
-	"\x11COMMENT_SIDE_FILE\x10\x04*R\n" +
+	"\x14COMMENT_SIDE_GENERAL\x10\x03\"\x04\b\x04\x10\x04*R\n" +
 	"\tAuditMode\x12\x1a\n" +
 	"\x16AUDIT_MODE_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fAUDIT_MODE_FULL\x10\x01\x12\x14\n" +
-	"\x10AUDIT_MODE_DELTA\x10\x02*\xb8\x02\n" +
+	"\x10AUDIT_MODE_DELTA\x10\x02*\x9b\x02\n" +
 	"\vAuditStatus\x12\x1c\n" +
 	"\x18AUDIT_STATUS_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13AUDIT_STATUS_QUEUED\x10\x01\x12\x1a\n" +
 	"\x16AUDIT_STATUS_REVIEWING\x10\x02\x12 \n" +
-	"\x1cAUDIT_STATUS_AWAITING_TRIAGE\x10\x03\x12!\n" +
-	"\x1dAUDIT_STATUS_REBUTTAL_RUNNING\x10\x04\x12\x1f\n" +
+	"\x1cAUDIT_STATUS_AWAITING_TRIAGE\x10\x03\x12\x1f\n" +
 	"\x1bAUDIT_STATUS_AWAITING_HUMAN\x10\x05\x12\x1f\n" +
 	"\x1bAUDIT_STATUS_FIXES_APPROVED\x10\x06\x12\x1a\n" +
 	"\x16AUDIT_STATUS_COMPLETED\x10\a\x12\x17\n" +
 	"\x13AUDIT_STATUS_FAILED\x10\b\x12\x1a\n" +
-	"\x16AUDIT_STATUS_CANCELLED\x10\t*\xe8\x01\n" +
+	"\x16AUDIT_STATUS_CANCELLED\x10\t\"\x04\b\x04\x10\x04*\xe8\x01\n" +
 	"\x0eAuditRunStatus\x12 \n" +
 	"\x1cAUDIT_RUN_STATUS_UNSPECIFIED\x10\x00\x12\x1b\n" +
 	"\x17AUDIT_RUN_STATUS_QUEUED\x10\x01\x12\x1c\n" +
@@ -2168,31 +1925,17 @@ const file_krakozhia_v1_common_proto_rawDesc = "" +
 	"\x1fFINDING_CATEGORY_SIMPLIFICATION\x10\t\x12\x1e\n" +
 	"\x1aFINDING_CATEGORY_DEAD_TEST\x10\n" +
 	"\x12\x1a\n" +
-	"\x16FINDING_CATEGORY_OTHER\x10\v*\xcd\x01\n" +
+	"\x16FINDING_CATEGORY_OTHER\x10\v*\xaf\x01\n" +
 	"\x13FindingTriageStatus\x12%\n" +
 	"!FINDING_TRIAGE_STATUS_UNSPECIFIED\x10\x00\x12!\n" +
 	"\x1dFINDING_TRIAGE_STATUS_PENDING\x10\x01\x12#\n" +
-	"\x1fFINDING_TRIAGE_STATUS_CONFIRMED\x10\x02\x12\"\n" +
-	"\x1eFINDING_TRIAGE_STATUS_DISPUTED\x10\x03\x12#\n" +
-	"\x1fFINDING_TRIAGE_STATUS_DISMISSED\x10\x04*\xa2\x01\n" +
+	"\x1fFINDING_TRIAGE_STATUS_CONFIRMED\x10\x02\x12#\n" +
+	"\x1fFINDING_TRIAGE_STATUS_DISMISSED\x10\x04\"\x04\b\x03\x10\x03*\xa2\x01\n" +
 	"\x12FindingFixDecision\x12$\n" +
 	" FINDING_FIX_DECISION_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cFINDING_FIX_DECISION_PENDING\x10\x01\x12!\n" +
 	"\x1dFINDING_FIX_DECISION_APPROVED\x10\x02\x12!\n" +
-	"\x1dFINDING_FIX_DECISION_REJECTED\x10\x03*\xac\x01\n" +
-	"\x14FindingMessageAuthor\x12&\n" +
-	"\"FINDING_MESSAGE_AUTHOR_UNSPECIFIED\x10\x00\x12%\n" +
-	"!FINDING_MESSAGE_AUTHOR_MAIN_AGENT\x10\x01\x12 \n" +
-	"\x1cFINDING_MESSAGE_AUTHOR_HUMAN\x10\x02\x12#\n" +
-	"\x1fFINDING_MESSAGE_AUTHOR_REVIEWER\x10\x03*\xde\x01\n" +
-	"\rFindingStance\x12\x1e\n" +
-	"\x1aFINDING_STANCE_UNSPECIFIED\x10\x00\x12\x1c\n" +
-	"\x18FINDING_STANCE_CHALLENGE\x10\x01\x12\x1b\n" +
-	"\x17FINDING_STANCE_QUESTION\x10\x02\x12\x1d\n" +
-	"\x19FINDING_STANCE_MAINTAINED\x10\x03\x12\x1a\n" +
-	"\x16FINDING_STANCE_REVISED\x10\x04\x12\x1c\n" +
-	"\x18FINDING_STANCE_WITHDRAWN\x10\x05\x12\x19\n" +
-	"\x15FINDING_STANCE_FAILED\x10\x06*\xa8\x01\n" +
+	"\x1dFINDING_FIX_DECISION_REJECTED\x10\x03*\xa8\x01\n" +
 	"\x13AgentPresenceStatus\x12%\n" +
 	"!AGENT_PRESENCE_STATUS_UNSPECIFIED\x10\x00\x12#\n" +
 	"\x1fAGENT_PRESENCE_STATUS_LISTENING\x10\x01\x12\"\n" +
@@ -2221,55 +1964,51 @@ func file_krakozhia_v1_common_proto_rawDescGZIP() []byte {
 	return file_krakozhia_v1_common_proto_rawDescData
 }
 
-var file_krakozhia_v1_common_proto_enumTypes = make([]protoimpl.EnumInfo, 20)
+var file_krakozhia_v1_common_proto_enumTypes = make([]protoimpl.EnumInfo, 16)
 var file_krakozhia_v1_common_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_krakozhia_v1_common_proto_goTypes = []any{
 	(ReviewStatus)(0),             // 0: krakozhia.v1.ReviewStatus
 	(RevisionStatus)(0),           // 1: krakozhia.v1.RevisionStatus
 	(SnapshotOrigin)(0),           // 2: krakozhia.v1.SnapshotOrigin
 	(FileChangeType)(0),           // 3: krakozhia.v1.FileChangeType
-	(CommentAuthor)(0),            // 4: krakozhia.v1.CommentAuthor
-	(CommentStatus)(0),            // 5: krakozhia.v1.CommentStatus
-	(CommentSide)(0),              // 6: krakozhia.v1.CommentSide
-	(AuditMode)(0),                // 7: krakozhia.v1.AuditMode
-	(AuditStatus)(0),              // 8: krakozhia.v1.AuditStatus
-	(AuditRunStatus)(0),           // 9: krakozhia.v1.AuditRunStatus
-	(FindingSeverity)(0),          // 10: krakozhia.v1.FindingSeverity
-	(FindingLikelihood)(0),        // 11: krakozhia.v1.FindingLikelihood
-	(FindingCategory)(0),          // 12: krakozhia.v1.FindingCategory
-	(FindingTriageStatus)(0),      // 13: krakozhia.v1.FindingTriageStatus
-	(FindingFixDecision)(0),       // 14: krakozhia.v1.FindingFixDecision
-	(FindingMessageAuthor)(0),     // 15: krakozhia.v1.FindingMessageAuthor
-	(FindingStance)(0),            // 16: krakozhia.v1.FindingStance
-	(AgentPresenceStatus)(0),      // 17: krakozhia.v1.AgentPresenceStatus
-	(StreamRole)(0),               // 18: krakozhia.v1.StreamRole
-	(FilesMode)(0),                // 19: krakozhia.v1.FilesMode
-	(*CodeReference)(nil),         // 20: krakozhia.v1.CodeReference
-	(*ReviewDiagramGroup)(nil),    // 21: krakozhia.v1.ReviewDiagramGroup
-	(*ReviewDiagramNode)(nil),     // 22: krakozhia.v1.ReviewDiagramNode
-	(*ReviewDiagramEdge)(nil),     // 23: krakozhia.v1.ReviewDiagramEdge
-	(*ReviewDiagram)(nil),         // 24: krakozhia.v1.ReviewDiagram
-	(*SecretFinding)(nil),         // 25: krakozhia.v1.SecretFinding
-	(*SecretFindingsDetail)(nil),  // 26: krakozhia.v1.SecretFindingsDetail
-	(*StoreStats)(nil),            // 27: krakozhia.v1.StoreStats
-	(*ReviewAuditSummary)(nil),    // 28: krakozhia.v1.ReviewAuditSummary
-	(*Review)(nil),                // 29: krakozhia.v1.Review
-	(*ReviewSummary)(nil),         // 30: krakozhia.v1.ReviewSummary
-	(*timestamppb.Timestamp)(nil), // 31: google.protobuf.Timestamp
+	(CommentSide)(0),              // 4: krakozhia.v1.CommentSide
+	(AuditMode)(0),                // 5: krakozhia.v1.AuditMode
+	(AuditStatus)(0),              // 6: krakozhia.v1.AuditStatus
+	(AuditRunStatus)(0),           // 7: krakozhia.v1.AuditRunStatus
+	(FindingSeverity)(0),          // 8: krakozhia.v1.FindingSeverity
+	(FindingLikelihood)(0),        // 9: krakozhia.v1.FindingLikelihood
+	(FindingCategory)(0),          // 10: krakozhia.v1.FindingCategory
+	(FindingTriageStatus)(0),      // 11: krakozhia.v1.FindingTriageStatus
+	(FindingFixDecision)(0),       // 12: krakozhia.v1.FindingFixDecision
+	(AgentPresenceStatus)(0),      // 13: krakozhia.v1.AgentPresenceStatus
+	(StreamRole)(0),               // 14: krakozhia.v1.StreamRole
+	(FilesMode)(0),                // 15: krakozhia.v1.FilesMode
+	(*CodeReference)(nil),         // 16: krakozhia.v1.CodeReference
+	(*ReviewDiagramGroup)(nil),    // 17: krakozhia.v1.ReviewDiagramGroup
+	(*ReviewDiagramNode)(nil),     // 18: krakozhia.v1.ReviewDiagramNode
+	(*ReviewDiagramEdge)(nil),     // 19: krakozhia.v1.ReviewDiagramEdge
+	(*ReviewDiagram)(nil),         // 20: krakozhia.v1.ReviewDiagram
+	(*SecretFinding)(nil),         // 21: krakozhia.v1.SecretFinding
+	(*SecretFindingsDetail)(nil),  // 22: krakozhia.v1.SecretFindingsDetail
+	(*StoreStats)(nil),            // 23: krakozhia.v1.StoreStats
+	(*ReviewAuditSummary)(nil),    // 24: krakozhia.v1.ReviewAuditSummary
+	(*Review)(nil),                // 25: krakozhia.v1.Review
+	(*ReviewSummary)(nil),         // 26: krakozhia.v1.ReviewSummary
+	(*timestamppb.Timestamp)(nil), // 27: google.protobuf.Timestamp
 }
 var file_krakozhia_v1_common_proto_depIdxs = []int32{
-	20, // 0: krakozhia.v1.ReviewDiagramNode.references:type_name -> krakozhia.v1.CodeReference
-	21, // 1: krakozhia.v1.ReviewDiagram.groups:type_name -> krakozhia.v1.ReviewDiagramGroup
-	22, // 2: krakozhia.v1.ReviewDiagram.nodes:type_name -> krakozhia.v1.ReviewDiagramNode
-	23, // 3: krakozhia.v1.ReviewDiagram.edges:type_name -> krakozhia.v1.ReviewDiagramEdge
-	25, // 4: krakozhia.v1.SecretFindingsDetail.findings:type_name -> krakozhia.v1.SecretFinding
-	8,  // 5: krakozhia.v1.ReviewAuditSummary.status:type_name -> krakozhia.v1.AuditStatus
+	16, // 0: krakozhia.v1.ReviewDiagramNode.references:type_name -> krakozhia.v1.CodeReference
+	17, // 1: krakozhia.v1.ReviewDiagram.groups:type_name -> krakozhia.v1.ReviewDiagramGroup
+	18, // 2: krakozhia.v1.ReviewDiagram.nodes:type_name -> krakozhia.v1.ReviewDiagramNode
+	19, // 3: krakozhia.v1.ReviewDiagram.edges:type_name -> krakozhia.v1.ReviewDiagramEdge
+	21, // 4: krakozhia.v1.SecretFindingsDetail.findings:type_name -> krakozhia.v1.SecretFinding
+	6,  // 5: krakozhia.v1.ReviewAuditSummary.status:type_name -> krakozhia.v1.AuditStatus
 	0,  // 6: krakozhia.v1.Review.status:type_name -> krakozhia.v1.ReviewStatus
-	31, // 7: krakozhia.v1.Review.created_at:type_name -> google.protobuf.Timestamp
-	31, // 8: krakozhia.v1.Review.updated_at:type_name -> google.protobuf.Timestamp
-	29, // 9: krakozhia.v1.ReviewSummary.review:type_name -> krakozhia.v1.Review
+	27, // 7: krakozhia.v1.Review.created_at:type_name -> google.protobuf.Timestamp
+	27, // 8: krakozhia.v1.Review.updated_at:type_name -> google.protobuf.Timestamp
+	25, // 9: krakozhia.v1.ReviewSummary.review:type_name -> krakozhia.v1.Review
 	1,  // 10: krakozhia.v1.ReviewSummary.latest_revision_status:type_name -> krakozhia.v1.RevisionStatus
-	28, // 11: krakozhia.v1.ReviewSummary.audit_summary:type_name -> krakozhia.v1.ReviewAuditSummary
+	24, // 11: krakozhia.v1.ReviewSummary.audit_summary:type_name -> krakozhia.v1.ReviewAuditSummary
 	12, // [12:12] is the sub-list for method output_type
 	12, // [12:12] is the sub-list for method input_type
 	12, // [12:12] is the sub-list for extension type_name
@@ -2287,7 +2026,7 @@ func file_krakozhia_v1_common_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_krakozhia_v1_common_proto_rawDesc), len(file_krakozhia_v1_common_proto_rawDesc)),
-			NumEnums:      20,
+			NumEnums:      16,
 			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   0,

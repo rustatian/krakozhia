@@ -8,14 +8,12 @@ import (
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/httpx"
-	"github.com/rustatian/krakozhia/internal/store"
 )
 
 func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	t.Parallel()
 
 	hub := newReviewEventHub()
-	hub.humanGrace = 120 * time.Millisecond
 	hub.activityTTL = 80 * time.Millisecond
 
 	const revID = "rev_hub_1"
@@ -48,104 +46,13 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	default:
 	}
 
-	// 3. Human comment arms grace timer, notifies both agent and browser, and keeps "replying" when agent disconnects.
-	humanComment := store.ReviewComment{
-		ID:       10,
-		ReviewID: revID,
-		Revision: 1,
-		Author:   store.CommentAuthorHuman,
-		Body:     "Why this mutex?",
-	}
-	hub.publish(&api.ReviewEvent{
-		Event:        "comment.created",
-		ReviewID:     revID,
-		Revision:     1,
-		Comment:      &humanComment,
-		AfterComment: 10,
-	})
-	if got := <-agentSub.ch; got.Event != "comment.created" || got.Comment == nil || got.Comment.ID != 10 {
-		t.Fatalf("agent event = %+v", got)
-	}
-	if got := <-browserSub.ch; got.Event != "comment.created" {
-		t.Fatalf("browser event = %+v", got)
-	}
-
+	// 3. Agent disconnect without active grace transitions straight back to offline.
 	hub.unsubscribe(agentSub)
-	select {
-	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != api.AgentStatusReplying || ev.ReplyingCommentID != 10 {
-			t.Fatalf("expected AgentStatusReplying with ReplyingCommentID=10 after human comment wakeup, got %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for replying presence event")
+	if ev := <-browserSub.ch; ev.AgentStatus != api.AgentStatusOffline {
+		t.Fatalf("expected immediate offline transition, got %+v", ev)
 	}
 
-	// Posting in a second human thread updates ReplyingCommentID while still replying.
-	secondHuman := store.ReviewComment{
-		ID:       12,
-		ReviewID: revID,
-		Revision: 1,
-		Author:   store.CommentAuthorHuman,
-		Body:     "And why this constant?",
-	}
-	hub.publish(&api.ReviewEvent{
-		Event:        "comment.created",
-		ReviewID:     revID,
-		Revision:     1,
-		Comment:      &secondHuman,
-		AfterComment: 12,
-	})
-	if got := <-browserSub.ch; got.Event != "comment.created" {
-		t.Fatalf("browser event = %+v, want comment.created", got)
-	}
-	select {
-	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != api.AgentStatusReplying || ev.ReplyingCommentID != 12 {
-			t.Fatalf("expected ReplyingCommentID=12 presence update, got %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for switched ReplyingCommentID event")
-	}
-
-	// Agent reply to thread 12 clears ReplyingCommentID cleanly.
-	agentReply := store.ReviewComment{
-		ID:       13,
-		ReviewID: revID,
-		Revision: 1,
-		ParentID: new(int64(12)),
-		Author:   store.CommentAuthorAgent,
-		Body:     "Matches CLI default.",
-	}
-	hub.noteAgentActivity(revID)
-	hub.publish(&api.ReviewEvent{
-		Event:    "comment.replied",
-		ReviewID: revID,
-		Revision: 1,
-		Comment:  &agentReply,
-	})
-	if got := <-browserSub.ch; got.Event != "comment.replied" {
-		t.Fatalf("browser event = %+v, want comment.replied", got)
-	}
-	select {
-	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != api.AgentStatusReplying || ev.ReplyingCommentID != 0 {
-			t.Fatalf("expected ReplyingCommentID=0 after agent reply, got %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for cleared ReplyingCommentID event")
-	}
-
-	// 4. Grace expiry transitions browser back to offline cleanly.
-	select {
-	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != api.AgentStatusOffline || ev.ReplyingCommentID != 0 {
-			t.Fatalf("expected AgentStatusOffline with cleared ReplyingCommentID after grace expiry, got %+v", ev)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for offline transition")
-	}
-
-	// 5. noteAgentActivity pulses replying while browser watches and falls back to offline.
+	// 4. noteAgentActivity pulses replying while browser watches and falls back to offline.
 	hub.noteAgentActivity(revID)
 	select {
 	case ev := <-browserSub.ch:
@@ -164,22 +71,14 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 		t.Fatal("timed out waiting for activity offline transition")
 	}
 
-	// 6. Agent attach/detach without human comment transitions straight back to offline.
-	agentSub2, _ := hub.subscribe(revID, true)
-	<-browserSub.ch
-	hub.unsubscribe(agentSub2)
-	if ev := <-browserSub.ch; ev.AgentStatus != api.AgentStatusOffline {
-		t.Fatalf("expected immediate offline transition, got %+v", ev)
-	}
-
-	// 7. Full subscriber channel does not block publish, and unsubscribing removes empty room.
+	// 5. Full subscriber channel does not block publish, and unsubscribing removes empty room.
 	slowSub, _ := hub.subscribe(revID, false)
 	for range cap(slowSub.ch) {
 		slowSub.ch <- api.ReviewEvent{Event: "filler", ReviewID: revID}
 	}
-	hub.publish(&api.ReviewEvent{Event: "file.viewed", ReviewID: revID, FileID: 99})
-	if ev := <-browserSub.ch; ev.Event != "file.viewed" {
-		t.Fatalf("expected file.viewed on healthy subscriber, got %+v", ev)
+	hub.publish(&api.ReviewEvent{Event: "audit.updated", ReviewID: revID, AuditID: "aud_1"})
+	if ev := <-browserSub.ch; ev.Event != "audit.updated" || ev.AuditID != "aud_1" {
+		t.Fatalf("expected audit.updated on healthy subscriber, got %+v", ev)
 	}
 
 	hub.unsubscribe(slowSub)
@@ -191,11 +90,11 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 		t.Fatalf("expected empty room map after unsubscribe, got %d", roomsLeft)
 	}
 
-	// 8. review.deleted clears rooms and stops grace timers cleanly.
+	// 6. review.deleted clears rooms and stops grace timers cleanly.
 	b2, _ := hub.subscribe(revID, false)
 	a2, _ := hub.subscribe(revID, true)
 	<-b2.ch
-	hub.publish(&api.ReviewEvent{Event: "comment.created", ReviewID: revID, Comment: &humanComment})
+	hub.publish(&api.ReviewEvent{Event: "audit.updated", ReviewID: revID, AuditID: "aud_2"})
 	<-a2.ch
 	<-b2.ch
 	hub.publish(&api.ReviewEvent{Event: "review.deleted", ReviewID: revID})
@@ -209,7 +108,7 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 		t.Fatalf("expected 0 rooms after review.deleted, got %d", roomsAfterDelete)
 	}
 
-	// 9. close stops timers, clears rooms, closes done channel, and rejects new subscriptions.
+	// 7. close stops timers, clears rooms, closes done channel, and rejects new subscriptions.
 	b3, _ := hub.subscribe(revID, false)
 	_ = b3
 	hub.noteAgentActivity(revID)
@@ -233,7 +132,6 @@ func TestReviewEventHubPresenceHealthBusTransitions(t *testing.T) {
 
 	hub := newReviewEventHub()
 	hub.bus = bus
-	hub.humanGrace = 150 * time.Millisecond
 	hub.activityTTL = 150 * time.Millisecond
 	defer hub.close()
 
@@ -300,71 +198,6 @@ func TestReviewEventHubPresenceHealthBusTransitions(t *testing.T) {
 	expectHealthEvent(0)
 }
 
-func TestCommentReplyEventStatusAndFanout(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name       string
-		evType     string
-		status     string
-		author     string
-		parentID   *int64
-		wantStatus string
-	}{
-		{
-			name:       "root comment has empty status",
-			evType:     "comment.created",
-			status:     "",
-			author:     store.CommentAuthorHuman,
-			wantStatus: "",
-		},
-		{
-			name:       "human reply carries reopened parent status",
-			evType:     "comment.replied",
-			status:     store.CommentStatusOpen,
-			author:     store.CommentAuthorHuman,
-			parentID:   new(int64(10)),
-			wantStatus: store.CommentStatusOpen,
-		},
-		{
-			name:       "agent reply carries addressed parent status",
-			evType:     "comment.replied",
-			status:     store.CommentStatusAddressed,
-			author:     store.CommentAuthorAgent,
-			parentID:   new(int64(10)),
-			wantStatus: store.CommentStatusAddressed,
-		},
-	}
-
-	hub := newReviewEventHub()
-	const revID = "rev_reply_status_1"
-	sub, _ := hub.subscribe(revID, false)
-	defer hub.unsubscribe(sub)
-
-	for i, tc := range cases {
-		comment := store.ReviewComment{
-			ID:       int64(20 + i),
-			ReviewID: revID,
-			Revision: 1,
-			ParentID: tc.parentID,
-			Author:   tc.author,
-			Body:     "Reply body",
-		}
-		ev := newCommentLifecycleEvent(tc.evType, tc.status, comment)
-		hub.publish(ev)
-
-		select {
-		case got := <-sub.ch:
-			if got.Event != tc.evType || got.Status != tc.wantStatus || got.AfterComment != comment.ID {
-				t.Fatalf("%s: got Event=%q Status=%q AfterComment=%d, want %q/%q/%d",
-					tc.name, got.Event, got.Status, got.AfterComment, tc.evType, tc.wantStatus, comment.ID)
-			}
-		case <-time.After(time.Second):
-			t.Fatalf("%s: timed out waiting for published event", tc.name)
-		}
-	}
-}
-
 func TestServiceUnavailableAndWatchValidation(t *testing.T) {
 	t.Parallel()
 
@@ -391,13 +224,6 @@ func TestServiceUnavailableAndWatchValidation(t *testing.T) {
 			},
 		},
 		{
-			name: "ask_finding_nil_workflow",
-			call: func() error {
-				_, err := svc.AskFinding(ctx, "rev_1", "aud_1", 1, "Why?")
-				return err
-			},
-		},
-		{
 			name: "watch_nil_store",
 			call: func() error {
 				return svc.Watch(ctx, WatchOptions{ReviewID: "rev_1"}, nil, nil)
@@ -420,7 +246,6 @@ func TestServiceUnavailableAndWatchValidation(t *testing.T) {
 		opts WatchOptions
 	}{
 		{name: "empty_review_id", opts: WatchOptions{ReviewID: "   "}},
-		{name: "negative_after_comment", opts: WatchOptions{ReviewID: "rev_1", AfterComment: -1}},
 		{name: "negative_ignore_approved_revision", opts: WatchOptions{ReviewID: "rev_1", IgnoreApprovedRevision: -2}},
 	}
 

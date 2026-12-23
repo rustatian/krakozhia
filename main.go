@@ -225,11 +225,6 @@ func (c serverWorkflowCallbacks) CancelAudit(ctx context.Context, reviewID, audi
 	return err
 }
 
-func (c serverWorkflowCallbacks) RecordFailedFollowup(ctx context.Context, in *store.RecordReviewFindingReplyInput) error {
-	_, err := c.reviews.ReplyFinding(ctx, in)
-	return err
-}
-
 func parseOptionalBoolEnv(envName, raw string) (bool, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {

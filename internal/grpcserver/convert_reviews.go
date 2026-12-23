@@ -112,8 +112,6 @@ func auditStatusToProto(raw string) pb.AuditStatus {
 		return pb.AuditStatus_AUDIT_STATUS_REVIEWING
 	case store.AuditStatusAwaitingTriage:
 		return pb.AuditStatus_AUDIT_STATUS_AWAITING_TRIAGE
-	case store.AuditStatusRebuttalRunning:
-		return pb.AuditStatus_AUDIT_STATUS_REBUTTAL_RUNNING
 	case store.AuditStatusAwaitingHuman:
 		return pb.AuditStatus_AUDIT_STATUS_AWAITING_HUMAN
 	case store.AuditStatusFixesApproved:
@@ -295,8 +293,6 @@ func findingTriageStatusToProto(raw string) pb.FindingTriageStatus {
 		return pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_PENDING
 	case store.FindingTriageConfirmed:
 		return pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_CONFIRMED
-	case store.FindingTriageDisputed:
-		return pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_DISPUTED
 	case store.FindingTriageDismissed:
 		return pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_DISMISSED
 	default:
@@ -329,59 +325,6 @@ func findingFixDecisionFromProto(d pb.FindingFixDecision) (string, error) {
 		return store.FindingHumanRejected, nil
 	default:
 		return "", fmt.Errorf("%w: invalid finding fix decision %d", store.ErrInvalidInput, d)
-	}
-}
-
-func findingMessageAuthorToProto(raw string) pb.FindingMessageAuthor {
-	switch raw {
-	case store.FindingMessageAuthorMainAgent:
-		return pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT
-	case store.FindingMessageAuthorHuman:
-		return pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_HUMAN
-	case store.FindingMessageAuthorReviewer:
-		return pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_REVIEWER
-	default:
-		return pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_UNSPECIFIED
-	}
-}
-
-func findingStanceToProto(raw string) pb.FindingStance {
-	switch raw {
-	case store.FindingStanceChallenge:
-		return pb.FindingStance_FINDING_STANCE_CHALLENGE
-	case store.FindingStanceQuestion:
-		return pb.FindingStance_FINDING_STANCE_QUESTION
-	case store.FindingStanceMaintained:
-		return pb.FindingStance_FINDING_STANCE_MAINTAINED
-	case store.FindingStanceRevised:
-		return pb.FindingStance_FINDING_STANCE_REVISED
-	case store.FindingStanceWithdrawn:
-		return pb.FindingStance_FINDING_STANCE_WITHDRAWN
-	case store.FindingStanceFailed:
-		return pb.FindingStance_FINDING_STANCE_FAILED
-	default:
-		return pb.FindingStance_FINDING_STANCE_UNSPECIFIED
-	}
-}
-
-func findingStanceFromProto(st pb.FindingStance) (string, error) {
-	switch st {
-	case pb.FindingStance_FINDING_STANCE_UNSPECIFIED:
-		return "", nil
-	case pb.FindingStance_FINDING_STANCE_CHALLENGE:
-		return store.FindingStanceChallenge, nil
-	case pb.FindingStance_FINDING_STANCE_QUESTION:
-		return store.FindingStanceQuestion, nil
-	case pb.FindingStance_FINDING_STANCE_MAINTAINED:
-		return store.FindingStanceMaintained, nil
-	case pb.FindingStance_FINDING_STANCE_REVISED:
-		return store.FindingStanceRevised, nil
-	case pb.FindingStance_FINDING_STANCE_WITHDRAWN:
-		return store.FindingStanceWithdrawn, nil
-	case pb.FindingStance_FINDING_STANCE_FAILED:
-		return store.FindingStanceFailed, nil
-	default:
-		return "", fmt.Errorf("%w: invalid finding stance %d", store.ErrInvalidInput, st)
 	}
 }
 
@@ -503,7 +446,6 @@ func reviewSummaryToProto(url string, rs *store.ReviewSummary) *pb.ReviewSummary
 		FileCount:            clampInt32(rs.FileCount),
 		AddedLines:           clampInt32(rs.AddedLines),
 		DeletedLines:         clampInt32(rs.DeletedLines),
-		OpenCommentCount:     clampInt32(rs.OpenCommentCount),
 		LatestRevisionStatus: revisionStatusToProto(rs.LatestRevisionStatus),
 		AuditSummary:         reviewAuditSummaryToProto(rs.AuditSummary),
 	}
@@ -547,7 +489,6 @@ func reviewRevisionToProto(rev *store.ReviewRevision) *pb.ReviewRevision {
 		SummaryMd:            rev.SummaryMD,
 		StepSummaryMd:        rev.StepSummaryMD,
 		Tests:                tests,
-		ReadingOrder:         rev.ReadingOrder,
 		Diagram:              reviewDiagramToProto(rev.Diagram),
 		DiagramMermaid:       rev.DiagramMermaid,
 		GuidanceFromRevision: clampInt32(rev.GuidanceFromRevision),
@@ -578,7 +519,6 @@ func reviewFileToProto(f *store.ReviewFile) *pb.ReviewFile {
 		AfterSha:      f.AfterSHA,
 		UnifiedDiff:   f.UnifiedDiff,
 		OmittedReason: f.OmittedReason,
-		Viewed:        f.Viewed,
 	}
 }
 
@@ -607,46 +547,6 @@ func reviewFilesMetaToProto(files []store.ReviewFileMeta) []*pb.ReviewFileMeta {
 			BeforeSha:     f.BeforeSHA,
 			AfterSha:      f.AfterSHA,
 			OmittedReason: f.OmittedReason,
-			Viewed:        f.Viewed,
-		})
-	}
-	return out
-}
-
-func reviewCommentToProto(c *store.ReviewComment) *pb.ReviewComment {
-	if c == nil {
-		return nil
-	}
-	return &pb.ReviewComment{
-		Id:          c.ID,
-		ReviewId:    c.ReviewID,
-		Revision:    clampInt32(c.Revision),
-		ParentId:    c.ParentID,
-		FilePath:    c.FilePath,
-		Side:        commentSideToProto(c.Side),
-		StartLine:   clampInt32(c.StartLine),
-		EndLine:     clampInt32(c.EndLine),
-		CodeSnippet: c.CodeSnippet,
-		Author:      commentAuthorToProto(c.Author),
-		Body:        c.Body,
-		Status:      commentStatusToProto(c.Status),
-		References:  codeReferencesToProto(c.References),
-		CreatedAt:   toTimestamp(c.CreatedAt),
-		UpdatedAt:   toTimestamp(c.UpdatedAt),
-	}
-}
-
-func reviewCommentThreadsToProto(threads []store.ReviewCommentThread) []*pb.ReviewCommentThread {
-	out := make([]*pb.ReviewCommentThread, 0, len(threads))
-	for i := range threads {
-		th := &threads[i]
-		replies := make([]*pb.ReviewComment, 0, len(th.Replies))
-		for j := range th.Replies {
-			replies = append(replies, reviewCommentToProto(&th.Replies[j]))
-		}
-		out = append(out, &pb.ReviewCommentThread{
-			Root:    reviewCommentToProto(&th.Root),
-			Replies: replies,
 		})
 	}
 	return out
@@ -721,52 +621,35 @@ func reviewAuditRunToProto(r *store.ReviewAuditRun) *pb.ReviewAuditRun {
 }
 
 func reviewFindingToProto(f *store.ReviewFinding) *pb.ReviewFinding {
-	msgs := make([]*pb.ReviewFindingMessage, 0, len(f.Messages))
-	for i := range f.Messages {
-		m := &f.Messages[i]
-		msgs = append(msgs, &pb.ReviewFindingMessage{
-			Id:               m.ID,
-			FindingId:        m.FindingID,
-			ReplyToMessageId: m.ReplyToMessageID,
-			Author:           findingMessageAuthorToProto(m.Author),
-			Reviewer:         m.Reviewer,
-			Stance:           findingStanceToProto(m.Stance),
-			BodyMd:           m.BodyMD,
-			References:       codeReferencesToProto(m.References),
-			CreatedAt:        toTimestamp(m.CreatedAt),
-		})
-	}
 	return &pb.ReviewFinding{
-		Id:                 f.ID,
-		AuditId:            f.AuditID,
-		ReviewId:           f.ReviewID,
-		Revision:           clampInt32(f.Revision),
-		Reviewer:           f.Reviewer,
-		NodeKey:            f.NodeKey,
-		DuplicateOfId:      f.DuplicateOfID,
-		Severity:           findingSeverityToProto(f.Severity),
-		Likelihood:         findingLikelihoodToProto(f.Likelihood),
-		Category:           findingCategoryToProto(f.Category),
-		FilePath:           f.FilePath,
-		Side:               commentSideToProto(f.Side),
-		StartLine:          clampInt32(f.StartLine),
-		EndLine:            clampInt32(f.EndLine),
-		CodeSnippet:        f.CodeSnippet,
-		Title:              f.Title,
-		BodyMd:             f.BodyMD,
-		TriggerMd:          f.TriggerMD,
-		SuggestedFixMd:     f.SuggestedFixMD,
-		References:         codeReferencesToProto(f.References),
-		TriageStatus:       findingTriageStatusToProto(f.TriageStatus),
-		MainAgentNote:      f.MainAgentNote,
-		MainAgentRebuttals: clampInt32(f.MainAgentRebuttals),
-		HumanDecision:      findingFixDecisionToProto(f.HumanDecision),
-		FixedInRevision:    clampInt32(f.FixedInRevision),
-		FoundByNodes:       f.FoundByNodes,
-		AnchorVerified:     f.AnchorVerified,
-		Messages:           msgs,
-		CreatedAt:          toTimestamp(f.CreatedAt),
-		UpdatedAt:          toTimestamp(f.UpdatedAt),
+		Id:              f.ID,
+		AuditId:         f.AuditID,
+		ReviewId:        f.ReviewID,
+		Revision:        clampInt32(f.Revision),
+		Reviewer:        f.Reviewer,
+		NodeKey:         f.NodeKey,
+		DuplicateOfId:   f.DuplicateOfID,
+		Severity:        findingSeverityToProto(f.Severity),
+		Likelihood:      findingLikelihoodToProto(f.Likelihood),
+		Category:        findingCategoryToProto(f.Category),
+		FilePath:        f.FilePath,
+		Side:            commentSideToProto(f.Side),
+		StartLine:       clampInt32(f.StartLine),
+		EndLine:         clampInt32(f.EndLine),
+		CodeSnippet:     f.CodeSnippet,
+		Title:           f.Title,
+		BodyMd:          f.BodyMD,
+		TriggerMd:       f.TriggerMD,
+		SuggestedFixMd:  f.SuggestedFixMD,
+		References:      codeReferencesToProto(f.References),
+		TriageStatus:    findingTriageStatusToProto(f.TriageStatus),
+		MainAgentNote:   f.MainAgentNote,
+		HumanDecision:   findingFixDecisionToProto(f.HumanDecision),
+		FixedInRevision: clampInt32(f.FixedInRevision),
+		FoundByNodes:    f.FoundByNodes,
+		AnchorVerified:  f.AnchorVerified,
+		CreatedAt:       toTimestamp(f.CreatedAt),
+		UpdatedAt:       toTimestamp(f.UpdatedAt),
 	}
 }
 
@@ -804,7 +687,6 @@ func reviewAuditDetailPayloadToProto(svc *reviewsvc.Service, d *api.ReviewDetail
 		Revisions:        reviewRevisionInfosToProto(d.Revisions),
 		Revision:         reviewRevisionToProto(&d.Revision),
 		Files:            reviewFilesToProto(d.Files),
-		Comments:         reviewCommentThreadsToProto(d.Comments),
 		LatestAudit:      reviewAuditDetailToProto(svc, d.LatestAudit, d.AuditWorkflowURL),
 	}
 }
@@ -846,8 +728,6 @@ func reviewAuditPromptPhaseToProto(phase string) pb.ReviewAuditPromptPhase {
 	switch phase {
 	case store.ReviewAuditPromptPhasePass1:
 		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PASS1
-	case store.ReviewAuditPromptPhaseFollowup:
-		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP
 	case store.ReviewAuditPromptPhasePlanner:
 		return pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PLANNER
 	case store.ReviewAuditPromptPhaseSynthesizer:
@@ -861,8 +741,6 @@ func reviewAuditPromptPhaseFromProto(phase pb.ReviewAuditPromptPhase) (string, e
 	switch phase {
 	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PASS1:
 		return store.ReviewAuditPromptPhasePass1, nil
-	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP:
-		return store.ReviewAuditPromptPhaseFollowup, nil
 	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_PLANNER:
 		return store.ReviewAuditPromptPhasePlanner, nil
 	case pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_SYNTHESIZER:
@@ -882,8 +760,6 @@ func reviewAuditPromptHistoryEntryToProto(e *store.ReviewAuditPromptHistoryEntry
 		NodeKey:         e.NodeKey,
 		Attempt:         clampInt32(e.Attempt),
 		Phase:           reviewAuditPromptPhaseToProto(e.Phase),
-		FindingId:       e.FindingID,
-		MessageId:       e.MessageID,
 		PromptMd:        e.PromptMD,
 		InjectedContext: injectedContextItemsToProto(e.InjectedContext),
 		CreatedAt:       toTimestamp(e.CreatedAt),
@@ -953,21 +829,16 @@ func reviewEventToProto(svc *reviewsvc.Service, ev *api.ReviewEvent) *pb.ReviewE
 		summary = reviewSummaryToProto(reviewURL, ev.ReviewSummary)
 	}
 	return &pb.ReviewEvent{
-		Event:             ev.Event,
-		ReviewId:          ev.ReviewID,
-		Revision:          clampInt32(ev.Revision),
-		Status:            ev.Status,
-		AuditId:           ev.AuditID,
-		AuditStatus:       ev.AuditStatus,
-		FindingId:         ev.FindingID,
-		Comment:           reviewCommentToProto(ev.Comment),
-		FileId:            ev.FileID,
-		Viewed:            ev.Viewed,
-		AgentStatus:       agentPresenceToProto(ev.AgentStatus),
-		Watchers:          clampInt32(ev.Watchers),
-		ReplyingCommentId: ev.ReplyingCommentID,
-		NextAfterComment:  ev.AfterComment,
-		AuditDetail:       reviewAuditDetailToProto(svc, ev.AuditDetail, ""),
-		ReviewSummary:     summary,
+		Event:         ev.Event,
+		ReviewId:      ev.ReviewID,
+		Revision:      clampInt32(ev.Revision),
+		Status:        ev.Status,
+		AuditId:       ev.AuditID,
+		AuditStatus:   ev.AuditStatus,
+		FindingId:     ev.FindingID,
+		AgentStatus:   agentPresenceToProto(ev.AgentStatus),
+		Watchers:      clampInt32(ev.Watchers),
+		AuditDetail:   reviewAuditDetailToProto(svc, ev.AuditDetail, ""),
+		ReviewSummary: summary,
 	}
 }

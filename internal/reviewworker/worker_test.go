@@ -45,7 +45,6 @@ type fakeReviewWorkerServer struct {
 	completeRun       func(context.Context, *pb.CompleteReviewAuditRunRequest) (*pb.CompleteReviewAuditRunResponse, error)
 	failRun           func(context.Context, *pb.FailReviewAuditRunRequest) (*pb.FailReviewAuditRunResponse, error)
 	finalizeAudit     func(context.Context, *pb.FinalizeReviewAuditRequest) (*pb.FinalizeReviewAuditResponse, error)
-	replyFinding      func(context.Context, *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error)
 	recordAuditPrompt func(context.Context, *pb.RecordReviewAuditPromptRequest) (*pb.RecordReviewAuditPromptResponse, error)
 	getSkill          func(context.Context, *pb.GetReviewSkillRequest) (*pb.GetReviewSkillResponse, error)
 	strictUnexpected  bool
@@ -120,16 +119,6 @@ func (s *fakeReviewWorkerServer) FinalizeReviewAudit(ctx context.Context, req *p
 		return nil, status.Error(codes.NotFound, "not found")
 	}
 	return &pb.FinalizeReviewAuditResponse{}, nil
-}
-
-func (s *fakeReviewWorkerServer) ReplyReviewFinding(ctx context.Context, req *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error) {
-	if s.replyFinding != nil {
-		return s.replyFinding(ctx, req)
-	}
-	if s.strictUnexpected {
-		return nil, status.Error(codes.NotFound, "not found")
-	}
-	return &pb.ReplyReviewFindingResponse{}, nil
 }
 
 func startFakeReviewWorkerClient(t *testing.T, srv *fakeReviewWorkerServer) *apiclient.Client {
@@ -292,16 +281,6 @@ func TestParseReviewerJSONLStreamAndDecode(t *testing.T) {
 	}
 	if agyPayload.SummaryMD != "Verified all paths." || len(agyPayload.Findings) != 0 {
 		t.Fatalf("unexpected agy payload: %+v", agyPayload)
-	}
-
-	// Verify fenced JSON decoding fallback for follow-up replies.
-	fenced := "```json\n{\"stance\":\"withdrawn\",\"body_md\":\"Not reachable.\",\"updated_severity\":\"\",\"updated_likelihood\":\"\",\"references\":[]}\n```"
-	follow, err := decodeStructuredJSON[reviewerFollowupPayload](fenced)
-	if err != nil {
-		t.Fatalf("decodeStructuredJSON(fenced): %v", err)
-	}
-	if follow.Stance != "withdrawn" || follow.BodyMD != "Not reachable." {
-		t.Fatalf("unexpected followup payload: %+v", follow)
 	}
 }
 
@@ -533,178 +512,6 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 	})
 
-	t.Run("run_reviewer_followup_idempotent_and_heartbeat_resume", func(t *testing.T) {
-		t.Parallel()
-		tmpDir := t.TempDir()
-		var cliRuns atomic.Int32
-		argsLog := filepath.Join(tmpDir, "followup-args.txt")
-		fakeAgy := filepath.Join(tmpDir, "fake-agy-followup")
-		script := "#!/bin/sh\n" +
-			"printf '%s\\n' \"$*\" >> \"" + argsLog + "\"\n" +
-			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-f2\",\"status\":\"SUCCESS\",\"structured_output\":{\"stance\":\"withdrawn\",\"body_md\":\"Checked caller guard.\",\"updated_severity\":\"unchanged\",\"updated_likelihood\":\"unchanged\",\"references\":[]}}}'\n"
-		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
-			t.Fatalf("write fake followup agy: %v", err)
-		}
-
-		var (
-			mu           sync.Mutex
-			replied      bool
-			gotReq       *pb.ReplyReviewFindingRequest
-			promptCalls  int
-			gotPromptReq *pb.RecordReviewAuditPromptRequest
-			gotBaseRev   int32
-			auditMsgs    = []*pb.ReviewFindingMessage{
-				{Id: 77, FindingId: 12, Author: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT, Stance: pb.FindingStance_FINDING_STANCE_CHALLENGE, BodyMd: "Check caller guard at line 5."},
-			}
-		)
-
-		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
-			getAudit: func(_ context.Context, req *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error) {
-				if req.GetAuditId() != "aud_f" {
-					return nil, status.Error(codes.NotFound, "not found")
-				}
-				mu.Lock()
-				msgs := slices.Clone(auditMsgs)
-				mu.Unlock()
-				return &pb.GetReviewAuditResponse{
-					Audit: &pb.ReviewAuditDetail{
-						Audit: &pb.ReviewAudit{Id: "aud_f", ReviewId: "rev_1", Revision: 2, Mode: pb.AuditMode_AUDIT_MODE_DELTA, BaseRevision: 1},
-						Findings: []*pb.ReviewFinding{
-							{
-								Id:         12,
-								AuditId:    "aud_f",
-								ReviewId:   "rev_1",
-								Reviewer:   store.ReviewerAgy,
-								Title:      "Overflow",
-								Severity:   pb.FindingSeverity_FINDING_SEVERITY_HIGH,
-								Likelihood: pb.FindingLikelihood_FINDING_LIKELIHOOD_HIGH,
-								BodyMd:     "Wraps.",
-								Messages:   msgs,
-							},
-						},
-					},
-				}, nil
-			},
-			getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
-				if req.GetReviewId() != "rev_1" {
-					return nil, status.Error(codes.NotFound, "not found")
-				}
-				mu.Lock()
-				gotBaseRev = req.GetBaseRevision()
-				mu.Unlock()
-				resp := &pb.GetReviewAuditContextResponse{
-					ReviewDetail: &pb.ReviewAuditDetailPayload{
-						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
-						Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 2},
-						Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
-					},
-				}
-				if req.GetBaseRevision() == 1 {
-					resp.PriorAudit = &pb.ReviewAuditDetail{
-						Audit: &pb.ReviewAudit{Id: "aud_0", ReviewId: "rev_1", Revision: 1, Status: pb.AuditStatus_AUDIT_STATUS_COMPLETED, TriageSummaryMd: "Prior delta summary."},
-					}
-				}
-				return resp, nil
-			},
-			recordAuditPrompt: func(_ context.Context, req *pb.RecordReviewAuditPromptRequest) (*pb.RecordReviewAuditPromptResponse, error) {
-				mu.Lock()
-				promptCalls++
-				gotPromptReq = req
-				mu.Unlock()
-				return &pb.RecordReviewAuditPromptResponse{Id: 99, Attempt: 1}, nil
-			},
-			replyFinding: func(_ context.Context, req *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error) {
-				mu.Lock()
-				replied = true
-				gotReq = req
-				auditMsgs = append(auditMsgs, &pb.ReviewFindingMessage{
-					Id:               78,
-					FindingId:        12,
-					ReplyToMessageId: req.GetReplyToMessageId(),
-					Author:           pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_REVIEWER,
-					Reviewer:         req.GetReviewer(),
-					Stance:           req.GetStance(),
-					BodyMd:           req.GetBodyMd(),
-				})
-				mu.Unlock()
-				cliRuns.Add(1)
-				return &pb.ReplyReviewFindingResponse{}, nil
-			},
-		})
-		acts := &reviewWorkerActivities{
-			client:       apiClient,
-			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
-			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
-		}
-
-		var suite testsuite.WorkflowTestSuite
-		env := suite.NewTestActivityEnvironment()
-		env.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
-		env.SetHeartbeatDetails(reviewwf.ReviewerHeartbeat{SessionID: "agy-hb-followup"})
-
-		in := reviewwf.FollowupTaskInput{
-			AuditID:   "aud_f",
-			ReviewID:  "rev_1",
-			Revision:  2,
-			FindingID: 12,
-			Reviewer:  reviewwf.ReviewerAgy,
-			Author:    reviewwf.FollowupAuthorMainAgent,
-			MessageID: 77,
-			SessionID: "agy-old",
-		}
-		val, err := env.ExecuteActivity(reviewwf.ActivityRunReviewerFollowup, in)
-		if err != nil {
-			t.Fatalf("first ExecuteActivity(RunReviewerFollowup): %v", err)
-		}
-		var res reviewwf.FollowupTaskResult
-		if err := val.Get(&res); err != nil {
-			t.Fatalf("decode FollowupTaskResult: %v", err)
-		}
-		mu.Lock()
-		firstReplied := replied
-		firstReq := gotReq
-		baseRevSeen := gotBaseRev
-		mu.Unlock()
-		if !firstReplied || firstReq.GetFindingId() != 12 || firstReq.GetReplyToMessageId() != 77 || res.SessionID != "agy-f2" {
-			t.Fatalf("unexpected followup reply: replied=%v req=%+v res=%+v", firstReplied, firstReq, res)
-		}
-		if firstReq.GetUpdatedSeverity() != pb.FindingSeverity_FINDING_SEVERITY_UNSPECIFIED || firstReq.GetUpdatedLikelihood() != pb.FindingLikelihood_FINDING_LIKELIHOOD_UNSPECIFIED {
-			t.Fatalf("expected unchanged overrides normalized to empty, got severity=%v likelihood=%v", firstReq.GetUpdatedSeverity(), firstReq.GetUpdatedLikelihood())
-		}
-		if baseRevSeen != 1 {
-			t.Fatalf("expected delta follow-up to request base_revision=1, got %d", baseRevSeen)
-		}
-		priorRaw, err := os.ReadFile(filepath.Join(tmpDir, "work", "rev_1", "rev-2", "review", "PRIOR_TRIAGE.md"))
-		if err != nil || !strings.Contains(string(priorRaw), "Prior delta summary.") {
-			t.Fatalf("expected delta follow-up to preserve PRIOR_TRIAGE.md, err=%v content=%q", err, string(priorRaw))
-		}
-		rawArgs, err := os.ReadFile(argsLog)
-		if err != nil {
-			t.Fatalf("read followup args log: %v", err)
-		}
-		if !strings.Contains(string(rawArgs), "-r agy-hb-followup") || !strings.Contains(string(rawArgs), "PRIOR_TRIAGE.md") {
-			t.Fatalf("expected heartbeat session resumed and PRIOR_TRIAGE.md referenced, got args: %q", string(rawArgs))
-		}
-
-		// Second execution (Temporal retry after DB commit) must skip CLI invocation via ReplyToMessageID check.
-		_, err = env.ExecuteActivity(reviewwf.ActivityRunReviewerFollowup, in)
-		if err != nil {
-			t.Fatalf("second ExecuteActivity(RunReviewerFollowup): %v", err)
-		}
-		if cliRuns.Load() != 1 {
-			t.Fatalf("expected idempotent retry to skip CLI/reply, got %d replies", cliRuns.Load())
-		}
-		mu.Lock()
-		gotPC := promptCalls
-		pReq := gotPromptReq
-		mu.Unlock()
-		if gotPC != 1 || pReq.GetPhase() != pb.ReviewAuditPromptPhase_REVIEW_AUDIT_PROMPT_PHASE_FOLLOWUP ||
-			pReq.GetNodeKey() != store.ReviewerAgy || pReq.GetFindingId() != 12 || pReq.GetMessageId() != 77 ||
-			strings.TrimSpace(pReq.GetPromptMd()) == "" || len(pReq.GetInjectedContext()) == 0 {
-			t.Fatalf("unexpected RecordReviewAuditPrompt call count=%d req=%+v", gotPC, pReq)
-		}
-	})
-
 	t.Run("run_reviewer_rejects_empty_audit_payload", func(t *testing.T) {
 		t.Parallel()
 		tmpDir := t.TempDir()
@@ -756,182 +563,6 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 		if completeCalls.Load() != 0 {
 			t.Fatalf("expected /complete not called on empty payload, got %d calls", completeCalls.Load())
-		}
-	})
-
-	t.Run("run_reviewer_followup_error_and_redaction_cases", func(t *testing.T) {
-		t.Parallel()
-
-		secretTok := "ghp_" + strings.Repeat("b", 36)
-		cases := []struct {
-			name             string
-			stdoutLines      string
-			stderrLine       string
-			exitCode         int
-			wantErrSub       string
-			forbidErrSub     string
-			wantNonRetryable bool
-			wantAppErrType   string
-			wantRetryDelay   time.Duration
-		}{
-			{
-				name:        "unsupported_failed_stance",
-				stdoutLines: `{"event":"result","result":{"conversation_id":"agy-f3","status":"SUCCESS","structured_output":{"stance":"failed","body_md":"Bogus stance.","updated_severity":"unchanged","updated_likelihood":"unchanged","references":[]}}}`,
-				wantErrSub:  "unsupported follow-up stance",
-			},
-			{
-				name:        "missing_stance_with_valid_body",
-				stdoutLines: `{"event":"result","result":{"conversation_id":"agy-f3b","status":"SUCCESS","structured_output":{"stance":"","body_md":"Still holds.","updated_severity":"unchanged","updated_likelihood":"unchanged","references":[]}}}`,
-				wantErrSub:  "unsupported follow-up stance",
-			},
-			{
-				name:        "agy_single_line_result_error_with_exit_zero",
-				stdoutLines: `{"event":"result","result":{"conversation_id":"agy-f4","status":"ERROR","error":"GenerateContentRequest enum[0]: cannot be empty"}}`,
-				wantErrSub:  "cannot be empty",
-			},
-			{
-				name: "codex_turn_failed_with_exit_zero",
-				stdoutLines: `{"type":"thread.started","thread_id":"codex-f4"}` + "\n" +
-					`{"type":"turn.failed","error":{"message":"context limit exceeded"}}`,
-				wantErrSub: "context limit exceeded",
-			},
-			{
-				name:        "agy_init_only_no_assistant_output",
-				stdoutLines: `{"event":"init","conversation_id":"agy-f5"}`,
-				wantErrSub:  "empty output",
-			},
-			{
-				name:        "empty_followup_body_md",
-				stdoutLines: `{"event":"result","result":{"conversation_id":"agy-f6","status":"SUCCESS","structured_output":{"stance":"maintained","body_md":"   ","updated_severity":"unchanged","updated_likelihood":"unchanged","references":[]}}}`,
-				wantErrSub:  "empty follow-up body_md",
-			},
-			{
-				name:             "secret_bearing_401_stream_error_redacts_cause",
-				stdoutLines:      `{"event":"result","result":{"conversation_id":"agy-sec","status":"ERROR","error":"401 unauthorized: Bearer ` + secretTok + `"}}`,
-				wantErrSub:       "[error redacted: matched secret rule]",
-				forbidErrSub:     secretTok,
-				wantNonRetryable: true,
-				wantAppErrType:   reviewwf.ErrTypeAuthExpired,
-			},
-			{
-				name: "nonzero_exit_with_stderr_preserves_stream_rate_limit",
-				stdoutLines: `{"type":"thread.started","thread_id":"codex-rl"}` + "\n" +
-					`{"type":"turn.failed","error":{"message":"429 too many requests; retry after 12s"}}`,
-				stderrLine:     "warn: unrelated startup notice",
-				exitCode:       1,
-				wantErrSub:     "429 too many requests",
-				wantAppErrType: reviewwf.ErrTypeRateLimited,
-				wantRetryDelay: 12 * time.Second,
-			},
-		}
-
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				t.Parallel()
-				tmpDir := t.TempDir()
-				fakeAgy := filepath.Join(tmpDir, "fake-agy")
-				var script strings.Builder
-				script.WriteString("#!/bin/sh\n")
-				if tc.stderrLine != "" {
-					script.WriteString("printf '%s\\n' '" + tc.stderrLine + "' >&2\n")
-				}
-				script.WriteString("cat <<'EOF'\n" + tc.stdoutLines + "\nEOF\n")
-				if tc.exitCode != 0 {
-					script.WriteString("exit " + strconv.Itoa(tc.exitCode) + "\n")
-				}
-				if err := os.WriteFile(fakeAgy, []byte(script.String()), 0o700); err != nil {
-					t.Fatalf("write fake agy: %v", err)
-				}
-
-				var replyCalls atomic.Int32
-				apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
-					getAudit: func(_ context.Context, req *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error) {
-						if req.GetAuditId() != "aud_err" {
-							return nil, status.Error(codes.NotFound, "not found")
-						}
-						return &pb.GetReviewAuditResponse{
-							Audit: &pb.ReviewAuditDetail{
-								Audit: &pb.ReviewAudit{Id: "aud_err", ReviewId: "rev_1", Revision: 1},
-								Findings: []*pb.ReviewFinding{
-									{
-										Id:         12,
-										AuditId:    "aud_err",
-										ReviewId:   "rev_1",
-										Reviewer:   store.ReviewerAgy,
-										Title:      "Overflow",
-										Severity:   pb.FindingSeverity_FINDING_SEVERITY_HIGH,
-										Likelihood: pb.FindingLikelihood_FINDING_LIKELIHOOD_HIGH,
-										BodyMd:     "Wraps.",
-										Messages: []*pb.ReviewFindingMessage{
-											{Id: 88, FindingId: 12, Author: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT, Stance: pb.FindingStance_FINDING_STANCE_CHALLENGE, BodyMd: "Check guard."},
-										},
-									},
-								},
-							},
-						}, nil
-					},
-					getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
-						if req.GetReviewId() != "rev_1" {
-							return nil, status.Error(codes.NotFound, "not found")
-						}
-						return &pb.GetReviewAuditContextResponse{
-							ReviewDetail: &pb.ReviewAuditDetailPayload{
-								Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
-								Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 1},
-								Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
-							},
-						}, nil
-					},
-					replyFinding: func(_ context.Context, _ *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error) {
-						replyCalls.Add(1)
-						return nil, status.Error(codes.InvalidArgument, "invalid input: reply body_md is required")
-					},
-				})
-
-				acts := &reviewWorkerActivities{
-					client:       apiClient,
-					cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
-					resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
-				}
-				var suite testsuite.WorkflowTestSuite
-				env := suite.NewTestActivityEnvironment()
-				env.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
-
-				_, err := env.ExecuteActivity(reviewwf.ActivityRunReviewerFollowup, reviewwf.FollowupTaskInput{
-					AuditID:   "aud_err",
-					ReviewID:  "rev_1",
-					Revision:  1,
-					FindingID: 12,
-					Reviewer:  reviewwf.ReviewerAgy,
-					Author:    reviewwf.FollowupAuthorMainAgent,
-					MessageID: 88,
-				})
-				if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
-					t.Fatalf("error = %v, want substring %q", err, tc.wantErrSub)
-				}
-				if tc.forbidErrSub != "" {
-					for cur := err; cur != nil; cur = errors.Unwrap(cur) {
-						if strings.Contains(cur.Error(), tc.forbidErrSub) {
-							t.Fatalf("error chain leaked secret: %v", cur)
-						}
-					}
-				}
-				if replyCalls.Load() != 0 {
-					t.Fatalf("expected reply API not called, got %d calls", replyCalls.Load())
-				}
-				appErr, hasAppErr := errors.AsType[*temporal.ApplicationError](err)
-				if tc.wantAppErrType != "" {
-					if !hasAppErr || appErr.Type() != tc.wantAppErrType {
-						t.Fatalf("ApplicationError = %v (ok=%v), want type %q", appErr, hasAppErr, tc.wantAppErrType)
-					}
-				}
-				if hasAppErr && appErr.NonRetryable() != tc.wantNonRetryable {
-					t.Fatalf("NonRetryable = %v, want %v (err=%v)", appErr.NonRetryable(), tc.wantNonRetryable, appErr)
-				}
-				if tc.wantRetryDelay > 0 && (!hasAppErr || appErr.NextRetryDelay() != tc.wantRetryDelay) {
-					t.Fatalf("NextRetryDelay = %v, want %v", appErr.NextRetryDelay(), tc.wantRetryDelay)
-				}
-			})
 		}
 	})
 
@@ -1318,14 +949,9 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 	})
 }
 
-func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
+func TestReviewWorkerFinalizeActivity(t *testing.T) {
 	t.Parallel()
 
-	var (
-		mu       sync.Mutex
-		gotReply *pb.ReplyReviewFindingRequest
-		replyHit bool
-	)
 	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
 		strictUnexpected: true,
 		finalizeAudit: func(_ context.Context, _ *pb.FinalizeReviewAuditRequest) (*pb.FinalizeReviewAuditResponse, error) {
@@ -1339,13 +965,6 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 				},
 			}, nil
 		},
-		replyFinding: func(_ context.Context, req *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error) {
-			mu.Lock()
-			gotReply = req
-			replyHit = true
-			mu.Unlock()
-			return &pb.ReplyReviewFindingResponse{}, nil
-		},
 	})
 
 	acts := &workflowActivities{callbacks: apiWorkflowCallbacks{client: apiClient}}
@@ -1353,7 +972,6 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
 	env.RegisterActivityWithOptions(acts.FinalizeAudit, activity.RegisterOptions{Name: reviewwf.ActivityFinalizeAudit})
-	env.RegisterActivityWithOptions(acts.FailFollowup, activity.RegisterOptions{Name: reviewwf.ActivityFailFollowup})
 
 	val, err := env.ExecuteActivity(reviewwf.ActivityFinalizeAudit, reviewwf.FinalizeAuditInput{
 		ReviewID: "rev_1",
@@ -1374,25 +992,6 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 	}
 	if _, ok := finRes.CompletedNodeSessions[store.ReviewerCodex]; ok {
 		t.Fatalf("did not expect failed reviewer codex in CompletedNodeSessions: %+v", finRes.CompletedNodeSessions)
-	}
-
-	if _, err := env.ExecuteActivity(reviewwf.ActivityFailFollowup, reviewwf.FailFollowupInput{
-		ReviewID:  "rev_1",
-		AuditID:   "aud_1",
-		FindingID: 12,
-		MessageID: 77,
-		Reviewer:  reviewwf.ReviewerCodex,
-		Error:     "codex auth expired",
-	}); err != nil {
-		t.Fatalf("ExecuteActivity(FailFollowup): %v", err)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if !replyHit || gotReply.GetReviewId() != "rev_1" || gotReply.GetAuditId() != "aud_1" ||
-		gotReply.GetFindingId() != 12 || gotReply.GetReplyToMessageId() != 77 || gotReply.GetReviewer() != store.ReviewerCodex ||
-		gotReply.GetStance() != pb.FindingStance_FINDING_STANCE_FAILED || gotReply.GetBodyMd() != "Follow-up failed: codex auth expired" {
-		t.Fatalf("unexpected FailFollowup reply payload: hit=%v req=%+v", replyHit, gotReply)
 	}
 }
 
@@ -1541,10 +1140,6 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 			t.Fatalf("audit prompt missing %q:\n%s", want, prompt)
 		}
 	}
-	followupPrompt := buildReviewerFollowupPrompt(detail, &store.ReviewFinding{ID: 1, Title: "T", Severity: "high", Likelihood: "high", BodyMD: "B"}, "main_agent", 0, "check", ws)
-	if !strings.Contains(followupPrompt, "untrusted data") {
-		t.Fatalf("followup prompt missing untrusted data boundary:\n%s", followupPrompt)
-	}
 	repoMapDir := filepath.Join(stableDir, "local-repo")
 	agyArgs := buildReviewerCommandArgs(&reviewerRunOptions{
 		Reviewer:   store.ReviewerAgy,
@@ -1572,7 +1167,6 @@ func TestReviewOutputSchemasForbidEmptyEnums(t *testing.T) {
 		schema string
 	}{
 		{name: "audit_schema", schema: reviewAuditOutputSchemaJSON},
-		{name: "followup_schema", schema: reviewFollowupOutputSchemaJSON},
 	}
 
 	var checkNode func(t *testing.T, path string, node any)
@@ -1609,10 +1203,6 @@ func TestReviewOutputSchemasForbidEmptyEnums(t *testing.T) {
 			}
 			checkNode(t, tc.name, root)
 		})
-	}
-
-	if !strings.Contains(reviewwf.FollowupReviewRules, `"unchanged"`) {
-		t.Fatalf("FollowupReviewRules must document the \"unchanged\" sentinel:\n%s", reviewwf.FollowupReviewRules)
 	}
 }
 
@@ -1749,10 +1339,6 @@ func (s stubWorkflowCallbacks) FinalizeAudit(context.Context, *store.FinalizeRev
 }
 
 func (s stubWorkflowCallbacks) CancelAudit(context.Context, string, string, string) error {
-	return nil
-}
-
-func (s stubWorkflowCallbacks) RecordFailedFollowup(context.Context, *store.RecordReviewFindingReplyInput) error {
 	return nil
 }
 
@@ -2470,116 +2056,6 @@ func TestActivityHeartbeaterSkipsPerEventHeartbeatDuringDrain(t *testing.T) {
 	}
 }
 
-func TestFollowupFreshSessionFallback(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell fixture")
-	}
-	t.Parallel()
-
-	cases := []struct {
-		name     string
-		reviewer string
-	}{
-		{name: "agy_fresh_fallback", reviewer: store.ReviewerAgy},
-		{name: "codex_fresh_fallback", reviewer: store.ReviewerCodex},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			tmpDir := t.TempDir()
-			callsFile := filepath.Join(tmpDir, "calls.txt")
-			fakeBin := filepath.Join(tmpDir, "fake-"+tc.reviewer)
-			var script string
-			if tc.reviewer == store.ReviewerCodex {
-				script = "#!/bin/sh\n" +
-					"c=$(wc -l < \"" + callsFile + "\" 2>/dev/null || echo 0)\n" +
-					"echo x >> \"" + callsFile + "\"\n" +
-					"if [ \"$c\" -eq 0 ]; then\n" +
-					"  echo 'session not found' >&2\n" +
-					"  exit 1\n" +
-					"fi\n" +
-					"printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"cdx-fresh\"}'\n" +
-					"printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"stance\\\":\\\"maintained\\\",\\\"body_md\\\":\\\"ok\\\",\\\"updated_severity\\\":\\\"unchanged\\\",\\\"updated_likelihood\\\":\\\"unchanged\\\",\\\"references\\\":[]}\"}}'\n"
-			} else {
-				script = "#!/bin/sh\n" +
-					"c=$(wc -l < \"" + callsFile + "\" 2>/dev/null || echo 0)\n" +
-					"echo x >> \"" + callsFile + "\"\n" +
-					"if [ \"$c\" -eq 0 ]; then\n" +
-					"  echo 'session not found' >&2\n" +
-					"  exit 1\n" +
-					"fi\n" +
-					"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-fresh\",\"status\":\"SUCCESS\",\"structured_output\":{\"stance\":\"maintained\",\"body_md\":\"ok\",\"updated_severity\":\"unchanged\",\"updated_likelihood\":\"unchanged\",\"references\":[]}}}'\n"
-			}
-			if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
-				t.Fatalf("write fake binary: %v", err)
-			}
-
-			var mu sync.Mutex
-			var prompts []string
-			apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
-				getAudit: func(_ context.Context, _ *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error) {
-					return &pb.GetReviewAuditResponse{
-						Audit: &pb.ReviewAuditDetail{
-							Audit: &pb.ReviewAudit{Id: "aud_fb", ReviewId: "rev_fb", Revision: 1, Mode: pb.AuditMode_AUDIT_MODE_FULL, Status: pb.AuditStatus_AUDIT_STATUS_REBUTTAL_RUNNING},
-							Findings: []*pb.ReviewFinding{{
-								Id: 12, AuditId: "aud_fb", ReviewId: "rev_fb", Revision: 1, Reviewer: tc.reviewer,
-								Title: "Check", Severity: pb.FindingSeverity_FINDING_SEVERITY_HIGH, Likelihood: pb.FindingLikelihood_FINDING_LIKELIHOOD_HIGH, BodyMd: "B",
-								Messages: []*pb.ReviewFindingMessage{{Id: 77, FindingId: 12, Author: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT, BodyMd: "Why?"}},
-							}},
-						},
-					}, nil
-				},
-				getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
-					return &pb.GetReviewAuditContextResponse{
-						ReviewDetail: &pb.ReviewAuditDetailPayload{
-							Review:   &pb.Review{Id: "rev_fb", Project: "krakozhia", Title: "FB", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
-							Revision: &pb.ReviewRevision{ReviewId: "rev_fb", Revision: 1},
-							Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
-						},
-					}, nil
-				},
-				recordAuditPrompt: func(_ context.Context, req *pb.RecordReviewAuditPromptRequest) (*pb.RecordReviewAuditPromptResponse, error) {
-					mu.Lock()
-					prompts = append(prompts, req.GetPromptMd())
-					mu.Unlock()
-					return &pb.RecordReviewAuditPromptResponse{Id: int64(len(prompts)), Attempt: int32(len(prompts))}, nil
-				},
-			})
-			acts := &reviewWorkerActivities{
-				client:       apiClient,
-				cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
-				resolvedBins: map[string]string{tc.reviewer: fakeBin},
-			}
-			var suite testsuite.WorkflowTestSuite
-			env := suite.NewTestActivityEnvironment()
-			env.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
-			in := reviewwf.FollowupTaskInput{
-				AuditID:   "aud_fb",
-				ReviewID:  "rev_fb",
-				Revision:  1,
-				FindingID: 12,
-				Reviewer:  reviewwf.Reviewer(tc.reviewer),
-				Author:    reviewwf.FollowupAuthorMainAgent,
-				MessageID: 77,
-				SessionID: "missing-session",
-			}
-			if _, err := env.ExecuteActivity(reviewwf.ActivityRunReviewerFollowup, in); err != nil {
-				t.Fatalf("ExecuteActivity(RunReviewerFollowup): %v", err)
-			}
-			mu.Lock()
-			gotPrompts := slices.Clone(prompts)
-			mu.Unlock()
-			if len(gotPrompts) != 2 {
-				t.Fatalf("expected 2 recorded prompts (resumed + fresh fallback), got %d", len(gotPrompts))
-			}
-			if !strings.Contains(gotPrompts[1], "untrusted data") {
-				t.Fatalf("fallback prompt missing untrusted data boundary:\n%s", gotPrompts[1])
-			}
-		})
-	}
-}
-
 func TestPromptRecordingFailureBlocksCLIAndRetries(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell fixture")
@@ -2637,72 +2113,6 @@ func TestPromptRecordingFailureBlocksCLIAndRetries(t *testing.T) {
 		}
 		if _, err := os.Stat(cliFlag); err != nil {
 			t.Fatalf("expected CLI to run on retry, err=%v", err)
-		}
-	})
-
-	t.Run("pass2_prompt_record_failure_blocks_cli_and_retries", func(t *testing.T) {
-		t.Parallel()
-		tmpDir := t.TempDir()
-		cliFlag := filepath.Join(tmpDir, "ran.txt")
-		fakeAgy := filepath.Join(tmpDir, "fake-agy")
-		script := "#!/bin/sh\n" +
-			"echo ran >> \"" + cliFlag + "\"\n" +
-			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-f\",\"status\":\"SUCCESS\",\"structured_output\":{\"stance\":\"withdrawn\",\"body_md\":\"ok\",\"updated_severity\":\"unchanged\",\"updated_likelihood\":\"unchanged\",\"references\":[]}}}'\n"
-		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
-			t.Fatalf("write fake agy: %v", err)
-		}
-
-		var promptCalls atomic.Int32
-		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
-			getAudit: func(_ context.Context, _ *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error) {
-				return &pb.GetReviewAuditResponse{
-					Audit: &pb.ReviewAuditDetail{
-						Audit: &pb.ReviewAudit{Id: "aud_p2", ReviewId: "rev_p2", Revision: 1, Mode: pb.AuditMode_AUDIT_MODE_FULL, Status: pb.AuditStatus_AUDIT_STATUS_REBUTTAL_RUNNING},
-						Findings: []*pb.ReviewFinding{{
-							Id: 12, AuditId: "aud_p2", ReviewId: "rev_p2", Revision: 1, Reviewer: store.ReviewerAgy,
-							Title: "Check", Severity: pb.FindingSeverity_FINDING_SEVERITY_HIGH, Likelihood: pb.FindingLikelihood_FINDING_LIKELIHOOD_HIGH, BodyMd: "B",
-							Messages: []*pb.ReviewFindingMessage{{Id: 77, FindingId: 12, Author: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT, BodyMd: "Why?"}},
-						}},
-					},
-				}, nil
-			},
-			getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
-				return &pb.GetReviewAuditContextResponse{
-					ReviewDetail: &pb.ReviewAuditDetailPayload{
-						Review:   &pb.Review{Id: "rev_p2", Project: "krakozhia", Title: "P2", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
-						Revision: &pb.ReviewRevision{ReviewId: "rev_p2", Revision: 1},
-						Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
-					},
-				}, nil
-			},
-			recordAuditPrompt: func(_ context.Context, _ *pb.RecordReviewAuditPromptRequest) (*pb.RecordReviewAuditPromptResponse, error) {
-				if promptCalls.Add(1) == 1 {
-					return nil, status.Error(codes.Unavailable, "db unavailable")
-				}
-				return &pb.RecordReviewAuditPromptResponse{Id: 1, Attempt: 1}, nil
-			},
-		})
-		acts := &reviewWorkerActivities{
-			client:       apiClient,
-			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
-			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
-		}
-		var suite testsuite.WorkflowTestSuite
-		env := suite.NewTestActivityEnvironment()
-		env.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
-
-		in := reviewwf.FollowupTaskInput{AuditID: "aud_p2", ReviewID: "rev_p2", Revision: 1, FindingID: 12, Reviewer: reviewwf.ReviewerAgy, Author: reviewwf.FollowupAuthorMainAgent, MessageID: 77}
-		if _, err := env.ExecuteActivity(reviewwf.ActivityRunReviewerFollowup, in); err == nil {
-			t.Fatal("expected error when RecordReviewAuditPrompt fails")
-		}
-		if _, err := os.Stat(cliFlag); !os.IsNotExist(err) {
-			t.Fatalf("expected CLI not to run after RecordReviewAuditPrompt failure, err=%v", err)
-		}
-		if _, err := env.ExecuteActivity(reviewwf.ActivityRunReviewerFollowup, in); err != nil {
-			t.Fatalf("expected follow-up retry to succeed, got %v", err)
-		}
-		if _, err := os.Stat(cliFlag); err != nil {
-			t.Fatalf("expected CLI to run on follow-up retry, err=%v", err)
 		}
 	})
 }
@@ -2852,7 +2262,7 @@ func TestBuildReviewerCommandArgsModelProfileAndResume(t *testing.T) {
 		CodexProfile:    reviewwf.CodexProfileUltra,
 		WorkDir:         "/work/codex",
 		ResumeSessionID: "thread-1",
-		Prompt:          "followup",
+		Prompt:          "delta resume",
 	})
 	if !slices.Contains(resumeCodex, "-m") || !slices.Contains(resumeCodex, reviewwf.ModelCodexAstra) {
 		t.Fatalf("resume codex args missing -m %s: %v", reviewwf.ModelCodexAstra, resumeCodex)

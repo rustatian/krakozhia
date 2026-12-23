@@ -125,7 +125,7 @@ func (c *Client) ListReviews(ctx context.Context, project, status string, limit 
 	return out, nil
 }
 
-// GetReviewDetail fetches the full review payload including diffs, notes, comments, and latest audit.
+// GetReviewDetail fetches the full review payload including diffs, notes, and latest audit.
 func (c *Client) GetReviewDetail(ctx context.Context, reviewID string, revision int) (api.ReviewDetailResponse, error) {
 	cleanID := strings.TrimSpace(reviewID)
 	if cleanID == "" {
@@ -159,13 +159,10 @@ func (c *Client) DeleteReview(ctx context.Context, id string) error {
 }
 
 // WatchReview streams review events until an actionable wakeup event arrives, reconnecting on transient failures.
-func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment int64, ignoreApproved bool) (api.ReviewEvent, error) {
+func (c *Client) WatchReview(ctx context.Context, reviewID string, ignoreApproved bool) (api.ReviewEvent, error) {
 	cleanID := strings.TrimSpace(reviewID)
 	if cleanID == "" {
 		return api.ReviewEvent{}, errors.New("review id is required")
-	}
-	if afterComment < 0 {
-		return api.ReviewEvent{}, errors.New("after_comment must be non-negative")
 	}
 
 	var matched api.ReviewEvent
@@ -174,7 +171,6 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 		stream, err := c.reviews.WatchReviewEvents(attemptCtx, &pb.WatchReviewEventsRequest{
 			ReviewId:               cleanID,
 			Role:                   pb.StreamRole_STREAM_ROLE_AGENT,
-			AfterComment:           afterComment,
 			IgnoreApproved:         ignoreApproved,
 			IgnoreApprovedRevision: clampInt32(ignoreApprovedRev),
 		})
@@ -212,7 +208,6 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 					}
 				}
 				if isAgentWakeupEvent(&ev, ignoreApproved) {
-					ev.AfterComment = max(ev.AfterComment, afterComment)
 					matched = ev
 					return true, true, nil
 				}
@@ -230,8 +225,6 @@ func isAgentWakeupEvent(ev *api.ReviewEvent, ignoreApproved bool) bool {
 		return false
 	}
 	switch ev.Event {
-	case "comment.created", "comment.replied":
-		return ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman
 	case "agent_review.ready_for_triage", "findings.fix_approved", "review.deleted":
 		return true
 	case "review.status":

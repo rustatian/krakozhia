@@ -461,7 +461,7 @@ func (s *Store) ApplyReviewAuditSynthesis(ctx context.Context, in *ApplyReviewAu
 		sortedIDs = append(sortedIDs, f.ID)
 		findingNode[f.ID] = cmp.Or(f.NodeKey, f.Reviewer)
 		findingDecision[f.ID] = f.HumanDecision
-		if f.HumanDecision != FindingHumanPending || f.TriageStatus == FindingTriageConfirmed || f.TriageStatus == FindingTriageDisputed {
+		if f.HumanDecision != FindingHumanPending || f.TriageStatus == FindingTriageConfirmed {
 			findingProtected[f.ID] = true
 			if f.DuplicateOfID != nil {
 				keptDuplicate[f.ID] = true

@@ -477,55 +477,6 @@ func TestClampInt32AndTimestamps(t *testing.T) {
 func TestEnumConversionsAndInvalidRejections(t *testing.T) {
 	t.Parallel()
 
-	t.Run("comment author", func(t *testing.T) {
-		t.Parallel()
-		cases := []struct {
-			name string
-			raw  string
-			want pb.CommentAuthor
-		}{
-			{name: "unknown", raw: "other", want: pb.CommentAuthor_COMMENT_AUTHOR_UNSPECIFIED},
-			{name: "human", raw: store.CommentAuthorHuman, want: pb.CommentAuthor_COMMENT_AUTHOR_HUMAN},
-			{name: "agent", raw: store.CommentAuthorAgent, want: pb.CommentAuthor_COMMENT_AUTHOR_AGENT},
-		}
-		for _, tc := range cases {
-			if got := commentAuthorToProto(tc.raw); got != tc.want {
-				t.Fatalf("%s got %v, want %v", tc.name, got, tc.want)
-			}
-		}
-	})
-
-	t.Run("comment status", func(t *testing.T) {
-		t.Parallel()
-		cases := []struct {
-			name      string
-			protoVal  pb.CommentStatus
-			domainVal string
-			wantErr   bool
-		}{
-			{name: "unspecified", protoVal: pb.CommentStatus_COMMENT_STATUS_UNSPECIFIED, domainVal: ""},
-			{name: "open", protoVal: pb.CommentStatus_COMMENT_STATUS_OPEN, domainVal: store.CommentStatusOpen},
-			{name: "addressed", protoVal: pb.CommentStatus_COMMENT_STATUS_ADDRESSED, domainVal: store.CommentStatusAddressed},
-			{name: "resolved", protoVal: pb.CommentStatus_COMMENT_STATUS_RESOLVED, domainVal: store.CommentStatusResolved},
-			{name: "invalid", protoVal: pb.CommentStatus(99), wantErr: true},
-		}
-		for _, tc := range cases {
-			got, err := commentStatusFromProto(tc.protoVal)
-			if tc.wantErr {
-				if !errors.Is(err, store.ErrInvalidInput) {
-					t.Fatalf("%s err = %v, want ErrInvalidInput", tc.name, err)
-				}
-				continue
-			}
-			if err != nil || got != tc.domainVal {
-				t.Fatalf("%s from = (%q, %v), want %q", tc.name, got, err, tc.domainVal)
-			}
-			if gotProto := commentStatusToProto(tc.domainVal); gotProto != tc.protoVal {
-				t.Fatalf("%s to = %v, want %v", tc.name, gotProto, tc.protoVal)
-			}
-		}
-	})
-
 	t.Run("comment side", func(t *testing.T) {
 		t.Parallel()
 		cases := []struct {
@@ -538,7 +489,6 @@ func TestEnumConversionsAndInvalidRejections(t *testing.T) {
 			{name: "after", protoVal: pb.CommentSide_COMMENT_SIDE_AFTER, domainVal: store.SideAfter},
 			{name: "before", protoVal: pb.CommentSide_COMMENT_SIDE_BEFORE, domainVal: store.SideBefore},
 			{name: "general", protoVal: pb.CommentSide_COMMENT_SIDE_GENERAL, domainVal: store.SideGeneral},
-			{name: "file", protoVal: pb.CommentSide_COMMENT_SIDE_FILE, domainVal: store.SideFile},
 			{name: "invalid", protoVal: pb.CommentSide(99), wantErr: true},
 		}
 		for _, tc := range cases {
@@ -713,7 +663,6 @@ func TestEnumConversionsAndInvalidRejections(t *testing.T) {
 			{name: "queued", raw: store.AuditStatusQueued, want: pb.AuditStatus_AUDIT_STATUS_QUEUED},
 			{name: "reviewing", raw: store.AuditStatusReviewing, want: pb.AuditStatus_AUDIT_STATUS_REVIEWING},
 			{name: "awaiting_triage", raw: store.AuditStatusAwaitingTriage, want: pb.AuditStatus_AUDIT_STATUS_AWAITING_TRIAGE},
-			{name: "rebuttal_running", raw: store.AuditStatusRebuttalRunning, want: pb.AuditStatus_AUDIT_STATUS_REBUTTAL_RUNNING},
 			{name: "awaiting_human", raw: store.AuditStatusAwaitingHuman, want: pb.AuditStatus_AUDIT_STATUS_AWAITING_HUMAN},
 			{name: "fixes_approved", raw: store.AuditStatusFixesApproved, want: pb.AuditStatus_AUDIT_STATUS_FIXES_APPROVED},
 			{name: "completed", raw: store.AuditStatusCompleted, want: pb.AuditStatus_AUDIT_STATUS_COMPLETED},
@@ -873,7 +822,6 @@ func TestEnumConversionsAndInvalidRejections(t *testing.T) {
 			{name: "unknown", raw: "other", want: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_UNSPECIFIED},
 			{name: "pending", raw: store.FindingTriagePending, want: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_PENDING},
 			{name: "confirmed", raw: store.FindingTriageConfirmed, want: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_CONFIRMED},
-			{name: "disputed", raw: store.FindingTriageDisputed, want: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_DISPUTED},
 			{name: "dismissed", raw: store.FindingTriageDismissed, want: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_DISMISSED},
 		}
 		for _, tc := range cases {
@@ -910,56 +858,6 @@ func TestEnumConversionsAndInvalidRejections(t *testing.T) {
 			}
 			if gotProto := findingFixDecisionToProto(tc.domainVal); gotProto != tc.protoVal {
 				t.Fatalf("%s to = %v, want %v", tc.name, gotProto, tc.protoVal)
-			}
-		}
-	})
-
-	t.Run("finding message author and stance", func(t *testing.T) {
-		t.Parallel()
-		authorCases := []struct {
-			name string
-			raw  string
-			want pb.FindingMessageAuthor
-		}{
-			{name: "unknown", raw: "other", want: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_UNSPECIFIED},
-			{name: "main_agent", raw: store.FindingMessageAuthorMainAgent, want: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT},
-			{name: "human", raw: store.FindingMessageAuthorHuman, want: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_HUMAN},
-			{name: "reviewer", raw: store.FindingMessageAuthorReviewer, want: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_REVIEWER},
-		}
-		for _, tc := range authorCases {
-			if got := findingMessageAuthorToProto(tc.raw); got != tc.want {
-				t.Fatalf("%s author got %v, want %v", tc.name, got, tc.want)
-			}
-		}
-
-		stanceCases := []struct {
-			name      string
-			protoVal  pb.FindingStance
-			domainVal string
-			wantErr   bool
-		}{
-			{name: "unspecified", protoVal: pb.FindingStance_FINDING_STANCE_UNSPECIFIED, domainVal: ""},
-			{name: "challenge", protoVal: pb.FindingStance_FINDING_STANCE_CHALLENGE, domainVal: store.FindingStanceChallenge},
-			{name: "question", protoVal: pb.FindingStance_FINDING_STANCE_QUESTION, domainVal: store.FindingStanceQuestion},
-			{name: "maintained", protoVal: pb.FindingStance_FINDING_STANCE_MAINTAINED, domainVal: store.FindingStanceMaintained},
-			{name: "revised", protoVal: pb.FindingStance_FINDING_STANCE_REVISED, domainVal: store.FindingStanceRevised},
-			{name: "withdrawn", protoVal: pb.FindingStance_FINDING_STANCE_WITHDRAWN, domainVal: store.FindingStanceWithdrawn},
-			{name: "failed", protoVal: pb.FindingStance_FINDING_STANCE_FAILED, domainVal: store.FindingStanceFailed},
-			{name: "invalid", protoVal: pb.FindingStance(99), wantErr: true},
-		}
-		for _, tc := range stanceCases {
-			got, err := findingStanceFromProto(tc.protoVal)
-			if tc.wantErr {
-				if !errors.Is(err, store.ErrInvalidInput) {
-					t.Fatalf("%s stance err = %v, want ErrInvalidInput", tc.name, err)
-				}
-				continue
-			}
-			if err != nil || got != tc.domainVal {
-				t.Fatalf("%s stance from = (%q, %v), want %q", tc.name, got, err, tc.domainVal)
-			}
-			if gotProto := findingStanceToProto(tc.domainVal); gotProto != tc.protoVal {
-				t.Fatalf("%s stance to = %v, want %v", tc.name, gotProto, tc.protoVal)
 			}
 		}
 	})

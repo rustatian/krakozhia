@@ -305,7 +305,7 @@ func TestClientAuthAndErrorMapping(t *testing.T) {
 		t.Fatalf("expected context.DeadlineExceeded preservation, got %v", err)
 	}
 
-	_, watchErr := client.WatchReview(t.Context(), "rev_1", 0, false)
+	_, watchErr := client.WatchReview(t.Context(), "rev_1", false)
 	watchAPI, ok := errors.AsType[*APIError](watchErr)
 	if !ok || watchAPI.Code != codes.Unauthenticated {
 		t.Fatalf("expected Unauthenticated *APIError from WatchReview, got %v", watchErr)
@@ -506,7 +506,6 @@ func TestClientWatchStreams(t *testing.T) {
 					seenReqs = append(seenReqs, &pb.WatchReviewEventsRequest{
 						ReviewId:               req.GetReviewId(),
 						Role:                   req.GetRole(),
-						AfterComment:           req.GetAfterComment(),
 						IgnoreApproved:         req.GetIgnoreApproved(),
 						IgnoreApprovedRevision: req.GetIgnoreApprovedRevision(),
 					})
@@ -549,11 +548,10 @@ func TestClientWatchStreams(t *testing.T) {
 						return stream.Send(&pb.WatchReviewEventsResponse{
 							Payload: &pb.WatchReviewEventsResponse_Event{
 								Event: &pb.ReviewEvent{
-									Event:            "review.status",
-									ReviewId:         req.GetReviewId(),
-									Revision:         3,
-									Status:           store.ReviewStatusApproved,
-									NextAfterComment: 4, // smaller than requested 10; should clamp to 10.
+									Event:    "review.status",
+									ReviewId: req.GetReviewId(),
+									Revision: 3,
+									Status:   store.ReviewStatusApproved,
 								},
 							},
 						})
@@ -568,11 +566,11 @@ func TestClientWatchStreams(t *testing.T) {
 		}
 		defer func() { _ = client.Close() }()
 
-		ev, err := client.WatchReview(t.Context(), "rev_1", 10, true)
+		ev, err := client.WatchReview(t.Context(), "rev_1", true)
 		if err != nil {
 			t.Fatalf("WatchReview: %v", err)
 		}
-		if ev.Event != "review.status" || ev.Revision != 3 || ev.AfterComment != 10 {
+		if ev.Event != "review.status" || ev.Revision != 3 {
 			t.Fatalf("unexpected WatchReview event: %+v", ev)
 		}
 		if len(seenReqs) != 2 || seenReqs[1].GetIgnoreApprovedRevision() != 2 || seenReqs[1].GetRole() != pb.StreamRole_STREAM_ROLE_AGENT {
@@ -595,7 +593,7 @@ func TestWatchBackoffWithoutLiveEvents(t *testing.T) {
 		{
 			name: "WatchReview_without_live_events",
 			run: func(ctx context.Context, c *Client) error {
-				ev, err := c.WatchReview(ctx, "rev_1", 0, false)
+				ev, err := c.WatchReview(ctx, "rev_1", false)
 				if err == nil && ev.Event != "review.deleted" {
 					return errors.New("unexpected event: " + ev.Event)
 				}
@@ -606,7 +604,7 @@ func TestWatchBackoffWithoutLiveEvents(t *testing.T) {
 			name:      "WatchReview_escalates_after_live_event",
 			afterLive: true,
 			run: func(ctx context.Context, c *Client) error {
-				ev, err := c.WatchReview(ctx, "rev_1", 0, false)
+				ev, err := c.WatchReview(ctx, "rev_1", false)
 				if err == nil && ev.Event != "review.deleted" {
 					return errors.New("unexpected event: " + ev.Event)
 				}
