@@ -1622,7 +1622,13 @@ func materializeReviewAuditNodeWorkspace(
 	for i := range dbSkillPins {
 		dbSkillDirs[i] = dbSkillPins[i].Dir
 	}
-	hostDirs, hostOnlySkills := workerskills.DiscoverHostSkills(workerskills.DefaultHostSkillRoots(extraSkillDirs))
+	var (
+		hostDirs       []string
+		hostOnlySkills []workerskills.HostSkillEntry
+	)
+	if !req.filterSkills {
+		hostDirs, hostOnlySkills = workerskills.DiscoverHostSkills(workerskills.DefaultHostSkillRoots(extraSkillDirs))
+	}
 	skillDirs, hostSkills := workerskills.MergeSkillEntries(dbSkillDirs, dbSkills, hostDirs, hostOnlySkills)
 	bundles, skippedFiles := reviewwf.BuildReviewFileBundles(detail.Files)
 	bundlesMD := strings.TrimSpace(reviewwf.RenderReviewBundlesMD(bundles, skippedFiles))

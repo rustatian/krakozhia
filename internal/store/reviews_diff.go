@@ -31,7 +31,8 @@ var reviewLockfiles = map[string]struct{}{
 
 // IsReviewLockfile reports whether repoPath is a generated dependency lockfile omitted from diffs.
 func IsReviewLockfile(repoPath string) bool {
-	_, ok := reviewLockfiles[path.Base(repoPath)]
+	norm := strings.TrimSpace(strings.ReplaceAll(repoPath, "\\", "/"))
+	_, ok := reviewLockfiles[path.Base(norm)]
 	return ok
 }
 
@@ -45,7 +46,8 @@ func IsBinaryReviewData(data []byte) bool {
 
 // InferReviewLanguage returns the syntax highlight language ID inferred from repoPath.
 func InferReviewLanguage(repoPath string) string {
-	base := strings.ToLower(path.Base(repoPath))
+	norm := strings.TrimSpace(strings.ReplaceAll(repoPath, "\\", "/"))
+	base := strings.ToLower(path.Base(norm))
 	if base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") {
 		return "docker"
 	}
@@ -56,7 +58,7 @@ func InferReviewLanguage(repoPath string) string {
 		return "rust"
 	case ".c", ".h":
 		return "c"
-	case ".cc", ".cpp", ".cxx", ".hpp":
+	case ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx":
 		return "cpp"
 	case ".php":
 		return "php"
@@ -70,7 +72,7 @@ func InferReviewLanguage(repoPath string) string {
 		return "yaml"
 	case ".json":
 		return "json"
-	case ".md":
+	case ".md", ".mdx":
 		return "markdown"
 	case ".sh", ".bash", ".zsh", ".fish":
 		return "shell"
@@ -84,6 +86,16 @@ func InferReviewLanguage(repoPath string) string {
 		return "swift"
 	case ".py":
 		return "python"
+	case ".tf", ".hcl":
+		return "terraform"
+	case ".rb":
+		return "ruby"
+	case ".kt":
+		return "kotlin"
+	case ".cs":
+		return "csharp"
+	case ".proto":
+		return "protobuf"
 	default:
 		return ""
 	}

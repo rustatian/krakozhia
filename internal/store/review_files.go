@@ -1,7 +1,6 @@
 package store
 
 import (
-	"path"
 	"slices"
 	"strings"
 )
@@ -16,27 +15,22 @@ func appendReviewFilePath(out []string, filePath, changeType, omittedReason stri
 	return out
 }
 
-func appendReviewFileLanguage(langs []string, filePath, language string) []string {
-	addToken := func(raw string) {
-		norm, err := NormalizeLanguage(raw)
-		if err != nil {
-			return
-		}
-		langs = append(langs, norm)
-	}
-	if language != "" {
-		addToken(language)
+func appendReviewFileLanguage(langs []string, filePath, language, changeType, omittedReason string) []string {
+	if changeType == FileChangeContext || strings.TrimSpace(omittedReason) != "" || IsReviewLockfile(filePath) {
 		return langs
 	}
-	base := strings.ToLower(path.Base(filePath))
-	if base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") {
-		addToken("docker")
+	raw := strings.TrimSpace(language)
+	if raw == "" {
+		raw = InferReviewLanguage(filePath)
+	}
+	if raw == "" {
 		return langs
 	}
-	if ext := strings.TrimPrefix(strings.ToLower(path.Ext(base)), "."); ext != "" {
-		addToken(ext)
+	norm, err := NormalizeLanguage(raw)
+	if err != nil {
+		return langs
 	}
-	return langs
+	return append(langs, norm)
 }
 
 // CollectReviewFilePaths returns sorted unique non-skipped review file paths suitable for skill path matching.
@@ -55,7 +49,7 @@ func CollectReviewLanguages(files []ReviewFile) []string {
 	var langs []string
 	for i := range files {
 		f := &files[i]
-		langs = appendReviewFileLanguage(langs, f.Path, f.Language)
+		langs = appendReviewFileLanguage(langs, f.Path, f.Language, f.ChangeType, f.OmittedReason)
 	}
 	slices.Sort(langs)
 	return slices.Compact(langs)
@@ -77,7 +71,7 @@ func CollectReviewFileMetaLanguages(files []ReviewFileMeta) []string {
 	var langs []string
 	for i := range files {
 		f := &files[i]
-		langs = appendReviewFileLanguage(langs, f.Path, f.Language)
+		langs = appendReviewFileLanguage(langs, f.Path, f.Language, f.ChangeType, f.OmittedReason)
 	}
 	slices.Sort(langs)
 	return slices.Compact(langs)

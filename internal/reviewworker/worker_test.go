@@ -3141,3 +3141,103 @@ func TestResolveFreshCodexProfileAndValidateConfigAndSynthesisIDs(t *testing.T) 
 		t.Fatal("expected error for unknown dismissal finding ID")
 	}
 }
+
+func TestMaterializeWorkspaceFilterSkillsExcludesHostSkills(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	extraSkillDir := filepath.Join(tmpDir, "host-skills")
+	unrelatedDir := filepath.Join(extraSkillDir, "unrelated-host-skill")
+	if err := os.MkdirAll(unrelatedDir, 0o700); err != nil {
+		t.Fatalf("mkdir unrelated host skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(unrelatedDir, "SKILL.md"), []byte("---\nname: unrelated-host-skill\ndescription: Host only.\n---\n# Unrelated\n"), 0o600); err != nil {
+		t.Fatalf("write unrelated host skill: %v", err)
+	}
+
+	mainBytes := []byte("---\nname: code-security\ndescription: Security rules.\n---\n# Code Security\n")
+	files := []store.ReviewSkillFile{
+		{SkillName: "code-security", RelPath: "SKILL.md", Content: mainBytes, SHA256: store.SHA256Hex(mainBytes)},
+	}
+	hash := store.ComputeReviewSkillContentHash(files, "")
+	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getAuditContext: func(_ context.Context, _ *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+			return &pb.GetReviewAuditContextResponse{
+				ReviewDetail: &pb.ReviewAuditDetailPayload{
+					Review:   &pb.Review{Id: "rev_filter", Project: "krakozhia", Title: "Filter", Branch: "feat/filter", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+					Revision: &pb.ReviewRevision{ReviewId: "rev_filter", Revision: 1},
+					Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "go", AfterContent: "package main\n"}},
+				},
+				ReviewSkills: []*pb.ReviewSkill{{Name: "code-security", Description: "Security rules.", ContentHash: hash, Enabled: true}},
+			}, nil
+		},
+		getSkill: func(_ context.Context, _ *pb.GetReviewSkillRequest) (*pb.GetReviewSkillResponse, error) {
+			return &pb.GetReviewSkillResponse{
+				Skill: &pb.ReviewSkill{Name: "code-security", Description: "Security rules.", ContentHash: hash, Enabled: true},
+				Files: []*pb.ReviewSkillFile{{RelPath: "SKILL.md", Content: mainBytes, Sha256: files[0].SHA256}},
+			}, nil
+		},
+	})
+
+	cases := []struct {
+		name         string
+		nodeKey      string
+		lens         string
+		filterSkills bool
+		skillNames   []string
+		wantHost     bool
+	}{
+		{
+			name:         "filter_skills_true",
+			nodeKey:      "agy:correctness-security",
+			lens:         reviewwf.LensCorrectnessSecurity,
+			filterSkills: true,
+			skillNames:   []string{"code-security"},
+			wantHost:     false,
+		},
+		{
+			name:         "filter_skills_false",
+			nodeKey:      store.ReviewerCodex,
+			filterSkills: false,
+			wantHost:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, filepath.Join(tmpDir, tc.name), nil, []string{extraSkillDir}, repoFetchConfig{}, workspaceRequest{
+				reviewer:     store.ReviewerAgy,
+				nodeKey:      tc.nodeKey,
+				lens:         tc.lens,
+				filterSkills: tc.filterSkills,
+				skillNames:   tc.skillNames,
+				reviewID:     "rev_filter",
+				revision:     1,
+				mode:         store.AuditModeFull,
+			})
+			if err != nil {
+				t.Fatalf("materializeReviewAuditNodeWorkspace: %v", err)
+			}
+			t.Cleanup(func() { _ = ws.Close() })
+
+			catalogRaw, err := os.ReadFile(ws.hostSkillsPath)
+			if err != nil {
+				t.Fatalf("read HOST_SKILLS.md: %v", err)
+			}
+			catalog := string(catalogRaw)
+			if !strings.Contains(catalog, "`code-security`") {
+				t.Fatalf("expected code-security in HOST_SKILLS.md:\n%s", catalog)
+			}
+			if gotHost := strings.Contains(catalog, "`unrelated-host-skill`"); gotHost != tc.wantHost {
+				t.Fatalf("HOST_SKILLS.md contains unrelated-host-skill=%t, want %t:\n%s", gotHost, tc.wantHost, catalog)
+			}
+			if gotDir := slices.Contains(ws.skillDirs, extraSkillDir); gotDir != tc.wantHost {
+				t.Fatalf("skillDirs contains %q=%t, want %t (dirs=%v)", extraSkillDir, gotDir, tc.wantHost, ws.skillDirs)
+			}
+			_, statErr := os.Lstat(filepath.Join(ws.workDir, ".agents", "skills", "unrelated-host-skill"))
+			if gotLink := statErr == nil; gotLink != tc.wantHost {
+				t.Fatalf(".agents/skills/unrelated-host-skill exists=%t, want %t (err=%v)", gotLink, tc.wantHost, statErr)
+			}
+		})
+	}
+}

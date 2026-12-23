@@ -42,10 +42,10 @@ func NewSkillsCmd(env *clibase.Env) *cobra.Command {
 		Short:   "Sync and manage database-backed code review skills",
 		Long: `Upload, list, inspect, and delete multi-file review skills stored in PostgreSQL (review_skills and review_skill_files).
 Synced skills validate SKILL.md YAML frontmatter, preserve per-skill overlay_md and scope metadata across file syncs, and materialize into review workers via a content-hash cache.`,
-		Example: `  krakozhia skills sync rust-review unsafe-checker code-security
+		Example: `  krakozhia skills sync rust-best-practices rust-ffi code-security
   krakozhia skills list --project krakozhia --include-general --languages go --include-agnostic
-  krakozhia skills show rust-review
-  krakozhia skills delete rust-review`,
+  krakozhia skills show rust-best-practices
+  krakozhia skills delete rust-best-practices`,
 		RunE: clibase.RunCommandGroup,
 	}
 
@@ -86,8 +86,8 @@ func newSkillsSyncCmd(env *clibase.Env) *cobra.Command {
 		Short: "Validate and upload review skills from local directories",
 		Long: `Scan a local skills root (or a single skill directory containing SKILL.md), validate each SKILL.md frontmatter locally, reject nested symlinks, and upsert changed skills into krakozhia.
 Existing project, languages, path_patterns, lenses, overlay_md, and enabled values are preserved unless the matching flag is explicitly set.`,
-		Example: `  krakozhia skills sync --only rust-review,use-modern-go --dry-run
-  krakozhia skills sync --from ~/.agents/skills/rust-review --languages rust --overlay rust-overlay.md`,
+		Example: `  krakozhia skills sync --only rust-best-practices,use-modern-go --dry-run
+  krakozhia skills sync --from ~/.agents/skills/rust-best-practices --languages rust --overlay rust-overlay.md`,
 		RunE: func(c *cobra.Command, args []string) error {
 			onlyChanged := c.Flags().Changed("only")
 			requested, explicitSelection, err := parseRequestedSkillNames(args, onlyRaw, onlyChanged)
