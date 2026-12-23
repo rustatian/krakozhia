@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use crate::api::{ReviewAuditDetail, ReviewDetail, ReviewStreamEvent, ReviewStreamItem};
+use crate::api::{
+    ReviewAuditDetail, ReviewAuditRunPrompt, ReviewDetail, ReviewStreamEvent, ReviewStreamItem,
+};
 use crate::pb;
 use crate::rex::{RexBlockedKind, RexStatusReport, RexStatusState};
 
@@ -53,6 +55,14 @@ pub struct ToastState {
     pub remaining_ticks: u16,
 }
 
+/// Action deferred while confirming whether to discard unsaved draft text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingLeaveAction {
+    Quit,
+    BackToInbox,
+    DiscardComposer,
+}
+
 /// Active overlay dialog state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
@@ -73,9 +83,24 @@ pub enum ModalState {
         loading: bool,
         error: Option<String>,
         selected_index: usize,
+        prompts: Vec<ReviewAuditRunPrompt>,
     },
     Search {
         query: String,
+    },
+    DesignDoc {
+        scroll: usize,
+    },
+    UnsavedDrafts {
+        action: PendingLeaveAction,
+    },
+    SubmitFixPlan {
+        queued_count: usize,
+        use_queued: bool,
+    },
+    RevisionPicker {
+        compare: bool,
+        selected_index: usize,
     },
 }
 
@@ -297,6 +322,10 @@ impl AppState {
                         | ModalState::ConfirmApprove { .. }
                         | ModalState::StartAudit { .. }
                         | ModalState::Prompts { .. }
+                        | ModalState::DesignDoc { .. }
+                        | ModalState::SubmitFixPlan { .. }
+                        | ModalState::RevisionPicker { .. }
+                        | ModalState::UnsavedDrafts { .. }
                 )
             ) {
                 self.modal = None;

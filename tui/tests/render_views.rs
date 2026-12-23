@@ -1,0 +1,661 @@
+use krakozhia_tui::api::{
+    InjectedContextItem, ReviewAudit, ReviewAuditDetail, ReviewAuditRun, ReviewAuditRunPrompt,
+    ReviewAuditSummary, ReviewComment, ReviewCommentThread, ReviewDetail, ReviewFileMeta,
+    ReviewFinding, ReviewFindingMessage, ReviewGraphEdge, ReviewInfo, ReviewRevision,
+    ReviewRevisionInfo, ReviewSummary, ReviewTestEntry,
+};
+use krakozhia_tui::diff::{DiffDocument, DiffFileStatus, SyntaxHighlighter};
+use krakozhia_tui::pb;
+use krakozhia_tui::state::{
+    AppState, ComposerState, ComposerTarget, DetailState, DetailTab, FileCacheKey,
+    InboxStatusFilter, ModalState, PendingLeaveAction, Route, SPINNER_FRAMES,
+};
+use krakozhia_tui::ui::render;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::buffer::Buffer;
+
+fn render_to_buffer(state: &AppState, width: u16, height: u16) -> Buffer {
+    let highlighter = SyntaxHighlighter::new();
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).expect("create test terminal");
+    terminal
+        .draw(|frame| render(frame, state, &highlighter))
+        .expect("draw frame");
+    terminal.backend().buffer().clone()
+}
+
+fn buffer_text(buf: &Buffer) -> String {
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            if let Some(cell) = buf.cell((x, y)) {
+                out.push_str(cell.symbol());
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn find_char_positions(buf: &Buffer, target: char) -> Vec<(u16, u16)> {
+    let sym = target.to_string();
+    let mut positions = Vec::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            if let Some(cell) = buf.cell((x, y))
+                && cell.symbol() == sym
+            {
+                positions.push((x, y));
+            }
+        }
+    }
+    positions
+}
+
+fn sample_inbox_state() -> AppState {
+    let mut state = AppState::new();
+    state.connected = true;
+    state.inbox.status_filter = InboxStatusFilter::Active;
+    state.inbox.search_query = "auth".to_string();
+    state.inbox.reviews = vec![
+        ReviewSummary {
+            review: ReviewInfo {
+                id: "rev_1".to_string(),
+                project: "krakozhia".to_string(),
+                title: "Add auth token check".to_string(),
+                branch: "feat/auth".to_string(),
+                status: pb::ReviewStatus::Open,
+                current_revision: 2,
+                updated_at: Some(1_760_000_000),
+                ..Default::default()
+            },
+            file_count: 4,
+            added_lines: 42,
+            deleted_lines: 7,
+            open_comment_count: 3,
+            latest_revision_status: pb::RevisionStatus::Ready,
+            audit_summary: Some(ReviewAuditSummary {
+                audit_id: "aud_1".to_string(),
+                revision: 2,
+                status: pb::AuditStatus::Reviewing,
+                total_reviewers: 3,
+                done_reviewers: 1,
+                failed_reviewers: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ReviewSummary {
+            review: ReviewInfo {
+                id: "rev_2".to_string(),
+                project: "krakozhia".to_string(),
+                title: "Refactor auth middleware".to_string(),
+                branch: "refactor/auth".to_string(),
+                status: pb::ReviewStatus::ChangesRequested,
+                current_revision: 1,
+                updated_at: Some(1_759_999_000),
+                ..Default::default()
+            },
+            file_count: 2,
+            added_lines: 10,
+            deleted_lines: 5,
+            open_comment_count: 0,
+            latest_revision_status: pb::RevisionStatus::Ready,
+            audit_summary: None,
+            ..Default::default()
+        },
+    ];
+    state
+}
+
+fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
+    let mut state = AppState::new();
+    state.connected = true;
+    state.route = Route::Detail {
+        review_id: "rev_1".to_string(),
+    };
+
+    let mut edges = vec![
+        ReviewGraphEdge {
+            from_node: "gate".to_string(),
+            to_node: "planner".to_string(),
+            label: String::new(),
+            style: "solid".to_string(),
+        },
+        ReviewGraphEdge {
+            from_node: "planner".to_string(),
+            to_node: "agy:security".to_string(),
+            label: "risk".to_string(),
+            style: "solid".to_string(),
+        },
+        ReviewGraphEdge {
+            from_node: "planner".to_string(),
+            to_node: "agy:perf".to_string(),
+            label: String::new(),
+            style: "dashed".to_string(),
+        },
+        ReviewGraphEdge {
+            from_node: "agy:security".to_string(),
+            to_node: "synthesizer".to_string(),
+            label: String::new(),
+            style: "solid".to_string(),
+        },
+        ReviewGraphEdge {
+            from_node: "agy:perf".to_string(),
+            to_node: "synthesizer".to_string(),
+            label: String::new(),
+            style: "solid".to_string(),
+        },
+    ];
+    if include_self_loop {
+        edges.push(ReviewGraphEdge {
+            from_node: "agy:security".to_string(),
+            to_node: "agy:security".to_string(),
+            label: "retry".to_string(),
+            style: "dashed".to_string(),
+        });
+    }
+
+    let detail = ReviewDetail {
+        url: "http://127.0.0.1:8080/reviews/rev_1".to_string(),
+        audit_workflow_url: "http://127.0.0.1:8233/namespaces/default/workflows/aud_1".to_string(),
+        agent_online: true,
+        review: ReviewInfo {
+            id: "rev_1".to_string(),
+            project: "krakozhia".to_string(),
+            title: "Audit graph demo".to_string(),
+            branch: "feat/graph".to_string(),
+            base_ref: "main".to_string(),
+            design_doc_md: "# Design Doc\n\nExplain the graph architecture.".to_string(),
+            status: pb::ReviewStatus::Open,
+            current_revision: 2,
+            ..Default::default()
+        },
+        revisions: vec![
+            ReviewRevisionInfo {
+                revision: 1,
+                head_sha: "aaaa1111".to_string(),
+                step_summary_md: "Initial draft".to_string(),
+                status: pb::RevisionStatus::Ready,
+                ..Default::default()
+            },
+            ReviewRevisionInfo {
+                revision: 2,
+                head_sha: "bbbb2222".to_string(),
+                step_summary_md: "Address audit notes".to_string(),
+                status: pb::RevisionStatus::Ready,
+                ..Default::default()
+            },
+        ],
+        revision: ReviewRevision {
+            review_id: "rev_1".to_string(),
+            revision: 2,
+            head_sha: "bbbb2222".to_string(),
+            summary_md: "Implements safe token checks across handlers.".to_string(),
+            step_summary_md: "Added unit tests and fixed edge case.".to_string(),
+            tests: vec![ReviewTestEntry {
+                command: "cargo test".to_string(),
+                scope: "tui".to_string(),
+                passed: true,
+                summary: "24 passed".to_string(),
+            }],
+            reading_order: vec![
+                "tui/src/auth/token.rs".to_string(),
+                "tui/src/main.rs".to_string(),
+            ],
+            status: pb::RevisionStatus::Ready,
+            ..Default::default()
+        },
+        files_meta: vec![
+            ReviewFileMeta {
+                id: 101,
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                path: "tui/src/auth/token.rs".to_string(),
+                change_type: pb::FileChangeType::Modified,
+                language: "rust".to_string(),
+                added_lines: 3,
+                deleted_lines: 1,
+                viewed: true,
+                ..Default::default()
+            },
+            ReviewFileMeta {
+                id: 102,
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                path: "tui/src/main.rs".to_string(),
+                change_type: pb::FileChangeType::Added,
+                language: "rust".to_string(),
+                added_lines: 12,
+                deleted_lines: 0,
+                viewed: false,
+                ..Default::default()
+            },
+        ],
+        compare_files_meta: Vec::new(),
+        comments: vec![ReviewCommentThread {
+            root: ReviewComment {
+                id: 50,
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                file_path: "tui/src/auth/token.rs".to_string(),
+                side: pb::CommentSide::After,
+                start_line: 2,
+                end_line: 2,
+                author: pb::CommentAuthor::Human,
+                body: "Check empty token rejection here.".to_string(),
+                status: pb::CommentStatus::Open,
+                ..Default::default()
+            },
+            replies: vec![ReviewComment {
+                id: 51,
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                parent_id: Some(50),
+                author: pb::CommentAuthor::Agent,
+                body: "Added guard for empty input.".to_string(),
+                status: pb::CommentStatus::Addressed,
+                ..Default::default()
+            }],
+        }],
+        latest_audit: Some(ReviewAuditDetail {
+            audit: ReviewAudit {
+                id: "aud_1".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                mode: pb::AuditMode::Full,
+                status: pb::AuditStatus::Reviewing,
+                triage_summary_md: "One critical issue confirmed; one duplicate hidden."
+                    .to_string(),
+                graph_edges: edges,
+                ..Default::default()
+            },
+            runs: vec![
+                ReviewAuditRun {
+                    id: 1,
+                    node_key: "gate".to_string(),
+                    node_kind: "gate".to_string(),
+                    label: "Gate".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    id: 2,
+                    node_key: "planner".to_string(),
+                    node_kind: "planner".to_string(),
+                    label: "Planner".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    id: 3,
+                    node_key: "agy:security".to_string(),
+                    node_kind: "specialist".to_string(),
+                    label: "Security".to_string(),
+                    model: "gemini-pro".to_string(),
+                    status: pb::AuditRunStatus::Running,
+                    stage_message: "Scanning auth flow".to_string(),
+                    raw_finding_count: 2,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    id: 4,
+                    node_key: "agy:perf".to_string(),
+                    node_kind: "specialist".to_string(),
+                    label: "Perf".to_string(),
+                    status: pb::AuditRunStatus::Skipped,
+                    skip_reason: "No hot loops".to_string(),
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    id: 5,
+                    node_key: "synthesizer".to_string(),
+                    node_kind: "synthesizer".to_string(),
+                    label: "Synthesizer".to_string(),
+                    status: pb::AuditRunStatus::Queued,
+                    ..Default::default()
+                },
+            ],
+            findings: vec![
+                ReviewFinding {
+                    id: 11,
+                    audit_id: "aud_1".to_string(),
+                    review_id: "rev_1".to_string(),
+                    revision: 2,
+                    node_key: "agy:security".to_string(),
+                    found_by_nodes: vec!["agy:security".to_string()],
+                    anchor_verified: Some(true),
+                    severity: pb::FindingSeverity::Critical,
+                    likelihood: pb::FindingLikelihood::High,
+                    category: pb::FindingCategory::Security,
+                    file_path: "tui/src/auth/token.rs".to_string(),
+                    side: pb::CommentSide::After,
+                    start_line: 2,
+                    end_line: 3,
+                    title: "Missing empty token guard".to_string(),
+                    body_md: "Empty tokens bypass verification.".to_string(),
+                    trigger_md: "Pass an empty header string.".to_string(),
+                    suggested_fix_md: "Return Err when token.is_empty().".to_string(),
+                    triage_status: pb::FindingTriageStatus::Confirmed,
+                    human_decision: pb::FindingFixDecision::Approved,
+                    messages: vec![ReviewFindingMessage {
+                        id: 1,
+                        finding_id: 11,
+                        author: pb::FindingMessageAuthor::MainAgent,
+                        stance: pb::FindingStance::Maintained,
+                        body_md: "Verified against handler.".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ReviewFinding {
+                    id: 12,
+                    audit_id: "aud_1".to_string(),
+                    review_id: "rev_1".to_string(),
+                    revision: 2,
+                    node_key: "agy:security".to_string(),
+                    duplicate_of_id: Some(11),
+                    severity: pb::FindingSeverity::Low,
+                    file_path: "tui/src/main.rs".to_string(),
+                    title: "Duplicate token warning".to_string(),
+                    triage_status: pb::FindingTriageStatus::Dismissed,
+                    human_decision: pb::FindingFixDecision::Pending,
+                    ..Default::default()
+                },
+            ],
+            workflow_url: "http://127.0.0.1:8233/namespaces/default/workflows/aud_1".to_string(),
+        }),
+    };
+
+    let mut detail_state = DetailState::new("rev_1");
+    detail_state.apply_detail(detail);
+    detail_state.file_cache.insert(
+        FileCacheKey {
+            revision: 2,
+            compare_revision: 0,
+            path: "tui/src/auth/token.rs".to_string(),
+        },
+        DiffDocument::from_snapshots(
+            "tui/src/auth/token.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            "pub fn check(token: &str) -> bool {\n    !token.is_empty()\n}\n",
+            "pub fn check(token: &str) -> bool {\n    let trimmed = token.trim();\n    !trimmed.is_empty()\n}\n",
+        ),
+    );
+    state.detail = Some(detail_state);
+    state
+}
+
+#[test]
+fn inbox_renders_tabs_spinner_comment_badge_and_filter_at_both_sizes() {
+    let state = sample_inbox_state();
+    for (w, h) in [(80, 24), (160, 45)] {
+        let buf = render_to_buffer(&state, w, h);
+        let text = buffer_text(&buf);
+        for label in [
+            "Active", "Open", "Changes", "Approved", "Archived", "Draft", "All",
+        ] {
+            assert!(
+                text.contains(label),
+                "missing inbox tab '{label}' at {w}x{h}:\n{text}"
+            );
+        }
+        assert!(
+            text.contains(SPINNER_FRAMES[0]),
+            "missing running spinner at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("c:3"),
+            "missing open comment badge at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("auth"),
+            "missing search filter prompt at {w}x{h}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn graph_renders_safely_at_80x24_with_self_loop_and_animates_across_ticks_at_160x45() {
+    // Narrow 80x24 with self-loop must not panic and must show key nodes.
+    let narrow_state = sample_detail_with_graph(true);
+    let narrow_buf = render_to_buffer(&narrow_state, 80, 24);
+    let narrow_text = buffer_text(&narrow_buf);
+    assert!(
+        narrow_text.contains("Gate"),
+        "narrow graph missing Gate:\n{narrow_text}"
+    );
+    assert!(
+        narrow_text.contains("Security") || narrow_text.contains("Graph"),
+        "narrow graph missing active content:\n{narrow_text}"
+    );
+
+    // Wide 160x45 across two animation ticks: spinner and `▸` edge pulse move,
+    // while completed (`✓`) and skipped (`⊘`) markers stay static.
+    let mut wide_state = sample_detail_with_graph(true);
+    let buf_t0 = render_to_buffer(&wide_state, 160, 45);
+    let text_t0 = buffer_text(&buf_t0);
+    let pulse_t0 = find_char_positions(&buf_t0, '▸');
+    let checks_t0 = find_char_positions(&buf_t0, '✓');
+    let skips_t0 = find_char_positions(&buf_t0, '⊘');
+
+    assert!(
+        text_t0.contains(SPINNER_FRAMES[0]),
+        "tick 0 missing frame 0 spinner:\n{text_t0}"
+    );
+    assert!(
+        !pulse_t0.is_empty(),
+        "tick 0 missing active edge pulse marker:\n{text_t0}"
+    );
+    assert!(
+        !checks_t0.is_empty(),
+        "tick 0 missing completed check glyph:\n{text_t0}"
+    );
+    assert!(
+        !skips_t0.is_empty(),
+        "tick 0 missing skipped glyph:\n{text_t0}"
+    );
+
+    wide_state.anim.tick();
+    let buf_t1 = render_to_buffer(&wide_state, 160, 45);
+    let text_t1 = buffer_text(&buf_t1);
+    let pulse_t1 = find_char_positions(&buf_t1, '▸');
+    let checks_t1 = find_char_positions(&buf_t1, '✓');
+    let skips_t1 = find_char_positions(&buf_t1, '⊘');
+
+    assert!(
+        text_t1.contains(SPINNER_FRAMES[1]),
+        "tick 1 missing frame 1 spinner:\n{text_t1}"
+    );
+    assert_ne!(
+        pulse_t0, pulse_t1,
+        "edge pulse marker did not advance across ticks"
+    );
+    assert_eq!(
+        checks_t0, checks_t1,
+        "completed node markers must stay static"
+    );
+    assert_eq!(skips_t0, skips_t1, "skipped node markers must stay static");
+}
+
+#[test]
+fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
+    let mut state = sample_detail_with_graph(false);
+    if let Some(detail) = state.detail.as_mut() {
+        detail.select_tab(DetailTab::Findings);
+        detail.findings_node_filter = Some("agy:security".to_string());
+        detail.show_hidden_findings = true;
+    }
+
+    for (w, h) in [(80, 24), (160, 45)] {
+        let buf = render_to_buffer(&state, w, h);
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains("One critical issue confirmed"),
+            "missing triage summary at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("agy:security"),
+            "missing node filter pill at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("Duplicate token warning"),
+            "missing hidden finding when show_hidden_findings is true at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("Missing empty token guard"),
+            "missing finding detail title at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("Queue"),
+            "missing sticky fix-queue bar at {w}x{h}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn changes_view_renders_compacted_tree_diff_inline_comment_and_viewed_marker() {
+    let mut state = sample_detail_with_graph(false);
+    if let Some(detail) = state.detail.as_mut() {
+        detail.select_tab(DetailTab::Changes);
+        detail.hunk_only = false;
+    }
+
+    for (w, h) in [(80, 24), (160, 45)] {
+        let buf = render_to_buffer(&state, w, h);
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains("token.rs"),
+            "missing file tree entry at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("let trimmed = token.trim();"),
+            "missing diff line text at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("Check empty token rejection here."),
+            "missing inline comment card at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains('✓'),
+            "missing viewed marker at {w}x{h}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn overview_view_renders_summary_tests_reading_order_thread_and_reply_composer() {
+    let mut state = sample_detail_with_graph(false);
+    if let Some(detail) = state.detail.as_mut() {
+        detail.select_tab(DetailTab::OverviewDiscussion);
+        detail.composer = Some(ComposerState {
+            target: ComposerTarget::ThreadReply { parent_id: 50 },
+            body: "Draft reply text".to_string(),
+        });
+    }
+
+    for (w, h) in [(80, 24), (160, 45)] {
+        let buf = render_to_buffer(&state, w, h);
+        let text = buffer_text(&buf);
+        assert!(
+            text.contains("Implements safe token checks"),
+            "missing summary at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("cargo test"),
+            "missing tests table entry at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("tui/src/auth/token.rs"),
+            "missing reading order entry at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("Added guard for empty input."),
+            "missing reply thread text at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("Draft reply text"),
+            "missing reply composer body at {w}x{h}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn modals_render_cleanly_at_80x24_and_160x45() {
+    let cases: [(&str, ModalState, &str); 7] = [
+        (
+            "design doc",
+            ModalState::DesignDoc { scroll: 0 },
+            "Explain the graph architecture",
+        ),
+        (
+            "prompts",
+            ModalState::Prompts {
+                loading: false,
+                error: None,
+                selected_index: 0,
+                prompts: vec![ReviewAuditRunPrompt {
+                    reviewer: "agy:security".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    prompt_md: "Audit auth checks carefully.".to_string(),
+                    injected_context: vec![InjectedContextItem {
+                        name: "security-skill".to_string(),
+                        kind: "skill".to_string(),
+                        description: "Security rules".to_string(),
+                        content_md: "Validate all inputs.".to_string(),
+                    }],
+                    ..Default::default()
+                }],
+            },
+            "Audit auth checks carefully",
+        ),
+        (
+            "delete confirm",
+            ModalState::ConfirmDelete {
+                review_id: "rev_1".to_string(),
+                title: "Audit graph demo".to_string(),
+            },
+            "Delete",
+        ),
+        (
+            "unsaved drafts",
+            ModalState::UnsavedDrafts {
+                action: PendingLeaveAction::Quit,
+            },
+            "Unsaved",
+        ),
+        ("help overlay", ModalState::Help, "Keybindings"),
+        (
+            "submit fix plan",
+            ModalState::SubmitFixPlan {
+                queued_count: 1,
+                use_queued: true,
+            },
+            "Fix Plan",
+        ),
+        (
+            "revision picker",
+            ModalState::RevisionPicker {
+                compare: true,
+                selected_index: 0,
+            },
+            "Revision",
+        ),
+    ];
+
+    for (name, modal, expected) in cases {
+        let mut state = sample_detail_with_graph(false);
+        state.modal = Some(modal);
+        for (w, h) in [(80, 24), (160, 45)] {
+            let buf = render_to_buffer(&state, w, h);
+            let text = buffer_text(&buf);
+            assert!(
+                text.contains(expected),
+                "modal '{name}' missing '{expected}' at {w}x{h}:\n{text}"
+            );
+        }
+    }
+}
