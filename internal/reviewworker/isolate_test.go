@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -305,6 +306,125 @@ func TestIsolatedReviewerAuthSyncBackAndRestore(t *testing.T) {
 			gotTarget, err = os.Readlink(isoAuth)
 			if err != nil || gotTarget != hostAuth {
 				t.Fatalf("re-prepare symlink = %q (err=%v), want %q", gotTarget, err, hostAuth)
+			}
+		})
+	}
+}
+
+func TestIsolatedReviewerPrepareSyncsRegularAuthFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink isolation test")
+	}
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		reviewer    string
+		authRel     string
+		hostContent string
+		isoContent  string
+		staleIso    bool
+		useSyncBack bool
+		wantHost    string
+	}{
+		{
+			name:        "prepare_syncs_refreshed_codex_auth",
+			reviewer:    store.ReviewerCodex,
+			authRel:     ".codex/auth.json",
+			hostContent: "initial-token",
+			isoContent:  "rotated-before-prepare",
+			wantHost:    "rotated-before-prepare",
+		},
+		{
+			name:        "prepare_syncs_refreshed_agy_token",
+			reviewer:    store.ReviewerAgy,
+			authRel:     ".gemini/antigravity-cli/antigravity-oauth-token",
+			hostContent: "initial-token",
+			isoContent:  "rotated-before-prepare",
+			wantHost:    "rotated-before-prepare",
+		},
+		{
+			name:        "prepare_preserves_newer_host_auth_over_stale_regular_file",
+			reviewer:    store.ReviewerCodex,
+			authRel:     ".codex/auth.json",
+			hostContent: "newer-host-token",
+			isoContent:  "stale-token",
+			staleIso:    true,
+			wantHost:    "newer-host-token",
+		},
+		{
+			name:        "sync_back_preserves_newer_host_auth_over_stale_regular_file",
+			reviewer:    store.ReviewerCodex,
+			authRel:     ".codex/auth.json",
+			hostContent: "newer-host-token",
+			isoContent:  "stale-token",
+			staleIso:    true,
+			useSyncBack: true,
+			wantHost:    "newer-host-token",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			workRoot := filepath.Join(t.TempDir(), "work")
+			hostHome := filepath.Join(t.TempDir(), "host-home")
+			hostAuth := filepath.Join(hostHome, filepath.FromSlash(tc.authRel))
+			mustWriteFile(t, hostAuth, tc.hostContent)
+
+			iso, err := PrepareIsolatedReviewerEnv(workRoot, hostHome, tc.reviewer)
+			if err != nil {
+				t.Fatalf("PrepareIsolatedReviewerEnv: %v", err)
+			}
+
+			isoAuth := filepath.Join(workRoot, "_isolated_home", tc.reviewer, filepath.FromSlash(tc.authRel))
+			tmpFile := isoAuth + ".tmp"
+			if err := os.WriteFile(tmpFile, []byte(tc.isoContent), 0o600); err != nil {
+				t.Fatalf("write tmp auth: %v", err)
+			}
+			if err := os.Rename(tmpFile, isoAuth); err != nil {
+				t.Fatalf("rename auth over symlink: %v", err)
+			}
+
+			hostInfo, err := os.Stat(hostAuth)
+			if err != nil {
+				t.Fatalf("stat host auth: %v", err)
+			}
+			isoMtime := hostInfo.ModTime().Add(10 * time.Second)
+			if tc.staleIso {
+				isoMtime = hostInfo.ModTime().Add(-time.Minute)
+			}
+			if err := os.Chtimes(isoAuth, isoMtime, isoMtime); err != nil {
+				t.Fatalf("chtimes isolated auth: %v", err)
+			}
+
+			if tc.useSyncBack {
+				if err := iso.SyncBackAuth(); err != nil {
+					t.Fatalf("SyncBackAuth: %v", err)
+				}
+			} else {
+				if _, err := PrepareIsolatedReviewerEnv(workRoot, hostHome, tc.reviewer); err != nil {
+					t.Fatalf("second PrepareIsolatedReviewerEnv: %v", err)
+				}
+			}
+
+			gotHost, err := os.ReadFile(hostAuth)
+			if err != nil {
+				t.Fatalf("read host auth: %v", err)
+			}
+			if string(gotHost) != tc.wantHost {
+				t.Fatalf("host auth = %q, want %q", string(gotHost), tc.wantHost)
+			}
+			afterInfo, err := os.Stat(hostAuth)
+			if err != nil {
+				t.Fatalf("stat host auth after sync: %v", err)
+			}
+			if afterInfo.Mode().Perm() != 0o600 {
+				t.Fatalf("host auth mode = %o, want 0600", afterInfo.Mode().Perm())
+			}
+			gotTarget, err := os.Readlink(isoAuth)
+			if err != nil || gotTarget != hostAuth {
+				t.Fatalf("restored symlink = %q (err=%v), want %q", gotTarget, err, hostAuth)
 			}
 		})
 	}

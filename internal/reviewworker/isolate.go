@@ -167,34 +167,56 @@ func (h *IsolatedReviewerHome) SyncBackAuth() error {
 		if !info.Mode().IsRegular() {
 			continue
 		}
-		data, readErr := os.ReadFile(link.isolatedPath)
-		if readErr != nil {
-			errs = append(errs, fmt.Errorf("read refreshed auth file %s: %w", link.isolatedPath, readErr))
-			continue
-		}
-		if len(data) == 0 && !strings.HasSuffix(link.isolatedPath, ".lock") {
-			errs = append(errs, fmt.Errorf("refusing to overwrite %s with empty refreshed auth file", link.hostPath))
-			continue
-		}
-		if writeErr := safefs.WriteFileAtomic(link.hostPath, data, 0o600); writeErr != nil {
-			errs = append(errs, fmt.Errorf("sync back host auth file %s: %w", link.hostPath, writeErr))
-			continue
-		}
-		if linkErr := replaceWithSymlinkLocked(link.hostPath, link.isolatedPath); linkErr != nil {
-			errs = append(errs, linkErr)
+		if syncErr := syncBackAuthFileLocked(link); syncErr != nil {
+			errs = append(errs, syncErr)
 		}
 	}
 	return errors.Join(errs...)
 }
 
+func syncBackAuthFileLocked(link isolatedAuthLink) error {
+	isoInfo, err := os.Lstat(link.isolatedPath)
+	if err != nil {
+		return fmt.Errorf("lstat isolated auth file %s: %w", link.isolatedPath, err)
+	}
+	if !isoInfo.Mode().IsRegular() {
+		return nil
+	}
+	if hostInfo, hostErr := os.Stat(link.hostPath); hostErr == nil && isoInfo.ModTime().Before(hostInfo.ModTime()) {
+		return replaceWithSymlinkLocked(link.hostPath, link.isolatedPath)
+	}
+	data, readErr := os.ReadFile(link.isolatedPath)
+	if readErr != nil {
+		return fmt.Errorf("read refreshed auth file %s: %w", link.isolatedPath, readErr)
+	}
+	if len(data) == 0 && !strings.HasSuffix(link.isolatedPath, ".lock") {
+		return fmt.Errorf("refusing to overwrite %s with empty refreshed auth file", link.hostPath)
+	}
+	if writeErr := safefs.WriteFileAtomic(link.hostPath, data, 0o600); writeErr != nil {
+		return fmt.Errorf("sync back host auth file %s: %w", link.hostPath, writeErr)
+	}
+	return replaceWithSymlinkLocked(link.hostPath, link.isolatedPath)
+}
+
 func ensureAuthSymlinkLocked(hostPath, isoPath string) error {
 	info, err := os.Lstat(isoPath)
-	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+	if errors.Is(err, os.ErrNotExist) {
+		return replaceWithSymlinkLocked(hostPath, isoPath)
+	}
+	if err != nil {
+		return fmt.Errorf("lstat isolated auth symlink %s: %w", isoPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
 		if target, readErr := os.Readlink(isoPath); readErr == nil && target == hostPath {
 			return nil
 		}
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("lstat isolated auth symlink %s: %w", isoPath, err)
+		return replaceWithSymlinkLocked(hostPath, isoPath)
+	}
+	if info.Mode().IsRegular() {
+		return syncBackAuthFileLocked(isolatedAuthLink{
+			isolatedPath: isoPath,
+			hostPath:     hostPath,
+		})
 	}
 	return replaceWithSymlinkLocked(hostPath, isoPath)
 }
