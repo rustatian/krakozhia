@@ -87,20 +87,13 @@ type HostSkillEntry struct {
 	Lenses         []string
 }
 
-// DefaultHostSkillRoots returns extraDirs followed by the standard user skill directories.
+// DefaultHostSkillRoots returns only trimmed non-empty extraDirs.
 func DefaultHostSkillRoots(extraDirs []string) []HostSkillRoot {
-	roots := make([]HostSkillRoot, 0, len(extraDirs)+3)
+	roots := make([]HostSkillRoot, 0, len(extraDirs))
 	for _, raw := range extraDirs {
 		if trimmed := strings.TrimSpace(raw); trimmed != "" {
 			roots = append(roots, HostSkillRoot{Dir: trimmed})
 		}
-	}
-	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		roots = append(roots,
-			HostSkillRoot{Dir: filepath.Join(home, ".agents", "skills"), FromUserAgents: true},
-			HostSkillRoot{Dir: filepath.Join(home, ".gemini", "config", "skills")},
-			HostSkillRoot{Dir: filepath.Join(home, ".codex", "skills")},
-		)
 	}
 	return roots
 }

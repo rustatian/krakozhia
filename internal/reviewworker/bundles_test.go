@@ -53,7 +53,7 @@ func TestMaterializeReviewAuditWorkspaceBundles(t *testing.T) {
 		t.TempDir(),
 		nil,
 		nil,
-		repoFetchConfig{},
+		nil,
 		workspaceRequest{
 			reviewer: store.ReviewerAgy,
 			nodeKey:  store.ReviewerAgy,

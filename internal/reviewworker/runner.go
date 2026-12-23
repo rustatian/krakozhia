@@ -222,9 +222,10 @@ type reviewerRunOptions struct {
 	SchemaPath      string
 	OutFile         string
 	ResumeSessionID string
+	Env             []string
 }
 
-func ensureCodexEffortProfile(effort string) (string, error) {
+func ensureCodexEffortProfile(codexHome, effort string) (string, error) {
 	clean := strings.ToLower(strings.TrimSpace(effort))
 	if clean == "" {
 		return "", nil
@@ -235,21 +236,17 @@ func ensureCodexEffortProfile(effort string) (string, error) {
 			return "", fmt.Errorf("invalid codex reasoning effort %q", effort)
 		}
 	}
-	codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+	codexHome = strings.TrimSpace(codexHome)
 	if codexHome == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("resolve home directory for codex profile: %w", err)
-		}
-		codexHome = filepath.Join(home, ".codex")
+		return "", errors.New("isolated codex home directory is required for codex profile")
 	}
 	profileName := "krakozhia-" + clean
 	targetPath := filepath.Join(codexHome, profileName+".config.toml")
 	want := fmt.Appendf(nil, "model_reasoning_effort = %q\n", clean)
-	if existing, err := os.ReadFile(targetPath); err == nil && bytes.Equal(existing, want) { //nolint:gosec // CODEX_HOME is operator-configured and effort is restricted to [a-z0-9_-].
+	if existing, err := os.ReadFile(targetPath); err == nil && bytes.Equal(existing, want) { //nolint:gosec // codexHome is the worker-isolated CODEX_HOME and effort is restricted to [a-z0-9_-].
 		return profileName, nil
 	}
-	if err := os.MkdirAll(codexHome, 0o700); err != nil { //nolint:gosec // CODEX_HOME is operator-configured.
+	if err := os.MkdirAll(codexHome, 0o700); err != nil { //nolint:gosec // codexHome is the worker-isolated CODEX_HOME.
 		return "", fmt.Errorf("create codex home dir: %w", err)
 	}
 	if err := safefs.WriteFileAtomic(targetPath, want, 0o600); err != nil {
@@ -285,7 +282,7 @@ func buildReviewerCommandArgs(opts *reviewerRunOptions) []string {
 	case store.ReviewerCodex:
 		// codex exec resume inherits cwd and profile from the stored thread and does not accept -C, --add-dir, -p, or --subagents.
 		if opts.ResumeSessionID != "" {
-			args := []string{"exec", "resume", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check"}
+			args := []string{"exec", "resume", "--ignore-user-config", "--ignore-rules", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check"}
 			if model := strings.TrimSpace(opts.Model); model != "" {
 				args = append(args, "-m", model)
 			}
@@ -297,7 +294,7 @@ func buildReviewerCommandArgs(opts *reviewerRunOptions) []string {
 			}
 			return append(args, opts.ResumeSessionID, opts.Prompt)
 		}
-		args := []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "-C", opts.WorkDir}
+		args := []string{"exec", "--ignore-user-config", "--ignore-rules", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "-C", opts.WorkDir}
 		if model := strings.TrimSpace(opts.Model); model != "" {
 			args = append(args, "-m", model)
 		}
@@ -361,7 +358,11 @@ func runReviewerCLI(
 	args := buildReviewerCommandArgs(opts)
 	cmd := exec.CommandContext(ctx, opts.Binary, args...) //nolint:gosec // opts.Binary is resolved via exec.LookPath from operator flags or defaults at worker startup.
 	cmd.Dir = opts.WorkDir
-	cmd.Env = workerenv.Filter(os.Environ(), workerenv.Options{})
+	baseEnv := os.Environ()
+	if len(opts.Env) > 0 {
+		baseEnv = stripHostAgentConfigEnv(baseEnv)
+	}
+	cmd.Env = workerenv.Filter(baseEnv, workerenv.Options{Extra: opts.Env})
 	workerenv.ConfigureAgentProcessGroup(cmd)
 
 	stdoutPipe, err := cmd.StdoutPipe()
@@ -786,7 +787,6 @@ func buildAuditPromptInput(
 		HostSkillsPath:      cmp.Or(ws.hostSkillsPath, filepath.Join(reviewSnapshotDir, "HOST_SKILLS.md")),
 		SkillDirs:           ws.skillDirs,
 		RepoMapDir:          ws.repoMapDir,
-		RepoOverlayDir:      ws.repoOverlayDir,
 	}
 	if mode == store.AuditModeDelta && baseRevision > 0 {
 		in.BaseRevision = baseRevision
@@ -800,9 +800,6 @@ func buildAuditPromptInput(
 	}
 	if ws.hasPriorTriage {
 		in.PriorTriagePath = filepath.Join(reviewSnapshotDir, "PRIOR_TRIAGE.md")
-	}
-	if ws.repoOverlayDir != "" {
-		in.RepoOverlayShortSHA = detail.Revision.BaseSHA[:min(12, len(detail.Revision.BaseSHA))]
 	}
 	return in
 }
@@ -961,16 +958,12 @@ func buildReviewerFollowupPrompt(
 		HostSkillsPath:      cmp.Or(ws.hostSkillsPath, filepath.Join(reviewSnapshotDir, "HOST_SKILLS.md")),
 		SkillDirs:           ws.skillDirs,
 		RepoMapDir:          ws.repoMapDir,
-		RepoOverlayDir:      ws.repoOverlayDir,
 	}
 	if ws.hasDesignDoc {
 		in.DesignDocPath = filepath.Join(reviewSnapshotDir, "DESIGN_DOC.md")
 	}
 	if ws.hasPriorTriage {
 		in.PriorTriagePath = filepath.Join(reviewSnapshotDir, "PRIOR_TRIAGE.md")
-	}
-	if ws.repoOverlayDir != "" {
-		in.RepoOverlayShortSHA = detail.Revision.BaseSHA[:min(12, len(detail.Revision.BaseSHA))]
 	}
 	return reviewwf.BuildFollowupPrompt(&in)
 }

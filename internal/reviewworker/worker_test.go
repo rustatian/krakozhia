@@ -177,7 +177,7 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 				SchemaPath: "/tmp/schema.json",
 				OutFile:    "/tmp/out.json",
 			},
-			wantHas:  []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "-C", "/tmp/work", "--output-schema", "/tmp/schema.json", "-o", "/tmp/out.json", "review this"},
+			wantHas:  []string{"exec", "--ignore-user-config", "--ignore-rules", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "-C", "/tmp/work", "--output-schema", "/tmp/schema.json", "-o", "/tmp/out.json", "review this"},
 			wantLack: []string{"--sandbox"},
 		},
 		{
@@ -191,7 +191,7 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 				OutFile:         "/tmp/out.json",
 				ResumeSessionID: "thread-99",
 			},
-			wantHas:  []string{"exec", "resume", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "--output-schema", "/tmp/schema.json", "-o", "/tmp/out.json", "thread-99", "verify delta"},
+			wantHas:  []string{"exec", "resume", "--ignore-user-config", "--ignore-rules", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "--output-schema", "/tmp/schema.json", "-o", "/tmp/out.json", "thread-99", "verify delta"},
 			wantLack: []string{"--sandbox", "-C", "--add-dir"},
 		},
 		{
@@ -207,7 +207,7 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 				SchemaPath: "/tmp/schema.json",
 			},
 			wantHas:  []string{"--no-server", "-p", "review this", "--output-format", "stream-json", "--mode", "plan", "--dangerously-skip-permissions", "--add-dir", "/tmp/ref", "/repo/krakozhia", "/home/user/.agents/skills", "/home/user/.gemini/config/skills", "--json-schema", "/tmp/schema.json"},
-			wantLack: []string{"-r", "--sandbox"},
+			wantLack: []string{"-r", "--sandbox", "--settings"},
 		},
 		{
 			name: "agy_resume_includes_r_flag",
@@ -219,7 +219,7 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 				ResumeSessionID: "conv-123",
 			},
 			wantHas:  []string{"--no-server", "-p", "recheck", "--output-format", "stream-json", "--mode", "plan", "--dangerously-skip-permissions", "-r", "conv-123"},
-			wantLack: []string{"--sandbox"},
+			wantLack: []string{"--sandbox", "--settings"},
 		},
 	}
 
@@ -1545,20 +1545,22 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 	if !strings.Contains(followupPrompt, "untrusted data") {
 		t.Fatalf("followup prompt missing untrusted data boundary:\n%s", followupPrompt)
 	}
-	// Overlay sits under refDir and must not be added as a separate agy workspace root.
-	wsOverlay := &auditWorkspace{refDir: filepath.Join(stableDir, "rev-1"), repoOverlayDir: filepath.Join(stableDir, "rev-1", "repo-0123456789ab")}
+	repoMapDir := filepath.Join(stableDir, "local-repo")
 	agyArgs := buildReviewerCommandArgs(&reviewerRunOptions{
 		Reviewer:   store.ReviewerAgy,
 		Prompt:     "check",
 		WorkDir:    stableDir,
-		RefDir:     wsOverlay.refDir,
-		RepoMapDir: wsOverlay.repoMapDir,
+		RefDir:     ws.refDir,
+		RepoMapDir: repoMapDir,
 	})
-	if slices.Contains(agyArgs, wsOverlay.repoOverlayDir) {
-		t.Fatalf("agy args must not pass repoOverlayDir as --add-dir workspace root: %v", agyArgs)
+	if !slices.Contains(agyArgs, repoMapDir) {
+		t.Fatalf("agy args missing repoMapDir: %v", agyArgs)
 	}
-	if !slices.Contains(agyArgs, wsOverlay.refDir) {
+	if !slices.Contains(agyArgs, ws.refDir) {
 		t.Fatalf("agy args missing refDir: %v", agyArgs)
+	}
+	if slices.Contains(agyArgs, "--settings") {
+		t.Fatalf("agy args must not pass --settings: %v", agyArgs)
 	}
 }
 
@@ -2097,7 +2099,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	})
 
 	// Cold fetch materializes cache, appends overlay, sets executable bit, and wins over host skill.
-	ws1, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
+	ws1, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, []string{hostDir}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("first materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2133,7 +2135,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	}
 
 	// Second audit with identical content hash hits cache (no extra GetReviewSkill RPC).
-	ws2, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
+	ws2, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, []string{hostDir}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("second materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2147,7 +2149,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	mu.Lock()
 	activeResp, activeSkill = respV2, skV2
 	mu.Unlock()
-	ws3, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
+	ws3, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, []string{hostDir}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("third materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2190,7 +2192,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 				}, nil
 			},
 		})
-		ws4, _, err := materializeReviewAuditNodeWorkspace(t.Context(), emptyClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
+		ws4, _, err := materializeReviewAuditNodeWorkspace(t.Context(), emptyClient, workRoot, nil, nil, nil, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull})
 		if err != nil {
 			t.Fatalf("fourth materializeReviewAuditWorkspace: %v", err)
 		}
@@ -2206,7 +2208,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	mu.Lock()
 	activeResp, activeSkill = fileBadResp, fileBadSkill
 	mu.Unlock()
-	if _, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull}); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+	if _, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, []string{hostDir}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull}); err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
 		t.Fatalf("expected file sha256 mismatch error, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(workRoot, workerskills.SkillCacheDirName, "rust-review", fileBadSkill.ContentHash, workerskills.SkillCacheCompleteMarker)); !os.IsNotExist(err) {
@@ -2219,7 +2221,7 @@ func TestMaterializeDBSkillsCacheOverlayAndPrecedence(t *testing.T) {
 	mu.Lock()
 	activeResp, activeSkill = bundleBadResp, bundleBadSkill
 	mu.Unlock()
-	if _, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, []string{hostDir}, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull}); err == nil || !strings.Contains(err.Error(), "content hash mismatch") {
+	if _, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, []string{hostDir}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_skills", revision: 1, mode: store.AuditModeFull}); err == nil || !strings.Contains(err.Error(), "content hash mismatch") {
 		t.Fatalf("expected bundle content hash mismatch error, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(workRoot, workerskills.SkillCacheDirName, "rust-review", bundleBadSkill.ContentHash, workerskills.SkillCacheCompleteMarker)); !os.IsNotExist(err) {
@@ -2271,7 +2273,7 @@ func TestMaterializeDBSkillsRefreshesOnSkillChange(t *testing.T) {
 	})
 	_ = respV1
 
-	ws, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerAgy, nodeKey: store.ReviewerAgy, reviewID: "rev_refresh", revision: 1, mode: store.AuditModeFull})
+	ws, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, nil, workspaceRequest{reviewer: store.ReviewerAgy, nodeKey: store.ReviewerAgy, reviewID: "rev_refresh", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("materializeReviewAuditWorkspace: %v", err)
 	}
@@ -2740,12 +2742,12 @@ func TestReviewerLensAndIsolatedSkillCatalogs(t *testing.T) {
 		},
 	})
 
-	wsCodex, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_iso", revision: 1, mode: store.AuditModeFull})
+	wsCodex, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, nil, workspaceRequest{reviewer: store.ReviewerCodex, nodeKey: store.ReviewerCodex, reviewID: "rev_iso", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("materializeReviewAuditWorkspace(codex): %v", err)
 	}
 	t.Cleanup(func() { _ = wsCodex.Close() })
-	wsAgy, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{reviewer: store.ReviewerAgy, nodeKey: store.ReviewerAgy, reviewID: "rev_iso", revision: 1, mode: store.AuditModeFull})
+	wsAgy, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, nil, workspaceRequest{reviewer: store.ReviewerAgy, nodeKey: store.ReviewerAgy, reviewID: "rev_iso", revision: 1, mode: store.AuditModeFull})
 	if err != nil {
 		t.Fatalf("materializeReviewAuditWorkspace(agy): %v", err)
 	}
@@ -2771,21 +2773,32 @@ func TestRunReviewerCLIScrubsEnv(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell env probe runs on unix")
 	}
-	t.Setenv("KRAKOZHIA_WORKER_GITHUB_TOKEN", "ghp_worker_secret")
 	t.Setenv("GITHUB_TOKEN", "ghp_host_secret")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws_secret")
 	t.Setenv("OPENAI_API_KEY", "sk_openai_secret")
 	t.Setenv("KRAKOZHIA_API_TOKEN", "krk_keep_token")
+	t.Setenv("ANTIGRAVITY_HOME", "/host/.gemini")
+	t.Setenv("CODEX_HOME", "/host/.codex")
+	t.Setenv("XDG_CACHE_HOME", "/host/.cache")
+	t.Setenv("XDG_DATA_HOME", "/host/.local/share")
+	t.Setenv("XDG_STATE_HOME", "/host/.local/state")
 
+	isoHome := filepath.Join(t.TempDir(), "iso-agy")
+	isoXDG := filepath.Join(isoHome, ".config")
 	bin := filepath.Join(t.TempDir(), "fake-agy")
 	probeScript := "#!/bin/sh\n" +
 		"printf 'KRAKOZHIA_API_TOKEN=%s\\n' \"${KRAKOZHIA_API_TOKEN-}\"\n" +
-		"[ -n \"${HOME+x}\" ] && printf 'HOME=\\n'\n" +
+		"printf 'HOME=%s\\n' \"${HOME-}\"\n" +
+		"printf 'XDG_CONFIG_HOME=%s\\n' \"${XDG_CONFIG_HOME-}\"\n" +
 		"[ -n \"${PATH+x}\" ] && printf 'PATH=\\n'\n" +
-		"[ -n \"${KRAKOZHIA_WORKER_GITHUB_TOKEN+x}\" ] && printf 'KRAKOZHIA_WORKER_GITHUB_TOKEN\\n'\n" +
 		"[ -n \"${GITHUB_TOKEN+x}\" ] && printf 'GITHUB_TOKEN\\n'\n" +
 		"[ -n \"${AWS_SECRET_ACCESS_KEY+x}\" ] && printf 'AWS_SECRET_ACCESS_KEY\\n'\n" +
 		"[ -n \"${OPENAI_API_KEY+x}\" ] && printf 'OPENAI_API_KEY\\n'\n" +
+		"[ -n \"${ANTIGRAVITY_HOME+x}\" ] && printf 'ANTIGRAVITY_HOME\\n'\n" +
+		"[ -n \"${CODEX_HOME+x}\" ] && printf 'CODEX_HOME\\n'\n" +
+		"[ -n \"${XDG_CACHE_HOME+x}\" ] && printf 'XDG_CACHE_HOME\\n'\n" +
+		"[ -n \"${XDG_DATA_HOME+x}\" ] && printf 'XDG_DATA_HOME\\n'\n" +
+		"[ -n \"${XDG_STATE_HOME+x}\" ] && printf 'XDG_STATE_HOME\\n'\n" +
 		"exit 0\n"
 	if err := os.WriteFile(bin, []byte(probeScript), 0o700); err != nil {
 		t.Fatalf("write fake-agy: %v", err)
@@ -2796,16 +2809,17 @@ func TestRunReviewerCLIScrubsEnv(t *testing.T) {
 		Prompt:   "check",
 		WorkDir:  t.TempDir(),
 		RefDir:   t.TempDir(),
+		Env:      []string{"HOME=" + isoHome, "XDG_CONFIG_HOME=" + isoXDG},
 	}, nil)
 	if err != nil {
 		t.Fatalf("runReviewerCLI: %v", err)
 	}
-	for _, want := range []string{"HOME=", "PATH="} {
+	for _, want := range []string{"HOME=" + isoHome, "XDG_CONFIG_HOME=" + isoXDG, "PATH="} {
 		if !strings.Contains(res.FinalText, want) {
 			t.Errorf("reviewer env missing %q\noutput:\n%s", want, res.FinalText)
 		}
 	}
-	for _, bad := range []string{"KRAKOZHIA_API_TOKEN=krk_keep_token", "KRAKOZHIA_WORKER_GITHUB_TOKEN", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY"} {
+	for _, bad := range []string{"KRAKOZHIA_API_TOKEN=krk_keep_token", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "OPENAI_API_KEY", "ANTIGRAVITY_HOME", "CODEX_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
 		if strings.Contains(res.FinalText, bad) {
 			t.Errorf("reviewer env leaked %q\noutput:\n%s", bad, res.FinalText)
 		}
@@ -2862,14 +2876,17 @@ func TestBuildReviewerCommandArgsModelProfileAndResume(t *testing.T) {
 }
 
 func TestEnsureCodexEffortProfile(t *testing.T) {
+	t.Parallel()
 	codexHome := filepath.Join(t.TempDir(), "codex-home")
-	t.Setenv("CODEX_HOME", codexHome)
 
-	if _, err := ensureCodexEffortProfile("../bad"); err == nil {
+	if _, err := ensureCodexEffortProfile("", "ultra"); err == nil {
+		t.Fatal("expected error for empty codex home")
+	}
+	if _, err := ensureCodexEffortProfile(codexHome, "../bad"); err == nil {
 		t.Fatal("expected error for invalid reasoning effort")
 	}
 
-	profile, err := ensureCodexEffortProfile(" ULTRA ")
+	profile, err := ensureCodexEffortProfile(codexHome, " ULTRA ")
 	if err != nil {
 		t.Fatalf("ensureCodexEffortProfile: %v", err)
 	}
@@ -2892,7 +2909,7 @@ func TestEnsureCodexEffortProfile(t *testing.T) {
 		t.Fatalf("unexpected profile mode: %v", info.Mode().Perm())
 	}
 	// Second call is idempotent.
-	if again, err := ensureCodexEffortProfile("ultra"); err != nil || again != profile {
+	if again, err := ensureCodexEffortProfile(codexHome, "ultra"); err != nil || again != profile {
 		t.Fatalf("second ensureCodexEffortProfile = (%q, %v)", again, err)
 	}
 }
@@ -2930,7 +2947,7 @@ func TestNodeWorkspaceIsolationAndSnapshotMarker(t *testing.T) {
 		},
 	})
 
-	ws1, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{
+	ws1, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, nil, workspaceRequest{
 		auditID:      "aud_m1",
 		reviewer:     store.ReviewerAgy,
 		nodeKey:      "agy:correctness-security",
@@ -2959,7 +2976,7 @@ func TestNodeWorkspaceIsolationAndSnapshotMarker(t *testing.T) {
 	}
 
 	designDocText = "Design v2"
-	ws2, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, repoFetchConfig{}, workspaceRequest{
+	ws2, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, workRoot, nil, nil, nil, workspaceRequest{
 		auditID:      "aud_m1",
 		reviewer:     store.ReviewerAgy,
 		nodeKey:      "agy:standards-simplification",
@@ -3105,18 +3122,18 @@ func TestPlanAuditAndSynthesizeAuditActivities(t *testing.T) {
 }
 
 func TestResolveFreshCodexProfileAndValidateConfigAndSynthesisIDs(t *testing.T) {
+	t.Parallel()
 	codexHome := filepath.Join(t.TempDir(), "codex-home")
-	t.Setenv("CODEX_HOME", codexHome)
 
 	// Must create the profile file even when fallbackProfile is already set (fresh-session fallback bug #1306).
-	prof, err := resolveFreshCodexProfile(store.ReviewerCodex, "codex", reviewwf.EffortUltra, reviewwf.CodexProfileUltra)
+	prof, err := resolveFreshCodexProfile(store.ReviewerCodex, "codex", codexHome, reviewwf.EffortUltra, reviewwf.CodexProfileUltra)
 	if err != nil || prof != reviewwf.CodexProfileUltra {
 		t.Fatalf("resolveFreshCodexProfile = (%q, %v)", prof, err)
 	}
 	if _, err := os.Stat(filepath.Join(codexHome, reviewwf.CodexProfileUltra+".config.toml")); err != nil {
 		t.Fatalf("expected profile file created on disk: %v", err)
 	}
-	if _, err := resolveFreshCodexProfile(store.ReviewerCodex, "codex", "../bad", ""); err == nil {
+	if _, err := resolveFreshCodexProfile(store.ReviewerCodex, "codex", codexHome, "../bad", ""); err == nil {
 		t.Fatal("expected invalid effort error")
 	}
 
@@ -3205,7 +3222,7 @@ func TestMaterializeWorkspaceFilterSkillsExcludesHostSkills(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ws, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, filepath.Join(tmpDir, tc.name), nil, []string{extraSkillDir}, repoFetchConfig{}, workspaceRequest{
+			ws, _, err := materializeReviewAuditNodeWorkspace(t.Context(), apiClient, filepath.Join(tmpDir, tc.name), nil, nil, []string{extraSkillDir}, workspaceRequest{
 				reviewer:     store.ReviewerAgy,
 				nodeKey:      tc.nodeKey,
 				lens:         tc.lens,

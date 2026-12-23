@@ -48,16 +48,13 @@ func TestFilterAllowlistAndOverrides(t *testing.T) {
 
 	reviewWantHas := []string{
 		"PATH=/usr/local/bin:/usr/bin",
-		"HOME=/home/worker",
-		"CODEX_HOME=/home/worker/.codex",
-		"CLAUDE_CONFIG_DIR=/home/worker/.claude",
-		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
-		"AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX=true",
-		"KRAKOZHIA_GRPC_URL=grpc://krakozhia:9091",
+		"HOME=/isolated/agy",
+		"XDG_CONFIG_HOME=/isolated/agy/.config",
 		"all_proxy=socks5://proxy-lower:1080",
 		"HTTP_PROXY=http://new-proxy:8080",
 	}
 	reviewWantLack := []string{
+		"HOME=/home/worker",
 		"KRAKOZHIA_API_TOKEN=krk-tok",
 		"KRAKOZHIA_WORKER_GITHUB_TOKEN=ghp_worker",
 		"KRAKOZHIA_WORKER_GITHUB_TOKENS=org=ghp_org",
@@ -98,9 +95,19 @@ func TestFilterAllowlistAndOverrides(t *testing.T) {
 		{
 			name: "review_worker_minimal_allowlist",
 			opts: Options{
-				Extra: []string{"HTTP_PROXY=http://new-proxy:8080"},
+				Extra: []string{
+					"HOME=/isolated/agy",
+					"XDG_CONFIG_HOME=/isolated/agy/.config",
+					"HTTP_PROXY=http://new-proxy:8080",
+				},
 			},
-			wantHas:  reviewWantHas,
+			wantHas: append([]string{
+				"CODEX_HOME=/home/worker/.codex",
+				"CLAUDE_CONFIG_DIR=/home/worker/.claude",
+				"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+				"AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX=true",
+				"KRAKOZHIA_GRPC_URL=grpc://krakozhia:9091",
+			}, reviewWantHas...),
 			wantLack: reviewWantLack,
 		},
 		{

@@ -50,6 +50,18 @@ func makeTestSkill(name, body string) store.ReviewSkillDetail {
 	}
 }
 
+func TestDefaultHostSkillRootsIgnoresHome(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	if got := DefaultHostSkillRoots(nil); len(got) != 0 {
+		t.Fatalf("DefaultHostSkillRoots(nil) = %+v, want empty slice", got)
+	}
+	got := DefaultHostSkillRoots([]string{" /custom ", ""})
+	if len(got) != 1 || got[0].Dir != "/custom" || got[0].FromUserAgents {
+		t.Fatalf("DefaultHostSkillRoots([\" /custom \", \"\"]) = %+v, want single /custom root", got)
+	}
+}
+
 func TestRenderHostSkillsCatalog(t *testing.T) {
 	t.Parallel()
 

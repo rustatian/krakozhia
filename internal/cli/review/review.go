@@ -351,6 +351,7 @@ func newReviewWorkerCmd(env *clibase.Env) *cobra.Command {
 		codexConcurrency    int
 		workRoot            string
 		repoMaps            clibase.RepoMapFlag
+		repoRoots           []string
 		skillsDirs          []string
 	)
 
@@ -358,15 +359,12 @@ func newReviewWorkerCmd(env *clibase.Env) *cobra.Command {
 		Use:   "worker",
 		Short: "Run the local Temporal worker for multi-agent code reviews",
 		Long: `Connect to the Temporal cluster and poll per-reviewer activity task queues.
-Runs subscription-backed CLI reviewers (agy and codex) in read-only mode against materialized review snapshots, optional --repo-map checkouts, or shallow GitHub base_sha overlays, streaming heartbeats and stage updates back to Krakozhia.
+Runs subscription-backed CLI reviewers (agy and codex) in isolated read-only mode against materialized review snapshots and optional --repo-map or --repo-root/<project> checkouts, streaming heartbeats and stage updates back to Krakozhia.
 Review Graph workflow polling runs inside krakozhia serve (KRAKOZHIA_TEMPORAL_WORKFLOW_WORKER=true), so --workflow-worker defaults to false on standalone workers.
-Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-token rotation.
-Environment variables:
-  KRAKOZHIA_WORKER_GITHUB_TOKEN   Optional read-only GitHub token for shallow base_sha overlays (scrubbed from CLI subprocesses)
-  KRAKOZHIA_WORKER_GITHUB_TOKENS  Optional comma- or semicolon-separated owner=token overrides for base_sha overlays (scrubbed from CLI subprocesses)`,
-		Example: `  krakozhia review worker --temporal-address 10.5.0.30:7233 --repo-map krakozhia=/abs/path/to/krakozhia
-  krakozhia review worker --workflow-worker=false --reviewers agy
-  KRAKOZHIA_TEMPORAL_ADDRESS=10.5.0.30:7233 krakozhia review worker --reviewers codex`,
+Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-token rotation.`,
+		Example: `  krakozhia review worker --temporal-address 127.0.0.1:7233 --repo-map krakozhia=/abs/path/to/krakozhia
+  krakozhia review worker --workflow-worker=false --reviewers agy,codex --repo-root /abs/path/to/repos
+  KRAKOZHIA_TEMPORAL_ADDRESS=127.0.0.1:7233 krakozhia review worker --reviewers codex`,
 		Args: clibase.NoArgsUsage,
 		RunE: func(c *cobra.Command, _ []string) error {
 			client, _, err := env.LoadClient()
@@ -410,9 +408,8 @@ Environment variables:
 				CodexConcurrency:      codexConcurrency,
 				WorkRoot:              strings.TrimSpace(workRoot),
 				RepoMap:               repoMaps,
+				RepoRoots:             repoRoots,
 				SkillsDirs:            skillsDirs,
-				GitHubToken:           strings.TrimSpace(os.Getenv("KRAKOZHIA_WORKER_GITHUB_TOKEN")),
-				GitHubOwnerTokens:     parseOwnerTokens(os.Getenv("KRAKOZHIA_WORKER_GITHUB_TOKENS")),
 				Stdout:                env.Stdout,
 			}
 
@@ -435,7 +432,8 @@ Environment variables:
 	cmd.Flags().IntVar(&codexConcurrency, "codex-concurrency", 1, "Maximum concurrent codex review activities on this host (keep 1 to protect OAuth token rotation)")
 	cmd.Flags().StringVar(&workRoot, "work-root", "", "Optional base directory for temporary read-only audit workspaces")
 	cmd.Flags().Var(&repoMaps, "repo-map", "Repeatable read-only local checkout mapping in project=/abs/path format")
-	cmd.Flags().StringArrayVar(&skillsDirs, "skills-dir", nil, "Repeatable extra host skill directory to expose read-only alongside ~/.agents/skills and ~/.gemini/config/skills")
+	cmd.Flags().StringArrayVar(&repoRoots, "repo-root", nil, "Repeatable base directory for resolving local read-only checkouts at <dir>/<project>")
+	cmd.Flags().StringArrayVar(&skillsDirs, "skills-dir", nil, "Repeatable extra host skill directory to expose read-only alongside database-backed skills")
 	return cmd
 }
 
@@ -498,21 +496,4 @@ Use --mode delta on Revision 2+ to resume prior reviewer sessions and verify onl
 	cmd.Flags().StringVar(&reviewersRaw, "reviewers", "", "Optional comma-separated reviewer list override")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print JSON response")
 	return cmd
-}
-
-func parseOwnerTokens(raw string) map[string]string {
-	out := map[string]string{}
-	replacer := strings.NewReplacer(";", ",")
-	for part := range strings.SplitSeq(replacer.Replace(raw), ",") {
-		owner, tok, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if !ok {
-			continue
-		}
-		owner = strings.ToLower(strings.TrimSpace(owner))
-		tok = strings.TrimSpace(tok)
-		if owner != "" && tok != "" {
-			out[owner] = tok
-		}
-	}
-	return out
 }

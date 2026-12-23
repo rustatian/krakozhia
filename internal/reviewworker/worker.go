@@ -131,10 +131,8 @@ type Config struct {
 	CodexConcurrency      int
 	WorkRoot              string
 	RepoMap               map[string]string
+	RepoRoots             []string
 	SkillsDirs            []string
-	GitHubToken           string
-	GitHubOwnerTokens     map[string]string
-	GitBin                string
 	Stdout                io.Writer
 }
 
@@ -202,13 +200,6 @@ func validateConfig(cfg *Config) (map[string]string, error) {
 		cleanReviewers = append(cleanReviewers, norm)
 	}
 	cfg.Reviewers = cleanReviewers
-	if cfg.GitBin == "" {
-		if resolvedGit, gitErr := exec.LookPath("git"); gitErr == nil {
-			cfg.GitBin = resolvedGit
-		} else {
-			slog.Warn("git executable not found; GitHub base_sha repository overlays disabled", "error", gitErr)
-		}
-	}
 	return resolvedBins, nil
 }
 
@@ -347,11 +338,6 @@ func Run(ctx context.Context, apiClient *apiclient.Client, cfg *Config) error {
 		client:       apiClient,
 		cfg:          cfg,
 		resolvedBins: resolvedBins,
-		repoFetchCfg: repoFetchConfig{
-			gitBin:      cfg.GitBin,
-			token:       cfg.GitHubToken,
-			ownerTokens: cfg.GitHubOwnerTokens,
-		},
 	}
 
 	workers := make([]worker.Worker, 0, len(cfg.Reviewers)+1)
@@ -428,7 +414,6 @@ type reviewWorkerActivities struct {
 	client       *apiclient.Client
 	cfg          *Config
 	resolvedBins map[string]string
-	repoFetchCfg repoFetchConfig
 }
 
 func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.ReviewerTaskInput) (reviewwf.ReviewerTaskResult, error) {
@@ -448,7 +433,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	defer hb.Close()
 	hb.PushStatus(ctx, resumeSession, "Fetching review snapshot")
 
-	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, workspaceRequest{
+	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.RepoRoots, a.cfg.SkillsDirs, workspaceRequest{
 		auditID:      in.AuditID,
 		reviewer:     reviewer,
 		nodeKey:      nodeKey,
@@ -465,6 +450,16 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	}
 	defer func() { _ = ws.Close() }()
 
+	iso, err := PrepareIsolatedReviewerEnv(ws.workRoot, "", reviewer)
+	if err != nil {
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, err, reviewerErrorHints{})
+	}
+	defer func() {
+		if syncErr := iso.SyncBackAuth(); syncErr != nil {
+			slog.Warn("failed to sync back isolated reviewer auth", "reviewer", reviewer, "error", syncErr)
+		}
+	}()
+
 	schemaPath := filepath.Join(ws.jobDir, "audit_schema.json")
 	if err := os.WriteFile(schemaPath, []byte(reviewAuditOutputSchemaJSON), 0o600); err != nil {
 		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, err, reviewerErrorHints{})
@@ -473,7 +468,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 
 	codexProfile := strings.TrimSpace(in.CodexProfile)
 	if resumeSession == "" {
-		prof, profErr := resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, codexProfile)
+		prof, profErr := resolveFreshCodexProfile(reviewer, bin, iso.CodexProfileDir(), in.ReasoningEffort, codexProfile)
 		if profErr != nil {
 			return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, resumeSession, profErr, reviewerErrorHints{})
 		}
@@ -523,6 +518,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		SchemaPath:      schemaPath,
 		OutFile:         outFile,
 		ResumeSessionID: resumeSession,
+		Env:             iso.Env,
 	}, func(sessionID, stage string) {
 		hb.Update(ctx, sessionID, stage)
 	})
@@ -538,7 +534,10 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		if isWorkerStopping(ctx) {
 			return reviewwf.ReviewerTaskResult{}, worker.ErrWorkerShutdown
 		}
-		freshProfile, profErr := resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, codexProfile)
+		if syncErr := iso.SyncBackAuth(); syncErr != nil {
+			slog.Warn("failed to sync back isolated reviewer auth before fresh fallback", "reviewer", reviewer, "error", syncErr)
+		}
+		freshProfile, profErr := resolveFreshCodexProfile(reviewer, bin, iso.CodexProfileDir(), in.ReasoningEffort, codexProfile)
 		if profErr != nil {
 			return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, nodeKey, "", profErr, reviewerErrorHints{})
 		}
@@ -556,6 +555,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 			SkillDirs:       ws.skillDirs,
 			SchemaPath:      schemaPath,
 			OutFile:         outFile,
+			Env:             iso.Env,
 		}, func(sessionID, stage string) {
 			hb.Update(ctx, sessionID, stage)
 		})
@@ -613,7 +613,7 @@ func (a *reviewWorkerActivities) PlanAudit(ctx context.Context, in reviewwf.Plan
 	defer hb.Close()
 	hb.PushStatus(ctx, "", "Planning specialist graph")
 
-	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, workspaceRequest{
+	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.RepoRoots, a.cfg.SkillsDirs, workspaceRequest{
 		auditID:      in.AuditID,
 		reviewer:     store.ReviewerAgy,
 		nodeKey:      reviewwf.NodeKeyPlanner,
@@ -626,6 +626,16 @@ func (a *reviewWorkerActivities) PlanAudit(ctx context.Context, in reviewwf.Plan
 		return reviewwf.PlanAuditTaskResult{}, classifyAPIError(ctx, err)
 	}
 	defer func() { _ = ws.Close() }()
+
+	iso, err := PrepareIsolatedReviewerEnv(ws.workRoot, "", store.ReviewerAgy)
+	if err != nil {
+		return reviewwf.PlanAuditTaskResult{}, err
+	}
+	defer func() {
+		if syncErr := iso.SyncBackAuth(); syncErr != nil {
+			slog.Warn("failed to sync back isolated reviewer auth", "reviewer", store.ReviewerAgy, "error", syncErr)
+		}
+	}()
 
 	schemaPath := filepath.Join(ws.jobDir, "planner_schema.json")
 	if err := os.WriteFile(schemaPath, []byte(plannerOutputSchemaJSON), 0o600); err != nil {
@@ -660,6 +670,7 @@ func (a *reviewWorkerActivities) PlanAudit(ctx context.Context, in reviewwf.Plan
 		SkillDirs:  ws.skillDirs,
 		SchemaPath: schemaPath,
 		OutFile:    outFile,
+		Env:        iso.Env,
 	}, func(sessionID, stage string) {
 		hb.Update(ctx, sessionID, stage)
 	})
@@ -717,7 +728,7 @@ func (a *reviewWorkerActivities) SynthesizeAudit(ctx context.Context, in revieww
 	if err != nil {
 		return reviewwf.SynthesizeAuditResult{}, classifyAPIError(ctx, err)
 	}
-	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, workspaceRequest{
+	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.RepoRoots, a.cfg.SkillsDirs, workspaceRequest{
 		auditID:      in.AuditID,
 		reviewer:     store.ReviewerAgy,
 		nodeKey:      reviewwf.NodeKeySynthesizer,
@@ -730,6 +741,16 @@ func (a *reviewWorkerActivities) SynthesizeAudit(ctx context.Context, in revieww
 		return reviewwf.SynthesizeAuditResult{}, classifyAPIError(ctx, err)
 	}
 	defer func() { _ = ws.Close() }()
+
+	iso, err := PrepareIsolatedReviewerEnv(ws.workRoot, "", store.ReviewerAgy)
+	if err != nil {
+		return reviewwf.SynthesizeAuditResult{}, err
+	}
+	defer func() {
+		if syncErr := iso.SyncBackAuth(); syncErr != nil {
+			slog.Warn("failed to sync back isolated reviewer auth", "reviewer", store.ReviewerAgy, "error", syncErr)
+		}
+	}()
 
 	rawFindings := make([]rawFindingForSynthesis, 0, len(auditDetail.Findings))
 	for i := range auditDetail.Findings {
@@ -794,6 +815,7 @@ func (a *reviewWorkerActivities) SynthesizeAudit(ctx context.Context, in revieww
 		SkillDirs:  ws.skillDirs,
 		SchemaPath: schemaPath,
 		OutFile:    outFile,
+		Env:        iso.Env,
 	}, func(sessionID, stage string) {
 		hb.Update(ctx, sessionID, stage)
 	})
@@ -890,7 +912,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		)
 	}
 
-	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, a.repoFetchCfg, workspaceRequest{
+	ws, detail, err := materializeReviewAuditNodeWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.RepoRoots, a.cfg.SkillsDirs, workspaceRequest{
 		auditID:      in.AuditID,
 		reviewer:     reviewer,
 		nodeKey:      nodeKey,
@@ -905,6 +927,16 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	}
 	defer func() { _ = ws.Close() }()
 
+	iso, err := PrepareIsolatedReviewerEnv(ws.workRoot, "", reviewer)
+	if err != nil {
+		return reviewwf.FollowupTaskResult{}, err
+	}
+	defer func() {
+		if syncErr := iso.SyncBackAuth(); syncErr != nil {
+			slog.Warn("failed to sync back isolated reviewer auth", "reviewer", reviewer, "error", syncErr)
+		}
+	}()
+
 	schemaPath := filepath.Join(ws.jobDir, "followup_schema.json")
 	if err := os.WriteFile(schemaPath, []byte(reviewFollowupOutputSchemaJSON), 0o600); err != nil {
 		return reviewwf.FollowupTaskResult{}, err
@@ -914,7 +946,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	codexProfile := ""
 	if resumeSession == "" {
 		var profErr error
-		codexProfile, profErr = resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, "")
+		codexProfile, profErr = resolveFreshCodexProfile(reviewer, bin, iso.CodexProfileDir(), in.ReasoningEffort, "")
 		if profErr != nil {
 			return reviewwf.FollowupTaskResult{}, classifyCodexProfileError(profErr)
 		}
@@ -964,6 +996,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		SchemaPath:      schemaPath,
 		OutFile:         outFile,
 		ResumeSessionID: resumeSession,
+		Env:             iso.Env,
 	}, func(sessionID, stage string) {
 		hb.Update(ctx, sessionID, stage)
 	})
@@ -976,7 +1009,10 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		if isWorkerStopping(ctx) {
 			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
 		}
-		freshProfile, profErr := resolveFreshCodexProfile(reviewer, bin, in.ReasoningEffort, "")
+		if syncErr := iso.SyncBackAuth(); syncErr != nil {
+			slog.Warn("failed to sync back isolated reviewer auth before fresh follow-up", "reviewer", reviewer, "error", syncErr)
+		}
+		freshProfile, profErr := resolveFreshCodexProfile(reviewer, bin, iso.CodexProfileDir(), in.ReasoningEffort, "")
 		if profErr != nil {
 			return reviewwf.FollowupTaskResult{}, classifyCodexProfileError(profErr)
 		}
@@ -997,6 +1033,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 			SkillDirs:    ws.skillDirs,
 			SchemaPath:   schemaPath,
 			OutFile:      outFile,
+			Env:          iso.Env,
 		}, func(sessionID, stage string) {
 			hb.Update(ctx, sessionID, stage)
 		})
@@ -1450,30 +1487,25 @@ func (a *reviewWorkerActivities) handleReviewerError(
 }
 
 type auditWorkspace struct {
-	jobDir                  string
-	workRoot                string
-	workDir                 string
-	refDir                  string
-	repoMapDir              string
-	repoOverlayDir          string
-	repoOverlayPin          pinnedRepoOverlay
-	maxRetainedRepoOverlays int
-	dbSkillPins             []workerskills.PinnedSkillDir
-	skillDirs               []string
-	hostSkillsPath          string
-	hostSkillCount          int
-	hasDesignDoc            bool
-	bundleCount             int
-	hasPriorTriage          bool
-	injectedContext         []store.InjectedContextItem
+	jobDir          string
+	workRoot        string
+	workDir         string
+	refDir          string
+	repoMapDir      string
+	dbSkillPins     []workerskills.PinnedSkillDir
+	skillDirs       []string
+	hostSkillsPath  string
+	hostSkillCount  int
+	hasDesignDoc    bool
+	bundleCount     int
+	hasPriorTriage  bool
+	injectedContext []store.InjectedContextItem
 }
 
 func (ws *auditWorkspace) Close() error {
 	if ws == nil {
 		return nil
 	}
-	releaseRepoOverlayPin(ws.workRoot, ws.repoOverlayPin, ws.maxRetainedRepoOverlays)
-	ws.repoOverlayPin = pinnedRepoOverlay{}
 	workerskills.ReleaseDBSkillPins(ws.dbSkillPins, skillCacheLeaseMaxAge)
 	ws.dbSkillPins = nil
 	if ws.jobDir != "" {
@@ -1506,7 +1538,7 @@ type workspaceRequest struct {
 	baseRevision int
 }
 
-func resolveFreshCodexProfile(reviewer, bin, effort, fallbackProfile string) (string, error) {
+func resolveFreshCodexProfile(reviewer, bin, codexHome, effort, fallbackProfile string) (string, error) {
 	if normalizeAgentKind(reviewer, bin) != store.ReviewerCodex {
 		return strings.TrimSpace(fallbackProfile), nil
 	}
@@ -1514,7 +1546,7 @@ func resolveFreshCodexProfile(reviewer, bin, effort, fallbackProfile string) (st
 	if cleanEffort == "" {
 		return strings.TrimSpace(fallbackProfile), nil
 	}
-	return ensureCodexEffortProfile(cleanEffort)
+	return ensureCodexEffortProfile(codexHome, cleanEffort)
 }
 
 func classifyCodexProfileError(err error) error {
@@ -1553,8 +1585,8 @@ func materializeReviewAuditNodeWorkspace(
 	apiClient *apiclient.Client,
 	workRoot string,
 	repoMap map[string]string,
+	repoRoots []string,
 	extraSkillDirs []string,
-	repoFetchCfg repoFetchConfig,
 	req workspaceRequest,
 ) (*auditWorkspace, api.ReviewDetailResponse, error) {
 	reqBaseRev := 0
@@ -1604,19 +1636,9 @@ func materializeReviewAuditNodeWorkspace(
 		return nil, api.ReviewDetailResponse{}, err
 	}
 
-	repoMapDir := ""
-	if mapped, ok := repoMap[detail.Review.Project]; ok {
-		if info, statErr := os.Stat(mapped); statErr == nil && info.IsDir() {
-			repoMapDir = mapped
-		}
-	}
-
+	repoMapDir := resolveLocalRepoDir(detail.Review.Project, repoMap, repoRoots)
 	refDir := filepath.Join(sharedReviewDir, fmt.Sprintf("rev-%d", detail.Revision.Revision))
 	reviewSnapshotDir := filepath.Join(refDir, "review")
-	var repoOverlayPin pinnedRepoOverlay
-	if repoMapDir == "" {
-		repoOverlayPin = materializeGitHubRepoOverlay(ctx, repoFetchCfg, baseRoot, sharedReviewDir, refDir, &detail.ReviewDetail)
-	}
 	designDocMD := strings.TrimSpace(detail.Review.DesignDocMD)
 	dbSkillDirs := make([]string, len(dbSkillPins))
 	for i := range dbSkillPins {
@@ -1672,22 +1694,19 @@ func materializeReviewAuditNodeWorkspace(
 	}
 
 	ws := &auditWorkspace{
-		jobDir:                  jobDir,
-		workRoot:                baseRoot,
-		workDir:                 reviewerWorkDir,
-		refDir:                  refDir,
-		repoMapDir:              repoMapDir,
-		repoOverlayDir:          repoOverlayPin.dir,
-		repoOverlayPin:          repoOverlayPin,
-		maxRetainedRepoOverlays: repoFetchCfg.retentionLimit(),
-		dbSkillPins:             dbSkillPins,
-		skillDirs:               skillDirs,
-		hostSkillsPath:          filepath.Join(reviewerWorkDir, "HOST_SKILLS.md"),
-		hostSkillCount:          len(hostSkills) + 1,
-		hasDesignDoc:            designDocMD != "",
-		bundleCount:             len(bundles),
-		hasPriorTriage:          bundle.PriorAudit != nil,
-		injectedContext:         injected,
+		jobDir:          jobDir,
+		workRoot:        baseRoot,
+		workDir:         reviewerWorkDir,
+		refDir:          refDir,
+		repoMapDir:      repoMapDir,
+		dbSkillPins:     dbSkillPins,
+		skillDirs:       skillDirs,
+		hostSkillsPath:  filepath.Join(reviewerWorkDir, "HOST_SKILLS.md"),
+		hostSkillCount:  len(hostSkills) + 1,
+		hasDesignDoc:    designDocMD != "",
+		bundleCount:     len(bundles),
+		hasPriorTriage:  bundle.PriorAudit != nil,
+		injectedContext: injected,
 	}
 
 	reviewWorkspaceMu.Lock()
