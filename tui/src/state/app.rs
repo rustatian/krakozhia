@@ -143,6 +143,24 @@ pub struct AppState {
     pub last_error: Option<String>,
 }
 
+fn is_detail_agent_online(detail_state: &DetailState) -> bool {
+    if detail_state.agent_status != pb::AgentPresenceStatus::Unspecified {
+        matches!(
+            detail_state.agent_status,
+            pb::AgentPresenceStatus::Listening | pb::AgentPresenceStatus::Replying
+        )
+    } else {
+        detail_state.detail.as_ref().is_some_and(|d| d.agent_online)
+    }
+}
+
+fn is_review_closed(status: pb::ReviewStatus) -> bool {
+    matches!(
+        status,
+        pb::ReviewStatus::Approved | pb::ReviewStatus::Archived
+    )
+}
+
 fn parse_comment_status(raw: &str) -> Option<pb::CommentStatus> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "open" => Some(pb::CommentStatus::Open),
@@ -294,15 +312,23 @@ impl AppState {
         let Some(detail_state) = &mut self.detail else {
             return StreamEffect::None;
         };
-        if ev.watchers > 0 {
-            detail_state.watchers = ev.watchers;
-        }
-        if ev.agent_status != pb::AgentPresenceStatus::Unspecified {
-            detail_state.agent_status = ev.agent_status;
-        }
-        detail_state.replying_comment_id = ev.replying_comment_id;
 
         match ev.event.as_str() {
+            "presence" => {
+                let was_online = is_detail_agent_online(detail_state);
+                detail_state.agent_status = ev.agent_status;
+                detail_state.watchers = ev.watchers;
+                detail_state.replying_comment_id = ev.replying_comment_id;
+                let next_online = is_detail_agent_online(detail_state);
+                if let Some(detail) = &mut detail_state.detail {
+                    detail.agent_online = next_online;
+                }
+                if next_online != was_online {
+                    StreamEffect::RefreshDetail
+                } else {
+                    StreamEffect::None
+                }
+            }
             "file.viewed" => {
                 if let Some(viewed) = ev.viewed
                     && detail_state.apply_file_viewed(ev.file_id, viewed)
@@ -423,15 +449,23 @@ impl AppState {
     pub fn derive_rex_status(&self) -> RexStatusReport {
         if let Some(detail) = self.detail.as_ref().and_then(|d| d.detail.as_ref()) {
             let title = (!detail.review.title.is_empty()).then(|| detail.review.title.clone());
+            if let Some(audit) = detail.latest_audit.as_ref()
+                && is_blocking_audit_status(audit.audit.status)
+            {
+                let progress = audit_detail_progress(audit);
+                return rex_report(
+                    RexStatusState::Working { progress },
+                    title,
+                    Some("Audit running".to_string()),
+                );
+            }
+            if detail.review.status == pb::ReviewStatus::Approved {
+                return rex_report(RexStatusState::Done, title, None);
+            }
+            if detail.review.status == pb::ReviewStatus::Archived {
+                return rex_report(RexStatusState::Idle, title, None);
+            }
             if let Some(audit) = detail.latest_audit.as_ref() {
-                if is_blocking_audit_status(audit.audit.status) {
-                    let progress = audit_detail_progress(audit);
-                    return rex_report(
-                        RexStatusState::Working { progress },
-                        title,
-                        Some("Audit running".to_string()),
-                    );
-                }
                 let failed_runs = audit
                     .runs
                     .iter()
@@ -455,11 +489,7 @@ impl AppState {
                     );
                 }
             }
-            if !matches!(
-                detail.review.status,
-                pb::ReviewStatus::Approved | pb::ReviewStatus::Archived
-            ) && approve_disabled_reason(detail).is_none()
-            {
+            if approve_disabled_reason(detail).is_none() {
                 return rex_report(
                     RexStatusState::Blocked {
                         kind: RexBlockedKind::Permission,
@@ -468,11 +498,10 @@ impl AppState {
                     Some("Ready for approval".to_string()),
                 );
             }
-            if detail.review.status == pb::ReviewStatus::Approved
-                || detail
-                    .latest_audit
-                    .as_ref()
-                    .is_some_and(|audit| audit.audit.status == pb::AuditStatus::Completed)
+            if detail
+                .latest_audit
+                .as_ref()
+                .is_some_and(|audit| audit.audit.status == pb::AuditStatus::Completed)
             {
                 return rex_report(RexStatusState::Done, title, None);
             }
@@ -499,9 +528,10 @@ impl AppState {
             );
         }
         if let Some(failed) = self.inbox.reviews.iter().find(|summary| {
-            summary.audit_summary.as_ref().is_some_and(|audit| {
-                audit.status == pb::AuditStatus::Failed || audit.failed_reviewers > 0
-            })
+            !is_review_closed(summary.review.status)
+                && summary.audit_summary.as_ref().is_some_and(|audit| {
+                    audit.status == pb::AuditStatus::Failed || audit.failed_reviewers > 0
+                })
         }) {
             return rex_report(
                 RexStatusState::Error,
@@ -510,11 +540,12 @@ impl AppState {
             );
         }
         if let Some(blocked) = self.inbox.reviews.iter().find(|summary| {
-            summary
-                .audit_summary
-                .as_ref()
-                .is_some_and(|audit| audit.status == pb::AuditStatus::AwaitingHuman)
-                || can_approve_summary(summary)
+            !is_review_closed(summary.review.status)
+                && (summary
+                    .audit_summary
+                    .as_ref()
+                    .is_some_and(|audit| audit.status == pb::AuditStatus::AwaitingHuman)
+                    || can_approve_summary(summary))
         }) {
             return rex_report(
                 RexStatusState::Blocked {
@@ -527,10 +558,11 @@ impl AppState {
         if !self.inbox.reviews.is_empty()
             && self.inbox.reviews.iter().all(|summary| {
                 summary.review.status == pb::ReviewStatus::Approved
-                    || summary
-                        .audit_summary
-                        .as_ref()
-                        .is_some_and(|audit| audit.status == pb::AuditStatus::Completed)
+                    || (summary.review.status != pb::ReviewStatus::Archived
+                        && summary
+                            .audit_summary
+                            .as_ref()
+                            .is_some_and(|audit| audit.status == pb::AuditStatus::Completed))
             })
         {
             return rex_report(RexStatusState::Done, None, None);
@@ -829,5 +861,253 @@ mod tests {
             Vec::new(),
         ));
         assert!(!app.has_active_audit());
+    }
+
+    #[test]
+    fn non_presence_events_preserve_presence_fields_and_presence_updates_all_four() {
+        let mut app = AppState::new();
+        app.route = Route::Detail {
+            review_id: "rev_1".to_string(),
+        };
+        let mut detail = detail_with_audit(pb::ReviewStatus::Open, false, None, Vec::new());
+        detail.agent_online = true;
+        app.apply_review_detail(detail);
+        if let Some(detail_state) = app.detail.as_mut() {
+            detail_state.agent_status = pb::AgentPresenceStatus::Replying;
+            detail_state.watchers = 3;
+            detail_state.replying_comment_id = 42;
+        }
+
+        for event_name in [
+            "file.viewed",
+            "comment.created",
+            "audit.updated",
+            "review.status",
+        ] {
+            let _ = app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(
+                ReviewStreamEvent {
+                    event: event_name.to_string(),
+                    review_id: "rev_1".to_string(),
+                    ..Default::default()
+                },
+            )));
+            let detail_state = app.detail.as_ref().expect("detail state present");
+            assert_eq!(
+                detail_state.agent_status,
+                pb::AgentPresenceStatus::Replying,
+                "event {event_name} changed agent_status"
+            );
+            assert_eq!(
+                detail_state.watchers, 3,
+                "event {event_name} changed watchers"
+            );
+            assert_eq!(
+                detail_state.replying_comment_id, 42,
+                "event {event_name} changed replying_comment_id"
+            );
+            assert!(
+                detail_state.detail.as_ref().is_some_and(|d| d.agent_online),
+                "event {event_name} changed agent_online"
+            );
+        }
+
+        let offline_effect =
+            app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ReviewStreamEvent {
+                event: "presence".to_string(),
+                review_id: "rev_1".to_string(),
+                agent_status: pb::AgentPresenceStatus::Offline,
+                watchers: 0,
+                replying_comment_id: 0,
+                ..Default::default()
+            })));
+        assert_eq!(offline_effect, StreamEffect::RefreshDetail);
+        let detail_state = app.detail.as_ref().expect("detail state present");
+        assert_eq!(detail_state.agent_status, pb::AgentPresenceStatus::Offline);
+        assert_eq!(detail_state.watchers, 0);
+        assert_eq!(detail_state.replying_comment_id, 0);
+        assert!(
+            detail_state
+                .detail
+                .as_ref()
+                .is_some_and(|d| !d.agent_online)
+        );
+
+        let online_effect =
+            app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ReviewStreamEvent {
+                event: "presence".to_string(),
+                review_id: "rev_1".to_string(),
+                agent_status: pb::AgentPresenceStatus::Listening,
+                watchers: 2,
+                replying_comment_id: 9,
+                ..Default::default()
+            })));
+        assert_eq!(online_effect, StreamEffect::RefreshDetail);
+        let detail_state = app.detail.as_ref().expect("detail state present");
+        assert_eq!(
+            detail_state.agent_status,
+            pb::AgentPresenceStatus::Listening
+        );
+        assert_eq!(detail_state.watchers, 2);
+        assert_eq!(detail_state.replying_comment_id, 9);
+        assert!(detail_state.detail.as_ref().is_some_and(|d| d.agent_online));
+    }
+
+    #[test]
+    fn derive_rex_status_ignores_error_and_awaiting_for_approved_or_archived_reviews() {
+        struct DetailCase {
+            name: &'static str,
+            review_status: pb::ReviewStatus,
+            audit_status: pb::AuditStatus,
+            run_status: pb::AuditRunStatus,
+            expected: RexStatusState,
+        }
+        let detail_cases = [
+            DetailCase {
+                name: "approved with failed audit reports done",
+                review_status: pb::ReviewStatus::Approved,
+                audit_status: pb::AuditStatus::Failed,
+                run_status: pb::AuditRunStatus::Failed,
+                expected: RexStatusState::Done,
+            },
+            DetailCase {
+                name: "approved with awaiting human reports done",
+                review_status: pb::ReviewStatus::Approved,
+                audit_status: pb::AuditStatus::AwaitingHuman,
+                run_status: pb::AuditRunStatus::Completed,
+                expected: RexStatusState::Done,
+            },
+            DetailCase {
+                name: "archived with completed audit reports idle",
+                review_status: pb::ReviewStatus::Archived,
+                audit_status: pb::AuditStatus::Completed,
+                run_status: pb::AuditRunStatus::Completed,
+                expected: RexStatusState::Idle,
+            },
+            DetailCase {
+                name: "archived with failed audit reports idle",
+                review_status: pb::ReviewStatus::Archived,
+                audit_status: pb::AuditStatus::Failed,
+                run_status: pb::AuditRunStatus::Failed,
+                expected: RexStatusState::Idle,
+            },
+            DetailCase {
+                name: "archived with awaiting human reports idle",
+                review_status: pb::ReviewStatus::Archived,
+                audit_status: pb::AuditStatus::AwaitingHuman,
+                run_status: pb::AuditRunStatus::Completed,
+                expected: RexStatusState::Idle,
+            },
+            DetailCase {
+                name: "approved with active reviewing audit still reports working",
+                review_status: pb::ReviewStatus::Approved,
+                audit_status: pb::AuditStatus::Reviewing,
+                run_status: pb::AuditRunStatus::Completed,
+                expected: RexStatusState::Working { progress: Some(50) },
+            },
+        ];
+        for case in detail_cases {
+            let mut app = AppState::new();
+            app.route = Route::Detail {
+                review_id: "rev_1".to_string(),
+            };
+            let runs = if case.audit_status == pb::AuditStatus::Reviewing {
+                vec![
+                    ReviewAuditRun {
+                        status: pb::AuditRunStatus::Completed,
+                        ..Default::default()
+                    },
+                    ReviewAuditRun {
+                        status: pb::AuditRunStatus::Running,
+                        ..Default::default()
+                    },
+                ]
+            } else {
+                vec![ReviewAuditRun {
+                    status: case.run_status,
+                    ..Default::default()
+                }]
+            };
+            app.apply_review_detail(detail_with_audit(
+                case.review_status,
+                false,
+                Some(case.audit_status),
+                runs,
+            ));
+            assert_eq!(
+                app.derive_rex_status().state,
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
+
+        struct InboxCase {
+            name: &'static str,
+            review_status: pb::ReviewStatus,
+            audit_status: pb::AuditStatus,
+            failed_reviewers: i32,
+            expected: RexStatusState,
+        }
+        let inbox_cases = [
+            InboxCase {
+                name: "inbox approved with historical failed reviewers reports done",
+                review_status: pb::ReviewStatus::Approved,
+                audit_status: pb::AuditStatus::Completed,
+                failed_reviewers: 1,
+                expected: RexStatusState::Done,
+            },
+            InboxCase {
+                name: "inbox approved with awaiting human reports done",
+                review_status: pb::ReviewStatus::Approved,
+                audit_status: pb::AuditStatus::AwaitingHuman,
+                failed_reviewers: 0,
+                expected: RexStatusState::Done,
+            },
+            InboxCase {
+                name: "inbox archived with completed audit reports idle",
+                review_status: pb::ReviewStatus::Archived,
+                audit_status: pb::AuditStatus::Completed,
+                failed_reviewers: 0,
+                expected: RexStatusState::Idle,
+            },
+            InboxCase {
+                name: "inbox archived with failed audit reports idle",
+                review_status: pb::ReviewStatus::Archived,
+                audit_status: pb::AuditStatus::Failed,
+                failed_reviewers: 1,
+                expected: RexStatusState::Idle,
+            },
+            InboxCase {
+                name: "inbox archived with awaiting human reports idle",
+                review_status: pb::ReviewStatus::Archived,
+                audit_status: pb::AuditStatus::AwaitingHuman,
+                failed_reviewers: 0,
+                expected: RexStatusState::Idle,
+            },
+        ];
+        for case in inbox_cases {
+            let mut app = AppState::new();
+            app.inbox.reviews.push(ReviewSummary {
+                review: ReviewInfo {
+                    id: "rev_9".to_string(),
+                    status: case.review_status,
+                    ..Default::default()
+                },
+                audit_summary: Some(ReviewAuditSummary {
+                    status: case.audit_status,
+                    total_reviewers: 2,
+                    done_reviewers: 1,
+                    failed_reviewers: case.failed_reviewers,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            assert_eq!(
+                app.derive_rex_status().state,
+                case.expected,
+                "{}",
+                case.name
+            );
+        }
     }
 }
