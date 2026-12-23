@@ -5,15 +5,15 @@ HEALTH_URL = http://127.0.0.1:8080/healthz
 deploy:
 	$(MAKE) up
 	$(MAKE) wait-healthy
-	$(MAKE) sync-skills
 	go install .
+	$(MAKE) sync-skills
 	cargo install --path tui
 
 redeploy:
 	docker compose up -d --build krakozhia
 	$(MAKE) wait-healthy
-	$(MAKE) sync-skills
 	go install .
+	$(MAKE) sync-skills
 	cargo install --path tui
 
 up:
