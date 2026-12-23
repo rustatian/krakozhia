@@ -243,10 +243,10 @@ func ensureCodexEffortProfile(codexHome, effort string) (string, error) {
 	profileName := "krakozhia-" + clean
 	targetPath := filepath.Join(codexHome, profileName+".config.toml")
 	want := fmt.Appendf(nil, "model_reasoning_effort = %q\n", clean)
-	if existing, err := os.ReadFile(targetPath); err == nil && bytes.Equal(existing, want) { //nolint:gosec // codexHome is the worker-isolated CODEX_HOME and effort is restricted to [a-z0-9_-].
+	if existing, err := os.ReadFile(targetPath); err == nil && bytes.Equal(existing, want) {
 		return profileName, nil
 	}
-	if err := os.MkdirAll(codexHome, 0o700); err != nil { //nolint:gosec // codexHome is the worker-isolated CODEX_HOME.
+	if err := os.MkdirAll(codexHome, 0o700); err != nil {
 		return "", fmt.Errorf("create codex home dir: %w", err)
 	}
 	if err := safefs.WriteFileAtomic(targetPath, want, 0o600); err != nil {

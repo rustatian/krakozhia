@@ -695,9 +695,9 @@ mod tests {
     enum ScriptedAttempt {
         OpenErr(tonic::Status),
         Frames(Vec<Result<pb::WatchReviewEventsResponse, tonic::Status>>),
-        DelayedFrames {
+        GatedFrames {
             frames: Vec<Result<pb::WatchReviewEventsResponse, tonic::Status>>,
-            hold: Duration,
+            close: tokio::sync::oneshot::Receiver<()>,
         },
     }
 
@@ -738,7 +738,7 @@ mod tests {
                         tokio_stream::wrappers::ReceiverStream::new(rx),
                     )))
                 }
-                Some(ScriptedAttempt::DelayedFrames { frames, hold }) => {
+                Some(ScriptedAttempt::GatedFrames { frames, close }) => {
                     let (tx, rx) = tokio::sync::mpsc::channel(16);
                     tokio::spawn(async move {
                         for frame in frames {
@@ -746,7 +746,7 @@ mod tests {
                                 return;
                             }
                         }
-                        tokio::time::sleep(hold).await;
+                        let _ = close.await;
                     });
                     Ok(tonic::Response::new(Box::pin(
                         tokio_stream::wrappers::ReceiverStream::new(rx),
@@ -875,14 +875,15 @@ mod tests {
 
     #[tokio::test]
     async fn watch_review_events_resets_backoff_only_after_healthy_window() {
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel();
         let server = ScriptedServer::start(vec![
             ScriptedAttempt::Frames(Vec::new()),
-            ScriptedAttempt::DelayedFrames {
+            ScriptedAttempt::GatedFrames {
                 frames: vec![
                     Ok(pb_initial_state(1)),
                     Ok(pb_review_event("comment.created")),
                 ],
-                hold: Duration::from_millis(60),
+                close: close_rx,
             },
         ])
         .await;
@@ -891,13 +892,16 @@ mod tests {
             "rev_1".to_string(),
             StreamBackoff {
                 initial: Duration::from_millis(15),
-                healthy_reset_after: Duration::from_millis(30),
+                healthy_reset_after: Duration::from_millis(20),
             },
         );
         let e0 = sub.receiver.recv().await.expect("e0");
         let e1 = sub.receiver.recv().await.expect("e1");
         let e2 = sub.receiver.recv().await.expect("e2");
         let e3 = sub.receiver.recv().await.expect("e3");
+        // Keep the stream open past healthy_reset_after after Connected is observed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = close_tx.send(());
         let e4 = sub.receiver.recv().await.expect("e4");
         assert!(matches!(e0, StreamEvent::Reconnecting { attempt: 1, .. }));
         assert!(matches!(e1, StreamEvent::Connected));

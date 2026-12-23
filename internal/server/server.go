@@ -117,11 +117,11 @@ func (s *Server) handleReviewLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	_, _ = fmt.Fprintf(w, "Open this review in Rex: krakozhia-tui %s\n", id)
+	_, _ = fmt.Fprintf(w, "Open this review in Rex: krakozhia-tui %s\n", id) //nolint:gosec // G705: text/plain with nosniff and strict [A-Za-z0-9_-] id validation.
 }
 
 func isSafeReviewID(id string) bool {
-	if len(id) == 0 || len(id) > 128 || id[0] == '-' {
+	if id == "" || len(id) > 128 || id[0] == '-' {
 		return false
 	}
 	for i := range len(id) {
