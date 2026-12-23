@@ -7,6 +7,7 @@ use ratatui::widgets::Paragraph;
 use crate::pb;
 use crate::state::{AppState, DetailState, DetailTab, Route, ToastLevel, approve_disabled_reason};
 
+use super::layout::{DetailHeaderLayout, DetailTabHit, clipped_row_rect};
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING,
     badge_span, muted_style, review_status_badge, sanitize_terminal_text, truncate_chars,
@@ -28,7 +29,12 @@ fn agent_presence_label(detail_state: &DetailState) -> (&'static str, ratatui::s
 }
 
 /// Renders the two-line header and tab strip for the review detail screen.
-pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+pub fn render_detail_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    layout: &mut DetailHeaderLayout,
+) {
     if area.width == 0 || area.height == 0 {
         return;
     }
@@ -52,8 +58,11 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
     let title_spans = if let Some(detail) = detail_state.detail.as_ref() {
         let (status_label, status_color) = review_status_badge(detail.review.status);
         let (agent_label, agent_color) = agent_presence_label(detail_state);
+        let back_label = format!("{pad}← ");
+        let back_w = Span::raw(back_label.as_str()).width() as u16;
+        layout.back_to_inbox = clipped_row_rect(rows[0], rows[0].x, rows[0].y, back_w);
         let mut spans = vec![
-            Span::styled(format!("{pad}← "), muted_style()),
+            Span::styled(back_label, muted_style()),
             Span::styled(
                 truncate_chars(&detail.review.title, max_title.max(8)),
                 Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
@@ -90,6 +99,7 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
     }
 
     let mut tab_spans = vec![Span::raw(pad)];
+    let mut cursor_x = rows[1].x.saturating_add(Span::raw(pad).width() as u16);
     for (idx, tab) in DetailTab::ALL.iter().enumerate() {
         let active = detail_state.active_tab == *tab;
         let label = format!(
@@ -102,6 +112,14 @@ pub fn render_detail_header(frame: &mut Frame<'_>, area: Rect, state: &AppState)
                 String::new()
             }
         );
+        let label_w = Span::raw(label.as_str()).width() as u16;
+        if let Some(hit_area) = clipped_row_rect(rows[1], cursor_x, rows[1].y, label_w) {
+            layout.tabs.push(DetailTabHit {
+                area: hit_area,
+                tab: *tab,
+            });
+        }
+        cursor_x = cursor_x.saturating_add(label_w).saturating_add(1);
         let style = if active {
             Style::new()
                 .fg(BG_PANEL)

@@ -7,8 +7,8 @@ use krakozhia_tui::api::{
 use krakozhia_tui::pb;
 use krakozhia_tui::rex::{format_osc_7501, open_external_url};
 use krakozhia_tui::state::{
-    AppState, DetailState, DetailTab, FocusPane, ModalState, Route, TimestampKey, ToastLevel,
-    is_actionable_finding,
+    AppState, DetailState, DetailTab, FocusPane, ModalState, PromptsPane, Route, TimestampKey,
+    ToastLevel, is_actionable_finding,
 };
 use krakozhia_tui::ui::theme::sanitize_terminal_text;
 
@@ -533,6 +533,7 @@ pub(super) fn apply_action_result(
                     Ok(prompts) => ModalState::Prompts {
                         loading: false,
                         error: None,
+                        pane: PromptsPane::List,
                         selected_index: 0,
                         scroll: 0,
                         prompts,
@@ -540,6 +541,7 @@ pub(super) fn apply_action_result(
                     Err(err) => ModalState::Prompts {
                         loading: false,
                         error: Some(err),
+                        pane: PromptsPane::List,
                         selected_index: 0,
                         scroll: 0,
                         prompts: Vec::new(),

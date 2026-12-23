@@ -6,9 +6,9 @@ pub mod inbox;
 
 pub use app::{
     ACTIVE_TICK_INTERVAL, AnimClock, AppState, EDGE_PULSE_STEPS, FocusPane, IDLE_TICK_INTERVAL,
-    ModalState, Route, SPINNER_FRAMES, StreamEffect, ToastLevel, ToastState,
+    ModalState, PromptsPane, Route, SPINNER_FRAMES, StreamEffect, ToastLevel, ToastState,
 };
-pub use detail::{DetailState, DetailTab, RevisionNotice};
+pub use detail::{DetailState, DetailTab, FindingsPane, RevisionNotice};
 pub use graph::{
     GraphColumn, GraphEdgeView, GraphLayout, GraphNodeView, build_review_graph_layout,
 };

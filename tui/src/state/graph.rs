@@ -159,15 +159,31 @@ fn row_rank(run: &ReviewAuditRun) -> usize {
 }
 
 fn effective_raw_finding_count(run: &ReviewAuditRun, audit: &ReviewAuditDetail) -> i32 {
-    if audit.audit.graph_edges.is_empty() && run.raw_finding_count == 0 {
-        let key = run.effective_node_key();
+    let key = run.effective_node_key();
+    if run.node_kind == "synthesizer" || key == "synthesizer" {
+        return if run.status == pb::AuditRunStatus::Completed {
+            audit
+                .findings
+                .iter()
+                .filter(|finding| finding.duplicate_of_id.is_none())
+                .count() as i32
+        } else {
+            0
+        };
+    }
+    if run.raw_finding_count > 0 {
+        return run.raw_finding_count;
+    }
+    if matches!(run.node_kind.as_str(), "reviewer" | "specialist" | "")
+        && !matches!(key, "gate" | "planner")
+    {
         return audit
             .findings
             .iter()
-            .filter(|finding| finding.effective_node_key() == key)
+            .filter(|finding| finding.matches_node_filter(key))
             .count() as i32;
     }
-    run.raw_finding_count.max(0)
+    0
 }
 
 fn node_status_note(run: &ReviewAuditRun) -> Option<String> {
@@ -625,5 +641,66 @@ mod tests {
             ]
         );
         assert!(layout.columns[2].nodes[0].can_retry);
+    }
+
+    #[test]
+    fn effective_finding_counts_cover_raw_fallback_and_synthesizer() {
+        let mut explicit_run =
+            make_run("agy:security", "specialist", pb::AuditRunStatus::Completed);
+        explicit_run.raw_finding_count = 3;
+
+        let fallback_run = make_run("agy:perf", "specialist", pb::AuditRunStatus::Completed);
+        let synth_run = make_run("synthesizer", "synthesizer", pb::AuditRunStatus::Completed);
+
+        let audit = ReviewAuditDetail {
+            audit: ReviewAudit {
+                status: pb::AuditStatus::Completed,
+                graph_edges: vec![
+                    make_edge("agy:security", "synthesizer", "solid"),
+                    make_edge("agy:perf", "synthesizer", "solid"),
+                ],
+                ..Default::default()
+            },
+            runs: vec![explicit_run, fallback_run, synth_run],
+            findings: vec![
+                ReviewFinding {
+                    id: 1,
+                    node_key: "agy:security".to_string(),
+                    found_by_nodes: vec!["agy:security".to_string(), "agy:perf".to_string()],
+                    ..Default::default()
+                },
+                ReviewFinding {
+                    id: 2,
+                    node_key: "agy:perf".to_string(),
+                    ..Default::default()
+                },
+                ReviewFinding {
+                    id: 3,
+                    node_key: "agy:perf".to_string(),
+                    duplicate_of_id: Some(1),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let layout = build_review_graph_layout(&audit);
+        let sec = layout.columns[0]
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "agy:security")
+            .expect("security node");
+        let perf = layout.columns[0]
+            .nodes
+            .iter()
+            .find(|n| n.node_key == "agy:perf")
+            .expect("perf node");
+        let synth = &layout.columns[1].nodes[0];
+
+        assert_eq!(sec.raw_finding_count, 3);
+        assert_eq!(perf.raw_finding_count, 3);
+        assert_eq!(synth.raw_finding_count, 2);
+        // Synthesizer must not double-count in the summary total.
+        assert_eq!(layout.raw_findings, 6);
     }
 }

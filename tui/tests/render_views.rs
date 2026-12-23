@@ -5,21 +5,29 @@ use krakozhia_tui::api::{
 };
 use krakozhia_tui::pb;
 use krakozhia_tui::state::{
-    AppState, DetailState, DetailTab, InboxStatusFilter, ModalState, RevisionNotice, Route,
-    SPINNER_FRAMES,
+    AppState, DetailState, DetailTab, FindingsPane, InboxStatusFilter, ModalState, PromptsPane,
+    RevisionNotice, Route, SPINNER_FRAMES,
 };
-use krakozhia_tui::ui::render;
+use krakozhia_tui::ui::theme::{FG_ACCENT, FG_BORDER};
+use krakozhia_tui::ui::{UiLayout, render};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 
-fn render_to_buffer(state: &AppState, width: u16, height: u16) -> Buffer {
+fn render_to_buffer_and_layout(state: &AppState, width: u16, height: u16) -> (Buffer, UiLayout) {
+    let mut layout = UiLayout::default();
     let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("create test terminal");
     terminal
-        .draw(|frame| render(frame, state))
+        .draw(|frame| {
+            layout = render(frame, state);
+        })
         .expect("draw frame");
-    terminal.backend().buffer().clone()
+    (terminal.backend().buffer().clone(), layout)
+}
+
+fn render_to_buffer(state: &AppState, width: u16, height: u16) -> Buffer {
+    render_to_buffer_and_layout(state, width, height).0
 }
 
 fn buffer_text(buf: &Buffer) -> String {
@@ -662,6 +670,7 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
             ModalState::Prompts {
                 loading: false,
                 error: None,
+                pane: PromptsPane::List,
                 selected_index: 0,
                 scroll: 0,
                 prompts: vec![ReviewAuditRunPrompt {
@@ -815,6 +824,7 @@ fn finding_detail_and_prompts_modal_scroll_lower_content_into_view_at_80x24() {
     prompts_state.modal = Some(ModalState::Prompts {
         loading: false,
         error: None,
+        pane: PromptsPane::List,
         selected_index: 0,
         scroll: 0,
         prompts: vec![ReviewAuditRunPrompt {
@@ -830,6 +840,7 @@ fn finding_detail_and_prompts_modal_scroll_lower_content_into_view_at_80x24() {
     prompts_state.modal = Some(ModalState::Prompts {
         loading: false,
         error: None,
+        pane: PromptsPane::Body,
         selected_index: 0,
         scroll: 40,
         prompts: vec![ReviewAuditRunPrompt {
@@ -844,4 +855,391 @@ fn finding_detail_and_prompts_modal_scroll_lower_content_into_view_at_80x24() {
         p_after.contains("PROMPT_LINE_29"),
         "prompts modal scroll did not reveal bottom line:\n{p_after}"
     );
+}
+
+#[test]
+fn findings_and_prompts_swap_focus_borders_and_show_tab_hints() {
+    // Findings pane border swap and title cleanup.
+    let mut state = sample_detail_with_graph(false);
+    if let Some(detail_state) = state.detail.as_mut() {
+        detail_state.select_tab(DetailTab::Findings);
+        detail_state.findings_pane = FindingsPane::List;
+    }
+    let (list_buf, list_layout) = render_to_buffer_and_layout(&state, 120, 30);
+    let list_text = buffer_text(&list_buf);
+    assert!(
+        !list_text.contains("J/K/PgUp/PgDn:Scroll"),
+        "legacy Finding Detail title still rendered:\n{list_text}"
+    );
+    let f_list = list_layout.findings.list.expect("findings list").area;
+    let f_detail = list_layout.findings.detail.expect("findings detail").area;
+    assert_eq!(
+        list_buf.cell((f_list.x, f_list.y)).expect("list tl").fg,
+        FG_ACCENT
+    );
+    assert_eq!(
+        list_buf
+            .cell((f_detail.x, f_detail.y))
+            .expect("detail tl")
+            .fg,
+        FG_BORDER
+    );
+
+    if let Some(detail_state) = state.detail.as_mut() {
+        detail_state.findings_pane = FindingsPane::Detail;
+    }
+    let (detail_buf, _) = render_to_buffer_and_layout(&state, 120, 30);
+    assert_eq!(
+        detail_buf.cell((f_list.x, f_list.y)).expect("list tl").fg,
+        FG_BORDER
+    );
+    assert_eq!(
+        detail_buf
+            .cell((f_detail.x, f_detail.y))
+            .expect("detail tl")
+            .fg,
+        FG_ACCENT
+    );
+
+    // Prompts modal border swap.
+    let prompt_sample = vec![ReviewAuditRunPrompt {
+        reviewer: "agy:security".to_string(),
+        status: pb::AuditRunStatus::Completed,
+        prompt_md: "Audit auth checks.".to_string(),
+        ..Default::default()
+    }];
+    state.modal = Some(ModalState::Prompts {
+        loading: false,
+        error: None,
+        pane: PromptsPane::List,
+        selected_index: 0,
+        scroll: 0,
+        prompts: prompt_sample.clone(),
+    });
+    let (p_list_buf, p_layout) = render_to_buffer_and_layout(&state, 100, 30);
+    let p_list = p_layout.modal.prompts_list.expect("prompts list").area;
+    let p_body = p_layout.modal.prompts_body.expect("prompts body").area;
+    assert_eq!(
+        p_list_buf.cell((p_list.x, p_list.y)).expect("p list tl").fg,
+        FG_ACCENT
+    );
+    assert_eq!(
+        p_list_buf.cell((p_body.x, p_body.y)).expect("p body tl").fg,
+        FG_BORDER
+    );
+
+    state.modal = Some(ModalState::Prompts {
+        loading: false,
+        error: None,
+        pane: PromptsPane::Body,
+        selected_index: 0,
+        scroll: 0,
+        prompts: prompt_sample,
+    });
+    let (p_body_buf, _) = render_to_buffer_and_layout(&state, 100, 30);
+    assert_eq!(
+        p_body_buf.cell((p_list.x, p_list.y)).expect("p list tl").fg,
+        FG_BORDER
+    );
+    assert_eq!(
+        p_body_buf.cell((p_body.x, p_body.y)).expect("p body tl").fg,
+        FG_ACCENT
+    );
+
+    // Help modal shows Tab: Pane and drops J/K: Scroll.
+    state.modal = Some(ModalState::Help);
+    let help_text = buffer_text(&render_to_buffer(&state, 80, 24));
+    assert!(
+        help_text.contains("Tab: Pane"),
+        "Help modal missing Tab: Pane:\n{help_text}"
+    );
+    assert!(
+        !help_text.contains("J/K: Scroll"),
+        "Help modal still shows J/K: Scroll:\n{help_text}"
+    );
+}
+
+#[test]
+fn inbox_activity_adapts_to_width_and_reviews_show_full_branch() {
+    use krakozhia_tui::state::ActivityEntry;
+
+    let mut state = AppState::new();
+    state.inbox.has_snapshot = true;
+    state.inbox.reviews = vec![ReviewSummary {
+        review: ReviewInfo {
+            id: "rev_1".to_string(),
+            title: "feat(ios): add SwiftData V7 migration".to_string(),
+            branch: "feat/road-to-swiftdata-v7-e2ee".to_string(),
+            status: pb::ReviewStatus::Open,
+            current_revision: 2,
+            updated_at: Some(200),
+            ..Default::default()
+        },
+        added_lines: 40,
+        deleted_lines: 7,
+        ..Default::default()
+    }];
+    state.inbox.recent_activity = vec![ActivityEntry {
+        seq: 1,
+        action: "completed".to_string(),
+        detail: "audit rev 2 · fixes verified".to_string(),
+        title: "feat(ios): add SwiftData V7 migration and clickable reflections".to_string(),
+        ..Default::default()
+    }];
+
+    let (wide_buf, wide_layout) = render_to_buffer_and_layout(&state, 180, 45);
+    let wide_text = buffer_text(&wide_buf);
+    assert!(
+        wide_text.contains("feat/road-to-swiftdata-v7-e2ee"),
+        "full branch missing at 180x45:\n{wide_text}"
+    );
+    assert!(
+        wide_text.contains("completed")
+            && wide_text.contains("audit rev 2")
+            && wide_text
+                .contains("feat(ios): add SwiftData V7 migration and clickable reflections"),
+        "activity did not expand to full width at 180x45:\n{wide_text}"
+    );
+    let act_area = wide_layout.inbox.activity.expect("activity region").area;
+    assert_eq!(act_area.width, 176);
+
+    let (narrow_buf, _) = render_to_buffer_and_layout(&state, 80, 24);
+    let narrow_text = buffer_text(&narrow_buf);
+    assert!(
+        narrow_text.contains("Branch") && narrow_text.contains("feat/road-to-"),
+        "Branch column missing at 80x24:\n{narrow_text}"
+    );
+    assert!(
+        narrow_text.contains("Activity") && narrow_text.contains("completed"),
+        "Activity missing at 80x24:\n{narrow_text}"
+    );
+}
+
+#[test]
+fn graph_step_cards_show_per_step_finding_counts_and_keep_padding() {
+    let mut state = AppState::new();
+    state.route = Route::Detail {
+        review_id: "rev_counts".to_string(),
+    };
+    let mut detail = DetailState::new("rev_counts");
+    detail.apply_detail(ReviewDetail {
+        review: ReviewInfo {
+            id: "rev_counts".to_string(),
+            title: "Counts test".to_string(),
+            status: pb::ReviewStatus::Open,
+            current_revision: 1,
+            ..Default::default()
+        },
+        revision: ReviewRevision {
+            revision: 1,
+            status: pb::RevisionStatus::Ready,
+            ..Default::default()
+        },
+        latest_audit: Some(ReviewAuditDetail {
+            audit: ReviewAudit {
+                id: "aud_1".to_string(),
+                review_id: "rev_counts".to_string(),
+                revision: 1,
+                status: pb::AuditStatus::Completed,
+                graph_edges: vec![
+                    ReviewGraphEdge {
+                        from_node: "gate".to_string(),
+                        to_node: "planner".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "planner".to_string(),
+                        to_node: "rev:a".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "planner".to_string(),
+                        to_node: "rev:b".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "rev:a".to_string(),
+                        to_node: "synthesizer".to_string(),
+                        ..Default::default()
+                    },
+                    ReviewGraphEdge {
+                        from_node: "rev:b".to_string(),
+                        to_node: "synthesizer".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            runs: vec![
+                ReviewAuditRun {
+                    id: 1,
+                    node_key: "gate".to_string(),
+                    node_kind: "gate".to_string(),
+                    label: "Gate".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    id: 2,
+                    node_key: "planner".to_string(),
+                    node_kind: "planner".to_string(),
+                    label: "Planner".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    id: 3,
+                    node_key: "rev:a".to_string(),
+                    node_kind: "reviewer".to_string(),
+                    label: "Rev A".to_string(),
+                    model: "gpt-5".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    raw_finding_count: 3,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    id: 4,
+                    node_key: "rev:b".to_string(),
+                    node_kind: "reviewer".to_string(),
+                    label: "Rev B".to_string(),
+                    model: "gpt-5".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    raw_finding_count: 0,
+                    ..Default::default()
+                },
+                ReviewAuditRun {
+                    id: 5,
+                    node_key: "synthesizer".to_string(),
+                    node_kind: "synthesizer".to_string(),
+                    label: "Synthesizer".to_string(),
+                    model: "gemini".to_string(),
+                    status: pb::AuditRunStatus::Completed,
+                    ..Default::default()
+                },
+            ],
+            findings: vec![
+                ReviewFinding {
+                    id: 1,
+                    node_key: "rev:a".to_string(),
+                    title: "One".to_string(),
+                    ..Default::default()
+                },
+                ReviewFinding {
+                    id: 2,
+                    node_key: "rev:a".to_string(),
+                    title: "Two".to_string(),
+                    ..Default::default()
+                },
+                ReviewFinding {
+                    id: 3,
+                    node_key: "rev:a".to_string(),
+                    title: "Dup".to_string(),
+                    duplicate_of_id: Some(1),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    state.detail = Some(detail);
+
+    let wide_buf = render_to_buffer(&state, 160, 45);
+    let wide_text = buffer_text(&wide_buf);
+    assert!(
+        wide_text.contains("3 findings")
+            && wide_text.contains("0 findings")
+            && wide_text.contains("2 findings"),
+        "expected full finding counts at 160x45:\n{wide_text}"
+    );
+    // Gate and Planner cards must keep their deterministic / kind labels without 0 findings.
+    assert!(
+        wide_text.contains("deterministic") && wide_text.contains("planner"),
+        "gate/planner metadata missing:\n{wide_text}"
+    );
+    // Verify 1-space inner padding on all non-selected cards.
+    for y in 0..wide_buf.area.height {
+        for x in 0..wide_buf.area.width {
+            if wide_buf.cell((x, y)).expect("cell").symbol() == "┌"
+                && let Some(right_x) = ((x + 1)..wide_buf.area.width)
+                    .find(|&rx| wide_buf.cell((rx, y)).expect("cell").symbol() == "┐")
+            {
+                for row_y in [y + 1, y + 2] {
+                    assert_eq!(wide_buf.cell((x + 1, row_y)).expect("pad").symbol(), " ");
+                    assert_eq!(
+                        wide_buf.cell((right_x - 1, row_y)).expect("pad").symbol(),
+                        " "
+                    );
+                }
+            }
+        }
+    }
+
+    let narrow_text = buffer_text(&render_to_buffer(&state, 80, 24));
+    assert!(
+        narrow_text.contains("3f") && narrow_text.contains("0f"),
+        "expected compact reviewer finding counts at 80x24:\n{narrow_text}"
+    );
+    if let Some(d) = state.detail.as_mut() {
+        d.selected_graph_node_index = 4;
+    }
+    let narrow_synth_text = buffer_text(&render_to_buffer(&state, 80, 24));
+    assert!(
+        narrow_synth_text.contains("2f"),
+        "expected compact synthesizer finding count at 80x24:\n{narrow_synth_text}"
+    );
+}
+
+#[test]
+fn finding_detail_renders_markdown_and_structured_sections() {
+    let mut state = sample_detail_with_graph(false);
+    let long_note = format!(
+        "Verified across call sites. {} END_NOTE_MARKER",
+        "x".repeat(200)
+    );
+    if let Some(detail_state) = state.detail.as_mut() {
+        detail_state.select_tab(DetailTab::Findings);
+        if let Some(audit) = detail_state
+            .detail
+            .as_mut()
+            .and_then(|d| d.latest_audit.as_mut())
+        {
+            let finding = &mut audit.findings[0];
+            finding.category = pb::FindingCategory::Security;
+            finding.likelihood = pb::FindingLikelihood::High;
+            finding.anchor_verified = Some(false);
+            finding.found_by_nodes = vec!["agy:security".to_string(), "codex:full".to_string()];
+            finding.body_md =
+                "### Root Cause\nUses **unchecked** `token`.\n```rust\nlet x = 1;\n```".to_string();
+            finding.code_snippet = "if token.is_empty() { return Ok(()); }".to_string();
+            finding.trigger_md = "Pass an **empty** header.".to_string();
+            finding.suggested_fix_md = "Reject via `validate_token()`.".to_string();
+            finding.main_agent_note = long_note;
+        }
+    }
+
+    let text = buffer_text(&render_to_buffer(&state, 140, 45));
+    for expected in [
+        "Root Cause",
+        "unchecked",
+        "token",
+        "let x = 1;",
+        "if token.is_empty() { return Ok(()); }",
+        "agy:security, codex:full",
+        "[unverified]",
+        "security",
+        "likelihood:high",
+        "END_NOTE_MARKER",
+    ] {
+        assert!(
+            text.contains(expected),
+            "Finding Detail missing '{expected}':\n{text}"
+        );
+    }
+    for forbidden in ["###", "**", "`token`", "```rust"] {
+        assert!(
+            !text.contains(forbidden),
+            "Finding Detail leaked raw markdown '{forbidden}':\n{text}"
+        );
+    }
 }

@@ -151,6 +151,7 @@ pub struct InboxState {
     pub selected_project: Option<String>,
     pub search_query: String,
     pub selected_index: usize,
+    pub activity_scroll: usize,
     pub reviews: Vec<ReviewSummary>,
     pub listed_reviews: Option<Vec<ReviewSummary>>,
     pub projects: Vec<ProjectEntry>,

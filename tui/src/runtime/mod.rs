@@ -1,4 +1,5 @@
 mod keys;
+mod mouse;
 mod rpc;
 mod terminal;
 
@@ -16,15 +17,16 @@ use krakozhia_tui::api::{
 use krakozhia_tui::pb;
 use krakozhia_tui::rex::{RexResumeToken, RexStatusReport};
 use krakozhia_tui::state::{
-    AnimClock, AppState, DetailState, InboxStatusFilter, Route, StreamEffect,
+    AnimClock, AppState, DetailState, InboxStatusFilter, ModalState, Route, StreamEffect,
 };
-use krakozhia_tui::ui::render;
+use krakozhia_tui::ui::{UiLayout, render};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 
 use self::keys::handle_key_event;
+use self::mouse::{ClickTracker, handle_mouse_event};
 use self::rpc::{
     ReviewStreamHandle, apply_action_result, apply_workspace_delta_and_react, dispatch_effects,
     recv_review_event, spawn_get_review, start_review_stream, sync_rex_reports, sync_toast_expiry,
@@ -154,6 +156,31 @@ struct RuntimeContext {
     resume_token: Option<RexResumeToken>,
 }
 
+/// Clamps active scroll offsets against the latest rendered viewport bounds.
+pub(super) fn clamp_state_scrolls(state: &mut AppState, layout: &UiLayout) {
+    if let Some(activity) = layout.inbox.activity {
+        state.inbox.activity_scroll = state.inbox.activity_scroll.min(activity.max_scroll);
+    }
+    if let Some(detail_state) = state.detail.as_mut()
+        && let Some(region) = layout.findings.detail
+    {
+        detail_state.detail_scroll = detail_state.detail_scroll.min(region.max_scroll);
+    }
+    match state.modal.as_mut() {
+        Some(ModalState::Prompts { scroll, .. }) => {
+            if let Some(region) = layout.modal.prompts_body {
+                *scroll = (*scroll).min(region.max_scroll);
+            }
+        }
+        Some(ModalState::DesignDoc { scroll }) => {
+            if let Some(region) = layout.modal.design_doc {
+                *scroll = (*scroll).min(region.max_scroll);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Maps `input_rx` closure to `SignalTerminate` so the `OSC 7577` resume record stays intact.
 fn exit_reason_on_input_close() -> ExitReason {
     ExitReason::SignalTerminate
@@ -223,10 +250,15 @@ pub async fn run(
     tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     sync_rex_reports(&state, &mut ctx);
+    let mut last_layout = UiLayout::default();
+    let mut click_tracker = ClickTracker::default();
     let exit_reason = loop {
         terminal
-            .draw(|frame| render(frame, &state))
+            .draw(|frame| {
+                last_layout = render(frame, &state);
+            })
             .context("failed to render TUI frame")?;
+        clamp_state_scrolls(&mut state, &last_layout);
 
         let desired_interval = AnimClock::tick_interval(state.has_active_audit());
         if desired_interval != current_interval {
@@ -250,7 +282,20 @@ pub async fn run(
             maybe_ev = input_rx.recv() => {
                 match maybe_ev {
                     Some(Event::Key(key)) => {
+                        click_tracker.clear();
                         let effects = handle_key_event(&mut state, key);
+                        if dispatch_effects(effects, &mut state, &mut ctx) {
+                            break ExitReason::CleanQuit;
+                        }
+                    }
+                    Some(Event::Mouse(mouse)) => {
+                        let effects = handle_mouse_event(
+                            &mut state,
+                            &last_layout,
+                            &mut click_tracker,
+                            mouse,
+                            Instant::now(),
+                        );
                         if dispatch_effects(effects, &mut state, &mut ctx) {
                             break ExitReason::CleanQuit;
                         }
@@ -350,5 +395,52 @@ mod tests {
         let token = RexResumeToken::from_raw("tok-eof").expect("token");
         let seqs = build_exit_sequences(reason, Some(&token), 42, 1_760_000_000);
         assert!(seqs.is_empty());
+    }
+
+    #[test]
+    fn clamp_state_scrolls_caps_findings_prompts_and_design_doc() {
+        use krakozhia_tui::state::PromptsPane;
+        use krakozhia_tui::ui::layout::ScrollRegion;
+        use ratatui::layout::Rect;
+
+        let mut layout = UiLayout::default();
+        layout.findings.detail = Some(ScrollRegion {
+            area: Rect::new(0, 0, 40, 10),
+            max_scroll: 12,
+        });
+        layout.modal.prompts_body = Some(ScrollRegion {
+            area: Rect::new(0, 0, 40, 10),
+            max_scroll: 7,
+        });
+        layout.modal.design_doc = Some(ScrollRegion {
+            area: Rect::new(0, 0, 40, 10),
+            max_scroll: 5,
+        });
+
+        let mut state = AppState::new();
+        let mut detail = DetailState::new("rev_1");
+        detail.detail_scroll = usize::MAX;
+        state.detail = Some(detail);
+        state.modal = Some(ModalState::Prompts {
+            loading: false,
+            error: None,
+            pane: PromptsPane::Body,
+            selected_index: 0,
+            scroll: 99,
+            prompts: Vec::new(),
+        });
+        clamp_state_scrolls(&mut state, &layout);
+        assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(12));
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::Prompts { scroll: 7, .. })
+        ));
+
+        state.modal = Some(ModalState::DesignDoc { scroll: usize::MAX });
+        clamp_state_scrolls(&mut state, &layout);
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::DesignDoc { scroll: 5 })
+        ));
     }
 }

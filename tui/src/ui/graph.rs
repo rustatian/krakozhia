@@ -13,6 +13,7 @@ use crate::state::{
     AppState, GraphEdgeView, GraphLayout, GraphNodeView, build_review_graph_layout,
 };
 
+use super::layout::{GraphLayoutHits, GraphNodeHit};
 use super::theme::{
     FG_ACCENT, FG_BORDER, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, audit_status_badge,
     border_style, focused_border_style, muted_style, run_status_color, sanitize_terminal_text,
@@ -126,7 +127,12 @@ pub fn flattened_nodes(layout: &GraphLayout) -> Vec<&GraphNodeView> {
 }
 
 /// Renders the `1:Graph` tab with animated active spinners and edge pulse markers.
-pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+pub fn render_graph(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    hits: &mut GraphLayoutHits,
+) {
     if area.width < 8 || area.height < 6 {
         return;
     }
@@ -182,6 +188,7 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .border_style(focused_border_style())
         .title(" Review Graph ");
     let inner = canvas_block.inner(chunks[1]);
+    hits.canvas = Some(inner);
     frame.render_widget(canvas_block, chunks[1]);
 
     let now_secs = current_epoch_secs();
@@ -250,6 +257,24 @@ pub fn render_graph(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             state.anim.spinner_char(),
             now_secs,
         );
+        let top_left = node_top_left(geom, node.column, node.row);
+        let sx0 = (top_left.x - vp.scroll.x).max(0);
+        let sy0 = (top_left.y - vp.scroll.y).max(0);
+        let sx1 =
+            (top_left.x - vp.scroll.x + i32::from(geom.node_width)).min(i32::from(inner.width));
+        let sy1 =
+            (top_left.y - vp.scroll.y + i32::from(geom.node_height)).min(i32::from(inner.height));
+        if sx1 > sx0 && sy1 > sy0 {
+            hits.nodes.push(GraphNodeHit {
+                area: Rect::new(
+                    inner.x + sx0 as u16,
+                    inner.y + sy0 as u16,
+                    (sx1 - sx0) as u16,
+                    (sy1 - sy0) as u16,
+                ),
+                node_index: idx,
+            });
+        }
     }
 
     render_selected_bar(frame, chunks[2], Some(selected_node), now_secs);
@@ -528,6 +553,26 @@ fn node_status_glyph(status: pb::AuditRunStatus, spinner: char) -> char {
     }
 }
 
+fn shows_finding_count(node: &GraphNodeView) -> bool {
+    node.raw_finding_count > 0
+        || (node.status == pb::AuditRunStatus::Completed
+            && matches!(
+                node.node_kind.as_str(),
+                "reviewer" | "specialist" | "synthesizer" | ""
+            )
+            && !matches!(node.node_key.as_str(), "gate" | "planner"))
+}
+
+fn format_finding_badge(count: i32, compact: bool) -> String {
+    if compact {
+        format!("{count}f")
+    } else if count == 1 {
+        "1 finding".to_string()
+    } else {
+        format!("{count} findings")
+    }
+}
+
 fn draw_node_card(
     buf: &mut Buffer,
     vp: ViewportTransform,
@@ -589,37 +634,79 @@ fn draw_node_card(
 
     if h >= 4 {
         let elapsed = format_elapsed(node.started_at, node.finished_at, node.status, now_secs);
-        let mut meta_parts = Vec::new();
-        if node.node_kind == "gate" {
-            meta_parts.push("deterministic".to_string());
-        } else if let Some(note) = node.note.as_deref() {
-            meta_parts.push(single_line_excerpt(note, text_w));
+        if shows_finding_count(node) {
+            let mut rest_parts = Vec::new();
+            if let Some(note) = node.note.as_deref() {
+                rest_parts.push(single_line_excerpt(note, text_w));
+            } else {
+                if !node.assigned_skills.is_empty() {
+                    rest_parts.push(format!("sk:{}", node.assigned_skills.len()));
+                }
+                if !node.reasoning_effort.is_empty() {
+                    rest_parts.push(sanitize_terminal_text(&node.reasoning_effort));
+                } else if !node.model.is_empty() {
+                    rest_parts.push(sanitize_terminal_text(&node.model));
+                }
+                if let Some(el) = elapsed {
+                    rest_parts.push(el);
+                }
+            }
+            let rest = rest_parts.join(" ");
+            let full = format_finding_badge(node.raw_finding_count, false);
+            let sep = if rest.is_empty() { 0 } else { 3 };
+            let badge = if full.chars().count() + sep + rest.chars().count() <= text_w {
+                full
+            } else {
+                format_finding_badge(node.raw_finding_count, true)
+            };
+            let badge_text = truncate_chars(&badge, text_w);
+            let badge_style = if node.raw_finding_count > 0 {
+                Style::new().fg(FG_WARNING).add_modifier(Modifier::BOLD)
+            } else {
+                Style::new().fg(FG_SUCCESS)
+            };
+            vp.put_str(buf, text_x, top_left.y + 2, &badge_text, badge_style);
+            let used = badge_text.chars().count();
+            if !rest.is_empty() && text_w.saturating_sub(used) > 3 {
+                let tail = format!(" · {}", truncate_chars(&rest, text_w - used - 3));
+                vp.put_str(
+                    buf,
+                    text_x + used as i32,
+                    top_left.y + 2,
+                    &tail,
+                    Style::new().fg(FG_MUTED),
+                );
+            }
         } else {
-            if node.raw_finding_count > 0 {
-                meta_parts.push(format!("{}f", node.raw_finding_count));
+            let mut meta_parts = Vec::new();
+            if node.node_kind == "gate" {
+                meta_parts.push("deterministic".to_string());
+            } else if let Some(note) = node.note.as_deref() {
+                meta_parts.push(single_line_excerpt(note, text_w));
+            } else {
+                if !node.assigned_skills.is_empty() {
+                    meta_parts.push(format!("sk:{}", node.assigned_skills.len()));
+                }
+                if !node.reasoning_effort.is_empty() {
+                    meta_parts.push(sanitize_terminal_text(&node.reasoning_effort));
+                } else if !node.model.is_empty() {
+                    meta_parts.push(sanitize_terminal_text(&node.model));
+                } else if meta_parts.is_empty() {
+                    meta_parts.push(sanitize_terminal_text(&node.node_kind));
+                }
             }
-            if !node.assigned_skills.is_empty() {
-                meta_parts.push(format!("sk:{}", node.assigned_skills.len()));
+            if let Some(el) = elapsed {
+                meta_parts.push(el);
             }
-            if !node.reasoning_effort.is_empty() {
-                meta_parts.push(sanitize_terminal_text(&node.reasoning_effort));
-            } else if !node.model.is_empty() {
-                meta_parts.push(sanitize_terminal_text(&node.model));
-            } else if meta_parts.is_empty() {
-                meta_parts.push(sanitize_terminal_text(&node.node_kind));
-            }
+            let meta = truncate_chars(&meta_parts.join(" "), text_w);
+            vp.put_str(
+                buf,
+                text_x,
+                top_left.y + 2,
+                &meta,
+                Style::new().fg(FG_MUTED),
+            );
         }
-        if let Some(el) = elapsed {
-            meta_parts.push(el);
-        }
-        let meta = truncate_chars(&meta_parts.join(" "), text_w);
-        vp.put_str(
-            buf,
-            text_x,
-            top_left.y + 2,
-            &meta,
-            Style::new().fg(FG_MUTED),
-        );
     }
 }
 
@@ -673,6 +760,9 @@ fn render_selected_bar(
     if let Some(elapsed) = format_elapsed(node.started_at, node.finished_at, node.status, now_secs)
     {
         line1_parts.push(format!("elapsed:{elapsed}"));
+    }
+    if shows_finding_count(node) {
+        line1_parts.push(format!("findings:{}", node.raw_finding_count));
     }
     if let Some(note) = node.note.as_deref() {
         line1_parts.push(single_line_excerpt(note, 48));

@@ -23,6 +23,24 @@ impl DetailTab {
     }
 }
 
+/// Active sub-window inside the `2:Findings` view.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FindingsPane {
+    #[default]
+    List,
+    Detail,
+}
+
+impl FindingsPane {
+    /// Switches focus between the findings list and detail pane.
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::List => Self::Detail,
+            Self::Detail => Self::List,
+        }
+    }
+}
+
 /// Banner notifying the user that a newer revision is ready.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevisionNotice {
@@ -41,6 +59,7 @@ pub struct DetailState {
     pub selected_finding_index: usize,
     pub selected_graph_node_index: usize,
     pub findings_node_filter: Option<String>,
+    pub findings_pane: FindingsPane,
     pub show_hidden_findings: bool,
     pub detail_scroll: usize,
     pub pending_revision_notice: Option<RevisionNotice>,
@@ -63,6 +82,7 @@ impl DetailState {
             selected_finding_index: 0,
             selected_graph_node_index: 0,
             findings_node_filter: None,
+            findings_pane: FindingsPane::List,
             show_hidden_findings: false,
             detail_scroll: 0,
             pending_revision_notice: None,
@@ -76,7 +96,10 @@ impl DetailState {
 
     /// Switches the active detail tab.
     pub fn select_tab(&mut self, tab: DetailTab) {
-        self.active_tab = tab;
+        if self.active_tab != tab {
+            self.findings_pane = FindingsPane::List;
+            self.active_tab = tab;
+        }
     }
 
     /// Replaces the loaded detail and clears stale revision notices while following latest.

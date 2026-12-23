@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, Padding, Paragraph, Row, Table, Wrap};
 
 use crate::state::AppState;
 
+use super::markdown::{markdown_plain_excerpt, render_markdown};
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_PURPLE, FG_SUCCESS, border_style, muted_style,
     sanitize_terminal_text, single_line_excerpt, truncate_chars,
@@ -60,7 +61,7 @@ fn render_notes(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     "Step: ",
                     Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw(single_line_excerpt(
+                Span::raw(markdown_plain_excerpt(
                     &rev.step_summary_md,
                     area.width.saturating_sub(10) as usize,
                 )),
@@ -76,7 +77,7 @@ fn render_notes(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 "Summary: ",
                 Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
             ),
-            Span::raw(single_line_excerpt(
+            Span::raw(markdown_plain_excerpt(
                 summary_text,
                 area.width.saturating_sub(13) as usize,
             )),
@@ -122,15 +123,20 @@ fn render_notes(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         ])
         .split(area);
 
+    let overview_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style())
+        .padding(Padding::new(2, 2, 1, 1))
+        .title(" Overview ");
+    let overview_inner = overview_block.inner(chunks[0]);
+
     let mut summary_lines = Vec::new();
     if !rev.step_summary_md.trim().is_empty() {
         summary_lines.push(Line::from(Span::styled(
             "Step Summary",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )));
-        for line in rev.step_summary_md.lines() {
-            summary_lines.push(Line::from(sanitize_terminal_text(line)));
-        }
+        summary_lines.extend(render_markdown(&rev.step_summary_md, overview_inner.width));
         summary_lines.push(Line::default());
     }
     summary_lines.push(Line::from(Span::styled(
@@ -143,9 +149,7 @@ fn render_notes(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             muted_style(),
         )));
     } else {
-        for line in rev.summary_md.lines() {
-            summary_lines.push(Line::from(sanitize_terminal_text(line)));
-        }
+        summary_lines.extend(render_markdown(&rev.summary_md, overview_inner.width));
     }
     let doc_hint = if detail.review.design_doc_md.trim().is_empty() {
         "Design Doc: none (press d to view)"
@@ -161,13 +165,7 @@ fn render_notes(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(
         Paragraph::new(summary_lines)
             .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(border_style())
-                    .padding(Padding::new(2, 2, 1, 1))
-                    .title(" Overview "),
-            ),
+            .block(overview_block),
         chunks[0],
     );
 

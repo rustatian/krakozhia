@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
-use crossterm::event::{self, Event};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, MouseButton, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -29,8 +31,8 @@ pub(super) struct TerminalGuard {
 impl TerminalGuard {
     pub(super) fn enter() -> Result<Self> {
         enable_raw_mode().context("failed to enable terminal raw mode")?;
-        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen) {
-            let _ = disable_raw_mode();
+        if let Err(err) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
+            restore_terminal();
             return Err(err).context("failed to enter alternate screen");
         }
         Ok(Self { active: true })
@@ -48,7 +50,12 @@ impl Drop for TerminalGuard {
 
 pub(super) fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
 }
 
 pub(super) fn install_panic_hook() {
@@ -125,6 +132,18 @@ pub(super) fn emit_route_resume_record(
     emit_raw_sequences(&[seq]);
 }
 
+fn should_forward_input_event(ev: &Event) -> bool {
+    match ev {
+        Event::Mouse(mouse) => matches!(
+            mouse.kind,
+            MouseEventKind::Down(MouseButton::Left)
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+        ),
+        _ => true,
+    }
+}
+
 pub(super) fn spawn_input_reader(stop: Arc<AtomicBool>) -> mpsc::Receiver<Event> {
     let (tx, rx) = mpsc::channel(INPUT_CHANNEL_CAPACITY);
     std::thread::spawn(move || {
@@ -132,7 +151,7 @@ pub(super) fn spawn_input_reader(stop: Arc<AtomicBool>) -> mpsc::Receiver<Event>
             match event::poll(INPUT_POLL_TIMEOUT) {
                 Ok(true) => match event::read() {
                     Ok(ev) => {
-                        if tx.blocking_send(ev).is_err() {
+                        if should_forward_input_event(&ev) && tx.blocking_send(ev).is_err() {
                             break;
                         }
                     }
@@ -168,5 +187,58 @@ mod tests {
         let sig =
             build_exit_sequences(ExitReason::SignalTerminate, Some(&token), 42, 1_760_000_000);
         assert!(sig.is_empty());
+    }
+
+    #[test]
+    fn should_forward_input_event_filters_noisy_mouse_events() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
+
+        let mouse = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let cases = [
+            (
+                "left down",
+                mouse(MouseEventKind::Down(MouseButton::Left)),
+                true,
+            ),
+            ("scroll up", mouse(MouseEventKind::ScrollUp), true),
+            ("scroll down", mouse(MouseEventKind::ScrollDown), true),
+            ("moved", mouse(MouseEventKind::Moved), false),
+            (
+                "left drag",
+                mouse(MouseEventKind::Drag(MouseButton::Left)),
+                false,
+            ),
+            (
+                "left up",
+                mouse(MouseEventKind::Up(MouseButton::Left)),
+                false,
+            ),
+            (
+                "right down",
+                mouse(MouseEventKind::Down(MouseButton::Right)),
+                false,
+            ),
+            (
+                "middle down",
+                mouse(MouseEventKind::Down(MouseButton::Middle)),
+                false,
+            ),
+            (
+                "key event",
+                Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+                true,
+            ),
+            ("resize event", Event::Resize(80, 24), true),
+        ];
+        for (name, ev, expected) in cases {
+            assert_eq!(should_forward_input_event(&ev), expected, "case '{name}'");
+        }
     }
 }

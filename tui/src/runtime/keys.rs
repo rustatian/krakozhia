@@ -1,14 +1,54 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use krakozhia_tui::pb;
 use krakozhia_tui::state::{
-    AppState, DetailState, DetailTab, FocusPane, InboxStatusFilter, ModalState, Route, ToastLevel,
-    approve_disabled_reason, build_review_graph_layout, can_approve_summary,
-    can_interact_with_fix_queue, is_blocking_audit_status,
+    AppState, DetailState, DetailTab, FindingsPane, FocusPane, InboxStatusFilter, ModalState,
+    PromptsPane, Route, ToastLevel, approve_disabled_reason, build_review_graph_layout,
+    can_approve_summary, can_interact_with_fix_queue, is_blocking_audit_status,
 };
 use krakozhia_tui::ui::findings::{queue_counts, visible_findings};
 use krakozhia_tui::ui::graph::flattened_nodes;
 
 use super::{ExternalUrlKind, RuntimeEffect};
+
+const PAGE_STEP: usize = 8;
+
+/// Computes the next list index for movement keys, or `None` for non-movement keys.
+fn step_list_index(current: usize, len: usize, key: KeyEvent) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let last = len - 1;
+    let next = match key.code {
+        KeyCode::Down | KeyCode::Char('j') => current.saturating_add(1).min(last),
+        KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(1),
+        KeyCode::PageDown => current.saturating_add(PAGE_STEP).min(last),
+        KeyCode::PageUp => current.saturating_sub(PAGE_STEP),
+        KeyCode::Home => 0,
+        KeyCode::End => last,
+        _ => return None,
+    };
+    Some(next)
+}
+
+/// Computes the next scroll offset for scroll keys, or `None` for non-scroll keys.
+fn step_scroll_offset(current: usize, key: KeyEvent, allow_ctrl_du: bool) -> Option<usize> {
+    let next = match key.code {
+        KeyCode::Down | KeyCode::Char('j') => current.saturating_add(1),
+        KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(1),
+        KeyCode::PageDown => current.saturating_add(PAGE_STEP),
+        KeyCode::PageUp => current.saturating_sub(PAGE_STEP),
+        KeyCode::Char('d') if allow_ctrl_du && key.modifiers.contains(KeyModifiers::CONTROL) => {
+            current.saturating_add(PAGE_STEP)
+        }
+        KeyCode::Char('u') if allow_ctrl_du && key.modifiers.contains(KeyModifiers::CONTROL) => {
+            current.saturating_sub(PAGE_STEP)
+        }
+        KeyCode::Home => 0,
+        KeyCode::End => usize::MAX,
+        _ => return None,
+    };
+    Some(next)
+}
 
 pub(super) fn handle_key_event(state: &mut AppState, key: KeyEvent) -> Vec<RuntimeEffect> {
     let mut effects = Vec::new();
@@ -59,91 +99,44 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
         ModalState::Prompts {
             loading,
             error,
+            mut pane,
             mut selected_index,
             mut scroll,
             prompts,
-        } => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => close_focus(state),
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !prompts.is_empty() {
-                    let next = (selected_index + 1).min(prompts.len() - 1);
-                    if next != selected_index {
-                        selected_index = next;
-                        scroll = 0;
+        } => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
+                    close_focus(state);
+                    return;
+                }
+                KeyCode::Tab | KeyCode::BackTab => {
+                    pane = pane.toggle();
+                }
+                _ => match pane {
+                    PromptsPane::List => {
+                        if let Some(next) = step_list_index(selected_index, prompts.len(), key)
+                            && next != selected_index
+                        {
+                            selected_index = next;
+                            scroll = 0;
+                        }
                     }
-                }
-                state.modal = Some(ModalState::Prompts {
-                    loading,
-                    error,
-                    selected_index,
-                    scroll,
-                    prompts,
-                });
+                    PromptsPane::Body => {
+                        if let Some(next) = step_scroll_offset(scroll, key, true) {
+                            scroll = next;
+                        }
+                    }
+                },
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                let next = selected_index.saturating_sub(1);
-                if next != selected_index {
-                    selected_index = next;
-                    scroll = 0;
-                }
-                state.modal = Some(ModalState::Prompts {
-                    loading,
-                    error,
-                    selected_index,
-                    scroll,
-                    prompts,
-                });
-            }
-            KeyCode::PageDown | KeyCode::Char('J') => {
-                scroll = scroll.saturating_add(8);
-                state.modal = Some(ModalState::Prompts {
-                    loading,
-                    error,
-                    selected_index,
-                    scroll,
-                    prompts,
-                });
-            }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                scroll = scroll.saturating_add(8);
-                state.modal = Some(ModalState::Prompts {
-                    loading,
-                    error,
-                    selected_index,
-                    scroll,
-                    prompts,
-                });
-            }
-            KeyCode::PageUp | KeyCode::Char('K') => {
-                scroll = scroll.saturating_sub(8);
-                state.modal = Some(ModalState::Prompts {
-                    loading,
-                    error,
-                    selected_index,
-                    scroll,
-                    prompts,
-                });
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                scroll = scroll.saturating_sub(8);
-                state.modal = Some(ModalState::Prompts {
-                    loading,
-                    error,
-                    selected_index,
-                    scroll,
-                    prompts,
-                });
-            }
-            _ => {
-                state.modal = Some(ModalState::Prompts {
-                    loading,
-                    error,
-                    selected_index,
-                    scroll,
-                    prompts,
-                });
-            }
-        },
+            state.modal = Some(ModalState::Prompts {
+                loading,
+                error,
+                pane,
+                selected_index,
+                scroll,
+                prompts,
+            });
+        }
         ModalState::ConfirmDelete { review_id, title } => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 close_focus(state);
@@ -322,19 +315,7 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                 }
                 KeyCode::Enter => {
                     close_focus(state);
-                    if let Some(detail_state) = state.detail.as_mut()
-                        && let Some(detail) = detail_state.detail.as_ref()
-                        && let Some(rev) = detail.revisions.get(selected_index)
-                    {
-                        let review_id = detail.review.id.clone();
-                        detail_state.viewed_revision = rev.revision;
-                        detail_state.follow_latest = rev.revision >= detail.review.current_revision;
-                        detail_state.pending_revision_notice = None;
-                        effects.push(RuntimeEffect::FetchReview {
-                            review_id,
-                            revision: rev.revision,
-                        });
-                    }
+                    confirm_revision_picker(state, selected_index, effects);
                 }
                 _ => {
                     state.modal = Some(ModalState::RevisionPicker { selected_index });
@@ -344,7 +325,7 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
     }
 }
 
-fn switch_inbox_tab(
+pub(super) fn switch_inbox_tab(
     state: &mut AppState,
     next: InboxStatusFilter,
     effects: &mut Vec<RuntimeEffect>,
@@ -353,6 +334,70 @@ fn switch_inbox_tab(
     if !state.inbox.can_project_from_workspace(next) {
         state.inbox.loading = true;
         effects.push(RuntimeEffect::FetchListReviews { filter: next });
+    }
+}
+
+pub(super) fn open_selected_inbox_review(state: &mut AppState, effects: &mut Vec<RuntimeEffect>) {
+    if let Some(summary) = state.inbox.selected_review() {
+        let review_id = summary.review.id.clone();
+        state.route = Route::Detail {
+            review_id: review_id.clone(),
+        };
+        state.detail = Some(DetailState::new(review_id.clone()));
+        effects.push(RuntimeEffect::OpenDetail { review_id });
+    }
+}
+
+pub(super) fn confirm_revision_picker(
+    state: &mut AppState,
+    selected_index: usize,
+    effects: &mut Vec<RuntimeEffect>,
+) {
+    if let Some(detail_state) = state.detail.as_mut()
+        && let Some(detail) = detail_state.detail.as_ref()
+        && let Some(rev) = detail.revisions.get(selected_index)
+    {
+        let review_id = detail.review.id.clone();
+        detail_state.viewed_revision = rev.revision;
+        detail_state.follow_latest = rev.revision >= detail.review.current_revision;
+        detail_state.pending_revision_notice = None;
+        effects.push(RuntimeEffect::FetchReview {
+            review_id,
+            revision: rev.revision,
+        });
+    }
+}
+
+pub(super) fn activate_selected_graph_node(state: &mut AppState) {
+    let Some(detail_state) = state.detail.as_mut() else {
+        return;
+    };
+    let Some(audit) = detail_state
+        .detail
+        .as_ref()
+        .and_then(|d| d.latest_audit.as_ref())
+    else {
+        return;
+    };
+    let layout = build_review_graph_layout(audit);
+    let nodes = flattened_nodes(&layout);
+    if nodes.is_empty() {
+        return;
+    }
+    let idx = detail_state.selected_graph_node_index.min(nodes.len() - 1);
+    let current = nodes[idx];
+    if current.can_filter_findings {
+        let node_key = current.node_key.clone();
+        detail_state.findings_node_filter = Some(node_key);
+        detail_state.selected_finding_index = 0;
+        detail_state.detail_scroll = 0;
+        detail_state.findings_pane = FindingsPane::List;
+        detail_state.select_tab(DetailTab::Findings);
+    } else {
+        state.set_toast(
+            ToastLevel::Info,
+            "Only completed reviewer or specialist nodes filter Findings.",
+        );
     }
 }
 
@@ -379,16 +424,7 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             });
             state.focus = FocusPane::Modal;
         }
-        KeyCode::Enter => {
-            if let Some(summary) = state.inbox.selected_review() {
-                let review_id = summary.review.id.clone();
-                state.route = Route::Detail {
-                    review_id: review_id.clone(),
-                };
-                state.detail = Some(DetailState::new(review_id.clone()));
-                effects.push(RuntimeEffect::OpenDetail { review_id });
-            }
-        }
+        KeyCode::Enter => open_selected_inbox_review(state, effects),
         KeyCode::Char('a') => {
             if let Some(summary) = state.inbox.selected_review() {
                 if can_approve_summary(summary) {
@@ -579,6 +615,7 @@ fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runt
                 state.modal = Some(ModalState::Prompts {
                     loading: true,
                     error: None,
+                    pane: PromptsPane::List,
                     selected_index: 0,
                     scroll: 0,
                     prompts: Vec::new(),
@@ -677,20 +714,7 @@ fn handle_graph_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                 detail_state.selected_graph_node_index = next_idx;
             }
         }
-        KeyCode::Enter => {
-            if current.can_filter_findings {
-                let node_key = current.node_key.clone();
-                detail_state.findings_node_filter = Some(node_key);
-                detail_state.selected_finding_index = 0;
-                detail_state.detail_scroll = 0;
-                detail_state.select_tab(DetailTab::Findings);
-            } else {
-                state.set_toast(
-                    ToastLevel::Info,
-                    "Only completed reviewer or specialist nodes filter Findings.",
-                );
-            }
-        }
+        KeyCode::Enter => activate_selected_graph_node(state),
         KeyCode::Char('r') => {
             if current.can_retry {
                 let node_key = current.node_key.clone();
@@ -751,34 +775,9 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Ru
     let finding_count = findings.len();
 
     match key.code {
-        KeyCode::Down | KeyCode::Char('j') => {
-            if let Some(detail_state) = state.detail.as_mut()
-                && finding_count > 0
-            {
-                let next = (detail_state.selected_finding_index + 1).min(finding_count - 1);
-                if next != detail_state.selected_finding_index {
-                    detail_state.selected_finding_index = next;
-                    detail_state.detail_scroll = 0;
-                }
-            }
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
+        KeyCode::Tab | KeyCode::BackTab => {
             if let Some(detail_state) = state.detail.as_mut() {
-                let next = detail_state.selected_finding_index.saturating_sub(1);
-                if next != detail_state.selected_finding_index {
-                    detail_state.selected_finding_index = next;
-                    detail_state.detail_scroll = 0;
-                }
-            }
-        }
-        KeyCode::PageDown | KeyCode::Char('J') => {
-            if let Some(detail_state) = state.detail.as_mut() {
-                detail_state.detail_scroll = detail_state.detail_scroll.saturating_add(5);
-            }
-        }
-        KeyCode::PageUp | KeyCode::Char('K') => {
-            if let Some(detail_state) = state.detail.as_mut() {
-                detail_state.detail_scroll = detail_state.detail_scroll.saturating_sub(5);
+                detail_state.findings_pane = detail_state.findings_pane.toggle();
             }
         }
         KeyCode::Char('h') => {
@@ -835,7 +834,28 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Ru
                 state.focus = FocusPane::Modal;
             }
         }
-        _ => {}
+        _ => {
+            if let Some(detail_state) = state.detail.as_mut() {
+                match detail_state.findings_pane {
+                    FindingsPane::List => {
+                        if let Some(next) =
+                            step_list_index(detail_state.selected_finding_index, finding_count, key)
+                            && next != detail_state.selected_finding_index
+                        {
+                            detail_state.selected_finding_index = next;
+                            detail_state.detail_scroll = 0;
+                        }
+                    }
+                    FindingsPane::Detail => {
+                        if let Some(next) =
+                            step_scroll_offset(detail_state.detail_scroll, key, false)
+                        {
+                            detail_state.detail_scroll = next;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1085,43 +1105,269 @@ mod tests {
     }
 
     #[test]
-    fn prompts_modal_scrolls_and_resets_on_prompt_switch() {
+    fn findings_tab_switches_pane_and_routes_navigation_keys() {
+        let mut state = state_with_findings(
+            pb::ReviewStatus::Open,
+            Some(pb::AuditStatus::AwaitingHuman),
+            true,
+        );
+        if let Some(audit) = state
+            .detail
+            .as_mut()
+            .and_then(|d| d.detail.as_mut())
+            .and_then(|d| d.latest_audit.as_mut())
+        {
+            audit.findings = (0..12)
+                .map(|idx| ReviewFinding {
+                    id: 100 + idx,
+                    audit_id: "aud_1".to_string(),
+                    review_id: "rev_1".to_string(),
+                    revision: 2,
+                    file_path: "src/lib.rs".to_string(),
+                    side: pb::CommentSide::After,
+                    start_line: idx as i32 + 1,
+                    triage_status: pb::FindingTriageStatus::Confirmed,
+                    human_decision: pb::FindingFixDecision::Pending,
+                    ..Default::default()
+                })
+                .collect();
+        }
+
+        // List pane navigation.
+        let list_cases = [
+            (KeyCode::Char('j'), 1),
+            (KeyCode::Down, 2),
+            (KeyCode::Char('k'), 1),
+            (KeyCode::Up, 0),
+            (KeyCode::PageDown, PAGE_STEP),
+            (KeyCode::End, 11),
+            (KeyCode::PageUp, 3),
+            (KeyCode::Home, 0),
+        ];
+        for (code, expected_idx) in list_cases {
+            if let Some(d) = state.detail.as_mut() {
+                d.detail_scroll = 9;
+            }
+            let _ = handle_key_event(&mut state, key(code));
+            let d = state.detail.as_ref().expect("detail");
+            assert_eq!(d.findings_pane, FindingsPane::List);
+            assert_eq!(
+                d.selected_finding_index, expected_idx,
+                "list key {code:?} produced wrong index"
+            );
+        }
+        // Moving to a different finding resets detail_scroll.
+        if let Some(d) = state.detail.as_mut() {
+            d.selected_finding_index = 0;
+            d.detail_scroll = 7;
+        }
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('j')));
+        assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(0));
+
+        // Legacy J/K do nothing in List pane.
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('J')));
+        assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(0));
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('K')));
+        assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(0));
+
+        // Tab switches to Detail pane; navigation scrolls detail instead of moving selection.
+        let _ = handle_key_event(&mut state, key(KeyCode::Tab));
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.findings_pane),
+            Some(FindingsPane::Detail)
+        );
+        let detail_cases = [
+            (KeyCode::Char('j'), 1),
+            (KeyCode::Down, 2),
+            (KeyCode::Char('k'), 1),
+            (KeyCode::Up, 0),
+            (KeyCode::PageDown, PAGE_STEP),
+            (KeyCode::PageUp, 0),
+            (KeyCode::End, usize::MAX),
+            (KeyCode::Home, 0),
+        ];
+        for (code, expected_scroll) in detail_cases {
+            let _ = handle_key_event(&mut state, key(code));
+            let d = state.detail.as_ref().expect("detail");
+            assert_eq!(d.selected_finding_index, 1, "detail key moved selection");
+            assert_eq!(
+                d.detail_scroll, expected_scroll,
+                "detail key {code:?} produced wrong scroll"
+            );
+        }
+
+        // Legacy J/K do nothing in Detail pane.
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('J')));
+        assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(0));
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('K')));
+        assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(0));
+
+        // Fix-queue and filter keys continue working from Detail pane.
+        let fx_queue = handle_key_event(&mut state, key(KeyCode::Char('f')));
+        assert_eq!(
+            fx_queue,
+            vec![RuntimeEffect::SetFindingDecision {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_id: 101,
+                decision: pb::FindingFixDecision::Approved,
+            }]
+        );
+        let fx_skip = handle_key_event(&mut state, key(KeyCode::Char('s')));
+        assert_eq!(
+            fx_skip,
+            vec![RuntimeEffect::SetFindingDecision {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_id: 101,
+                decision: pb::FindingFixDecision::Rejected,
+            }]
+        );
+        let fx_reset = handle_key_event(&mut state, key(KeyCode::Char('0')));
+        assert_eq!(
+            fx_reset,
+            vec![RuntimeEffect::SetFindingDecision {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_id: 101,
+                decision: pb::FindingFixDecision::Pending,
+            }]
+        );
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('h')));
+        assert!(
+            state
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.show_hidden_findings)
+        );
+        if let Some(d) = state.detail.as_mut() {
+            d.findings_node_filter = Some("node_a".to_string());
+        }
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('c')));
+        assert!(
+            state
+                .detail
+                .as_ref()
+                .is_some_and(|d| d.findings_node_filter.is_none())
+        );
+
+        // BackTab switches back to List pane.
+        let _ = handle_key_event(&mut state, key(KeyCode::BackTab));
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.findings_pane),
+            Some(FindingsPane::List)
+        );
+    }
+
+    #[test]
+    fn prompts_modal_tab_switches_pane_and_routes_navigation_keys() {
         use krakozhia_tui::api::ReviewAuditRunPrompt;
 
         let mut state = AppState::new();
         state.modal = Some(ModalState::Prompts {
             loading: false,
             error: None,
+            pane: PromptsPane::List,
             selected_index: 0,
             scroll: 0,
-            prompts: vec![
-                ReviewAuditRunPrompt {
-                    reviewer: "a".to_string(),
+            prompts: (0..10)
+                .map(|i| ReviewAuditRunPrompt {
+                    reviewer: format!("r{i}"),
                     ..Default::default()
-                },
-                ReviewAuditRunPrompt {
-                    reviewer: "b".to_string(),
-                    ..Default::default()
-                },
-            ],
+                })
+                .collect(),
         });
         state.focus = FocusPane::Modal;
 
-        let _ = handle_key_event(&mut state, key(KeyCode::PageDown));
+        // Tab switches to Body pane and routes scroll keys.
+        let _ = handle_key_event(&mut state, key(KeyCode::Tab));
+        let body_cases = [
+            (KeyCode::Char('j'), 1),
+            (KeyCode::Down, 2),
+            (KeyCode::Char('k'), 1),
+            (KeyCode::Up, 0),
+            (KeyCode::PageDown, PAGE_STEP),
+            (KeyCode::PageUp, 0),
+            (KeyCode::End, usize::MAX),
+            (KeyCode::Home, 0),
+        ];
+        for (code, expected_scroll) in body_cases {
+            let _ = handle_key_event(&mut state, key(code));
+            assert!(
+                matches!(
+                    state.modal,
+                    Some(ModalState::Prompts {
+                        pane: PromptsPane::Body,
+                        selected_index: 0,
+                        scroll,
+                        ..
+                    }) if scroll == expected_scroll
+                ),
+                "body key {code:?} produced wrong state: {:?}",
+                state.modal
+            );
+        }
+
+        // Ctrl+d / Ctrl+u still scroll Body pane; legacy J/K do nothing.
+        let _ = handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        );
         assert!(matches!(
             state.modal,
-            Some(ModalState::Prompts {
-                selected_index: 0,
-                scroll: 8,
-                ..
-            })
+            Some(ModalState::Prompts { scroll, .. }) if scroll == PAGE_STEP
+        ));
+        let _ = handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::Prompts { scroll: 0, .. })
+        ));
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('J')));
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('K')));
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::Prompts { scroll: 0, .. })
         ));
 
+        // Seed scroll > 0, switch back to List with BackTab, and verify selection resets scroll.
+        let _ = handle_key_event(&mut state, key(KeyCode::PageDown));
+        let _ = handle_key_event(&mut state, key(KeyCode::BackTab));
         let _ = handle_key_event(&mut state, key(KeyCode::Char('j')));
         assert!(matches!(
             state.modal,
             Some(ModalState::Prompts {
+                pane: PromptsPane::List,
                 selected_index: 1,
+                scroll: 0,
+                ..
+            })
+        ));
+        let _ = handle_key_event(&mut state, key(KeyCode::PageDown));
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::Prompts {
+                selected_index: 9,
+                scroll: 0,
+                ..
+            })
+        ));
+        let _ = handle_key_event(&mut state, key(KeyCode::Home));
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::Prompts {
+                selected_index: 0,
+                scroll: 0,
+                ..
+            })
+        ));
+        let _ = handle_key_event(&mut state, key(KeyCode::End));
+        assert!(matches!(
+            state.modal,
+            Some(ModalState::Prompts {
+                selected_index: 9,
                 scroll: 0,
                 ..
             })

@@ -52,6 +52,24 @@ pub struct ToastState {
     pub message: String,
 }
 
+/// Active sub-window inside the `Audit Prompts` modal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptsPane {
+    #[default]
+    List,
+    Body,
+}
+
+impl PromptsPane {
+    /// Switches focus between the reviewer list and prompt body pane.
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::List => Self::Body,
+            Self::Body => Self::List,
+        }
+    }
+}
+
 /// Active overlay dialog state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
@@ -71,6 +89,7 @@ pub enum ModalState {
     Prompts {
         loading: bool,
         error: Option<String>,
+        pane: PromptsPane,
         selected_index: usize,
         scroll: usize,
         prompts: Vec<ReviewAuditRunPrompt>,

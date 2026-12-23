@@ -2,19 +2,21 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap};
 
 use crate::pb;
-use crate::state::{AppState, ModalState};
+use crate::state::{AppState, ModalState, PromptsPane};
 
+use super::layout::{ListRegion, ModalLayout, ScrollRegion};
+use super::markdown::render_markdown;
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_TEXT, FG_WARNING, centered_rect,
+    BG_PANEL, FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_TEXT, FG_WARNING, border_style, centered_rect,
     focused_border_style, muted_style, run_status_color, sanitize_terminal_text, selected_style,
     truncate_chars, wrapped_line_count,
 };
 
 /// Renders the active modal dialog over the current screen.
-pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, layout: &mut ModalLayout) {
     let Some(modal) = state.modal.as_ref() else {
         return;
     };
@@ -23,20 +25,21 @@ pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 
     match modal {
-        ModalState::Help => render_help(frame, area),
+        ModalState::Help => render_help(frame, area, layout),
         ModalState::ConfirmDelete { review_id, title } => {
-            render_confirm_delete(frame, area, review_id, title);
+            render_confirm_delete(frame, area, review_id, title, layout);
         }
         ModalState::ConfirmApprove { review_id, title } => {
-            render_confirm_approve(frame, area, review_id, title);
+            render_confirm_approve(frame, area, review_id, title, layout);
         }
         ModalState::StartAudit {
             mode,
             base_revision,
-        } => render_start_audit(frame, area, *mode, *base_revision),
+        } => render_start_audit(frame, area, *mode, *base_revision, layout),
         ModalState::Prompts {
             loading,
             error,
+            pane,
             selected_index,
             scroll,
             prompts,
@@ -45,18 +48,20 @@ pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             area,
             *loading,
             error.as_deref(),
+            *pane,
             *selected_index,
             *scroll,
             prompts,
+            layout,
         ),
-        ModalState::Search { query } => render_search(frame, area, query),
-        ModalState::DesignDoc { scroll } => render_design_doc(frame, area, state, *scroll),
+        ModalState::Search { query } => render_search(frame, area, query, layout),
+        ModalState::DesignDoc { scroll } => render_design_doc(frame, area, state, *scroll, layout),
         ModalState::SubmitFixPlan {
             queued_count,
             use_queued,
-        } => render_submit_fix_plan(frame, area, *queued_count, *use_queued),
+        } => render_submit_fix_plan(frame, area, *queued_count, *use_queued, layout),
         ModalState::RevisionPicker { selected_index } => {
-            render_revision_picker(frame, area, state, *selected_index);
+            render_revision_picker(frame, area, state, *selected_index, layout);
         }
     }
 }
@@ -67,8 +72,10 @@ fn modal_frame(
     percent_x: u16,
     percent_y: u16,
     title: &str,
+    layout: &mut ModalLayout,
 ) -> Rect {
     let popup = centered_rect(percent_x, percent_y, area);
+    layout.popup = Some(popup);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -80,8 +87,8 @@ fn modal_frame(
     inner
 }
 
-fn render_help(frame: &mut Frame<'_>, area: Rect) {
-    let inner = modal_frame(frame, area, 96, 92, "Keybindings");
+fn render_help(frame: &mut Frame<'_>, area: Rect, layout: &mut ModalLayout) {
+    let inner = modal_frame(frame, area, 96, 92, "Keybindings", layout);
     let left = vec![
         Line::from(Span::styled(
             "Global / Detail",
@@ -112,9 +119,9 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
             "2:Findings",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  f: Queue  s: Skip  0: Reset"),
-        Line::from("  S: Stage  F: Plan  h: Hidden"),
-        Line::from("  c: Clear  J/K: Scroll"),
+        Line::from("  Tab: Pane  f: Queue  s: Skip"),
+        Line::from("  0: Reset  S: Stage  F: Plan"),
+        Line::from("  h: Hidden  c: Clear"),
         Line::default(),
         Line::from(Span::styled(
             "3:Overview",
@@ -126,8 +133,8 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
             "Modals",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  j/k: Move   PgUp/PgDn: Scroll"),
-        Line::from("  Enter: Select   Esc: Close"),
+        Line::from("  Tab: Pane  j/k: Move/Scroll"),
+        Line::from("  PgUp/PgDn: Page  Esc: Close"),
     ];
     let cols = Layout::default()
         .direction(Direction::Horizontal)
@@ -137,8 +144,14 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(Paragraph::new(right).wrap(Wrap { trim: false }), cols[1]);
 }
 
-fn render_confirm_delete(frame: &mut Frame<'_>, area: Rect, review_id: &str, title: &str) {
-    let inner = modal_frame(frame, area, 60, 32, "Delete Review");
+fn render_confirm_delete(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    review_id: &str,
+    title: &str,
+    layout: &mut ModalLayout,
+) {
+    let inner = modal_frame(frame, area, 60, 32, "Delete Review", layout);
     let lines = vec![
         Line::from(Span::styled(
             "Delete this review permanently?",
@@ -159,8 +172,14 @@ fn render_confirm_delete(frame: &mut Frame<'_>, area: Rect, review_id: &str, tit
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_confirm_approve(frame: &mut Frame<'_>, area: Rect, review_id: &str, title: &str) {
-    let inner = modal_frame(frame, area, 60, 32, "Approve Review");
+fn render_confirm_approve(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    review_id: &str,
+    title: &str,
+    layout: &mut ModalLayout,
+) {
+    let inner = modal_frame(frame, area, 60, 32, "Approve Review", layout);
     let lines = vec![
         Line::from(Span::styled(
             "Approve this review?",
@@ -181,8 +200,14 @@ fn render_confirm_approve(frame: &mut Frame<'_>, area: Rect, review_id: &str, ti
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
-fn render_start_audit(frame: &mut Frame<'_>, area: Rect, mode: pb::AuditMode, base_revision: i32) {
-    let inner = modal_frame(frame, area, 60, 38, "Start Audit");
+fn render_start_audit(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    mode: pb::AuditMode,
+    base_revision: i32,
+    layout: &mut ModalLayout,
+) {
+    let inner = modal_frame(frame, area, 60, 38, "Start Audit", layout);
     let mode_label = match mode {
         pb::AuditMode::Delta => "Delta",
         _ => "Full",
@@ -217,22 +242,22 @@ fn render_start_audit(frame: &mut Frame<'_>, area: Rect, mode: pb::AuditMode, ba
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders the unpacked ModalState::Prompts fields directly"
+)]
 fn render_prompts(
     frame: &mut Frame<'_>,
     area: Rect,
     loading: bool,
     error: Option<&str>,
+    pane: PromptsPane,
     selected_index: usize,
     scroll: usize,
     prompts: &[crate::api::ReviewAuditRunPrompt],
+    layout: &mut ModalLayout,
 ) {
-    let inner = modal_frame(
-        frame,
-        area,
-        88,
-        80,
-        "Audit Prompts [j/k:Node PgUp/PgDn:Scroll]",
-    );
+    let inner = modal_frame(frame, area, 88, 80, "Audit Prompts [Tab:Pane]", layout);
     if loading {
         frame.render_widget(
             Paragraph::new("Loading prompts…").style(muted_style()),
@@ -260,23 +285,58 @@ fn render_prompts(
         .constraints([Constraint::Length(24), Constraint::Min(20)])
         .split(inner);
 
+    let list_border = if pane == PromptsPane::List {
+        focused_border_style()
+    } else {
+        border_style()
+    };
+    let list_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(list_border)
+        .title(" Reviewers ");
+    let list_inner = list_block.inner(split[0]);
+
     let selected = selected_index.min(prompts.len() - 1);
+    let max_visible = list_inner.height as usize;
+    let list_scroll = if max_visible > 0 && selected >= max_visible {
+        selected + 1 - max_visible
+    } else {
+        0
+    };
+    layout.prompts_list = Some(ListRegion {
+        area: split[0],
+        rows_area: list_inner,
+        scroll_offset: list_scroll,
+        total_items: prompts.len(),
+    });
+    let item_width = list_inner.width.saturating_sub(1).max(1) as usize;
     let list_items: Vec<ListItem<'_>> = prompts
         .iter()
         .enumerate()
+        .skip(list_scroll)
+        .take(max_visible.max(1))
         .map(|(idx, prompt)| {
             let style = if idx == selected {
                 selected_style()
             } else {
                 Style::new().fg(run_status_color(prompt.status))
             };
-            ListItem::new(truncate_chars(&prompt.reviewer, 21)).style(style)
+            ListItem::new(truncate_chars(&prompt.reviewer, item_width)).style(style)
         })
         .collect();
-    frame.render_widget(
-        List::new(list_items).block(Block::default().borders(Borders::RIGHT)),
-        split[0],
-    );
+    frame.render_widget(List::new(list_items).block(list_block), split[0]);
+
+    let body_border = if pane == PromptsPane::Body {
+        focused_border_style()
+    } else {
+        border_style()
+    };
+    let body_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(body_border)
+        .padding(Padding::horizontal(1))
+        .title(" Prompt ");
+    let body_inner = body_block.inner(split[1]);
 
     let active = &prompts[selected];
     let mut lines = vec![Line::from(Span::styled(
@@ -295,22 +355,25 @@ fn render_prompts(
         )));
     }
     lines.push(Line::default());
-    for line in active.prompt_md.lines() {
-        lines.push(Line::from(sanitize_terminal_text(line)));
-    }
-    let total_lines = wrapped_line_count(&lines, split[1].width);
-    let max_scroll = total_lines.saturating_sub(split[1].height as usize);
+    lines.extend(render_markdown(&active.prompt_md, body_inner.width));
+    let total_lines = wrapped_line_count(&lines, body_inner.width);
+    let max_scroll = total_lines.saturating_sub(body_inner.height as usize);
+    layout.prompts_body = Some(ScrollRegion {
+        area: split[1],
+        max_scroll,
+    });
     let scroll_y = scroll.min(max_scroll).min(u16::MAX as usize) as u16;
     frame.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .scroll((scroll_y, 0)),
+            .scroll((scroll_y, 0))
+            .block(body_block),
         split[1],
     );
 }
 
-fn render_search(frame: &mut Frame<'_>, area: Rect, query: &str) {
-    let inner = modal_frame(frame, area, 56, 26, "Filter Reviews");
+fn render_search(frame: &mut Frame<'_>, area: Rect, query: &str, layout: &mut ModalLayout) {
+    let inner = modal_frame(frame, area, 56, 26, "Filter Reviews", layout);
     let lines = vec![
         Line::from(format!("/{}_", sanitize_terminal_text(query))),
         Line::default(),
@@ -322,8 +385,14 @@ fn render_search(frame: &mut Frame<'_>, area: Rect, query: &str) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_design_doc(frame: &mut Frame<'_>, area: Rect, state: &AppState, scroll: usize) {
-    let inner = modal_frame(frame, area, 84, 80, "Design Doc");
+fn render_design_doc(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    scroll: usize,
+    layout: &mut ModalLayout,
+) {
+    let inner = modal_frame(frame, area, 84, 80, "Design Doc", layout);
     let content = state
         .detail
         .as_ref()
@@ -335,12 +404,13 @@ fn render_design_doc(frame: &mut Frame<'_>, area: Rect, state: &AppState, scroll
     } else {
         content
     };
-    let lines: Vec<Line<'_>> = body
-        .lines()
-        .map(|l| Line::from(sanitize_terminal_text(l)))
-        .collect();
+    let lines = render_markdown(body, inner.width);
     let total_lines = wrapped_line_count(&lines, inner.width);
     let max_scroll = total_lines.saturating_sub(inner.height as usize);
+    layout.design_doc = Some(ScrollRegion {
+        area: inner,
+        max_scroll,
+    });
     let scroll_y = scroll.min(max_scroll).min(u16::MAX as usize) as u16;
     frame.render_widget(
         Paragraph::new(lines)
@@ -355,8 +425,18 @@ fn render_submit_fix_plan(
     area: Rect,
     queued_count: usize,
     use_queued: bool,
+    layout: &mut ModalLayout,
 ) {
-    let inner = modal_frame(frame, area, 62, 36, "Submit Fix Plan");
+    let inner = modal_frame(frame, area, 62, 36, "Submit Fix Plan", layout);
+    if inner.height >= 2 {
+        layout.submit_use_queued = Some(Rect::new(inner.x, inner.y, inner.width, 1));
+        layout.submit_no_fixes = Some(Rect::new(
+            inner.x,
+            inner.y.saturating_add(1),
+            inner.width,
+            1,
+        ));
+    }
     let queued_marker = if use_queued { "●" } else { "○" };
     let none_marker = if use_queued { "○" } else { "●" };
     let lines = vec![
@@ -390,8 +470,9 @@ fn render_revision_picker(
     area: Rect,
     state: &AppState,
     selected_index: usize,
+    layout: &mut ModalLayout,
 ) {
-    let inner = modal_frame(frame, area, 62, 54, "Select Revision");
+    let inner = modal_frame(frame, area, 62, 54, "Select Revision", layout);
     let revisions = state
         .detail
         .as_ref()
@@ -411,6 +492,12 @@ fn render_revision_picker(
         })
         .collect();
     if entries.is_empty() {
+        layout.revision_picker = Some(ListRegion {
+            area: inner,
+            rows_area: Rect::default(),
+            scroll_offset: 0,
+            total_items: 0,
+        });
         frame.render_widget(
             Paragraph::new("No revisions available.").style(muted_style()),
             inner,
@@ -419,9 +506,23 @@ fn render_revision_picker(
     }
 
     let selected = selected_index.min(entries.len() - 1);
+    let max_visible = inner.height as usize;
+    let scroll = if max_visible > 0 && selected >= max_visible {
+        selected + 1 - max_visible
+    } else {
+        0
+    };
+    layout.revision_picker = Some(ListRegion {
+        area: inner,
+        rows_area: inner,
+        scroll_offset: scroll,
+        total_items: entries.len(),
+    });
     let items: Vec<ListItem<'_>> = entries
         .into_iter()
         .enumerate()
+        .skip(scroll)
+        .take(max_visible.max(1))
         .map(|(idx, text)| {
             ListItem::new(text).style(if idx == selected {
                 selected_style()

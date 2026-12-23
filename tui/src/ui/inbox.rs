@@ -7,14 +7,15 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Row, 
 use crate::api::ReviewSummary;
 use crate::state::{AppState, InboxStatusFilter, can_approve_summary, is_blocking_audit_status};
 
+use super::layout::{InboxLayout, ListRegion, ScrollRegion, StatusTabHit, clipped_row_rect};
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, audit_status_badge,
-    border_style, focused_border_style, muted_style, review_status_badge, sanitize_terminal_text,
-    selected_style, single_line_excerpt, truncate_chars,
+    BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING,
+    audit_status_badge, border_style, focused_border_style, muted_style, review_status_badge,
+    sanitize_terminal_text, selected_style, single_line_excerpt, truncate_chars,
 };
 
 /// Renders the Reviews inbox with status tabs, filter bar, table, and optional sidebar.
-pub fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+pub fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState, layout: &mut InboxLayout) {
     if area.width < 10 || area.height < 5 {
         return;
     }
@@ -29,19 +30,31 @@ pub fn render_inbox(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         .split(area);
 
     render_top_bar(frame, chunks[0], state);
-    render_status_tabs(frame, chunks[1], state);
+    render_status_tabs(frame, chunks[1], state, layout);
 
     let body_area = super::inset_body(chunks[2]);
-    if body_area.width >= 120 {
-        let body = Layout::default()
-            .direction(Direction::Horizontal)
-            .spacing(1)
-            .constraints([Constraint::Min(72), Constraint::Length(34)])
+    if body_area.height >= 14 {
+        let v_spacing = u16::from(body_area.height >= 20);
+        let bands = Layout::default()
+            .direction(Direction::Vertical)
+            .spacing(v_spacing)
+            .constraints([Constraint::Percentage(56), Constraint::Percentage(44)])
             .split(body_area);
-        render_reviews_table(frame, body[0], state);
-        render_sidebar(frame, body[1], state);
+        if bands[0].width >= 110 {
+            let projects_w = (bands[0].width / 5).clamp(22, 32);
+            let top = Layout::default()
+                .direction(Direction::Horizontal)
+                .spacing(1)
+                .constraints([Constraint::Min(72), Constraint::Length(projects_w)])
+                .split(bands[0]);
+            render_reviews_table(frame, top[0], state, layout);
+            render_projects(frame, top[1], state);
+        } else {
+            render_reviews_table(frame, bands[0], state, layout);
+        }
+        render_activity(frame, bands[1], state, layout);
     } else {
-        render_reviews_table(frame, body_area, state);
+        render_reviews_table(frame, body_area, state, layout);
     }
 }
 
@@ -82,12 +95,27 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     );
 }
 
-fn render_status_tabs(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+fn render_status_tabs(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    layout: &mut InboxLayout,
+) {
     let pad = if area.width >= 90 { "  " } else { " " };
+    let tabs_row = Rect::new(area.x, area.y, area.width, 1);
+    let mut cursor_x = tabs_row.x.saturating_add(Span::raw(pad).width() as u16);
     let mut spans = vec![Span::raw(pad)];
     for filter in InboxStatusFilter::ALL {
         let active = state.inbox.status_filter == filter;
         let label = format!(" {} ", filter.label());
+        let label_w = Span::raw(label.as_str()).width() as u16;
+        if let Some(hit_area) = clipped_row_rect(tabs_row, cursor_x, tabs_row.y, label_w) {
+            layout.status_tabs.push(StatusTabHit {
+                area: hit_area,
+                filter,
+            });
+        }
+        cursor_x = cursor_x.saturating_add(label_w).saturating_add(1);
         let style = if active {
             Style::new()
                 .fg(BG_PANEL)
@@ -126,15 +154,27 @@ fn audit_cell<'a>(summary: &ReviewSummary, state: &AppState) -> Span<'a> {
     Span::styled(label, Style::new().fg(color))
 }
 
-fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+fn render_reviews_table(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    layout: &mut InboxLayout,
+) {
     let rows = state.inbox.filtered_reviews();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(focused_border_style())
         .padding(Padding::horizontal(1))
         .title(format!(" Reviews ({}) ", rows.len()));
+    let inner = block.inner(area);
 
     if rows.is_empty() {
+        layout.reviews_list = Some(ListRegion {
+            area,
+            rows_area: Rect::default(),
+            scroll_offset: 0,
+            total_items: 0,
+        });
         let message = if state.inbox.loading {
             "Loading reviews…"
         } else {
@@ -148,11 +188,28 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 
     let wide = area.width >= 96;
-    let title_width = area.width.saturating_sub(if wide { 51 } else { 37 }) as usize;
+    let fixed: u16 = if wide { 39 } else { 28 };
+    let flex = inner.width.saturating_sub(fixed);
+    let longest_branch = rows
+        .iter()
+        .map(|r| sanitize_terminal_text(&r.review.branch).chars().count())
+        .max()
+        .unwrap_or(6)
+        .max(6);
+    let branch_cap = ((usize::from(flex) * 42) / 100).max(16);
+    let min_title = 14u16.min(flex);
+    let max_branch_allowed = flex.saturating_sub(min_title);
+    let branch_w = (longest_branch.min(branch_cap) as u16)
+        .min(max_branch_allowed)
+        .max(10u16.min(max_branch_allowed));
+    let title_w = flex.saturating_sub(branch_w);
+    let title_max = title_w.max(8) as usize;
+    let branch_max = branch_w.max(6) as usize;
+
     let header_cells = if wide {
         vec!["St", "Title", "Branch", "Audit", "Diff", "Info"]
     } else {
-        vec!["St", "Title", "Audit", "Info"]
+        vec!["St", "Title", "Branch", "Audit", "Info"]
     };
     let header = Row::new(header_cells)
         .style(Style::new().fg(FG_MUTED).add_modifier(Modifier::BOLD))
@@ -180,8 +237,9 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             };
             let title = format!(
                 "{title_prefix}{}",
-                truncate_chars(&summary.review.title, title_width.max(10))
+                truncate_chars(&summary.review.title, title_max)
             );
+            let branch = truncate_chars(&summary.review.branch, branch_max);
             let confirmed_count = summary
                 .audit_summary
                 .as_ref()
@@ -214,10 +272,7 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Row::new(vec![
                     Line::from(Span::styled(st_label, Style::new().fg(st_color))),
                     Line::from(Span::raw(title)),
-                    Line::from(Span::styled(
-                        truncate_chars(&summary.review.branch, 16),
-                        muted_style(),
-                    )),
+                    Line::from(Span::styled(branch, muted_style())),
                     Line::from(audit_cell(summary, state)),
                     Line::from(Span::styled(
                         format!("+{}/-{}", summary.added_lines, summary.deleted_lines),
@@ -230,6 +285,7 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Row::new(vec![
                     Line::from(Span::styled(st_label, Style::new().fg(st_color))),
                     Line::from(Span::raw(title)),
+                    Line::from(Span::styled(branch, muted_style())),
                     Line::from(audit_cell(summary, state)),
                     info_line,
                 ])
@@ -241,30 +297,62 @@ fn render_reviews_table(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let widths: Vec<Constraint> = if wide {
         vec![
             Constraint::Length(5),
-            Constraint::Min(18),
-            Constraint::Length(17),
-            Constraint::Length(8),
-            Constraint::Length(11),
+            Constraint::Length(title_w),
+            Constraint::Length(branch_w),
+            Constraint::Length(9),
             Constraint::Length(12),
+            Constraint::Length(8),
         ]
     } else {
         vec![
             Constraint::Length(5),
-            Constraint::Min(16),
+            Constraint::Length(title_w),
+            Constraint::Length(branch_w),
             Constraint::Length(8),
-            Constraint::Length(13),
+            Constraint::Length(11),
         ]
     };
 
-    let table = Table::new(table_rows, widths).header(header).block(block);
+    let rows_area = Rect::new(
+        inner.x,
+        inner.y.saturating_add(1),
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    layout.reviews_list = Some(ListRegion {
+        area,
+        rows_area,
+        scroll_offset: scroll,
+        total_items: rows.len(),
+    });
+    let table = Table::new(table_rows, widths)
+        .column_spacing(1)
+        .header(header)
+        .block(block);
     frame.render_widget(table, area);
 }
 
-fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let splits = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-        .split(area);
+fn activity_action_color(action: &str) -> ratatui::style::Color {
+    let lower = action.to_ascii_lowercase();
+    match lower.as_str() {
+        "completed" | "approved" | "ready" => FG_SUCCESS,
+        "failed" | "deleted" => FG_ERROR,
+        "queued" | "changes_requested" => FG_WARNING,
+        "fixes_approved" => FG_PURPLE,
+        "reviewing" | "open" | "created" => FG_ACCENT,
+        _ if lower.starts_with("awaiting_") => FG_WARNING,
+        _ => FG_MUTED,
+    }
+}
+
+fn render_projects(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style())
+        .padding(Padding::horizontal(1))
+        .title(" Projects ");
+    let inner = block.inner(area);
+    let name_w = inner.width.saturating_sub(6).max(8) as usize;
 
     let project_items: Vec<ListItem<'_>> = if state.inbox.projects.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
@@ -285,7 +373,7 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     Style::new().fg(FG_TEXT)
                 };
                 ListItem::new(Line::from(vec![
-                    Span::styled(truncate_chars(&proj.project, 22), style),
+                    Span::styled(truncate_chars(&proj.project, name_w), style),
                     Span::styled(
                         format!("  {}", proj.open_reviews),
                         Style::new().fg(FG_ACCENT),
@@ -294,17 +382,24 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             })
             .collect()
     };
-    frame.render_widget(
-        List::new(project_items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(border_style())
-                .padding(Padding::horizontal(1))
-                .title(" Projects "),
-        ),
-        splits[0],
-    );
+    frame.render_widget(List::new(project_items).block(block), area);
+}
 
+fn render_activity(frame: &mut Frame<'_>, area: Rect, state: &AppState, layout: &mut InboxLayout) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(border_style())
+        .padding(Padding::horizontal(1))
+        .title(" Activity ");
+    let inner = block.inner(area);
+    let inner_w = inner.width as usize;
+    let max_visible = inner.height as usize;
+    let total = state.inbox.recent_activity.len();
+    let max_scroll = total.saturating_sub(max_visible);
+    let scroll = state.inbox.activity_scroll.min(max_scroll);
+    layout.activity = Some(ScrollRegion { area, max_scroll });
+
+    let detail_cap = (inner_w / 3).clamp(16, 36);
     let activity_items: Vec<ListItem<'_>> = if state.inbox.recent_activity.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
             "No recent activity",
@@ -315,28 +410,49 @@ fn render_sidebar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
             .inbox
             .recent_activity
             .iter()
-            .take(splits[1].height.saturating_sub(2) as usize)
+            .skip(scroll)
+            .take(max_visible.max(1))
             .map(|item| {
-                let text = if item.title.is_empty() {
-                    &item.action
+                let action = sanitize_terminal_text(item.action.trim());
+                let action_color = activity_action_color(&action);
+                let mut spans = vec![Span::styled("· ", Style::new().fg(action_color))];
+                let mut used_w = 2usize;
+
+                if !action.is_empty() {
+                    let action_text = truncate_chars(&action, inner_w.saturating_sub(used_w));
+                    used_w += action_text.chars().count();
+                    spans.push(Span::styled(
+                        action_text,
+                        Style::new().fg(action_color).add_modifier(Modifier::BOLD),
+                    ));
+                }
+
+                if !item.detail.trim().is_empty() && used_w + 2 < inner_w {
+                    let avail = inner_w.saturating_sub(used_w + 2).min(detail_cap);
+                    let detail_text = single_line_excerpt(&item.detail, avail);
+                    if !detail_text.is_empty() {
+                        spans.push(Span::raw("  "));
+                        used_w += 2 + detail_text.chars().count();
+                        spans.push(Span::styled(detail_text, Style::new().fg(FG_TEXT)));
+                    }
+                }
+
+                let label = if item.title.trim().is_empty() {
+                    item.project.as_str()
                 } else {
-                    &item.title
+                    item.title.as_str()
                 };
-                ListItem::new(Line::from(vec![
-                    Span::styled("· ", Style::new().fg(FG_ERROR)),
-                    Span::styled(single_line_excerpt(text, 28), muted_style()),
-                ]))
+                if !label.trim().is_empty() && used_w + 2 < inner_w {
+                    let avail = inner_w.saturating_sub(used_w + 2);
+                    let title_text = single_line_excerpt(label, avail);
+                    if !title_text.is_empty() {
+                        spans.push(Span::raw("  "));
+                        spans.push(Span::styled(title_text, muted_style()));
+                    }
+                }
+                ListItem::new(Line::from(spans))
             })
             .collect()
     };
-    frame.render_widget(
-        List::new(activity_items).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(border_style())
-                .padding(Padding::horizontal(1))
-                .title(" Activity "),
-        ),
-        splits[1],
-    );
+    frame.render_widget(List::new(activity_items).block(block), area);
 }
