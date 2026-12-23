@@ -206,12 +206,14 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 
 func TestHealthcheckCommand(t *testing.T) {
 	cases := []struct {
-		name    string
-		status  int
-		wantErr bool
+		name     string
+		status   int
+		redirect bool
+		wantErr  bool
 	}{
 		{name: "ok_200_succeeds", status: http.StatusOK, wantErr: false},
 		{name: "unavailable_503_fails", status: http.StatusServiceUnavailable, wantErr: true},
+		{name: "redirect_302_fails", status: http.StatusFound, redirect: true, wantErr: true},
 	}
 
 	for _, tc := range cases {
@@ -219,6 +221,10 @@ func TestHealthcheckCommand(t *testing.T) {
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet || r.URL.Path != "/healthz" {
 					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				if tc.redirect {
+					http.Redirect(w, r, "/other", tc.status)
+					return
 				}
 				w.WriteHeader(tc.status)
 			}))

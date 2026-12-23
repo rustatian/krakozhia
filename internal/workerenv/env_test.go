@@ -1,7 +1,6 @@
 package workerenv
 
 import (
-	"os"
 	"runtime"
 	"slices"
 	"testing"
@@ -151,56 +150,5 @@ func TestFilterAllowlistAndOverrides(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestFilterGitEnv(t *testing.T) {
-	t.Parallel()
-
-	sampleEnv := []string{
-		"PATH=/usr/bin",
-		"HOME=/home/worker",
-		"KRAKOZHIA_API_TOKEN=krk-secret",
-		"KRAKOZHIA_WORKER_GITHUB_TOKEN=ghp_secret",
-		"GIT_CONFIG_NOSYSTEM=0",
-		"GIT_ASKPASS=/evil",
-		"CODEX_HOME=/home/worker/.codex",
-		"CLAUDE_CONFIG_DIR=/home/worker/.claude",
-		"http_proxy=http://proxy-lower:8080",
-		"HTTP_PROXY=http://proxy-upper:8080",
-		"ALL_PROXY=socks5://proxy:1080",
-	}
-
-	got := FilterGitEnv(sampleEnv, "GIT_ASKPASS=/safe/askpass.sh")
-	wantHas := []string{
-		"PATH=/usr/bin",
-		"HOME=/home/worker",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=" + os.DevNull,
-		"GIT_ASKPASS=/safe/askpass.sh",
-		"HTTP_PROXY=http://proxy-upper:8080",
-		"ALL_PROXY=socks5://proxy:1080",
-	}
-	if runtime.GOOS != "windows" {
-		wantHas = append(wantHas, "http_proxy=http://proxy-lower:8080")
-	}
-	wantLack := []string{
-		"KRAKOZHIA_API_TOKEN=krk-secret",
-		"KRAKOZHIA_WORKER_GITHUB_TOKEN=ghp_secret",
-		"GIT_CONFIG_NOSYSTEM=0",
-		"GIT_ASKPASS=/evil",
-		"CODEX_HOME=/home/worker/.codex",
-		"CLAUDE_CONFIG_DIR=/home/worker/.claude",
-	}
-	for _, w := range wantHas {
-		if !slices.Contains(got, w) {
-			t.Errorf("FilterGitEnv missing %q in %v", w, got)
-		}
-	}
-	for _, bad := range wantLack {
-		if slices.Contains(got, bad) {
-			t.Errorf("FilterGitEnv leaked %q in %v", bad, got)
-		}
 	}
 }

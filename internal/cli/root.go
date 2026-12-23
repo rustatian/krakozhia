@@ -197,7 +197,12 @@ func newHealthcheckCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("build healthcheck request: %w", err)
 			}
-			client := &http.Client{Timeout: 3 * time.Second}
+			client := &http.Client{
+				Timeout: 3 * time.Second,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
 			resp, err := client.Do(req)
 			if err != nil {
 				return fmt.Errorf("healthcheck %s: %w", raw, err)

@@ -24,6 +24,7 @@ func TestNormalizePublicURL(t *testing.T) {
 		{name: "empty", raw: "", want: ""},
 		{name: "whitespace", raw: "   ", want: ""},
 		{name: "default_url_case_trimmed", raw: "  HTTP://127.0.0.1:8080 ", want: "http://127.0.0.1:8080"},
+		{name: "default_url_case_and_trailing_slash_trimmed", raw: "  HTTP://127.0.0.1:8080/ ", want: "http://127.0.0.1:8080"},
 		{name: "krakozhia_scheme_preserved", raw: "krakozhia://", want: "krakozhia://"},
 		{name: "krakozhia_scheme_case_trimmed", raw: "  KRAKOZHIA:// ", want: "krakozhia://"},
 		{name: "https_trailing_slash_trimmed", raw: "https://pub.example.com/", want: "https://pub.example.com"},

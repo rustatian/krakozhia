@@ -32,13 +32,14 @@ func NormalizePublicURL(raw string) string {
 	if trimmed == "" {
 		return ""
 	}
-	if strings.EqualFold(trimmed, DefaultPublicURL) {
+	noSlash := strings.TrimRight(trimmed, "/")
+	if strings.EqualFold(noSlash, DefaultPublicURL) {
 		return DefaultPublicURL
 	}
 	if strings.EqualFold(trimmed, "krakozhia://") {
 		return "krakozhia://"
 	}
-	return strings.TrimRight(trimmed, "/")
+	return noSlash
 }
 
 // EntityURL builds a clickable URL for an entity using publicURL or DefaultPublicURL without triple slashes.

@@ -167,6 +167,12 @@ func TestMCPAndReviewLinkWithoutAuth(t *testing.T) {
 			wantStatus: http.StatusBadRequest,
 		},
 		{
+			name:       "review link rejects leading hyphen id",
+			method:     http.MethodGet,
+			path:       "/reviews/-rev_1",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
 			name:       "review link rejects overlong id",
 			method:     http.MethodGet,
 			path:       "/reviews/" + strings.Repeat("a", 129),

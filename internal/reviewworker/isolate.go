@@ -182,6 +182,9 @@ func syncBackAuthFileLocked(link isolatedAuthLink) error {
 	if !isoInfo.Mode().IsRegular() {
 		return nil
 	}
+	if strings.HasSuffix(link.isolatedPath, ".lock") {
+		return replaceWithSymlinkLocked(link.hostPath, link.isolatedPath)
+	}
 	if hostInfo, hostErr := os.Stat(link.hostPath); hostErr == nil && isoInfo.ModTime().Before(hostInfo.ModTime()) {
 		return replaceWithSymlinkLocked(link.hostPath, link.isolatedPath)
 	}
@@ -189,7 +192,7 @@ func syncBackAuthFileLocked(link isolatedAuthLink) error {
 	if readErr != nil {
 		return fmt.Errorf("read refreshed auth file %s: %w", link.isolatedPath, readErr)
 	}
-	if len(data) == 0 && !strings.HasSuffix(link.isolatedPath, ".lock") {
+	if len(data) == 0 {
 		return fmt.Errorf("refusing to overwrite %s with empty refreshed auth file", link.hostPath)
 	}
 	if writeErr := safefs.WriteFileAtomic(link.hostPath, data, 0o600); writeErr != nil {
@@ -213,6 +216,9 @@ func ensureAuthSymlinkLocked(hostPath, isoPath string) error {
 		return replaceWithSymlinkLocked(hostPath, isoPath)
 	}
 	if info.Mode().IsRegular() {
+		if info.Size() == 0 || strings.HasSuffix(isoPath, ".lock") {
+			return replaceWithSymlinkLocked(hostPath, isoPath)
+		}
 		return syncBackAuthFileLocked(isolatedAuthLink{
 			isolatedPath: isoPath,
 			hostPath:     hostPath,

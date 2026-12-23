@@ -1,8 +1,7 @@
-// Package workerenv filters environment variables passed to external agent and git subprocesses.
+// Package workerenv filters environment variables passed to external agent subprocesses.
 package workerenv
 
 import (
-	"os"
 	"runtime"
 	"slices"
 	"strings"
@@ -94,25 +93,6 @@ var buildToolchainAllowedEnvKeys = map[string]struct{}{
 	"GIT_COMMITTER_EMAIL": {},
 }
 
-var gitAllowedEnvKeys = map[string]struct{}{
-	"PATH":           {},
-	"HOME":           {},
-	"TMPDIR":         {},
-	"TMP":            {},
-	"TEMP":           {},
-	"USERPROFILE":    {},
-	"SYSTEMROOT":     {},
-	"WINDIR":         {},
-	"COMSPEC":        {},
-	"SSL_CERT_FILE":  {},
-	"SSL_CERT_DIR":   {},
-	"CURL_CA_BUNDLE": {},
-	"HTTP_PROXY":     {},
-	"HTTPS_PROXY":    {},
-	"ALL_PROXY":      {},
-	"NO_PROXY":       {},
-}
-
 // Filter returns a deduplicated environment slice containing only allowlisted agent variables plus opts.Extra.
 func Filter(environ []string, opts Options) []string {
 	allow := func(upperKey string) bool {
@@ -126,22 +106,6 @@ func Filter(environ []string, opts Options) []string {
 		return false
 	}
 	return filterEntries(environ, allow, opts.Extra)
-}
-
-// FilterGitEnv returns a minimal environment slice for read-only git subprocesses with prompts and global configs disabled.
-func FilterGitEnv(environ []string, extra ...string) []string {
-	allow := func(upperKey string) bool {
-		_, ok := gitAllowedEnvKeys[upperKey]
-		return ok
-	}
-	overrides := make([]string, 0, len(extra)+3)
-	overrides = append(overrides,
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL="+os.DevNull,
-	)
-	overrides = append(overrides, extra...)
-	return filterEntries(environ, allow, overrides)
 }
 
 func filterEntries(environ []string, allow func(upperKey string) bool, extra []string) []string {

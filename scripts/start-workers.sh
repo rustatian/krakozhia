@@ -4,7 +4,7 @@ set -eu
 WORK_ROOT="${KRAKOZHIA_WORK_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/krakozhia/worker}"
 REPO_ROOTS="${KRAKOZHIA_REPO_ROOTS:-}"
 
-# Append parsed --repo-root flags, then rotate caller arguments behind them to preserve order without bash arrays.
+# Append parsed --repo-root flags, then rotate caller arguments behind them to preserve order using POSIX positional parameters.
 orig_count=$#
 if [ -n "$REPO_ROOTS" ]; then
   remaining="$REPO_ROOTS:"

@@ -121,7 +121,7 @@ func (s *Server) handleReviewLink(w http.ResponseWriter, r *http.Request) {
 }
 
 func isSafeReviewID(id string) bool {
-	if len(id) == 0 || len(id) > 128 {
+	if len(id) == 0 || len(id) > 128 || id[0] == '-' {
 		return false
 	}
 	for i := range len(id) {

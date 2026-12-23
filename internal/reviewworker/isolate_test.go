@@ -430,6 +430,118 @@ func TestIsolatedReviewerPrepareSyncsRegularAuthFile(t *testing.T) {
 	}
 }
 
+func TestIsolatedReviewerLockAndEmptyRegularFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink isolation test")
+	}
+	t.Parallel()
+
+	t.Run("lock_file_preserves_host_inode_on_sync_back_and_prepare", func(t *testing.T) {
+		t.Parallel()
+		workRoot := filepath.Join(t.TempDir(), "work")
+		hostHome := filepath.Join(t.TempDir(), "host-home")
+		hostLock := filepath.Join(hostHome, ".codex", "auth.json.lock")
+		mustWriteFile(t, filepath.Join(hostHome, ".codex", "auth.json"), "codex-auth")
+		mustWriteFile(t, hostLock, "")
+
+		beforeInfo, err := os.Stat(hostLock)
+		if err != nil {
+			t.Fatalf("stat host lock before: %v", err)
+		}
+
+		iso, err := PrepareIsolatedReviewerEnv(workRoot, hostHome, store.ReviewerCodex)
+		if err != nil {
+			t.Fatalf("PrepareIsolatedReviewerEnv: %v", err)
+		}
+		isoLock := filepath.Join(workRoot, "_isolated_home", store.ReviewerCodex, ".codex", "auth.json.lock")
+
+		for _, mode := range []string{"sync_back", "prepare"} {
+			tmpLock := isoLock + ".tmp"
+			if err := os.WriteFile(tmpLock, []byte("lock-data"), 0o600); err != nil {
+				t.Fatalf("%s write tmp lock: %v", mode, err)
+			}
+			if err := os.Rename(tmpLock, isoLock); err != nil {
+				t.Fatalf("%s rename lock over symlink: %v", mode, err)
+			}
+			if mode == "sync_back" {
+				if err := iso.SyncBackAuth(); err != nil {
+					t.Fatalf("SyncBackAuth: %v", err)
+				}
+			} else {
+				if _, err := PrepareIsolatedReviewerEnv(workRoot, hostHome, store.ReviewerCodex); err != nil {
+					t.Fatalf("re-prepare: %v", err)
+				}
+			}
+
+			afterInfo, err := os.Stat(hostLock)
+			if err != nil {
+				t.Fatalf("%s stat host lock after: %v", mode, err)
+			}
+			if !os.SameFile(beforeInfo, afterInfo) {
+				t.Fatalf("%s replaced host lock inode", mode)
+			}
+			gotTarget, err := os.Readlink(isoLock)
+			if err != nil || gotTarget != hostLock {
+				t.Fatalf("%s restored lock symlink = %q (err=%v), want %q", mode, gotTarget, err, hostLock)
+			}
+		}
+	})
+
+	t.Run("prepare_restores_symlink_over_empty_regular_auth_file", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name     string
+			reviewer string
+			authRel  string
+		}{
+			{
+				name:     "codex_auth_json",
+				reviewer: store.ReviewerCodex,
+				authRel:  ".codex/auth.json",
+			},
+			{
+				name:     "agy_oauth_token",
+				reviewer: store.ReviewerAgy,
+				authRel:  ".gemini/antigravity-cli/antigravity-oauth-token",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				workRoot := filepath.Join(t.TempDir(), "work")
+				hostHome := filepath.Join(t.TempDir(), "host-home")
+				hostAuth := filepath.Join(hostHome, filepath.FromSlash(tc.authRel))
+				mustWriteFile(t, hostAuth, "valid-host-auth")
+
+				if _, err := PrepareIsolatedReviewerEnv(workRoot, hostHome, tc.reviewer); err != nil {
+					t.Fatalf("initial PrepareIsolatedReviewerEnv: %v", err)
+				}
+				isoAuth := filepath.Join(workRoot, "_isolated_home", tc.reviewer, filepath.FromSlash(tc.authRel))
+				if err := os.Remove(isoAuth); err != nil {
+					t.Fatalf("remove iso symlink: %v", err)
+				}
+				if err := os.WriteFile(isoAuth, nil, 0o600); err != nil {
+					t.Fatalf("write empty regular file: %v", err)
+				}
+
+				if _, err := PrepareIsolatedReviewerEnv(workRoot, hostHome, tc.reviewer); err != nil {
+					t.Fatalf("PrepareIsolatedReviewerEnv with empty regular file: %v", err)
+				}
+				gotHost, err := os.ReadFile(hostAuth)
+				if err != nil {
+					t.Fatalf("read host auth: %v", err)
+				}
+				if string(gotHost) != "valid-host-auth" {
+					t.Fatalf("host auth = %q, want %q", string(gotHost), "valid-host-auth")
+				}
+				gotTarget, err := os.Readlink(isoAuth)
+				if err != nil || gotTarget != hostAuth {
+					t.Fatalf("restored symlink = %q (err=%v), want %q", gotTarget, err, hostAuth)
+				}
+			})
+		}
+	})
+}
+
 func TestResolveLocalRepoDir(t *testing.T) {
 	t.Parallel()
 

@@ -65,7 +65,7 @@ func LoadConfig() (Config, error) {
 	}
 	cfg.URL = strings.TrimSpace(cfg.URL)
 	cfg.GRPCURL = cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_URL")), strings.TrimSpace(cfg.GRPCURL))
-	if cfg.GRPCURL == "" && strings.TrimRight(cfg.URL, "/") == DefaultURL {
+	if cfg.GRPCURL == "" && strings.EqualFold(strings.TrimRight(cfg.URL, "/"), DefaultURL) {
 		cfg.GRPCURL = DefaultGRPCURL
 	}
 	if err := validateConfig(cfg); err != nil {
