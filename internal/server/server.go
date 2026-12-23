@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -111,13 +110,28 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handleReviewLink(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		http.Error(w, "review id is required", http.StatusBadRequest)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	id := r.PathValue("id")
+	if !isSafeReviewID(id) {
+		http.Error(w, "invalid review id", http.StatusBadRequest)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = fmt.Fprintf(w, "Open this review in Rex: krakozhia-tui %s\n", id)
+}
+
+func isSafeReviewID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for i := range len(id) {
+		c := id[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlnum && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {

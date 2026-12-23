@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,6 +88,7 @@ func TestMCPAndReviewLinkWithoutAuth(t *testing.T) {
 		wantStatus      int
 		wantNotStatus   int
 		wantContentType string
+		wantNoSniff     bool
 		wantBody        string
 	}{
 		{
@@ -96,17 +98,78 @@ func TestMCPAndReviewLinkWithoutAuth(t *testing.T) {
 			wantStatus: http.StatusServiceUnavailable, // store is nil, proves auth did not block
 		},
 		{
-			name:            "review link returns plain text rex instruction",
+			name:            "review link returns plain text rex instruction with nosniff",
 			method:          http.MethodGet,
 			path:            "/reviews/rev_1",
 			wantStatus:      http.StatusOK,
 			wantContentType: "text/plain; charset=utf-8",
+			wantNoSniff:     true,
 			wantBody:        "Open this review in Rex: krakozhia-tui rev_1\n",
+		},
+		{
+			name:            "review link accepts generated hex id",
+			method:          http.MethodGet,
+			path:            "/reviews/rev_0123456789abcdef",
+			wantStatus:      http.StatusOK,
+			wantContentType: "text/plain; charset=utf-8",
+			wantNoSniff:     true,
+			wantBody:        "Open this review in Rex: krakozhia-tui rev_0123456789abcdef\n",
+		},
+		{
+			name:            "review link accepts hyphenated id",
+			method:          http.MethodGet,
+			path:            "/reviews/rev-1",
+			wantStatus:      http.StatusOK,
+			wantContentType: "text/plain; charset=utf-8",
+			wantNoSniff:     true,
+			wantBody:        "Open this review in Rex: krakozhia-tui rev-1\n",
 		},
 		{
 			name:       "review link rejects whitespace id",
 			method:     http.MethodGet,
 			path:       "/reviews/%20%20",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "review link rejects leading whitespace id",
+			method:     http.MethodGet,
+			path:       "/reviews/%20rev_1",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "review link rejects embedded space id",
+			method:     http.MethodGet,
+			path:       "/reviews/rev_1%20cmd",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "review link rejects newline injection id",
+			method:     http.MethodGet,
+			path:       "/reviews/rev_1%0Aevil",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "review link rejects crlf injection id",
+			method:     http.MethodGet,
+			path:       "/reviews/rev_1%0D%0Aevil",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "review link rejects semicolon shell metacharacter",
+			method:     http.MethodGet,
+			path:       "/reviews/rev_1;cmd",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "review link rejects command substitution characters",
+			method:     http.MethodGet,
+			path:       "/reviews/rev_1$(id)",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "review link rejects overlong id",
+			method:     http.MethodGet,
+			path:       "/reviews/" + strings.Repeat("a", 129),
 			wantStatus: http.StatusBadRequest,
 		},
 		{
@@ -137,6 +200,9 @@ func TestMCPAndReviewLinkWithoutAuth(t *testing.T) {
 			}
 			if tc.wantContentType != "" && rec.Header().Get("Content-Type") != tc.wantContentType {
 				t.Fatalf("%s %s Content-Type = %q, want %q", tc.method, tc.path, rec.Header().Get("Content-Type"), tc.wantContentType)
+			}
+			if tc.wantNoSniff && rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+				t.Fatalf("%s %s X-Content-Type-Options = %q, want nosniff", tc.method, tc.path, rec.Header().Get("X-Content-Type-Options"))
 			}
 			if tc.wantBody != "" && rec.Body.String() != tc.wantBody {
 				t.Fatalf("%s %s body = %q, want %q", tc.method, tc.path, rec.Body.String(), tc.wantBody)
