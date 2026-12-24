@@ -44,7 +44,7 @@ fn engine() -> &'static HighlightEngine {
     ENGINE.get_or_init(|| {
         let syntaxes = two_face::syntax::extra_newlines();
         let themes = two_face::theme::extra();
-        let theme = themes.get(EmbeddedThemeName::OneHalfDark).clone();
+        let theme = themes.get(EmbeddedThemeName::CatppuccinMocha).clone();
         HighlightEngine { syntaxes, theme }
     })
 }
@@ -606,5 +606,102 @@ mod tests {
         assert_eq!(lines.len(), 3, "expected top, 1 code row, bottom:\n{text}");
         assert!(text.contains("10 │ fn main() {}"), "{text}");
         assert!(!text.contains("11 │"), "{text}");
+    }
+
+    #[test]
+    fn render_code_card_highlights_rust_expression_snippets_with_multiple_colors() {
+        let code = "state.modal = Some(ModalState::ConfirmSendConfirmed {\n    confirmed_count: counts.confirmed,\n    pending_count: counts.pending,\n});";
+        let lines = render_code_card(&CodeCardSpec {
+            header: "Code · crates/ktui/src/runtime/keys.rs:469-472",
+            code,
+            lang_hint: None,
+            file_path: Some("crates/ktui/src/runtime/keys.rs"),
+            start_line: Some(469),
+            width: 80,
+        });
+        let mut colors = std::collections::BTreeSet::new();
+        let fg_for = |token: &str| -> Option<Color> {
+            lines
+                .iter()
+                .skip(1)
+                .take(lines.len().saturating_sub(2))
+                .flat_map(|line| line.spans.iter())
+                .skip_while(|span| span.content.trim() != "│")
+                .find(|span| span.content.trim() == token)
+                .and_then(|span| span.style.fg)
+        };
+        for line in lines.iter().skip(1).take(lines.len().saturating_sub(2)) {
+            let mut after_gutter = false;
+            let mut sep_seen = 0usize;
+            for span in &line.spans {
+                if span.content.trim() == "│" {
+                    sep_seen += 1;
+                    if sep_seen == 2 {
+                        after_gutter = true;
+                    }
+                    continue;
+                }
+                if after_gutter
+                    && let Some(Color::Rgb(r, g, b)) = span.style.fg
+                    && !span.content.trim().is_empty()
+                {
+                    colors.insert((r, g, b));
+                }
+            }
+        }
+        assert!(
+            colors.len() >= 3,
+            "expected at least 3 code-body RGB colors, got {colors:?}"
+        );
+        let some_fg = fg_for("Some");
+        let eq_fg = fg_for("=");
+        let state_fg = fg_for("state");
+        assert!(
+            some_fg.is_some() && eq_fg.is_some() && state_fg.is_some(),
+            "missing token colors: Some={some_fg:?} eq={eq_fg:?} state={state_fg:?}"
+        );
+        assert!(
+            !(some_fg == eq_fg && eq_fg == state_fg),
+            "expected distinct colors across Some={some_fg:?}, eq={eq_fg:?}, state={state_fg:?}"
+        );
+    }
+
+    #[test]
+    fn render_code_card_highlights_go_function_calls_distinct_from_variables() {
+        let code = "header := strings.TrimSpace(cleaned[i : i+openIdx])\nif depth == 0 && header == \"@media\" {\n    inMobileMedia = true\n}";
+        let lines = render_code_card(&CodeCardSpec {
+            header: "go",
+            code,
+            lang_hint: Some("go"),
+            file_path: None,
+            start_line: None,
+            width: 80,
+        });
+        let fg_for = |token: &str| -> Option<Color> {
+            lines
+                .iter()
+                .skip(1)
+                .take(lines.len().saturating_sub(2))
+                .flat_map(|line| line.spans.iter())
+                .find(|span| span.content.trim() == token)
+                .and_then(|span| span.style.fg)
+        };
+        let fn_fg = fg_for("TrimSpace");
+        let pkg_fg = fg_for("strings");
+        let var_fg = fg_for("header");
+        let str_fg = lines
+            .iter()
+            .skip(1)
+            .take(lines.len().saturating_sub(2))
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains("@media"))
+            .and_then(|span| span.style.fg);
+        assert_ne!(fn_fg, pkg_fg, "fn={fn_fg:?} pkg={pkg_fg:?}");
+        assert_ne!(fn_fg, var_fg, "fn={fn_fg:?} var={var_fg:?}");
+        assert_ne!(str_fg, var_fg, "str={str_fg:?} var={var_fg:?}");
+        assert!(
+            str_fg.is_some() && fn_fg.is_some(),
+            "missing colors: str={str_fg:?} fn={fn_fg:?}"
+        );
     }
 }

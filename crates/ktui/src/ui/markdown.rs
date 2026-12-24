@@ -52,7 +52,7 @@ impl TableBuffer {
         }
     }
 
-    fn render(self) -> Vec<Line<'static>> {
+    fn render(self, max_width: usize) -> Vec<Line<'static>> {
         let col_count = self
             .headers
             .len()
@@ -60,54 +60,308 @@ impl TableBuffer {
         if col_count == 0 {
             return Vec::new();
         }
-        let mut widths = vec![1usize; col_count];
+        let chrome = col_count.saturating_sub(1) * 3;
+        if max_width < chrome + col_count * 4 {
+            return self.render_stacked(col_count, max_width.max(1));
+        }
+
+        let avail = max_width - chrome;
+        let mut natural = vec![1usize; col_count];
         for (idx, cell) in self.headers.iter().enumerate() {
-            widths[idx] = widths[idx].max(cell.chars().count());
+            natural[idx] = natural[idx].max(display_width(cell));
         }
         for row in &self.rows {
             for (idx, cell) in row.iter().enumerate() {
-                widths[idx] = widths[idx].max(cell.chars().count());
+                natural[idx] = natural[idx].max(display_width(cell));
             }
         }
+        let widths = fit_table_column_widths(&natural, avail);
 
+        let wrapped_headers: Vec<Vec<String>> = (0..col_count)
+            .map(|idx| {
+                let text = self.headers.get(idx).map_or("", String::as_str);
+                wrap_cell_text(text, widths[idx])
+            })
+            .collect();
+        let wrapped_rows: Vec<Vec<Vec<String>>> = self
+            .rows
+            .iter()
+            .map(|row| {
+                (0..col_count)
+                    .map(|idx| {
+                        let text = row.get(idx).map_or("", String::as_str);
+                        wrap_cell_text(text, widths[idx])
+                    })
+                    .collect()
+            })
+            .collect();
+        let any_multiline = wrapped_rows
+            .iter()
+            .any(|row| row.iter().map(Vec::len).max().unwrap_or(1) > 1);
+
+        let sep = widths
+            .iter()
+            .map(|w| "─".repeat(*w))
+            .collect::<Vec<_>>()
+            .join("─┼─");
         let mut out = Vec::new();
         if !self.headers.is_empty() {
-            let mut spans = Vec::new();
-            for (idx, width) in widths.iter().enumerate() {
-                if idx > 0 {
-                    spans.push(Span::styled(" │ ", border_style()));
-                }
-                let text = self.headers.get(idx).map_or("", String::as_str);
-                spans.push(Span::styled(
-                    format!("{text:<width$}"),
-                    Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
-                ));
-            }
-            out.push(Line::from(spans));
-
-            let sep = widths
-                .iter()
-                .map(|w| "─".repeat(*w))
-                .collect::<Vec<_>>()
-                .join("─┼─");
-            out.push(Line::from(Span::styled(sep, border_style())));
+            let header_style = Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD);
+            push_wrapped_table_row(&mut out, &wrapped_headers, &widths, header_style);
+            out.push(Line::from(Span::styled(sep.clone(), border_style())));
         }
 
-        for row in self.rows {
-            let mut spans = Vec::new();
-            for (idx, width) in widths.iter().enumerate() {
-                if idx > 0 {
-                    spans.push(Span::styled(" │ ", border_style()));
-                }
-                let text = row.get(idx).map_or("", String::as_str);
-                spans.push(Span::styled(
-                    format!("{text:<width$}"),
-                    Style::new().fg(FG_TEXT),
-                ));
+        let cell_style = Style::new().fg(FG_TEXT);
+        for (idx, row_cols) in wrapped_rows.iter().enumerate() {
+            if any_multiline && idx > 0 {
+                out.push(Line::from(Span::styled(sep.clone(), border_style())));
             }
-            out.push(Line::from(spans));
+            push_wrapped_table_row(&mut out, row_cols, &widths, cell_style);
         }
         out
+    }
+
+    fn render_stacked(self, col_count: usize, max_width: usize) -> Vec<Line<'static>> {
+        let mut out = Vec::new();
+        let header_style = Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD);
+        let cell_style = Style::new().fg(FG_TEXT);
+        let divider_w = max_width.min(40);
+        if self.rows.is_empty() {
+            for col_idx in 0..col_count {
+                let header = self.headers.get(col_idx).map_or("", String::as_str);
+                for line in wrap_cell_text(header, max_width) {
+                    out.push(Line::from(Span::styled(line, header_style)));
+                }
+            }
+            return out;
+        }
+        for (row_idx, row) in self.rows.iter().enumerate() {
+            if row_idx > 0 {
+                out.push(Line::from(Span::styled(
+                    "─".repeat(divider_w),
+                    border_style(),
+                )));
+            }
+            for col_idx in 0..col_count {
+                let header = self.headers.get(col_idx).map_or("", String::as_str);
+                let val = row.get(col_idx).map_or("", String::as_str);
+                let prefix = if header.is_empty() {
+                    String::new()
+                } else {
+                    format!("{header}:")
+                };
+                let entry = if prefix.is_empty() {
+                    val.to_string()
+                } else {
+                    format!("{prefix} {val}")
+                };
+                for (line_idx, line) in wrap_cell_text(&entry, max_width).into_iter().enumerate() {
+                    if line_idx == 0
+                        && !prefix.is_empty()
+                        && let Some(rest) = line.strip_prefix(&prefix)
+                    {
+                        out.push(Line::from(vec![
+                            Span::styled(prefix.clone(), header_style),
+                            Span::styled(rest.to_string(), cell_style),
+                        ]));
+                    } else {
+                        out.push(Line::from(Span::styled(line, cell_style)));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn display_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+fn pad_to_display_width(text: &str, target_width: usize) -> String {
+    let mut out = text.to_string();
+    let pad = target_width.saturating_sub(display_width(text));
+    for _ in 0..pad {
+        out.push(' ');
+    }
+    out
+}
+
+fn fit_table_column_widths(natural: &[usize], avail: usize) -> Vec<usize> {
+    if natural.iter().sum::<usize>() <= avail {
+        return natural.to_vec();
+    }
+    let col_count = natural.len();
+    let mut widths = vec![0usize; col_count];
+    let mut locked = vec![false; col_count];
+    let mut remaining = avail;
+
+    loop {
+        let unlocked_count = locked.iter().filter(|&&is_locked| !is_locked).count();
+        if unlocked_count == 0 {
+            break;
+        }
+        let fair = remaining / unlocked_count;
+        let mut locked_any = false;
+        for idx in 0..col_count {
+            if !locked[idx] && natural[idx] <= fair {
+                widths[idx] = natural[idx];
+                locked[idx] = true;
+                remaining = remaining.saturating_sub(natural[idx]);
+                locked_any = true;
+            }
+        }
+        if !locked_any {
+            break;
+        }
+    }
+
+    let unlocked: Vec<usize> = (0..col_count).filter(|&i| !locked[i]).collect();
+    if unlocked.is_empty() {
+        return widths;
+    }
+    let floor = 4.min(remaining / unlocked.len()).max(1);
+    let total_natural: usize = unlocked.iter().map(|&i| natural[i]).sum::<usize>().max(1);
+    for &idx in &unlocked {
+        let share = ((remaining as u128 * natural[idx] as u128) / total_natural as u128) as usize;
+        widths[idx] = share.max(floor).min(natural[idx]);
+    }
+    while unlocked.iter().map(|&i| widths[i]).sum::<usize>() > remaining {
+        let Some(&widest) = unlocked
+            .iter()
+            .filter(|&&i| widths[i] > floor)
+            .max_by_key(|&&i| widths[i])
+            .or_else(|| {
+                unlocked
+                    .iter()
+                    .filter(|&&i| widths[i] > 1)
+                    .max_by_key(|&&i| widths[i])
+            })
+        else {
+            break;
+        };
+        widths[widest] -= 1;
+    }
+    let mut leftover = remaining.saturating_sub(unlocked.iter().map(|&i| widths[i]).sum::<usize>());
+    while leftover > 0 {
+        let Some(&target) = unlocked
+            .iter()
+            .filter(|&&i| widths[i] < natural[i])
+            .max_by_key(|&&i| natural[i] - widths[i])
+        else {
+            break;
+        };
+        widths[target] += 1;
+        leftover -= 1;
+    }
+    widths
+}
+
+fn split_long_token(token: &str, max_width: usize) -> Vec<String> {
+    let max_w = max_width.max(1);
+    let mut pieces = Vec::new();
+    let mut rest = token;
+    while !rest.is_empty() {
+        if display_width(rest) <= max_w {
+            pieces.push(rest.to_string());
+            break;
+        }
+        let mut used = 0usize;
+        let mut last_fit_end = 0usize;
+        let mut last_sep_end = None;
+        let half_w = max_w / 2;
+        for (byte_idx, ch) in rest.char_indices() {
+            let mut buf = [0u8; 4];
+            let cw = display_width(ch.encode_utf8(&mut buf));
+            let next_end = byte_idx + ch.len_utf8();
+            if used > 0 && used + cw > max_w {
+                break;
+            }
+            used += cw;
+            last_fit_end = next_end;
+            if used >= half_w && matches!(ch, '/' | ',' | '.' | '_' | '-') {
+                last_sep_end = Some(next_end);
+            }
+            if used >= max_w {
+                break;
+            }
+        }
+        let cut = last_sep_end
+            .filter(|&end| end < rest.len())
+            .unwrap_or(last_fit_end)
+            .max(rest.chars().next().map_or(0, char::len_utf8));
+        pieces.push(rest[..cut].to_string());
+        rest = &rest[cut..];
+    }
+    pieces
+}
+
+fn wrap_cell_text(text: &str, max_width: usize) -> Vec<String> {
+    let max_w = max_width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_w = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_w = display_width(word);
+        if current.is_empty() {
+            if word_w <= max_w {
+                current.push_str(word);
+                current_w = word_w;
+            } else {
+                let mut parts = split_long_token(word, max_w);
+                if let Some(last) = parts.pop() {
+                    lines.extend(parts);
+                    current_w = display_width(&last);
+                    current = last;
+                }
+            }
+        } else if current_w + 1 + word_w <= max_w {
+            current.push(' ');
+            current.push_str(word);
+            current_w += 1 + word_w;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current_w = 0;
+            if word_w <= max_w {
+                current.push_str(word);
+                current_w = word_w;
+            } else {
+                let mut parts = split_long_token(word, max_w);
+                if let Some(last) = parts.pop() {
+                    lines.extend(parts);
+                    current_w = display_width(&last);
+                    current = last;
+                }
+            }
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn push_wrapped_table_row(
+    out: &mut Vec<Line<'static>>,
+    row_cols: &[Vec<String>],
+    widths: &[usize],
+    style: Style,
+) {
+    let row_height = row_cols.iter().map(Vec::len).max().unwrap_or(1);
+    for line_idx in 0..row_height {
+        let mut spans = Vec::with_capacity(widths.len() * 2);
+        for (col_idx, &width) in widths.iter().enumerate() {
+            if col_idx > 0 {
+                spans.push(Span::styled(" │ ", border_style()));
+            }
+            let text = row_cols
+                .get(col_idx)
+                .and_then(|col| col.get(line_idx))
+                .map_or("", String::as_str);
+            spans.push(Span::styled(pad_to_display_width(text, width), style));
+        }
+        out.push(Line::from(spans));
     }
 }
 
@@ -448,7 +702,9 @@ impl<'a> MarkdownRenderer<'a> {
             }
             TagEnd::Table => {
                 if let Some(table) = self.table.take() {
-                    self.lines.extend(table.render());
+                    let prefix_w = (self.blockquote_depth + self.lists.len()) * 2;
+                    let max_w = usize::from(self.width).saturating_sub(prefix_w);
+                    self.lines.extend(table.render(max_w));
                 }
             }
             _ => {}
@@ -693,15 +949,32 @@ let x = 1;
     fn render_markdown_with_lang_highlights_fenced_and_fallback_blocks() {
         use ratatui::style::Color;
 
+        let body_colors = |lines: &[Line<'_>]| -> std::collections::BTreeSet<(u8, u8, u8)> {
+            lines
+                .iter()
+                .skip(1)
+                .take(lines.len().saturating_sub(2))
+                .flat_map(|l| l.spans.iter())
+                .filter_map(|s| match (s.style.fg, s.style.bg) {
+                    (Some(Color::Rgb(r, g, b)), Some(BG_PANEL))
+                        if !s.content.trim().is_empty() && s.content.trim() != "│" =>
+                    {
+                        Some((r, g, b))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
         let tagged = render_markdown_with_lang("```go\nfunc f() int { return 1 }\n```", 50, None);
         let tagged_text = lines_text(&tagged);
         assert!(tagged_text.contains("╭─ go"), "{tagged_text}");
         assert!(tagged_text.contains("╰"), "{tagged_text}");
-        assert!(tagged.iter().flat_map(|l| l.spans.iter()).any(|s| matches!(
-            s.style.fg,
-            Some(Color::Rgb(_, _, _))
-        ) && s.style.bg
-            == Some(BG_PANEL)));
+        let tagged_colors = body_colors(&tagged);
+        assert!(
+            tagged_colors.len() >= 2,
+            "expected highlighted tagged Go code-body colors: {tagged_colors:?}"
+        );
 
         let untagged = render_markdown_with_lang(
             "```\nfunc g() int { return 2 }\n```",
@@ -710,20 +983,91 @@ let x = 1;
         );
         let untagged_text = lines_text(&untagged);
         assert!(untagged_text.contains("╭─ go"), "{untagged_text}");
-        let colors: std::collections::BTreeSet<(u8, u8, u8)> = untagged
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .filter_map(|s| match (s.style.fg, s.style.bg) {
-                (Some(Color::Rgb(r, g, b)), Some(BG_PANEL)) if !s.content.trim().is_empty() => {
-                    Some((r, g, b))
-                }
-                _ => None,
-            })
-            .collect();
+        let colors = body_colors(&untagged);
         assert!(
             colors.len() >= 2,
-            "expected highlighted fallback Go colors: {colors:?}"
+            "expected highlighted fallback Go code-body colors: {colors:?}"
         );
+    }
+
+    #[test]
+    fn wide_markdown_table_wraps_columns_within_pane_width() {
+        let md = "\
+| Area | Files | Behavior |
+| :--- | :--- | :--- |
+| Inbox sort and controls | `crates/ktui/src/state/inbox.rs`, `crates/ktui/src/api/client.rs`, `crates/ktui/src/runtime/keys.rs` | Groups Open, ChangesRequested, and Draft reviews above Approved and Archived before limit truncation. |
+| Detail cleanup | `crates/ktui/src/state/detail.rs`, `crates/ktui/src/runtime/rpc.rs` | Always fetches the latest revision and keeps only three tabs. |";
+
+        for width in [80u16, 120u16] {
+            let lines = render_markdown(md, width);
+            for (idx, line) in lines.iter().enumerate() {
+                assert!(
+                    line.width() <= usize::from(width),
+                    "width={width} row={idx} overflowed ({} > {width}): {:?}",
+                    line.width(),
+                    line
+                );
+            }
+            let text = lines_text(&lines);
+            assert!(
+                text.lines().any(|row| row.contains("─┼─")),
+                "missing header separator at width={width}:\n{text}"
+            );
+            for row in text.lines() {
+                if !row.contains('─') {
+                    assert_eq!(
+                        row.matches(" │ ").count(),
+                        2,
+                        "expected two column separators at width={width} in row: '{row}'"
+                    );
+                }
+            }
+            let joined_col = |col_idx: usize| -> String {
+                text.lines()
+                    .filter(|row| !row.contains('─'))
+                    .filter_map(|row| row.split(" │ ").nth(col_idx))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let area_col = joined_col(0);
+            let files_col = joined_col(1).replace(' ', "");
+            let behavior_col = joined_col(2);
+            assert!(area_col.contains("Inbox sort and controls"), "{area_col}");
+            assert!(
+                files_col.contains("crates/ktui/src/state/inbox.rs"),
+                "{files_col}"
+            );
+            assert!(behavior_col.contains("truncation."), "{behavior_col}");
+            assert!(behavior_col.contains("three tabs."), "{behavior_col}");
+            let sep_count = text.lines().filter(|row| row.contains("─┼─")).count();
+            assert!(
+                sep_count >= 2,
+                "expected row separator for multi-line table at width={width}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_markdown_table_falls_back_to_stacked_rows() {
+        let md = "\
+| Area | Files | Behavior |
+| :--- | :--- | :--- |
+| Docs | README.md | Updates workflow notes. |";
+        let lines = render_markdown(md, 14);
+        for (idx, line) in lines.iter().enumerate() {
+            assert!(
+                line.width() <= 14,
+                "row={idx} overflowed ({} > 14): {line:?}",
+                line.width()
+            );
+        }
+        let text = lines_text(&lines);
+        assert!(text.contains("Area:"), "{text}");
+        assert!(text.contains("Files:"), "{text}");
+        assert!(text.contains("Behavior:"), "{text}");
+        assert!(text.contains("README.md"), "{text}");
     }
 
     #[test]
