@@ -28,9 +28,9 @@
 
 ## Engineering and Verification
 
-- Verify runtime behavior and upstream library semantics against real source code and official documentation before recommending or implementing. Prefer mainstream official dependencies and upgrade outdated versions directly.
+- Verify runtime behavior, documentation claims, and upstream library semantics against raw upstream source or live official pages rather than web-search summaries before recommending, writing, or implementing. Prefer mainstream official dependencies and upgrade outdated versions directly.
 - Re-audit every design choice before locking a plan or writing code. Check live cluster capabilities, upstream API contracts, and actual scale constraints on the first pass instead of settling for degraded fallbacks, regex shortcuts, or unverified infrastructure assumptions.
-- Write a failing test first for bugs and features. Derive expected values from the spec before reading the implementation. Use flat named table-driven tests covering edge cases, precedence, and validation failures. Skip trivial smoke tests and widen visibility instead of adding test-only helpers.
+- Write a failing test first for bugs and features. Confirm that each regression fixture crosses the real threshold and triggers the guarded failure path without masking from cooldowns, muted flags, or stale mocks. Derive expected values from the spec before reading the implementation. Use flat named table-driven tests covering edge cases, precedence, and validation failures. Parse structured outputs (HTML, XML, CSS, PDF) with standard decoders instead of brittle regexes or framing-only checks. Skip trivial smoke tests and widen visibility instead of adding test-only helpers.
 - Test only against the project's actual runtime stack unless researching alternatives.
 - Before pushing a PR, run `krakozhia review impact` to check untouched callers and tests, and run or update every impacted test.
 - Before pushing a PR, apply net-less-code simplification and run a two-axis review (Standards, Spec) to remove dead code, redundant guards, one-time helpers, heavy wrappers, and leftover flags. Validate findings on real code paths and rework defects autonomously.
