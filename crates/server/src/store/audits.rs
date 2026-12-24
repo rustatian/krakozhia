@@ -879,6 +879,43 @@ impl Store {
         Ok(detail)
     }
 
+    /// Persists deterministic anchor verification verdicts for existing findings in one audit.
+    pub async fn set_finding_anchor_verifications(
+        &self,
+        review_id: &str,
+        audit_id: &str,
+        verdicts: &[(i64, bool)],
+    ) -> Result<(), StoreError> {
+        let clean_review = review_id.trim();
+        let clean_audit = audit_id.trim();
+        if clean_review.is_empty() || clean_audit.is_empty() {
+            return Err(StoreError::InvalidArgument(
+                "review_id and audit_id are required".to_string(),
+            ));
+        }
+        if verdicts.is_empty() {
+            return Ok(());
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let _ = lock_audit_status(&mut tx, clean_review, clean_audit).await?;
+        for &(finding_id, verified) in verdicts {
+            sqlx::query(
+                "UPDATE review_findings
+                 SET anchor_verified = $4, updated_at = NOW()
+                 WHERE id = $1 AND audit_id = $2 AND review_id = $3",
+            )
+            .bind(finding_id)
+            .bind(clean_audit)
+            .bind(clean_review)
+            .bind(verified)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Re-queues one failed node run for retry.
     pub async fn reset_audit_run_for_retry(
         &self,
