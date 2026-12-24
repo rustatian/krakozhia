@@ -386,7 +386,7 @@ async fn reviews_save_notes_rejects_secret_and_oversized_diagram() {
         .save_review_notes(
             &SaveReviewNotesRequest {
                 review_id: created.review.id.clone(),
-                summary_md: "token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890".to_string(),
+                summary_md: format!("token {}{}", "ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"),
                 ..Default::default()
             },
             "https://kb.example.test",
@@ -1500,12 +1500,13 @@ async fn workspace_snapshot_excludes_archived_and_sorts_recent() {
 async fn create_review_rejects_secret_in_impact_md() {
     let db = TestDb::migrated().await;
     let mut req = sample_create_request("feat: secret impact");
-    req.impact_md = "AKIAIOSFODNN7EXAMPLE".to_string();
+    let fake_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+    req.impact_md = fake_key.clone();
 
     let err = db.store.create_review(&req).await.unwrap_err();
     assert!(matches!(err, StoreError::InvalidArgument(_)), "got {err:?}");
     assert!(
-        !err.to_string().contains("AKIAIOSFODNN7EXAMPLE"),
+        !err.to_string().contains(&fake_key),
         "error leaked secret: {err}"
     );
 
