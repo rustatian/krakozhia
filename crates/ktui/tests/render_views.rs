@@ -499,11 +499,28 @@ fn graph_renders_cards_without_edges_or_arrows_and_keeps_spinners() {
         narrow_text.contains("Security") || narrow_text.contains("Graph"),
         "narrow graph missing active content:\n{narrow_text}"
     );
-    assert!(
-        find_char_positions(&narrow_buf, '▸').is_empty()
-            && find_char_positions(&narrow_buf, '▶').is_empty(),
-        "narrow graph must not render edge pulse arrow glyphs:\n{narrow_text}"
-    );
+    for forbidden in ['▸', '▶', '→', '↻', '↩', '╌'] {
+        assert!(
+            find_char_positions(&narrow_buf, forbidden).is_empty(),
+            "narrow graph must not render edge glyph '{forbidden}':\n{narrow_text}"
+        );
+    }
+
+    let gap_state = sample_detail_with_graph(false);
+    for (w, h, expected_gap) in [(160, 45, 3), (120, 30, 3), (96, 30, 3), (80, 24, 2)] {
+        let (_, gap_layout) = render_to_buffer_and_layout(&gap_state, w, h);
+        let col0 = gap_layout.graph.nodes[0].area;
+        let col1 = gap_layout.graph.nodes[1].area;
+        assert!(
+            col1.x >= col0.x + col0.width,
+            "columns overlap at {w}x{h}: col0={col0:?} col1={col1:?}"
+        );
+        assert_eq!(
+            col1.x - (col0.x + col0.width),
+            expected_gap,
+            "unexpected column gap at {w}x{h}: col0={col0:?} col1={col1:?}"
+        );
+    }
 
     let mut wide_state = sample_detail_with_graph(true);
     if let Some(detail) = wide_state.detail.as_mut() {
@@ -542,11 +559,11 @@ fn graph_renders_cards_without_edges_or_arrows_and_keeps_spinners() {
         "tick 0 must not render pulse arrow glyphs on running edges:\n{text_t0}"
     );
     assert!(
-        find_char_positions(&buf_t0, '→').is_empty(),
+        arrows_t0.is_empty(),
         "tick 0 must not render arrow '→':\n{text_t0}"
     );
     assert!(
-        find_char_positions(&buf_t0, '↻').is_empty(),
+        self_loops_t0.is_empty(),
         "tick 0 must not render self-loop glyph '↻':\n{text_t0}"
     );
     assert!(
@@ -587,13 +604,10 @@ fn graph_renders_cards_without_edges_or_arrows_and_keeps_spinners() {
             && find_char_positions(&buf_t1, '▶').is_empty(),
         "tick 1 must not render pulse arrow glyphs on running edges:\n{text_t1}"
     );
+    assert!(arrows_t1.is_empty(), "tick 1 must not render arrows");
     assert!(
-        arrows_t0.is_empty() && arrows_t1.is_empty(),
-        "graph must not render arrows"
-    );
-    assert!(
-        self_loops_t0.is_empty() && self_loops_t1.is_empty(),
-        "graph must not render self-loop glyphs"
+        self_loops_t1.is_empty(),
+        "tick 1 must not render self-loop glyphs"
     );
     assert!(
         running_border_t0.is_some(),
@@ -842,19 +856,21 @@ fn overview_view_renders_full_width_summary_and_design_doc_hint() {
         detail.select_tab(DetailTab::Overview);
     }
 
-    for (w, h) in [(80, 24), (160, 45)] {
+    for (w, h) in [(80, 12), (80, 24), (160, 45)] {
         let buf = render_to_buffer(&state, w, h);
         let text = buffer_text(&buf);
-        assert!(
-            text.contains("Implements safe token checks"),
-            "missing summary at {w}x{h}:\n{text}"
-        );
+        if h >= 24 {
+            assert!(
+                text.contains("Implements safe token checks"),
+                "missing summary at {w}x{h}:\n{text}"
+            );
+        }
         assert!(
             text.contains("Added unit tests"),
             "missing step summary at {w}x{h}:\n{text}"
         );
         assert!(
-            !text.contains("Tests"),
+            !text.contains("Overview / Tests") && !text.contains("Tests"),
             "Tests pane should be removed at {w}x{h}:\n{text}"
         );
         assert!(
@@ -870,6 +886,20 @@ fn overview_view_renders_full_width_summary_and_design_doc_hint() {
             "removed overview section leaked at {w}x{h}:\n{text}"
         );
     }
+
+    let with_doc_text = buffer_text(&render_to_buffer(&state, 160, 45));
+    assert!(
+        with_doc_text.contains("Design Doc: available (press d to open)"),
+        "missing available design doc body hint:\n{with_doc_text}"
+    );
+    if let Some(detail) = state.detail.as_mut().and_then(|d| d.detail.as_mut()) {
+        detail.review.design_doc_md.clear();
+    }
+    let no_doc_text = buffer_text(&render_to_buffer(&state, 160, 45));
+    assert!(
+        no_doc_text.contains("Design Doc: none (press d to view)"),
+        "missing empty design doc body hint:\n{no_doc_text}"
+    );
 }
 
 #[test]
@@ -1499,27 +1529,90 @@ fn finding_detail_renders_markdown_and_structured_sections() {
 
 #[test]
 fn findings_list_truncates_long_title_to_exact_row_width() {
-    let mut state = sample_detail_with_graph(false);
-    if let Some(detail) = state.detail.as_mut() {
-        detail.select_tab(DetailTab::Findings);
-        detail.show_hidden_findings = false;
-        detail.findings_node_filter = None;
-        if let Some(audit) = detail.detail.as_mut().and_then(|d| d.latest_audit.as_mut()) {
-            audit.audit.status = ReviewAuditStatus::AwaitingHuman;
-            audit.findings[0].title = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string();
+    let long_ascii = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let long_cjk = "日本語タイトル".repeat(20);
+    let cases = [
+        (
+            "approved ascii",
+            ReviewFindingHumanDecision::Approved,
+            None,
+            long_ascii.to_string(),
+            false,
+            "...".to_string(),
+        ),
+        (
+            "duplicate suffix",
+            ReviewFindingHumanDecision::Pending,
+            Some(99),
+            long_ascii.to_string(),
+            true,
+            "... [DUP]".to_string(),
+        ),
+        (
+            "pending ascii",
+            ReviewFindingHumanDecision::Pending,
+            None,
+            long_ascii.to_string(),
+            false,
+            "...".to_string(),
+        ),
+        (
+            "rejected ascii",
+            ReviewFindingHumanDecision::Rejected,
+            None,
+            long_ascii.to_string(),
+            false,
+            "...".to_string(),
+        ),
+        (
+            "wide cjk",
+            ReviewFindingHumanDecision::Pending,
+            None,
+            long_cjk,
+            false,
+            "...".to_string(),
+        ),
+    ];
+
+    for (name, decision, dup_of, title, show_hidden, expected_suffix) in cases {
+        let mut state = sample_detail_with_graph(false);
+        if let Some(detail) = state.detail.as_mut() {
+            detail.select_tab(DetailTab::Findings);
+            detail.show_hidden_findings = show_hidden;
+            detail.findings_node_filter = None;
+            if let Some(audit) = detail.detail.as_mut().and_then(|d| d.latest_audit.as_mut()) {
+                audit.audit.status = ReviewAuditStatus::AwaitingHuman;
+                audit.findings[0].human_decision = decision;
+                audit.findings[0].duplicate_of_id = dup_of;
+                audit.findings[0].title = title;
+            }
+        }
+        let (buf, layout) = render_to_buffer_and_layout(&state, 120, 30);
+        let list_region = layout.findings.list.expect("list region");
+        let rows = list_region.rows_area;
+        let first_row: String = (rows.x..rows.x + rows.width)
+            .map(|x| buf.cell((x, rows.y)).expect("cell").symbol())
+            .collect();
+        if name == "wide cjk" {
+            let trimmed = first_row.trim_end_matches(' ');
+            let trailing_spaces = first_row.len() - trimmed.len();
+            assert!(
+                trimmed.ends_with(&expected_suffix),
+                "{name}: expected truncated row to end with '{expected_suffix}' (rows_w={}): '{first_row}'",
+                rows.width
+            );
+            assert!(
+                trailing_spaces <= 1,
+                "{name}: expected at most 1 trailing pad cell (got {trailing_spaces}): '{first_row}'"
+            );
+        } else {
+            assert!(
+                first_row.ends_with(&expected_suffix),
+                "{name}: expected truncated row to end with '{expected_suffix}' (rows_w={}): '{first_row}'",
+                rows.width
+            );
         }
     }
-    let (buf, layout) = render_to_buffer_and_layout(&state, 120, 30);
-    let list_region = layout.findings.list.expect("list region");
-    let rows = list_region.rows_area;
-    let first_row: String = (rows.x..rows.x + rows.width)
-        .map(|x| buf.cell((x, rows.y)).expect("cell").symbol())
-        .collect();
-    assert!(
-        first_row.ends_with("..."),
-        "expected truncated row to fill up to right edge (rows_w={}): '{first_row}'",
-        rows.width
-    );
 }
 
 #[test]

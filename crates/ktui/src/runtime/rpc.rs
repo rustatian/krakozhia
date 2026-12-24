@@ -1192,6 +1192,10 @@ mod tests {
             .await
             .expect("server timeout")
             .expect("server join");
+        assert!(
+            raw_req.starts_with("POST /api/v1/reviews/rev_1/fix-plan "),
+            "unexpected request line: {raw_req}"
+        );
         let body = raw_req.split("\r\n\r\n").nth(1).expect("http body");
         let payload: serde_json::Value = serde_json::from_str(body).expect("json body");
         assert_eq!(payload["audit_id"], "aud_1");

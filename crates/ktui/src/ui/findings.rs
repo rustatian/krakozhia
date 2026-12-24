@@ -802,3 +802,155 @@ fn render_queue_bar(
         area,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, Utc};
+
+    use super::*;
+    use crate::api::{
+        Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewDetail,
+        ReviewFindingSeverity, ReviewFindingSide, ReviewRevision, ReviewStatus, RevisionStatus,
+        SnapshotOrigin,
+    };
+
+    fn ts() -> DateTime<Utc> {
+        DateTime::from_timestamp(1_000, 0).expect("ts")
+    }
+
+    fn make_finding(
+        id: i64,
+        triage_status: ReviewFindingTriageStatus,
+        duplicate_of_id: Option<i64>,
+        fixed_in_revision: i32,
+    ) -> ReviewFinding {
+        ReviewFinding {
+            id,
+            audit_id: "aud_1".to_string(),
+            review_id: "rev_1".to_string(),
+            revision: 1,
+            reviewer: "agy".to_string(),
+            node_key: "agy".to_string(),
+            found_by_nodes: Vec::new(),
+            anchor_verified: None,
+            duplicate_of_id,
+            severity: ReviewFindingSeverity::Medium,
+            likelihood: ReviewFindingLikelihood::Medium,
+            category: ReviewFindingCategory::Other,
+            file_path: "src/lib.rs".to_string(),
+            side: ReviewFindingSide::After,
+            start_line: 1,
+            end_line: 1,
+            code_snippet: String::new(),
+            title: format!("f{id}"),
+            body_md: String::new(),
+            trigger_md: String::new(),
+            suggested_fix_md: String::new(),
+            references: Vec::new(),
+            triage_status,
+            main_agent_note: String::new(),
+            human_decision: ReviewFindingHumanDecision::Pending,
+            fixed_in_revision,
+            created_at: ts(),
+            updated_at: ts(),
+        }
+    }
+
+    fn state_with_audit(status: ReviewAuditStatus, findings: Vec<ReviewFinding>) -> DetailState {
+        let mut state = DetailState::new("rev_1");
+        state.apply_detail(ReviewDetail {
+            url: String::new(),
+            audit_workflow_url: String::new(),
+            temporal_ui_url: String::new(),
+            agent_online: true,
+            review: Review {
+                id: "rev_1".to_string(),
+                project: "krakozhia".to_string(),
+                repo_full_name: String::new(),
+                title: "Counts".to_string(),
+                branch: String::new(),
+                base_ref: String::new(),
+                base_sha: String::new(),
+                design_doc_md: String::new(),
+                status: ReviewStatus::Open,
+                current_revision: 1,
+                created_at: ts(),
+                updated_at: ts(),
+            },
+            revisions: Vec::new(),
+            revision: ReviewRevision {
+                review_id: "rev_1".to_string(),
+                revision: 1,
+                base_sha: String::new(),
+                head_sha: String::new(),
+                summary_md: String::new(),
+                step_summary_md: String::new(),
+                impact_md: String::new(),
+                tests: Vec::new(),
+                diagram: None,
+                diagram_mermaid: String::new(),
+                guidance_from_revision: 0,
+                snapshot_origin: SnapshotOrigin::Commit,
+                status: RevisionStatus::Ready,
+                source_agent: String::new(),
+                created_at: ts(),
+            },
+            files: Vec::new(),
+            files_meta: Vec::new(),
+            latest_audit: Some(ReviewAuditDetailResponse {
+                audit: ReviewAudit {
+                    id: "aud_1".to_string(),
+                    review_id: "rev_1".to_string(),
+                    revision: 1,
+                    mode: ReviewAuditMode::Full,
+                    base_revision: 0,
+                    workflow_id: String::new(),
+                    workflow_run_id: String::new(),
+                    status,
+                    triage_summary_md: String::new(),
+                    error_message: String::new(),
+                    graph_edges: Vec::new(),
+                    created_at: ts(),
+                    updated_at: ts(),
+                },
+                runs: Vec::new(),
+                findings,
+                workflow_url: String::new(),
+            }),
+        });
+        state
+    }
+
+    #[test]
+    fn confirmed_send_counts_filters_actionable_and_cleared_audits() {
+        let findings = vec![
+            make_finding(1, ReviewFindingTriageStatus::Confirmed, None, 0),
+            make_finding(2, ReviewFindingTriageStatus::Confirmed, None, 0),
+            make_finding(3, ReviewFindingTriageStatus::Pending, None, 0),
+            make_finding(4, ReviewFindingTriageStatus::Dismissed, None, 0),
+            make_finding(5, ReviewFindingTriageStatus::Confirmed, Some(1), 0),
+            make_finding(6, ReviewFindingTriageStatus::Confirmed, None, 2),
+        ];
+
+        let active = state_with_audit(ReviewAuditStatus::AwaitingHuman, findings.clone());
+        assert_eq!(
+            confirmed_send_counts(&active),
+            ConfirmedSendCounts {
+                confirmed: 2,
+                pending: 1,
+            }
+        );
+
+        for cleared in [
+            ReviewAuditStatus::FixesApproved,
+            ReviewAuditStatus::Completed,
+        ] {
+            let state = state_with_audit(cleared, findings.clone());
+            assert_eq!(
+                confirmed_send_counts(&state),
+                ConfirmedSendCounts::default(),
+                "{cleared:?}"
+            );
+        }
+    }
+}

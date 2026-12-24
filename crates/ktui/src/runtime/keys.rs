@@ -6,7 +6,7 @@ use ktui::state::{
     build_review_graph_layout, can_approve_summary, is_actionable_finding,
     is_blocking_audit_status, send_confirmed_block_reason,
 };
-use ktui::ui::findings::{confirmed_send_counts, visible_findings};
+use ktui::ui::findings::confirmed_send_counts;
 use ktui::ui::graph::flattened_nodes;
 
 use super::RuntimeEffect;
@@ -409,10 +409,9 @@ fn handle_graph_key(state: &mut AppState, key: KeyEvent) {
 }
 
 fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
-    let Some(detail_state) = state.detail.as_ref() else {
+    if state.detail.is_none() {
         return;
-    };
-    let finding_count = visible_findings(detail_state).len();
+    }
 
     match key.code {
         KeyCode::Tab | KeyCode::BackTab => {
@@ -482,6 +481,7 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
             if let Some(detail_state) = state.detail.as_mut() {
                 match detail_state.findings_pane {
                     FindingsPane::List => {
+                        let finding_count = detail_state.visible_findings_iter().count();
                         if let Some(next) =
                             step_list_index(detail_state.selected_finding_index, finding_count, key)
                             && next != detail_state.selected_finding_index

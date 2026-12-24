@@ -527,6 +527,31 @@ mod tests {
     }
 
     #[test]
+    fn truncate_display_width_edge_cases_table() {
+        let cases = [
+            ("zero width", "abcdef", 0, Some("")),
+            ("width one", "abcdef", 1, Some("a")),
+            ("width two", "abcdef", 2, Some("ab")),
+            ("width three", "abcdef", 3, Some("abc")),
+            ("ansi stripped", "ok\x1b[31mred\x1b[0m", 10, Some("okred")),
+            ("vs16 bounded", "a\u{26a0}\u{fe0f}bcd", 5, None),
+            ("cjk odd width", "日本語テスト", 7, None),
+        ];
+        for (name, input, max_w, exact) in cases {
+            let out = truncate_display_width(input, max_w);
+            assert!(
+                Span::raw(out.as_str()).width() <= max_w,
+                "{name}: '{out}' exceeded width {max_w}"
+            );
+            if let Some(expected) = exact {
+                assert_eq!(out, expected, "{name}");
+            } else if name == "cjk odd width" {
+                assert!(out.ends_with("..."), "{name}: expected ellipsis in '{out}'");
+            }
+        }
+    }
+
+    #[test]
     fn wrap_styled_lines_matches_word_boundaries_for_long_identifiers() {
         let a = "a".repeat(40);
         let b = "b".repeat(40);

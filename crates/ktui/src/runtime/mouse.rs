@@ -5,7 +5,6 @@ use ktui::state::{
     AppState, DetailTab, FindingsPane, FocusPane, ModalState, Route, build_review_graph_layout,
 };
 use ktui::ui::UiLayout;
-use ktui::ui::findings::visible_findings;
 use ktui::ui::graph::flattened_nodes;
 use ktui::ui::layout::{FindingsPillAction, rect_contains};
 
@@ -129,29 +128,22 @@ fn handle_modal_mouse(
     row: u16,
     scroll_dir: Option<ScrollDirection>,
 ) {
-    let Some(modal) = state.modal.take() else {
-        return;
-    };
-
-    match modal {
-        ModalState::DesignDoc { mut scroll } => {
+    match state.modal.as_mut() {
+        Some(ModalState::DesignDoc { scroll }) => {
             if let Some(dir) = scroll_dir {
                 if let Some(region) = layout.modal.design_doc
                     && rect_contains(region.area, col, row)
                 {
-                    scroll = scroll_offset(scroll, dir, region.max_scroll);
+                    *scroll = scroll_offset(*scroll, dir, region.max_scroll);
                 }
             } else {
                 clicks.clear();
             }
-            state.modal = Some(ModalState::DesignDoc { scroll });
         }
-        other => {
-            if scroll_dir.is_none() {
-                clicks.clear();
-            }
-            state.modal = Some(other);
+        Some(_) if scroll_dir.is_none() => {
+            clicks.clear();
         }
+        Some(_) | None => {}
     }
 }
 
@@ -286,10 +278,6 @@ fn handle_findings_mouse(
     scroll_dir: Option<ScrollDirection>,
 ) {
     if let Some(dir) = scroll_dir {
-        let Some(detail_state) = state.detail.as_ref() else {
-            return;
-        };
-        let list_len = visible_findings(detail_state).len();
         let Some(detail_state) = state.detail.as_mut() else {
             return;
         };
@@ -301,6 +289,7 @@ fn handle_findings_mouse(
         } else if let Some(list) = layout.findings.list
             && rect_contains(list.area, col, row)
         {
+            let list_len = detail_state.visible_findings_iter().count();
             let next = step_index(detail_state.selected_finding_index, dir, list_len);
             if next != detail_state.selected_finding_index {
                 detail_state.selected_finding_index = next;

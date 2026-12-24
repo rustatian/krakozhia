@@ -20,6 +20,8 @@ struct ListState {
     next_index: Option<u64>,
 }
 
+const MIN_TABLE_COL_WIDTH: usize = 4;
+
 struct TableBuffer {
     in_head: bool,
     headers: Vec<String>,
@@ -62,7 +64,7 @@ impl TableBuffer {
             return Vec::new();
         }
         let chrome = col_count.saturating_sub(1) * 3;
-        if max_width < chrome + col_count * 4 {
+        if max_width < chrome + col_count * MIN_TABLE_COL_WIDTH {
             return self.render_stacked(col_count, max_width.max(1));
         }
 
@@ -221,7 +223,8 @@ fn fit_table_column_widths(natural: &[usize], avail: usize) -> Vec<usize> {
     if unlocked.is_empty() {
         return widths;
     }
-    let floor = 4.min(remaining / unlocked.len()).max(1);
+    // Callers enforce `avail >= col_count * MIN_TABLE_COL_WIDTH` before calling this function.
+    let floor = MIN_TABLE_COL_WIDTH;
     let total_natural: usize = unlocked.iter().map(|&i| natural[i]).sum::<usize>().max(1);
     for &idx in &unlocked {
         let share = ((remaining as u128 * natural[idx] as u128) / total_natural as u128) as usize;
@@ -1113,6 +1116,9 @@ let x = 1;
 
         let pieces = split_long_token("cafe\u{0301}s", 4);
         assert_eq!(pieces, vec!["cafe\u{0301}", "s"]);
+
+        let boundary_pieces = split_long_token("abcde\u{0301}f", 5);
+        assert_eq!(boundary_pieces, vec!["abcde\u{0301}", "f"]);
 
         let long_token = "x".repeat(2500);
         let wrapped = split_long_token(&long_token, 50);

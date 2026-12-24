@@ -377,15 +377,27 @@ mod tests {
         };
         let _ = cache.get_or_build_overview(ov, build);
         let _ = cache.get_or_build_overview(ov, build);
-        let _ = cache.get_or_build_overview(
+        let ov_variants = [
+            OverviewRenderKeyRef {
+                review_id: "rev_2",
+                ..ov
+            },
+            OverviewRenderKeyRef { revision: 2, ..ov },
+            OverviewRenderKeyRef { width: 100, ..ov },
             OverviewRenderKeyRef {
                 content_hash: 2,
                 ..ov
             },
-            build,
-        );
+        ];
+        for (idx, variant) in ov_variants.into_iter().enumerate() {
+            let _ = cache.get_or_build_overview(variant, build);
+            assert_eq!(
+                cache.overview.misses,
+                idx + 2,
+                "overview variant {idx} should miss"
+            );
+        }
         assert_eq!(cache.overview.hits, 1);
-        assert_eq!(cache.overview.misses, 2);
 
         let doc = DesignDocRenderKeyRef {
             review_id: "rev_1",
@@ -394,14 +406,25 @@ mod tests {
         };
         let _ = cache.get_or_build_design_doc(doc, build);
         let _ = cache.get_or_build_design_doc(doc, build);
-        let _ = cache.get_or_build_design_doc(
+        let doc_variants = [
+            DesignDocRenderKeyRef {
+                review_id: "rev_2",
+                ..doc
+            },
+            DesignDocRenderKeyRef { width: 100, ..doc },
             DesignDocRenderKeyRef {
                 content_hash: 2,
                 ..doc
             },
-            build,
-        );
+        ];
+        for (idx, variant) in doc_variants.into_iter().enumerate() {
+            let _ = cache.get_or_build_design_doc(variant, build);
+            assert_eq!(
+                cache.design_doc.misses,
+                idx + 2,
+                "design doc variant {idx} should miss"
+            );
+        }
         assert_eq!(cache.design_doc.hits, 1);
-        assert_eq!(cache.design_doc.misses, 2);
     }
 }
