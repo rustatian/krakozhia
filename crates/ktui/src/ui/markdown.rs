@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -245,20 +247,24 @@ impl<'a> MarkdownRenderer<'a> {
         let Some(block) = self.code_block.take() else {
             return;
         };
-        let code = block.text.strip_suffix('\n').unwrap_or(&block.text);
-        if code.is_empty() {
+        if block.text.is_empty() || block.text == "\n" || block.text == "\r\n" {
             return;
         }
         let prefix_w = (self.blockquote_depth + self.lists.len()) * 2;
         let card_width = self.width.saturating_sub(prefix_w as u16).max(12);
-        let inferred_header = block
+        let inferred_header: Cow<'_, str> = block
             .lang_hint
-            .clone()
-            .or_else(|| self.fallback_file_path.and_then(infer_lang_label))
-            .unwrap_or_default();
+            .as_deref()
+            .map(Cow::Borrowed)
+            .or_else(|| {
+                self.fallback_file_path
+                    .and_then(infer_lang_label)
+                    .map(Cow::Owned)
+            })
+            .unwrap_or(Cow::Borrowed(""));
         let card_lines = render_code_card(&CodeCardSpec {
             header: &inferred_header,
-            code,
+            code: &block.text,
             lang_hint: block.lang_hint.as_deref(),
             file_path: self.fallback_file_path,
             start_line: None,

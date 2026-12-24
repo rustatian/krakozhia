@@ -1,5 +1,5 @@
 use crate::api::{
-    AgentStatus, ReviewAuditDetailResponse, ReviewDetail, ReviewSummary,
+    AgentStatus, ReviewAuditDetailResponse, ReviewDetail, ReviewFinding, ReviewSummary,
     finding_matches_node_filter, run_effective_node_key,
 };
 
@@ -97,13 +97,19 @@ impl DetailState {
         }
     }
 
-    /// Replaces the loaded detail and prunes stale node filters.
+    /// Replaces the loaded detail, prunes stale node filters, and syncs finding selection.
     pub fn apply_detail(&mut self, detail: ReviewDetail) {
+        let was_cleared = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.latest_audit.as_ref())
+            .is_some_and(|a| is_audit_findings_cleared(a.audit.status));
         if !detail.review.id.is_empty() {
             self.review_id = detail.review.id.clone();
         }
         self.detail = Some(detail);
         self.prune_stale_findings_node_filter();
+        self.sync_finding_selection_after_update(was_cleared);
     }
 
     /// Applies an audit detail delta when it matches this review and viewed revision.
@@ -120,43 +126,57 @@ impl DetailState {
             .latest_audit
             .as_ref()
             .is_some_and(|a| is_audit_findings_cleared(a.audit.status));
-        let now_cleared = is_audit_findings_cleared(audit_detail.audit.status);
         detail.latest_audit = Some(audit_detail);
         self.prune_stale_findings_node_filter();
-        if !self.show_hidden_findings {
-            if !was_cleared && now_cleared {
-                self.selected_finding_index = 0;
-                self.detail_scroll = 0;
-            } else {
-                let visible_len = self.visible_finding_count();
-                if visible_len == 0 {
-                    self.selected_finding_index = 0;
-                    self.detail_scroll = 0;
-                } else if self.selected_finding_index >= visible_len {
-                    self.selected_finding_index = visible_len - 1;
-                    self.detail_scroll = 0;
-                }
-            }
-        }
+        self.sync_finding_selection_after_update(was_cleared);
         true
     }
 
-    fn visible_finding_count(&self) -> usize {
-        let Some(audit) = self.detail.as_ref().and_then(|d| d.latest_audit.as_ref()) else {
-            return 0;
-        };
+    /// Iterates findings visible under the active audit status, node filter, and hidden toggle.
+    pub fn visible_findings_iter(&self) -> impl Iterator<Item = &ReviewFinding> {
+        let audit = self.detail.as_ref().and_then(|d| d.latest_audit.as_ref());
         let node_filter = self.findings_node_filter.as_deref();
-        audit
-            .findings
-            .iter()
-            .filter(|finding| {
-                self.show_hidden_findings
-                    || is_finding_visible_by_default(audit.audit.status, finding)
-            })
-            .filter(|finding| {
-                node_filter.is_none_or(|key| finding_matches_node_filter(finding, key))
-            })
-            .count()
+        let show_hidden = self.show_hidden_findings;
+        audit.into_iter().flat_map(move |audit| {
+            let status = audit.audit.status;
+            audit
+                .findings
+                .iter()
+                .filter(move |finding| {
+                    show_hidden || is_finding_visible_by_default(status, finding)
+                })
+                .filter(move |finding| {
+                    node_filter.is_none_or(|key| finding_matches_node_filter(finding, key))
+                })
+        })
+    }
+
+    fn sync_finding_selection_after_update(&mut self, was_cleared: bool) {
+        if self.show_hidden_findings {
+            return;
+        }
+        let now_cleared = self
+            .detail
+            .as_ref()
+            .and_then(|d| d.latest_audit.as_ref())
+            .is_some_and(|a| is_audit_findings_cleared(a.audit.status));
+        if !was_cleared && now_cleared {
+            self.selected_finding_index = 0;
+            self.detail_scroll = 0;
+            return;
+        }
+        let visible_len = self.visible_finding_count();
+        if visible_len == 0 {
+            self.selected_finding_index = 0;
+            self.detail_scroll = 0;
+        } else if self.selected_finding_index >= visible_len {
+            self.selected_finding_index = visible_len - 1;
+            self.detail_scroll = 0;
+        }
+    }
+
+    fn visible_finding_count(&self) -> usize {
+        self.visible_findings_iter().count()
     }
 
     /// Applies a review summary delta when it matches this review and current revision.
@@ -349,6 +369,32 @@ mod tests {
             2,
             ReviewAuditStatus::FixesApproved,
         )));
+        assert_eq!(state.selected_finding_index, 0);
+        assert_eq!(state.detail_scroll, 0);
+    }
+
+    #[test]
+    fn apply_detail_resets_selection_and_scroll_when_findings_clear() {
+        let mut state = DetailState::new("rev_1");
+        let mut initial = make_detail(2, 2);
+        initial.latest_audit = Some(make_audit_detail(
+            "aud_1",
+            "rev_1",
+            2,
+            ReviewAuditStatus::AwaitingHuman,
+        ));
+        state.apply_detail(initial);
+        state.selected_finding_index = 2;
+        state.detail_scroll = 11;
+
+        let mut cleared = make_detail(2, 2);
+        cleared.latest_audit = Some(make_audit_detail(
+            "aud_1",
+            "rev_1",
+            2,
+            ReviewAuditStatus::FixesApproved,
+        ));
+        state.apply_detail(cleared);
         assert_eq!(state.selected_finding_index, 0);
         assert_eq!(state.detail_scroll, 0);
     }

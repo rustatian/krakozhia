@@ -9,7 +9,6 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap}
 use crate::api::{
     ReviewAuditStatus, ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
     ReviewFindingLikelihood, ReviewFindingTriageStatus, finding_effective_node_key,
-    finding_matches_node_filter,
 };
 use crate::state::{
     AppState, DetailState, FindingsPane, can_send_confirmed_findings, is_actionable_finding,
@@ -26,7 +25,7 @@ use super::theme::{
     focused_border_style, muted_style, render_vertical_scrollbar, sanitize_terminal_text,
     scroll_title_suffix, selected_style, severity_badge, truncate_chars, wrapped_line_count,
 };
-use super::{CachedFindingDetail, FindingRenderKey, RenderCache};
+use super::{CachedLines, ContentHash, FindingRenderKeyRef, RenderCache, borrow_cached_lines};
 
 /// Counts actionable primary unfixed findings relevant to `S:Send Confirmed`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -37,23 +36,7 @@ pub struct ConfirmedSendCounts {
 
 /// Returns findings visible under the active audit status, node filter, and hidden toggle.
 pub fn visible_findings(detail_state: &DetailState) -> Vec<&ReviewFinding> {
-    let Some(audit) = detail_state
-        .detail
-        .as_ref()
-        .and_then(|d| d.latest_audit.as_ref())
-    else {
-        return Vec::new();
-    };
-    let node_filter = detail_state.findings_node_filter.as_deref();
-    audit
-        .findings
-        .iter()
-        .filter(|finding| {
-            detail_state.show_hidden_findings
-                || is_finding_visible_by_default(audit.audit.status, finding)
-        })
-        .filter(|finding| node_filter.is_none_or(|key| finding_matches_node_filter(finding, key)))
-        .collect()
+    detail_state.visible_findings_iter().collect()
 }
 
 /// Computes confirmed and pending counts across active actionable findings of the loaded audit.
@@ -182,11 +165,13 @@ pub fn render_findings(
         .copied();
     render_finding_detail(
         frame,
-        detail_area,
-        &audit.audit.id,
-        selected,
-        detail_state.detail_scroll,
-        detail_focused,
+        FindingDetailView {
+            area: detail_area,
+            audit_id: &audit.audit.id,
+            finding: selected,
+            scroll: detail_state.detail_scroll,
+            focused: detail_focused,
+        },
         layout,
         cache,
     );
@@ -314,10 +299,19 @@ fn render_summary_strip(
             true,
         );
     }
+    let audit_status = detail_state
+        .detail
+        .as_ref()
+        .and_then(|d| d.latest_audit.as_ref())
+        .map(|a| a.audit.status);
     let hidden_label = if detail_state.show_hidden_findings {
         "[h: hiding none]"
     } else {
-        "[h: show dismissed/dup]"
+        match audit_status {
+            Some(ReviewAuditStatus::FixesApproved) => "[h: show sent]",
+            Some(ReviewAuditStatus::Completed) => "[h: show hidden]",
+            _ => "[h: show dismissed/dup]",
+        }
     };
     push_pill(
         hidden_label.to_string(),
@@ -481,7 +475,7 @@ const fn finding_likelihood_label(likelihood: ReviewFindingLikelihood) -> &'stat
     }
 }
 
-fn build_finding_detail_lines(finding: &ReviewFinding, width: u16) -> CachedFindingDetail {
+fn build_finding_detail_lines(finding: &ReviewFinding, width: u16) -> CachedLines {
     let (sev_label, sev_color) = severity_badge(finding.severity);
     let (tri_label, tri_color) = readable_triage_label(finding.triage_status);
     let clean_path = sanitize_terminal_text(&finding.file_path);
@@ -653,82 +647,112 @@ fn build_finding_detail_lines(finding: &ReviewFinding, width: u16) -> CachedFind
     }
 
     let total_lines = wrapped_line_count(&lines, width);
-    CachedFindingDetail { lines, total_lines }
+    CachedLines { lines, total_lines }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "finding detail renderer takes frame, bounds, audit ID, finding, scroll state, focus, layout, and cache"
-)]
-fn render_finding_detail(
-    frame: &mut Frame<'_>,
+struct FindingDetailView<'a> {
     area: Rect,
-    audit_id: &str,
-    finding: Option<&ReviewFinding>,
+    audit_id: &'a str,
+    finding: Option<&'a ReviewFinding>,
     scroll: usize,
     focused: bool,
+}
+
+fn finding_content_hash(finding: &ReviewFinding) -> u64 {
+    let mut hasher = ContentHash::new();
+    hasher.write_str(&finding.title);
+    hasher.write_str(severity_badge(finding.severity).0);
+    hasher.write_str(readable_triage_label(finding.triage_status).0);
+    hasher.write_str(
+        readable_decision_label(finding.human_decision)
+            .map(|(label, _)| label)
+            .unwrap_or(""),
+    );
+    hasher.write_str(finding_category_label(finding.category));
+    hasher.write_str(finding_likelihood_label(finding.likelihood));
+    hasher.write_str(&finding.file_path);
+    hasher.write_u64(finding.start_line as u64);
+    hasher.write_u64(finding.end_line as u64);
+    hasher.write_bool(finding.anchor_verified == Some(false));
+    hasher.write_u64(finding.duplicate_of_id.unwrap_or(-1) as u64);
+    hasher.write_u64(finding.fixed_in_revision as u64);
+    hasher.write_u64(finding.found_by_nodes.len() as u64);
+    for node in &finding.found_by_nodes {
+        hasher.write_str(node);
+    }
+    hasher.write_str(finding_effective_node_key(finding));
+    hasher.write_str(&finding.body_md);
+    hasher.write_str(&finding.code_snippet);
+    hasher.write_str(&finding.trigger_md);
+    hasher.write_str(&finding.suggested_fix_md);
+    hasher.write_str(&finding.main_agent_note);
+    hasher.write_u64(finding.references.len() as u64);
+    for r in &finding.references {
+        hasher.write_str(&r.file_path);
+        hasher.write_u64(r.start_line as u64);
+        hasher.write_u64(r.end_line as u64);
+        hasher.write_str(&r.symbol);
+    }
+    hasher.finish()
+}
+
+fn render_finding_detail(
+    frame: &mut Frame<'_>,
+    view: FindingDetailView<'_>,
     layout: &mut FindingsLayout,
     cache: &mut RenderCache,
 ) {
     let base_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(if focused {
+        .border_style(if view.focused {
             focused_border_style()
         } else {
             border_style()
         })
         .padding(Padding::horizontal(1));
-    let inner = base_block.inner(area);
-    let Some(finding) = finding else {
+    let inner = base_block.inner(view.area);
+    let Some(finding) = view.finding else {
         layout.detail = Some(ScrollRegion {
-            area,
+            area: view.area,
             max_scroll: 0,
         });
         frame.render_widget(
             Paragraph::new("Select a finding to inspect details.")
                 .style(muted_style())
                 .block(base_block.title(" Finding Detail ")),
-            area,
+            view.area,
         );
         return;
     };
 
-    let key = FindingRenderKey {
-        audit_id: audit_id.to_string(),
+    let key = FindingRenderKeyRef {
+        audit_id: view.audit_id,
         finding_id: finding.id,
         updated_at: finding.updated_at,
         width: inner.width,
+        content_hash: finding_content_hash(finding),
     };
     let cached =
         cache.get_or_build_finding_detail(key, || build_finding_detail_lines(finding, inner.width));
     let max_scroll = cached.total_lines.saturating_sub(inner.height as usize);
-    let clamped_scroll = scroll.min(max_scroll);
-    layout.detail = Some(ScrollRegion { area, max_scroll });
+    let clamped_scroll = view.scroll.min(max_scroll);
+    layout.detail = Some(ScrollRegion {
+        area: view.area,
+        max_scroll,
+    });
     let scroll_y = clamped_scroll.min(u16::MAX as usize) as u16;
     let title = format!(
         " Finding Detail{} ",
         scroll_title_suffix(clamped_scroll, max_scroll)
     );
-    let borrowed_lines: Vec<Line<'_>> = cached
-        .lines
-        .iter()
-        .map(|line| {
-            Line::from(
-                line.spans
-                    .iter()
-                    .map(|span| Span::styled(span.content.as_ref(), span.style))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect();
     frame.render_widget(
-        Paragraph::new(borrowed_lines)
+        Paragraph::new(borrow_cached_lines(&cached.lines))
             .wrap(Wrap { trim: false })
             .scroll((scroll_y, 0))
             .block(base_block.title(title)),
-        area,
+        view.area,
     );
-    render_vertical_scrollbar(frame, area, clamped_scroll, max_scroll);
+    render_vertical_scrollbar(frame, view.area, clamped_scroll, max_scroll);
 }
 
 fn render_queue_bar(

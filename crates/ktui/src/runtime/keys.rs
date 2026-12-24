@@ -2,8 +2,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ktui::api::ReviewStatus;
 use ktui::state::{
     AppState, DetailState, DetailTab, FindingsPane, FocusPane, InboxStatusFilter, ModalState,
-    Route, ToastLevel, build_review_graph_layout, can_approve_summary, can_send_confirmed_findings,
-    is_audit_findings_cleared, is_blocking_audit_status,
+    Route, SendConfirmedBlock, ToastLevel, build_review_graph_layout, can_approve_summary,
+    is_blocking_audit_status, send_confirmed_block_reason,
 };
 use ktui::ui::findings::{confirmed_send_counts, visible_findings};
 use ktui::ui::graph::flattened_nodes;
@@ -453,40 +453,17 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
                 state.set_toast(ToastLevel::Info, "No audit available.");
                 return;
             };
-            if is_audit_findings_cleared(audit.audit.status) {
-                state.set_toast(ToastLevel::Info, "Fix plan already sent.");
-                return;
-            }
-            if is_blocking_audit_status(audit.audit.status)
-                && (audit.audit.status != ktui::api::ReviewAuditStatus::AwaitingTriage
-                    || detail.agent_online)
-            {
-                state.set_toast(ToastLevel::Warning, "Wait for audit triage before sending.");
-                return;
-            }
-            if matches!(
-                detail.review.status,
-                ReviewStatus::Approved | ReviewStatus::Archived
-            ) {
-                state.set_toast(
-                    ToastLevel::Warning,
-                    "Cannot send findings for a closed review.",
-                );
-                return;
-            }
             let counts = confirmed_send_counts(detail_state);
-            if !can_send_confirmed_findings(
+            if let Some(block) = send_confirmed_block_reason(
                 detail.review.status,
                 audit.audit.status,
                 counts.confirmed,
                 detail.agent_online,
             ) {
-                let message = if counts.confirmed == 0 {
-                    "No confirmed findings to send."
-                } else {
-                    "Audit is not ready to send findings."
-                };
-                state.set_toast(ToastLevel::Info, message);
+                match block {
+                    SendConfirmedBlock::Info(msg) => state.set_toast(ToastLevel::Info, msg),
+                    SendConfirmedBlock::Warning(msg) => state.set_toast(ToastLevel::Warning, msg),
+                }
                 return;
             }
             state.modal = Some(ModalState::ConfirmSendConfirmed {

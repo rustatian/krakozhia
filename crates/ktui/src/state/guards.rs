@@ -45,6 +45,51 @@ pub fn is_finding_visible_by_default(
     !is_audit_findings_cleared(audit_status) && is_actionable_finding(finding)
 }
 
+/// Blocking reason and severity returned when `S:Send Confirmed` cannot run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendConfirmedBlock {
+    Info(&'static str),
+    Warning(&'static str),
+}
+
+/// Returns the blocking reason when `S:Send Confirmed` cannot send findings for the audit.
+pub fn send_confirmed_block_reason(
+    review_status: ReviewStatus,
+    audit_status: ReviewAuditStatus,
+    confirmed_count: usize,
+    agent_online: bool,
+) -> Option<SendConfirmedBlock> {
+    if is_audit_findings_cleared(audit_status) {
+        return Some(SendConfirmedBlock::Info("Fix plan already sent."));
+    }
+    if is_blocking_audit_status(audit_status)
+        && (audit_status != ReviewAuditStatus::AwaitingTriage || agent_online)
+    {
+        return Some(SendConfirmedBlock::Warning(
+            "Wait for audit triage before sending.",
+        ));
+    }
+    if matches!(
+        review_status,
+        ReviewStatus::Approved | ReviewStatus::Archived
+    ) {
+        return Some(SendConfirmedBlock::Warning(
+            "Cannot send findings for a closed review.",
+        ));
+    }
+    let ready = audit_status == ReviewAuditStatus::AwaitingHuman
+        || (audit_status == ReviewAuditStatus::AwaitingTriage && !agent_online);
+    if !ready {
+        return Some(SendConfirmedBlock::Info(
+            "Audit is not ready to send findings.",
+        ));
+    }
+    if confirmed_count == 0 {
+        return Some(SendConfirmedBlock::Info("No confirmed findings to send."));
+    }
+    None
+}
+
 /// Returns true when `S:Send Confirmed` can send confirmed findings for the audit.
 pub fn can_send_confirmed_findings(
     review_status: ReviewStatus,
@@ -52,16 +97,8 @@ pub fn can_send_confirmed_findings(
     confirmed_count: usize,
     agent_online: bool,
 ) -> bool {
-    if confirmed_count == 0
-        || matches!(
-            review_status,
-            ReviewStatus::Approved | ReviewStatus::Archived
-        )
-    {
-        return false;
-    }
-    audit_status == ReviewAuditStatus::AwaitingHuman
-        || (audit_status == ReviewAuditStatus::AwaitingTriage && !agent_online)
+    send_confirmed_block_reason(review_status, audit_status, confirmed_count, agent_online)
+        .is_none()
 }
 
 /// Returns the blocking reason when review approval must stay disabled.
@@ -70,7 +107,7 @@ pub fn approve_disabled_reason(detail: &ReviewDetail) -> Option<&'static str> {
         return Some("Cannot approve a draft revision before it is ready.");
     }
     if detail.review.status == ReviewStatus::Archived {
-        return Some("Reopen this archived review before approving.");
+        return Some("Cannot approve an archived review.");
     }
     if detail
         .latest_audit
@@ -426,7 +463,7 @@ mod tests {
                 2,
                 RevisionStatus::Ready,
                 Some(ReviewAuditStatus::Reviewing),
-                Some("Reopen this archived review before approving."),
+                Some("Cannot approve an archived review."),
             ),
             (
                 "blocking audit disables approve",

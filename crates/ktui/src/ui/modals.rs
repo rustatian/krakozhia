@@ -13,8 +13,16 @@ use super::theme::{
     focused_border_style, muted_style, sanitize_terminal_text, truncate_chars, wrapped_line_count,
 };
 
+use super::{CachedLines, ContentHash, DesignDocRenderKeyRef, RenderCache, borrow_cached_lines};
+
 /// Renders the active modal dialog over the current screen.
-pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, layout: &mut ModalLayout) {
+pub fn render_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &AppState,
+    layout: &mut ModalLayout,
+    cache: &mut RenderCache,
+) {
     let Some(modal) = state.modal.as_ref() else {
         return;
     };
@@ -28,7 +36,9 @@ pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, layout:
             render_confirm_delete(frame, area, review_id, title, layout);
         }
         ModalState::Search { query } => render_search(frame, area, query, layout),
-        ModalState::DesignDoc { scroll } => render_design_doc(frame, area, state, *scroll, layout),
+        ModalState::DesignDoc { scroll } => {
+            render_design_doc(frame, area, state, *scroll, layout, cache);
+        }
         ModalState::ConfirmSendConfirmed {
             confirmed_count,
             pending_count,
@@ -159,29 +169,40 @@ fn render_design_doc(
     state: &AppState,
     scroll: usize,
     layout: &mut ModalLayout,
+    cache: &mut RenderCache,
 ) {
     let inner = modal_frame(frame, area, 84, 80, "Design Doc", layout);
-    let content = state
+    let (review_id, content) = state
         .detail
         .as_ref()
         .and_then(|d| d.detail.as_ref())
-        .map(|d| d.review.design_doc_md.as_str())
-        .unwrap_or("");
+        .map(|d| (d.review.id.as_str(), d.review.design_doc_md.as_str()))
+        .unwrap_or(("", ""));
     let body = if content.trim().is_empty() {
         "No design doc attached to this review."
     } else {
         content
     };
-    let lines = render_markdown(body, inner.width);
-    let total_lines = wrapped_line_count(&lines, inner.width);
-    let max_scroll = total_lines.saturating_sub(inner.height as usize);
+    let mut hasher = ContentHash::new();
+    hasher.write_str(body);
+    let key = DesignDocRenderKeyRef {
+        review_id,
+        width: inner.width,
+        content_hash: hasher.finish(),
+    };
+    let cached = cache.get_or_build_design_doc(key, || {
+        let lines = render_markdown(body, inner.width);
+        let total_lines = wrapped_line_count(&lines, inner.width);
+        CachedLines { lines, total_lines }
+    });
+    let max_scroll = cached.total_lines.saturating_sub(inner.height as usize);
     layout.design_doc = Some(ScrollRegion {
         area: inner,
         max_scroll,
     });
     let scroll_y = scroll.min(max_scroll).min(u16::MAX as usize) as u16;
     frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(borrow_cached_lines(&cached.lines))
             .wrap(Wrap { trim: false })
             .scroll((scroll_y, 0)),
         inner,

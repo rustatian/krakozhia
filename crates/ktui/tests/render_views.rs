@@ -795,6 +795,15 @@ fn findings_clear_on_send_and_reveal_with_matching_pills_on_hidden_toggle() {
             hidden_text.contains("(sent)"),
             "missing sent indicator for {audit_status:?}:\n{hidden_text}"
         );
+        let expected_pill = match audit_status {
+            ReviewAuditStatus::FixesApproved => "[h: show sent]",
+            ReviewAuditStatus::Completed => "[h: show hidden]",
+            _ => "[h: show dismissed/dup]",
+        };
+        assert!(
+            hidden_text.contains(expected_pill),
+            "missing hidden toggle pill '{expected_pill}' for {audit_status:?}:\n{hidden_text}"
+        );
 
         if let Some(detail) = state.detail.as_mut() {
             detail.show_hidden_findings = true;

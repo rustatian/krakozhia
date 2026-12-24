@@ -127,8 +127,7 @@ pub fn is_positive_timestamp(ts: DateTime<Utc>) -> bool {
     ts.timestamp() > 0 || (ts.timestamp() == 0 && ts.timestamp_subsec_nanos() > 0)
 }
 
-/// Returns the sort tier for a review status so active rows stay above approved and archived rows.
-pub const fn review_status_sort_rank(status: ReviewStatus) -> u8 {
+const fn review_status_sort_rank(status: ReviewStatus) -> u8 {
     match status {
         ReviewStatus::Open | ReviewStatus::ChangesRequested | ReviewStatus::Draft => 0,
         ReviewStatus::Approved => 1,

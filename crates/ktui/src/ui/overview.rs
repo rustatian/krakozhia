@@ -14,12 +14,15 @@ use super::theme::{
     truncate_chars, wrapped_line_count,
 };
 
+use super::{CachedLines, ContentHash, OverviewRenderKeyRef, RenderCache, borrow_cached_lines};
+
 /// Renders the full-width `3:Overview` view with scrollable summaries, tests, and design doc hint.
 pub fn render_overview(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
     layout: &mut Option<ScrollRegion>,
+    cache: &mut RenderCache,
 ) {
     if area.width < 12 || area.height < 6 {
         return;
@@ -43,7 +46,7 @@ pub fn render_overview(
         .constraints([Constraint::Min(4), Constraint::Length(1)])
         .split(area);
 
-    render_notes(frame, outer[0], state, layout);
+    render_notes(frame, outer[0], state, layout, cache);
 
     frame.render_widget(
         Paragraph::new(truncate_chars(
@@ -55,11 +58,34 @@ pub fn render_overview(
     );
 }
 
+fn overview_content_hash(
+    step_summary_md: &str,
+    summary_md: &str,
+    design_doc_empty: bool,
+    compact_tests: Option<&[crate::api::ReviewTestEntry]>,
+) -> u64 {
+    let mut hasher = ContentHash::new();
+    hasher.write_str(step_summary_md);
+    hasher.write_str(summary_md);
+    hasher.write_bool(design_doc_empty);
+    if let Some(tests) = compact_tests {
+        hasher.write_u64(tests.len() as u64);
+        for entry in tests {
+            hasher.write_bool(entry.passed);
+            hasher.write_str(&entry.command);
+            hasher.write_str(&entry.scope);
+            hasher.write_str(&entry.summary);
+        }
+    }
+    hasher.finish()
+}
+
 fn render_notes(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &AppState,
     layout: &mut Option<ScrollRegion>,
+    cache: &mut RenderCache,
 ) {
     let Some(detail_state) = state.detail.as_ref() else {
         return;
@@ -68,54 +94,70 @@ fn render_notes(
         return;
     };
     let rev = &detail.revision;
+    let design_doc_empty = detail.review.design_doc_md.trim().is_empty();
     if area.height < 14 {
         let base_block = Block::default()
             .borders(Borders::ALL)
             .border_style(border_style())
             .padding(Padding::horizontal(1));
         let inner = base_block.inner(area);
-        let mut lines = Vec::new();
-        if !rev.step_summary_md.trim().is_empty() {
+        let key = OverviewRenderKeyRef {
+            review_id: &detail.review.id,
+            revision: rev.revision,
+            width: inner.width,
+            compact: true,
+            content_hash: overview_content_hash(
+                &rev.step_summary_md,
+                &rev.summary_md,
+                design_doc_empty,
+                Some(&rev.tests),
+            ),
+        };
+        let cached = cache.get_or_build_overview(key, || {
+            let mut lines = Vec::new();
+            if !rev.step_summary_md.trim().is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "Step Summary",
+                    Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
+                )));
+                lines.extend(render_markdown(&rev.step_summary_md, inner.width));
+                lines.push(Line::default());
+            }
             lines.push(Line::from(Span::styled(
-                "Step Summary",
+                "Revision Summary",
                 Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
             )));
-            lines.extend(render_markdown(&rev.step_summary_md, inner.width));
-            lines.push(Line::default());
-        }
-        lines.push(Line::from(Span::styled(
-            "Revision Summary",
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-        )));
-        if rev.summary_md.trim().is_empty() {
-            lines.push(Line::from(Span::styled(
-                "No summary provided.",
-                muted_style(),
-            )));
-        } else {
-            lines.extend(render_markdown(&rev.summary_md, inner.width));
-        }
-        for entry in &rev.tests {
-            let (res_label, res_color) = if entry.passed {
-                ("PASS", FG_SUCCESS)
-            } else {
-                ("FAIL", FG_ERROR)
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!("[{res_label}] "), Style::new().fg(res_color)),
-                Span::raw(truncate_chars(&entry.command, 24)),
-                Span::styled(
-                    format!(
-                        " ({}) {}",
-                        sanitize_terminal_text(&entry.scope),
-                        single_line_excerpt(&entry.summary, 28)
-                    ),
+            if rev.summary_md.trim().is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No summary provided.",
                     muted_style(),
-                ),
-            ]));
-        }
-        let total_lines = wrapped_line_count(&lines, inner.width);
-        let max_scroll = total_lines.saturating_sub(inner.height as usize);
+                )));
+            } else {
+                lines.extend(render_markdown(&rev.summary_md, inner.width));
+            }
+            for entry in &rev.tests {
+                let (res_label, res_color) = if entry.passed {
+                    ("PASS", FG_SUCCESS)
+                } else {
+                    ("FAIL", FG_ERROR)
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("[{res_label}] "), Style::new().fg(res_color)),
+                    Span::raw(truncate_chars(&entry.command, 24)),
+                    Span::styled(
+                        format!(
+                            " ({}) {}",
+                            sanitize_terminal_text(&entry.scope),
+                            single_line_excerpt(&entry.summary, 28)
+                        ),
+                        muted_style(),
+                    ),
+                ]));
+            }
+            let total_lines = wrapped_line_count(&lines, inner.width);
+            CachedLines { lines, total_lines }
+        });
+        let max_scroll = cached.total_lines.saturating_sub(inner.height as usize);
         let scroll = detail_state.overview_scroll.min(max_scroll);
         *layout = Some(ScrollRegion { area, max_scroll });
         let title = format!(
@@ -124,7 +166,7 @@ fn render_notes(
         );
         let block = base_block.title(title);
         frame.render_widget(
-            Paragraph::new(lines)
+            Paragraph::new(borrow_cached_lines(&cached.lines))
                 .wrap(Wrap { trim: false })
                 .scroll((scroll.min(u16::MAX as usize) as u16, 0))
                 .block(block),
@@ -149,40 +191,60 @@ fn render_notes(
         .padding(Padding::new(2, 2, 1, 1));
     let overview_inner = base_block.inner(chunks[0]);
 
-    let mut summary_lines = Vec::new();
-    if !rev.step_summary_md.trim().is_empty() {
+    let key = OverviewRenderKeyRef {
+        review_id: &detail.review.id,
+        revision: rev.revision,
+        width: overview_inner.width,
+        compact: false,
+        content_hash: overview_content_hash(
+            &rev.step_summary_md,
+            &rev.summary_md,
+            design_doc_empty,
+            None,
+        ),
+    };
+    let cached = cache.get_or_build_overview(key, || {
+        let mut summary_lines = Vec::new();
+        if !rev.step_summary_md.trim().is_empty() {
+            summary_lines.push(Line::from(Span::styled(
+                "Step Summary",
+                Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
+            )));
+            summary_lines.extend(render_markdown(&rev.step_summary_md, overview_inner.width));
+            summary_lines.push(Line::default());
+        }
         summary_lines.push(Line::from(Span::styled(
-            "Step Summary",
+            "Revision Summary",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )));
-        summary_lines.extend(render_markdown(&rev.step_summary_md, overview_inner.width));
+        if rev.summary_md.trim().is_empty() {
+            summary_lines.push(Line::from(Span::styled(
+                "No summary provided.",
+                muted_style(),
+            )));
+        } else {
+            summary_lines.extend(render_markdown(&rev.summary_md, overview_inner.width));
+        }
+        let doc_hint = if design_doc_empty {
+            "Design Doc: none (press d to view)"
+        } else {
+            "Design Doc: available (press d to open)"
+        };
         summary_lines.push(Line::default());
-    }
-    summary_lines.push(Line::from(Span::styled(
-        "Revision Summary",
-        Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-    )));
-    if rev.summary_md.trim().is_empty() {
         summary_lines.push(Line::from(Span::styled(
-            "No summary provided.",
-            muted_style(),
+            doc_hint,
+            Style::new().fg(FG_PURPLE),
         )));
-    } else {
-        summary_lines.extend(render_markdown(&rev.summary_md, overview_inner.width));
-    }
-    let doc_hint = if detail.review.design_doc_md.trim().is_empty() {
-        "Design Doc: none (press d to view)"
-    } else {
-        "Design Doc: available (press d to open)"
-    };
-    summary_lines.push(Line::default());
-    summary_lines.push(Line::from(Span::styled(
-        doc_hint,
-        Style::new().fg(FG_PURPLE),
-    )));
 
-    let total_lines = wrapped_line_count(&summary_lines, overview_inner.width);
-    let max_scroll = total_lines.saturating_sub(overview_inner.height as usize);
+        let total_lines = wrapped_line_count(&summary_lines, overview_inner.width);
+        CachedLines {
+            lines: summary_lines,
+            total_lines,
+        }
+    });
+    let max_scroll = cached
+        .total_lines
+        .saturating_sub(overview_inner.height as usize);
     let scroll = detail_state.overview_scroll.min(max_scroll);
     *layout = Some(ScrollRegion {
         area: chunks[0],
@@ -192,7 +254,7 @@ fn render_notes(
     let overview_block = base_block.title(title);
 
     frame.render_widget(
-        Paragraph::new(summary_lines)
+        Paragraph::new(borrow_cached_lines(&cached.lines))
             .wrap(Wrap { trim: false })
             .scroll((scroll.min(u16::MAX as usize) as u16, 0))
             .block(overview_block),
