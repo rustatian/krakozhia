@@ -103,6 +103,17 @@ pub fn filter_env(environ: &[(String, String)], opts: &FilterOptions<'_>) -> Vec
 /// Sends `SIGTERM` to the child process group identified by `pid`.
 #[cfg(unix)]
 pub fn terminate_process_group(pid: u32) -> io::Result<()> {
+    signal_process_group(pid, libc::SIGTERM)
+}
+
+/// Sends `SIGKILL` to the child process group identified by `pid`.
+#[cfg(unix)]
+pub fn kill_process_group(pid: u32) -> io::Result<()> {
+    signal_process_group(pid, libc::SIGKILL)
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, signal: libc::c_int) -> io::Result<()> {
     if pid == 0 || pid > i32::MAX as u32 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -112,7 +123,7 @@ pub fn terminate_process_group(pid: u32) -> io::Result<()> {
     let pgid = -(pid as libc::pid_t);
     // SAFETY: `pid` is verified to lie in `1..=i32::MAX`, so `pgid` is strictly negative and
     // cannot overflow or target process group `0` (self) or `-1` (all processes).
-    let rc = unsafe { libc::kill(pgid, libc::SIGTERM) };
+    let rc = unsafe { libc::kill(pgid, signal) };
     if rc == 0 {
         return Ok(());
     }
@@ -126,6 +137,12 @@ pub fn terminate_process_group(pid: u32) -> io::Result<()> {
 /// Returns `Unsupported` on non-Unix targets where POSIX process groups do not exist.
 #[cfg(not(unix))]
 pub fn terminate_process_group(_pid: u32) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Returns `Unsupported` on non-Unix targets where POSIX process groups do not exist.
+#[cfg(not(unix))]
+pub fn kill_process_group(_pid: u32) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 

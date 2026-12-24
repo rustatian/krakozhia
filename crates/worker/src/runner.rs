@@ -17,7 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::env::{FilterOptions, filter_env, terminate_process_group};
+use crate::env::{FilterOptions, filter_env, kill_process_group, terminate_process_group};
 use crate::snapshot::write_file_atomic;
 
 /// Maximum JSONL line length accepted from reviewer stdout (4 MiB).
@@ -26,6 +26,8 @@ pub const MAX_REVIEWER_JSONL_LINE_BYTES: usize = 4 << 20;
 pub const MAX_REVIEWER_STDERR_BYTES: usize = 64 << 10;
 /// Grace period after `SIGTERM` before forcing `SIGKILL` on a cancelled process group.
 const PROCESS_TERM_GRACE: Duration = Duration::from_secs(5);
+/// Maximum wait for stderr draining after subprocess exit or cancellation.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum number of non-JSON stdout lines kept as fallback text.
 const MAX_RAW_FALLBACK_LINES: usize = 32;
 /// Maximum active specialist lenses advertised to the planner.
@@ -454,6 +456,23 @@ fn build_agy_args(opts: &ReviewerRunOptions) -> Vec<String> {
 pub async fn run_reviewer_cli(
     opts: &ReviewerRunOptions,
     cancel: &CancellationToken,
+    on_progress: impl FnMut(&str, &str) + Send,
+) -> Result<ReviewerCliResult, RunnerError> {
+    run_reviewer_cli_with_timeouts(
+        opts,
+        cancel,
+        PROCESS_TERM_GRACE,
+        STDERR_DRAIN_TIMEOUT,
+        on_progress,
+    )
+    .await
+}
+
+async fn run_reviewer_cli_with_timeouts(
+    opts: &ReviewerRunOptions,
+    cancel: &CancellationToken,
+    term_grace: Duration,
+    stderr_timeout: Duration,
     mut on_progress: impl FnMut(&str, &str) + Send,
 ) -> Result<ReviewerCliResult, RunnerError> {
     let kind = normalize_agent_kind(&opts.reviewer, &opts.binary)?;
@@ -497,7 +516,7 @@ pub async fn run_reviewer_cli(
         return Err(RunnerError::Io(io::Error::other("missing stderr pipe")));
     };
 
-    let stderr_task = tokio::spawn(read_stderr_capped(stderr));
+    let mut stderr_task = tokio::spawn(read_stderr_capped(stderr));
     let mut parser = JsonlStreamParser::default();
     let mut stdout_reader = BufReader::new(stdout);
     let mut line_buf = Vec::new();
@@ -514,10 +533,11 @@ pub async fn run_reviewer_cli(
             read_res = read_bounded_line(&mut stdout_reader, &mut line_buf, MAX_REVIEWER_JSONL_LINE_BYTES) => {
                 match read_res {
                     Ok(LineRead::Eof) => break,
-                    Ok(LineRead::Oversized) => {
-                        // Drain remaining stdout so the child never blocks on a full pipe.
-                        let mut sink = tokio::io::sink();
-                        let _ = tokio::io::copy(&mut stdout_reader, &mut sink).await;
+                    Ok(LineRead::Oversized) | Err(_) => {
+                        // Drain remaining stdout so the child never blocks on a full pipe, while honoring cancel.
+                        if drain_stdout_or_cancel(&mut stdout_reader, cancel).await {
+                            cancelled = true;
+                        }
                         break;
                     }
                     Ok(LineRead::Line) => {
@@ -525,48 +545,34 @@ pub async fn run_reviewer_cli(
                             parser.process_line(line, &mut on_progress);
                         }
                     }
-                    Err(_) => {
-                        let mut sink = tokio::io::sink();
-                        let _ = tokio::io::copy(&mut stdout_reader, &mut sink).await;
-                        break;
-                    }
                 }
             }
         }
     }
 
+    drop(stdout_reader);
+
     let status = if cancelled {
-        if let Some(child_pid) = pid {
-            let _ = terminate_process_group(child_pid);
-        }
-        match tokio::time::timeout(PROCESS_TERM_GRACE, child.wait()).await {
-            Ok(res) => res.ok(),
-            Err(_) => {
-                let _ = child.kill().await;
-                child.wait().await.ok()
-            }
-        }
+        terminate_and_wait(&mut child, pid, term_grace).await
     } else {
         tokio::select! {
             biased;
             () = cancel.cancelled() => {
                 cancelled = true;
-                if let Some(child_pid) = pid {
-                    let _ = terminate_process_group(child_pid);
-                }
-                match tokio::time::timeout(PROCESS_TERM_GRACE, child.wait()).await {
-                    Ok(res) => res.ok(),
-                    Err(_) => {
-                        let _ = child.kill().await;
-                        child.wait().await.ok()
-                    }
-                }
+                terminate_and_wait(&mut child, pid, term_grace).await
             }
             res = child.wait() => Some(res?),
         }
     };
 
-    let stderr_text = stderr_task.await.unwrap_or_default();
+    let stderr_text = match tokio::time::timeout(stderr_timeout, &mut stderr_task).await {
+        Ok(Ok(text)) => text,
+        Ok(Err(_)) => String::new(),
+        Err(_) => {
+            stderr_task.abort();
+            String::new()
+        }
+    };
     if cancelled {
         return Err(RunnerError::Cancelled);
     }
@@ -612,6 +618,42 @@ enum LineRead {
     Eof,
     Line,
     Oversized,
+}
+
+async fn drain_stdout_or_cancel(
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
+    cancel: &CancellationToken,
+) -> bool {
+    let mut sink = tokio::io::sink();
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => true,
+        _ = tokio::io::copy(reader, &mut sink) => false,
+    }
+}
+
+async fn terminate_and_wait(
+    child: &mut tokio::process::Child,
+    pid: Option<u32>,
+    grace: Duration,
+) -> Option<std::process::ExitStatus> {
+    if let Some(child_pid) = pid {
+        let _ = terminate_process_group(child_pid);
+    }
+    match tokio::time::timeout(grace, child.wait()).await {
+        Ok(res) => res.ok(),
+        Err(_) => {
+            if let Some(child_pid) = pid {
+                let _ = kill_process_group(child_pid);
+            } else {
+                let _ = child.kill().await;
+            }
+            tokio::time::timeout(grace, child.wait())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        }
+    }
 }
 
 async fn read_bounded_line<R: AsyncRead + Unpin>(
@@ -1714,5 +1756,54 @@ mod tests {
         let rate_high =
             classify_cli_failure_hints("exit 1", "rate limit exceeded, try again in 999s", "");
         assert_eq!(rate_high.rate_limit_delay, Some(Duration::from_secs(300)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn runner_cancel_handles_oversized_stdout_and_kills_grandchild_ignoring_sigterm() {
+        let tmp = TempDir::new().expect("tempdir");
+        let script = tmp.path().join("fake-agy.sh");
+        // Emit >4 MiB on one line and keep stdout/stderr open in a grandchild that ignores SIGTERM.
+        let body = concat!(
+            "#!/bin/sh\n",
+            "trap '' TERM\n",
+            "(trap '' TERM; sleep 30) &\n",
+            "dd if=/dev/zero bs=65536 count=70 2>/dev/null | tr '\\0' 'a'\n",
+            "sleep 30\n",
+        );
+        fs::write(&script, body).expect("write fake script");
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod script");
+
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            trigger.cancel();
+        });
+
+        let started = std::time::Instant::now();
+        let res = run_reviewer_cli_with_timeouts(
+            &ReviewerRunOptions {
+                reviewer: "agy".to_string(),
+                binary: script,
+                prompt: "review".to_string(),
+                work_dir: tmp.path().to_path_buf(),
+                ref_dir: tmp.path().to_path_buf(),
+                ..Default::default()
+            },
+            &cancel,
+            Duration::from_millis(200),
+            Duration::from_millis(300),
+            |_, _| {},
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(matches!(res, Err(RunnerError::Cancelled)), "got {res:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "cancellation hung for {elapsed:?}"
+        );
     }
 }

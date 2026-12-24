@@ -377,6 +377,7 @@ struct HeartbeatState {
     last_push_at: Option<Instant>,
     last_sent_sid: String,
     push_task: Option<JoinHandle<()>>,
+    bg_task: Option<JoinHandle<()>>,
 }
 
 struct ActivityHeartbeater {
@@ -386,7 +387,52 @@ struct ActivityHeartbeater {
     node_key: String,
     state: Arc<Mutex<HeartbeatState>>,
     stop: CancellationToken,
-    task: JoinHandle<()>,
+}
+
+fn spawn_status_push(
+    stop: &CancellationToken,
+    state: &Arc<Mutex<HeartbeatState>>,
+    client: ServerClient,
+    audit_id: String,
+    node_key: String,
+    snap: ReviewerHeartbeat,
+) {
+    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if stop.is_cancelled() {
+        return;
+    }
+    let stop_token = stop.clone();
+    let handle = tokio::spawn(async move {
+        let req = UpdateAuditRunStatusRequest {
+            status: Some(ReviewAuditRunStatus::Running),
+            stage_message: snap.stage,
+            session_id: snap.session_id,
+            ..Default::default()
+        };
+        tokio::select! {
+            biased;
+            () = stop_token.cancelled() => {}
+            _ = client.update_audit_run(&audit_id, &node_key, &req, STATUS_PUSH_TIMEOUT) => {}
+        }
+    });
+    if let Some(prev) = guard.push_task.replace(handle) {
+        prev.abort();
+    }
+}
+
+async fn close_heartbeat_state(stop: &CancellationToken, state: &Arc<Mutex<HeartbeatState>>) {
+    stop.cancel();
+    let (pending_push, pending_bg) = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        (guard.push_task.take(), guard.bg_task.take())
+    };
+    if let Some(handle) = pending_push {
+        handle.abort();
+        let _ = handle.await;
+    }
+    if let Some(handle) = pending_bg {
+        let _ = handle.await;
+    }
 }
 
 impl ActivityHeartbeater {
@@ -410,6 +456,7 @@ impl ActivityHeartbeater {
             last_push_at: None,
             last_sent_sid: session_id,
             push_task: None,
+            bg_task: None,
         }));
         let stop = CancellationToken::new();
         let bg_stop = stop.clone();
@@ -436,6 +483,7 @@ impl ActivityHeartbeater {
                 }
             }
         });
+        state.lock().unwrap_or_else(PoisonError::into_inner).bg_task = Some(task);
 
         let hb = Self {
             ctx,
@@ -444,15 +492,20 @@ impl ActivityHeartbeater {
             node_key,
             state,
             stop,
-            task,
         };
         hb.push_status(stage).await;
         hb
     }
 
     fn note_progress(&self, session_id: &str, stage: &str) {
+        if self.stop.is_cancelled() {
+            return;
+        }
         let (snap, session_changed, should_push) = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.stop.is_cancelled() {
+                return;
+            }
             let session_changed = !session_id.is_empty() && session_id != guard.session_id;
             if !session_id.is_empty() {
                 guard.session_id = session_id.to_string();
@@ -489,27 +542,14 @@ impl ActivityHeartbeater {
             });
         }
         if should_push {
-            let client = self.client.clone();
-            let audit_id = self.audit_id.clone();
-            let node_key = self.node_key.clone();
-            let stop = self.stop.clone();
-            let handle = tokio::spawn(async move {
-                let req = UpdateAuditRunStatusRequest {
-                    status: Some(ReviewAuditRunStatus::Running),
-                    stage_message: snap.stage,
-                    session_id: snap.session_id,
-                    ..Default::default()
-                };
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => {}
-                    _ = client.update_audit_run(&audit_id, &node_key, &req, STATUS_PUSH_TIMEOUT) => {}
-                }
-            });
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(prev) = guard.push_task.replace(handle) {
-                prev.abort();
-            }
+            spawn_status_push(
+                &self.stop,
+                &self.state,
+                self.client.clone(),
+                self.audit_id.clone(),
+                self.node_key.clone(),
+                snap,
+            );
         }
     }
 
@@ -580,19 +620,8 @@ impl ActivityHeartbeater {
             .await;
     }
 
-    async fn close(self) {
-        self.stop.cancel();
-        let pending = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push_task
-            .take();
-        if let Some(handle) = pending {
-            handle.abort();
-            let _ = handle.await;
-        }
-        let _ = self.task.await;
+    async fn close(&self) {
+        close_heartbeat_state(&self.stop, &self.state).await;
     }
 }
 
@@ -716,7 +745,8 @@ async fn run_reviewer_impl(
     {
         Ok(res) => res,
         Err(err) => {
-            let act_err = handle_reviewer_error(
+            hb.close().await;
+            return Err(handle_reviewer_error(
                 state,
                 &ctx,
                 &input.audit_id,
@@ -725,9 +755,7 @@ async fn run_reviewer_impl(
                 err,
                 CliFailureHints::default(),
             )
-            .await;
-            hb.close().await;
-            return Err(act_err);
+            .await);
         }
     };
 
@@ -737,7 +765,8 @@ async fn run_reviewer_impl(
             home,
         },
         Err(err) => {
-            let act_err = handle_reviewer_error(
+            hb.close().await;
+            return Err(handle_reviewer_error(
                 state,
                 &ctx,
                 &input.audit_id,
@@ -746,9 +775,7 @@ async fn run_reviewer_impl(
                 WorkerError::Isolate(err),
                 CliFailureHints::default(),
             )
-            .await;
-            hb.close().await;
-            return Err(act_err);
+            .await);
         }
     };
 
@@ -759,7 +786,8 @@ async fn run_reviewer_impl(
         0o600,
         true,
     ) {
-        let act_err = handle_reviewer_error(
+        hb.close().await;
+        return Err(handle_reviewer_error(
             state,
             &ctx,
             &input.audit_id,
@@ -768,9 +796,7 @@ async fn run_reviewer_impl(
             WorkerError::Io(err),
             CliFailureHints::default(),
         )
-        .await;
-        hb.close().await;
-        return Err(act_err);
+        .await);
     }
     let out_file = ws.job_dir.join("audit_output.json");
 
@@ -783,7 +809,8 @@ async fn run_reviewer_impl(
         ) {
             Ok(profile) => codex_profile = profile,
             Err(err) => {
-                let act_err = handle_reviewer_error(
+                hb.close().await;
+                return Err(handle_reviewer_error(
                     state,
                     &ctx,
                     &input.audit_id,
@@ -792,9 +819,7 @@ async fn run_reviewer_impl(
                     WorkerError::Other(err.to_string()),
                     CliFailureHints::default(),
                 )
-                .await;
-                hb.close().await;
-                return Err(act_err);
+                .await);
             }
         }
     }
@@ -831,7 +856,8 @@ async fn run_reviewer_impl(
         )
         .await
     {
-        let act_err = handle_reviewer_error(
+        hb.close().await;
+        return Err(handle_reviewer_error(
             state,
             &ctx,
             &input.audit_id,
@@ -840,9 +866,7 @@ async fn run_reviewer_impl(
             WorkerError::Api(err),
             CliFailureHints::default(),
         )
-        .await;
-        hb.close().await;
-        return Err(act_err);
+        .await);
     }
 
     let (run_cancel, bridge) = spawn_cancel_bridge(&ctx, &state.shutdown);
@@ -906,7 +930,8 @@ async fn run_reviewer_impl(
                 Ok(fresh_profile) => opts.codex_profile = fresh_profile,
                 Err(err) => {
                     bridge.abort();
-                    let act_err = handle_reviewer_error(
+                    hb.close().await;
+                    return Err(handle_reviewer_error(
                         state,
                         &ctx,
                         &input.audit_id,
@@ -915,9 +940,7 @@ async fn run_reviewer_impl(
                         WorkerError::Other(err.to_string()),
                         CliFailureHints::default(),
                     )
-                    .await;
-                    hb.close().await;
-                    return Err(act_err);
+                    .await);
                 }
             }
         }
@@ -952,7 +975,8 @@ async fn run_reviewer_impl(
                 message
             };
             let redacted = redact_error(&detail_text, ERROR_EXCERPT_CHARS);
-            let act_err = handle_reviewer_error(
+            hb.close().await;
+            return Err(handle_reviewer_error(
                 state,
                 &ctx,
                 &input.audit_id,
@@ -961,13 +985,12 @@ async fn run_reviewer_impl(
                 WorkerError::Other(redacted),
                 hints,
             )
-            .await;
-            hb.close().await;
-            return Err(act_err);
+            .await);
         }
         Err(err) => {
             let redacted = redact_error(&err.to_string(), ERROR_EXCERPT_CHARS);
-            let act_err = handle_reviewer_error(
+            hb.close().await;
+            return Err(handle_reviewer_error(
                 state,
                 &ctx,
                 &input.audit_id,
@@ -976,9 +999,7 @@ async fn run_reviewer_impl(
                 WorkerError::Other(redacted),
                 CliFailureHints::default(),
             )
-            .await;
-            hb.close().await;
-            return Err(act_err);
+            .await);
         }
     };
 
@@ -989,7 +1010,8 @@ async fn run_reviewer_impl(
                 &format!("{err}: {}", cli_res.final_text),
                 ERROR_EXCERPT_CHARS,
             );
-            let act_err = handle_reviewer_error(
+            hb.close().await;
+            return Err(handle_reviewer_error(
                 state,
                 &ctx,
                 &input.audit_id,
@@ -998,9 +1020,7 @@ async fn run_reviewer_impl(
                 WorkerError::Other(redacted),
                 CliFailureHints::default(),
             )
-            .await;
-            hb.close().await;
-            return Err(act_err);
+            .await);
         }
     };
     if payload.summary_md.trim().is_empty() && payload.findings.is_none() {
@@ -1011,7 +1031,8 @@ async fn run_reviewer_impl(
             ),
             ERROR_EXCERPT_CHARS,
         );
-        let act_err = handle_reviewer_error(
+        hb.close().await;
+        return Err(handle_reviewer_error(
             state,
             &ctx,
             &input.audit_id,
@@ -1020,9 +1041,7 @@ async fn run_reviewer_impl(
             WorkerError::Other(redacted),
             CliFailureHints::default(),
         )
-        .await;
-        hb.close().await;
-        return Err(act_err);
+        .await);
     }
 
     hb.push_status("Uploading findings").await;
@@ -1044,7 +1063,8 @@ async fn run_reviewer_impl(
         )
         .await
     {
-        let act_err = handle_reviewer_error(
+        hb.close().await;
+        return Err(handle_reviewer_error(
             state,
             &ctx,
             &input.audit_id,
@@ -1053,9 +1073,7 @@ async fn run_reviewer_impl(
             WorkerError::Api(err),
             CliFailureHints::default(),
         )
-        .await;
-        hb.close().await;
-        return Err(act_err);
+        .await);
     }
 
     hb.close().await;
@@ -1929,4 +1947,92 @@ fn wrap_failure_error(message: &str, hints: CliFailureHints) -> ActivityError {
         );
     }
     ActivityError::from(anyhow::anyhow!("{message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn heartbeat_close_aborts_inflight_status_push_and_is_idempotent() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let accepted = Arc::new(Notify::new());
+        let accepted_bg = Arc::clone(&accepted);
+        let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_bg = Arc::clone(&accept_count);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((_stream, _)) = listener.accept().await else {
+                    break;
+                };
+                count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                accepted_bg.notify_one();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let client = ServerClient::new(format!("http://{addr}")).expect("server client");
+        let stop = CancellationToken::new();
+        let bg_stop = stop.clone();
+        let bg_task = tokio::spawn(async move {
+            bg_stop.cancelled().await;
+        });
+        let state = Arc::new(Mutex::new(HeartbeatState {
+            session_id: "sess_1".to_string(),
+            stage: "Running".to_string(),
+            last_push_at: None,
+            last_sent_sid: String::new(),
+            push_task: None,
+            bg_task: Some(bg_task),
+        }));
+
+        spawn_status_push(
+            &stop,
+            &state,
+            client.clone(),
+            "aud_1".to_string(),
+            "agy:general".to_string(),
+            ReviewerHeartbeat {
+                session_id: "sess_1".to_string(),
+                stage: "Running".to_string(),
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(2), accepted.notified())
+            .await
+            .expect("server accepted in-flight PATCH");
+
+        let started = Instant::now();
+        close_heartbeat_state(&stop, &state).await;
+        close_heartbeat_state(&stop, &state).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(stop.is_cancelled());
+        {
+            let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(guard.push_task.is_none());
+            assert!(guard.bg_task.is_none());
+        }
+
+        // Subsequent pushes after close must be ignored.
+        spawn_status_push(
+            &stop,
+            &state,
+            client,
+            "aud_1".to_string(),
+            "agy:general".to_string(),
+            ReviewerHeartbeat {
+                session_id: "sess_2".to_string(),
+                stage: "Late".to_string(),
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(accept_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+    }
 }
