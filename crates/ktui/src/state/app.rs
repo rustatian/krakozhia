@@ -1264,8 +1264,10 @@ mod tests {
     fn initial_state_refreshes_detail_on_reconnect_even_on_same_revision() {
         struct Case {
             name: &'static str,
+            load_detail: bool,
             disconnect_review_id: Option<&'static str>,
-            init_revision: i32,
+            first_init_review_id: &'static str,
+            first_init_revision: i32,
             expected_first: StreamEffect,
             expected_second: StreamEffect,
         }
@@ -1273,29 +1275,55 @@ mod tests {
         let cases = [
             Case {
                 name: "initial connect on same revision does not refresh",
+                load_detail: true,
                 disconnect_review_id: None,
-                init_revision: 2,
+                first_init_review_id: "rev_1",
+                first_init_revision: 2,
                 expected_first: StreamEffect::None,
                 expected_second: StreamEffect::None,
             },
             Case {
                 name: "reconnect on same revision refreshes once",
+                load_detail: true,
                 disconnect_review_id: Some("rev_1"),
-                init_revision: 2,
+                first_init_review_id: "rev_1",
+                first_init_revision: 2,
                 expected_first: StreamEffect::RefreshDetail,
                 expected_second: StreamEffect::None,
             },
             Case {
+                name: "reconnect with unloaded detail refreshes once",
+                load_detail: false,
+                disconnect_review_id: Some("rev_1"),
+                first_init_review_id: "rev_1",
+                first_init_revision: 2,
+                expected_first: StreamEffect::RefreshDetail,
+                expected_second: StreamEffect::None,
+            },
+            Case {
+                name: "mismatched initial state does not clear reconnect flag",
+                load_detail: true,
+                disconnect_review_id: Some("rev_1"),
+                first_init_review_id: "rev_other",
+                first_init_revision: 2,
+                expected_first: StreamEffect::None,
+                expected_second: StreamEffect::RefreshDetail,
+            },
+            Case {
                 name: "disconnect for another review does not mark active review disconnected",
+                load_detail: true,
                 disconnect_review_id: Some("rev_other"),
-                init_revision: 2,
+                first_init_review_id: "rev_1",
+                first_init_revision: 2,
                 expected_first: StreamEffect::None,
                 expected_second: StreamEffect::None,
             },
             Case {
                 name: "initial connect on newer revision still refreshes",
+                load_detail: true,
                 disconnect_review_id: None,
-                init_revision: 3,
+                first_init_review_id: "rev_1",
+                first_init_revision: 3,
                 expected_first: StreamEffect::RefreshDetail,
                 expected_second: StreamEffect::RefreshDetail,
             },
@@ -1306,22 +1334,33 @@ mod tests {
             app.route = Route::Detail {
                 review_id: "rev_1".to_string(),
             };
-            app.apply_review_detail(detail_with_audit(ReviewStatus::Open, None, Vec::new()));
+            if case.load_detail {
+                app.apply_review_detail(detail_with_audit(ReviewStatus::Open, None, Vec::new()));
+            } else {
+                app.detail = Some(DetailState::new("rev_1"));
+            }
             if let Some(id) = case.disconnect_review_id {
                 app.mark_review_stream_reconnecting(id);
             }
-            let init = ReviewInitialState {
+            let first_init = ReviewInitialState {
+                review_id: case.first_init_review_id.to_string(),
+                review_status: ReviewStatus::Open,
+                current_revision: case.first_init_revision,
+                agent_status: AgentStatus::Offline,
+                watchers: 0,
+            };
+            let second_init = ReviewInitialState {
                 review_id: "rev_1".to_string(),
                 review_status: ReviewStatus::Open,
-                current_revision: case.init_revision,
+                current_revision: case.first_init_revision,
                 agent_status: AgentStatus::Offline,
                 watchers: 0,
             };
 
-            let first = app.apply_review_stream_item(ReviewStreamItem::InitialState(init.clone()));
+            let first = app.apply_review_stream_item(ReviewStreamItem::InitialState(first_init));
             assert_eq!(first, case.expected_first, "first: {}", case.name);
 
-            let second = app.apply_review_stream_item(ReviewStreamItem::InitialState(init));
+            let second = app.apply_review_stream_item(ReviewStreamItem::InitialState(second_init));
             assert_eq!(second, case.expected_second, "second: {}", case.name);
         }
     }

@@ -66,7 +66,7 @@ pub struct DetailState {
     pub pending_revision_notice: Option<RevisionNotice>,
     pub agent_status: Option<AgentStatus>,
     pub watchers: i32,
-    pub stream_disconnected: bool,
+    pub(crate) stream_disconnected: bool,
     pub loading: bool,
     pub busy: bool,
     pub error: Option<String>,
