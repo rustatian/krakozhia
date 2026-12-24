@@ -71,16 +71,15 @@ impl RenderCache {
             {
                 self.finding_misses += 1;
             }
-            self.finding_detail = Some(CachedFindingEntry {
+            self.finding_detail = None;
+        }
+        &self
+            .finding_detail
+            .get_or_insert_with(|| CachedFindingEntry {
                 key,
                 value: build(),
-            });
-        }
-        // The slot was just verified present or populated above.
-        match self.finding_detail.as_ref() {
-            Some(entry) => &entry.value,
-            None => unreachable!("finding_detail cache slot must be populated"),
-        }
+            })
+            .value
     }
 }
 
@@ -200,10 +199,7 @@ mod tests {
                 updated_at: ts2,
                 ..base.clone()
             },
-            FindingRenderKey {
-                width: 100,
-                ..base
-            },
+            FindingRenderKey { width: 100, ..base },
         ];
         for (idx, variant) in variants.into_iter().enumerate() {
             let _ = cache.get_or_build_finding_detail(variant, build);

@@ -295,13 +295,14 @@ fn wrap_styled_line(fragments: &[StyledFragment], max_width: usize) -> Vec<Vec<S
     let mut run_style: Option<Style> = None;
     let mut col = 0usize;
 
-    let flush_run = |spans: &mut Vec<Span<'static>>, text: &mut String, style: &mut Option<Style>| {
-        if let Some(st) = style.take()
-            && !text.is_empty()
-        {
-            spans.push(Span::styled(std::mem::take(text), st));
-        }
-    };
+    let flush_run =
+        |spans: &mut Vec<Span<'static>>, text: &mut String, style: &mut Option<Style>| {
+            if let Some(st) = style.take()
+                && !text.is_empty()
+            {
+                spans.push(Span::styled(std::mem::take(text), st));
+            }
+        };
 
     for frag in fragments {
         for ch in frag.text.chars() {
@@ -569,7 +570,10 @@ mod tests {
         assert!(text.contains("╮\n"), "{text}");
         assert!(text.contains("╰"), "{text}");
         assert!(text.ends_with('╯'), "{text}");
-        assert!(text.contains("≠") && text.contains("проверка → ок"), "{text}");
+        assert!(
+            text.contains("≠") && text.contains("проверка → ок"),
+            "{text}"
+        );
         assert!(lines[2].spans.iter().any(|s| s.style.bg == Some(BG_PANEL)));
     }
 

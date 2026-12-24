@@ -468,7 +468,10 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
                 detail.review.status,
                 ReviewStatus::Approved | ReviewStatus::Archived
             ) {
-                state.set_toast(ToastLevel::Warning, "Cannot send findings for a closed review.");
+                state.set_toast(
+                    ToastLevel::Warning,
+                    "Cannot send findings for a closed review.",
+                );
                 return;
             }
             let counts = confirmed_send_counts(detail_state);
@@ -749,7 +752,10 @@ mod tests {
                 true,
             );
             let effects = handle_key_event(&mut state, key(code));
-            assert!(effects.is_empty(), "removed key {code:?} emitted {effects:?}");
+            assert!(
+                effects.is_empty(),
+                "removed key {code:?} emitted {effects:?}"
+            );
             assert!(state.modal.is_none(), "removed key {code:?} opened modal");
         }
 
@@ -1061,11 +1067,8 @@ mod tests {
 
     #[test]
     fn detail_and_graph_ignore_removed_action_keys() {
-        let mut state = state_with_findings(
-            ReviewStatus::Open,
-            Some(ReviewAuditStatus::Reviewing),
-            true,
-        );
+        let mut state =
+            state_with_findings(ReviewStatus::Open, Some(ReviewAuditStatus::Reviewing), true);
         if let Some(d) = state.detail.as_mut() {
             d.select_tab(DetailTab::Graph);
         }
@@ -1082,7 +1085,10 @@ mod tests {
             KeyCode::Char('r'),
         ] {
             let effects = handle_key_event(&mut state, key(code));
-            assert!(effects.is_empty(), "detail key {code:?} emitted {effects:?}");
+            assert!(
+                effects.is_empty(),
+                "detail key {code:?} emitted {effects:?}"
+            );
             assert!(
                 state.modal.is_none(),
                 "detail key {code:?} opened modal {:?}",

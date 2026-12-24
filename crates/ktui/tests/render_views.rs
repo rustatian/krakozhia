@@ -883,7 +883,10 @@ fn overview_scrolls_and_renders_percent_and_scrollbar_at_narrow_and_standard_hei
             let sym = top_buf.cell((right_x, y)).expect("border cell").symbol();
             sym != "│"
         });
-        assert!(has_thumb, "missing scrollbar glyph on right border at {w}x{h}");
+        assert!(
+            has_thumb,
+            "missing scrollbar glyph on right border at {w}x{h}"
+        );
 
         if let Some(d) = state.detail.as_mut() {
             d.overview_scroll = usize::MAX;
@@ -1341,7 +1344,8 @@ fn finding_detail_renders_markdown_and_structured_sections() {
             finding.found_by_nodes = vec!["agy:security".to_string(), "codex:full".to_string()];
             finding.body_md = "### Root Cause\nUses **unchecked** `token`.".to_string();
             finding.code_snippet =
-                "        if !isDataEmpty(existing) {\n            return nil\n        }".to_string();
+                "        if !isDataEmpty(existing) {\n            return nil\n        }"
+                    .to_string();
             finding.trigger_md = "Pass an **empty** header.".to_string();
             finding.suggested_fix_md =
                 "Return directly:\n```go\nif !isDataEmpty(existing) {\n    return err\n}\n```"
@@ -1447,8 +1451,10 @@ fn finding_detail_renders_markdown_and_structured_sections() {
         "missing [0%] title indicator:\n{short_text}"
     );
     let right_x = short_region.area.x + short_region.area.width - 1;
-    let has_thumb =
-        (short_region.area.y + 1..short_region.area.y + short_region.area.height - 1)
-            .any(|y| short_buf.cell((right_x, y)).expect("border cell").symbol() != "│");
-    assert!(has_thumb, "missing scrollbar glyph on Finding Detail border");
+    let has_thumb = (short_region.area.y + 1..short_region.area.y + short_region.area.height - 1)
+        .any(|y| short_buf.cell((right_x, y)).expect("border cell").symbol() != "│");
+    assert!(
+        has_thumb,
+        "missing scrollbar glyph on Finding Detail border"
+    );
 }

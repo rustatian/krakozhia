@@ -574,7 +574,8 @@ fn build_finding_detail_lines(finding: &ReviewFinding, width: u16) -> CachedFind
         Line::from(Span::styled(divider, border_style())),
     ];
 
-    let fallback_path = (!finding.file_path.trim().is_empty()).then_some(finding.file_path.as_str());
+    let fallback_path =
+        (!finding.file_path.trim().is_empty()).then_some(finding.file_path.as_str());
     if !finding.body_md.trim().is_empty() {
         lines.push(Line::default());
         lines.extend(render_markdown_with_lang(
@@ -698,9 +699,8 @@ fn render_finding_detail(
         updated_at: finding.updated_at,
         width: inner.width,
     };
-    let cached = cache.get_or_build_finding_detail(key, || {
-        build_finding_detail_lines(finding, inner.width)
-    });
+    let cached =
+        cache.get_or_build_finding_detail(key, || build_finding_detail_lines(finding, inner.width));
     let max_scroll = cached.total_lines.saturating_sub(inner.height as usize);
     let clamped_scroll = scroll.min(max_scroll);
     layout.detail = Some(ScrollRegion { area, max_scroll });

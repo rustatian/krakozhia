@@ -168,13 +168,11 @@ pub fn render_graph(
         .and_then(|d| d.latest_audit.as_ref())
     else {
         frame.render_widget(
-            Paragraph::new("No audit yet.")
-                .style(muted_style())
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Review Graph "),
-                ),
+            Paragraph::new("No audit yet.").style(muted_style()).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Review Graph "),
+            ),
             chunks[1],
         );
         return;

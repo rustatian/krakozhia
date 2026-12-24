@@ -691,12 +691,11 @@ let x = 1;
         let tagged_text = lines_text(&tagged);
         assert!(tagged_text.contains("╭─ go"), "{tagged_text}");
         assert!(tagged_text.contains("╰"), "{tagged_text}");
-        assert!(
-            tagged
-                .iter()
-                .flat_map(|l| l.spans.iter())
-                .any(|s| matches!(s.style.fg, Some(Color::Rgb(_, _, _))) && s.style.bg == Some(BG_PANEL))
-        );
+        assert!(tagged.iter().flat_map(|l| l.spans.iter()).any(|s| matches!(
+            s.style.fg,
+            Some(Color::Rgb(_, _, _))
+        ) && s.style.bg
+            == Some(BG_PANEL)));
 
         let untagged = render_markdown_with_lang(
             "```\nfunc g() int { return 2 }\n```",
@@ -715,7 +714,10 @@ let x = 1;
                 _ => None,
             })
             .collect();
-        assert!(colors.len() >= 2, "expected highlighted fallback Go colors: {colors:?}");
+        assert!(
+            colors.len() >= 2,
+            "expected highlighted fallback Go colors: {colors:?}"
+        );
     }
 
     #[test]

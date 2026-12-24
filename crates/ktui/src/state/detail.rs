@@ -153,7 +153,9 @@ impl DetailState {
                 self.show_hidden_findings
                     || is_finding_visible_by_default(audit.audit.status, finding)
             })
-            .filter(|finding| node_filter.is_none_or(|key| finding_matches_node_filter(finding, key)))
+            .filter(|finding| {
+                node_filter.is_none_or(|key| finding_matches_node_filter(finding, key))
+            })
             .count()
     }
 
@@ -290,10 +292,7 @@ mod tests {
         let mut state = DetailState::new("pending");
         state.apply_detail(make_detail(3, 3));
         assert_eq!(state.review_id, "rev_1");
-        assert_eq!(
-            state.detail.as_ref().map(|d| d.revision.revision),
-            Some(3)
-        );
+        assert_eq!(state.detail.as_ref().map(|d| d.revision.revision), Some(3));
     }
 
     #[test]

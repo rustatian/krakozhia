@@ -1024,8 +1024,8 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         use tokio::net::TcpListener;
 
-        let make_finding = |id: i64, triage_status, duplicate_of_id, fixed_in_revision| {
-            ReviewFinding {
+        let make_finding =
+            |id: i64, triage_status, duplicate_of_id, fixed_in_revision| ReviewFinding {
                 id,
                 audit_id: "aud_1".to_string(),
                 review_id: "rev_1".to_string(),
@@ -1054,8 +1054,7 @@ mod tests {
                 fixed_in_revision,
                 created_at: ts(1_000),
                 updated_at: ts(1_000),
-            }
-        };
+            };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -1151,7 +1150,10 @@ mod tests {
             &mut ctx,
         );
         assert_eq!(
-            empty_state.toast.as_ref().map(|t| (t.level, t.message.as_str())),
+            empty_state
+                .toast
+                .as_ref()
+                .map(|t| (t.level, t.message.as_str())),
             Some((ToastLevel::Warning, "No confirmed findings to send."))
         );
     }

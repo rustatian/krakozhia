@@ -234,7 +234,8 @@ pub fn render_vertical_scrollbar(
         vertical: 1,
         horizontal: 0,
     });
-    let mut state = ScrollbarState::new(max_scroll.saturating_add(1)).position(scroll.min(max_scroll));
+    let mut state =
+        ScrollbarState::new(max_scroll.saturating_add(1)).position(scroll.min(max_scroll));
     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
         .begin_symbol(None)
         .end_symbol(None)

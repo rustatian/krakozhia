@@ -414,11 +414,11 @@ mod tests {
     use crossterm::event::KeyModifiers;
     use ktui::api::{
         Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditGraphEdge, ReviewAuditMode,
-        ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus,
-        ReviewDetail, ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
-        ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
-        ReviewFindingTriageStatus, ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary,
-        RevisionStatus, SnapshotOrigin, WorkspaceActivityItem,
+        ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus, ReviewDetail,
+        ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
+        ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus, ReviewRevision,
+        ReviewRevisionInfo, ReviewStatus, ReviewSummary, RevisionStatus, SnapshotOrigin,
+        WorkspaceActivityItem,
     };
     use ktui::state::{DetailState, InboxStatusFilter};
     use ktui::ui::render;
@@ -1189,11 +1189,7 @@ mod tests {
     #[test]
     fn overview_mouse_wheel_scrolls_inside_region_and_ignores_outside() {
         let mut state = sample_detail_state(DetailTab::Overview);
-        if let Some(detail) = state
-            .detail
-            .as_mut()
-            .and_then(|d| d.detail.as_mut())
-        {
+        if let Some(detail) = state.detail.as_mut().and_then(|d| d.detail.as_mut()) {
             detail.revision.summary_md = (0..40)
                 .map(|i| format!("OVERVIEW_LINE_{i}"))
                 .collect::<Vec<_>>()
@@ -1209,7 +1205,11 @@ mod tests {
             &mut state,
             &layout,
             &mut clicks,
-            wheel(MouseEventKind::ScrollDown, region.area.x + 1, region.area.y + 1),
+            wheel(
+                MouseEventKind::ScrollDown,
+                region.area.x + 1,
+                region.area.y + 1,
+            ),
             now,
         );
         assert_eq!(
@@ -1221,7 +1221,11 @@ mod tests {
             &mut state,
             &layout,
             &mut clicks,
-            wheel(MouseEventKind::ScrollUp, region.area.x + 1, region.area.y + 1),
+            wheel(
+                MouseEventKind::ScrollUp,
+                region.area.x + 1,
+                region.area.y + 1,
+            ),
             now,
         );
         assert_eq!(state.detail.as_ref().map(|d| d.overview_scroll), Some(0));

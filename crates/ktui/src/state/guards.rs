@@ -272,30 +272,125 @@ mod tests {
         fixed.fixed_in_revision = 2;
 
         let cases = [
-            ("awaiting human confirmed", ReviewAuditStatus::AwaitingHuman, &confirmed, true),
-            ("awaiting triage confirmed", ReviewAuditStatus::AwaitingTriage, &confirmed, true),
-            ("fixes approved clears confirmed", ReviewAuditStatus::FixesApproved, &confirmed, false),
-            ("completed clears confirmed", ReviewAuditStatus::Completed, &confirmed, false),
-            ("awaiting human hides dismissed", ReviewAuditStatus::AwaitingHuman, &dismissed, false),
-            ("awaiting human hides dup", ReviewAuditStatus::AwaitingHuman, &dup, false),
-            ("awaiting human hides fixed", ReviewAuditStatus::AwaitingHuman, &fixed, false),
+            (
+                "awaiting human confirmed",
+                ReviewAuditStatus::AwaitingHuman,
+                &confirmed,
+                true,
+            ),
+            (
+                "awaiting triage confirmed",
+                ReviewAuditStatus::AwaitingTriage,
+                &confirmed,
+                true,
+            ),
+            (
+                "fixes approved clears confirmed",
+                ReviewAuditStatus::FixesApproved,
+                &confirmed,
+                false,
+            ),
+            (
+                "completed clears confirmed",
+                ReviewAuditStatus::Completed,
+                &confirmed,
+                false,
+            ),
+            (
+                "awaiting human hides dismissed",
+                ReviewAuditStatus::AwaitingHuman,
+                &dismissed,
+                false,
+            ),
+            (
+                "awaiting human hides dup",
+                ReviewAuditStatus::AwaitingHuman,
+                &dup,
+                false,
+            ),
+            (
+                "awaiting human hides fixed",
+                ReviewAuditStatus::AwaitingHuman,
+                &fixed,
+                false,
+            ),
         ];
         for (name, status, finding, expected) in cases {
-            assert_eq!(is_finding_visible_by_default(status, finding), expected, "{name}");
+            assert_eq!(
+                is_finding_visible_by_default(status, finding),
+                expected,
+                "{name}"
+            );
         }
     }
 
     #[test]
     fn can_send_confirmed_findings_table() {
         let cases = [
-            ("awaiting human with confirmed", ReviewStatus::Open, ReviewAuditStatus::AwaitingHuman, 2, true, true),
-            ("awaiting triage offline with confirmed", ReviewStatus::ChangesRequested, ReviewAuditStatus::AwaitingTriage, 1, false, true),
-            ("awaiting triage online blocks", ReviewStatus::Open, ReviewAuditStatus::AwaitingTriage, 1, true, false),
-            ("zero confirmed blocks", ReviewStatus::Open, ReviewAuditStatus::AwaitingHuman, 0, false, false),
-            ("fixes approved blocks", ReviewStatus::Open, ReviewAuditStatus::FixesApproved, 2, false, false),
-            ("completed blocks", ReviewStatus::Open, ReviewAuditStatus::Completed, 2, false, false),
-            ("approved review blocks", ReviewStatus::Approved, ReviewAuditStatus::AwaitingHuman, 2, false, false),
-            ("archived review blocks", ReviewStatus::Archived, ReviewAuditStatus::AwaitingHuman, 2, false, false),
+            (
+                "awaiting human with confirmed",
+                ReviewStatus::Open,
+                ReviewAuditStatus::AwaitingHuman,
+                2,
+                true,
+                true,
+            ),
+            (
+                "awaiting triage offline with confirmed",
+                ReviewStatus::ChangesRequested,
+                ReviewAuditStatus::AwaitingTriage,
+                1,
+                false,
+                true,
+            ),
+            (
+                "awaiting triage online blocks",
+                ReviewStatus::Open,
+                ReviewAuditStatus::AwaitingTriage,
+                1,
+                true,
+                false,
+            ),
+            (
+                "zero confirmed blocks",
+                ReviewStatus::Open,
+                ReviewAuditStatus::AwaitingHuman,
+                0,
+                false,
+                false,
+            ),
+            (
+                "fixes approved blocks",
+                ReviewStatus::Open,
+                ReviewAuditStatus::FixesApproved,
+                2,
+                false,
+                false,
+            ),
+            (
+                "completed blocks",
+                ReviewStatus::Open,
+                ReviewAuditStatus::Completed,
+                2,
+                false,
+                false,
+            ),
+            (
+                "approved review blocks",
+                ReviewStatus::Approved,
+                ReviewAuditStatus::AwaitingHuman,
+                2,
+                false,
+                false,
+            ),
+            (
+                "archived review blocks",
+                ReviewStatus::Archived,
+                ReviewAuditStatus::AwaitingHuman,
+                2,
+                false,
+                false,
+            ),
         ];
         for (name, review_status, audit_status, confirmed, online, expected) in cases {
             assert_eq!(
