@@ -10,23 +10,24 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use krakozhia_api::error::{ApiError, ErrorEnvelope, validate_review_id};
-use krakozhia_api::events::{ReviewEvent, WorkspaceActivityItem, WorkspaceDeltaChange};
+use krakozhia_api::events::{ReviewEvent, WorkspaceActivityItem};
 use krakozhia_api::types::{
     HealthResponse, MAX_HTTP_BODY_BYTES, ReviewAuditDetailResponse, ReviewAuditStatus, ServerMeta,
 };
-use krakozhia_api::url::encode_path_segment;
 use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate as _, SizeAbove};
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 
-use crate::events::EventHub;
+use crate::events::{
+    AuditEventPublisher, AuditPublisherRef, EventHub, audit_status_label, format_workflow_url,
+};
 use crate::kb::embedder::GeminiEmbedder;
 use crate::mcp::streamable_http_service;
 use crate::metrics::{MetricsRegistry, PROMETHEUS_CONTENT_TYPE};
 use crate::reviewwf::client::WorkflowLauncher;
-use crate::store::{Store, StoreError, format_review_url};
+use crate::store::{Store, StoreError};
 
 pub mod audits;
 pub mod kb;
@@ -57,29 +58,35 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn publisher_ref(&self) -> AuditPublisherRef<'_> {
+        AuditPublisherRef::new(
+            &self.store,
+            &self.hub,
+            &self.public_url,
+            &self.temporal_ui_url,
+            &self.temporal_namespace,
+        )
+    }
+
+    /// Builds a shared publisher for review SSE events, workflow links, and workspace deltas.
+    pub fn audit_publisher(&self) -> AuditEventPublisher {
+        AuditEventPublisher::new(
+            self.store.clone(),
+            Arc::clone(&self.hub),
+            self.public_url.clone(),
+            self.temporal_ui_url.clone(),
+            self.temporal_namespace.clone(),
+        )
+    }
+
     /// Formats a Temporal Web UI link for one workflow execution when `temporal_ui_url` is set.
     pub fn workflow_url(&self, workflow_id: &str, run_id: &str) -> String {
-        let base = self.temporal_ui_url.trim().trim_end_matches('/');
-        let wf = workflow_id.trim();
-        if base.is_empty() || wf.is_empty() {
-            return String::new();
-        }
-        let ns = if self.temporal_namespace.trim().is_empty() {
-            "default"
-        } else {
-            self.temporal_namespace.trim()
-        };
-        let ns_enc = encode_path_segment(ns);
-        let wf_enc = encode_path_segment(wf);
-        let rid = run_id.trim();
-        if rid.is_empty() {
-            format!("{base}/namespaces/{ns_enc}/workflows/{wf_enc}")
-        } else {
-            format!(
-                "{base}/namespaces/{ns_enc}/workflows/{wf_enc}/{}/history",
-                encode_path_segment(rid)
-            )
-        }
+        format_workflow_url(
+            &self.temporal_ui_url,
+            &self.temporal_namespace,
+            workflow_id,
+            run_id,
+        )
     }
 
     /// Attaches `workflow_url` to an audit detail response.
@@ -165,53 +172,13 @@ impl AppState {
     /// Publishes an audit event to the review room and optional workspace delta stream.
     pub async fn publish_audit_event(
         &self,
-        mut ev: ReviewEvent,
+        ev: ReviewEvent,
         detail: Option<ReviewAuditDetailResponse>,
         skip_workspace: bool,
         activity_text: &str,
     ) {
-        if let Some(d) = detail {
-            ev.audit_detail = Some(Box::new(self.attach_workflow_url(d)));
-        } else if !ev.review_id.is_empty()
-            && !ev.audit_id.is_empty()
-            && self.hub.has_review_subscribers(&ev.review_id)
-            && let Ok(fetched) = self
-                .store
-                .get_audit_detail(&ev.review_id, &ev.audit_id)
-                .await
-        {
-            ev.audit_detail = Some(Box::new(self.attach_workflow_url(fetched)));
-        }
-
-        let review_id = ev.review_id.clone();
-        let action = if ev.audit_status.is_empty() {
-            ev.event.clone()
-        } else {
-            ev.audit_status.clone()
-        };
-        self.hub.publish_review_event(ev);
-
-        if skip_workspace {
-            return;
-        }
-        let mut activity = None;
-        if !activity_text.is_empty() {
-            let (project, title) = match self.store.review_summary(&review_id).await {
-                Ok(summary) => (summary.review.project, summary.review.title),
-                Err(_) => (String::new(), review_id.clone()),
-            };
-            activity = Some(WorkspaceActivityItem {
-                seq: 0,
-                kind: krakozhia_api::events::WorkspaceActivityKind::Audit,
-                action,
-                project,
-                target_id: review_id.clone(),
-                title,
-                detail: activity_text.to_string(),
-                occurred_at: Some(chrono::Utc::now()),
-            });
-        }
-        self.publish_workspace_review_refresh(&review_id, false, activity)
+        self.publisher_ref()
+            .publish_audit_event(ev, detail, skip_workspace, activity_text)
             .await;
     }
 
@@ -222,23 +189,9 @@ impl AppState {
         affects_stats: bool,
         activity: Option<WorkspaceActivityItem>,
     ) {
-        if let Ok(mut summary) = self.store.review_summary(review_id).await {
-            summary.url = format_review_url(&self.public_url, &summary.review.id);
-            self.hub
-                .publish_workspace_delta(WorkspaceDeltaChange::ReviewUpserted(Box::new(summary)));
-        }
-        if let Ok(snapshot) = self.store.workspace_snapshot(1, 1).await {
-            self.hub
-                .publish_workspace_delta(WorkspaceDeltaChange::ProjectsUpdated(snapshot.projects));
-            if affects_stats {
-                self.hub
-                    .publish_workspace_delta(WorkspaceDeltaChange::StatsUpdated(snapshot.stats));
-            }
-        }
-        if let Some(item) = activity {
-            self.hub
-                .publish_workspace_delta(WorkspaceDeltaChange::ActivityAppended(item));
-        }
+        self.publisher_ref()
+            .publish_workspace_review_refresh(review_id, affects_stats, activity)
+            .await;
     }
 }
 
@@ -500,17 +453,4 @@ async fn handle_meta(State(state): State<AppState>) -> Json<ServerMeta> {
         database_status,
         stats,
     })
-}
-
-pub(crate) fn audit_status_label(status: ReviewAuditStatus) -> &'static str {
-    match status {
-        ReviewAuditStatus::Queued => "queued",
-        ReviewAuditStatus::Reviewing => "reviewing",
-        ReviewAuditStatus::AwaitingTriage => "awaiting_triage",
-        ReviewAuditStatus::AwaitingHuman => "awaiting_human",
-        ReviewAuditStatus::FixesApproved => "fixes_approved",
-        ReviewAuditStatus::Completed => "completed",
-        ReviewAuditStatus::Failed => "failed",
-        ReviewAuditStatus::Cancelled => "cancelled",
-    }
 }

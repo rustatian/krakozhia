@@ -22,9 +22,9 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::http::audits::audit_event;
+use crate::events::{audit_event, audit_status_label};
+use crate::http::AppState;
 use crate::http::reviews::{parse_unified_diff_hunks, save_review_notes_and_notify};
-use crate::http::{AppState, audit_status_label};
 use crate::store::{StoreError, format_review_url};
 
 /// MCP server handler exposing 5 code review tools and 8 knowledge base tools.

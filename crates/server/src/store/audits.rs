@@ -921,12 +921,13 @@ impl Store {
     }
 
     /// Persists deterministic anchor verification verdicts for existing findings in one audit.
+    /// Returns the locked audit status when updates are applied, or `None` when skipped or cancelled.
     pub async fn set_finding_anchor_verifications(
         &self,
         review_id: &str,
         audit_id: &str,
         verdicts: &[(i64, bool)],
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<ReviewAuditStatus>, StoreError> {
         let clean_review = review_id.trim();
         let clean_audit = audit_id.trim();
         if clean_review.is_empty() || clean_audit.is_empty() {
@@ -935,11 +936,15 @@ impl Store {
             ));
         }
         if verdicts.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         let mut tx = self.pool.begin().await?;
-        let _ = lock_audit_status(&mut tx, clean_review, clean_audit).await?;
+        let status = lock_audit_status(&mut tx, clean_review, clean_audit).await?;
+        if status == ReviewAuditStatus::Cancelled {
+            tx.commit().await?;
+            return Ok(None);
+        }
         for &(finding_id, verified) in verdicts {
             sqlx::query(
                 "UPDATE review_findings
@@ -954,7 +959,7 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(Some(status))
     }
 
     /// Re-queues one failed node run for retry.

@@ -21,6 +21,7 @@ use super::graph::{
     classify_diff, is_doc_or_config_path, lookup_specialist_lens, myers_edit_distance_capped,
     specialist_node_spec,
 };
+use crate::events::{AuditEventPublisher, audit_event, audit_status_label};
 use crate::store::anchors::verify_finding_anchor;
 use crate::store::audits::AuditRunSeed;
 use crate::store::skills::SkillFilter;
@@ -30,12 +31,13 @@ use crate::store::{Store, StoreError, infer_review_language, normalize_language}
 #[derive(Clone)]
 pub struct ReviewGraphService {
     store: Store,
+    publisher: AuditEventPublisher,
 }
 
 impl ReviewGraphService {
-    /// Creates a new Review Graph service backed by `store`.
-    pub fn new(store: Store) -> Self {
-        Self { store }
+    /// Creates a new Review Graph service backed by `store` and `publisher`.
+    pub fn new(store: Store, publisher: AuditEventPublisher) -> Self {
+        Self { store, publisher }
     }
 
     /// Executes Stage 0 diff gating, records initial graph state, and returns bundles and skills.
@@ -236,10 +238,15 @@ impl ReviewGraphService {
         }
 
         let edges = build_graph_edges(class.tiny_diff, included.codex, included.agy, &[], &[]);
-        let _ = self
+        let detail = self
             .store
             .upsert_audit_gate(&input.review_id, &input.audit_id, &seeds, &edges)
             .await?;
+        if detail.audit.status != ReviewAuditStatus::Cancelled {
+            self.publisher
+                .publish_audit_detail_updated(detail, "")
+                .await;
+        }
 
         Ok(gate)
     }
@@ -328,7 +335,7 @@ impl ReviewGraphService {
             &input.plan.selected,
             &input.plan.skipped,
         );
-        let updated = self
+        let mut detail = self
             .store
             .apply_audit_plan(
                 &input.review_id,
@@ -339,7 +346,7 @@ impl ReviewGraphService {
             )
             .await?;
 
-        if updated.audit.status == ReviewAuditStatus::Cancelled {
+        if detail.audit.status == ReviewAuditStatus::Cancelled {
             return Ok(());
         }
         if !input.gate.tiny_diff && included.agy {
@@ -363,7 +370,18 @@ impl ReviewGraphService {
                     },
                 )
                 .await?;
+            // Reload so the broadcast payload includes the updated planner status, stage message, and session ID.
+            detail = self
+                .store
+                .get_audit_detail(&input.review_id, &input.audit_id)
+                .await?;
+            if detail.audit.status == ReviewAuditStatus::Cancelled {
+                return Ok(());
+            }
         }
+        self.publisher
+            .publish_audit_detail_updated(detail, "")
+            .await;
 
         Ok(())
     }
@@ -417,10 +435,27 @@ impl ReviewGraphService {
             }
         }
 
-        if !verdicts.is_empty() {
-            self.store
+        if !verdicts.is_empty()
+            && let Some(status) = self
+                .store
                 .set_finding_anchor_verifications(&input.review_id, &input.audit_id, &verdicts)
-                .await?;
+                .await?
+        {
+            self.publisher
+                .publish_audit_event(
+                    audit_event(
+                        "audit.updated",
+                        &input.review_id,
+                        revision,
+                        &input.audit_id,
+                        audit_status_label(status),
+                        0,
+                    ),
+                    None,
+                    true,
+                    "",
+                )
+                .await;
         }
 
         Ok(AnchorValidationResult {
@@ -451,7 +486,7 @@ impl ReviewGraphService {
             );
         }
 
-        match self
+        let (detail, synthesizer_failed) = match self
             .store
             .apply_audit_synthesis(
                 &input.review_id,
@@ -461,7 +496,7 @@ impl ReviewGraphService {
             )
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(detail) => (detail, !input.output.failed_message.trim().is_empty()),
             Err(StoreError::InvalidArgument(err))
                 if input.output.failed_message.trim().is_empty() =>
             {
@@ -476,7 +511,7 @@ impl ReviewGraphService {
                     failed_message: err,
                     ..Default::default()
                 };
-                let _ = self
+                let detail = self
                     .store
                     .apply_audit_synthesis(
                         &input.review_id,
@@ -485,10 +520,21 @@ impl ReviewGraphService {
                         &fallback,
                     )
                     .await?;
-                Ok(())
+                (detail, true)
             }
-            Err(err) => Err(err),
+            Err(err) => return Err(err),
+        };
+        if detail.audit.status != ReviewAuditStatus::Cancelled {
+            let activity_text = if synthesizer_failed {
+                format!("audit rev {} - synthesizer failed", detail.audit.revision)
+            } else {
+                String::new()
+            };
+            self.publisher
+                .publish_audit_detail_updated(detail, &activity_text)
+                .await;
         }
+        Ok(())
     }
 
     /// Marks the synthesizer node skipped with a reason.
@@ -501,7 +547,7 @@ impl ReviewGraphService {
         } else {
             input.reason.trim()
         };
-        let _ = self
+        let detail = self
             .store
             .skip_audit_synthesizer(
                 &input.review_id,
@@ -510,6 +556,11 @@ impl ReviewGraphService {
                 reason,
             )
             .await?;
+        if detail.audit.status != ReviewAuditStatus::Cancelled {
+            self.publisher
+                .publish_audit_detail_updated(detail, "")
+                .await;
+        }
         Ok(())
     }
 
@@ -528,6 +579,7 @@ impl ReviewGraphService {
                 },
             )
             .await?;
+        let detail = self.publisher.publish_finalized_audit(detail).await;
 
         let completed_node_sessions: BTreeMap<String, String> = detail
             .runs

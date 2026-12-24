@@ -6,7 +6,6 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use krakozhia_api::error::{ApiError, validate_review_id};
-use krakozhia_api::events::ReviewEvent;
 use krakozhia_api::types::{
     AuditContextResponse, AuditPromptRecord, CompleteAuditRunRequest, FailAuditRunRequest,
     FinalizeAuditRequest, InjectedContextItem, RetryAuditNodeRequest, ReviewAudit,
@@ -16,7 +15,8 @@ use krakozhia_api::types::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{AppState, HttpError, audit_status_label};
+use super::{AppState, HttpError};
+use crate::events::{audit_event, audit_status_label};
 use crate::reviewwf::client::WorkflowError;
 use crate::reviewwf::graph::{
     EFFORT_HIGH, EFFORT_MEDIUM, EFFORT_ULTRA, MODEL_CODEX_ASTRA, MODEL_GEMINI_HELIUM_MEDIUM,
@@ -540,49 +540,7 @@ pub async fn handle_finalize_audit(
         .finalize_audit(&review_id, &audit_id, &req)
         .await?;
 
-    let detail = state.attach_workflow_url(detail);
-    let activity_text = match detail.audit.status {
-        ReviewAuditStatus::AwaitingTriage
-        | ReviewAuditStatus::Completed
-        | ReviewAuditStatus::Failed => format!(
-            "audit rev {} - {}",
-            detail.audit.revision,
-            audit_status_label(detail.audit.status)
-        ),
-        _ => String::new(),
-    };
-    state
-        .publish_audit_event(
-            audit_event(
-                "audit.updated",
-                &detail.audit.review_id,
-                detail.audit.revision,
-                &detail.audit.id,
-                audit_status_label(detail.audit.status),
-                0,
-            ),
-            Some(detail.clone()),
-            false,
-            &activity_text,
-        )
-        .await;
-    if detail.audit.status == ReviewAuditStatus::AwaitingTriage {
-        state
-            .publish_audit_event(
-                audit_event(
-                    "agent_review.ready_for_triage",
-                    &detail.audit.review_id,
-                    detail.audit.revision,
-                    &detail.audit.id,
-                    audit_status_label(detail.audit.status),
-                    0,
-                ),
-                Some(detail.clone()),
-                true,
-                "",
-            )
-            .await;
-    }
+    let detail = state.publisher_ref().publish_finalized_audit(detail).await;
     Ok(Json(detail))
 }
 
@@ -700,29 +658,6 @@ pub async fn handle_submit_fix_plan(
         _ => {}
     }
     Ok(Json(detail))
-}
-
-pub(crate) fn audit_event(
-    event: &str,
-    review_id: &str,
-    revision: i32,
-    audit_id: &str,
-    audit_status: &str,
-    finding_id: i64,
-) -> ReviewEvent {
-    ReviewEvent {
-        event: event.to_string(),
-        review_id: review_id.to_string(),
-        revision,
-        status: String::new(),
-        audit_id: audit_id.to_string(),
-        audit_status: audit_status.to_string(),
-        finding_id,
-        agent_status: None,
-        watchers: 0,
-        audit_detail: None,
-        review_summary: None,
-    }
 }
 
 fn parse_reviewer_selection(raw: &[String]) -> Result<ReviewerSelection, HttpError> {
