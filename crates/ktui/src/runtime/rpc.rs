@@ -1,22 +1,18 @@
 use std::time::Instant;
 
 use ktui::api::{
-    GetReviewParams, ReviewFindingHumanDecision, ReviewStatus, ReviewStreamItem,
-    StartReviewAuditParams, StreamEvent, StreamSubscription, SubmitFixPlanParams, WorkspaceDelta,
-    WorkspaceDeltaChange,
+    GetReviewParams, ReviewFindingHumanDecision, ReviewStatus, ReviewStreamItem, StreamEvent,
+    StreamSubscription, SubmitFixPlanParams, WorkspaceDelta, WorkspaceDeltaChange,
 };
-use ktui::rex::{format_osc_7501, open_external_url};
+use ktui::rex::format_osc_7501;
 use ktui::state::{
-    AppState, DetailState, DetailTab, FocusPane, ModalState, PromptsPane, Route, ToastLevel,
-    is_actionable_finding, is_positive_timestamp,
+    AppState, DetailState, DetailTab, FocusPane, Route, ToastLevel, is_actionable_finding,
+    is_positive_timestamp,
 };
 use ktui::ui::theme::sanitize_terminal_text;
 
 use super::terminal::{current_unix_secs, emit_raw_sequences, emit_route_resume_record};
-use super::{
-    ActionResult, DEFAULT_LIST_LIMIT, ExternalUrlKind, RuntimeContext, RuntimeEffect,
-    TOAST_DURATION,
-};
+use super::{ActionResult, DEFAULT_LIST_LIMIT, RuntimeContext, RuntimeEffect, TOAST_DURATION};
 
 pub(in crate::runtime) struct ReviewStreamHandle {
     pub(super) review_id: String,
@@ -56,24 +52,18 @@ pub(super) fn start_review_stream(ctx: &mut RuntimeContext, review_id: String) {
     ctx.review_stream = Some(ReviewStreamHandle { review_id, sub });
 }
 
-pub(super) fn spawn_get_review(ctx: &mut RuntimeContext, review_id: String, revision: i32) {
+pub(super) fn spawn_get_review(ctx: &mut RuntimeContext, review_id: String) {
     ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
     let seq = ctx.review_fetch_seq;
     let client = ctx.client.clone();
     let tx = ctx.action_tx.clone();
     tokio::spawn(async move {
         let result = client
-            .get_review(GetReviewParams::metadata(review_id, revision))
+            .get_review(GetReviewParams::metadata(review_id, 0))
             .await
             .map(Box::new)
             .map_err(|e| e.to_string());
-        let _ = tx
-            .send(ActionResult::LoadedReview {
-                seq,
-                revision,
-                result,
-            })
-            .await;
+        let _ = tx.send(ActionResult::LoadedReview { seq, result }).await;
     });
 }
 
@@ -156,7 +146,7 @@ pub(super) fn apply_workspace_delta_and_react(
         state.modal = None;
         state.focus = FocusPane::Main;
         start_review_stream(ctx, notice.id.clone());
-        spawn_get_review(ctx, notice.id, 0);
+        spawn_get_review(ctx, notice.id);
         push_timed_toast(
             state,
             ctx,
@@ -192,7 +182,7 @@ pub(super) fn dispatch_effects(
             RuntimeEffect::Quit => should_quit = true,
             RuntimeEffect::OpenDetail { review_id } => {
                 start_review_stream(ctx, review_id.clone());
-                spawn_get_review(ctx, review_id, 0);
+                spawn_get_review(ctx, review_id);
             }
             RuntimeEffect::BackToInbox => {
                 ctx.review_stream = None;
@@ -212,12 +202,6 @@ pub(super) fn dispatch_effects(
                         .send(ActionResult::ListedReviews { filter, result })
                         .await;
                 });
-            }
-            RuntimeEffect::FetchReview {
-                review_id,
-                revision,
-            } => {
-                spawn_get_review(ctx, review_id, revision);
             }
             RuntimeEffect::ApproveReview {
                 review_id,
@@ -245,33 +229,6 @@ pub(super) fn dispatch_effects(
                         .await;
                 });
             }
-            RuntimeEffect::StartAudit {
-                review_id,
-                revision,
-                mode,
-                base_revision,
-            } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .start_review_audit(StartReviewAuditParams {
-                            review_id,
-                            revision,
-                            mode,
-                            base_revision,
-                            reviewers: Vec::new(),
-                        })
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::UpdatedAudit {
-                            message: "Audit started.",
-                            result,
-                        })
-                        .await;
-                });
-            }
             RuntimeEffect::CancelAudit { audit_id } => {
                 let client = ctx.client.clone();
                 let tx = ctx.action_tx.clone();
@@ -287,68 +244,6 @@ pub(super) fn dispatch_effects(
                         })
                         .await;
                 });
-            }
-            RuntimeEffect::RetryAuditRun {
-                audit_id,
-                node_key,
-                reviewer,
-            } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .retry_review_audit_run(&audit_id, &node_key, &reviewer)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::UpdatedAudit {
-                            message: "Retry requested.",
-                            result,
-                        })
-                        .await;
-                });
-            }
-            RuntimeEffect::FetchPrompts { audit_id } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .get_review_audit_prompts(&audit_id)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(ActionResult::LoadedPrompts { result }).await;
-                });
-            }
-            RuntimeEffect::OpenExternalUrl { url, kind } => {
-                let target = match kind {
-                    ExternalUrlKind::Temporal => url.or_else(|| ctx.temporal_ui_fallback.clone()),
-                    ExternalUrlKind::Review => url,
-                };
-                match target {
-                    Some(resolved) => {
-                        if let Err(err) = open_external_url(&resolved) {
-                            push_timed_toast(
-                                state,
-                                ctx,
-                                ToastLevel::Error,
-                                format!("Open URL failed: {err}"),
-                            );
-                        } else {
-                            let message = match kind {
-                                ExternalUrlKind::Temporal => "Opened Temporal UI.",
-                                ExternalUrlKind::Review => "Opened review link.",
-                            };
-                            push_timed_toast(state, ctx, ToastLevel::Info, message);
-                        }
-                    }
-                    None => {
-                        let message = match kind {
-                            ExternalUrlKind::Temporal => "No Temporal UI URL available.",
-                            ExternalUrlKind::Review => "No review link available.",
-                        };
-                        push_timed_toast(state, ctx, ToastLevel::Warning, message);
-                    }
-                }
             }
             RuntimeEffect::SetFindingDecision {
                 finding_id,
@@ -455,11 +350,7 @@ pub(super) fn apply_action_result(
                 Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
             }
         }
-        ActionResult::LoadedReview {
-            seq,
-            revision,
-            result,
-        } => {
+        ActionResult::LoadedReview { seq, result } => {
             if seq != ctx.review_fetch_seq {
                 return;
             }
@@ -470,12 +361,6 @@ pub(super) fn apply_action_result(
                         Route::Detail { review_id } if review_id == &detail.review.id
                     );
                     if !matches_route {
-                        return;
-                    }
-                    let matches_request = state.detail.as_ref().is_none_or(|d| {
-                        (revision == 0 && d.follow_latest) || d.viewed_revision == revision
-                    });
-                    if !matches_request {
                         return;
                     }
                     state.apply_review_detail(*detail);
@@ -514,33 +399,6 @@ pub(super) fn apply_action_result(
             }
             Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
         },
-        ActionResult::LoadedPrompts { result } => {
-            if let Some(ModalState::Prompts { .. }) = state.modal {
-                state.modal = Some(match result {
-                    Ok(prompts) => ModalState::Prompts {
-                        loading: false,
-                        error: None,
-                        pane: PromptsPane::List,
-                        selected_index: 0,
-                        scroll: 0,
-                        prompts,
-                    },
-                    Err(err) => ModalState::Prompts {
-                        loading: false,
-                        error: Some(err),
-                        pane: PromptsPane::List,
-                        selected_index: 0,
-                        scroll: 0,
-                        prompts: Vec::new(),
-                    },
-                });
-            }
-        }
-        ActionResult::LoadedTemporalFallback { url } => {
-            if !url.is_empty() {
-                ctx.temporal_ui_fallback = Some(url);
-            }
-        }
     }
 }
 
@@ -584,7 +442,7 @@ mod tests {
         ReviewRevisionInfo, ReviewStreamItem, ReviewSummary, RevisionStatus, SnapshotOrigin,
         WorkspaceSnapshot,
     };
-    use ktui::state::{RevisionNotice, StreamEffect};
+    use ktui::state::{ModalState, StreamEffect};
     use tokio::sync::mpsc;
 
     use super::*;
@@ -601,7 +459,6 @@ mod tests {
             action_tx,
             review_stream: None,
             review_fetch_seq: 0,
-            temporal_ui_fallback: None,
             toast_expires_at: None,
             last_toast_seq: 0,
             last_rex_status: None,
@@ -780,7 +637,6 @@ mod tests {
         apply_action_result(
             ActionResult::LoadedReview {
                 seq: 0,
-                revision: 1,
                 result: Ok(Box::new(make_detail("rev_stale", "Stale", 1, None))),
             },
             &mut state,
@@ -798,71 +654,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loaded_review_accepts_latest_zero_when_following_and_rejects_when_pinned() {
-        let mut state = detail_state_on("rev_1", 2, DetailTab::Graph, None);
-        if let Some(d) = state.detail.as_mut() {
-            d.pending_revision_notice = Some(RevisionNotice {
-                revision: 3,
-                message: "ready".to_string(),
-            });
-        }
-        let mut ctx = test_ctx();
-
-        apply_action_result(
-            ActionResult::LoadedReview {
-                seq: 0,
-                revision: 0,
-                result: Ok(Box::new(make_detail("rev_1", "Rev 3", 3, None))),
-            },
-            &mut state,
-            &mut ctx,
-        );
-        let detail = state.detail.as_ref().expect("detail");
-        assert_eq!(detail.viewed_revision, 3);
-        assert!(detail.pending_revision_notice.is_none());
-
-        if let Some(d) = state.detail.as_mut() {
-            d.viewed_revision = 1;
-            d.follow_latest = false;
-        }
-        apply_action_result(
-            ActionResult::LoadedReview {
-                seq: 0,
-                revision: 0,
-                result: Ok(Box::new(make_detail("rev_1", "Rev 4", 4, None))),
-            },
-            &mut state,
-            &mut ctx,
-        );
-        assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(1));
-    }
-
-    #[tokio::test]
-    async fn stale_loaded_review_revision_is_discarded() {
-        let mut state = detail_state_on("rev_1", 2, DetailTab::Graph, None);
-        let mut ctx = test_ctx();
-
-        apply_action_result(
-            ActionResult::LoadedReview {
-                seq: 0,
-                revision: 1,
-                result: Ok(Box::new(make_detail("rev_1", "Old revision", 1, None))),
-            },
-            &mut state,
-            &mut ctx,
-        );
-        assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(2));
-        assert_eq!(
-            state
-                .detail
-                .as_ref()
-                .and_then(|d| d.detail.as_ref())
-                .map(|d| d.review.title.as_str()),
-            Some("Active")
-        );
-    }
-
-    #[tokio::test]
     async fn out_of_order_loaded_review_seq_mismatch_is_ignored_for_ok_and_err() {
         let mut state = detail_state_on("rev_1", 3, DetailTab::Graph, None);
         let mut ctx = test_ctx();
@@ -871,13 +662,11 @@ mod tests {
         apply_action_result(
             ActionResult::LoadedReview {
                 seq: 4,
-                revision: 0,
                 result: Ok(Box::new(make_detail("rev_1", "Stale r2", 2, None))),
             },
             &mut state,
             &mut ctx,
         );
-        assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(3));
         assert_eq!(
             state
                 .detail
@@ -890,7 +679,6 @@ mod tests {
         apply_action_result(
             ActionResult::LoadedReview {
                 seq: 4,
-                revision: 0,
                 result: Err("stale network error".to_string()),
             },
             &mut state,

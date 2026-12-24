@@ -1,16 +1,16 @@
 use chrono::{DateTime, Utc};
 use ktui::api::{
-    AuditPromptRecord, InjectedContextItem, Review, ReviewAudit, ReviewAuditDetailResponse,
-    ReviewAuditGraphEdge, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditPromptPhase,
-    ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary, ReviewDetail,
-    ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
-    ReviewFindingReference, ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus,
-    ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary, ReviewTestEntry,
-    RevisionStatus, SnapshotOrigin, WorkspaceActivityItem, WorkspaceActivityKind,
+    Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditGraphEdge, ReviewAuditMode,
+    ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus,
+    ReviewAuditSummary, ReviewDetail, ReviewFinding, ReviewFindingCategory,
+    ReviewFindingHumanDecision, ReviewFindingLikelihood, ReviewFindingReference,
+    ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus, ReviewRevision,
+    ReviewRevisionInfo, ReviewStatus, ReviewSummary, ReviewTestEntry, RevisionStatus,
+    SnapshotOrigin, WorkspaceActivityItem, WorkspaceActivityKind,
 };
 use ktui::state::{
-    AppState, DetailState, DetailTab, FindingsPane, InboxStatusFilter, ModalState, PromptsPane,
-    RevisionNotice, Route, SPINNER_FRAMES,
+    AppState, DetailState, DetailTab, FindingsPane, InboxStatusFilter, ModalState, Route,
+    SPINNER_FRAMES,
 };
 use ktui::ui::theme::{FG_ACCENT, FG_BORDER};
 use ktui::ui::{UiLayout, render};
@@ -450,32 +450,31 @@ fn inbox_renders_tabs_spinner_findings_badge_and_filter_at_both_sizes() {
 }
 
 #[test]
-fn detail_header_renders_three_tabs_rev_hint_and_pending_revision_notice() {
-    let mut state = sample_detail_with_graph(false);
-    if let Some(detail) = state.detail.as_mut() {
-        detail.follow_latest = false;
-        detail.pending_revision_notice = Some(RevisionNotice {
-            revision: 4,
-            message: "New revision r4 is ready.".to_string(),
-        });
-    }
+fn detail_header_renders_only_three_tabs_without_action_hints() {
+    let state = sample_detail_with_graph(false);
     for (w, h) in [(80, 24), (160, 45)] {
         let text = buffer_text(&render_to_buffer(&state, w, h));
         assert!(text.contains("1:Graph"), "missing 1:Graph at {w}x{h}");
         assert!(text.contains("2:Findings"), "missing 2:Findings at {w}x{h}");
         assert!(text.contains("3:Overview"), "missing 3:Overview at {w}x{h}");
-        assert!(
-            !text.contains("Changes"),
-            "unexpected Changes tab at {w}x{h}"
-        );
-        assert!(
-            text.contains("v:Rev"),
-            "missing v:Rev hint at {w}x{h}:\n{text}"
-        );
-        assert!(
-            text.contains("[new r4]"),
-            "missing [new r4] badge at {w}x{h}:\n{text}"
-        );
+        for forbidden in [
+            "Changes",
+            "a:Approve",
+            "v:Rev",
+            "R:Reopen",
+            "A:Archive",
+            "D:Del",
+            "u:Audit",
+            "x:Cancel",
+            "o:Temporal",
+            "p:Prompts",
+            "[new r",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "unexpected '{forbidden}' at {w}x{h}:\n{text}"
+            );
+        }
     }
 }
 
@@ -766,37 +765,11 @@ fn overview_view_renders_full_width_summary_tests_and_design_doc_hint() {
 
 #[test]
 fn modals_render_cleanly_at_80x24_and_160x45() {
-    let cases: [(&str, ModalState, &str); 6] = [
+    let cases: [(&str, ModalState, &str); 4] = [
         (
             "design doc",
             ModalState::DesignDoc { scroll: 0 },
             "Explain the graph architecture",
-        ),
-        (
-            "prompts",
-            ModalState::Prompts {
-                loading: false,
-                error: None,
-                pane: PromptsPane::List,
-                selected_index: 0,
-                scroll: 0,
-                prompts: vec![AuditPromptRecord {
-                    id: 1,
-                    audit_id: "aud_1".to_string(),
-                    node_key: "agy:security".to_string(),
-                    attempt: 1,
-                    phase: ReviewAuditPromptPhase::Pass1,
-                    prompt_md: "Audit auth checks carefully.".to_string(),
-                    injected_context: vec![InjectedContextItem {
-                        name: "security-skill".to_string(),
-                        kind: "skill".to_string(),
-                        description: "Security rules".to_string(),
-                        content_md: "Validate all inputs.".to_string(),
-                    }],
-                    created_at: ts(1_760_000_000),
-                }],
-            },
-            "Audit auth checks carefully",
         ),
         (
             "delete confirm",
@@ -815,11 +788,6 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
             },
             "Fix Plan",
         ),
-        (
-            "revision picker",
-            ModalState::RevisionPicker { selected_index: 0 },
-            "Select Revision",
-        ),
     ];
 
     for (name, modal, expected) in cases {
@@ -835,8 +803,16 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
             if name == "help overlay" {
                 assert!(
                     text.contains("1-3: Tab")
-                        && text.contains("v: Rev")
+                        && text.contains("a: Approve")
+                        && text.contains("x: Cancel")
+                        && text.contains("D: Del")
                         && text.contains("3:Overview")
+                        && !text.contains("v: Rev")
+                        && !text.contains("R: Reopen")
+                        && !text.contains("u: Audit")
+                        && !text.contains("o: Temporal")
+                        && !text.contains("p: Prompts")
+                        && !text.contains("r: Retry")
                         && !text.contains("3:Changes")
                         && !text.contains("Reading order"),
                     "help modal content mismatch at {w}x{h}:\n{text}"
@@ -887,7 +863,7 @@ fn untrusted_terminal_escape_sequences_are_stripped_before_rendering() {
 }
 
 #[test]
-fn finding_detail_and_prompts_modal_scroll_lower_content_into_view_at_80x24() {
+fn finding_detail_scrolls_lower_content_into_view_at_80x24() {
     let mut findings_state = sample_detail_with_graph(false);
     let long_body = (0..30)
         .map(|i| format!("DETAIL_LINE_{i}"))
@@ -926,58 +902,10 @@ fn finding_detail_and_prompts_modal_scroll_lower_content_into_view_at_80x24() {
             && after.contains("crates/ktui/src/auth/token.rs:2-3 (check)"),
         "finding detail max scroll did not clamp to References:\n{after}"
     );
-
-    let long_prompt = (0..30)
-        .map(|i| format!("PROMPT_LINE_{i}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut prompts_state = sample_detail_with_graph(false);
-    prompts_state.modal = Some(ModalState::Prompts {
-        loading: false,
-        error: None,
-        pane: PromptsPane::List,
-        selected_index: 0,
-        scroll: 0,
-        prompts: vec![AuditPromptRecord {
-            id: 1,
-            audit_id: "aud_1".to_string(),
-            node_key: "agy:security".to_string(),
-            attempt: 1,
-            phase: ReviewAuditPromptPhase::Pass1,
-            prompt_md: long_prompt.clone(),
-            injected_context: Vec::new(),
-            created_at: ts(1_760_000_000),
-        }],
-    });
-    let p_before = buffer_text(&render_to_buffer(&prompts_state, 80, 24));
-    assert!(!p_before.contains("PROMPT_LINE_29"));
-
-    prompts_state.modal = Some(ModalState::Prompts {
-        loading: false,
-        error: None,
-        pane: PromptsPane::Body,
-        selected_index: 0,
-        scroll: 40,
-        prompts: vec![AuditPromptRecord {
-            id: 1,
-            audit_id: "aud_1".to_string(),
-            node_key: "agy:security".to_string(),
-            attempt: 1,
-            phase: ReviewAuditPromptPhase::Pass1,
-            prompt_md: long_prompt,
-            injected_context: Vec::new(),
-            created_at: ts(1_760_000_000),
-        }],
-    });
-    let p_after = buffer_text(&render_to_buffer(&prompts_state, 80, 24));
-    assert!(
-        p_after.contains("PROMPT_LINE_29"),
-        "prompts modal scroll did not reveal bottom line:\n{p_after}"
-    );
 }
 
 #[test]
-fn findings_and_prompts_swap_focus_borders_and_show_tab_hints() {
+fn findings_swap_focus_borders_on_pane_toggle() {
     let mut state = sample_detail_with_graph(false);
     if let Some(detail_state) = state.detail.as_mut() {
         detail_state.select_tab(DetailTab::Findings);
@@ -1016,54 +944,6 @@ fn findings_and_prompts_swap_focus_borders_and_show_tab_hints() {
             .cell((f_detail.x, f_detail.y))
             .expect("detail tl")
             .fg,
-        FG_ACCENT
-    );
-
-    let prompt_sample = vec![AuditPromptRecord {
-        id: 1,
-        audit_id: "aud_1".to_string(),
-        node_key: "agy:security".to_string(),
-        attempt: 1,
-        phase: ReviewAuditPromptPhase::Pass1,
-        prompt_md: "Audit auth checks.".to_string(),
-        injected_context: Vec::new(),
-        created_at: ts(1_760_000_000),
-    }];
-    state.modal = Some(ModalState::Prompts {
-        loading: false,
-        error: None,
-        pane: PromptsPane::List,
-        selected_index: 0,
-        scroll: 0,
-        prompts: prompt_sample.clone(),
-    });
-    let (p_list_buf, p_layout) = render_to_buffer_and_layout(&state, 100, 30);
-    let p_list = p_layout.modal.prompts_list.expect("prompts list").area;
-    let p_body = p_layout.modal.prompts_body.expect("prompts body").area;
-    assert_eq!(
-        p_list_buf.cell((p_list.x, p_list.y)).expect("p list tl").fg,
-        FG_ACCENT
-    );
-    assert_eq!(
-        p_list_buf.cell((p_body.x, p_body.y)).expect("p body tl").fg,
-        FG_BORDER
-    );
-
-    state.modal = Some(ModalState::Prompts {
-        loading: false,
-        error: None,
-        pane: PromptsPane::Body,
-        selected_index: 0,
-        scroll: 0,
-        prompts: prompt_sample,
-    });
-    let (p_body_buf, _) = render_to_buffer_and_layout(&state, 100, 30);
-    assert_eq!(
-        p_body_buf.cell((p_list.x, p_list.y)).expect("p list tl").fg,
-        FG_BORDER
-    );
-    assert_eq!(
-        p_body_buf.cell((p_body.x, p_body.y)).expect("p body tl").fg,
         FG_ACCENT
     );
 

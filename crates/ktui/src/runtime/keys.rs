@@ -1,16 +1,14 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ktui::api::{
-    ReviewAuditMode, ReviewFindingHumanDecision, ReviewStatus, run_effective_node_key,
-};
+use ktui::api::ReviewFindingHumanDecision;
 use ktui::state::{
     AppState, DetailState, DetailTab, FindingsPane, FocusPane, InboxStatusFilter, ModalState,
-    PromptsPane, Route, ToastLevel, approve_disabled_reason, build_review_graph_layout,
-    can_approve_summary, can_interact_with_fix_queue, is_blocking_audit_status,
+    Route, ToastLevel, build_review_graph_layout, can_approve_summary, can_interact_with_fix_queue,
+    is_blocking_audit_status,
 };
 use ktui::ui::findings::{queue_counts, visible_findings};
 use ktui::ui::graph::flattened_nodes;
 
-use super::{ExternalUrlKind, RuntimeEffect};
+use super::RuntimeEffect;
 
 const PAGE_STEP: usize = 8;
 
@@ -33,18 +31,12 @@ fn step_list_index(current: usize, len: usize, key: KeyEvent) -> Option<usize> {
 }
 
 /// Computes the next scroll offset for scroll keys, or `None` for non-scroll keys.
-fn step_scroll_offset(current: usize, key: KeyEvent, allow_ctrl_du: bool) -> Option<usize> {
+fn step_scroll_offset(current: usize, key: KeyEvent) -> Option<usize> {
     let next = match key.code {
         KeyCode::Down | KeyCode::Char('j') => current.saturating_add(1),
         KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(1),
         KeyCode::PageDown => current.saturating_add(PAGE_STEP),
         KeyCode::PageUp => current.saturating_sub(PAGE_STEP),
-        KeyCode::Char('d') if allow_ctrl_du && key.modifiers.contains(KeyModifiers::CONTROL) => {
-            current.saturating_add(PAGE_STEP)
-        }
-        KeyCode::Char('u') if allow_ctrl_du && key.modifiers.contains(KeyModifiers::CONTROL) => {
-            current.saturating_sub(PAGE_STEP)
-        }
         KeyCode::Home => 0,
         KeyCode::End => usize::MAX,
         _ => return None,
@@ -98,47 +90,6 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => close_focus(state),
             _ => state.modal = Some(ModalState::Help),
         },
-        ModalState::Prompts {
-            loading,
-            error,
-            mut pane,
-            mut selected_index,
-            mut scroll,
-            prompts,
-        } => {
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
-                    close_focus(state);
-                    return;
-                }
-                KeyCode::Tab | KeyCode::BackTab => {
-                    pane = pane.toggle();
-                }
-                _ => match pane {
-                    PromptsPane::List => {
-                        if let Some(next) = step_list_index(selected_index, prompts.len(), key)
-                            && next != selected_index
-                        {
-                            selected_index = next;
-                            scroll = 0;
-                        }
-                    }
-                    PromptsPane::Body => {
-                        if let Some(next) = step_scroll_offset(scroll, key, true) {
-                            scroll = next;
-                        }
-                    }
-                },
-            }
-            state.modal = Some(ModalState::Prompts {
-                loading,
-                error,
-                pane,
-                selected_index,
-                scroll,
-                prompts,
-            });
-        }
         ModalState::ConfirmDelete { review_id, title } => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 close_focus(state);
@@ -146,80 +97,6 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => close_focus(state),
             _ => state.modal = Some(ModalState::ConfirmDelete { review_id, title }),
-        },
-        ModalState::ConfirmApprove { review_id, title } => match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let expected_revision = state
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d.detail.as_ref())
-                    .filter(|d| d.review.id == review_id)
-                    .map_or(0, |d| d.review.current_revision);
-                close_focus(state);
-                effects.push(RuntimeEffect::ApproveReview {
-                    review_id,
-                    expected_revision,
-                });
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => close_focus(state),
-            _ => state.modal = Some(ModalState::ConfirmApprove { review_id, title }),
-        },
-        ModalState::StartAudit {
-            mut mode,
-            mut base_revision,
-        } => match key.code {
-            KeyCode::Esc => close_focus(state),
-            KeyCode::Tab | KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') => {
-                mode = if mode == ReviewAuditMode::Delta {
-                    ReviewAuditMode::Full
-                } else {
-                    ReviewAuditMode::Delta
-                };
-                state.modal = Some(ModalState::StartAudit {
-                    mode,
-                    base_revision,
-                });
-            }
-            KeyCode::Char('+') | KeyCode::Up | KeyCode::Char('k') => {
-                base_revision = base_revision.saturating_add(1);
-                state.modal = Some(ModalState::StartAudit {
-                    mode,
-                    base_revision,
-                });
-            }
-            KeyCode::Char('-') | KeyCode::Down | KeyCode::Char('j') => {
-                base_revision = base_revision.saturating_sub(1).max(0);
-                state.modal = Some(ModalState::StartAudit {
-                    mode,
-                    base_revision,
-                });
-            }
-            KeyCode::Enter => {
-                close_focus(state);
-                if let Some(detail_state) = state.detail.as_ref()
-                    && let Some(detail) = detail_state.detail.as_ref()
-                {
-                    effects.push(RuntimeEffect::StartAudit {
-                        review_id: detail.review.id.clone(),
-                        revision: detail.revision.revision,
-                        mode,
-                        base_revision,
-                    });
-                } else if let Some(summary) = state.inbox.selected_review() {
-                    effects.push(RuntimeEffect::StartAudit {
-                        review_id: summary.review.id.clone(),
-                        revision: summary.review.current_revision,
-                        mode,
-                        base_revision,
-                    });
-                }
-            }
-            _ => {
-                state.modal = Some(ModalState::StartAudit {
-                    mode,
-                    base_revision,
-                });
-            }
         },
         ModalState::Search { mut query } => match key.code {
             KeyCode::Esc => {
@@ -297,33 +174,6 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                 });
             }
         },
-        ModalState::RevisionPicker { mut selected_index } => {
-            let max_entries = state
-                .detail
-                .as_ref()
-                .and_then(|d| d.detail.as_ref())
-                .map_or(0, |d| d.revisions.len());
-            match key.code {
-                KeyCode::Esc => close_focus(state),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if max_entries > 0 {
-                        selected_index = (selected_index + 1).min(max_entries - 1);
-                    }
-                    state.modal = Some(ModalState::RevisionPicker { selected_index });
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    selected_index = selected_index.saturating_sub(1);
-                    state.modal = Some(ModalState::RevisionPicker { selected_index });
-                }
-                KeyCode::Enter => {
-                    close_focus(state);
-                    confirm_revision_picker(state, selected_index, effects);
-                }
-                _ => {
-                    state.modal = Some(ModalState::RevisionPicker { selected_index });
-                }
-            }
-        }
     }
 }
 
@@ -347,26 +197,6 @@ pub(super) fn open_selected_inbox_review(state: &mut AppState, effects: &mut Vec
         };
         state.detail = Some(DetailState::new(review_id.clone()));
         effects.push(RuntimeEffect::OpenDetail { review_id });
-    }
-}
-
-pub(super) fn confirm_revision_picker(
-    state: &mut AppState,
-    selected_index: usize,
-    effects: &mut Vec<RuntimeEffect>,
-) {
-    if let Some(detail_state) = state.detail.as_mut()
-        && let Some(detail) = detail_state.detail.as_ref()
-        && let Some(rev) = detail.revisions.get(selected_index)
-    {
-        let review_id = detail.review.id.clone();
-        detail_state.viewed_revision = rev.revision;
-        detail_state.follow_latest = rev.revision >= detail.review.current_revision;
-        detail_state.pending_revision_notice = None;
-        effects.push(RuntimeEffect::FetchReview {
-            review_id,
-            revision: rev.revision,
-        });
     }
 }
 
@@ -446,7 +276,7 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             if let Some(summary) = state.inbox.selected_review() {
                 effects.push(RuntimeEffect::UpdateReviewStatus {
                     review_id: summary.review.id.clone(),
-                    status: ReviewStatus::Archived,
+                    status: ktui::api::ReviewStatus::Archived,
                     expected_revision: summary.review.current_revision,
                 });
             }
@@ -505,135 +335,6 @@ fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runt
             }
             return;
         }
-        KeyCode::Char('v') => {
-            if let Some(detail_state) = state.detail.as_ref()
-                && let Some(detail) = detail_state.detail.as_ref()
-            {
-                let selected_index = detail
-                    .revisions
-                    .iter()
-                    .position(|r| r.revision == detail_state.viewed_revision)
-                    .unwrap_or_else(|| detail.revisions.len().saturating_sub(1));
-                state.modal = Some(ModalState::RevisionPicker { selected_index });
-                state.focus = FocusPane::Modal;
-            }
-            return;
-        }
-        KeyCode::Char('a') => {
-            if let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref()) {
-                if let Some(reason) = approve_disabled_reason(detail) {
-                    state.set_toast(ToastLevel::Warning, reason);
-                } else {
-                    state.modal = Some(ModalState::ConfirmApprove {
-                        review_id: detail.review.id.clone(),
-                        title: detail.review.title.clone(),
-                    });
-                    state.focus = FocusPane::Modal;
-                }
-            }
-            return;
-        }
-        KeyCode::Char('R') => {
-            if let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref()) {
-                effects.push(RuntimeEffect::UpdateReviewStatus {
-                    review_id: detail.review.id.clone(),
-                    status: ReviewStatus::Open,
-                    expected_revision: detail.review.current_revision,
-                });
-            }
-            return;
-        }
-        KeyCode::Char('A') => {
-            if let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref()) {
-                effects.push(RuntimeEffect::UpdateReviewStatus {
-                    review_id: detail.review.id.clone(),
-                    status: ReviewStatus::Archived,
-                    expected_revision: detail.review.current_revision,
-                });
-            }
-            return;
-        }
-        KeyCode::Char('D') => {
-            if let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref()) {
-                state.modal = Some(ModalState::ConfirmDelete {
-                    review_id: detail.review.id.clone(),
-                    title: detail.review.title.clone(),
-                });
-                state.focus = FocusPane::Modal;
-            }
-            return;
-        }
-        KeyCode::Char('u') => {
-            let base_revision = state
-                .detail
-                .as_ref()
-                .map_or(0, |d| d.viewed_revision.saturating_sub(1));
-            state.modal = Some(ModalState::StartAudit {
-                mode: ReviewAuditMode::Full,
-                base_revision,
-            });
-            state.focus = FocusPane::Modal;
-            return;
-        }
-        KeyCode::Char('x') => {
-            if let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref())
-                && let Some(audit) = detail.latest_audit.as_ref()
-            {
-                if is_blocking_audit_status(audit.audit.status) {
-                    effects.push(RuntimeEffect::CancelAudit {
-                        audit_id: audit.audit.id.clone(),
-                    });
-                } else {
-                    state.set_toast(ToastLevel::Info, "No running audit to cancel.");
-                }
-            }
-            return;
-        }
-        KeyCode::Char('o') => {
-            let (url, kind) = state
-                .detail
-                .as_ref()
-                .and_then(|d| d.detail.as_ref())
-                .map_or((None, ExternalUrlKind::Temporal), |detail| {
-                    if !detail.audit_workflow_url.is_empty() {
-                        (
-                            Some(detail.audit_workflow_url.clone()),
-                            ExternalUrlKind::Temporal,
-                        )
-                    } else if let Some(audit) = detail.latest_audit.as_ref()
-                        && !audit.workflow_url.is_empty()
-                    {
-                        (Some(audit.workflow_url.clone()), ExternalUrlKind::Temporal)
-                    } else if !detail.url.is_empty() {
-                        (Some(detail.url.clone()), ExternalUrlKind::Review)
-                    } else {
-                        (None, ExternalUrlKind::Temporal)
-                    }
-                });
-            effects.push(RuntimeEffect::OpenExternalUrl { url, kind });
-            return;
-        }
-        KeyCode::Char('p') => {
-            if let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref())
-                && let Some(audit) = detail.latest_audit.as_ref()
-            {
-                state.modal = Some(ModalState::Prompts {
-                    loading: true,
-                    error: None,
-                    pane: PromptsPane::List,
-                    selected_index: 0,
-                    scroll: 0,
-                    prompts: Vec::new(),
-                });
-                state.focus = FocusPane::Modal;
-                effects.push(RuntimeEffect::FetchPrompts {
-                    audit_id: audit.audit.id.clone(),
-                });
-            } else {
-                state.set_toast(ToastLevel::Info, "No audit prompts yet.");
-            }
-            return;
-        }
         _ => {}
     }
 
@@ -642,13 +343,13 @@ fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runt
         .as_ref()
         .map_or(DetailTab::Graph, |d| d.active_tab);
     match tab {
-        DetailTab::Graph => handle_graph_key(state, key, effects),
+        DetailTab::Graph => handle_graph_key(state, key),
         DetailTab::Findings => handle_findings_key(state, key, effects),
         DetailTab::Overview => handle_overview_key(state, key),
     }
 }
 
-fn handle_graph_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
+fn handle_graph_key(state: &mut AppState, key: KeyEvent) {
     let Some(detail_state) = state.detail.as_mut() else {
         return;
     };
@@ -719,24 +420,6 @@ fn handle_graph_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             }
         }
         KeyCode::Enter => activate_selected_graph_node(state),
-        KeyCode::Char('r') => {
-            if current.can_retry {
-                let node_key = current.node_key.clone();
-                let audit_id = audit.audit.id.clone();
-                let reviewer = audit
-                    .runs
-                    .iter()
-                    .find(|run| run_effective_node_key(run) == node_key)
-                    .map_or_else(|| node_key.clone(), |run| run.reviewer.clone());
-                effects.push(RuntimeEffect::RetryAuditRun {
-                    audit_id,
-                    node_key,
-                    reviewer,
-                });
-            } else {
-                state.set_toast(ToastLevel::Info, "Selected node cannot be retried.");
-            }
-        }
         _ => {}
     }
 }
@@ -847,9 +530,7 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Ru
                         }
                     }
                     FindingsPane::Detail => {
-                        if let Some(next) =
-                            step_scroll_offset(detail_state.detail_scroll, key, false)
-                        {
+                        if let Some(next) = step_scroll_offset(detail_state.detail_scroll, key) {
                             detail_state.detail_scroll = next;
                         }
                     }
@@ -870,11 +551,10 @@ fn handle_overview_key(state: &mut AppState, key: KeyEvent) {
 mod tests {
     use chrono::{DateTime, Utc};
     use ktui::api::{
-        AuditPromptRecord, Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditPromptPhase,
-        ReviewAuditStatus, ReviewDetail, ReviewFinding, ReviewFindingCategory,
-        ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
-        ReviewFindingTriageStatus, ReviewRevision, ReviewRevisionInfo, RevisionStatus,
-        SnapshotOrigin,
+        Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditStatus,
+        ReviewDetail, ReviewFinding, ReviewFindingCategory, ReviewFindingLikelihood,
+        ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus, ReviewRevision,
+        ReviewRevisionInfo, ReviewStatus, RevisionStatus, SnapshotOrigin,
     };
 
     use super::*;
@@ -1035,41 +715,6 @@ mod tests {
             state.detail.as_ref().map(|d| d.active_tab),
             Some(DetailTab::Overview)
         );
-    }
-
-    #[test]
-    fn revision_picker_sets_follow_latest_false_for_older_and_true_for_latest() {
-        let mut state = state_with_findings(ReviewStatus::Open, None, false);
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('v')));
-        assert_eq!(
-            state.modal,
-            Some(ModalState::RevisionPicker { selected_index: 1 })
-        );
-        assert_eq!(state.focus, FocusPane::Modal);
-
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('k')));
-        let old_effects = handle_key_event(&mut state, key(KeyCode::Enter));
-        assert_eq!(
-            old_effects,
-            vec![RuntimeEffect::FetchReview {
-                review_id: "rev_1".to_string(),
-                revision: 1,
-            }]
-        );
-        assert!(state.detail.as_ref().is_some_and(|d| !d.follow_latest));
-        assert_eq!(state.detail.as_ref().map(|d| d.viewed_revision), Some(1));
-
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('v')));
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('j')));
-        let latest_effects = handle_key_event(&mut state, key(KeyCode::Enter));
-        assert_eq!(
-            latest_effects,
-            vec![RuntimeEffect::FetchReview {
-                review_id: "rev_1".to_string(),
-                revision: 2,
-            }]
-        );
-        assert!(state.detail.as_ref().is_some_and(|d| d.follow_latest));
     }
 
     #[test]
@@ -1300,122 +945,6 @@ mod tests {
     }
 
     #[test]
-    fn prompts_modal_tab_switches_pane_and_routes_navigation_keys() {
-        let mut state = AppState::new();
-        state.modal = Some(ModalState::Prompts {
-            loading: false,
-            error: None,
-            pane: PromptsPane::List,
-            selected_index: 0,
-            scroll: 0,
-            prompts: (0..10)
-                .map(|i| AuditPromptRecord {
-                    id: i,
-                    audit_id: "aud_1".to_string(),
-                    node_key: format!("r{i}"),
-                    attempt: 1,
-                    phase: ReviewAuditPromptPhase::Pass1,
-                    prompt_md: String::new(),
-                    injected_context: Vec::new(),
-                    created_at: ts(),
-                })
-                .collect(),
-        });
-        state.focus = FocusPane::Modal;
-
-        let _ = handle_key_event(&mut state, key(KeyCode::Tab));
-        let body_cases = [
-            (KeyCode::Char('j'), 1),
-            (KeyCode::Down, 2),
-            (KeyCode::Char('k'), 1),
-            (KeyCode::Up, 0),
-            (KeyCode::PageDown, PAGE_STEP),
-            (KeyCode::PageUp, 0),
-            (KeyCode::End, usize::MAX),
-            (KeyCode::Home, 0),
-        ];
-        for (code, expected_scroll) in body_cases {
-            let _ = handle_key_event(&mut state, key(code));
-            assert!(
-                matches!(
-                    state.modal,
-                    Some(ModalState::Prompts {
-                        pane: PromptsPane::Body,
-                        selected_index: 0,
-                        scroll,
-                        ..
-                    }) if scroll == expected_scroll
-                ),
-                "body key {code:?} produced wrong state: {:?}",
-                state.modal
-            );
-        }
-
-        let _ = handle_key_event(
-            &mut state,
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
-        );
-        assert!(matches!(
-            state.modal,
-            Some(ModalState::Prompts { scroll, .. }) if scroll == PAGE_STEP
-        ));
-        let _ = handle_key_event(
-            &mut state,
-            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
-        );
-        assert!(matches!(
-            state.modal,
-            Some(ModalState::Prompts { scroll: 0, .. })
-        ));
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('J')));
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('K')));
-        assert!(matches!(
-            state.modal,
-            Some(ModalState::Prompts { scroll: 0, .. })
-        ));
-
-        let _ = handle_key_event(&mut state, key(KeyCode::PageDown));
-        let _ = handle_key_event(&mut state, key(KeyCode::BackTab));
-        let _ = handle_key_event(&mut state, key(KeyCode::Char('j')));
-        assert!(matches!(
-            state.modal,
-            Some(ModalState::Prompts {
-                pane: PromptsPane::List,
-                selected_index: 1,
-                scroll: 0,
-                ..
-            })
-        ));
-        let _ = handle_key_event(&mut state, key(KeyCode::PageDown));
-        assert!(matches!(
-            state.modal,
-            Some(ModalState::Prompts {
-                selected_index: 9,
-                scroll: 0,
-                ..
-            })
-        ));
-        let _ = handle_key_event(&mut state, key(KeyCode::Home));
-        assert!(matches!(
-            state.modal,
-            Some(ModalState::Prompts {
-                selected_index: 0,
-                scroll: 0,
-                ..
-            })
-        ));
-        let _ = handle_key_event(&mut state, key(KeyCode::End));
-        assert!(matches!(
-            state.modal,
-            Some(ModalState::Prompts {
-                selected_index: 9,
-                scroll: 0,
-                ..
-            })
-        ));
-    }
-
-    #[test]
     fn handle_inbox_x_d_r_and_u_enforce_control_plane_rules() {
         use ktui::api::{ReviewAuditSummary, ReviewSummary};
 
@@ -1505,6 +1034,38 @@ mod tests {
             let fx = handle_key_event(&mut removed_keys, key(code));
             assert!(fx.is_empty(), "key {code:?}: {fx:?}");
             assert!(removed_keys.modal.is_none(), "key {code:?} opened modal");
+        }
+    }
+
+    #[test]
+    fn detail_and_graph_ignore_removed_action_keys() {
+        let mut state = state_with_findings(
+            ReviewStatus::Open,
+            Some(ReviewAuditStatus::Reviewing),
+            true,
+        );
+        if let Some(d) = state.detail.as_mut() {
+            d.select_tab(DetailTab::Graph);
+        }
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Char('A'),
+            KeyCode::Char('R'),
+            KeyCode::Char('D'),
+            KeyCode::Char('v'),
+            KeyCode::Char('u'),
+            KeyCode::Char('x'),
+            KeyCode::Char('o'),
+            KeyCode::Char('p'),
+            KeyCode::Char('r'),
+        ] {
+            let effects = handle_key_event(&mut state, key(code));
+            assert!(effects.is_empty(), "detail key {code:?} emitted {effects:?}");
+            assert!(
+                state.modal.is_none(),
+                "detail key {code:?} opened modal {:?}",
+                state.modal
+            );
         }
     }
 }

@@ -132,10 +132,7 @@ pub struct GraphLayoutHits {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModalLayout {
     pub popup: Option<Rect>,
-    pub prompts_list: Option<ListRegion>,
-    pub prompts_body: Option<ScrollRegion>,
     pub design_doc: Option<ScrollRegion>,
-    pub revision_picker: Option<ListRegion>,
     pub submit_use_queued: Option<Rect>,
     pub submit_no_fixes: Option<Rect>,
 }

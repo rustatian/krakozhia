@@ -4,14 +4,14 @@ pub use krakozhia_api::events::{
     WorkspaceProjectSummary, WorkspaceSnapshot,
 };
 pub use krakozhia_api::types::{
-    AuditPromptRecord, InjectedContextItem, Review, ReviewAudit, ReviewAuditDetailResponse,
-    ReviewAuditGraphEdge, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditPromptPhase,
-    ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary, ReviewDetail,
-    ReviewDiagram, ReviewDiagramEdge, ReviewDiagramGroup, ReviewDiagramNode,
-    ReviewDiagramReference, ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
-    ReviewFindingLikelihood, ReviewFindingReference, ReviewFindingSeverity, ReviewFindingSide,
-    ReviewFindingTriageStatus, ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary,
-    ReviewTestEntry, RevisionStatus, ServerMeta, SnapshotOrigin, StoreStats,
+    Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditGraphEdge, ReviewAuditMode,
+    ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus,
+    ReviewAuditSummary, ReviewDetail, ReviewDiagram, ReviewDiagramEdge, ReviewDiagramGroup,
+    ReviewDiagramNode, ReviewDiagramReference, ReviewFinding, ReviewFindingCategory,
+    ReviewFindingHumanDecision, ReviewFindingLikelihood, ReviewFindingReference,
+    ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus, ReviewRevision,
+    ReviewRevisionInfo, ReviewStatus, ReviewSummary, ReviewTestEntry, RevisionStatus,
+    SnapshotOrigin, StoreStats,
 };
 
 /// Parameters for `GET /api/v1/workspace/events`.
@@ -61,16 +61,6 @@ impl GetReviewParams {
             include_files: false,
         }
     }
-}
-
-/// Parameters for `POST /api/v1/reviews/{id}/audits`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartReviewAuditParams {
-    pub review_id: String,
-    pub revision: i32,
-    pub mode: ReviewAuditMode,
-    pub base_revision: i32,
-    pub reviewers: Vec<String>,
 }
 
 /// Parameters for `POST /api/v1/reviews/{id}/fix-plan`.

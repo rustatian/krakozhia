@@ -7,10 +7,9 @@ use krakozhia_api::error::ErrorEnvelope;
 use krakozhia_api::events::{ReviewEvent, ReviewInitialState, WorkspaceDelta, WorkspaceSnapshot};
 use krakozhia_api::secrets::redact_error;
 use krakozhia_api::types::{
-    AuditPromptRecord, MAX_HTTP_BODY_BYTES, RetryAuditNodeRequest, Review,
-    ReviewAuditDetailResponse, ReviewDetail, ReviewFindingHumanDecision, ReviewStatus,
-    ReviewSummary, SetFindingDecisionRequest, StageConfirmedRequest, StartAuditRequest,
-    SubmitFixPlanRequest, UpdateReviewStatusRequest,
+    MAX_HTTP_BODY_BYTES, Review, ReviewAuditDetailResponse, ReviewDetail,
+    ReviewFindingHumanDecision, ReviewStatus, ReviewSummary, SetFindingDecisionRequest,
+    StageConfirmedRequest, SubmitFixPlanRequest, UpdateReviewStatusRequest,
 };
 use krakozhia_api::url::encode_path_segment;
 use reqwest::{Client, Response, StatusCode};
@@ -20,8 +19,8 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 
 use super::error::ApiError;
 use super::types::{
-    GetReviewParams, ListReviewsFilter, ReviewStreamItem, ServerMeta, StartReviewAuditParams,
-    SubmitFixPlanParams, WorkspaceRequest, WorkspaceStreamItem,
+    GetReviewParams, ListReviewsFilter, ReviewStreamItem, SubmitFixPlanParams, WorkspaceRequest,
+    WorkspaceStreamItem,
 };
 use super::url::normalize_server_url;
 
@@ -108,12 +107,6 @@ impl ApiClient {
             http,
             stream_http,
         })
-    }
-
-    pub async fn get_meta(&self) -> Result<ServerMeta, ApiError> {
-        let url = format!("{}/api/v1/meta", self.base_url);
-        let resp = self.http.get(url).send().await?;
-        decode_bounded_json(resp).await
     }
 
     pub fn watch_workspace(
@@ -264,25 +257,6 @@ impl ApiClient {
         Ok(review_id.to_string())
     }
 
-    pub async fn start_review_audit(
-        &self,
-        params: StartReviewAuditParams,
-    ) -> Result<ReviewAuditDetailResponse, ApiError> {
-        let url = format!(
-            "{}/api/v1/reviews/{}/audits",
-            self.base_url,
-            encode_path_segment(&params.review_id)
-        );
-        let body = StartAuditRequest {
-            revision: params.revision,
-            mode: params.mode,
-            base_revision: params.base_revision,
-            reviewers: params.reviewers,
-        };
-        let resp = self.http.post(url).json(&body).send().await?;
-        decode_bounded_json(resp).await
-    }
-
     pub async fn cancel_review_audit(
         &self,
         audit_id: &str,
@@ -299,39 +273,6 @@ impl ApiClient {
             .json(&CancelAuditBody { reason })
             .send()
             .await?;
-        decode_bounded_json(resp).await
-    }
-
-    pub async fn retry_review_audit_run(
-        &self,
-        audit_id: &str,
-        node_key: &str,
-        reviewer: &str,
-    ) -> Result<ReviewAuditDetailResponse, ApiError> {
-        let url = format!(
-            "{}/api/v1/audits/{}/runs/{}/retry",
-            self.base_url,
-            encode_path_segment(audit_id),
-            encode_path_segment(node_key)
-        );
-        let body = RetryAuditNodeRequest {
-            reviewer: reviewer.to_string(),
-            node_key: node_key.to_string(),
-        };
-        let resp = self.http.post(url).json(&body).send().await?;
-        decode_bounded_json(resp).await
-    }
-
-    pub async fn get_review_audit_prompts(
-        &self,
-        audit_id: &str,
-    ) -> Result<Vec<AuditPromptRecord>, ApiError> {
-        let url = format!(
-            "{}/api/v1/audits/{}/prompts",
-            self.base_url,
-            encode_path_segment(audit_id)
-        );
-        let resp = self.http.get(url).send().await?;
         decode_bounded_json(resp).await
     }
 

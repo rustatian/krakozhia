@@ -534,7 +534,7 @@ mod tests {
 
     #[test]
     fn cmp_review_summary_desc_groups_active_before_approved_before_archived() {
-        let mut rows = vec![
+        let mut rows = [
             make_summary("arch_new", "p", ReviewStatus::Archived, 900),
             make_summary("appr_new", "p", ReviewStatus::Approved, 800),
             make_summary("open_old", "p", ReviewStatus::Open, 100),
@@ -568,12 +568,14 @@ mod tests {
 
     #[test]
     fn remove_review_clamps_selected_index_after_deleting_last_row() {
-        let mut inbox = InboxState::default();
-        inbox.reviews = vec![
-            make_summary("r1", "p", ReviewStatus::Open, 200),
-            make_summary("r2", "p", ReviewStatus::Open, 100),
-        ];
-        inbox.selected_index = 1;
+        let mut inbox = InboxState {
+            reviews: vec![
+                make_summary("r1", "p", ReviewStatus::Open, 200),
+                make_summary("r2", "p", ReviewStatus::Open, 100),
+            ],
+            selected_index: 1,
+            ..Default::default()
+        };
         inbox.remove_review("r2");
         assert_eq!(inbox.selected_index, 0);
         inbox.remove_review("r1");

@@ -1,7 +1,6 @@
 use crate::api::{
-    ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus, ReviewDetail,
-    ReviewFinding, ReviewFindingHumanDecision, ReviewFindingTriageStatus, ReviewStatus,
-    ReviewSummary, RevisionStatus, run_effective_node_key,
+    ReviewAuditStatus, ReviewDetail, ReviewFinding, ReviewFindingHumanDecision,
+    ReviewFindingTriageStatus, ReviewStatus, ReviewSummary, RevisionStatus,
 };
 
 /// Returns true when an audit status blocks approving the review.
@@ -30,21 +29,6 @@ pub fn is_actionable_finding(finding: &ReviewFinding) -> bool {
             || finding.human_decision == ReviewFindingHumanDecision::Approved)
 }
 
-/// Returns true when a run can be retried in the given audit lifecycle status.
-pub fn can_retry_in_audit(run: &ReviewAuditRun, audit_status: ReviewAuditStatus) -> bool {
-    let retryable_node = !matches!(
-        run.node_kind,
-        ReviewAuditNodeKind::Gate | ReviewAuditNodeKind::Planner
-    ) && !matches!(run_effective_node_key(run), "gate" | "planner");
-    matches!(
-        audit_status,
-        ReviewAuditStatus::AwaitingTriage
-            | ReviewAuditStatus::AwaitingHuman
-            | ReviewAuditStatus::Failed
-    ) && run.status == ReviewAuditRunStatus::Failed
-        && retryable_node
-}
-
 /// Returns true when the human reviewer can interact with the fix queue bar.
 pub fn can_interact_with_fix_queue(
     review_status: ReviewStatus,
@@ -66,15 +50,6 @@ pub fn can_interact_with_fix_queue(
 
 /// Returns the blocking reason when review approval must stay disabled.
 pub fn approve_disabled_reason(detail: &ReviewDetail) -> Option<&'static str> {
-    let max_revision = detail
-        .revisions
-        .iter()
-        .map(|rev| rev.revision)
-        .max()
-        .unwrap_or(detail.review.current_revision);
-    if detail.revision.revision > 0 && max_revision > detail.revision.revision {
-        return Some("Switch to the latest revision before approving.");
-    }
     if detail.revision.status == RevisionStatus::Draft {
         return Some("Cannot approve a draft revision before it is ready.");
     }
@@ -242,111 +217,6 @@ mod tests {
     }
 
     #[test]
-    fn can_retry_in_audit_table() {
-        let cases = [
-            (
-                "failed specialist in awaiting_human",
-                ReviewAuditStatus::AwaitingHuman,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Specialist,
-                "agy:security",
-                "agy",
-                true,
-            ),
-            (
-                "failed reviewer in awaiting_triage",
-                ReviewAuditStatus::AwaitingTriage,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Reviewer,
-                "codex:full",
-                "codex",
-                true,
-            ),
-            (
-                "failed synthesizer in failed audit",
-                ReviewAuditStatus::Failed,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Synthesizer,
-                "synthesizer",
-                "agy",
-                true,
-            ),
-            (
-                "failed gate node blocked",
-                ReviewAuditStatus::Failed,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Gate,
-                "check",
-                "gate",
-                false,
-            ),
-            (
-                "failed planner fallback key blocked",
-                ReviewAuditStatus::AwaitingHuman,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Reviewer,
-                "",
-                "planner",
-                false,
-            ),
-            (
-                "completed run cannot retry",
-                ReviewAuditStatus::AwaitingHuman,
-                ReviewAuditRunStatus::Completed,
-                ReviewAuditNodeKind::Specialist,
-                "agy:security",
-                "agy",
-                false,
-            ),
-            (
-                "reviewing audit blocks retry",
-                ReviewAuditStatus::Reviewing,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Specialist,
-                "agy:security",
-                "agy",
-                false,
-            ),
-            (
-                "completed audit blocks retry",
-                ReviewAuditStatus::Completed,
-                ReviewAuditRunStatus::Failed,
-                ReviewAuditNodeKind::Specialist,
-                "agy:security",
-                "agy",
-                false,
-            ),
-        ];
-        for (name, audit_status, status, node_kind, node_key, reviewer, expected) in cases {
-            let run = ReviewAuditRun {
-                id: 1,
-                audit_id: "aud_1".to_string(),
-                reviewer: reviewer.to_string(),
-                node_key: node_key.to_string(),
-                node_kind,
-                label: String::new(),
-                model: String::new(),
-                reasoning_effort: String::new(),
-                focus_md: String::new(),
-                target_bundles: Vec::new(),
-                assigned_skills: Vec::new(),
-                raw_finding_count: 0,
-                skip_reason: String::new(),
-                status,
-                stage_message: String::new(),
-                session_id: String::new(),
-                summary_md: String::new(),
-                error_message: String::new(),
-                has_prompt: false,
-                started_at: None,
-                finished_at: None,
-                updated_at: ts(),
-            };
-            assert_eq!(can_retry_in_audit(&run, audit_status), expected, "{name}");
-        }
-    }
-
-    #[test]
     fn can_interact_with_fix_queue_table() {
         let cases = [
             (
@@ -427,15 +297,7 @@ mod tests {
                 None,
             ),
             (
-                "older revision beats draft, archived, and audit",
-                ReviewStatus::Archived,
-                1,
-                RevisionStatus::Draft,
-                Some(ReviewAuditStatus::Reviewing),
-                Some("Switch to the latest revision before approving."),
-            ),
-            (
-                "draft revision beats archived and audit",
+                "draft revision blocks approve",
                 ReviewStatus::Archived,
                 2,
                 RevisionStatus::Draft,

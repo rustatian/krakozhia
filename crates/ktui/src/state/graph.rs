@@ -5,8 +5,6 @@ use crate::api::{
     finding_matches_node_filter, run_display_label, run_effective_node_key,
 };
 
-use super::guards::can_retry_in_audit;
-
 /// Single vertical column inside a `GraphLayout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphColumn {
@@ -28,7 +26,6 @@ pub struct GraphNodeView {
     pub status: ReviewAuditRunStatus,
     pub raw_finding_count: i32,
     pub note: Option<String>,
-    pub can_retry: bool,
     pub can_filter_findings: bool,
     pub column: usize,
     pub row: usize,
@@ -394,7 +391,6 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
                 status: run.status,
                 raw_finding_count: raw_count,
                 note: node_status_note(run),
-                can_retry: can_retry_in_audit(run, audit.audit.status),
                 can_filter_findings: can_filter_findings(run),
                 column: col_index,
                 row: row_index,
@@ -812,7 +808,6 @@ mod tests {
                 ("agy:security", "agy:security")
             ]
         );
-        assert!(layout.columns[2].nodes[0].can_retry);
     }
 
     #[test]

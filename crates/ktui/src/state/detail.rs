@@ -42,19 +42,10 @@ impl FindingsPane {
     }
 }
 
-/// Banner notifying the user that a newer revision is ready.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RevisionNotice {
-    pub revision: i32,
-    pub message: String,
-}
-
 /// State owned by the active review detail workbench.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailState {
     pub review_id: String,
-    pub viewed_revision: i32,
-    pub follow_latest: bool,
     pub active_tab: DetailTab,
     pub detail: Option<ReviewDetail>,
     pub selected_finding_index: usize,
@@ -63,7 +54,6 @@ pub struct DetailState {
     pub findings_pane: FindingsPane,
     pub show_hidden_findings: bool,
     pub detail_scroll: usize,
-    pub pending_revision_notice: Option<RevisionNotice>,
     pub agent_status: Option<AgentStatus>,
     pub watchers: i32,
     pub(crate) stream_disconnected: bool,
@@ -73,12 +63,10 @@ pub struct DetailState {
 }
 
 impl DetailState {
-    /// Creates an empty detail state for `review_id` following the latest revision.
+    /// Creates an empty detail state for `review_id`.
     pub fn new(review_id: impl Into<String>) -> Self {
         Self {
             review_id: review_id.into(),
-            viewed_revision: 0,
-            follow_latest: true,
             active_tab: DetailTab::Graph,
             detail: None,
             selected_finding_index: 0,
@@ -87,7 +75,6 @@ impl DetailState {
             findings_pane: FindingsPane::List,
             show_hidden_findings: false,
             detail_scroll: 0,
-            pending_revision_notice: None,
             agent_status: None,
             watchers: 0,
             stream_disconnected: false,
@@ -105,16 +92,10 @@ impl DetailState {
         }
     }
 
-    /// Replaces the loaded detail and clears stale revision notices while following latest.
+    /// Replaces the loaded detail and prunes stale node filters.
     pub fn apply_detail(&mut self, detail: ReviewDetail) {
         if !detail.review.id.is_empty() {
             self.review_id = detail.review.id.clone();
-        }
-        if detail.revision.revision > 0 {
-            self.viewed_revision = detail.revision.revision;
-        }
-        if self.follow_latest {
-            self.pending_revision_notice = None;
         }
         self.detail = Some(detail);
         self.prune_stale_findings_node_filter();
@@ -257,37 +238,20 @@ mod tests {
     }
 
     #[test]
-    fn new_detail_defaults_to_graph_and_follow_latest() {
+    fn new_detail_defaults_to_graph() {
         let state = DetailState::new("rev_1");
         assert_eq!(state.active_tab, DetailTab::Graph);
-        assert!(state.follow_latest);
         assert_eq!(DetailTab::ALL.len(), 3);
     }
 
     #[test]
-    fn apply_detail_updates_revision_and_clears_notice_only_when_following_latest() {
-        let mut state = DetailState::new("rev_1");
-        state.pending_revision_notice = Some(RevisionNotice {
-            revision: 3,
-            message: "New revision r3 is ready.".to_string(),
-        });
+    fn apply_detail_updates_review_id_and_stores_detail() {
+        let mut state = DetailState::new("pending");
         state.apply_detail(make_detail(3, 3));
-        assert_eq!(state.viewed_revision, 3);
-        assert!(state.pending_revision_notice.is_none());
-
-        state.follow_latest = false;
-        state.pending_revision_notice = Some(RevisionNotice {
-            revision: 4,
-            message: "New revision r4 is ready.".to_string(),
-        });
-        state.apply_detail(make_detail(4, 2));
-        assert_eq!(state.viewed_revision, 2);
+        assert_eq!(state.review_id, "rev_1");
         assert_eq!(
-            state
-                .pending_revision_notice
-                .as_ref()
-                .map(|notice| notice.revision),
-            Some(4)
+            state.detail.as_ref().map(|d| d.revision.revision),
+            Some(3)
         );
     }
 

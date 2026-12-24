@@ -168,7 +168,7 @@ pub fn render_graph(
         .and_then(|d| d.latest_audit.as_ref())
     else {
         frame.render_widget(
-            Paragraph::new("No audit yet. Press u to start an audit.")
+            Paragraph::new("No audit yet.")
                 .style(muted_style())
                 .block(
                     Block::default()
@@ -778,10 +778,7 @@ fn render_selected_bar(
     if node.can_filter_findings {
         line2_parts.push("Enter:Filter".to_string());
     }
-    if node.can_retry {
-        line2_parts.push("r:Retry".to_string());
-    }
-    line2_parts.push("hjkl/arrows:Move  p:Prompts".to_string());
+    line2_parts.push("hjkl/arrows:Move".to_string());
 
     let lines = if inner.height >= 2 {
         vec![

@@ -1,13 +1,12 @@
 use std::time::Duration;
 
 use crate::api::{
-    AgentStatus, AuditPromptRecord, ReviewAuditDetailResponse, ReviewAuditMode,
-    ReviewAuditRunStatus, ReviewAuditStatus, ReviewDetail, ReviewEvent, ReviewStatus,
-    ReviewStreamItem, WorkspaceDelta, WorkspaceSnapshot,
+    AgentStatus, ReviewAuditDetailResponse, ReviewAuditRunStatus, ReviewAuditStatus, ReviewDetail,
+    ReviewEvent, ReviewStatus, ReviewStreamItem, WorkspaceDelta, WorkspaceSnapshot,
 };
 use crate::rex::{RexBlockedKind, RexStatusReport, RexStatusState};
 
-use super::detail::{DetailState, RevisionNotice};
+use super::detail::DetailState;
 use super::guards::{approve_disabled_reason, can_approve_summary, is_blocking_audit_status};
 use super::inbox::InboxState;
 
@@ -50,24 +49,6 @@ pub struct ToastState {
     pub message: String,
 }
 
-/// Active sub-window inside the `Audit Prompts` modal.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum PromptsPane {
-    #[default]
-    List,
-    Body,
-}
-
-impl PromptsPane {
-    /// Switches focus between the reviewer list and prompt body pane.
-    pub const fn toggle(self) -> Self {
-        match self {
-            Self::List => Self::Body,
-            Self::Body => Self::List,
-        }
-    }
-}
-
 /// Active overlay dialog state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
@@ -75,22 +56,6 @@ pub enum ModalState {
     ConfirmDelete {
         review_id: String,
         title: String,
-    },
-    ConfirmApprove {
-        review_id: String,
-        title: String,
-    },
-    StartAudit {
-        mode: ReviewAuditMode,
-        base_revision: i32,
-    },
-    Prompts {
-        loading: bool,
-        error: Option<String>,
-        pane: PromptsPane,
-        selected_index: usize,
-        scroll: usize,
-        prompts: Vec<AuditPromptRecord>,
     },
     Search {
         query: String,
@@ -101,9 +66,6 @@ pub enum ModalState {
     SubmitFixPlan {
         queued_count: usize,
         use_queued: bool,
-    },
-    RevisionPicker {
-        selected_index: usize,
     },
 }
 
@@ -266,12 +228,8 @@ impl AppState {
             self.modal,
             Some(
                 ModalState::ConfirmDelete { .. }
-                    | ModalState::ConfirmApprove { .. }
-                    | ModalState::StartAudit { .. }
-                    | ModalState::Prompts { .. }
                     | ModalState::DesignDoc { .. }
                     | ModalState::SubmitFixPlan { .. }
-                    | ModalState::RevisionPicker { .. }
             )
         ) {
             self.modal = None;
@@ -316,19 +274,6 @@ impl AppState {
                             let is_newer = detail.revision.revision < init.current_revision;
                             detail.review.current_revision = init.current_revision;
                             if is_newer {
-                                if !detail_state.follow_latest
-                                    && detail_state.pending_revision_notice.as_ref().is_none_or(
-                                        |notice| init.current_revision > notice.revision,
-                                    )
-                                {
-                                    detail_state.pending_revision_notice = Some(RevisionNotice {
-                                        revision: init.current_revision,
-                                        message: format!(
-                                            "New revision r{} is ready.",
-                                            init.current_revision
-                                        ),
-                                    });
-                                }
                                 should_refresh = true;
                             }
                         }
@@ -414,27 +359,7 @@ impl AppState {
                     StreamEffect::RefreshDetail
                 }
             }
-            "revision.created" => StreamEffect::RefreshDetail,
-            "revision.ready" => {
-                let current_rev = detail_state
-                    .detail
-                    .as_ref()
-                    .map_or(detail_state.viewed_revision, |d| d.revision.revision);
-                if detail_state.follow_latest {
-                    detail_state.pending_revision_notice = None;
-                } else if ev.revision > current_rev
-                    && detail_state
-                        .pending_revision_notice
-                        .as_ref()
-                        .is_none_or(|notice| ev.revision > notice.revision)
-                {
-                    detail_state.pending_revision_notice = Some(RevisionNotice {
-                        revision: ev.revision,
-                        message: format!("New revision r{} is ready.", ev.revision),
-                    });
-                }
-                StreamEffect::RefreshDetail
-            }
+            "revision.created" | "revision.ready" => StreamEffect::RefreshDetail,
             _ => StreamEffect::None,
         }
     }
@@ -614,9 +539,9 @@ mod tests {
 
     use super::*;
     use crate::api::{
-        Review, ReviewAudit, ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditSummary,
-        ReviewInitialState, ReviewRevision, ReviewRevisionInfo, ReviewSummary, RevisionStatus,
-        SnapshotOrigin,
+        Review, ReviewAudit, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditRun,
+        ReviewAuditSummary, ReviewInitialState, ReviewRevision, ReviewRevisionInfo, ReviewSummary,
+        RevisionStatus, SnapshotOrigin,
     };
     use crate::rex::{RexBlockedKind, RexStatusState};
     use crate::state::detail::DetailTab;
@@ -833,61 +758,22 @@ mod tests {
     }
 
     #[test]
-    fn revision_events_refresh_when_following_latest_and_pin_with_notice_when_not() {
+    fn revision_events_request_detail_refresh() {
         let mut app = AppState::new();
         app.route = Route::Detail {
             review_id: "rev_1".to_string(),
         };
         app.apply_review_detail(detail_with_audit(ReviewStatus::Open, None, Vec::new()));
-        if let Some(detail_state) = app.detail.as_mut() {
-            detail_state.pending_revision_notice = Some(RevisionNotice {
-                revision: 2,
-                message: "stale".to_string(),
-            });
+
+        for (event_name, revision) in [("revision.created", 3), ("revision.ready", 4)] {
+            let mut ev = make_event(event_name, "rev_1");
+            ev.revision = revision;
+            assert_eq!(
+                app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ev))),
+                StreamEffect::RefreshDetail,
+                "{event_name}"
+            );
         }
-
-        let mut created_ev = make_event("revision.created", "rev_1");
-        created_ev.revision = 3;
-        let created = app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(created_ev)));
-        assert_eq!(created, StreamEffect::RefreshDetail);
-
-        let mut ready_ev = make_event("revision.ready", "rev_1");
-        ready_ev.revision = 3;
-        let ready = app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ready_ev)));
-        assert_eq!(ready, StreamEffect::RefreshDetail);
-        assert!(
-            app.detail
-                .as_ref()
-                .is_some_and(|d| d.pending_revision_notice.is_none())
-        );
-
-        if let Some(detail_state) = app.detail.as_mut() {
-            detail_state.follow_latest = false;
-        }
-        let mut pinned_ev = make_event("revision.ready", "rev_1");
-        pinned_ev.revision = 4;
-        let pinned_ready =
-            app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(pinned_ev)));
-        assert_eq!(pinned_ready, StreamEffect::RefreshDetail);
-        assert_eq!(app.detail.as_ref().map(|d| d.viewed_revision), Some(2));
-        assert_eq!(
-            app.detail
-                .as_ref()
-                .and_then(|d| d.pending_revision_notice.as_ref())
-                .map(|n| n.revision),
-            Some(4)
-        );
-        let mut older_ev = make_event("revision.ready", "rev_1");
-        older_ev.revision = 3;
-        let older_ready = app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(older_ev)));
-        assert_eq!(older_ready, StreamEffect::RefreshDetail);
-        assert_eq!(
-            app.detail
-                .as_ref()
-                .and_then(|d| d.pending_revision_notice.as_ref())
-                .map(|n| n.revision),
-            Some(4)
-        );
     }
 
     #[test]
@@ -1198,37 +1084,6 @@ mod tests {
                 watchers: 1,
             }));
         assert_eq!(effect, StreamEffect::RefreshDetail);
-        assert!(
-            app.detail
-                .as_ref()
-                .is_some_and(|d| d.pending_revision_notice.is_none())
-        );
-
-        let mut pinned = AppState::new();
-        pinned.route = Route::Detail {
-            review_id: "rev_1".to_string(),
-        };
-        pinned.apply_review_detail(detail_with_audit(ReviewStatus::Open, None, Vec::new()));
-        if let Some(detail_state) = pinned.detail.as_mut() {
-            detail_state.follow_latest = false;
-        }
-        let pinned_effect =
-            pinned.apply_review_stream_item(ReviewStreamItem::InitialState(ReviewInitialState {
-                review_id: "rev_1".to_string(),
-                review_status: ReviewStatus::Open,
-                current_revision: 4,
-                agent_status: AgentStatus::Offline,
-                watchers: 0,
-            }));
-        assert_eq!(pinned_effect, StreamEffect::RefreshDetail);
-        assert_eq!(
-            pinned
-                .detail
-                .as_ref()
-                .and_then(|d| d.pending_revision_notice.as_ref())
-                .map(|n| n.revision),
-            Some(4)
-        );
     }
 
     #[test]

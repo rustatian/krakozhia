@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use crossterm::event::Event;
 use ktui::api::{
-    ApiClient, AuditPromptRecord, Review, ReviewAuditDetailResponse, ReviewAuditMode, ReviewDetail,
-    ReviewFindingHumanDecision, ReviewStatus, ReviewSummary, StreamEvent, WorkspaceRequest,
-    WorkspaceStreamItem, resolve_ktui_server_url,
+    ApiClient, Review, ReviewAuditDetailResponse, ReviewDetail, ReviewFindingHumanDecision,
+    ReviewStatus, ReviewSummary, StreamEvent, WorkspaceRequest, WorkspaceStreamItem,
+    resolve_ktui_server_url,
 };
 use ktui::rex::{RexResumeToken, RexStatusReport};
 use ktui::state::{
@@ -41,12 +41,6 @@ const ACTION_CHANNEL_CAPACITY: usize = 64;
 const DEFAULT_LIST_LIMIT: i64 = 100;
 const DEFAULT_WATCH_LIMIT: i64 = 50;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ExternalUrlKind {
-    Temporal,
-    Review,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RuntimeEffect {
     Quit,
@@ -56,10 +50,6 @@ pub(super) enum RuntimeEffect {
     BackToInbox,
     FetchListReviews {
         filter: InboxStatusFilter,
-    },
-    FetchReview {
-        review_id: String,
-        revision: i32,
     },
     ApproveReview {
         review_id: String,
@@ -73,26 +63,8 @@ pub(super) enum RuntimeEffect {
     DeleteReview {
         review_id: String,
     },
-    StartAudit {
-        review_id: String,
-        revision: i32,
-        mode: ReviewAuditMode,
-        base_revision: i32,
-    },
     CancelAudit {
         audit_id: String,
-    },
-    RetryAuditRun {
-        audit_id: String,
-        node_key: String,
-        reviewer: String,
-    },
-    FetchPrompts {
-        audit_id: String,
-    },
-    OpenExternalUrl {
-        url: Option<String>,
-        kind: ExternalUrlKind,
     },
     SetFindingDecision {
         finding_id: i64,
@@ -116,7 +88,6 @@ pub(super) enum ActionResult {
     },
     LoadedReview {
         seq: u64,
-        revision: i32,
         result: Result<Box<ReviewDetail>, String>,
     },
     UpdatedReviewStatus {
@@ -130,12 +101,6 @@ pub(super) enum ActionResult {
         message: &'static str,
         result: Result<ReviewAuditDetailResponse, String>,
     },
-    LoadedPrompts {
-        result: Result<Vec<AuditPromptRecord>, String>,
-    },
-    LoadedTemporalFallback {
-        url: String,
-    },
 }
 
 struct RuntimeContext {
@@ -143,7 +108,6 @@ struct RuntimeContext {
     action_tx: mpsc::Sender<ActionResult>,
     review_stream: Option<ReviewStreamHandle>,
     review_fetch_seq: u64,
-    temporal_ui_fallback: Option<String>,
     toast_expires_at: Option<Instant>,
     last_toast_seq: u64,
     last_rex_status: Option<RexStatusReport>,
@@ -161,18 +125,10 @@ pub(super) fn clamp_state_scrolls(state: &mut AppState, layout: &UiLayout) {
     {
         detail_state.detail_scroll = detail_state.detail_scroll.min(region.max_scroll);
     }
-    match state.modal.as_mut() {
-        Some(ModalState::Prompts { scroll, .. }) => {
-            if let Some(region) = layout.modal.prompts_body {
-                *scroll = (*scroll).min(region.max_scroll);
-            }
-        }
-        Some(ModalState::DesignDoc { scroll }) => {
-            if let Some(region) = layout.modal.design_doc {
-                *scroll = (*scroll).min(region.max_scroll);
-            }
-        }
-        _ => {}
+    if let Some(ModalState::DesignDoc { scroll }) = state.modal.as_mut()
+        && let Some(region) = layout.modal.design_doc
+    {
+        *scroll = (*scroll).min(region.max_scroll);
     }
 }
 
@@ -202,26 +158,15 @@ pub async fn run(
     let mut state = AppState::new();
     let mut ctx = RuntimeContext {
         client: client.clone(),
-        action_tx: action_tx.clone(),
+        action_tx,
         review_stream: None,
         review_fetch_seq: 0,
-        temporal_ui_fallback: None,
         toast_expires_at: None,
         last_toast_seq: 0,
         last_rex_status: None,
         last_route: None,
         resume_token,
     };
-
-    tokio::spawn(async move {
-        if let Ok(meta) = client.get_meta().await {
-            let _ = action_tx
-                .send(ActionResult::LoadedTemporalFallback {
-                    url: meta.temporal_ui_url,
-                })
-                .await;
-        }
-    });
 
     let mut workspace_sub = ctx.client.watch_workspace(WorkspaceRequest {
         reviews_limit: DEFAULT_WATCH_LIMIT,
@@ -234,7 +179,7 @@ pub async fn run(
         };
         state.detail = Some(DetailState::new(review_id.clone()));
         start_review_stream(&mut ctx, review_id.clone());
-        spawn_get_review(&mut ctx, review_id, 0);
+        spawn_get_review(&mut ctx, review_id);
     }
 
     let mut sigterm = signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
@@ -334,12 +279,7 @@ pub async fn run(
                             let effect = state.apply_review_stream_item(item);
                             match effect {
                                 StreamEffect::RefreshDetail => {
-                                    let rev = state
-                                        .detail
-                                        .as_ref()
-                                        .filter(|d| !d.follow_latest)
-                                        .map_or(0, |d| d.viewed_revision);
-                                    spawn_get_review(&mut ctx, stream_review_id, rev);
+                                    spawn_get_review(&mut ctx, stream_review_id);
                                 }
                                 StreamEffect::Deleted => {
                                     ctx.review_stream = None;
@@ -394,8 +334,7 @@ mod tests {
     }
 
     #[test]
-    fn clamp_state_scrolls_caps_findings_prompts_and_design_doc() {
-        use ktui::state::PromptsPane;
+    fn clamp_state_scrolls_caps_findings_and_design_doc() {
         use ktui::ui::layout::ScrollRegion;
         use ratatui::layout::Rect;
 
@@ -403,10 +342,6 @@ mod tests {
         layout.findings.detail = Some(ScrollRegion {
             area: Rect::new(0, 0, 40, 10),
             max_scroll: 12,
-        });
-        layout.modal.prompts_body = Some(ScrollRegion {
-            area: Rect::new(0, 0, 40, 10),
-            max_scroll: 7,
         });
         layout.modal.design_doc = Some(ScrollRegion {
             area: Rect::new(0, 0, 40, 10),
@@ -417,23 +352,9 @@ mod tests {
         let mut detail = DetailState::new("rev_1");
         detail.detail_scroll = usize::MAX;
         state.detail = Some(detail);
-        state.modal = Some(ModalState::Prompts {
-            loading: false,
-            error: None,
-            pane: PromptsPane::Body,
-            selected_index: 0,
-            scroll: 99,
-            prompts: Vec::new(),
-        });
-        clamp_state_scrolls(&mut state, &layout);
-        assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(12));
-        assert!(matches!(
-            state.modal,
-            Some(ModalState::Prompts { scroll: 7, .. })
-        ));
-
         state.modal = Some(ModalState::DesignDoc { scroll: usize::MAX });
         clamp_state_scrolls(&mut state, &layout);
+        assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(12));
         assert!(matches!(
             state.modal,
             Some(ModalState::DesignDoc { scroll: 5 })
