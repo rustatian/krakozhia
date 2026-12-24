@@ -16,4 +16,7 @@ pub use guards::{
     approve_disabled_reason, can_approve_summary, can_interact_with_fix_queue, can_retry_in_audit,
     is_actionable_finding, is_blocking_audit_status, is_terminal_audit_status,
 };
-pub use inbox::{InboxState, InboxStatusFilter, cmp_review_summary_desc, is_positive_timestamp};
+pub use inbox::{
+    InboxState, InboxStatusFilter, cmp_review_summary_desc, is_positive_timestamp,
+    review_status_sort_rank,
+};

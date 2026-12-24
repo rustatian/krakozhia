@@ -1,4 +1,3 @@
-use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -178,11 +177,7 @@ impl ApiClient {
                     active.push(row);
                 }
             }
-            active.sort_by(|a, b| {
-                Reverse(a.review.updated_at)
-                    .cmp(&Reverse(b.review.updated_at))
-                    .then_with(|| a.review.id.cmp(&b.review.id))
-            });
+            active.sort_by(crate::state::cmp_review_summary_desc);
             if filter.limit > 0 {
                 active.truncate(filter.limit as usize);
             }
@@ -1082,8 +1077,11 @@ mod tests {
             latest_revision_status: RevisionStatus::Ready,
             audit_summary: None,
         };
-        let active_json = serde_json::to_string(&vec![make_row("r_open", ReviewStatus::Open, 200)])
-            .expect("active json");
+        let active_json = serde_json::to_string(&vec![
+            make_row("r_appr", ReviewStatus::Approved, 400),
+            make_row("r_open", ReviewStatus::Open, 200),
+        ])
+        .expect("active json");
         let archived_json =
             serde_json::to_string(&vec![make_row("r_arch", ReviewStatus::Archived, 300)])
                 .expect("archived json");
@@ -1100,7 +1098,7 @@ mod tests {
                 project: "krakozhia".to_string(),
                 status: None,
                 all_statuses: true,
-                limit: 10,
+                limit: 2,
             })
             .await
             .expect("list all");
@@ -1108,7 +1106,7 @@ mod tests {
             rows.iter()
                 .map(|r| r.review.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["r_arch", "r_open"]
+            vec!["r_open", "r_appr"]
         );
     }
 

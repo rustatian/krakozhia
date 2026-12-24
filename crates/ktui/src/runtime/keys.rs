@@ -451,21 +451,25 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                 });
             }
         }
-        KeyCode::Char('R') => {
+        KeyCode::Char('x') => {
             if let Some(summary) = state.inbox.selected_review() {
-                effects.push(RuntimeEffect::UpdateReviewStatus {
-                    review_id: summary.review.id.clone(),
-                    status: ReviewStatus::Open,
-                    expected_revision: summary.review.current_revision,
-                });
+                if let Some(audit) = summary.audit_summary.as_ref()
+                    && is_blocking_audit_status(audit.status)
+                    && !audit.audit_id.trim().is_empty()
+                {
+                    effects.push(RuntimeEffect::CancelAudit {
+                        audit_id: audit.audit_id.clone(),
+                    });
+                } else {
+                    state.set_toast(ToastLevel::Info, "No running audit to cancel.");
+                }
             }
         }
-        KeyCode::Char('u') => {
+        KeyCode::Char('D') => {
             if let Some(summary) = state.inbox.selected_review() {
-                let base_revision = summary.review.current_revision.saturating_sub(1);
-                state.modal = Some(ModalState::StartAudit {
-                    mode: ReviewAuditMode::Full,
-                    base_revision,
+                state.modal = Some(ModalState::ConfirmDelete {
+                    review_id: summary.review.id.clone(),
+                    title: summary.review.title.clone(),
                 });
                 state.focus = FocusPane::Modal;
             }
@@ -1409,5 +1413,98 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn handle_inbox_x_d_r_and_u_enforce_control_plane_rules() {
+        use ktui::api::{ReviewAuditSummary, ReviewSummary};
+
+        let make_inbox = |audit_summary: Option<ReviewAuditSummary>| {
+            let mut state = AppState::new();
+            state.inbox.reviews = vec![ReviewSummary {
+                url: String::new(),
+                review: Review {
+                    id: "rev_1".to_string(),
+                    project: "krakozhia".to_string(),
+                    repo_full_name: String::new(),
+                    title: "Fix parser".to_string(),
+                    branch: "fix/parser".to_string(),
+                    base_ref: String::new(),
+                    base_sha: String::new(),
+                    design_doc_md: String::new(),
+                    status: ReviewStatus::Open,
+                    current_revision: 1,
+                    created_at: ts(),
+                    updated_at: ts(),
+                },
+                file_count: 0,
+                added_lines: 0,
+                deleted_lines: 0,
+                latest_revision_status: RevisionStatus::Ready,
+                audit_summary,
+            }];
+            state
+        };
+
+        let mut blocking = make_inbox(Some(ReviewAuditSummary {
+            audit_id: "aud_9".to_string(),
+            status: ReviewAuditStatus::Reviewing,
+            ..Default::default()
+        }));
+        assert_eq!(
+            handle_key_event(&mut blocking, key(KeyCode::Char('x'))),
+            vec![RuntimeEffect::CancelAudit {
+                audit_id: "aud_9".to_string(),
+            }]
+        );
+
+        let blocked_cases = [
+            ("no audit", None),
+            (
+                "non-blocking audit",
+                Some(ReviewAuditSummary {
+                    audit_id: "aud_9".to_string(),
+                    status: ReviewAuditStatus::AwaitingHuman,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "empty audit id",
+                Some(ReviewAuditSummary {
+                    audit_id: "   ".to_string(),
+                    status: ReviewAuditStatus::Queued,
+                    ..Default::default()
+                }),
+            ),
+        ];
+        for (name, summary) in blocked_cases {
+            let mut state = make_inbox(summary);
+            let effects = handle_key_event(&mut state, key(KeyCode::Char('x')));
+            assert!(effects.is_empty(), "{name}: {effects:?}");
+            assert_eq!(
+                state.toast.as_ref().map(|t| (t.level, t.message.as_str())),
+                Some((ToastLevel::Info, "No running audit to cancel.")),
+                "{name}"
+            );
+        }
+
+        let mut del_state = make_inbox(None);
+        let del_effects = handle_key_event(&mut del_state, key(KeyCode::Char('D')));
+        assert!(del_effects.is_empty());
+        assert_eq!(del_state.focus, FocusPane::Modal);
+        assert_eq!(
+            del_state.modal,
+            Some(ModalState::ConfirmDelete {
+                review_id: "rev_1".to_string(),
+                title: "Fix parser".to_string(),
+            })
+        );
+
+        let mut removed_keys = make_inbox(None);
+        for code in [KeyCode::Char('R'), KeyCode::Char('u')] {
+            let fx = handle_key_event(&mut removed_keys, key(code));
+            assert!(fx.is_empty(), "key {code:?}: {fx:?}");
+            assert!(removed_keys.modal.is_none(), "key {code:?} opened modal");
+        }
     }
 }

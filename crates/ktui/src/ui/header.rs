@@ -181,7 +181,7 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     } else {
         let hints = match &state.route {
             Route::Inbox => {
-                "Tab/hl:Status  j/k:Select  /:Filter  Enter:Open  a:Approve  A:Archive  R:Reopen  u:Audit  ?:Help  q:Quit"
+                "Tab/hl:Status  j/k:Select  /:Filter  Enter:Open  a:Approve  A:Archive  x:Cancel  D:Del  ?:Help  q:Quit"
             }
             Route::Detail { .. } => {
                 "1-3:Tabs  Esc:Inbox  v:Rev  a:Approve  u:Audit  x:Cancel  o:Temporal  p:Prompts  ?:Help  q:Quit"

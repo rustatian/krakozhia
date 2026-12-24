@@ -127,10 +127,20 @@ pub fn is_positive_timestamp(ts: DateTime<Utc>) -> bool {
     ts.timestamp() > 0 || (ts.timestamp() == 0 && ts.timestamp_subsec_nanos() > 0)
 }
 
-/// Orders reviews by `updated_at DESC, id ASC`.
+/// Returns the sort tier for a review status so active rows stay above approved and archived rows.
+pub const fn review_status_sort_rank(status: ReviewStatus) -> u8 {
+    match status {
+        ReviewStatus::Open | ReviewStatus::ChangesRequested | ReviewStatus::Draft => 0,
+        ReviewStatus::Approved => 1,
+        ReviewStatus::Archived => 2,
+    }
+}
+
+/// Orders reviews by status tier (`active`, `approved`, `archived`), then `updated_at DESC, id ASC`.
 pub fn cmp_review_summary_desc(a: &ReviewSummary, b: &ReviewSummary) -> Ordering {
-    Reverse(a.review.updated_at)
-        .cmp(&Reverse(b.review.updated_at))
+    review_status_sort_rank(a.review.status)
+        .cmp(&review_status_sort_rank(b.review.status))
+        .then_with(|| Reverse(a.review.updated_at).cmp(&Reverse(b.review.updated_at)))
         .then_with(|| a.review.id.cmp(&b.review.id))
 }
 
@@ -520,5 +530,53 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["r3"]
         );
+    }
+
+    #[test]
+    fn cmp_review_summary_desc_groups_active_before_approved_before_archived() {
+        let mut rows = vec![
+            make_summary("arch_new", "p", ReviewStatus::Archived, 900),
+            make_summary("appr_new", "p", ReviewStatus::Approved, 800),
+            make_summary("open_old", "p", ReviewStatus::Open, 100),
+            make_summary("draft_mid", "p", ReviewStatus::Draft, 300),
+            make_summary("chng_tie_b", "p", ReviewStatus::ChangesRequested, 200),
+            make_summary("open_tie_a", "p", ReviewStatus::Open, 200),
+            make_summary("appr_old", "p", ReviewStatus::Approved, 500),
+            make_summary("arch_old", "p", ReviewStatus::Archived, 400),
+        ];
+        rows.sort_by(cmp_review_summary_desc);
+        let ids: Vec<&str> = rows.iter().map(|r| r.review.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "draft_mid",
+                "chng_tie_b",
+                "open_tie_a",
+                "open_old",
+                "appr_new",
+                "appr_old",
+                "arch_new",
+                "arch_old",
+            ]
+        );
+        assert_eq!(review_status_sort_rank(ReviewStatus::Open), 0);
+        assert_eq!(review_status_sort_rank(ReviewStatus::ChangesRequested), 0);
+        assert_eq!(review_status_sort_rank(ReviewStatus::Draft), 0);
+        assert_eq!(review_status_sort_rank(ReviewStatus::Approved), 1);
+        assert_eq!(review_status_sort_rank(ReviewStatus::Archived), 2);
+    }
+
+    #[test]
+    fn remove_review_clamps_selected_index_after_deleting_last_row() {
+        let mut inbox = InboxState::default();
+        inbox.reviews = vec![
+            make_summary("r1", "p", ReviewStatus::Open, 200),
+            make_summary("r2", "p", ReviewStatus::Open, 100),
+        ];
+        inbox.selected_index = 1;
+        inbox.remove_review("r2");
+        assert_eq!(inbox.selected_index, 0);
+        inbox.remove_review("r1");
+        assert_eq!(inbox.selected_index, 0);
     }
 }
