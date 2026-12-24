@@ -543,10 +543,16 @@ async fn read_bounded_bytes(mut resp: Response) -> Result<(StatusCode, Vec<u8>),
 }
 
 async fn read_http_error(resp: Response) -> CliClientError {
-    let Ok((status, body)) = read_bounded_bytes(resp).await else {
-        return CliClientError::ResponseTooLarge;
-    };
-    http_error_from_body(status, &body)
+    let status = resp.status();
+    match read_bounded_bytes(resp).await {
+        Ok((status, body)) => http_error_from_body(status, &body),
+        Err(err) if !status.is_success() => CliClientError::Http {
+            status: status.as_u16(),
+            code: None,
+            message: redact_error(&err.to_string(), MAX_ERROR_CHARS),
+        },
+        Err(err) => err,
+    }
 }
 
 fn http_error_from_body(status: StatusCode, body: &[u8]) -> CliClientError {
@@ -659,5 +665,37 @@ mod tests {
                 None => assert!(actual.is_err(), "case {name} expected err"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn read_http_error_preserves_status_when_error_body_read_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock listener");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept conn");
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf).await;
+            let raw = b"HTTP/1.1 404 Not Found\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial";
+            let _ = stream.write_all(raw).await;
+            let _ = stream.shutdown().await;
+        });
+
+        let client = Client::new();
+        let resp = client
+            .get(format!("http://{addr}/api/v1/reviews/rev_1/events"))
+            .send()
+            .await
+            .expect("receive 404 headers");
+        let err = read_http_error(resp).await;
+        assert!(
+            matches!(err, CliClientError::Http { status: 404, .. }),
+            "expected Http 404, got {err:?}"
+        );
+        assert!(err.is_permanent_watch_error());
     }
 }

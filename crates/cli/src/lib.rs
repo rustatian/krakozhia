@@ -70,7 +70,14 @@ struct ClientFileConfig {
 /// Parses `args` (excluding argv[0]) and runs the requested CLI command.
 pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
     let iter = std::iter::once("krakozhia").chain(args.iter().map(String::as_str));
-    let cli = Cli::try_parse_from(iter)?;
+    let cli = match Cli::try_parse_from(iter) {
+        Ok(cli) => cli,
+        Err(err) if !err.use_stderr() => {
+            write!(env.stdout, "{}", err.render())?;
+            return Ok(());
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     match cli.command {
         Command::Healthcheck => {
@@ -120,4 +127,38 @@ fn read_default_source_agent(config_path: Option<&Path>) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_writes_help_to_stdout_and_returns_ok() {
+        for flag in ["--help", "-h", "help"] {
+            let args = vec![flag.to_string()];
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let res = {
+                let mut env = RunEnv {
+                    env_url: None,
+                    config_path: None,
+                    stdout: &mut stdout,
+                    stderr: &mut stderr,
+                };
+                run(&args, &mut env).await
+            };
+            assert!(res.is_ok(), "flag {flag} failed: {res:?}");
+            let out = String::from_utf8_lossy(&stdout);
+            assert!(
+                out.contains("Usage: krakozhia"),
+                "flag {flag} missing usage in stdout: {out}"
+            );
+            assert!(
+                stderr.is_empty(),
+                "flag {flag} wrote unexpected stderr: {}",
+                String::from_utf8_lossy(&stderr)
+            );
+        }
+    }
 }

@@ -1047,12 +1047,32 @@ fn resolve_git_worktree_root(worktree_dir: &Path, git_file: &Path) -> Option<Pat
     } else {
         worktree_dir.join(git_dir)
     };
-    let slashed = path_to_slash(&abs_git_dir);
+    let clean_git_dir =
+        fs::canonicalize(&abs_git_dir).unwrap_or_else(|_| normalize_path_lexical(&abs_git_dir));
+    let slashed = path_to_slash(&clean_git_dir);
     let (before, _) = slashed.split_once("/.git/worktrees/")?;
     if before.is_empty() {
         return None;
     }
     Some(PathBuf::from(before))
+}
+
+fn normalize_path_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(component.as_os_str()),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn read_origin_url(config_path: &Path) -> String {
@@ -1132,4 +1152,26 @@ fn sanitize_project_name(name: &str) -> String {
 
 fn path_to_slash(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn resolve_git_worktree_root_normalizes_relative_gitdir() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let repo_root = tmp.path().join("repo");
+        let wt_dir = repo_root.join(".worktrees").join("feat");
+        fs::create_dir_all(&wt_dir).expect("create worktree dir");
+        let git_file = wt_dir.join(".git");
+        fs::write(&git_file, "gitdir: ../../.git/worktrees/feat\n").expect("write .git file");
+
+        let resolved =
+            resolve_git_worktree_root(&wt_dir, &git_file).expect("resolve worktree root");
+        assert_eq!(resolved, repo_root);
+        assert_eq!(basename(&resolved), "repo");
+    }
 }
