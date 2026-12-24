@@ -1,8 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ktui::api::ReviewStatus;
+use ktui::api::{ReviewFindingTriageStatus, ReviewStatus};
 use ktui::state::{
-    AppState, DetailState, DetailTab, FindingsPane, FocusPane, InboxStatusFilter, ModalState,
-    Route, SendConfirmedBlock, ToastLevel, build_review_graph_layout, can_approve_summary,
+    AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, FocusPane,
+    InboxStatusFilter, ModalState, Route, SendConfirmedBlock, ToastLevel,
+    build_review_graph_layout, can_approve_summary, is_actionable_finding,
     is_blocking_audit_status, send_confirmed_block_reason,
 };
 use ktui::ui::findings::{confirmed_send_counts, visible_findings};
@@ -143,27 +144,18 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             }
             _ => state.modal = Some(ModalState::DesignDoc { scroll }),
         },
-        ModalState::ConfirmSendConfirmed {
-            confirmed_count,
-            pending_count,
-        } => match key.code {
+        ModalState::ConfirmSendConfirmed(payload) => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 close_focus(state);
-                if let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref())
-                    && let Some(audit) = detail.latest_audit.as_ref()
-                {
-                    effects.push(RuntimeEffect::SendConfirmed {
-                        review_id: detail.review.id.clone(),
-                        audit_id: audit.audit.id.clone(),
-                    });
-                }
+                effects.push(RuntimeEffect::SendConfirmed {
+                    review_id: payload.review_id,
+                    audit_id: payload.audit_id,
+                    finding_ids: payload.finding_ids,
+                });
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => close_focus(state),
             _ => {
-                state.modal = Some(ModalState::ConfirmSendConfirmed {
-                    confirmed_count,
-                    pending_count,
-                });
+                state.modal = Some(ModalState::ConfirmSendConfirmed(payload));
             }
         },
     }
@@ -466,10 +458,24 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
                 }
                 return;
             }
-            state.modal = Some(ModalState::ConfirmSendConfirmed {
-                confirmed_count: counts.confirmed,
-                pending_count: counts.pending,
-            });
+            let mut finding_ids: Vec<i64> = audit
+                .findings
+                .iter()
+                .filter(|f| {
+                    is_actionable_finding(f)
+                        && f.triage_status == ReviewFindingTriageStatus::Confirmed
+                })
+                .map(|f| f.id)
+                .collect();
+            finding_ids.sort_unstable();
+            state.modal = Some(ModalState::ConfirmSendConfirmed(Box::new(
+                ConfirmSendConfirmedModal {
+                    review_id: detail.review.id.clone(),
+                    audit_id: audit.audit.id.clone(),
+                    finding_ids,
+                    pending_count: counts.pending,
+                },
+            )));
             state.focus = FocusPane::Modal;
         }
         _ => {
@@ -701,10 +707,14 @@ mod tests {
         assert_eq!(ready.focus, FocusPane::Modal);
         assert_eq!(
             ready.modal,
-            Some(ModalState::ConfirmSendConfirmed {
-                confirmed_count: 1,
-                pending_count: 1,
-            })
+            Some(ModalState::ConfirmSendConfirmed(Box::new(
+                ConfirmSendConfirmedModal {
+                    review_id: "rev_1".to_string(),
+                    audit_id: "aud_1".to_string(),
+                    finding_ids: vec![77],
+                    pending_count: 1,
+                }
+            )))
         );
         let confirm_fx = handle_key_event(&mut ready, key(KeyCode::Enter));
         assert_eq!(
@@ -712,6 +722,7 @@ mod tests {
             vec![RuntimeEffect::SendConfirmed {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
+                finding_ids: vec![77],
             }]
         );
         assert!(ready.modal.is_none());

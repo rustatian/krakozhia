@@ -156,24 +156,49 @@ impl ApiClient {
         &self,
         filter: ListReviewsFilter,
     ) -> Result<Vec<ReviewSummary>, ApiError> {
-        if filter.all_statuses {
-            let mut active = self
-                .fetch_reviews(&filter.project, None, filter.limit)
-                .await?;
-            let archived = self
-                .fetch_reviews(&filter.project, Some(ReviewStatus::Archived), filter.limit)
-                .await?;
-            let mut seen: HashSet<String> = active.iter().map(|r| r.review.id.clone()).collect();
-            for row in archived {
+        if filter.status.is_none() {
+            let (open, changes, draft, approved, archived) = tokio::try_join!(
+                self.fetch_reviews(&filter.project, Some(ReviewStatus::Open), filter.limit),
+                self.fetch_reviews(
+                    &filter.project,
+                    Some(ReviewStatus::ChangesRequested),
+                    filter.limit,
+                ),
+                self.fetch_reviews(&filter.project, Some(ReviewStatus::Draft), filter.limit),
+                self.fetch_reviews(&filter.project, Some(ReviewStatus::Approved), filter.limit),
+                async {
+                    if filter.all_statuses {
+                        self.fetch_reviews(
+                            &filter.project,
+                            Some(ReviewStatus::Archived),
+                            filter.limit,
+                        )
+                        .await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                },
+            )?;
+            let mut combined = Vec::with_capacity(
+                open.len() + changes.len() + draft.len() + approved.len() + archived.len(),
+            );
+            let mut seen = HashSet::new();
+            for row in open
+                .into_iter()
+                .chain(changes)
+                .chain(draft)
+                .chain(approved)
+                .chain(archived)
+            {
                 if seen.insert(row.review.id.clone()) {
-                    active.push(row);
+                    combined.push(row);
                 }
             }
-            active.sort_by(crate::state::cmp_review_summary_desc);
+            combined.sort_by(crate::api::cmp_review_summary_desc);
             if filter.limit > 0 {
-                active.truncate(filter.limit as usize);
+                combined.truncate(filter.limit as usize);
             }
-            return Ok(active);
+            return Ok(combined);
         }
         self.fetch_reviews(&filter.project, filter.status, filter.limit)
             .await
@@ -620,9 +645,6 @@ mod tests {
             frames: Vec<String>,
             close: Option<tokio::sync::oneshot::Receiver<()>>,
         },
-        Json {
-            body: String,
-        },
     }
 
     struct ScriptedHttpServer {
@@ -687,14 +709,6 @@ mod tests {
                             if let Some(wait_close) = close {
                                 let _ = wait_close.await;
                             }
-                            let _ = stream.shutdown().await;
-                        }
-                        Some(ScriptedResponse::Json { body }) => {
-                            let raw = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                                body.len()
-                            );
-                            let _ = stream.write_all(raw.as_bytes()).await;
                             let _ = stream.shutdown().await;
                         }
                         None => {
@@ -981,22 +995,49 @@ mod tests {
             latest_revision_status: RevisionStatus::Ready,
             audit_summary: None,
         };
-        let active_json = serde_json::to_string(&vec![
-            make_row("r_appr", ReviewStatus::Approved, 400),
-            make_row("r_open", ReviewStatus::Open, 200),
+        let approved_json = serde_json::to_string(&vec![
+            make_row("r_appr_1", ReviewStatus::Approved, 500),
+            make_row("r_appr_2", ReviewStatus::Approved, 400),
         ])
-        .expect("active json");
+        .expect("approved json");
+        let open_json = serde_json::to_string(&vec![make_row("r_open", ReviewStatus::Open, 200)])
+            .expect("open json");
         let archived_json =
             serde_json::to_string(&vec![make_row("r_arch", ReviewStatus::Archived, 300)])
                 .expect("archived json");
-        let server = ScriptedHttpServer::start(vec![
-            ScriptedResponse::Json { body: active_json },
-            ScriptedResponse::Json {
-                body: archived_json,
-            },
-        ])
-        .await;
-        let client = ApiClient::connect(&server.url).expect("connect client");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind status listener");
+        let addr = listener.local_addr().expect("status listener addr");
+        let server_task = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().await.expect("accept status conn");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.expect("read status req");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path.contains("status=open") {
+                    open_json.as_str()
+                } else if path.contains("status=approved") {
+                    approved_json.as_str()
+                } else if path.contains("status=archived") {
+                    archived_json.as_str()
+                } else {
+                    "[]"
+                };
+                let raw = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(raw.as_bytes()).await.expect("write resp");
+                let _ = stream.shutdown().await;
+            }
+        });
+        let client = ApiClient::connect(&format!("http://{addr}")).expect("connect client");
         let rows = client
             .list_reviews(ListReviewsFilter {
                 project: "krakozhia".to_string(),
@@ -1006,11 +1047,12 @@ mod tests {
             })
             .await
             .expect("list all");
+        server_task.await.expect("join status server");
         assert_eq!(
             rows.iter()
                 .map(|r| r.review.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["r_open", "r_appr"]
+            vec!["r_open", "r_appr_1"]
         );
     }
 

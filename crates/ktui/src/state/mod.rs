@@ -4,9 +4,10 @@ pub mod graph;
 pub mod guards;
 pub mod inbox;
 
+pub use crate::api::cmp_review_summary_desc;
 pub use app::{
-    ACTIVE_TICK_INTERVAL, AnimClock, AppState, FocusPane, IDLE_TICK_INTERVAL, ModalState, Route,
-    SPINNER_FRAMES, StreamEffect, ToastLevel, ToastState,
+    ACTIVE_TICK_INTERVAL, AnimClock, AppState, ConfirmSendConfirmedModal, FocusPane,
+    IDLE_TICK_INTERVAL, ModalState, Route, SPINNER_FRAMES, StreamEffect, ToastLevel, ToastState,
 };
 pub use detail::{DetailState, DetailTab, FindingsPane};
 pub use graph::{
@@ -17,4 +18,4 @@ pub use guards::{
     is_actionable_finding, is_audit_findings_cleared, is_blocking_audit_status,
     is_finding_visible_by_default, is_terminal_audit_status, send_confirmed_block_reason,
 };
-pub use inbox::{InboxState, InboxStatusFilter, cmp_review_summary_desc, is_positive_timestamp};
+pub use inbox::{InboxState, InboxStatusFilter, is_positive_timestamp};

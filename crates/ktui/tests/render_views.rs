@@ -9,8 +9,8 @@ use ktui::api::{
     SnapshotOrigin, WorkspaceActivityItem, WorkspaceActivityKind,
 };
 use ktui::state::{
-    AppState, DetailState, DetailTab, FindingsPane, InboxStatusFilter, ModalState, Route,
-    SPINNER_FRAMES,
+    AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, InboxStatusFilter,
+    ModalState, Route, SPINNER_FRAMES,
 };
 use ktui::ui::theme::{FG_ACCENT, FG_BORDER};
 use ktui::ui::{UiLayout, render};
@@ -946,18 +946,22 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
         ("help overlay", ModalState::Help, "Keybindings"),
         (
             "confirm send confirmed without pending",
-            ModalState::ConfirmSendConfirmed {
-                confirmed_count: 2,
+            ModalState::ConfirmSendConfirmed(Box::new(ConfirmSendConfirmedModal {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![1, 2],
                 pending_count: 0,
-            },
+            })),
             "Send 2 confirmed finding(s) to the agent?",
         ),
         (
             "confirm send confirmed with pending warning",
-            ModalState::ConfirmSendConfirmed {
-                confirmed_count: 1,
+            ModalState::ConfirmSendConfirmed(Box::new(ConfirmSendConfirmedModal {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![1],
                 pending_count: 3,
-            },
+            })),
             "Note: 3 untriaged finding(s) will be skipped.",
         ),
     ];
@@ -1452,12 +1456,27 @@ fn finding_detail_renders_markdown_and_structured_sections() {
             .as_mut()
             .and_then(|d| d.latest_audit.as_mut())
     {
+        audit.audit.status = ReviewAuditStatus::AwaitingHuman;
         audit.findings[0].human_decision = ReviewFindingHumanDecision::Approved;
     }
-    let approved_text = buffer_text(&render_to_buffer(&state, 140, 50));
+    let queued_text = buffer_text(&render_to_buffer(&state, 140, 50));
     assert!(
-        approved_text.contains("FIX SENT"),
-        "expected FIX SENT badge for non-pending approved finding:\n{approved_text}"
+        queued_text.contains("FIX QUEUED"),
+        "expected FIX QUEUED badge before plan is sent:\n{queued_text}"
+    );
+    if let Some(detail_state) = state.detail.as_mut()
+        && let Some(audit) = detail_state
+            .detail
+            .as_mut()
+            .and_then(|d| d.latest_audit.as_mut())
+    {
+        audit.audit.status = ReviewAuditStatus::FixesApproved;
+        detail_state.show_hidden_findings = true;
+    }
+    let sent_text = buffer_text(&render_to_buffer(&state, 140, 50));
+    assert!(
+        sent_text.contains("FIX SENT"),
+        "expected FIX SENT badge after fix plan is sent:\n{sent_text}"
     );
 
     // Narrow height triggers overflow, [N%], and scrollbar glyph on right border.
@@ -1500,5 +1519,37 @@ fn findings_list_truncates_long_title_to_exact_row_width() {
         first_row.ends_with("..."),
         "expected truncated row to fill up to right edge (rows_w={}): '{first_row}'",
         rows.width
+    );
+}
+
+#[test]
+fn findings_list_keeps_title_visible_for_narrow_duplicate_rows() {
+    let mut state = sample_detail_with_graph(false);
+    if let Some(detail) = state.detail.as_mut() {
+        detail.select_tab(DetailTab::Findings);
+        detail.show_hidden_findings = true;
+        detail.findings_node_filter = None;
+        if let Some(audit) = detail.detail.as_mut().and_then(|d| d.latest_audit.as_mut()) {
+            audit.audit.status = ReviewAuditStatus::AwaitingHuman;
+            audit.findings[0].severity = ReviewFindingSeverity::High;
+            audit.findings[0].triage_status = ReviewFindingTriageStatus::Dismissed;
+            audit.findings[0].human_decision = ReviewFindingHumanDecision::Pending;
+            audit.findings[0].duplicate_of_id = Some(99);
+            audit.findings[0].title = "Distinctive duplicate title".to_string();
+        }
+    }
+    let (buf, layout) = render_to_buffer_and_layout(&state, 20, 24);
+    let list_region = layout.findings.list.expect("list region");
+    let rows = list_region.rows_area;
+    let first_row: String = (rows.x..rows.x + rows.width)
+        .map(|x| buf.cell((x, rows.y)).expect("cell").symbol())
+        .collect();
+    assert!(
+        first_row.contains("Dis"),
+        "expected visible title prefix instead of full [DUP] takeover: '{first_row}'"
+    );
+    assert!(
+        !first_row.contains("[DUP]"),
+        "expected [DUP] omitted when row is too narrow: '{first_row}'"
     );
 }

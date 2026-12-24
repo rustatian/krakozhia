@@ -39,10 +39,13 @@ pub fn render_modal(
         ModalState::DesignDoc { scroll } => {
             render_design_doc(frame, area, state, *scroll, layout, cache);
         }
-        ModalState::ConfirmSendConfirmed {
-            confirmed_count,
-            pending_count,
-        } => render_confirm_send_confirmed(frame, area, *confirmed_count, *pending_count, layout),
+        ModalState::ConfirmSendConfirmed(payload) => render_confirm_send_confirmed(
+            frame,
+            area,
+            payload.finding_ids.len(),
+            payload.pending_count,
+            layout,
+        ),
     }
 }
 

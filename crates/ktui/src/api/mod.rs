@@ -20,8 +20,8 @@ pub use types::{
     ReviewTestEntry, RevisionStatus, SnapshotOrigin, StoreStats, StreamRole, SubmitFixPlanParams,
     WorkspaceActivityItem, WorkspaceActivityKind, WorkspaceDelta, WorkspaceDeltaChange,
     WorkspaceHealth, WorkspaceProjectSummary, WorkspaceRequest, WorkspaceSnapshot,
-    WorkspaceStreamItem, finding_effective_node_key, finding_matches_node_filter,
-    run_display_label, run_effective_node_key,
+    WorkspaceStreamItem, cmp_review_summary_desc, finding_effective_node_key,
+    finding_matches_node_filter, run_display_label, run_effective_node_key,
 };
 pub use url::{
     DEFAULT_SERVER_URL, normalize_server_url, resolve_ktui_server_url, resolve_server_url,

@@ -6,8 +6,8 @@ use ktui::api::{
 };
 use ktui::rex::format_osc_7501;
 use ktui::state::{
-    AppState, DetailState, DetailTab, FocusPane, Route, ToastLevel, is_actionable_finding,
-    is_audit_findings_cleared, is_positive_timestamp,
+    AppState, DetailState, DetailTab, FocusPane, Route, SendConfirmedBlock, ToastLevel,
+    is_actionable_finding, is_positive_timestamp, send_confirmed_block_reason,
 };
 use ktui::ui::theme::sanitize_terminal_text;
 
@@ -248,33 +248,68 @@ pub(super) fn dispatch_effects(
             RuntimeEffect::SendConfirmed {
                 review_id,
                 audit_id,
+                mut finding_ids,
             } => {
-                let approved_finding_ids: Vec<i64> = state
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d.detail.as_ref())
-                    .and_then(|d| d.latest_audit.as_ref())
-                    .filter(|audit| {
-                        audit.audit.id == audit_id && !is_audit_findings_cleared(audit.audit.status)
-                    })
-                    .map(|audit| {
-                        audit
-                            .findings
-                            .iter()
-                            .filter(|f| {
-                                is_actionable_finding(f)
-                                    && f.triage_status == ReviewFindingTriageStatus::Confirmed
-                            })
-                            .map(|f| f.id)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if approved_finding_ids.is_empty() {
+                finding_ids.sort_unstable();
+                let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref()) else {
                     push_timed_toast(
                         state,
                         ctx,
                         ToastLevel::Warning,
-                        "No confirmed findings to send.",
+                        "Findings changed while dialog was open. Review and press S again.",
+                    );
+                    continue;
+                };
+                let Some(audit) = detail.latest_audit.as_ref() else {
+                    push_timed_toast(
+                        state,
+                        ctx,
+                        ToastLevel::Warning,
+                        "Findings changed while dialog was open. Review and press S again.",
+                    );
+                    continue;
+                };
+                if detail.review.id != review_id
+                    || audit.audit.id != audit_id
+                    || audit.audit.review_id != review_id
+                {
+                    push_timed_toast(
+                        state,
+                        ctx,
+                        ToastLevel::Warning,
+                        "Findings changed while dialog was open. Review and press S again.",
+                    );
+                    continue;
+                }
+                let mut live_confirmed_ids: Vec<i64> = audit
+                    .findings
+                    .iter()
+                    .filter(|f| {
+                        is_actionable_finding(f)
+                            && f.triage_status == ReviewFindingTriageStatus::Confirmed
+                    })
+                    .map(|f| f.id)
+                    .collect();
+                live_confirmed_ids.sort_unstable();
+                if let Some(block) = send_confirmed_block_reason(
+                    detail.review.status,
+                    audit.audit.status,
+                    live_confirmed_ids.len(),
+                    detail.agent_online,
+                ) {
+                    let (level, message) = match block {
+                        SendConfirmedBlock::Info(msg) => (ToastLevel::Warning, msg),
+                        SendConfirmedBlock::Warning(msg) => (ToastLevel::Warning, msg),
+                    };
+                    push_timed_toast(state, ctx, level, message);
+                    continue;
+                }
+                if live_confirmed_ids != finding_ids {
+                    push_timed_toast(
+                        state,
+                        ctx,
+                        ToastLevel::Warning,
+                        "Findings changed while dialog was open. Review and press S again.",
                     );
                     continue;
                 }
@@ -285,7 +320,7 @@ pub(super) fn dispatch_effects(
                         .submit_review_fix_plan(SubmitFixPlanParams {
                             review_id,
                             audit_id,
-                            approved_finding_ids,
+                            approved_finding_ids: live_confirmed_ids,
                             use_queued: false,
                         })
                         .await
@@ -1064,11 +1099,43 @@ mod tests {
                 .expect("audit"),
         )
         .expect("json");
+        use std::time::Duration;
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).await.expect("read");
-            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept timeout")
+                .expect("accept");
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let header_end = loop {
+                let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("header read timeout")
+                    .expect("read");
+                assert!(n > 0, "unexpected EOF before headers");
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]);
+            let content_len = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| val.trim().parse::<usize>().expect("content-length"))
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + content_len {
+                let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("body read timeout")
+                    .expect("read body");
+                assert!(n > 0, "unexpected EOF before full body");
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            let req = String::from_utf8_lossy(&bytes[..header_end + content_len]).to_string();
             let raw = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
                 resp_body.len()
@@ -1116,17 +1183,24 @@ mod tests {
             vec![RuntimeEffect::SendConfirmed {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
+                finding_ids: vec![10],
             }],
             &mut state,
             &mut ctx,
         );
-        let raw_req = server.await.expect("server join");
+        let raw_req = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server timeout")
+            .expect("server join");
         let body = raw_req.split("\r\n\r\n").nth(1).expect("http body");
         let payload: serde_json::Value = serde_json::from_str(body).expect("json body");
         assert_eq!(payload["audit_id"], "aud_1");
         assert_eq!(payload["use_queued"], false);
         assert_eq!(payload["approved_finding_ids"], serde_json::json!([10]));
-        let msg = rx.recv().await.expect("action result");
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("recv timeout")
+            .expect("action result");
         assert!(matches!(
             msg,
             ActionResult::UpdatedAudit {
@@ -1134,6 +1208,84 @@ mod tests {
                 result: Ok(_)
             }
         ));
+
+        let mut drifted_state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
+        );
+        if let Some(audit) = drifted_state
+            .detail
+            .as_mut()
+            .and_then(|d| d.detail.as_mut())
+            .and_then(|d| d.latest_audit.as_mut())
+        {
+            audit.findings = vec![
+                make_finding(10, ReviewFindingTriageStatus::Confirmed, None, 0),
+                make_finding(11, ReviewFindingTriageStatus::Confirmed, None, 0),
+            ];
+        }
+        let _ = dispatch_effects(
+            vec![RuntimeEffect::SendConfirmed {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![10],
+            }],
+            &mut drifted_state,
+            &mut ctx,
+        );
+        assert_eq!(
+            drifted_state
+                .toast
+                .as_ref()
+                .map(|t| (t.level, t.message.as_str())),
+            Some((
+                ToastLevel::Warning,
+                "Findings changed while dialog was open. Review and press S again."
+            ))
+        );
+
+        let mut approved_state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
+        );
+        if let Some(detail) = approved_state
+            .detail
+            .as_mut()
+            .and_then(|d| d.detail.as_mut())
+        {
+            detail.review.status = ReviewStatus::Approved;
+            if let Some(audit) = detail.latest_audit.as_mut() {
+                audit.findings = vec![make_finding(
+                    10,
+                    ReviewFindingTriageStatus::Confirmed,
+                    None,
+                    0,
+                )];
+            }
+        }
+        let _ = dispatch_effects(
+            vec![RuntimeEffect::SendConfirmed {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![10],
+            }],
+            &mut approved_state,
+            &mut ctx,
+        );
+        assert_eq!(
+            approved_state
+                .toast
+                .as_ref()
+                .map(|t| (t.level, t.message.as_str())),
+            Some((
+                ToastLevel::Warning,
+                "Cannot send findings for a closed review."
+            ))
+        );
 
         let mut empty_state = detail_state_on(
             "rev_1",
@@ -1145,6 +1297,7 @@ mod tests {
             vec![RuntimeEffect::SendConfirmed {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
+                finding_ids: vec![],
             }],
             &mut empty_state,
             &mut ctx,

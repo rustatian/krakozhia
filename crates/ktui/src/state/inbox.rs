@@ -1,10 +1,9 @@
-use std::cmp::{Ordering, Reverse};
-
 use chrono::{DateTime, Utc};
 
 use crate::api::{
     ListReviewsFilter, ReviewStatus, ReviewSummary, StoreStats, WorkspaceActivityItem,
     WorkspaceDelta, WorkspaceDeltaChange, WorkspaceProjectSummary, WorkspaceSnapshot,
+    cmp_review_summary_desc,
 };
 
 const DEFAULT_WATCH_LIMIT: usize = 50;
@@ -127,22 +126,6 @@ pub fn is_positive_timestamp(ts: DateTime<Utc>) -> bool {
     ts.timestamp() > 0 || (ts.timestamp() == 0 && ts.timestamp_subsec_nanos() > 0)
 }
 
-const fn review_status_sort_rank(status: ReviewStatus) -> u8 {
-    match status {
-        ReviewStatus::Open | ReviewStatus::ChangesRequested | ReviewStatus::Draft => 0,
-        ReviewStatus::Approved => 1,
-        ReviewStatus::Archived => 2,
-    }
-}
-
-/// Orders reviews by status tier (`active`, `approved`, `archived`), then `updated_at DESC, id ASC`.
-pub fn cmp_review_summary_desc(a: &ReviewSummary, b: &ReviewSummary) -> Ordering {
-    review_status_sort_rank(a.review.status)
-        .cmp(&review_status_sort_rank(b.review.status))
-        .then_with(|| Reverse(a.review.updated_at).cmp(&Reverse(b.review.updated_at)))
-        .then_with(|| a.review.id.cmp(&b.review.id))
-}
-
 fn matches_search(summary: &ReviewSummary, query_lower: &str) -> bool {
     if query_lower.is_empty() {
         return true;
@@ -186,8 +169,28 @@ impl InboxState {
         }
     }
 
+    fn selected_review_id(&self) -> Option<String> {
+        self.filtered_reviews()
+            .get(self.selected_index)
+            .map(|summary| summary.review.id.clone())
+    }
+
+    fn restore_selection_by_id(&mut self, previous_id: Option<&str>) {
+        if let Some(id) = previous_id
+            && let Some(pos) = self
+                .filtered_reviews()
+                .iter()
+                .position(|summary| summary.review.id == id)
+        {
+            self.selected_index = pos;
+            return;
+        }
+        self.clamp_selection();
+    }
+
     /// Replaces workspace reviews and metadata from a `WorkspaceSnapshot`.
     pub fn apply_snapshot(&mut self, snap: WorkspaceSnapshot) {
+        let prev_id = self.selected_review_id();
         self.has_snapshot = true;
         self.reviews_snapshot_capped = snap.reviews.len() >= DEFAULT_WATCH_LIMIT;
         self.last_seq = snap.seq;
@@ -207,7 +210,7 @@ impl InboxState {
             .into_iter()
             .take(MAX_RECENT_ACTIVITY)
             .collect();
-        self.clamp_selection();
+        self.restore_selection_by_id(prev_id.as_deref());
     }
 
     /// Applies one incremental `WorkspaceDelta`, ignoring strictly older sequences.
@@ -219,6 +222,7 @@ impl InboxState {
 
         match delta.change {
             WorkspaceDeltaChange::ReviewUpserted(rev) => {
+                let prev_id = self.selected_review_id();
                 let rev = *rev;
                 self.record_created_at(&rev);
                 self.reviews.retain(|r| r.review.id != rev.review.id);
@@ -233,6 +237,8 @@ impl InboxState {
                         listed.sort_by(cmp_review_summary_desc);
                     }
                 }
+                self.restore_selection_by_id(prev_id.as_deref());
+                return;
             }
             WorkspaceDeltaChange::ReviewRemovedId(id) => {
                 self.remove_review(&id);
@@ -263,12 +269,13 @@ impl InboxState {
 
     /// Replaces explicit `ListReviews` results for `All`, `Archived`, or capped views.
     pub fn set_listed_reviews(&mut self, mut reviews: Vec<ReviewSummary>) {
+        let prev_id = self.selected_review_id();
         for summary in &reviews {
             self.record_created_at(summary);
         }
         reviews.sort_by(cmp_review_summary_desc);
         self.listed_reviews = Some(reviews);
-        self.clamp_selection();
+        self.restore_selection_by_id(prev_id.as_deref());
     }
 
     /// Removes a deleted review ID from both live and explicit listed collections.
@@ -532,37 +539,37 @@ mod tests {
     }
 
     #[test]
-    fn cmp_review_summary_desc_groups_active_before_approved_before_archived() {
-        let mut rows = [
-            make_summary("arch_new", "p", ReviewStatus::Archived, 900),
-            make_summary("appr_new", "p", ReviewStatus::Approved, 800),
-            make_summary("open_old", "p", ReviewStatus::Open, 100),
-            make_summary("draft_mid", "p", ReviewStatus::Draft, 300),
-            make_summary("chng_tie_b", "p", ReviewStatus::ChangesRequested, 200),
-            make_summary("open_tie_a", "p", ReviewStatus::Open, 200),
-            make_summary("appr_old", "p", ReviewStatus::Approved, 500),
-            make_summary("arch_old", "p", ReviewStatus::Archived, 400),
-        ];
-        rows.sort_by(cmp_review_summary_desc);
-        let ids: Vec<&str> = rows.iter().map(|r| r.review.id.as_str()).collect();
+    fn approval_update_keeps_selected_review_id_across_resort() {
+        let mut inbox = InboxState {
+            reviews: vec![
+                make_summary("r1", "p", ReviewStatus::Open, 200),
+                make_summary("r2", "p", ReviewStatus::Open, 100),
+            ],
+            selected_index: 0,
+            ..Default::default()
+        };
+        inbox.apply_delta(WorkspaceDelta {
+            seq: 1,
+            change: WorkspaceDeltaChange::ReviewUpserted(Box::new(make_summary(
+                "r1",
+                "p",
+                ReviewStatus::Approved,
+                300,
+            ))),
+        });
         assert_eq!(
-            ids,
-            vec![
-                "draft_mid",
-                "chng_tie_b",
-                "open_tie_a",
-                "open_old",
-                "appr_new",
-                "appr_old",
-                "arch_new",
-                "arch_old",
-            ]
+            inbox
+                .filtered_reviews()
+                .iter()
+                .map(|r| r.review.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r2", "r1"]
         );
-        assert_eq!(review_status_sort_rank(ReviewStatus::Open), 0);
-        assert_eq!(review_status_sort_rank(ReviewStatus::ChangesRequested), 0);
-        assert_eq!(review_status_sort_rank(ReviewStatus::Draft), 0);
-        assert_eq!(review_status_sort_rank(ReviewStatus::Approved), 1);
-        assert_eq!(review_status_sort_rank(ReviewStatus::Archived), 2);
+        assert_eq!(inbox.selected_index, 1);
+        assert_eq!(
+            inbox.selected_review().map(|r| r.review.id.as_str()),
+            Some("r1")
+        );
     }
 
     #[test]

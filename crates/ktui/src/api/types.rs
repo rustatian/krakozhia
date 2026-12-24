@@ -1,3 +1,5 @@
+use std::cmp::{Ordering, Reverse};
+
 pub use krakozhia_api::events::{
     AgentStatus, ReviewEvent, ReviewInitialState, StreamRole, WorkspaceActivityItem,
     WorkspaceActivityKind, WorkspaceDelta, WorkspaceDeltaChange, WorkspaceHealth,
@@ -109,4 +111,86 @@ pub fn finding_matches_node_filter(finding: &ReviewFinding, filter_node_key: &st
             .found_by_nodes
             .iter()
             .any(|node| node.trim() == filter_node_key)
+}
+
+const fn review_status_sort_rank(status: ReviewStatus) -> u8 {
+    match status {
+        ReviewStatus::Open | ReviewStatus::ChangesRequested | ReviewStatus::Draft => 0,
+        ReviewStatus::Approved => 1,
+        ReviewStatus::Archived => 2,
+    }
+}
+
+/// Orders reviews by status tier (`active`, `approved`, `archived`), then `updated_at DESC, id ASC`.
+pub fn cmp_review_summary_desc(a: &ReviewSummary, b: &ReviewSummary) -> Ordering {
+    review_status_sort_rank(a.review.status)
+        .cmp(&review_status_sort_rank(b.review.status))
+        .then_with(|| Reverse(a.review.updated_at).cmp(&Reverse(b.review.updated_at)))
+        .then_with(|| a.review.id.cmp(&b.review.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, Utc};
+
+    use super::*;
+
+    fn make_summary(id: &str, status: ReviewStatus, updated_secs: i64) -> ReviewSummary {
+        ReviewSummary {
+            url: String::new(),
+            review: Review {
+                id: id.to_string(),
+                project: "p".to_string(),
+                repo_full_name: String::new(),
+                title: id.to_string(),
+                branch: String::new(),
+                base_ref: String::new(),
+                base_sha: String::new(),
+                design_doc_md: String::new(),
+                status,
+                current_revision: 1,
+                created_at: DateTime::<Utc>::from_timestamp(100, 0).expect("ts"),
+                updated_at: DateTime::<Utc>::from_timestamp(updated_secs, 0).expect("ts"),
+            },
+            file_count: 0,
+            added_lines: 0,
+            deleted_lines: 0,
+            latest_revision_status: RevisionStatus::Ready,
+            audit_summary: None,
+        }
+    }
+
+    #[test]
+    fn cmp_review_summary_desc_groups_active_before_approved_before_archived() {
+        let mut rows = [
+            make_summary("arch_new", ReviewStatus::Archived, 900),
+            make_summary("appr_new", ReviewStatus::Approved, 800),
+            make_summary("open_old", ReviewStatus::Open, 100),
+            make_summary("draft_mid", ReviewStatus::Draft, 300),
+            make_summary("chng_tie_b", ReviewStatus::ChangesRequested, 200),
+            make_summary("open_tie_a", ReviewStatus::Open, 200),
+            make_summary("appr_old", ReviewStatus::Approved, 500),
+            make_summary("arch_old", ReviewStatus::Archived, 400),
+        ];
+        rows.sort_by(cmp_review_summary_desc);
+        let ids: Vec<&str> = rows.iter().map(|r| r.review.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "draft_mid",
+                "chng_tie_b",
+                "open_tie_a",
+                "open_old",
+                "appr_new",
+                "appr_old",
+                "arch_new",
+                "arch_old",
+            ]
+        );
+        assert_eq!(review_status_sort_rank(ReviewStatus::Open), 0);
+        assert_eq!(review_status_sort_rank(ReviewStatus::ChangesRequested), 0);
+        assert_eq!(review_status_sort_rank(ReviewStatus::Draft), 0);
+        assert_eq!(review_status_sort_rank(ReviewStatus::Approved), 1);
+        assert_eq!(review_status_sort_rank(ReviewStatus::Archived), 2);
+    }
 }

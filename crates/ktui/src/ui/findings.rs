@@ -164,11 +164,13 @@ pub fn render_findings(
                 .min(findings.len().saturating_sub(1)),
         )
         .copied();
+    let audit_sent = is_audit_findings_cleared(audit.audit.status);
     render_finding_detail(
         frame,
         FindingDetailView {
             area: detail_area,
             audit_id: &audit.audit.id,
+            audit_sent,
             finding: selected,
             scroll: detail_state.detail_scroll,
             focused: detail_focused,
@@ -411,7 +413,8 @@ fn render_findings_list(
             };
             let dup_w = Span::raw(dup_tag).width();
             let inner_w = usize::from(inner.width);
-            let append_dup = !dup_tag.is_empty() && prefix_w + dup_w <= inner_w;
+            const MIN_TITLE_WIDTH: usize = 6;
+            let append_dup = !dup_tag.is_empty() && prefix_w + dup_w + MIN_TITLE_WIDTH <= inner_w;
             let title_max = inner_w.saturating_sub(prefix_w + if append_dup { dup_w } else { 0 });
             let title = truncate_display_width(&finding.title, title_max);
             spans.push(Span::raw(title));
@@ -446,10 +449,14 @@ fn readable_triage_label(status: ReviewFindingTriageStatus) -> (&'static str, Co
     (label, color)
 }
 
-fn readable_decision_label(decision: ReviewFindingHumanDecision) -> Option<(&'static str, Color)> {
+fn readable_decision_label(
+    decision: ReviewFindingHumanDecision,
+    audit_sent: bool,
+) -> Option<(&'static str, Color)> {
     let (_, color) = super::theme::decision_badge(decision);
     match decision {
-        ReviewFindingHumanDecision::Approved => Some(("FIX SENT", color)),
+        ReviewFindingHumanDecision::Approved if audit_sent => Some(("FIX SENT", color)),
+        ReviewFindingHumanDecision::Approved => Some(("FIX QUEUED", color)),
         ReviewFindingHumanDecision::Rejected => Some(("SKIPPED", color)),
         ReviewFindingHumanDecision::Pending => None,
     }
@@ -479,7 +486,11 @@ const fn finding_likelihood_label(likelihood: ReviewFindingLikelihood) -> &'stat
     }
 }
 
-fn build_finding_detail_lines(finding: &ReviewFinding, width: u16) -> CachedLines {
+fn build_finding_detail_lines(
+    finding: &ReviewFinding,
+    audit_sent: bool,
+    width: u16,
+) -> CachedLines {
     let (sev_label, sev_color) = severity_badge(finding.severity);
     let (tri_label, tri_color) = readable_triage_label(finding.triage_status);
     let clean_path = sanitize_terminal_text(&finding.file_path);
@@ -492,7 +503,9 @@ fn build_finding_detail_lines(finding: &ReviewFinding, width: u16) -> CachedLine
             Style::new().fg(tri_color).add_modifier(Modifier::BOLD),
         ),
     ];
-    if let Some((dec_label, dec_color)) = readable_decision_label(finding.human_decision) {
+    if let Some((dec_label, dec_color)) =
+        readable_decision_label(finding.human_decision, audit_sent)
+    {
         badge_spans.push(Span::raw("  "));
         badge_spans.push(Span::styled(
             dec_label,
@@ -657,18 +670,20 @@ fn build_finding_detail_lines(finding: &ReviewFinding, width: u16) -> CachedLine
 struct FindingDetailView<'a> {
     area: Rect,
     audit_id: &'a str,
+    audit_sent: bool,
     finding: Option<&'a ReviewFinding>,
     scroll: usize,
     focused: bool,
 }
 
-fn finding_content_hash(finding: &ReviewFinding) -> u64 {
+fn finding_content_hash(finding: &ReviewFinding, audit_sent: bool) -> u64 {
     let mut hasher = ContentHash::new();
     hasher.write_str(&finding.title);
     hasher.write_str(severity_badge(finding.severity).0);
     hasher.write_str(readable_triage_label(finding.triage_status).0);
+    hasher.write_bool(audit_sent);
     hasher.write_str(
-        readable_decision_label(finding.human_decision)
+        readable_decision_label(finding.human_decision, audit_sent)
             .map(|(label, _)| label)
             .unwrap_or(""),
     );
@@ -734,10 +749,11 @@ fn render_finding_detail(
         finding_id: finding.id,
         updated_at: finding.updated_at,
         width: inner.width,
-        content_hash: finding_content_hash(finding),
+        content_hash: finding_content_hash(finding, view.audit_sent),
     };
-    let cached =
-        cache.get_or_build_finding_detail(key, || build_finding_detail_lines(finding, inner.width));
+    let cached = cache.get_or_build_finding_detail(key, || {
+        build_finding_detail_lines(finding, view.audit_sent, inner.width)
+    });
     let max_scroll = cached.total_lines.saturating_sub(inner.height as usize);
     let clamped_scroll = view.scroll.min(max_scroll);
     layout.detail = Some(ScrollRegion {

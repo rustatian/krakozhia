@@ -49,24 +49,23 @@ pub struct ToastState {
     pub message: String,
 }
 
+/// Snapshotted payload displayed and validated by `ConfirmSendConfirmed`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmSendConfirmedModal {
+    pub review_id: String,
+    pub audit_id: String,
+    pub finding_ids: Vec<i64>,
+    pub pending_count: usize,
+}
+
 /// Active overlay dialog state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
     Help,
-    ConfirmDelete {
-        review_id: String,
-        title: String,
-    },
-    Search {
-        query: String,
-    },
-    DesignDoc {
-        scroll: usize,
-    },
-    ConfirmSendConfirmed {
-        confirmed_count: usize,
-        pending_count: usize,
-    },
+    ConfirmDelete { review_id: String, title: String },
+    Search { query: String },
+    DesignDoc { scroll: usize },
+    ConfirmSendConfirmed(Box<ConfirmSendConfirmedModal>),
 }
 
 /// Side effect requested by `AppState::apply_review_stream_item`.
@@ -229,7 +228,7 @@ impl AppState {
             Some(
                 ModalState::ConfirmDelete { .. }
                     | ModalState::DesignDoc { .. }
-                    | ModalState::ConfirmSendConfirmed { .. }
+                    | ModalState::ConfirmSendConfirmed(_)
             )
         ) {
             self.modal = None;
