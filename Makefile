@@ -1,57 +1,25 @@
-.PHONY: deploy up redeploy wait-healthy sync-skills workers tui down logs test
+.PHONY: build-push install sync-skills test
 
-HEALTH_URL = http://127.0.0.1:8080/healthz
+REGISTRY ?= registry.lab.rustatian.me/krakozhia
+BUILDER ?= wodka
+PLATFORM ?= linux/amd64
+GIT_SHA = $(shell git rev-parse --short HEAD)
+TAG ?= sha-$(GIT_SHA)
 
-deploy:
-	$(MAKE) up
-	$(MAKE) wait-healthy
-	go install .
-	$(MAKE) sync-skills
-	cargo install --path tui
+build-push:
+	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f Dockerfile -t $(REGISTRY)/server:$(TAG) --push .
+	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f deploy/docker/Dockerfile.worker-agy -t $(REGISTRY)/worker-agy:$(TAG) --push .
+	docker buildx build --builder $(BUILDER) --platform $(PLATFORM) -f deploy/docker/Dockerfile.worker-codex -t $(REGISTRY)/worker-codex:$(TAG) --push .
 
-redeploy:
-	docker compose up -d --build krakozhia
-	$(MAKE) wait-healthy
-	go install .
-	$(MAKE) sync-skills
-	cargo install --path tui
-
-up:
-	docker compose up -d --build
-
-wait-healthy:
-	@i=0; \
-	while [ "$$i" -lt 30 ]; do \
-		if curl -fsS "$(HEALTH_URL)" >/dev/null 2>&1; then \
-			exit 0; \
-		fi; \
-		i=$$((i + 1)); \
-		sleep 1; \
-	done; \
-	printf 'krakozhia server did not become healthy at %s\n' "$(HEALTH_URL)" >&2; \
-	exit 1
+install:
+	cargo install --path crates/cli
+	cargo install --path crates/ktui
 
 sync-skills:
 	sh kb/sync-review-skills.sh
 
-workers:
-	sh scripts/start-workers.sh
-
-tui:
-	krakozhia-tui
-
-down:
-	docker compose down
-
-logs:
-	docker compose logs -f
-
 test:
-	go vet ./...
-	golangci-lint run
-	GOOS=windows GOARCH=amd64 golangci-lint run
-	go test -race ./...
-	cargo fmt --manifest-path tui/Cargo.toml --check
-	cargo clippy --manifest-path tui/Cargo.toml --all-targets -- -D warnings
-	cargo test --manifest-path tui/Cargo.toml
+	cargo fmt --check
+	cargo clippy --workspace --all-targets -- -D warnings
+	cargo test --workspace
 	python3 -m unittest discover -s kb/hooks -p 'test_*.py' -v
