@@ -114,10 +114,10 @@ Both clients accept `https://` and `http://` base URLs and ignore legacy `token`
 
 Key controls and live refresh behavior:
 
-- `1:Graph` is read-only and displays static directed edges without animated pulse arrows; press `Enter` or double-click an eligible node to filter `2:Findings`.
+- `1:Graph` is read-only and displays node cards in columns without connector lines or arrows; press `Enter` or double-click an eligible node to filter `2:Findings`.
 - `2:Findings` provides `S:Send Confirmed` to submit all confirmed primary unfixed findings in one call (`use_queued: false`), then hides sent and completed findings by default until you press `h`.
 - `Finding Detail` displays syntax-highlighted framed code cards, section dividers, line numbers, scrollbars, and a reusable render cache for smooth scrolling and spinner ticks.
-- `3:Overview` supports vertical keyboard (`j`/`k`, arrows, `PgUp`/`PgDn`, `Home`/`End`, `g`/`G`) and mouse-wheel scrolling with `[N%]` progress indicators, and `d` opens the Design Doc modal.
+- `3:Overview` displays the scrollable revision summary without a `Tests` table, supports vertical keyboard (`j`/`k`, arrows, `PgUp`/`PgDn`, `Home`/`End`, `g`/`G`) and mouse-wheel scrolling with `[N%]` progress indicators, and opens the Design Doc modal with `d`.
 - Live SSE streams refresh the inbox and detail views automatically when a review or revision arrives.
 
 `ktui` integrates directly with Rex:
