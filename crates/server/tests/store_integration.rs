@@ -2137,3 +2137,237 @@ async fn set_finding_anchor_verifications_handles_empty_active_and_cancelled_aud
 
     db.teardown().await;
 }
+
+#[tokio::test]
+async fn apply_audit_synthesis_and_finalize_report_changed_accurately_on_retries() {
+    let db = TestDb::migrated().await;
+    let rev = db
+        .store
+        .create_review(&sample_create_request("feat: transition changed contract"))
+        .await
+        .expect("create review");
+    db.store
+        .save_review_notes(
+            &SaveReviewNotesRequest {
+                review_id: rev.review.id.clone(),
+                revision: 1,
+                summary_md: "Ready".to_string(),
+                ..Default::default()
+            },
+            "https://kb.example.test",
+        )
+        .await
+        .expect("save notes");
+
+    let seeds = [
+        AuditRunSeed {
+            node_key: "codex:full".to_string(),
+            reviewer: "codex".to_string(),
+            node_kind: ReviewAuditNodeKind::Reviewer,
+            label: "Codex Full".to_string(),
+            status: ReviewAuditRunStatus::Running,
+            ..Default::default()
+        },
+        AuditRunSeed {
+            node_key: "synthesizer".to_string(),
+            reviewer: "agy".to_string(),
+            node_kind: ReviewAuditNodeKind::Synthesizer,
+            label: "Synthesizer".to_string(),
+            status: ReviewAuditRunStatus::Queued,
+            ..Default::default()
+        },
+    ];
+
+    // Audit 1: synthesis success retry, finalize awaiting_triage retry, then cancelled synthesis/finalize.
+    let audit1 = db
+        .store
+        .create_audit(
+            &rev.review.id,
+            &StartAuditRequest {
+                revision: 1,
+                ..Default::default()
+            },
+            &seeds,
+            &[],
+            false,
+        )
+        .await
+        .expect("create audit1")
+        .detail
+        .expect("detail1")
+        .audit
+        .id;
+    let completed = db
+        .store
+        .complete_audit_run(
+            &rev.review.id,
+            &audit1,
+            "codex:full",
+            &CompleteAuditRunRequest {
+                session_id: "sess-1".to_string(),
+                summary_md: "ok".to_string(),
+                findings: vec![
+                    RawFindingInput {
+                        severity: ReviewFindingSeverity::High,
+                        likelihood: ReviewFindingLikelihood::High,
+                        category: ReviewFindingCategory::Bug,
+                        file_path: "src/lib.rs".to_string(),
+                        side: ReviewFindingSide::After,
+                        start_line: 1,
+                        end_line: 1,
+                        title: "Primary".to_string(),
+                        body_md: "Root cause".to_string(),
+                        ..Default::default()
+                    },
+                    RawFindingInput {
+                        severity: ReviewFindingSeverity::Low,
+                        likelihood: ReviewFindingLikelihood::Low,
+                        category: ReviewFindingCategory::Bug,
+                        file_path: "src/lib.rs".to_string(),
+                        side: ReviewFindingSide::After,
+                        start_line: 1,
+                        end_line: 1,
+                        title: "Dup".to_string(),
+                        body_md: "Same cause".to_string(),
+                        ..Default::default()
+                    },
+                ],
+            },
+        )
+        .await
+        .expect("complete codex");
+    let f1 = completed.findings[0].id;
+    let f2 = completed.findings[1].id;
+    let synth_ok = SynthesizerOutput {
+        session_id: "sess-synth".to_string(),
+        summary_md: "Merged".to_string(),
+        clusters: vec![SynthesizerCluster {
+            canonical_finding_id: f1,
+            duplicate_ids: vec![f2],
+            found_by_nodes: Vec::new(),
+        }],
+        dismissals: Vec::new(),
+        failed_message: String::new(),
+    };
+    let s1 = db
+        .store
+        .apply_audit_synthesis(&rev.review.id, &audit1, "synthesizer", &synth_ok)
+        .await
+        .expect("first synthesis ok");
+    assert!(s1.changed);
+    let s2 = db
+        .store
+        .apply_audit_synthesis(&rev.review.id, &audit1, "synthesizer", &synth_ok)
+        .await
+        .expect("retry synthesis ok");
+    assert!(!s2.changed);
+
+    let fin1 = db
+        .store
+        .finalize_audit(&rev.review.id, &audit1, &FinalizeAuditRequest::default())
+        .await
+        .expect("first finalize awaiting_triage");
+    assert!(fin1.changed);
+    assert_eq!(fin1.detail.audit.status, ReviewAuditStatus::AwaitingTriage);
+    let fin2 = db
+        .store
+        .finalize_audit(&rev.review.id, &audit1, &FinalizeAuditRequest::default())
+        .await
+        .expect("retry finalize awaiting_triage");
+    assert!(!fin2.changed);
+    assert_eq!(fin2.detail.audit.updated_at, fin1.detail.audit.updated_at);
+
+    db.store
+        .cancel_audit_in_db(&rev.review.id, &audit1, "cancel test")
+        .await
+        .expect("cancel audit1");
+    let s_cancel = db
+        .store
+        .apply_audit_synthesis(&rev.review.id, &audit1, "synthesizer", &synth_ok)
+        .await
+        .expect("cancelled synthesis");
+    assert!(!s_cancel.changed);
+    let fin_cancel = db
+        .store
+        .finalize_audit(&rev.review.id, &audit1, &FinalizeAuditRequest::default())
+        .await
+        .expect("cancelled finalize");
+    assert!(!fin_cancel.changed);
+
+    // Audit 2: failed synthesis retry and changed error, then completed finalize retry.
+    let audit2 = db
+        .store
+        .create_audit(
+            &rev.review.id,
+            &StartAuditRequest {
+                revision: 1,
+                ..Default::default()
+            },
+            &seeds,
+            &[],
+            false,
+        )
+        .await
+        .expect("create audit2")
+        .detail
+        .expect("detail2")
+        .audit
+        .id;
+    let fail1 = SynthesizerOutput {
+        session_id: "sess-fail".to_string(),
+        failed_message: "err one".to_string(),
+        ..Default::default()
+    };
+    let sf1 = db
+        .store
+        .apply_audit_synthesis(&rev.review.id, &audit2, "synthesizer", &fail1)
+        .await
+        .expect("first synthesis fail");
+    assert!(sf1.changed);
+    let sf2 = db
+        .store
+        .apply_audit_synthesis(&rev.review.id, &audit2, "synthesizer", &fail1)
+        .await
+        .expect("retry identical synthesis fail");
+    assert!(!sf2.changed);
+    let fail2 = SynthesizerOutput {
+        session_id: "sess-fail".to_string(),
+        failed_message: "err two".to_string(),
+        ..Default::default()
+    };
+    let sf3 = db
+        .store
+        .apply_audit_synthesis(&rev.review.id, &audit2, "synthesizer", &fail2)
+        .await
+        .expect("changed synthesis fail");
+    assert!(sf3.changed);
+
+    db.store
+        .complete_audit_run(
+            &rev.review.id,
+            &audit2,
+            "codex:full",
+            &CompleteAuditRunRequest {
+                session_id: "sess-clean".to_string(),
+                summary_md: "clean".to_string(),
+                findings: Vec::new(),
+            },
+        )
+        .await
+        .expect("complete clean codex");
+    let comp1 = db
+        .store
+        .finalize_audit(&rev.review.id, &audit2, &FinalizeAuditRequest::default())
+        .await
+        .expect("first finalize completed");
+    assert!(comp1.changed);
+    assert_eq!(comp1.detail.audit.status, ReviewAuditStatus::Completed);
+    let comp2 = db
+        .store
+        .finalize_audit(&rev.review.id, &audit2, &FinalizeAuditRequest::default())
+        .await
+        .expect("retry finalize completed");
+    assert!(!comp2.changed);
+
+    db.teardown().await;
+}

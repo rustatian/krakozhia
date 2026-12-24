@@ -1370,65 +1370,82 @@ async fn start_audit_invalid_revision_does_not_cancel_active_audit() {
     .await;
 }
 
+async fn create_and_open_review_sse(
+    srv: &TestServer,
+    title: &str,
+    role: &str,
+) -> (String, reqwest::Response) {
+    let created: CreateReviewResponse = srv
+        .client
+        .post(format!("{}/api/v1/reviews", srv.base_url))
+        .json(&sample_create_review_request(title))
+        .send()
+        .await
+        .expect("create review")
+        .json()
+        .await
+        .expect("parse create review");
+
+    // Use reqwest so HTTP/1.1 chunked transfer-encoding terminates cleanly without shutting down the server.
+    let mut resp = srv
+        .client
+        .get(format!(
+            "{}/api/v1/reviews/{}/events?role={role}",
+            srv.base_url, created.review_id
+        ))
+        .header("Accept", "text/event-stream")
+        .send()
+        .await
+        .expect("open review SSE stream");
+    assert_eq!(resp.status(), 200);
+    let first_chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+        .await
+        .expect("timed out reading initial_state")
+        .expect("read initial_state chunk")
+        .expect("initial_state present");
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        first_text.contains("event: initial_state"),
+        "unexpected initial chunk: {first_text}"
+    );
+    (created.review_id, resp)
+}
+
+async fn burst_review_lag_and_wait_eof(
+    hub: &EventHub,
+    review_id: &str,
+    mut resp: reqwest::Response,
+    prefix: &str,
+) {
+    // Publish more events than the review broadcast channel capacity (64) without reading.
+    for idx in 0..80 {
+        hub.publish_review_event(ReviewEvent {
+            event: "audit.updated".to_string(),
+            review_id: review_id.to_string(),
+            revision: 1,
+            status: String::new(),
+            audit_id: format!("{prefix}_{idx}"),
+            audit_status: "reviewing".to_string(),
+            finding_id: 0,
+            agent_status: None,
+            watchers: 0,
+            audit_detail: None,
+            review_summary: None,
+        });
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(_chunk) = resp.chunk().await.expect("read SSE chunk") {}
+    })
+    .await
+    .expect("lagged review SSE stream did not close promptly");
+}
+
 #[tokio::test]
 async fn sse_review_stream_closes_when_subscriber_lags() {
     with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
-        let created: CreateReviewResponse = srv
-            .client
-            .post(format!("{}/api/v1/reviews", srv.base_url))
-            .json(&sample_create_review_request("Lagged SSE test"))
-            .send()
-            .await
-            .expect("create review")
-            .json()
-            .await
-            .expect("parse create review");
-
-        // Use reqwest so HTTP/1.1 chunked transfer-encoding terminates cleanly without shutting down the server.
-        let mut resp = srv
-            .client
-            .get(format!(
-                "{}/api/v1/reviews/{}/events?role=viewer",
-                srv.base_url, created.review_id
-            ))
-            .header("Accept", "text/event-stream")
-            .send()
-            .await
-            .expect("open SSE stream");
-        assert_eq!(resp.status(), 200);
-        let first_chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
-            .await
-            .expect("timed out reading initial_state")
-            .expect("read initial_state chunk")
-            .expect("initial_state present");
-        let first_text = String::from_utf8_lossy(&first_chunk);
-        assert!(
-            first_text.contains("event: initial_state"),
-            "unexpected initial chunk: {first_text}"
-        );
-
-        // Publish more events than the review broadcast channel capacity (64) without reading.
-        for idx in 0..80 {
-            srv.hub.publish_review_event(ReviewEvent {
-                event: "audit.updated".to_string(),
-                review_id: created.review_id.clone(),
-                revision: 1,
-                status: String::new(),
-                audit_id: format!("aud_lag_{idx}"),
-                audit_status: "reviewing".to_string(),
-                finding_id: 0,
-                agent_status: None,
-                watchers: 0,
-                audit_detail: None,
-                review_summary: None,
-            });
-        }
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while let Some(_chunk) = resp.chunk().await.expect("read SSE chunk") {}
-        })
-        .await
-        .expect("lagged review SSE stream did not close promptly");
+        let (review_id, resp) = create_and_open_review_sse(&srv, "Lagged SSE test", "viewer").await;
+        burst_review_lag_and_wait_eof(&srv.hub, &review_id, resp, "aud_lag").await;
     })
     .await;
 }
@@ -1475,68 +1492,18 @@ async fn sse_workspace_stream_closes_when_subscriber_lags() {
 #[tokio::test]
 async fn sse_agent_review_stream_closes_on_lag_and_drops_presence() {
     with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
-        let created: CreateReviewResponse = srv
-            .client
-            .post(format!("{}/api/v1/reviews", srv.base_url))
-            .json(&sample_create_review_request("Lagged agent SSE test"))
-            .send()
-            .await
-            .expect("create review")
-            .json()
-            .await
-            .expect("parse create review");
-
         let mut ws_sub = srv.hub.subscribe_workspace();
-        let mut resp = srv
-            .client
-            .get(format!(
-                "{}/api/v1/reviews/{}/events?role=agent",
-                srv.base_url, created.review_id
-            ))
-            .header("Accept", "text/event-stream")
-            .send()
-            .await
-            .expect("open agent SSE stream");
-        assert_eq!(resp.status(), 200);
-        let first_chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
-            .await
-            .expect("timed out reading agent initial_state")
-            .expect("read agent initial_state chunk")
-            .expect("agent initial_state present");
-        let first_text = String::from_utf8_lossy(&first_chunk);
-        assert!(
-            first_text.contains("event: initial_state"),
-            "unexpected initial chunk: {first_text}"
-        );
-        assert!(srv.hub.is_agent_online(&created.review_id));
+        let (review_id, resp) =
+            create_and_open_review_sse(&srv, "Lagged agent SSE test", "agent").await;
+        assert!(srv.hub.is_agent_online(&review_id));
         assert_eq!(srv.hub.active_agent_count(), 1);
 
         // Drain initial online HealthUpdated delta.
         while ws_sub.rx.try_recv().is_ok() {}
 
-        for idx in 0..80 {
-            srv.hub.publish_review_event(ReviewEvent {
-                event: "audit.updated".to_string(),
-                review_id: created.review_id.clone(),
-                revision: 1,
-                status: String::new(),
-                audit_id: format!("aud_agent_lag_{idx}"),
-                audit_status: "reviewing".to_string(),
-                finding_id: 0,
-                agent_status: None,
-                watchers: 0,
-                audit_detail: None,
-                review_summary: None,
-            });
-        }
+        burst_review_lag_and_wait_eof(&srv.hub, &review_id, resp, "aud_agent_lag").await;
 
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while let Some(_chunk) = resp.chunk().await.expect("read agent SSE chunk") {}
-        })
-        .await
-        .expect("lagged agent SSE stream did not close promptly");
-
-        assert!(!srv.hub.is_agent_online(&created.review_id));
+        assert!(!srv.hub.is_agent_online(&review_id));
         assert_eq!(srv.hub.active_agent_count(), 0);
         let mut saw_offline_health = false;
         while let Ok(delta) = ws_sub.rx.try_recv() {
@@ -1548,6 +1515,141 @@ async fn sse_agent_review_stream_closes_on_lag_and_drops_presence() {
             }
         }
         assert!(saw_offline_health, "expected HealthUpdated with 0 agents");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn http_finalize_audit_publishes_once_and_returns_workflow_url_on_retry() {
+    with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
+        let created: CreateReviewResponse = srv
+            .client
+            .post(format!("{}/api/v1/reviews", srv.base_url))
+            .json(&sample_create_review_request("HTTP finalize retry test"))
+            .send()
+            .await
+            .expect("create review")
+            .json()
+            .await
+            .expect("parse create review");
+        let _ = mcp_post(
+            &srv.client,
+            &srv.base_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_review_notes",
+                    "arguments": {
+                        "review_id": created.review_id,
+                        "summary_md": "Ready rev 1",
+                        "skip_audit": true
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let audit: ReviewAuditDetailResponse = srv
+            .client
+            .post(format!(
+                "{}/api/v1/reviews/{}/audits",
+                srv.base_url, created.review_id
+            ))
+            .json(&StartAuditRequest {
+                revision: 1,
+                reviewers: vec!["codex".to_string()],
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("start audit")
+            .json()
+            .await
+            .expect("parse audit");
+
+        let complete_resp = srv
+            .client
+            .post(format!(
+                "{}/api/v1/audits/{}/runs/codex:full/complete",
+                srv.base_url, audit.audit.id
+            ))
+            .json(&CompleteAuditRunRequest {
+                session_id: "sess_http_fin".to_string(),
+                summary_md: "found bug".to_string(),
+                findings: vec![RawFindingInput {
+                    severity: ReviewFindingSeverity::Medium,
+                    likelihood: ReviewFindingLikelihood::Medium,
+                    category: ReviewFindingCategory::Bug,
+                    file_path: "src/lib.rs".to_string(),
+                    side: ReviewFindingSide::After,
+                    start_line: 2,
+                    end_line: 2,
+                    title: "HTTP finalize bug".to_string(),
+                    body_md: "Defect".to_string(),
+                    ..Default::default()
+                }],
+            })
+            .send()
+            .await
+            .expect("complete codex:full");
+        assert_eq!(complete_resp.status(), 200);
+
+        let mut rev_sub = srv.hub.subscribe_review(&created.review_id, true);
+        let mut ws_sub = srv.hub.subscribe_workspace();
+        while rev_sub.rx.try_recv().is_ok() {}
+        while ws_sub.rx.try_recv().is_ok() {}
+
+        let first_resp = srv
+            .client
+            .post(format!(
+                "{}/api/v1/audits/{}/finalize",
+                srv.base_url, audit.audit.id
+            ))
+            .json(&FinalizeAuditRequest::default())
+            .send()
+            .await
+            .expect("first finalize");
+        assert_eq!(first_resp.status(), 200);
+        let first: ReviewAuditDetailResponse = first_resp.json().await.expect("parse first");
+        assert_eq!(first.audit.status, ReviewAuditStatus::AwaitingTriage);
+        assert!(!first.workflow_url.is_empty());
+
+        let mut rev_events = Vec::new();
+        while let Ok(ev) = rev_sub.rx.try_recv() {
+            if ev.event != "presence" {
+                rev_events.push(ev.event);
+            }
+        }
+        assert_eq!(
+            rev_events,
+            vec!["audit.updated", "agent_review.ready_for_triage"]
+        );
+        let mut saw_activity = false;
+        while let Ok(delta) = ws_sub.rx.try_recv() {
+            if matches!(delta.change, WorkspaceDeltaChange::ActivityAppended(_)) {
+                saw_activity = true;
+            }
+        }
+        assert!(saw_activity, "expected ActivityAppended on first finalize");
+
+        let second_resp = srv
+            .client
+            .post(format!(
+                "{}/api/v1/audits/{}/finalize",
+                srv.base_url, audit.audit.id
+            ))
+            .json(&FinalizeAuditRequest::default())
+            .send()
+            .await
+            .expect("retry finalize");
+        assert_eq!(second_resp.status(), 200);
+        let second: ReviewAuditDetailResponse = second_resp.json().await.expect("parse second");
+        assert_eq!(second.audit.status, ReviewAuditStatus::AwaitingTriage);
+        assert_eq!(second.workflow_url, first.workflow_url);
+        assert!(rev_sub.rx.try_recv().is_err());
+        assert!(ws_sub.rx.try_recv().is_err());
     })
     .await;
 }

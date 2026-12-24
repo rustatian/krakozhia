@@ -27,7 +27,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::{AppState, HttpError};
-use crate::events::AgentPresenceGuard;
+use crate::events::{AgentPresenceGuard, AuditPublisher as _};
 use crate::store::format_review_url;
 
 const DEFAULT_WORKSPACE_REVIEWS_LIMIT: i64 = 50;

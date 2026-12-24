@@ -22,7 +22,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::events::{audit_event, audit_status_label};
+use crate::events::{AuditPublisher as _, audit_event, audit_status_label};
 use crate::http::AppState;
 use crate::http::reviews::{parse_unified_diff_hunks, save_review_notes_and_notify};
 use crate::store::{StoreError, format_review_url};

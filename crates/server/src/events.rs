@@ -403,9 +403,79 @@ impl EventHub {
     }
 }
 
-pub(crate) struct AuditActivitySpec<'a> {
+struct AuditActivitySpec<'a> {
     action: &'a str,
     detail: &'a str,
+}
+
+async fn publish_workspace_review_refresh_inner<P: AuditPublisher + ?Sized>(
+    publisher: &P,
+    review_id: &str,
+    affects_stats: bool,
+    explicit_activity: Option<WorkspaceActivityItem>,
+    audit_activity: Option<AuditActivitySpec<'_>>,
+) {
+    if !publisher.hub().has_workspace_subscribers() {
+        return;
+    }
+    let summary = publisher
+        .store()
+        .review_summary(review_id)
+        .await
+        .inspect_err(|err| {
+            tracing::warn!(
+                review_id,
+                error = %err,
+                "failed to load review summary for workspace refresh"
+            );
+        })
+        .ok();
+    let derived_activity = audit_activity.map(|spec| WorkspaceActivityItem {
+        seq: 0,
+        kind: WorkspaceActivityKind::Audit,
+        action: spec.action.to_string(),
+        project: summary
+            .as_ref()
+            .map_or_else(String::new, |s| s.review.project.clone()),
+        target_id: review_id.to_string(),
+        title: summary
+            .as_ref()
+            .map_or_else(|| review_id.to_string(), |s| s.review.title.clone()),
+        detail: spec.detail.to_string(),
+        occurred_at: Some(Utc::now()),
+    });
+    if let Some(mut summary) = summary {
+        summary.url = format_review_url(publisher.public_url(), &summary.review.id);
+        publisher
+            .hub()
+            .publish_workspace_delta(WorkspaceDeltaChange::ReviewUpserted(Box::new(summary)));
+    }
+    if let Ok(snapshot) = publisher
+        .store()
+        .workspace_snapshot(1, 1)
+        .await
+        .inspect_err(|err| {
+            tracing::warn!(
+                review_id,
+                error = %err,
+                "failed to load workspace snapshot for refresh"
+            );
+        })
+    {
+        publisher
+            .hub()
+            .publish_workspace_delta(WorkspaceDeltaChange::ProjectsUpdated(snapshot.projects));
+        if affects_stats {
+            publisher
+                .hub()
+                .publish_workspace_delta(WorkspaceDeltaChange::StatsUpdated(snapshot.stats));
+        }
+    }
+    if let Some(item) = explicit_activity.or(derived_activity) {
+        publisher
+            .hub()
+            .publish_workspace_delta(WorkspaceDeltaChange::ActivityAppended(item));
+    }
 }
 
 /// Shared trait for publishing review SSE events, Temporal workflow links, and workspace deltas.
@@ -485,8 +555,7 @@ pub(crate) trait AuditPublisher: Sync {
             action: act,
             detail: activity_text,
         });
-        self.publish_workspace_review_refresh_inner(&review_id, false, None, audit_activity)
-            .await;
+        publish_workspace_review_refresh_inner(self, &review_id, false, None, audit_activity).await;
     }
 
     async fn publish_audit_detail_updated(
@@ -559,7 +628,8 @@ pub(crate) trait AuditPublisher: Sync {
             action: status_label,
             detail: &activity_text,
         });
-        self.publish_workspace_review_refresh_inner(
+        publish_workspace_review_refresh_inner(
+            self,
             &detail.audit.review_id,
             false,
             None,
@@ -575,74 +645,8 @@ pub(crate) trait AuditPublisher: Sync {
         affects_stats: bool,
         activity: Option<WorkspaceActivityItem>,
     ) {
-        self.publish_workspace_review_refresh_inner(review_id, affects_stats, activity, None)
+        publish_workspace_review_refresh_inner(self, review_id, affects_stats, activity, None)
             .await;
-    }
-
-    async fn publish_workspace_review_refresh_inner(
-        &self,
-        review_id: &str,
-        affects_stats: bool,
-        explicit_activity: Option<WorkspaceActivityItem>,
-        audit_activity: Option<AuditActivitySpec<'_>>,
-    ) {
-        if !self.hub().has_workspace_subscribers() {
-            return;
-        }
-        let summary = self
-            .store()
-            .review_summary(review_id)
-            .await
-            .inspect_err(|err| {
-                tracing::warn!(
-                    review_id,
-                    error = %err,
-                    "failed to load review summary for workspace refresh"
-                );
-            })
-            .ok();
-        let derived_activity = audit_activity.map(|spec| WorkspaceActivityItem {
-            seq: 0,
-            kind: WorkspaceActivityKind::Audit,
-            action: spec.action.to_string(),
-            project: summary
-                .as_ref()
-                .map_or_else(String::new, |s| s.review.project.clone()),
-            target_id: review_id.to_string(),
-            title: summary
-                .as_ref()
-                .map_or_else(|| review_id.to_string(), |s| s.review.title.clone()),
-            detail: spec.detail.to_string(),
-            occurred_at: Some(Utc::now()),
-        });
-        if let Some(mut summary) = summary {
-            summary.url = format_review_url(self.public_url(), &summary.review.id);
-            self.hub()
-                .publish_workspace_delta(WorkspaceDeltaChange::ReviewUpserted(Box::new(summary)));
-        }
-        if let Ok(snapshot) = self
-            .store()
-            .workspace_snapshot(1, 1)
-            .await
-            .inspect_err(|err| {
-                tracing::warn!(
-                    review_id,
-                    error = %err,
-                    "failed to load workspace snapshot for refresh"
-                );
-            })
-        {
-            self.hub()
-                .publish_workspace_delta(WorkspaceDeltaChange::ProjectsUpdated(snapshot.projects));
-            if affects_stats {
-                self.hub()
-                    .publish_workspace_delta(WorkspaceDeltaChange::StatsUpdated(snapshot.stats));
-            }
-        }
-        if let Some(item) = explicit_activity.or(derived_activity) {
-            self.hub()
-                .publish_workspace_delta(WorkspaceDeltaChange::ActivityAppended(item));
-        }
     }
 }
 

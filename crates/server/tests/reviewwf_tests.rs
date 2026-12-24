@@ -995,6 +995,8 @@ fn assert_no_activity(deltas: &[WorkspaceDelta]) {
 fn assert_single_audit_activity(
     deltas: &[WorkspaceDelta],
     review_id: &str,
+    expected_project: &str,
+    expected_title: &str,
     expected_action: &str,
     expected_detail: &str,
 ) {
@@ -1008,6 +1010,8 @@ fn assert_single_audit_activity(
     assert_eq!(items.len(), 1, "expected 1 ActivityAppended delta");
     assert_eq!(items[0].kind, WorkspaceActivityKind::Audit);
     assert_eq!(items[0].target_id, review_id);
+    assert_eq!(items[0].project, expected_project);
+    assert_eq!(items[0].title, expected_title);
     assert_eq!(items[0].action, expected_action);
     assert_eq!(items[0].detail, expected_detail);
 }
@@ -1457,6 +1461,8 @@ async fn review_graph_service_synthesis_failure_publishes_once_on_retry() {
         assert_single_audit_activity(
             &synth_fail_deltas,
             &review_id,
+            "krakozhia",
+            "SSE synth fail",
             "queued",
             "audit rev 1 - synthesizer failed",
         );
@@ -1587,6 +1593,8 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         assert_single_audit_activity(
             &triage_deltas,
             &triage_review_id,
+            "krakozhia",
+            "SSE awaiting_triage",
             "awaiting_triage",
             "audit rev 1 - awaiting_triage",
         );
@@ -1689,6 +1697,8 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         assert_single_audit_activity(
             &comp_deltas,
             &completed_review_id,
+            "krakozhia",
+            "SSE completed",
             "completed",
             "audit rev 1 - completed",
         );
@@ -1733,11 +1743,13 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         assert_single_audit_activity(
             &fail_deltas,
             &failed_review_id,
+            "krakozhia",
+            "SSE failed",
             "failed",
             "audit rev 1 - failed",
         );
 
-        // Zero workspace subscribers still delivers both review events in order.
+        // Zero workspace subscribers still delivers both review events in order and does not bump workspace_seq.
         drop(ws_sub);
         let no_ws_review_id = create_ready_review_for_sse(&store, "SSE no ws").await;
         let no_ws_audit_id =
@@ -1768,10 +1780,14 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
             .expect("complete codex no ws");
         let mut no_ws_sub = hub.subscribe_review(&no_ws_review_id, true);
         let _ = drain_review_events(&mut no_ws_sub.rx);
+        // Sample after agent subscribe so the agent-online HealthUpdated delta is excluded.
+        assert!(!hub.has_workspace_subscribers());
+        let seq_before = hub.subscribe_workspace().snapshot_seq;
+        assert!(!hub.has_workspace_subscribers());
         let no_ws_fin = service
             .finalize_audit(FinalizeAuditInput {
                 review_id: no_ws_review_id,
-                audit_id: no_ws_audit_id,
+                audit_id: no_ws_audit_id.clone(),
                 failed_reviewers: Vec::new(),
             })
             .await
@@ -1780,7 +1796,14 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         let no_ws_events = drain_review_events(&mut no_ws_sub.rx);
         assert_eq!(no_ws_events.len(), 2);
         assert_eq!(no_ws_events[0].event, "audit.updated");
+        assert_eq!(no_ws_events[0].audit_status, "awaiting_triage");
+        assert_eq!(no_ws_events[0].revision, 1);
+        assert_eq!(no_ws_events[0].audit_id, no_ws_audit_id);
+        assert!(no_ws_events[0].audit_detail.is_some());
         assert_eq!(no_ws_events[1].event, "agent_review.ready_for_triage");
+        assert_eq!(no_ws_events[1].audit_status, "awaiting_triage");
+        assert!(no_ws_events[1].audit_detail.is_some());
+        assert_eq!(hub.subscribe_workspace().snapshot_seq, seq_before);
     })
     .await;
 }

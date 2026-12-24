@@ -10,10 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use krakozhia_api::error::{ApiError, ErrorEnvelope, validate_review_id};
-use krakozhia_api::events::{ReviewEvent, WorkspaceActivityItem};
-use krakozhia_api::types::{
-    HealthResponse, MAX_HTTP_BODY_BYTES, ReviewAuditDetailResponse, ReviewAuditStatus, ServerMeta,
-};
+use krakozhia_api::events::ReviewEvent;
+use krakozhia_api::types::{HealthResponse, MAX_HTTP_BODY_BYTES, ReviewAuditStatus, ServerMeta};
 use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate as _, SizeAbove};
@@ -89,21 +87,6 @@ impl AppState {
         )
     }
 
-    /// Formats a Temporal Web UI link for one workflow execution when `temporal_ui_url` is set.
-    pub fn workflow_url(&self, workflow_id: &str, run_id: &str) -> String {
-        <Self as AuditPublisher>::workflow_url(self, workflow_id, run_id)
-    }
-
-    /// Attaches `workflow_url` to an audit detail response.
-    pub fn attach_workflow_url(
-        &self,
-        mut detail: ReviewAuditDetailResponse,
-    ) -> ReviewAuditDetailResponse {
-        detail.workflow_url =
-            self.workflow_url(&detail.audit.workflow_id, &detail.audit.workflow_run_id);
-        detail
-    }
-
     /// Cancels active audits in PostgreSQL and requests Temporal workflow cancellation.
     /// When `before_revision` is `Some`, preserves `fixes_approved` audits so fixes can land on the new revision.
     pub async fn cancel_active_audits(
@@ -172,40 +155,6 @@ impl AppState {
         if let Err(err) = launcher.cancel_audit_workflows(audit_id).await {
             tracing::warn!(audit_id, error = %err, "failed to cancel temporal audit workflows");
         }
-    }
-
-    /// Publishes an audit event to the review room and optional workspace delta stream.
-    pub async fn publish_audit_event(
-        &self,
-        ev: ReviewEvent,
-        detail: Option<ReviewAuditDetailResponse>,
-        skip_workspace: bool,
-        activity_text: &str,
-    ) {
-        <Self as AuditPublisher>::publish_audit_event(
-            self,
-            ev,
-            detail,
-            skip_workspace,
-            activity_text,
-        )
-        .await;
-    }
-
-    /// Refreshes a review summary, project counts, optional stats, and optional activity on workspace streams.
-    pub async fn publish_workspace_review_refresh(
-        &self,
-        review_id: &str,
-        affects_stats: bool,
-        activity: Option<WorkspaceActivityItem>,
-    ) {
-        <Self as AuditPublisher>::publish_workspace_review_refresh(
-            self,
-            review_id,
-            affects_stats,
-            activity,
-        )
-        .await;
     }
 }
 

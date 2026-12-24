@@ -541,7 +541,7 @@ pub async fn handle_finalize_audit(
         .await?;
 
     let detail = if result.changed {
-        <AppState as AuditPublisher>::publish_finalized_audit(&state, result.detail).await
+        state.publish_finalized_audit(result.detail).await
     } else {
         state.attach_workflow_url(result.detail)
     };
