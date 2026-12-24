@@ -2,6 +2,7 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::highlight::{CodeCardSpec, infer_lang_label, render_code_card};
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_MUTED, FG_PURPLE, FG_SUCCESS, FG_TEXT, border_style, muted_style,
     sanitize_terminal_text, single_line_excerpt,
@@ -108,29 +109,36 @@ impl TableBuffer {
     }
 }
 
-struct MarkdownRenderer {
+struct CodeBlockBuffer {
+    lang_hint: Option<String>,
+    text: String,
+}
+
+struct MarkdownRenderer<'a> {
     width: u16,
+    fallback_file_path: Option<&'a str>,
     lines: Vec<Line<'static>>,
     current: Vec<Span<'static>>,
     style_stack: Vec<Style>,
     lists: Vec<ListState>,
     blockquote_depth: usize,
-    in_code_block: bool,
+    code_block: Option<CodeBlockBuffer>,
     pending_list_prefix: bool,
     link: Option<ActiveLink>,
     table: Option<TableBuffer>,
 }
 
-impl MarkdownRenderer {
-    fn new(width: u16) -> Self {
+impl<'a> MarkdownRenderer<'a> {
+    fn new(width: u16, fallback_file_path: Option<&'a str>) -> Self {
         Self {
             width,
+            fallback_file_path,
             lines: Vec::new(),
             current: Vec::new(),
             style_stack: vec![Style::new().fg(FG_TEXT)],
             lists: Vec::new(),
             blockquote_depth: 0,
-            in_code_block: false,
+            code_block: None,
             pending_list_prefix: false,
             link: None,
             table: None,
@@ -228,18 +236,45 @@ impl MarkdownRenderer {
     }
 
     fn push_code_block_text(&mut self, raw: &str) {
-        let trimmed = raw.strip_suffix('\n').unwrap_or(raw);
-        for segment in trimmed.split('\n') {
-            let clean = sanitize_terminal_text(segment.strip_suffix('\r').unwrap_or(segment));
-            let mut spans = Vec::with_capacity(2 + self.blockquote_depth);
+        if let Some(buf) = self.code_block.as_mut() {
+            buf.text.push_str(raw);
+        }
+    }
+
+    fn flush_code_block(&mut self) {
+        let Some(block) = self.code_block.take() else {
+            return;
+        };
+        let code = block.text.strip_suffix('\n').unwrap_or(&block.text);
+        if code.is_empty() {
+            return;
+        }
+        let prefix_w = (self.blockquote_depth + self.lists.len()) * 2;
+        let card_width = self.width.saturating_sub(prefix_w as u16).max(12);
+        let inferred_header = block
+            .lang_hint
+            .clone()
+            .or_else(|| self.fallback_file_path.and_then(infer_lang_label))
+            .unwrap_or_default();
+        let card_lines = render_code_card(&CodeCardSpec {
+            header: &inferred_header,
+            code,
+            lang_hint: block.lang_hint.as_deref(),
+            file_path: self.fallback_file_path,
+            start_line: None,
+            width: card_width,
+        });
+        for card_line in card_lines {
+            let mut spans = Vec::with_capacity(
+                card_line.spans.len() + self.blockquote_depth + usize::from(!self.lists.is_empty()),
+            );
             for _ in 0..self.blockquote_depth {
                 spans.push(Span::styled("│ ", Style::new().fg(FG_PURPLE)));
             }
             if !self.lists.is_empty() {
                 spans.push(Span::raw("  ".repeat(self.lists.len())));
             }
-            spans.push(Span::styled("│ ", border_style()));
-            spans.push(Span::styled(clean, Style::new().fg(FG_TEXT).bg(BG_PANEL)));
+            spans.extend(card_line.spans);
             self.lines.push(Line::from(spans));
         }
     }
@@ -269,26 +304,18 @@ impl MarkdownRenderer {
             }
             Tag::CodeBlock(kind) => {
                 self.push_blank_line_if_needed();
-                self.in_code_block = true;
-                if let CodeBlockKind::Fenced(lang) = kind
-                    && let Some(token) = lang.split_whitespace().next()
-                {
-                    let clean_lang = sanitize_terminal_text(token);
-                    if !clean_lang.is_empty() {
-                        let mut spans = Vec::new();
-                        for _ in 0..self.blockquote_depth {
-                            spans.push(Span::styled("│ ", Style::new().fg(FG_PURPLE)));
-                        }
-                        if !self.lists.is_empty() {
-                            spans.push(Span::raw("  ".repeat(self.lists.len())));
-                        }
-                        spans.push(Span::styled(
-                            clean_lang,
-                            muted_style().add_modifier(Modifier::ITALIC),
-                        ));
-                        self.lines.push(Line::from(spans));
-                    }
-                }
+                let lang_hint = match kind {
+                    CodeBlockKind::Fenced(lang) => lang
+                        .split_whitespace()
+                        .next()
+                        .map(sanitize_terminal_text)
+                        .filter(|token| !token.is_empty()),
+                    CodeBlockKind::Indented => None,
+                };
+                self.code_block = Some(CodeBlockBuffer {
+                    lang_hint,
+                    text: String::new(),
+                });
             }
             Tag::List(start) => {
                 if self.lists.is_empty() {
@@ -370,7 +397,7 @@ impl MarkdownRenderer {
                 self.pop_style();
             }
             TagEnd::CodeBlock => {
-                self.in_code_block = false;
+                self.flush_code_block();
             }
             TagEnd::List(_) => {
                 if !self.current.is_empty() {
@@ -447,19 +474,28 @@ fn sanitize_markdown_input(input: &str) -> String {
 
 /// Renders Markdown into styled Ratatui lines with terminal escape sanitization.
 pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
+    render_markdown_with_lang(input, width, None)
+}
+
+/// Renders Markdown into styled Ratatui lines, using `fallback_file_path` for untagged code blocks.
+pub fn render_markdown_with_lang(
+    input: &str,
+    width: u16,
+    fallback_file_path: Option<&str>,
+) -> Vec<Line<'static>> {
     // Sanitize each line before parsing so escape sequences cannot split across Markdown events.
     let clean_input = sanitize_markdown_input(input);
     let options =
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let parser = Parser::new_ext(&clean_input, options);
-    let mut renderer = MarkdownRenderer::new(width);
+    let mut renderer = MarkdownRenderer::new(width, fallback_file_path);
 
     for event in parser {
         match event {
             Event::Start(tag) => renderer.handle_start(tag),
             Event::End(tag) => renderer.handle_end(tag),
             Event::Text(text) => {
-                if renderer.in_code_block {
+                if renderer.code_block.is_some() {
                     renderer.push_code_block_text(&text);
                 } else {
                     let style = renderer.current_style();
@@ -470,7 +506,7 @@ pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
                 renderer.push_text_span(&code, Style::new().fg(FG_ACCENT).bg(BG_PANEL));
             }
             Event::Html(html) | Event::InlineHtml(html) => {
-                if renderer.in_code_block {
+                if renderer.code_block.is_some() {
                     renderer.push_code_block_text(&html);
                 } else {
                     let style = renderer.current_style();
@@ -630,8 +666,9 @@ let x = 1;
 | a | 1 |";
         let text = lines_text(&render_markdown(md, 40));
         assert!(!text.contains("```"));
-        assert!(text.contains("rust"));
+        assert!(text.contains("╭─ rust"));
         assert!(text.contains("│ let x = 1;"));
+        assert!(text.contains("╰"));
         assert!(text.contains("• one"));
         assert!(text.contains("  • nested"));
         assert!(text.contains("1. first"));
@@ -644,6 +681,41 @@ let x = 1;
         assert!(text.contains("────────"));
         assert!(text.contains("Col │ Val"));
         assert!(text.contains("a   │ 1"));
+    }
+
+    #[test]
+    fn render_markdown_with_lang_highlights_fenced_and_fallback_blocks() {
+        use ratatui::style::Color;
+
+        let tagged = render_markdown_with_lang("```go\nfunc f() int { return 1 }\n```", 50, None);
+        let tagged_text = lines_text(&tagged);
+        assert!(tagged_text.contains("╭─ go"), "{tagged_text}");
+        assert!(tagged_text.contains("╰"), "{tagged_text}");
+        assert!(
+            tagged
+                .iter()
+                .flat_map(|l| l.spans.iter())
+                .any(|s| matches!(s.style.fg, Some(Color::Rgb(_, _, _))) && s.style.bg == Some(BG_PANEL))
+        );
+
+        let untagged = render_markdown_with_lang(
+            "```\nfunc g() int { return 2 }\n```",
+            50,
+            Some("handler/parse.go"),
+        );
+        let untagged_text = lines_text(&untagged);
+        assert!(untagged_text.contains("╭─ go"), "{untagged_text}");
+        let colors: std::collections::BTreeSet<(u8, u8, u8)> = untagged
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .filter_map(|s| match (s.style.fg, s.style.bg) {
+                (Some(Color::Rgb(r, g, b)), Some(BG_PANEL)) if !s.content.trim().is_empty() => {
+                    Some((r, g, b))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(colors.len() >= 2, "expected highlighted fallback Go colors: {colors:?}");
     }
 
     #[test]

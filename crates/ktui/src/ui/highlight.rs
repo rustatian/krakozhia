@@ -1,0 +1,591 @@
+use std::sync::OnceLock;
+
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use two_face::re_exports::syntect::easy::HighlightLines;
+use two_face::re_exports::syntect::highlighting::{FontStyle, Theme};
+use two_face::re_exports::syntect::parsing::{SyntaxReference, SyntaxSet};
+use two_face::re_exports::syntect::util::LinesWithEndings;
+use two_face::theme::EmbeddedThemeName;
+
+use super::theme::{BG_PANEL, FG_ACCENT, FG_MUTED, FG_TEXT, border_style, sanitize_terminal_text};
+
+/// Input parameters for rendering a syntax-highlighted framed code card.
+pub struct CodeCardSpec<'a> {
+    pub header: &'a str,
+    pub code: &'a str,
+    pub lang_hint: Option<&'a str>,
+    pub file_path: Option<&'a str>,
+    pub start_line: Option<usize>,
+    pub width: u16,
+}
+
+struct HighlightEngine {
+    syntaxes: SyntaxSet,
+    theme: Theme,
+}
+
+struct StyledFragment {
+    text: String,
+    style: Style,
+}
+
+struct CardFrame {
+    card_w: usize,
+    gutter_w: usize,
+    has_gutter: bool,
+    code_col_w: usize,
+}
+
+fn engine() -> &'static HighlightEngine {
+    static ENGINE: OnceLock<HighlightEngine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let syntaxes = two_face::syntax::extra_newlines();
+        let themes = two_face::theme::extra();
+        let theme = themes.get(EmbeddedThemeName::OneHalfDark).clone();
+        HighlightEngine { syntaxes, theme }
+    })
+}
+
+fn normalize_lang_alias(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "rs" | "rust" => "rs",
+        "go" | "golang" => "go",
+        "ts" | "typescript" => "ts",
+        "tsx" => "tsx",
+        "js" | "javascript" => "js",
+        "jsx" => "jsx",
+        "py" | "python" => "py",
+        "sh" | "bash" | "zsh" => "sh",
+        "fish" => "fish",
+        "yml" | "yaml" => "yaml",
+        "toml" => "toml",
+        "json" => "json",
+        "sql" => "sql",
+        "css" => "css",
+        "html" | "htm" => "html",
+        "swift" => "swift",
+        "c" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
+        "dockerfile" | "docker" => "Dockerfile",
+        "md" | "markdown" => "md",
+        "diff" | "patch" => "diff",
+        "proto" | "protobuf" => "proto",
+        other => other,
+    };
+    mapped.to_string()
+}
+
+/// Derives a short display language label from a file path when no fence tag is given.
+pub(super) fn infer_lang_label(file_path: &str) -> Option<String> {
+    let clean = file_path.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let file_name = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+    if file_name.eq_ignore_ascii_case("dockerfile") {
+        return Some("dockerfile".to_string());
+    }
+    if file_name.eq_ignore_ascii_case("makefile") {
+        return Some("makefile".to_string());
+    }
+    let (_, ext) = file_name.rsplit_once('.')?;
+    let trimmed = ext.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(normalize_lang_alias(trimmed))
+}
+
+fn find_syntax_by_filename<'a>(
+    syntaxes: &'a SyntaxSet,
+    file_name: &str,
+) -> Option<&'a SyntaxReference> {
+    syntaxes.syntaxes().iter().find(|syntax| {
+        syntax
+            .file_extensions
+            .iter()
+            .any(|ext| ext.eq_ignore_ascii_case(file_name))
+    })
+}
+
+fn resolve_syntax<'a>(
+    syntaxes: &'a SyntaxSet,
+    lang_hint: Option<&str>,
+    file_path: Option<&str>,
+) -> &'a SyntaxReference {
+    if let Some(hint) = lang_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = hint.to_ascii_lowercase();
+        let mapped = normalize_lang_alias(&lower);
+        if let Some(syn) = syntaxes
+            .find_syntax_by_token(&mapped)
+            .or_else(|| syntaxes.find_syntax_by_extension(&mapped))
+            .or_else(|| syntaxes.find_syntax_by_token(&lower))
+            .or_else(|| syntaxes.find_syntax_by_extension(&lower))
+        {
+            return syn;
+        }
+    }
+    if let Some(path) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        if let Some(syn) = find_syntax_by_filename(syntaxes, file_name) {
+            return syn;
+        }
+        if let Some((_, ext)) = file_name.rsplit_once('.') {
+            let mapped = normalize_lang_alias(ext);
+            if let Some(syn) = syntaxes
+                .find_syntax_by_extension(&mapped)
+                .or_else(|| syntaxes.find_syntax_by_extension(ext))
+                .or_else(|| syntaxes.find_syntax_by_token(&mapped))
+            {
+                return syn;
+            }
+        }
+    }
+    syntaxes.find_syntax_plain_text()
+}
+
+fn sanitize_lines(input: &str) -> String {
+    input
+        .replace("\r\n", "\n")
+        .split(['\n', '\r'])
+        .map(sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Expands tabs to 4 spaces and removes common leading indentation across non-empty lines.
+pub fn dedent_code(input: &str) -> String {
+    let expanded: Vec<String> = input
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(|line| line.replace('\t', "    "))
+        .collect();
+    let min_indent = expanded
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.bytes().take_while(|&b| b == b' ').count())
+        .min()
+        .unwrap_or(0);
+    expanded
+        .into_iter()
+        .map(|line| {
+            if line.trim().is_empty() {
+                String::new()
+            } else {
+                line[min_indent.min(line.len())..].to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    let text: &str = ch.encode_utf8(&mut buf);
+    Span::raw(text).width()
+}
+
+fn truncate_to_display_width(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let total_w = Span::raw(text).width();
+    if total_w <= max_width {
+        return text.to_string();
+    }
+    if max_width <= 3 {
+        let mut out = String::new();
+        let mut used = 0usize;
+        for ch in text.chars() {
+            let cw = char_display_width(ch);
+            if used + cw > max_width {
+                break;
+            }
+            out.push(ch);
+            used += cw;
+        }
+        return out;
+    }
+    let target = max_width - 3;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let cw = char_display_width(ch);
+        if used + cw > target {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push_str("...");
+    out
+}
+
+fn highlight_code_lines(
+    code: &str,
+    lang_hint: Option<&str>,
+    file_path: Option<&str>,
+) -> Vec<Vec<StyledFragment>> {
+    let eng = engine();
+    let syntax = resolve_syntax(&eng.syntaxes, lang_hint, file_path);
+    let plain_style = Style::new().fg(FG_TEXT).bg(BG_PANEL);
+    let is_plain = syntax.name.eq_ignore_ascii_case("plain text");
+
+    if is_plain {
+        return code
+            .split('\n')
+            .map(|line| {
+                vec![StyledFragment {
+                    text: line.to_string(),
+                    style: plain_style,
+                }]
+            })
+            .collect();
+    }
+
+    let mut highlighter = HighlightLines::new(syntax, &eng.theme);
+    let mut out = Vec::new();
+    for line in LinesWithEndings::from(code) {
+        let trimmed_line = line.strip_suffix('\n').unwrap_or(line);
+        let fragments = match highlighter.highlight_line(line, &eng.syntaxes) {
+            Ok(ranges) => {
+                let mut parts = Vec::with_capacity(ranges.len());
+                for (syn_style, text) in ranges {
+                    let clean = text.trim_end_matches(['\n', '\r']);
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    let fg = syn_style.foreground;
+                    let mut style = Style::new().fg(Color::Rgb(fg.r, fg.g, fg.b)).bg(BG_PANEL);
+                    if syn_style.font_style.contains(FontStyle::BOLD) {
+                        style = style.add_modifier(Modifier::BOLD);
+                    }
+                    if syn_style.font_style.contains(FontStyle::ITALIC) {
+                        style = style.add_modifier(Modifier::ITALIC);
+                    }
+                    parts.push(StyledFragment {
+                        text: clean.to_string(),
+                        style,
+                    });
+                }
+                parts
+            }
+            Err(_) => vec![StyledFragment {
+                text: trimmed_line.to_string(),
+                style: plain_style,
+            }],
+        };
+        out.push(fragments);
+    }
+    if code.ends_with('\n') {
+        out.push(Vec::new());
+    }
+    if out.is_empty() {
+        out.push(Vec::new());
+    }
+    out
+}
+
+fn wrap_styled_line(fragments: &[StyledFragment], max_width: usize) -> Vec<Vec<Span<'static>>> {
+    let mut rows = Vec::new();
+    let mut row_spans: Vec<Span<'static>> = Vec::new();
+    let mut run_text = String::new();
+    let mut run_style: Option<Style> = None;
+    let mut col = 0usize;
+
+    let flush_run = |spans: &mut Vec<Span<'static>>, text: &mut String, style: &mut Option<Style>| {
+        if let Some(st) = style.take()
+            && !text.is_empty()
+        {
+            spans.push(Span::styled(std::mem::take(text), st));
+        }
+    };
+
+    for frag in fragments {
+        for ch in frag.text.chars() {
+            let cw = char_display_width(ch);
+            if col > 0 && col + cw > max_width {
+                flush_run(&mut row_spans, &mut run_text, &mut run_style);
+                rows.push(std::mem::take(&mut row_spans));
+                col = 0;
+            }
+            if run_style != Some(frag.style) {
+                flush_run(&mut row_spans, &mut run_text, &mut run_style);
+                run_style = Some(frag.style);
+            }
+            run_text.push(ch);
+            col += cw;
+        }
+    }
+    flush_run(&mut row_spans, &mut run_text, &mut run_style);
+    if !row_spans.is_empty() || rows.is_empty() {
+        rows.push(row_spans);
+    }
+    rows
+}
+
+fn build_top_border(header: &str, card_w: usize) -> Line<'static> {
+    let card_border = border_style().bg(BG_PANEL);
+    let clean_header = sanitize_terminal_text(header);
+    let trimmed = clean_header.trim();
+    if trimmed.is_empty() || card_w < 6 {
+        return Line::from(Span::styled(
+            format!("╭{}╮", "─".repeat(card_w.saturating_sub(2))),
+            card_border,
+        ));
+    }
+    let label = truncate_to_display_width(trimmed, card_w - 6);
+    let label_w = Span::raw(label.as_str()).width();
+    let fill_w = card_w.saturating_sub(5 + label_w);
+    Line::from(vec![
+        Span::styled("╭─ ", card_border),
+        Span::styled(
+            label,
+            Style::new()
+                .fg(FG_ACCENT)
+                .bg(BG_PANEL)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" {}╮", "─".repeat(fill_w)), card_border),
+    ])
+}
+
+/// Renders code inside a framed card with syntax highlighting and optional line numbers.
+pub fn render_code_card(spec: &CodeCardSpec<'_>) -> Vec<Line<'static>> {
+    if spec.code.is_empty() {
+        return Vec::new();
+    }
+    let sanitized = sanitize_lines(spec.code);
+    let dedented = dedent_code(&sanitized);
+    let card_w = usize::from(spec.width);
+
+    if card_w < 12 {
+        return dedented
+            .split('\n')
+            .map(|line| {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::new().fg(FG_TEXT).bg(BG_PANEL),
+                ))
+            })
+            .collect();
+    }
+
+    let source_lines = highlight_code_lines(&dedented, spec.lang_hint, spec.file_path);
+    let line_count = source_lines.len();
+    let has_gutter = spec.start_line.is_some();
+    let gutter_w = spec.start_line.map_or(0, |start| {
+        start
+            .saturating_add(line_count.saturating_sub(1))
+            .to_string()
+            .len()
+            .max(2)
+    });
+    let chrome_w = 2 + if has_gutter { gutter_w + 3 } else { 0 } + 2;
+    if card_w <= chrome_w + 1 {
+        return dedented
+            .split('\n')
+            .map(|line| {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::new().fg(FG_TEXT).bg(BG_PANEL),
+                ))
+            })
+            .collect();
+    }
+    let frame = CardFrame {
+        card_w,
+        gutter_w,
+        has_gutter,
+        code_col_w: card_w - chrome_w,
+    };
+
+    let mut out = Vec::with_capacity(line_count + 2);
+    out.push(build_top_border(spec.header, frame.card_w));
+
+    let card_border = border_style().bg(BG_PANEL);
+    let pad_bg = Style::new().bg(BG_PANEL);
+    let gutter_style = Style::new().fg(FG_MUTED).bg(BG_PANEL);
+    let inner_sep_style = Style::new().fg(crate::ui::theme::FG_BORDER).bg(BG_PANEL);
+
+    for (idx, fragments) in source_lines.iter().enumerate() {
+        let wrapped = wrap_styled_line(fragments, frame.code_col_w);
+        for (wrap_idx, content_spans) in wrapped.into_iter().enumerate() {
+            let mut spans = Vec::with_capacity(content_spans.len() + 5);
+            spans.push(Span::styled("│ ", card_border));
+            if frame.has_gutter {
+                let gutter_text = if wrap_idx == 0
+                    && let Some(start) = spec.start_line
+                {
+                    let line_no = start.saturating_add(idx);
+                    format!("{line_no:>width$}", width = frame.gutter_w)
+                } else {
+                    " ".repeat(frame.gutter_w)
+                };
+                spans.push(Span::styled(gutter_text, gutter_style));
+                spans.push(Span::styled(" │ ", inner_sep_style));
+            }
+            let used_w: usize = content_spans.iter().map(Span::width).sum();
+            spans.extend(content_spans);
+            if used_w < frame.code_col_w {
+                spans.push(Span::styled(" ".repeat(frame.code_col_w - used_w), pad_bg));
+            }
+            spans.push(Span::styled(" │", card_border));
+            out.push(Line::from(spans));
+        }
+    }
+
+    out.push(Line::from(Span::styled(
+        format!("╰{}╯", "─".repeat(frame.card_w.saturating_sub(2))),
+        card_border,
+    )));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::style::Color;
+
+    use super::*;
+    use crate::ui::theme::{BG_PANEL, FG_TEXT};
+
+    fn lines_text(lines: &[Line<'_>]) -> String {
+        lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn dedent_code_strips_common_indent_and_preserves_relative_indent() {
+        let input = "\t\tif a {\n\n\t\t    return b\n\t\t}";
+        assert_eq!(dedent_code(input), "if a {\n\n    return b\n}");
+    }
+
+    #[test]
+    fn render_code_card_highlights_go_rust_ts_css_and_falls_back_for_unknown() {
+        let cases = [
+            ("go", "func main() { return 1 }"),
+            ("rs", "pub fn f() -> usize { 1 }"),
+            ("ts", "const x: number = 1;"),
+            ("css", ".pin-row { display: grid; }"),
+        ];
+        for (lang, code) in cases {
+            let lines = render_code_card(&CodeCardSpec {
+                header: lang,
+                code,
+                lang_hint: Some(lang),
+                file_path: None,
+                start_line: None,
+                width: 60,
+            });
+            let mut rgb_colors = Vec::new();
+            for line in lines.iter().skip(1).take(lines.len().saturating_sub(2)) {
+                for span in &line.spans {
+                    if let Some(Color::Rgb(r, g, b)) = span.style.fg
+                        && !span.content.trim().is_empty()
+                        && span.content.trim() != "│"
+                    {
+                        assert_eq!(span.style.bg, Some(BG_PANEL), "lang={lang} span={span:?}");
+                        let c = (r, g, b);
+                        if !rgb_colors.contains(&c) {
+                            rgb_colors.push(c);
+                        }
+                    }
+                }
+            }
+            assert!(
+                rgb_colors.len() >= 2,
+                "expected multiple RGB colors for {lang}, got {rgb_colors:?}"
+            );
+        }
+
+        let plain = render_code_card(&CodeCardSpec {
+            header: "unknown",
+            code: "plain text line",
+            lang_hint: Some("nonexistentlang"),
+            file_path: None,
+            start_line: None,
+            width: 40,
+        });
+        let text_span = plain[1]
+            .spans
+            .iter()
+            .find(|s| s.content.contains("plain text line"))
+            .expect("plain span");
+        assert_eq!(text_span.style.fg, Some(FG_TEXT));
+        assert_eq!(text_span.style.bg, Some(BG_PANEL));
+    }
+
+    #[test]
+    fn render_code_card_adds_line_numbers_only_when_start_line_is_some() {
+        let with_nums = lines_text(&render_code_card(&CodeCardSpec {
+            header: "Code · parse.go:82-83",
+            code: "if ok {\n    return nil\n}",
+            lang_hint: None,
+            file_path: Some("handler/parse.go"),
+            start_line: Some(82),
+            width: 48,
+        }));
+        assert!(with_nums.contains("82 │ if ok {"), "{with_nums}");
+        assert!(with_nums.contains("83 │     return nil"), "{with_nums}");
+
+        let without_nums = lines_text(&render_code_card(&CodeCardSpec {
+            header: "go",
+            code: "if ok {\n    return nil\n}",
+            lang_hint: Some("go"),
+            file_path: None,
+            start_line: None,
+            width: 48,
+        }));
+        assert!(!without_nums.contains("82 │"), "{without_nums}");
+        assert!(without_nums.contains("│ if ok {"), "{without_nums}");
+    }
+
+    #[test]
+    fn render_code_card_wraps_long_and_unicode_lines_uniformly_inside_frame() {
+        let lines = render_code_card(&CodeCardSpec {
+            header: "Code · unicode.go:9-10",
+            code: "if a ≠ b && header == \"very_long_identifier_value\" {\n    // проверка → ок\n}",
+            lang_hint: None,
+            file_path: Some("unicode.go"),
+            start_line: Some(9),
+            width: 36,
+        });
+        assert!(lines.len() >= 5, "expected wrapped rows: {lines:?}");
+        for (idx, line) in lines.iter().enumerate() {
+            assert_eq!(line.width(), 36, "row {idx} width mismatch: {line:?}");
+        }
+        let text = lines_text(&lines);
+        assert!(text.starts_with("╭─ "), "{text}");
+        assert!(text.contains("╮\n"), "{text}");
+        assert!(text.contains("╰"), "{text}");
+        assert!(text.ends_with('╯'), "{text}");
+        assert!(text.contains("≠") && text.contains("проверка → ок"), "{text}");
+        assert!(lines[2].spans.iter().any(|s| s.style.bg == Some(BG_PANEL)));
+    }
+
+    #[test]
+    fn render_code_card_sanitizes_terminal_escape_sequences() {
+        let lines = render_code_card(&CodeCardSpec {
+            header: "go\x1b]7501;state=error\x1b\\",
+            code: "x := \"hi\x1b[31m\x07\"",
+            lang_hint: Some("go"),
+            file_path: None,
+            start_line: None,
+            width: 40,
+        });
+        let text = lines_text(&lines);
+        assert!(!text.contains('\x1b'), "{text}");
+        assert!(!text.contains('\x07'), "{text}");
+        assert!(text.contains("hi"), "{text}");
+    }
+}

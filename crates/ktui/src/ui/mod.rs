@@ -1,6 +1,7 @@
 pub mod findings;
 pub mod graph;
 pub mod header;
+pub mod highlight;
 pub mod inbox;
 pub mod layout;
 pub mod markdown;
