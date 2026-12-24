@@ -1,8 +1,9 @@
-//! Command-line client for Krakozhia pre-push code reviews and review skills.
+//! Command-line client for Krakozhia code reviews, review skills, and knowledge base.
 
 pub mod client;
 pub mod gitdiff;
 pub mod impact;
+pub mod kb;
 pub mod review;
 pub mod skills;
 
@@ -16,6 +17,7 @@ use krakozhia_api::url::{default_config_candidates, resolve_server_url};
 use serde::Deserialize;
 
 use crate::client::CliClient;
+use crate::kb::KbCommand;
 use crate::review::ReviewCommand;
 use crate::skills::SkillsCommand;
 
@@ -34,7 +36,7 @@ pub struct RunEnv<'a> {
 #[derive(Debug, Parser)]
 #[command(
     name = "krakozhia",
-    about = "Pre-push interactive code review and review skills CLI",
+    about = "Code review, review skills, and knowledge base CLI",
     disable_help_subcommand = false
 )]
 struct Cli {
@@ -59,6 +61,11 @@ enum Command {
     Skills {
         #[command(subcommand)]
         command: SkillsCommand,
+    },
+    /// Manage knowledge base projects, documents, search, and benchmarks.
+    Kb {
+        #[command(subcommand)]
+        command: KbCommand,
     },
 }
 
@@ -105,6 +112,11 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
             let base_url = resolve_server_url(cli.url.as_deref(), env.env_url, env.config_path)?;
             let api = CliClient::new(base_url)?;
             skills::execute(command, &api, env.stdout).await
+        }
+        Command::Kb { command } => {
+            let base_url = resolve_server_url(cli.url.as_deref(), env.env_url, env.config_path)?;
+            let api = CliClient::new(base_url)?;
+            kb::execute(command, &api, env.stdout).await
         }
     }
 }

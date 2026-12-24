@@ -7,6 +7,11 @@ use eventsource_stream::Eventsource as _;
 use futures_util::StreamExt as _;
 use krakozhia_api::error::{ErrorCode, ErrorEnvelope};
 use krakozhia_api::events::{ReviewEvent, ReviewInitialState};
+use krakozhia_api::kb::{
+    KbBenchmark, KbDocumentDetail, KbDocumentSummary, KbProject, KbSearchRequest, KbSearchResponse,
+    ListKbDocsRequest, QueryKbBenchmarksRequest, QueryKbBenchmarksResponse,
+    RecordKbBenchmarkRequest, SaveKbDocRequest, SaveKbDocResponse, UpsertKbProjectRequest,
+};
 use krakozhia_api::secrets::redact_error;
 use krakozhia_api::types::{
     AddRevisionRequest, CreateReviewRequest, CreateReviewResponse, MAX_HTTP_BODY_BYTES,
@@ -432,6 +437,252 @@ impl CliClient {
         ensure_success(resp).await?;
         Ok(())
     }
+
+    /// Sends `GET /api/v1/kb/projects`.
+    pub async fn list_kb_projects(
+        &self,
+        parent_slug: Option<&str>,
+    ) -> Result<Vec<KbProject>, CliClientError> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(parent) = parent_slug.map(str::trim).filter(|v| !v.is_empty()) {
+            query.push(("parent_slug", parent.to_string()));
+        }
+        let url = append_query_params(&format!("{}/api/v1/kb/projects", self.base_url), &query);
+        let resp = self.http.get(url).send().await?;
+        decode_bounded_json(resp).await
+    }
+
+    /// Sends `POST /api/v1/kb/projects`.
+    pub async fn upsert_kb_project(
+        &self,
+        req: &UpsertKbProjectRequest,
+    ) -> Result<KbProject, CliClientError> {
+        let url = format!("{}/api/v1/kb/projects", self.base_url);
+        let resp = self.http.post(url).json(req).send().await?;
+        decode_bounded_json(resp).await
+    }
+
+    /// Sends `DELETE /api/v1/kb/projects/{slug}`.
+    pub async fn delete_kb_project(&self, slug: &str) -> Result<(), CliClientError> {
+        let url = format!(
+            "{}/api/v1/kb/projects/{}",
+            self.base_url,
+            encode_path_segment(slug)
+        );
+        let resp = self.http.delete(url).send().await?;
+        ensure_success(resp).await?;
+        Ok(())
+    }
+
+    /// Sends `POST /api/v1/kb/docs`.
+    pub async fn save_kb_doc(
+        &self,
+        req: &SaveKbDocRequest,
+    ) -> Result<SaveKbDocResponse, CliClientError> {
+        let url = format!("{}/api/v1/kb/docs", self.base_url);
+        let resp = self.http.post(url).json(req).send().await?;
+        decode_bounded_json(resp).await
+    }
+
+    /// Sends `GET /api/v1/kb/docs/{id}`.
+    pub async fn get_kb_doc(&self, id: &str) -> Result<KbDocumentDetail, CliClientError> {
+        let url = format!(
+            "{}/api/v1/kb/docs/{}",
+            self.base_url,
+            encode_path_segment(id)
+        );
+        let resp = self.http.get(url).send().await?;
+        decode_bounded_json(resp).await
+    }
+
+    /// Sends `GET /api/v1/kb/docs`.
+    pub async fn list_kb_docs(
+        &self,
+        req: &ListKbDocsRequest,
+    ) -> Result<Vec<KbDocumentSummary>, CliClientError> {
+        let mut query: Vec<(&str, String)> = Vec::new();
+        if let Some(project) = req
+            .project_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            query.push(("project_slug", project.to_string()));
+        }
+        if req.include_parents {
+            query.push(("include_parents", "true".to_string()));
+        }
+        if req.include_children {
+            query.push(("include_children", "true".to_string()));
+        }
+        if let Some(source_ref) = req
+            .source_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            query.push(("source_ref", source_ref.to_string()));
+        }
+        if let Some(kind) = req.kind {
+            query.push(("kind", kind.as_str().to_string()));
+        }
+        let tags = join_non_empty_tags(&req.tags);
+        if !tags.is_empty() {
+            query.push(("tags", tags));
+        }
+        if let Some(limit) = req.limit {
+            query.push(("limit", limit.to_string()));
+        }
+        let url = append_query_params(&format!("{}/api/v1/kb/docs", self.base_url), &query);
+        let resp = self.http.get(url).send().await?;
+        decode_bounded_json(resp).await
+    }
+
+    /// Sends `DELETE /api/v1/kb/docs/{id}`.
+    pub async fn delete_kb_doc(&self, id: &str) -> Result<(), CliClientError> {
+        let url = format!(
+            "{}/api/v1/kb/docs/{}",
+            self.base_url,
+            encode_path_segment(id)
+        );
+        let resp = self.http.delete(url).send().await?;
+        ensure_success(resp).await?;
+        Ok(())
+    }
+
+    /// Sends `GET /api/v1/kb/search`.
+    pub async fn search_kb(
+        &self,
+        req: &KbSearchRequest,
+    ) -> Result<KbSearchResponse, CliClientError> {
+        let mut query: Vec<(&str, String)> = vec![("q", req.query.trim().to_string())];
+        if let Some(project) = req
+            .project_slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            query.push(("project_slug", project.to_string()));
+        }
+        if req.include_parents {
+            query.push(("include_parents", "true".to_string()));
+        }
+        if req.include_children {
+            query.push(("include_children", "true".to_string()));
+        }
+        if let Some(kind) = req.kind {
+            query.push(("kind", kind.as_str().to_string()));
+        }
+        let tags = join_non_empty_tags(&req.tags);
+        if !tags.is_empty() {
+            query.push(("tags", tags));
+        }
+        if let Some(limit) = req.limit {
+            query.push(("limit", limit.to_string()));
+        }
+        let url = append_query_params(&format!("{}/api/v1/kb/search", self.base_url), &query);
+        let resp = self.http.get(url).send().await?;
+        decode_bounded_json(resp).await
+    }
+
+    /// Sends `POST /api/v1/kb/benchmarks`.
+    pub async fn record_kb_benchmark(
+        &self,
+        req: &RecordKbBenchmarkRequest,
+    ) -> Result<KbBenchmark, CliClientError> {
+        let url = format!("{}/api/v1/kb/benchmarks", self.base_url);
+        let resp = self.http.post(url).json(req).send().await?;
+        decode_bounded_json(resp).await
+    }
+
+    /// Sends `GET /api/v1/kb/benchmarks`.
+    pub async fn list_kb_benchmarks(
+        &self,
+        req: &QueryKbBenchmarksRequest,
+    ) -> Result<QueryKbBenchmarksResponse, CliClientError> {
+        let query = kb_benchmark_query_params(req);
+        let url = append_query_params(&format!("{}/api/v1/kb/benchmarks", self.base_url), &query);
+        let resp = self.http.get(url).send().await?;
+        decode_bounded_json(resp).await
+    }
+
+    /// Sends `GET /api/v1/kb/benchmarks/compare`.
+    pub async fn compare_kb_benchmarks(
+        &self,
+        req: &QueryKbBenchmarksRequest,
+    ) -> Result<QueryKbBenchmarksResponse, CliClientError> {
+        let query = kb_benchmark_query_params(req);
+        let url = append_query_params(
+            &format!("{}/api/v1/kb/benchmarks/compare", self.base_url),
+            &query,
+        );
+        let resp = self.http.get(url).send().await?;
+        decode_bounded_json(resp).await
+    }
+}
+
+fn join_non_empty_tags(tags: &[String]) -> String {
+    tags.iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn kb_benchmark_query_params(req: &QueryKbBenchmarksRequest) -> Vec<(&'static str, String)> {
+    let mut query: Vec<(&'static str, String)> = Vec::new();
+    let project = req.project_slug.trim();
+    if !project.is_empty() {
+        query.push(("project_slug", project.to_string()));
+    }
+    if let Some(suite) = req
+        .suite
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        query.push(("suite", suite.to_string()));
+    }
+    if let Some(name) = req.name.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        query.push(("name", name.to_string()));
+    }
+    if let Some(commit) = req
+        .commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        query.push(("commit_sha", commit.to_string()));
+    }
+    if let Some(env_label) = req
+        .env_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        query.push(("env_label", env_label.to_string()));
+    }
+    if let Some(baseline_id) = req
+        .baseline_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        query.push(("baseline_id", baseline_id.to_string()));
+    }
+    if let Some(baseline_commit) = req
+        .baseline_commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        query.push(("baseline_commit_sha", baseline_commit.to_string()));
+    }
+    if let Some(limit) = req.limit {
+        query.push(("limit", limit.to_string()));
+    }
+    query
 }
 
 /// Resolves the target URL for `krakozhia healthcheck`.
