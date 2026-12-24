@@ -1471,3 +1471,83 @@ async fn sse_workspace_stream_closes_when_subscriber_lags() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn sse_agent_review_stream_closes_on_lag_and_drops_presence() {
+    with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
+        let created: CreateReviewResponse = srv
+            .client
+            .post(format!("{}/api/v1/reviews", srv.base_url))
+            .json(&sample_create_review_request("Lagged agent SSE test"))
+            .send()
+            .await
+            .expect("create review")
+            .json()
+            .await
+            .expect("parse create review");
+
+        let mut ws_sub = srv.hub.subscribe_workspace();
+        let mut resp = srv
+            .client
+            .get(format!(
+                "{}/api/v1/reviews/{}/events?role=agent",
+                srv.base_url, created.review_id
+            ))
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .expect("open agent SSE stream");
+        assert_eq!(resp.status(), 200);
+        let first_chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+            .await
+            .expect("timed out reading agent initial_state")
+            .expect("read agent initial_state chunk")
+            .expect("agent initial_state present");
+        let first_text = String::from_utf8_lossy(&first_chunk);
+        assert!(
+            first_text.contains("event: initial_state"),
+            "unexpected initial chunk: {first_text}"
+        );
+        assert!(srv.hub.is_agent_online(&created.review_id));
+        assert_eq!(srv.hub.active_agent_count(), 1);
+
+        // Drain initial online HealthUpdated delta.
+        while ws_sub.rx.try_recv().is_ok() {}
+
+        for idx in 0..80 {
+            srv.hub.publish_review_event(ReviewEvent {
+                event: "audit.updated".to_string(),
+                review_id: created.review_id.clone(),
+                revision: 1,
+                status: String::new(),
+                audit_id: format!("aud_agent_lag_{idx}"),
+                audit_status: "reviewing".to_string(),
+                finding_id: 0,
+                agent_status: None,
+                watchers: 0,
+                audit_detail: None,
+                review_summary: None,
+            });
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(_chunk) = resp.chunk().await.expect("read agent SSE chunk") {}
+        })
+        .await
+        .expect("lagged agent SSE stream did not close promptly");
+
+        assert!(!srv.hub.is_agent_online(&created.review_id));
+        assert_eq!(srv.hub.active_agent_count(), 0);
+        let mut saw_offline_health = false;
+        while let Ok(delta) = ws_sub.rx.try_recv() {
+            if matches!(
+                delta.change,
+                WorkspaceDeltaChange::HealthUpdated(health) if health.active_review_agents == 0
+            ) {
+                saw_offline_health = true;
+            }
+        }
+        assert!(saw_offline_health, "expected HealthUpdated with 0 agents");
+    })
+    .await;
+}

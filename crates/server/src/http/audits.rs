@@ -16,7 +16,7 @@ use krakozhia_api::types::{
 use serde::{Deserialize, Serialize};
 
 use super::{AppState, HttpError};
-use crate::events::{audit_event, audit_status_label};
+use crate::events::{AuditPublisher, audit_event, audit_status_label};
 use crate::reviewwf::client::WorkflowError;
 use crate::reviewwf::graph::{
     EFFORT_HIGH, EFFORT_MEDIUM, EFFORT_ULTRA, MODEL_CODEX_ASTRA, MODEL_GEMINI_HELIUM_MEDIUM,
@@ -535,12 +535,16 @@ pub async fn handle_finalize_audit(
     Json(req): Json<FinalizeAuditRequest>,
 ) -> Result<Json<ReviewAuditDetailResponse>, HttpError> {
     let review_id = state.store.get_audit_review_id(&audit_id).await?;
-    let detail = state
+    let result = state
         .store
         .finalize_audit(&review_id, &audit_id, &req)
         .await?;
 
-    let detail = state.publisher_ref().publish_finalized_audit(detail).await;
+    let detail = if result.changed {
+        <AppState as AuditPublisher>::publish_finalized_audit(&state, result.detail).await
+    } else {
+        state.attach_workflow_url(result.detail)
+    };
     Ok(Json(detail))
 }
 

@@ -9,7 +9,9 @@ use futures::FutureExt;
 use krakozhia_api::bundles::{
     MAX_FILES_PER_BUNDLE, build_review_file_bundles, bundle_id, render_review_bundles_md,
 };
-use krakozhia_api::events::{ReviewEvent, WorkspaceDelta, WorkspaceDeltaChange};
+use krakozhia_api::events::{
+    ReviewEvent, WorkspaceActivityKind, WorkspaceDelta, WorkspaceDeltaChange,
+};
 use krakozhia_api::types::{
     AuditPlan, AuditPlanBundle, AuditPlanSelected, AuditPlanSkipped, CompleteAuditRunRequest,
     CreateReviewRequest, FailedReviewerRun, FileChangeType, RawFindingInput, ReviewAuditGraphEdge,
@@ -724,63 +726,10 @@ async fn review_graph_service_gate_plan_anchors_synthesis_finalize_roundtrip() {
             .await
             .expect("upsert skill");
 
-        let audit_res = store
-            .create_audit(
-                &created.review.id,
-                &StartAuditRequest {
-                    revision: 1,
-                    mode: ReviewAuditMode::Full,
-                    ..Default::default()
-                },
-                &[
-                    AuditRunSeed {
-                        node_key: NODE_KEY_GATE.to_string(),
-                        reviewer: "agy".to_string(),
-                        node_kind: ReviewAuditNodeKind::Gate,
-                        label: "Gate".to_string(),
-                        status: ReviewAuditRunStatus::Queued,
-                        ..Default::default()
-                    },
-                    AuditRunSeed {
-                        node_key: NODE_KEY_CODEX_FULL.to_string(),
-                        reviewer: "codex".to_string(),
-                        node_kind: ReviewAuditNodeKind::Reviewer,
-                        label: "Codex Full".to_string(),
-                        status: ReviewAuditRunStatus::Queued,
-                        ..Default::default()
-                    },
-                    AuditRunSeed {
-                        node_key: NODE_KEY_PLANNER.to_string(),
-                        reviewer: "agy".to_string(),
-                        node_kind: ReviewAuditNodeKind::Planner,
-                        label: "Planner".to_string(),
-                        status: ReviewAuditRunStatus::Queued,
-                        ..Default::default()
-                    },
-                    AuditRunSeed {
-                        node_key: NODE_KEY_SYNTHESIZER.to_string(),
-                        reviewer: "agy".to_string(),
-                        node_kind: ReviewAuditNodeKind::Synthesizer,
-                        label: "Synthesizer".to_string(),
-                        status: ReviewAuditRunStatus::Queued,
-                        ..Default::default()
-                    },
-                ],
-                &[],
-                false,
-            )
-            .await
-            .expect("create audit");
-        let audit_id = audit_res.detail.expect("audit detail").audit.id;
+        let audit_id =
+            create_audit_with_seeds(&store, &created.review.id, &default_full_audit_seeds()).await;
         let hub = Arc::new(EventHub::new(WorkspaceHealthMeta::default()));
-        let publisher = AuditEventPublisher::new(
-            store.clone(),
-            hub,
-            "https://kb.example.test".to_string(),
-            "https://temporal.example.test".to_string(),
-            "default".to_string(),
-        );
-        let service = ReviewGraphService::new(store.clone(), publisher);
+        let service = test_service(&store, &hub);
 
         let gate = service
             .plan_audit_gate(PlanAuditGateInput {
@@ -1002,9 +951,12 @@ async fn review_graph_service_gate_plan_anchors_synthesis_finalize_roundtrip() {
 
 fn drain_review_events(rx: &mut broadcast::Receiver<ReviewEvent>) -> Vec<ReviewEvent> {
     let mut events = Vec::new();
-    while let Ok(ev) = rx.try_recv() {
-        if ev.event != "presence" {
-            events.push(ev);
+    loop {
+        match rx.try_recv() {
+            Ok(ev) if ev.event != "presence" => events.push(ev),
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(err) => panic!("unexpected review broadcast error: {err:?}"),
         }
     }
     events
@@ -1012,8 +964,12 @@ fn drain_review_events(rx: &mut broadcast::Receiver<ReviewEvent>) -> Vec<ReviewE
 
 fn drain_workspace_deltas(rx: &mut broadcast::Receiver<WorkspaceDelta>) -> Vec<WorkspaceDelta> {
     let mut deltas = Vec::new();
-    while let Ok(delta) = rx.try_recv() {
-        deltas.push(delta);
+    loop {
+        match rx.try_recv() {
+            Ok(delta) => deltas.push(delta),
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(err) => panic!("unexpected workspace broadcast error: {err:?}"),
+        }
     }
     deltas
 }
@@ -1027,14 +983,54 @@ fn has_review_upserted(deltas: &[WorkspaceDelta], review_id: &str) -> bool {
     })
 }
 
-fn has_activity_containing(deltas: &[WorkspaceDelta], review_id: &str, needle: &str) -> bool {
-    deltas.iter().any(|delta| {
-        matches!(
-            &delta.change,
-            WorkspaceDeltaChange::ActivityAppended(item)
-                if item.target_id == review_id && item.detail.contains(needle)
+fn assert_no_activity(deltas: &[WorkspaceDelta]) {
+    assert!(
+        deltas
+            .iter()
+            .all(|d| !matches!(d.change, WorkspaceDeltaChange::ActivityAppended(_))),
+        "expected no ActivityAppended delta, got {deltas:?}"
+    );
+}
+
+fn assert_single_audit_activity(
+    deltas: &[WorkspaceDelta],
+    review_id: &str,
+    expected_action: &str,
+    expected_detail: &str,
+) {
+    let items: Vec<_> = deltas
+        .iter()
+        .filter_map(|d| match &d.change {
+            WorkspaceDeltaChange::ActivityAppended(item) => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(items.len(), 1, "expected 1 ActivityAppended delta");
+    assert_eq!(items[0].kind, WorkspaceActivityKind::Audit);
+    assert_eq!(items[0].target_id, review_id);
+    assert_eq!(items[0].action, expected_action);
+    assert_eq!(items[0].detail, expected_detail);
+}
+
+async fn create_audit_with_seeds(store: &Store, review_id: &str, seeds: &[AuditRunSeed]) -> String {
+    store
+        .create_audit(
+            review_id,
+            &StartAuditRequest {
+                revision: 1,
+                mode: ReviewAuditMode::Full,
+                ..Default::default()
+            },
+            seeds,
+            &[],
+            false,
         )
-    })
+        .await
+        .expect("create audit")
+        .detail
+        .expect("audit detail")
+        .audit
+        .id
 }
 
 fn default_full_audit_seeds() -> Vec<AuditRunSeed> {
@@ -1156,30 +1152,14 @@ fn test_service(store: &Store, hub: &Arc<EventHub>) -> ReviewGraphService {
 }
 
 #[tokio::test]
-async fn review_graph_service_publishes_gate_plan_anchors_and_synthesis_events() {
+async fn review_graph_service_publishes_gate_plan_anchors_and_synthesis_success() {
     run_with_test_db(|store| async move {
         let hub = Arc::new(EventHub::new(WorkspaceHealthMeta::default()));
         let service = test_service(&store, &hub);
 
         let review_id = create_ready_review_for_sse(&store, "SSE lifecycle").await;
-        let audit_id = store
-            .create_audit(
-                &review_id,
-                &StartAuditRequest {
-                    revision: 1,
-                    mode: ReviewAuditMode::Full,
-                    ..Default::default()
-                },
-                &default_full_audit_seeds(),
-                &[],
-                false,
-            )
-            .await
-            .expect("create audit")
-            .detail
-            .expect("audit detail")
-            .audit
-            .id;
+        let audit_id =
+            create_audit_with_seeds(&store, &review_id, &default_full_audit_seeds()).await;
         store
             .set_audit_workflow_run(&audit_id, "review-audit-sse", "run-sse-1")
             .await
@@ -1215,8 +1195,9 @@ async fn review_graph_service_publishes_gate_plan_anchors_and_synthesis_events()
             r.node_key == NODE_KEY_GATE && r.status == ReviewAuditRunStatus::Completed
         }));
         assert!(has_review_upserted(&gate_deltas, &review_id));
+        assert_no_activity(&gate_deltas);
 
-        // 2. apply_audit_plan (fallback plan updates planner stage_message and session_id)
+        // 2. apply_audit_plan (updates planner in memory without reloading get_audit_detail)
         let plan = build_deterministic_fallback_plan(&gate, "fallback test");
         service
             .apply_audit_plan(ApplyAuditPlanInput {
@@ -1252,6 +1233,7 @@ async fn review_graph_service_publishes_gate_plan_anchors_and_synthesis_events()
                 .any(|r| r.node_kind == ReviewAuditNodeKind::Specialist)
         );
         assert!(has_review_upserted(&plan_deltas, &review_id));
+        assert_no_activity(&plan_deltas);
 
         // Seed findings on codex:full and one specialist, then clear anchor_verified on one.
         let after_codex = store
@@ -1343,7 +1325,7 @@ async fn review_graph_service_publishes_gate_plan_anchors_and_synthesis_events()
         let _ = drain_workspace_deltas(&mut ws_sub.rx);
 
         // 3a. validate_audit_anchors with verdicts emits audit.updated and no workspace delta.
-        let _ = service
+        let anchor_res = service
             .validate_audit_anchors(ValidateAnchorsInput {
                 review_id: review_id.clone(),
                 audit_id: audit_id.clone(),
@@ -1351,11 +1333,30 @@ async fn review_graph_service_publishes_gate_plan_anchors_and_synthesis_events()
             })
             .await
             .expect("validate anchors");
+        assert_eq!(anchor_res.total_findings, 3);
+        assert_eq!(anchor_res.verified_count, 2);
+        assert_eq!(anchor_res.unverified_count, 1);
         let anchor_events = drain_review_events(&mut rev_sub.rx);
         let anchor_deltas = drain_workspace_deltas(&mut ws_sub.rx);
         assert_eq!(anchor_events.len(), 1);
         assert_eq!(anchor_events[0].event, "audit.updated");
-        assert!(anchor_events[0].audit_detail.is_some());
+        assert_eq!(anchor_events[0].audit_status, "queued");
+        assert_eq!(anchor_events[0].revision, 1);
+        assert_eq!(anchor_events[0].audit_id, audit_id);
+        let anchor_detail = anchor_events[0]
+            .audit_detail
+            .as_deref()
+            .expect("anchor audit_detail");
+        assert_eq!(anchor_detail.workflow_url, expected_wf_url);
+        assert_eq!(
+            anchor_detail
+                .findings
+                .iter()
+                .find(|f| f.id == broken_id)
+                .expect("broken finding")
+                .anchor_verified,
+            Some(false)
+        );
         assert!(anchor_deltas.is_empty());
 
         // 3b. validate_audit_anchors with zero changed verdicts emits no event.
@@ -1370,7 +1371,7 @@ async fn review_graph_service_publishes_gate_plan_anchors_and_synthesis_events()
         assert!(drain_review_events(&mut rev_sub.rx).is_empty());
         assert!(drain_workspace_deltas(&mut ws_sub.rx).is_empty());
 
-        // 4a. apply_audit_synthesis (success)
+        // 4. apply_audit_synthesis (success) emits audit.updated and no ActivityAppended.
         service
             .apply_audit_synthesis(ApplyAuditSynthesisInput {
                 review_id: review_id.clone(),
@@ -1407,17 +1408,34 @@ async fn review_graph_service_publishes_gate_plan_anchors_and_synthesis_events()
                 .any(|f| f.id == dup_id && f.duplicate_of_id == Some(canonical_id))
         );
         assert!(has_review_upserted(&synth_deltas, &review_id));
+        assert_no_activity(&synth_deltas);
+    })
+    .await;
+}
 
-        // 4b. apply_audit_synthesis (failure)
+#[tokio::test]
+async fn review_graph_service_synthesis_failure_publishes_once_on_retry() {
+    run_with_test_db(|store| async move {
+        let hub = Arc::new(EventHub::new(WorkspaceHealthMeta::default()));
+        let service = test_service(&store, &hub);
+        let review_id = create_ready_review_for_sse(&store, "SSE synth fail").await;
+        let audit_id =
+            create_audit_with_seeds(&store, &review_id, &default_full_audit_seeds()).await;
+        let mut rev_sub = hub.subscribe_review(&review_id, true);
+        let mut ws_sub = hub.subscribe_workspace();
+        let _ = drain_review_events(&mut rev_sub.rx);
+        let _ = drain_workspace_deltas(&mut ws_sub.rx);
+
+        let fail_output = SynthesizerOutput {
+            session_id: "sess_synth_fail".to_string(),
+            failed_message: "synth crashed".to_string(),
+            ..Default::default()
+        };
         service
             .apply_audit_synthesis(ApplyAuditSynthesisInput {
                 review_id: review_id.clone(),
                 audit_id: audit_id.clone(),
-                output: SynthesizerOutput {
-                    session_id: "sess_synth_fail".to_string(),
-                    failed_message: "synth crashed".to_string(),
-                    ..Default::default()
-                },
+                output: fail_output.clone(),
             })
             .await
             .expect("apply synthesis failed");
@@ -1425,24 +1443,52 @@ async fn review_graph_service_publishes_gate_plan_anchors_and_synthesis_events()
         let synth_fail_deltas = drain_workspace_deltas(&mut ws_sub.rx);
         assert_eq!(synth_fail_events.len(), 1);
         assert_eq!(synth_fail_events[0].event, "audit.updated");
-        assert!(
-            synth_fail_events[0]
-                .audit_detail
-                .as_deref()
-                .expect("synth fail detail")
-                .runs
-                .iter()
-                .any(|r| {
-                    r.node_key == NODE_KEY_SYNTHESIZER && r.status == ReviewAuditRunStatus::Failed
-                })
-        );
-        assert!(has_activity_containing(
+        let synth_run = synth_fail_events[0]
+            .audit_detail
+            .as_deref()
+            .expect("synth fail detail")
+            .runs
+            .iter()
+            .find(|r| r.node_key == NODE_KEY_SYNTHESIZER)
+            .expect("synthesizer run");
+        assert_eq!(synth_run.status, ReviewAuditRunStatus::Failed);
+        assert_eq!(synth_run.stage_message, "Failed");
+        assert_eq!(synth_run.error_message, "synth crashed");
+        assert_single_audit_activity(
             &synth_fail_deltas,
             &review_id,
-            "synthesizer failed"
-        ));
+            "queued",
+            "audit rev 1 - synthesizer failed",
+        );
 
-        // 5. skip_audit_synthesizer
+        // Retrying the identical failed synthesis emits no duplicate events.
+        service
+            .apply_audit_synthesis(ApplyAuditSynthesisInput {
+                review_id: review_id.clone(),
+                audit_id,
+                output: fail_output,
+            })
+            .await
+            .expect("retry identical synthesis failure");
+        assert!(drain_review_events(&mut rev_sub.rx).is_empty());
+        assert!(drain_workspace_deltas(&mut ws_sub.rx).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn review_graph_service_skip_synthesizer_publishes_without_activity() {
+    run_with_test_db(|store| async move {
+        let hub = Arc::new(EventHub::new(WorkspaceHealthMeta::default()));
+        let service = test_service(&store, &hub);
+        let review_id = create_ready_review_for_sse(&store, "SSE synth skip").await;
+        let audit_id =
+            create_audit_with_seeds(&store, &review_id, &default_full_audit_seeds()).await;
+        let mut rev_sub = hub.subscribe_review(&review_id, true);
+        let mut ws_sub = hub.subscribe_workspace();
+        let _ = drain_review_events(&mut rev_sub.rx);
+        let _ = drain_workspace_deltas(&mut ws_sub.rx);
+
         service
             .skip_audit_synthesizer(SkipSynthesizerInput {
                 review_id: review_id.clone(),
@@ -1467,6 +1513,7 @@ async fn review_graph_service_publishes_gate_plan_anchors_and_synthesis_events()
                 })
         );
         assert!(has_review_upserted(&skip_deltas, &review_id));
+        assert_no_activity(&skip_deltas);
     })
     .await;
 }
@@ -1478,26 +1525,15 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         let service = test_service(&store, &hub);
         let mut ws_sub = hub.subscribe_workspace();
 
-        // awaiting_triage -> audit.updated + agent_review.ready_for_triage + 1 activity delta.
+        // awaiting_triage -> audit.updated then agent_review.ready_for_triage + 1 activity delta; retry emits nothing.
         let triage_review_id = create_ready_review_for_sse(&store, "SSE awaiting_triage").await;
-        let triage_audit_id = store
-            .create_audit(
-                &triage_review_id,
-                &StartAuditRequest {
-                    revision: 1,
-                    mode: ReviewAuditMode::Full,
-                    ..Default::default()
-                },
-                &codex_only_audit_seeds(),
-                &[],
-                false,
-            )
+        let triage_audit_id =
+            create_audit_with_seeds(&store, &triage_review_id, &codex_only_audit_seeds()).await;
+        store
+            .set_audit_workflow_run(&triage_audit_id, "review-audit-triage", "run-triage-1")
             .await
-            .expect("create awaiting_triage audit")
-            .detail
-            .expect("detail")
-            .audit
-            .id;
+            .expect("set triage workflow run");
+        let triage_wf_url = "https://temporal.example.test/namespaces/default/workflows/review-audit-triage/run-triage-1/history";
         store
             .complete_audit_run(
                 &triage_review_id,
@@ -1528,7 +1564,7 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         let triage_fin = service
             .finalize_audit(FinalizeAuditInput {
                 review_id: triage_review_id.clone(),
-                audit_id: triage_audit_id,
+                audit_id: triage_audit_id.clone(),
                 failed_reviewers: Vec::new(),
             })
             .await
@@ -1540,19 +1576,32 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         assert_eq!(triage_events[0].event, "audit.updated");
         assert_eq!(triage_events[0].audit_status, "awaiting_triage");
         assert_eq!(triage_events[1].event, "agent_review.ready_for_triage");
-        assert!(triage_events[1].audit_detail.is_some());
         assert_eq!(
-            triage_deltas
-                .iter()
-                .filter(|d| matches!(d.change, WorkspaceDeltaChange::ActivityAppended(_)))
-                .count(),
-            1
+            triage_events[1]
+                .audit_detail
+                .as_deref()
+                .expect("triage detail")
+                .workflow_url,
+            triage_wf_url
         );
-        assert!(has_activity_containing(
+        assert_single_audit_activity(
             &triage_deltas,
             &triage_review_id,
-            "awaiting_triage"
-        ));
+            "awaiting_triage",
+            "audit rev 1 - awaiting_triage",
+        );
+
+        let triage_retry = service
+            .finalize_audit(FinalizeAuditInput {
+                review_id: triage_review_id,
+                audit_id: triage_audit_id,
+                failed_reviewers: Vec::new(),
+            })
+            .await
+            .expect("retry finalize awaiting_triage");
+        assert_eq!(triage_retry.status, ReviewAuditStatus::AwaitingTriage);
+        assert!(drain_review_events(&mut triage_sub.rx).is_empty());
+        assert!(drain_workspace_deltas(&mut ws_sub.rx).is_empty());
 
         // awaiting_human -> audit.updated only, no ready_for_triage, no activity delta.
         let human_review_id = create_ready_review_for_sse(&store, "SSE awaiting_human").await;
@@ -1565,24 +1614,8 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
             status: ReviewAuditRunStatus::Queued,
             ..Default::default()
         });
-        let human_audit_id = store
-            .create_audit(
-                &human_review_id,
-                &StartAuditRequest {
-                    revision: 1,
-                    mode: ReviewAuditMode::Full,
-                    ..Default::default()
-                },
-                &human_seeds,
-                &[],
-                false,
-            )
-            .await
-            .expect("create awaiting_human audit")
-            .detail
-            .expect("detail")
-            .audit
-            .id;
+        let human_audit_id =
+            create_audit_with_seeds(&store, &human_review_id, &human_seeds).await;
         store
             .complete_audit_run(
                 &human_review_id,
@@ -1601,7 +1634,7 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         let _ = drain_workspace_deltas(&mut ws_sub.rx);
         let human_fin = service
             .finalize_audit(FinalizeAuditInput {
-                review_id: human_review_id.clone(),
+                review_id: human_review_id,
                 audit_id: human_audit_id,
                 failed_reviewers: vec![FailedReviewerRun {
                     reviewer: "agy".to_string(),
@@ -1617,32 +1650,12 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         assert_eq!(human_events.len(), 1);
         assert_eq!(human_events[0].event, "audit.updated");
         assert_eq!(human_events[0].audit_status, "awaiting_human");
-        assert!(
-            human_deltas
-                .iter()
-                .all(|d| !matches!(d.change, WorkspaceDeltaChange::ActivityAppended(_)))
-        );
+        assert_no_activity(&human_deltas);
 
-        // completed -> audit.updated + activity delta, no ready_for_triage.
+        // completed -> audit.updated + activity delta, no ready_for_triage; retry emits nothing.
         let completed_review_id = create_ready_review_for_sse(&store, "SSE completed").await;
-        let completed_audit_id = store
-            .create_audit(
-                &completed_review_id,
-                &StartAuditRequest {
-                    revision: 1,
-                    mode: ReviewAuditMode::Full,
-                    ..Default::default()
-                },
-                &codex_only_audit_seeds(),
-                &[],
-                false,
-            )
-            .await
-            .expect("create completed audit")
-            .detail
-            .expect("detail")
-            .audit
-            .id;
+        let completed_audit_id =
+            create_audit_with_seeds(&store, &completed_review_id, &codex_only_audit_seeds()).await;
         store
             .complete_audit_run(
                 &completed_review_id,
@@ -1662,7 +1675,7 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         let comp_fin = service
             .finalize_audit(FinalizeAuditInput {
                 review_id: completed_review_id.clone(),
-                audit_id: completed_audit_id,
+                audit_id: completed_audit_id.clone(),
                 failed_reviewers: Vec::new(),
             })
             .await
@@ -1673,32 +1686,29 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         assert_eq!(comp_events.len(), 1);
         assert_eq!(comp_events[0].event, "audit.updated");
         assert_eq!(comp_events[0].audit_status, "completed");
-        assert!(has_activity_containing(
+        assert_single_audit_activity(
             &comp_deltas,
             &completed_review_id,
-            "completed"
-        ));
+            "completed",
+            "audit rev 1 - completed",
+        );
+
+        let comp_retry = service
+            .finalize_audit(FinalizeAuditInput {
+                review_id: completed_review_id,
+                audit_id: completed_audit_id,
+                failed_reviewers: Vec::new(),
+            })
+            .await
+            .expect("retry finalize completed");
+        assert_eq!(comp_retry.status, ReviewAuditStatus::Completed);
+        assert!(drain_review_events(&mut comp_sub.rx).is_empty());
+        assert!(drain_workspace_deltas(&mut ws_sub.rx).is_empty());
 
         // failed -> audit.updated + activity delta, no ready_for_triage.
         let failed_review_id = create_ready_review_for_sse(&store, "SSE failed").await;
-        let failed_audit_id = store
-            .create_audit(
-                &failed_review_id,
-                &StartAuditRequest {
-                    revision: 1,
-                    mode: ReviewAuditMode::Full,
-                    ..Default::default()
-                },
-                &codex_only_audit_seeds(),
-                &[],
-                false,
-            )
-            .await
-            .expect("create failed audit")
-            .detail
-            .expect("detail")
-            .audit
-            .id;
+        let failed_audit_id =
+            create_audit_with_seeds(&store, &failed_review_id, &codex_only_audit_seeds()).await;
         let mut fail_sub = hub.subscribe_review(&failed_review_id, true);
         let _ = drain_review_events(&mut fail_sub.rx);
         let _ = drain_workspace_deltas(&mut ws_sub.rx);
@@ -1720,11 +1730,57 @@ async fn review_graph_service_finalize_publishes_status_and_agent_wakeup_matrix(
         assert_eq!(fail_events.len(), 1);
         assert_eq!(fail_events[0].event, "audit.updated");
         assert_eq!(fail_events[0].audit_status, "failed");
-        assert!(has_activity_containing(
+        assert_single_audit_activity(
             &fail_deltas,
             &failed_review_id,
-            "failed"
-        ));
+            "failed",
+            "audit rev 1 - failed",
+        );
+
+        // Zero workspace subscribers still delivers both review events in order.
+        drop(ws_sub);
+        let no_ws_review_id = create_ready_review_for_sse(&store, "SSE no ws").await;
+        let no_ws_audit_id =
+            create_audit_with_seeds(&store, &no_ws_review_id, &codex_only_audit_seeds()).await;
+        store
+            .complete_audit_run(
+                &no_ws_review_id,
+                &no_ws_audit_id,
+                NODE_KEY_CODEX_FULL,
+                &CompleteAuditRunRequest {
+                    session_id: "sess_nows".to_string(),
+                    summary_md: "found issue".to_string(),
+                    findings: vec![RawFindingInput {
+                        severity: ReviewFindingSeverity::Medium,
+                        likelihood: ReviewFindingLikelihood::Medium,
+                        category: ReviewFindingCategory::Bug,
+                        file_path: "crates/server/src/big.rs".to_string(),
+                        side: ReviewFindingSide::After,
+                        start_line: 10,
+                        end_line: 10,
+                        title: "Bug no ws".to_string(),
+                        body_md: "Real".to_string(),
+                        ..Default::default()
+                    }],
+                },
+            )
+            .await
+            .expect("complete codex no ws");
+        let mut no_ws_sub = hub.subscribe_review(&no_ws_review_id, true);
+        let _ = drain_review_events(&mut no_ws_sub.rx);
+        let no_ws_fin = service
+            .finalize_audit(FinalizeAuditInput {
+                review_id: no_ws_review_id,
+                audit_id: no_ws_audit_id,
+                failed_reviewers: Vec::new(),
+            })
+            .await
+            .expect("finalize without workspace subscriber");
+        assert_eq!(no_ws_fin.status, ReviewAuditStatus::AwaitingTriage);
+        let no_ws_events = drain_review_events(&mut no_ws_sub.rx);
+        assert_eq!(no_ws_events.len(), 2);
+        assert_eq!(no_ws_events[0].event, "audit.updated");
+        assert_eq!(no_ws_events[1].event, "agent_review.ready_for_triage");
     })
     .await;
 }
@@ -1736,24 +1792,9 @@ async fn review_graph_service_cancelled_audit_emits_no_events() {
         let service = test_service(&store, &hub);
 
         let cancelled_review_id = create_ready_review_for_sse(&store, "SSE cancelled").await;
-        let cancelled_audit_id = store
-            .create_audit(
-                &cancelled_review_id,
-                &StartAuditRequest {
-                    revision: 1,
-                    mode: ReviewAuditMode::Full,
-                    ..Default::default()
-                },
-                &default_full_audit_seeds(),
-                &[],
-                false,
-            )
-            .await
-            .expect("create cancelled audit")
-            .detail
-            .expect("detail")
-            .audit
-            .id;
+        let cancelled_audit_id =
+            create_audit_with_seeds(&store, &cancelled_review_id, &default_full_audit_seeds())
+                .await;
         let seeded = store
             .complete_audit_run(
                 &cancelled_review_id,
@@ -1789,6 +1830,14 @@ async fn review_graph_service_cancelled_audit_emits_no_events() {
             .cancel_audit_in_db(&cancelled_review_id, &cancelled_audit_id, "test cancel")
             .await
             .expect("cancel audit");
+        let before_runs: Vec<(String, ReviewAuditRunStatus)> = store
+            .get_audit_detail(&cancelled_review_id, &cancelled_audit_id)
+            .await
+            .expect("load cancelled audit before")
+            .runs
+            .into_iter()
+            .map(|r| (r.node_key, r.status))
+            .collect();
 
         let mut cancel_sub = hub.subscribe_review(&cancelled_review_id, true);
         let mut ws_sub = hub.subscribe_workspace();
@@ -1844,7 +1893,7 @@ async fn review_graph_service_cancelled_audit_emits_no_events() {
             })
             .await
             .expect("cancelled skip");
-        let _ = service
+        let fin = service
             .finalize_audit(FinalizeAuditInput {
                 review_id: cancelled_review_id.clone(),
                 audit_id: cancelled_audit_id.clone(),
@@ -1852,11 +1901,18 @@ async fn review_graph_service_cancelled_audit_emits_no_events() {
             })
             .await
             .expect("cancelled finalize");
+        assert_eq!(fin.status, ReviewAuditStatus::Cancelled);
 
         let after_detail = store
             .get_audit_detail(&cancelled_review_id, &cancelled_audit_id)
             .await
-            .expect("load cancelled audit");
+            .expect("load cancelled audit after");
+        let after_runs: Vec<(String, ReviewAuditRunStatus)> = after_detail
+            .runs
+            .into_iter()
+            .map(|r| (r.node_key, r.status))
+            .collect();
+        assert_eq!(after_runs, before_runs);
         assert_eq!(after_detail.findings[0].anchor_verified, None);
         assert!(drain_review_events(&mut cancel_sub.rx).is_empty());
         assert!(drain_workspace_deltas(&mut ws_sub.rx).is_empty());

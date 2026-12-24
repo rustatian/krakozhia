@@ -59,6 +59,15 @@ pub struct AuditRunSeed {
     pub skip_reason: String,
 }
 
+/// Result returned by audit transition queries that may be idempotent retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditTransitionResult {
+    /// Loaded audit detail snapshot after the query.
+    pub detail: ReviewAuditDetailResponse,
+    /// True when the query changed audit or run state.
+    pub changed: bool,
+}
+
 /// Result returned when creating a new review audit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateAuditResult {
@@ -1064,7 +1073,7 @@ impl Store {
         audit_id: &str,
         node_key: &str,
         output: &SynthesizerOutput,
-    ) -> Result<ReviewAuditDetailResponse, StoreError> {
+    ) -> Result<AuditTransitionResult, StoreError> {
         let clean_review = review_id.trim();
         let clean_audit = audit_id.trim();
         if clean_review.is_empty() || clean_audit.is_empty() {
@@ -1084,11 +1093,14 @@ impl Store {
         if audit_status == ReviewAuditStatus::Cancelled {
             let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
             tx.commit().await?;
-            return Ok(detail);
+            return Ok(AuditTransitionResult {
+                detail,
+                changed: false,
+            });
         }
 
         if !output.failed_message.trim().is_empty() {
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE review_audit_runs
                  SET status = $3,
                      stage_message = 'Failed',
@@ -1098,7 +1110,8 @@ impl Store {
                      started_at = COALESCE(started_at, NOW()),
                      finished_at = NOW(),
                      updated_at = NOW()
-                 WHERE audit_id = $1 AND node_key = $2",
+                 WHERE audit_id = $1 AND node_key = $2
+                   AND (status <> $3 OR error_message <> $6)",
             )
             .bind(clean_audit)
             .bind(&clean_node)
@@ -1110,7 +1123,10 @@ impl Store {
             .await?;
             let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
             tx.commit().await?;
-            return Ok(detail);
+            return Ok(AuditTransitionResult {
+                detail,
+                changed: res.rows_affected() > 0,
+            });
         }
 
         let findings = list_findings_tx(&mut tx, clean_audit).await?;
@@ -1297,7 +1313,10 @@ impl Store {
 
         let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
         tx.commit().await?;
-        Ok(detail)
+        Ok(AuditTransitionResult {
+            detail,
+            changed: true,
+        })
     }
 
     /// Marks the synthesizer node skipped with a reason.
@@ -1357,7 +1376,7 @@ impl Store {
         review_id: &str,
         audit_id: &str,
         req: &FinalizeAuditRequest,
-    ) -> Result<ReviewAuditDetailResponse, StoreError> {
+    ) -> Result<AuditTransitionResult, StoreError> {
         let clean_review = review_id.trim();
         let clean_audit = audit_id.trim();
         if clean_review.is_empty() || clean_audit.is_empty() {
@@ -1374,9 +1393,13 @@ impl Store {
         ) {
             let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
             tx.commit().await?;
-            return Ok(detail);
+            return Ok(AuditTransitionResult {
+                detail,
+                changed: false,
+            });
         }
 
+        let mut failed_updated = false;
         for failed in &req.failed_reviewers {
             let Ok(resolved) = resolve_node_key_and_reviewer(&failed.node_key, &failed.reviewer)
             else {
@@ -1388,7 +1411,7 @@ impl Store {
             } else {
                 sanitized
             };
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE review_audit_runs
                  SET status = $3,
                      stage_message = 'Failed',
@@ -1403,6 +1426,9 @@ impl Store {
             .bind(err_msg)
             .execute(&mut *tx)
             .await?;
+            if res.rows_affected() > 0 {
+                failed_updated = true;
+            }
         }
 
         let runs = list_audit_runs_tx(&mut tx, clean_audit).await?;
@@ -1467,7 +1493,10 @@ impl Store {
 
         let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
         tx.commit().await?;
-        Ok(detail)
+        Ok(AuditTransitionResult {
+            detail,
+            changed: failed_updated || next_status != audit_status,
+        })
     }
 
     /// Records one immutable prompt snapshot in `review_audit_prompt_history`.

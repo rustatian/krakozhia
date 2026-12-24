@@ -20,9 +20,7 @@ use tower_http::compression::predicate::{NotForContentType, Predicate as _, Size
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 
-use crate::events::{
-    AuditEventPublisher, AuditPublisherRef, EventHub, audit_status_label, format_workflow_url,
-};
+use crate::events::{AuditEventPublisher, AuditPublisher, EventHub, audit_status_label};
 use crate::kb::embedder::GeminiEmbedder;
 use crate::mcp::streamable_http_service;
 use crate::metrics::{MetricsRegistry, PROMETHEUS_CONTENT_TYPE};
@@ -57,17 +55,29 @@ pub struct AppState {
     pub temporal_namespace: String,
 }
 
-impl AppState {
-    pub(crate) fn publisher_ref(&self) -> AuditPublisherRef<'_> {
-        AuditPublisherRef::new(
-            &self.store,
-            &self.hub,
-            &self.public_url,
-            &self.temporal_ui_url,
-            &self.temporal_namespace,
-        )
+impl AuditPublisher for AppState {
+    fn store(&self) -> &Store {
+        &self.store
     }
 
+    fn hub(&self) -> &EventHub {
+        &self.hub
+    }
+
+    fn public_url(&self) -> &str {
+        &self.public_url
+    }
+
+    fn temporal_ui_url(&self) -> &str {
+        &self.temporal_ui_url
+    }
+
+    fn temporal_namespace(&self) -> &str {
+        &self.temporal_namespace
+    }
+}
+
+impl AppState {
     /// Builds a shared publisher for review SSE events, workflow links, and workspace deltas.
     pub fn audit_publisher(&self) -> AuditEventPublisher {
         AuditEventPublisher::new(
@@ -81,12 +91,7 @@ impl AppState {
 
     /// Formats a Temporal Web UI link for one workflow execution when `temporal_ui_url` is set.
     pub fn workflow_url(&self, workflow_id: &str, run_id: &str) -> String {
-        format_workflow_url(
-            &self.temporal_ui_url,
-            &self.temporal_namespace,
-            workflow_id,
-            run_id,
-        )
+        <Self as AuditPublisher>::workflow_url(self, workflow_id, run_id)
     }
 
     /// Attaches `workflow_url` to an audit detail response.
@@ -177,9 +182,14 @@ impl AppState {
         skip_workspace: bool,
         activity_text: &str,
     ) {
-        self.publisher_ref()
-            .publish_audit_event(ev, detail, skip_workspace, activity_text)
-            .await;
+        <Self as AuditPublisher>::publish_audit_event(
+            self,
+            ev,
+            detail,
+            skip_workspace,
+            activity_text,
+        )
+        .await;
     }
 
     /// Refreshes a review summary, project counts, optional stats, and optional activity on workspace streams.
@@ -189,9 +199,13 @@ impl AppState {
         affects_stats: bool,
         activity: Option<WorkspaceActivityItem>,
     ) {
-        self.publisher_ref()
-            .publish_workspace_review_refresh(review_id, affects_stats, activity)
-            .await;
+        <Self as AuditPublisher>::publish_workspace_review_refresh(
+            self,
+            review_id,
+            affects_stats,
+            activity,
+        )
+        .await;
     }
 }
 

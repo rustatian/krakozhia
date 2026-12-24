@@ -21,7 +21,7 @@ use super::graph::{
     classify_diff, is_doc_or_config_path, lookup_specialist_lens, myers_edit_distance_capped,
     specialist_node_spec,
 };
-use crate::events::{AuditEventPublisher, audit_event, audit_status_label};
+use crate::events::{AuditEventPublisher, AuditPublisher as _, audit_event, audit_status_label};
 use crate::store::anchors::verify_finding_anchor;
 use crate::store::audits::AuditRunSeed;
 use crate::store::skills::SkillFilter;
@@ -355,7 +355,7 @@ impl ReviewGraphService {
             } else {
                 "Fallback plan applied"
             };
-            let _ = self
+            let planner_run = self
                 .store
                 .update_audit_run_status(
                     &input.review_id,
@@ -370,13 +370,14 @@ impl ReviewGraphService {
                     },
                 )
                 .await?;
-            // Reload so the broadcast payload includes the updated planner status, stage message, and session ID.
-            detail = self
-                .store
-                .get_audit_detail(&input.review_id, &input.audit_id)
-                .await?;
-            if detail.audit.status == ReviewAuditStatus::Cancelled {
-                return Ok(());
+            if let Some(existing) = detail
+                .runs
+                .iter_mut()
+                .find(|r| r.node_key == NODE_KEY_PLANNER)
+            {
+                *existing = planner_run;
+            } else {
+                detail.runs.push(planner_run);
             }
         }
         self.publisher
@@ -486,7 +487,7 @@ impl ReviewGraphService {
             );
         }
 
-        let (detail, synthesizer_failed) = match self
+        let (result, synthesizer_failed) = match self
             .store
             .apply_audit_synthesis(
                 &input.review_id,
@@ -496,7 +497,7 @@ impl ReviewGraphService {
             )
             .await
         {
-            Ok(detail) => (detail, !input.output.failed_message.trim().is_empty()),
+            Ok(result) => (result, !input.output.failed_message.trim().is_empty()),
             Err(StoreError::InvalidArgument(err))
                 if input.output.failed_message.trim().is_empty() =>
             {
@@ -511,7 +512,7 @@ impl ReviewGraphService {
                     failed_message: err,
                     ..Default::default()
                 };
-                let detail = self
+                let result = self
                     .store
                     .apply_audit_synthesis(
                         &input.review_id,
@@ -520,18 +521,21 @@ impl ReviewGraphService {
                         &fallback,
                     )
                     .await?;
-                (detail, true)
+                (result, true)
             }
             Err(err) => return Err(err),
         };
-        if detail.audit.status != ReviewAuditStatus::Cancelled {
+        if result.changed && result.detail.audit.status != ReviewAuditStatus::Cancelled {
             let activity_text = if synthesizer_failed {
-                format!("audit rev {} - synthesizer failed", detail.audit.revision)
+                format!(
+                    "audit rev {} - synthesizer failed",
+                    result.detail.audit.revision
+                )
             } else {
                 String::new()
             };
             self.publisher
-                .publish_audit_detail_updated(detail, &activity_text)
+                .publish_audit_detail_updated(result.detail, &activity_text)
                 .await;
         }
         Ok(())
@@ -569,7 +573,7 @@ impl ReviewGraphService {
         &self,
         input: FinalizeAuditInput,
     ) -> Result<FinalizeAuditOutput, StoreError> {
-        let detail = self
+        let res = self
             .store
             .finalize_audit(
                 &input.review_id,
@@ -579,7 +583,11 @@ impl ReviewGraphService {
                 },
             )
             .await?;
-        let detail = self.publisher.publish_finalized_audit(detail).await;
+        let detail = if res.changed {
+            self.publisher.publish_finalized_audit(res.detail).await
+        } else {
+            res.detail
+        };
 
         let completed_node_sessions: BTreeMap<String, String> = detail
             .runs

@@ -862,7 +862,7 @@ async fn audits_full_delta_run_findings_and_anchors() {
         .await
         .expect("seed synthesizer");
 
-    let synth = db
+    let synth_res = db
         .store
         .apply_audit_synthesis(
             &rev.review.id,
@@ -885,6 +885,8 @@ async fn audits_full_delta_run_findings_and_anchors() {
         )
         .await
         .expect("apply synthesis");
+    assert!(synth_res.changed);
+    let synth = synth_res.detail;
     assert_eq!(
         synth
             .findings
@@ -913,11 +915,13 @@ async fn audits_full_delta_run_findings_and_anchors() {
         ReviewFindingTriageStatus::Dismissed
     );
 
-    let finalized = db
+    let finalized_res = db
         .store
         .finalize_audit(&rev.review.id, &audit_id, &FinalizeAuditRequest::default())
         .await
         .expect("finalize audit");
+    assert!(finalized_res.changed);
+    let finalized = finalized_res.detail;
     assert_eq!(finalized.audit.status, ReviewAuditStatus::AwaitingTriage);
 
     let latest_rev = db
@@ -2007,6 +2011,128 @@ async fn create_review_rejects_secret_in_file_with_omitted_reason() {
         matches!(err, StoreError::InvalidArgument(_)),
         "expected InvalidArgument for secret in omitted file, got {err:?}"
     );
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn set_finding_anchor_verifications_handles_empty_active_and_cancelled_audits() {
+    let db = TestDb::migrated().await;
+    let rev = db
+        .store
+        .create_review(&sample_create_request("feat: anchor verdict contract"))
+        .await
+        .expect("create review");
+    db.store
+        .save_review_notes(
+            &SaveReviewNotesRequest {
+                review_id: rev.review.id.clone(),
+                revision: 1,
+                summary_md: "Ready".to_string(),
+                ..Default::default()
+            },
+            "https://kb.example.test",
+        )
+        .await
+        .expect("save notes");
+
+    let created = db
+        .store
+        .create_audit(
+            &rev.review.id,
+            &StartAuditRequest {
+                revision: 1,
+                ..Default::default()
+            },
+            &[AuditRunSeed {
+                node_key: "codex:full".to_string(),
+                reviewer: "codex".to_string(),
+                node_kind: ReviewAuditNodeKind::Reviewer,
+                label: "Codex Full".to_string(),
+                status: ReviewAuditRunStatus::Running,
+                ..Default::default()
+            }],
+            &[],
+            false,
+        )
+        .await
+        .expect("create audit");
+    let audit_id = created.detail.expect("detail").audit.id;
+
+    let empty = db
+        .store
+        .set_finding_anchor_verifications(&rev.review.id, &audit_id, &[])
+        .await
+        .expect("empty verdicts");
+    assert_eq!(empty, None);
+
+    let completed = db
+        .store
+        .complete_audit_run(
+            &rev.review.id,
+            &audit_id,
+            "codex:full",
+            &CompleteAuditRunRequest {
+                session_id: "sess-1".to_string(),
+                summary_md: "ok".to_string(),
+                findings: vec![RawFindingInput {
+                    severity: ReviewFindingSeverity::Low,
+                    likelihood: ReviewFindingLikelihood::Low,
+                    category: ReviewFindingCategory::Other,
+                    file_path: "src/lib.rs".to_string(),
+                    side: ReviewFindingSide::After,
+                    start_line: 1,
+                    end_line: 1,
+                    title: "Anchor target".to_string(),
+                    body_md: "Check".to_string(),
+                    ..Default::default()
+                }],
+            },
+        )
+        .await
+        .expect("complete run");
+    let finding_id = completed.findings[0].id;
+    sqlx::query("UPDATE review_findings SET anchor_verified = NULL WHERE id = $1")
+        .bind(finding_id)
+        .execute(db.store.pool())
+        .await
+        .expect("clear anchor_verified");
+
+    let active_status = db
+        .store
+        .set_finding_anchor_verifications(&rev.review.id, &audit_id, &[(finding_id, false)])
+        .await
+        .expect("active verdicts");
+    assert_eq!(active_status, Some(ReviewAuditStatus::Queued));
+    let after_active = db
+        .store
+        .get_audit_detail(&rev.review.id, &audit_id)
+        .await
+        .expect("load active detail");
+    assert_eq!(after_active.findings[0].anchor_verified, Some(false));
+
+    sqlx::query("UPDATE review_findings SET anchor_verified = NULL WHERE id = $1")
+        .bind(finding_id)
+        .execute(db.store.pool())
+        .await
+        .expect("clear anchor_verified again");
+    db.store
+        .cancel_audit_in_db(&rev.review.id, &audit_id, "test cancel")
+        .await
+        .expect("cancel audit");
+
+    let cancelled_status = db
+        .store
+        .set_finding_anchor_verifications(&rev.review.id, &audit_id, &[(finding_id, true)])
+        .await
+        .expect("cancelled verdicts");
+    assert_eq!(cancelled_status, None);
+    let after_cancel = db
+        .store
+        .get_audit_detail(&rev.review.id, &audit_id)
+        .await
+        .expect("load cancelled detail");
+    assert_eq!(after_cancel.findings[0].anchor_verified, None);
 
     db.teardown().await;
 }
