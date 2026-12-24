@@ -122,6 +122,16 @@ pub fn truncate_chars(input: &str, max_chars: usize) -> String {
     out
 }
 
+/// Normalizes line endings and sanitizes terminal control sequences line by line.
+pub(super) fn sanitize_lines(input: &str) -> String {
+    input
+        .replace("\r\n", "\n")
+        .split(['\n', '\r'])
+        .map(sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Truncates already-sanitized text to fit within `max_width` display columns by grapheme cluster.
 pub fn truncate_sanitized_display_width(clean: &str, max_width: usize) -> String {
     if max_width == 0 {

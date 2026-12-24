@@ -139,6 +139,7 @@ pub async fn run(
     let server_url = resolve_ktui_server_url(url_arg.as_deref())
         .context("failed to resolve Krakozhia server URL")?;
     let client = ApiClient::connect(&server_url).context("failed to create HTTP client")?;
+    tokio::task::spawn_blocking(ktui::ui::highlight::warm_engine);
 
     install_panic_hook();
     let _terminal_guard = TerminalGuard::enter()?;

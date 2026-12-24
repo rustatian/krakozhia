@@ -8,11 +8,16 @@ use two_face::re_exports::syntect::highlighting::{FontStyle, Theme};
 use two_face::re_exports::syntect::parsing::{SyntaxReference, SyntaxSet};
 use two_face::re_exports::syntect::util::LinesWithEndings;
 use two_face::theme::EmbeddedThemeName;
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_BORDER, FG_MUTED, FG_TEXT, border_style, sanitize_terminal_text,
-    truncate_display_width,
+    BG_PANEL, FG_ACCENT, FG_BORDER, FG_MUTED, FG_TEXT, border_style, sanitize_lines,
+    sanitize_terminal_text, truncate_sanitized_display_width,
 };
+
+const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
+const MAX_HIGHLIGHT_BLOCK_BYTES: usize = 64 * 1024;
+const MAX_HIGHLIGHT_LINES: usize = 500;
 
 /// Input parameters for rendering a syntax-highlighted framed code card.
 pub struct CodeCardSpec<'a> {
@@ -40,6 +45,11 @@ struct CardFrame {
     code_col_w: usize,
 }
 
+/// Pre-warms the syntax-highlighting engine off the UI render loop.
+pub fn warm_engine() {
+    let _ = engine();
+}
+
 fn engine() -> &'static HighlightEngine {
     static ENGINE: OnceLock<HighlightEngine> = OnceLock::new();
     ENGINE.get_or_init(|| {
@@ -50,39 +60,40 @@ fn engine() -> &'static HighlightEngine {
     })
 }
 
+fn lowercase_cow(input: &str) -> Cow<'_, str> {
+    if input.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(input.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(input)
+    }
+}
+
+fn alias_for_lowercase(lower: &str) -> Option<&'static str> {
+    match lower {
+        "rs" | "rust" => Some("rs"),
+        "go" | "golang" => Some("go"),
+        "ts" | "typescript" => Some("ts"),
+        "js" | "javascript" => Some("js"),
+        "py" | "python" => Some("py"),
+        "sh" | "bash" | "zsh" => Some("sh"),
+        "yml" | "yaml" => Some("yaml"),
+        "htm" | "html" => Some("html"),
+        "cpp" | "cc" | "cxx" | "hpp" => Some("cpp"),
+        "dockerfile" | "docker" => Some("Dockerfile"),
+        "md" | "markdown" => Some("md"),
+        "diff" | "patch" => Some("diff"),
+        "proto" | "protobuf" => Some("proto"),
+        _ => None,
+    }
+}
+
 fn normalize_lang_alias(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
-    let candidate = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(trimmed.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(trimmed)
-    };
-    let mapped = match candidate.as_ref() {
-        "rs" | "rust" => "rs",
-        "go" | "golang" => "go",
-        "ts" | "typescript" => "ts",
-        "tsx" => "tsx",
-        "js" | "javascript" => "js",
-        "jsx" => "jsx",
-        "py" | "python" => "py",
-        "sh" | "bash" | "zsh" => "sh",
-        "fish" => "fish",
-        "yml" | "yaml" => "yaml",
-        "toml" => "toml",
-        "json" => "json",
-        "sql" => "sql",
-        "css" => "css",
-        "html" | "htm" => "html",
-        "swift" => "swift",
-        "c" => "c",
-        "cpp" | "cc" | "cxx" | "hpp" => "cpp",
-        "dockerfile" | "docker" => "Dockerfile",
-        "md" | "markdown" => "md",
-        "diff" | "patch" => "diff",
-        "proto" | "protobuf" => "proto",
-        _ => return candidate,
-    };
-    Cow::Borrowed(mapped)
+    let lower = lowercase_cow(trimmed);
+    match alias_for_lowercase(lower.as_ref()) {
+        Some(mapped) => Cow::Borrowed(mapped),
+        None => lower,
+    }
 }
 
 /// Derives a short display language label from a file path when no fence tag is given.
@@ -124,20 +135,14 @@ fn resolve_syntax<'a>(
     file_path: Option<&str>,
 ) -> &'a SyntaxReference {
     if let Some(hint) = lang_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        let lower = if hint.bytes().any(|b| b.is_ascii_uppercase()) {
-            Cow::Owned(hint.to_ascii_lowercase())
-        } else {
-            Cow::Borrowed(hint)
-        };
-        let mapped = normalize_lang_alias(lower.as_ref());
-        if let Some(syn) = syntaxes
-            .find_syntax_by_token(mapped.as_ref())
-            .or_else(|| syntaxes.find_syntax_by_extension(mapped.as_ref()))
+        let lower = lowercase_cow(hint);
+        let mapped = alias_for_lowercase(lower.as_ref()).unwrap_or(lower.as_ref());
+        return syntaxes
+            .find_syntax_by_token(mapped)
+            .or_else(|| syntaxes.find_syntax_by_extension(mapped))
             .or_else(|| syntaxes.find_syntax_by_token(lower.as_ref()))
             .or_else(|| syntaxes.find_syntax_by_extension(lower.as_ref()))
-        {
-            return syn;
-        }
+            .unwrap_or_else(|| syntaxes.find_syntax_plain_text());
     }
     if let Some(path) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
         let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -158,45 +163,24 @@ fn resolve_syntax<'a>(
     syntaxes.find_syntax_plain_text()
 }
 
-fn sanitize_lines(input: &str) -> String {
-    input
-        .replace("\r\n", "\n")
-        .split(['\n', '\r'])
-        .map(sanitize_terminal_text)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Expands tabs to 4 spaces and removes common leading indentation across non-empty lines.
-pub fn dedent_code(input: &str) -> String {
-    let expanded: Vec<String> = input
-        .replace("\r\n", "\n")
+/// Removes common leading indentation across non-empty lines of already-sanitized text.
+fn dedent_code(sanitized: &str) -> String {
+    let min_indent = sanitized
         .split('\n')
-        .map(|line| line.replace('\t', "    "))
-        .collect();
-    let min_indent = expanded
-        .iter()
         .filter(|line| !line.trim().is_empty())
         .map(|line| line.bytes().take_while(|&b| b == b' ').count())
         .min()
         .unwrap_or(0);
-    expanded
-        .into_iter()
-        .map(|line| {
-            if line.trim().is_empty() {
-                String::new()
-            } else {
-                line[min_indent.min(line.len())..].to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn char_display_width(ch: char) -> usize {
-    let mut buf = [0u8; 4];
-    let text: &str = ch.encode_utf8(&mut buf);
-    Span::raw(text).width()
+    let mut out = String::with_capacity(sanitized.len());
+    for (idx, line) in sanitized.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if !line.trim().is_empty() {
+            out.push_str(&line[min_indent.min(line.len())..]);
+        }
+    }
+    out
 }
 
 fn highlight_code_lines(
@@ -208,8 +192,11 @@ fn highlight_code_lines(
     let syntax = resolve_syntax(&eng.syntaxes, lang_hint, file_path);
     let plain_style = Style::new().fg(FG_TEXT).bg(BG_PANEL);
     let is_plain = syntax.name.eq_ignore_ascii_case("plain text");
+    let line_count = code.split('\n').count();
+    let exceeds_block_limit =
+        code.len() > MAX_HIGHLIGHT_BLOCK_BYTES || line_count > MAX_HIGHLIGHT_LINES;
 
-    if is_plain {
+    if is_plain || exceeds_block_limit {
         return code
             .split('\n')
             .map(|line| {
@@ -223,8 +210,17 @@ fn highlight_code_lines(
 
     let mut highlighter = HighlightLines::new(syntax, &eng.theme);
     let mut out = Vec::new();
+    let mut highlight_aborted = false;
     for line in LinesWithEndings::from(code) {
         let trimmed_line = line.strip_suffix('\n').unwrap_or(line);
+        if highlight_aborted || line.len() > MAX_HIGHLIGHT_LINE_BYTES {
+            highlight_aborted = true;
+            out.push(vec![StyledFragment {
+                text: trimmed_line.to_string(),
+                style: plain_style,
+            }]);
+            continue;
+        }
         let fragments = match highlighter.highlight_line(line, &eng.syntaxes) {
             Ok(ranges) => {
                 let mut parts = Vec::with_capacity(ranges.len());
@@ -248,10 +244,13 @@ fn highlight_code_lines(
                 }
                 parts
             }
-            Err(_) => vec![StyledFragment {
-                text: trimmed_line.to_string(),
-                style: plain_style,
-            }],
+            Err(_) => {
+                highlight_aborted = true;
+                vec![StyledFragment {
+                    text: trimmed_line.to_string(),
+                    style: plain_style,
+                }]
+            }
         };
         out.push(fragments);
     }
@@ -281,9 +280,9 @@ fn wrap_styled_line(fragments: &[StyledFragment], max_width: usize) -> Vec<Vec<S
         };
 
     for frag in fragments {
-        for ch in frag.text.chars() {
-            let cw = char_display_width(ch);
-            if col > 0 && col + cw > max_width {
+        for grapheme in UnicodeSegmentation::graphemes(frag.text.as_str(), true) {
+            let gw = Span::raw(grapheme).width();
+            if col > 0 && col + gw > max_width {
                 flush_run(&mut row_spans, &mut run_text, &mut run_style);
                 rows.push(std::mem::take(&mut row_spans));
                 col = 0;
@@ -292,8 +291,8 @@ fn wrap_styled_line(fragments: &[StyledFragment], max_width: usize) -> Vec<Vec<S
                 flush_run(&mut row_spans, &mut run_text, &mut run_style);
                 run_style = Some(frag.style);
             }
-            run_text.push(ch);
-            col += cw;
+            run_text.push_str(grapheme);
+            col += gw;
         }
     }
     flush_run(&mut row_spans, &mut run_text, &mut run_style);
@@ -313,7 +312,7 @@ fn build_top_border(header: &str, card_w: usize) -> Line<'static> {
             card_border,
         ));
     }
-    let label = truncate_display_width(trimmed, card_w - 6);
+    let label = truncate_sanitized_display_width(trimmed, card_w - 6);
     let label_w = Span::raw(label.as_str()).width();
     let fill_w = card_w.saturating_sub(5 + label_w);
     Line::from(vec![
@@ -339,27 +338,22 @@ fn plain_code_lines(dedented: &str) -> Vec<Line<'static>> {
 
 /// Renders code inside a framed card with syntax highlighting and optional line numbers.
 pub fn render_code_card(spec: &CodeCardSpec<'_>) -> Vec<Line<'static>> {
-    let raw = spec
-        .code
-        .strip_suffix("\r\n")
-        .or_else(|| spec.code.strip_suffix('\n'))
-        .unwrap_or(spec.code);
-    if raw.is_empty() {
+    let sanitized_full = sanitize_lines(spec.code);
+    let sanitized = sanitized_full.strip_suffix('\n').unwrap_or(&sanitized_full);
+    if sanitized.is_empty() {
         return Vec::new();
     }
-    let sanitized = sanitize_lines(raw);
-    let dedented = dedent_code(&sanitized);
+    let dedented = dedent_code(sanitized);
     let card_w = usize::from(spec.width);
 
     if card_w < 12 {
         return plain_code_lines(&dedented);
     }
 
-    let source_lines = highlight_code_lines(&dedented, spec.lang_hint, spec.file_path);
-    let line_count = source_lines.len();
+    let estimated_lines = dedented.split('\n').count();
     let gutter_w = spec.start_line.map_or(0, |start| {
         start
-            .saturating_add(line_count.saturating_sub(1))
+            .saturating_add(estimated_lines.saturating_sub(1))
             .to_string()
             .len()
             .max(2)
@@ -368,6 +362,9 @@ pub fn render_code_card(spec: &CodeCardSpec<'_>) -> Vec<Line<'static>> {
     if card_w <= chrome_w + 1 {
         return plain_code_lines(&dedented);
     }
+
+    let source_lines = highlight_code_lines(&dedented, spec.lang_hint, spec.file_path);
+    let line_count = source_lines.len();
     let frame = CardFrame {
         card_w,
         gutter_w,
@@ -438,8 +435,8 @@ mod tests {
 
     #[test]
     fn dedent_code_strips_common_indent_and_preserves_relative_indent() {
-        let input = "\t\tif a {\n\n\t\t    return b\n\t\t}";
-        assert_eq!(dedent_code(input), "if a {\n\n    return b\n}");
+        let input = sanitize_lines("\t\tif a {\n\n\t\t    return b\n\t\t}");
+        assert_eq!(dedent_code(&input), "if a {\n\n    return b\n}");
     }
 
     #[test]
@@ -658,22 +655,89 @@ mod tests {
                 .find(|span| span.content.trim() == token)
                 .and_then(|span| span.style.fg)
         };
-        let fn_fg = fg_for("TrimSpace");
-        let pkg_fg = fg_for("strings");
-        let var_fg = fg_for("header");
+        let fn_fg = fg_for("TrimSpace").expect("TrimSpace fg");
+        let pkg_fg = fg_for("strings").expect("strings fg");
+        let var_fg = fg_for("header").expect("header fg");
         let str_fg = lines
             .iter()
             .skip(1)
             .take(lines.len().saturating_sub(2))
             .flat_map(|line| line.spans.iter())
             .find(|span| span.content.contains("@media"))
-            .and_then(|span| span.style.fg);
+            .and_then(|span| span.style.fg)
+            .expect("@media fg");
         assert_ne!(fn_fg, pkg_fg, "fn={fn_fg:?} pkg={pkg_fg:?}");
         assert_ne!(fn_fg, var_fg, "fn={fn_fg:?} var={var_fg:?}");
         assert_ne!(str_fg, var_fg, "str={str_fg:?} var={var_fg:?}");
-        assert!(
-            str_fg.is_some() && fn_fg.is_some(),
-            "missing colors: str={str_fg:?} fn={fn_fg:?}"
+    }
+
+    #[test]
+    fn render_code_card_keeps_unknown_fence_tag_plain_even_with_file_path() {
+        let lines = render_code_card(&CodeCardSpec {
+            header: "nonexistentlang",
+            code: "pub fn f() -> usize { 1 }",
+            lang_hint: Some("nonexistentlang"),
+            file_path: Some("src/main.rs"),
+            start_line: None,
+            width: 50,
+        });
+        let text_span = lines[1]
+            .spans
+            .iter()
+            .find(|s| s.content.contains("pub fn f()"))
+            .expect("plain span");
+        assert_eq!(text_span.style.fg, Some(FG_TEXT));
+    }
+
+    #[test]
+    fn render_code_card_falls_back_to_plain_on_oversized_line_and_block() {
+        let long_line = format!("let x = \"{}\";", "a".repeat(MAX_HIGHLIGHT_LINE_BYTES + 16));
+        let lines = render_code_card(&CodeCardSpec {
+            header: "rs",
+            code: &long_line,
+            lang_hint: Some("rs"),
+            file_path: None,
+            start_line: None,
+            width: 80,
+        });
+        let code_span = lines[1]
+            .spans
+            .iter()
+            .find(|s| s.content.contains("let x"))
+            .expect("oversized line span");
+        assert_eq!(code_span.style.fg, Some(FG_TEXT));
+
+        let many_lines = vec!["pub fn f() {}"; MAX_HIGHLIGHT_LINES + 1].join("\n");
+        let block_lines = render_code_card(&CodeCardSpec {
+            header: "rs",
+            code: &many_lines,
+            lang_hint: Some("rs"),
+            file_path: None,
+            start_line: None,
+            width: 40,
+        });
+        let block_span = block_lines[1]
+            .spans
+            .iter()
+            .find(|s| s.content.contains("pub fn f()"))
+            .expect("oversized block span");
+        assert_eq!(block_span.style.fg, Some(FG_TEXT));
+    }
+
+    #[test]
+    fn wrap_styled_line_preserves_zwj_emoji_at_boundary() {
+        let style = Style::new().fg(FG_TEXT).bg(BG_PANEL);
+        let rows = wrap_styled_line(
+            &[StyledFragment {
+                text: "ab👩‍💻z".to_string(),
+                style,
+            }],
+            3,
         );
+        assert_eq!(rows.len(), 2, "expected 2 rows: {rows:?}");
+        let row0: String = rows[0].iter().map(|s| s.content.as_ref()).collect();
+        let row1: String = rows[1].iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(row0, "ab");
+        assert_eq!(row1, "👩‍💻z");
     }
 }

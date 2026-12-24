@@ -3,11 +3,12 @@ use std::borrow::Cow;
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::highlight::{CodeCardSpec, infer_lang_label, render_code_card};
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_MUTED, FG_PURPLE, FG_SUCCESS, FG_TEXT, border_style, muted_style,
-    sanitize_terminal_text, single_line_excerpt,
+    sanitize_lines, sanitize_terminal_text, single_line_excerpt,
 };
 
 struct ActiveLink {
@@ -231,12 +232,6 @@ fn fit_table_column_widths(natural: &[usize], avail: usize) -> Vec<usize> {
             .iter()
             .filter(|&&i| widths[i] > floor)
             .max_by_key(|&&i| widths[i])
-            .or_else(|| {
-                unlocked
-                    .iter()
-                    .filter(|&&i| widths[i] > 1)
-                    .max_by_key(|&&i| widths[i])
-            })
         else {
             break;
         };
@@ -260,79 +255,95 @@ fn fit_table_column_widths(natural: &[usize], avail: usize) -> Vec<usize> {
 fn split_long_token(token: &str, max_width: usize) -> Vec<String> {
     let max_w = max_width.max(1);
     let mut pieces = Vec::new();
-    let mut rest = token;
-    while !rest.is_empty() {
-        if display_width(rest) <= max_w {
-            pieces.push(rest.to_string());
-            break;
-        }
-        let mut used = 0usize;
-        let mut last_fit_end = 0usize;
-        let mut last_sep_end = None;
-        let half_w = max_w / 2;
-        for (byte_idx, ch) in rest.char_indices() {
-            let mut buf = [0u8; 4];
-            let cw = display_width(ch.encode_utf8(&mut buf));
-            let next_end = byte_idx + ch.len_utf8();
-            if used > 0 && used + cw > max_w {
-                break;
+    let mut current = String::new();
+    let mut used = 0usize;
+    let mut last_sep_byte = None;
+    let half_w = max_w / 2;
+
+    for grapheme in UnicodeSegmentation::graphemes(token, true) {
+        let gw = display_width(grapheme);
+        if used > 0 && used + gw > max_w {
+            if let Some(sep_end) = last_sep_byte.filter(|&end| end < current.len()) {
+                let tail = current.split_off(sep_end);
+                pieces.push(std::mem::take(&mut current));
+                current = tail;
+                used = display_width(&current);
+            } else {
+                pieces.push(std::mem::take(&mut current));
+                used = 0;
             }
-            used += cw;
-            last_fit_end = next_end;
-            if used >= half_w && matches!(ch, '/' | ',' | '.' | '_' | '-') {
-                last_sep_end = Some(next_end);
-            }
-            if used >= max_w {
-                break;
+            last_sep_byte = None;
+            if used > 0 && used + gw > max_w {
+                pieces.push(std::mem::take(&mut current));
+                used = 0;
             }
         }
-        let cut = last_sep_end
-            .filter(|&end| end < rest.len())
-            .unwrap_or(last_fit_end)
-            .max(rest.chars().next().map_or(0, char::len_utf8));
-        pieces.push(rest[..cut].to_string());
-        rest = &rest[cut..];
+        current.push_str(grapheme);
+        used += gw;
+        if used >= half_w && matches!(grapheme, "/" | "," | "." | "_" | "-") {
+            last_sep_byte = Some(current.len());
+        }
+    }
+    if !current.is_empty() {
+        pieces.push(current);
     }
     pieces
 }
 
 fn wrap_cell_text(text: &str, max_width: usize) -> Vec<String> {
     let max_w = max_width.max(1);
+    if display_width(text) <= max_w {
+        return vec![text.to_string()];
+    }
+    let graphemes: Vec<&str> = UnicodeSegmentation::graphemes(text, true).collect();
     let mut lines = Vec::new();
     let mut current = String::new();
     let mut current_w = 0usize;
+    let mut pending_ws = String::new();
+    let mut pending_ws_w = 0usize;
+    let mut idx = 0usize;
 
-    for word in text.split_whitespace() {
-        let word_w = display_width(word);
-        if current.is_empty() {
-            if word_w <= max_w {
-                current.push_str(word);
-                current_w = word_w;
+    while idx < graphemes.len() {
+        let is_ws = graphemes[idx].chars().all(char::is_whitespace);
+        let start = idx;
+        while idx < graphemes.len() && graphemes[idx].chars().all(char::is_whitespace) == is_ws {
+            idx += 1;
+        }
+        let token_str: String = graphemes[start..idx].concat();
+        let token_w = display_width(&token_str);
+        if is_ws {
+            if current.is_empty() && lines.is_empty() {
+                current.push_str(&token_str);
+                current_w += token_w;
             } else {
-                let mut parts = split_long_token(word, max_w);
-                if let Some(last) = parts.pop() {
-                    lines.extend(parts);
-                    current_w = display_width(&last);
-                    current = last;
-                }
+                pending_ws.push_str(&token_str);
+                pending_ws_w += token_w;
             }
-        } else if current_w + 1 + word_w <= max_w {
-            current.push(' ');
-            current.push_str(word);
-            current_w += 1 + word_w;
-        } else {
+            continue;
+        }
+        if !current.is_empty() && current_w + pending_ws_w + token_w <= max_w {
+            current.push_str(&pending_ws);
+            current.push_str(&token_str);
+            current_w += pending_ws_w + token_w;
+            pending_ws.clear();
+            pending_ws_w = 0;
+            continue;
+        }
+        if !current.is_empty() {
             lines.push(std::mem::take(&mut current));
             current_w = 0;
-            if word_w <= max_w {
-                current.push_str(word);
-                current_w = word_w;
-            } else {
-                let mut parts = split_long_token(word, max_w);
-                if let Some(last) = parts.pop() {
-                    lines.extend(parts);
-                    current_w = display_width(&last);
-                    current = last;
-                }
+        }
+        pending_ws.clear();
+        pending_ws_w = 0;
+        if token_w <= max_w {
+            current = token_str;
+            current_w = token_w;
+        } else {
+            let mut parts = split_long_token(&token_str, max_w);
+            if let Some(last) = parts.pop() {
+                lines.extend(parts);
+                current_w = display_width(&last);
+                current = last;
             }
         }
     }
@@ -504,8 +515,9 @@ impl<'a> MarkdownRenderer<'a> {
         if block.text.is_empty() || block.text == "\n" || block.text == "\r\n" {
             return;
         }
-        let prefix_w = (self.blockquote_depth + self.lists.len()) * 2;
-        let card_width = self.width.saturating_sub(prefix_w as u16).max(12);
+        let prefix_w =
+            u16::try_from((self.blockquote_depth + self.lists.len()) * 2).unwrap_or(u16::MAX);
+        let card_width = self.width.saturating_sub(prefix_w);
         let inferred_header: Cow<'_, str> = block
             .lang_hint
             .as_deref()
@@ -725,15 +737,6 @@ impl<'a> MarkdownRenderer<'a> {
     }
 }
 
-fn sanitize_markdown_input(input: &str) -> String {
-    input
-        .replace("\r\n", "\n")
-        .split(['\n', '\r'])
-        .map(sanitize_terminal_text)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// Renders Markdown into styled Ratatui lines with terminal escape sanitization.
 pub fn render_markdown(input: &str, width: u16) -> Vec<Line<'static>> {
     render_markdown_with_lang(input, width, None)
@@ -746,7 +749,7 @@ pub fn render_markdown_with_lang(
     fallback_file_path: Option<&str>,
 ) -> Vec<Line<'static>> {
     // Sanitize each line before parsing so escape sequences cannot split across Markdown events.
-    let clean_input = sanitize_markdown_input(input);
+    let clean_input = sanitize_lines(input);
     let options =
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let parser = Parser::new_ext(&clean_input, options);
@@ -813,7 +816,7 @@ pub fn render_markdown_with_lang(
 
 /// Converts Markdown into a sanitized single-line plain-text excerpt.
 pub fn markdown_plain_excerpt(input: &str, max_chars: usize) -> String {
-    let clean_input = sanitize_markdown_input(input);
+    let clean_input = sanitize_lines(input);
     let options =
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     let mut raw = String::new();
@@ -1089,5 +1092,31 @@ let x = 1;
     fn markdown_plain_excerpt_strips_markers() {
         let out = markdown_plain_excerpt("**One** critical `token` issue\nconfirmed.", 40);
         assert_eq!(out, "One critical token issue confirmed.");
+    }
+
+    #[test]
+    fn narrow_code_block_falls_back_without_card_frame() {
+        let lines = render_markdown("```rust\nlet x = 1;\n```", 10);
+        let text = lines_text(&lines);
+        assert!(!text.contains('╭'), "unexpected card frame:\n{text}");
+        assert!(text.contains("let x = 1;"), "{text}");
+    }
+
+    #[test]
+    fn table_wrapping_preserves_internal_spaces_and_combining_marks() {
+        let md = "\
+| A | B |
+| --- | --- |
+| `a  b` | `a b` |";
+        let text = lines_text(&render_markdown(md, 40));
+        assert!(text.contains("a  b"), "double space collapsed:\n{text}");
+
+        let pieces = split_long_token("cafe\u{0301}s", 4);
+        assert_eq!(pieces, vec!["cafe\u{0301}", "s"]);
+
+        let long_token = "x".repeat(2500);
+        let wrapped = split_long_token(&long_token, 50);
+        assert_eq!(wrapped.len(), 50);
+        assert!(wrapped.iter().all(|p| display_width(p) == 50));
     }
 }
