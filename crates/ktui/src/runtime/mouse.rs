@@ -262,7 +262,15 @@ fn handle_detail_mouse(
         DetailTab::Findings => handle_findings_mouse(state, layout, clicks, col, row, scroll_dir),
         DetailTab::Graph => handle_graph_mouse(state, layout, clicks, col, row, scroll_dir, now),
         DetailTab::Overview => {
-            if scroll_dir.is_none() {
+            if let Some(dir) = scroll_dir {
+                if let Some(region) = layout.overview
+                    && rect_contains(region.area, col, row)
+                    && let Some(detail_state) = state.detail.as_mut()
+                {
+                    detail_state.overview_scroll =
+                        scroll_offset(detail_state.overview_scroll, dir, region.max_scroll);
+                }
+            } else {
                 clicks.clear();
             }
         }
@@ -1176,5 +1184,55 @@ mod tests {
                 scroll: MOUSE_SCROLL_LINES
             })
         ));
+    }
+
+    #[test]
+    fn overview_mouse_wheel_scrolls_inside_region_and_ignores_outside() {
+        let mut state = sample_detail_state(DetailTab::Overview);
+        if let Some(detail) = state
+            .detail
+            .as_mut()
+            .and_then(|d| d.detail.as_mut())
+        {
+            detail.revision.summary_md = (0..40)
+                .map(|i| format!("OVERVIEW_LINE_{i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        let layout = render_layout(&state, 100, 24);
+        let region = layout.overview.expect("overview scroll region");
+        assert!(region.max_scroll > 0);
+        let mut clicks = ClickTracker::default();
+        let now = Instant::now();
+
+        let _ = handle_mouse_event(
+            &mut state,
+            &layout,
+            &mut clicks,
+            wheel(MouseEventKind::ScrollDown, region.area.x + 1, region.area.y + 1),
+            now,
+        );
+        assert_eq!(
+            state.detail.as_ref().map(|d| d.overview_scroll),
+            Some(MOUSE_SCROLL_LINES)
+        );
+
+        let _ = handle_mouse_event(
+            &mut state,
+            &layout,
+            &mut clicks,
+            wheel(MouseEventKind::ScrollUp, region.area.x + 1, region.area.y + 1),
+            now,
+        );
+        assert_eq!(state.detail.as_ref().map(|d| d.overview_scroll), Some(0));
+
+        let _ = handle_mouse_event(
+            &mut state,
+            &layout,
+            &mut clicks,
+            wheel(MouseEventKind::ScrollDown, 0, 0),
+            now,
+        );
+        assert_eq!(state.detail.as_ref().map(|d| d.overview_scroll), Some(0));
     }
 }

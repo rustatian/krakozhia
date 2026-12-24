@@ -142,6 +142,7 @@ pub struct UiLayout {
     pub detail_header: DetailHeaderLayout,
     pub findings: FindingsLayout,
     pub graph: GraphLayoutHits,
+    pub overview: Option<ScrollRegion>,
     pub modal: ModalLayout,
 }
 

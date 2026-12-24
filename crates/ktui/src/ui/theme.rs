@@ -1,6 +1,8 @@
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
+use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use crate::api::{
     ReviewAuditRunStatus, ReviewAuditStatus, ReviewFindingHumanDecision, ReviewFindingSeverity,
@@ -207,6 +209,40 @@ pub fn wrapped_line_count(lines: &[ratatui::text::Line<'_>], width: u16) -> usiz
         .iter()
         .map(|line| line.width().div_ceil(w).max(1))
         .sum()
+}
+
+/// Formats a percentage title suffix when content overflows vertically.
+pub fn scroll_title_suffix(scroll: usize, max_scroll: usize) -> String {
+    if max_scroll == 0 {
+        return String::new();
+    }
+    let pct = (scroll.min(max_scroll).saturating_mul(100) / max_scroll).min(100);
+    format!(" [{pct}%]")
+}
+
+/// Renders a vertical scrollbar on the right border of `area` when `max_scroll > 0`.
+pub fn render_vertical_scrollbar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    scroll: usize,
+    max_scroll: usize,
+) {
+    if max_scroll == 0 || area.height <= 2 || area.width == 0 {
+        return;
+    }
+    let scrollbar_area = area.inner(Margin {
+        vertical: 1,
+        horizontal: 0,
+    });
+    let mut state = ScrollbarState::new(max_scroll.saturating_add(1)).position(scroll.min(max_scroll));
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .track_style(border_style())
+        .thumb_symbol("█")
+        .thumb_style(Style::new().fg(FG_ACCENT));
+    frame.render_stateful_widget(scrollbar, scrollbar_area, &mut state);
 }
 
 /// Returns a centered sub-rectangle clamped safely inside `area`.

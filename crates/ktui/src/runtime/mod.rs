@@ -110,10 +110,13 @@ pub(super) fn clamp_state_scrolls(state: &mut AppState, layout: &UiLayout) {
     if let Some(activity) = layout.inbox.activity {
         state.inbox.activity_scroll = state.inbox.activity_scroll.min(activity.max_scroll);
     }
-    if let Some(detail_state) = state.detail.as_mut()
-        && let Some(region) = layout.findings.detail
-    {
-        detail_state.detail_scroll = detail_state.detail_scroll.min(region.max_scroll);
+    if let Some(detail_state) = state.detail.as_mut() {
+        if let Some(region) = layout.findings.detail {
+            detail_state.detail_scroll = detail_state.detail_scroll.min(region.max_scroll);
+        }
+        if let Some(region) = layout.overview {
+            detail_state.overview_scroll = detail_state.overview_scroll.min(region.max_scroll);
+        }
     }
     if let Some(ModalState::DesignDoc { scroll }) = state.modal.as_mut()
         && let Some(region) = layout.modal.design_doc
@@ -333,6 +336,10 @@ mod tests {
             area: Rect::new(0, 0, 40, 10),
             max_scroll: 12,
         });
+        layout.overview = Some(ScrollRegion {
+            area: Rect::new(0, 0, 40, 10),
+            max_scroll: 6,
+        });
         layout.modal.design_doc = Some(ScrollRegion {
             area: Rect::new(0, 0, 40, 10),
             max_scroll: 5,
@@ -341,10 +348,12 @@ mod tests {
         let mut state = AppState::new();
         let mut detail = DetailState::new("rev_1");
         detail.detail_scroll = usize::MAX;
+        detail.overview_scroll = usize::MAX;
         state.detail = Some(detail);
         state.modal = Some(ModalState::DesignDoc { scroll: usize::MAX });
         clamp_state_scrolls(&mut state, &layout);
         assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(12));
+        assert_eq!(state.detail.as_ref().map(|d| d.overview_scroll), Some(6));
         assert!(matches!(
             state.modal,
             Some(ModalState::DesignDoc { scroll: 5 })

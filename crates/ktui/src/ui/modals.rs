@@ -95,7 +95,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, layout: &mut ModalLayout) {
             "3:Overview",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  d: Design doc"),
+        Line::from("  j/k/Wheel: Scroll  d: Design doc"),
         Line::default(),
         Line::from(Span::styled(
             "Modals",

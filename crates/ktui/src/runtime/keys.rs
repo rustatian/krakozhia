@@ -37,8 +37,8 @@ fn step_scroll_offset(current: usize, key: KeyEvent) -> Option<usize> {
         KeyCode::Up | KeyCode::Char('k') => current.saturating_sub(1),
         KeyCode::PageDown => current.saturating_add(PAGE_STEP),
         KeyCode::PageUp => current.saturating_sub(PAGE_STEP),
-        KeyCode::Home => 0,
-        KeyCode::End => usize::MAX,
+        KeyCode::Home | KeyCode::Char('g') => 0,
+        KeyCode::End | KeyCode::Char('G') => usize::MAX,
         _ => return None,
     };
     Some(next)
@@ -519,6 +519,12 @@ fn handle_overview_key(state: &mut AppState, key: KeyEvent) {
     if key.code == KeyCode::Char('d') {
         state.modal = Some(ModalState::DesignDoc { scroll: 0 });
         state.focus = FocusPane::Modal;
+        return;
+    }
+    if let Some(detail_state) = state.detail.as_mut()
+        && let Some(next) = step_scroll_offset(detail_state.overview_scroll, key)
+    {
+        detail_state.overview_scroll = next;
     }
 }
 
@@ -1083,5 +1089,37 @@ mod tests {
                 state.modal
             );
         }
+    }
+
+    #[test]
+    fn overview_keys_scroll_and_open_design_doc() {
+        let mut state = state_with_findings(ReviewStatus::Open, None, false);
+        if let Some(d) = state.detail.as_mut() {
+            d.select_tab(DetailTab::Overview);
+        }
+        let cases = [
+            (KeyCode::Char('j'), 1),
+            (KeyCode::Down, 2),
+            (KeyCode::Char('k'), 1),
+            (KeyCode::Up, 0),
+            (KeyCode::PageDown, PAGE_STEP),
+            (KeyCode::PageUp, 0),
+            (KeyCode::Char('G'), usize::MAX),
+            (KeyCode::Char('g'), 0),
+            (KeyCode::End, usize::MAX),
+            (KeyCode::Home, 0),
+        ];
+        for (code, expected) in cases {
+            let _ = handle_key_event(&mut state, key(code));
+            assert_eq!(
+                state.detail.as_ref().map(|d| d.overview_scroll),
+                Some(expected),
+                "overview key {code:?}"
+            );
+        }
+
+        let _ = handle_key_event(&mut state, key(KeyCode::Char('d')));
+        assert_eq!(state.modal, Some(ModalState::DesignDoc { scroll: 0 }));
+        assert_eq!(state.focus, FocusPane::Modal);
     }
 }

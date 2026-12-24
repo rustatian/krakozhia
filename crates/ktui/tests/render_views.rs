@@ -849,6 +849,58 @@ fn overview_view_renders_full_width_summary_tests_and_design_doc_hint() {
 }
 
 #[test]
+fn overview_scrolls_and_renders_percent_and_scrollbar_at_narrow_and_standard_heights() {
+    let mut state = sample_detail_with_graph(false);
+    let long_summary = (0..35)
+        .map(|i| format!("OVERVIEW_ROW_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(detail_state) = state.detail.as_mut() {
+        detail_state.select_tab(DetailTab::Overview);
+        if let Some(detail) = detail_state.detail.as_mut() {
+            detail.revision.summary_md = long_summary;
+        }
+    }
+
+    for (w, h) in [(80, 12), (100, 24)] {
+        if let Some(d) = state.detail.as_mut() {
+            d.overview_scroll = 0;
+        }
+        let (top_buf, top_layout) = render_to_buffer_and_layout(&state, w, h);
+        let top_text = buffer_text(&top_buf);
+        let region = top_layout.overview.expect("overview scroll region");
+        assert!(region.max_scroll > 0, "expected overflow at {w}x{h}");
+        assert!(
+            top_text.contains("[0%]"),
+            "missing [0%] title indicator at {w}x{h}:\n{top_text}"
+        );
+        assert!(
+            top_text.contains("j/k/Wheel:Scroll"),
+            "missing scroll hint at {w}x{h}:\n{top_text}"
+        );
+        let right_x = region.area.x + region.area.width - 1;
+        let has_thumb = (region.area.y + 1..region.area.y + region.area.height - 1).any(|y| {
+            let sym = top_buf.cell((right_x, y)).expect("border cell").symbol();
+            sym != "│"
+        });
+        assert!(has_thumb, "missing scrollbar glyph on right border at {w}x{h}");
+
+        if let Some(d) = state.detail.as_mut() {
+            d.overview_scroll = usize::MAX;
+        }
+        let bottom_text = buffer_text(&render_to_buffer(&state, w, h));
+        assert!(
+            bottom_text.contains("[100%]"),
+            "missing [100%] indicator at {w}x{h}:\n{bottom_text}"
+        );
+        assert!(
+            bottom_text.contains("OVERVIEW_ROW_34"),
+            "scroll did not reveal last overview line at {w}x{h}:\n{bottom_text}"
+        );
+    }
+}
+
+#[test]
 fn modals_render_cleanly_at_80x24_and_160x45() {
     let cases: [(&str, ModalState, &str); 5] = [
         (

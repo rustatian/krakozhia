@@ -71,7 +71,9 @@ pub fn render(frame: &mut Frame<'_>, state: &AppState) -> UiLayout {
                 DetailTab::Findings => {
                     findings::render_findings(frame, body, state, &mut layout.findings);
                 }
-                DetailTab::Overview => overview::render_overview(frame, body, state),
+                DetailTab::Overview => {
+                    overview::render_overview(frame, body, state, &mut layout.overview);
+                }
             }
             header::render_footer(frame, chunks[2], state);
         }
