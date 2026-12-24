@@ -25,6 +25,15 @@ const MAX_DIAGRAM_NODES: usize = 64;
 const MAX_DIAGRAM_EDGES: usize = 128;
 const MAX_FILE_SHA_BYTES: usize = 128;
 
+/// Lightweight review status and revision snapshot for SSE stream attach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewWatchState {
+    /// Current review lifecycle status.
+    pub status: ReviewStatus,
+    /// Current review revision number.
+    pub current_revision: i32,
+}
+
 impl Store {
     /// Creates a review and revision 1 in draft state.
     pub async fn create_review(
@@ -592,6 +601,33 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
         Ok((max_rev > 0).then_some(max_rev))
+    }
+
+    /// Returns the lifecycle status and current revision for `review_id`.
+    pub async fn get_review_watch_state(
+        &self,
+        review_id: &str,
+    ) -> Result<ReviewWatchState, StoreError> {
+        let clean_id = review_id.trim();
+        if clean_id.is_empty() {
+            return Err(StoreError::InvalidArgument(
+                "review_id is required".to_string(),
+            ));
+        }
+        let row: Option<(String, i32)> =
+            sqlx::query_as("SELECT status, current_revision FROM reviews WHERE id = $1")
+                .bind(clean_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((status_raw, current_revision)) = row else {
+            return Err(StoreError::NotFound(format!(
+                "review \"{clean_id}\" not found"
+            )));
+        };
+        Ok(ReviewWatchState {
+            status: parse_review_status(&status_raw)?,
+            current_revision,
+        })
     }
 
     pub(crate) async fn load_review_files(

@@ -81,6 +81,19 @@ pub struct ResetAuditRunResult {
     pub previous_run_error: String,
 }
 
+/// Actionable audit event emitted to an attaching implementing agent stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAuditWakeup {
+    /// Event topic name (`agent_review.ready_for_triage` or `findings.fix_approved`).
+    pub event: String,
+    /// Audit identifier.
+    pub audit_id: String,
+    /// Audited revision number.
+    pub revision: i32,
+    /// Current audit lifecycle status.
+    pub audit_status: String,
+}
+
 /// Result returned after recording one immutable audit prompt attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordedPrompt {
@@ -182,7 +195,7 @@ impl Store {
             load_prior_sessions_tx(&mut tx, clean_review, target_rev, true).await?;
 
         let audit_id = generate_prefixed_id("aud_");
-        let workflow_id = format!("review-audit-{clean_review}-r{target_rev}-{audit_id}");
+        let workflow_id = format!("review-audit-{audit_id}");
         let edges_json = serde_json::to_value(graph_edges)?;
 
         sqlx::query(
@@ -1534,6 +1547,165 @@ impl Store {
             load_prior_sessions_tx(&mut tx, clean_review, before_revision, false).await?;
         tx.commit().await?;
         Ok(sessions)
+    }
+
+    /// Resolves the owning `review_id` for `audit_id`.
+    pub async fn get_audit_review_id(&self, audit_id: &str) -> Result<String, StoreError> {
+        let clean_audit = audit_id.trim();
+        if clean_audit.is_empty() {
+            return Err(StoreError::InvalidArgument(
+                "audit_id is required".to_string(),
+            ));
+        }
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT review_id FROM review_audits WHERE id = $1")
+                .bind(clean_audit)
+                .fetch_optional(&self.pool)
+                .await?;
+        row.map(|(review_id,)| review_id)
+            .ok_or_else(|| StoreError::NotFound(format!("audit \"{clean_audit}\" not found")))
+    }
+
+    /// Records the Temporal workflow ID and run ID for an audit.
+    pub async fn set_audit_workflow_run(
+        &self,
+        audit_id: &str,
+        workflow_id: &str,
+        run_id: &str,
+    ) -> Result<(), StoreError> {
+        let clean_id = audit_id.trim();
+        if clean_id.is_empty() {
+            return Err(StoreError::InvalidArgument(
+                "audit_id is required".to_string(),
+            ));
+        }
+        let res = sqlx::query(
+            "UPDATE review_audits
+             SET workflow_id = CASE WHEN $2 <> '' THEN $2 ELSE workflow_id END,
+                 workflow_run_id = $3,
+                 updated_at = NOW()
+             WHERE id = $1",
+        )
+        .bind(clean_id)
+        .bind(workflow_id.trim())
+        .bind(run_id.trim())
+        .execute(&self.pool)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!(
+                "audit \"{clean_id}\" not found"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Restores a queued node run back to failed when launching its retry workflow fails.
+    pub async fn revert_audit_run_retry(
+        &self,
+        review_id: &str,
+        audit_id: &str,
+        node_key: &str,
+        prev_audit_status: &str,
+        prev_run_error: &str,
+    ) -> Result<(), StoreError> {
+        let clean_review = review_id.trim();
+        let clean_audit = audit_id.trim();
+        let clean_node = normalize_node_key(node_key)?;
+        let mut tx = self.pool.begin().await?;
+        let current_status = lock_audit_status(&mut tx, clean_review, clean_audit).await?;
+        let sanitized = sanitize_audit_error(prev_run_error);
+        let clean_err = if sanitized.is_empty() {
+            "reviewer run failed".to_string()
+        } else {
+            sanitized
+        };
+        let res = sqlx::query(
+            "UPDATE review_audit_runs
+             SET status = $3,
+                 stage_message = 'Failed',
+                 error_message = $4,
+                 finished_at = COALESCE(finished_at, NOW()),
+                 updated_at = NOW()
+             WHERE audit_id = $1 AND node_key = $2 AND status = $5",
+        )
+        .bind(clean_audit)
+        .bind(&clean_node)
+        .bind(audit_run_status_str(ReviewAuditRunStatus::Failed))
+        .bind(clean_err)
+        .bind(audit_run_status_str(ReviewAuditRunStatus::Queued))
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() > 0
+            && current_status == ReviewAuditStatus::Reviewing
+            && !prev_audit_status.trim().is_empty()
+        {
+            sqlx::query("UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1")
+                .bind(clean_audit)
+                .bind(prev_audit_status.trim())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Returns the actionable audit wakeup event for a connecting implementing agent.
+    pub async fn get_pending_audit_wakeup(
+        &self,
+        review_id: &str,
+    ) -> Result<Option<PendingAuditWakeup>, StoreError> {
+        let clean_review = review_id.trim();
+        if clean_review.is_empty() {
+            return Err(StoreError::InvalidArgument(
+                "review_id is required".to_string(),
+            ));
+        }
+        let row: Option<(String, i32, String, i64)> = sqlx::query_as(
+            "WITH latest_ready AS (
+                 SELECT revision
+                 FROM review_revisions
+                 WHERE review_id = $1 AND status = 'ready'
+                 ORDER BY revision DESC
+                 LIMIT 1
+             ),
+             latest_audit AS (
+                 SELECT a.id, a.revision, a.status
+                 FROM review_audits a
+                 JOIN latest_ready lr ON lr.revision = a.revision
+                 WHERE a.review_id = $1
+                 ORDER BY a.created_at DESC, a.id DESC
+                 LIMIT 1
+             )
+             SELECT la.id, la.revision, la.status,
+                    (SELECT COUNT(*)
+                     FROM review_findings f
+                     WHERE f.audit_id = la.id
+                       AND f.human_decision = 'approved'
+                       AND f.fixed_in_revision = 0)
+             FROM latest_audit la",
+        )
+        .bind(clean_review)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((audit_id, revision, status_raw, unfixed_approved)) = row else {
+            return Ok(None);
+        };
+        let wakeup = match parse_audit_status(&status_raw)? {
+            ReviewAuditStatus::AwaitingTriage => Some(PendingAuditWakeup {
+                event: "agent_review.ready_for_triage".to_string(),
+                audit_id,
+                revision,
+                audit_status: status_raw,
+            }),
+            ReviewAuditStatus::FixesApproved if unfixed_approved > 0 => Some(PendingAuditWakeup {
+                event: "findings.fix_approved".to_string(),
+                audit_id,
+                revision,
+                audit_status: status_raw,
+            }),
+            _ => None,
+        };
+        Ok(wakeup)
     }
 }
 

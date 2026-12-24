@@ -1,0 +1,1078 @@
+//! Integration tests for HTTP/JSON routes, SSE event streams, Prometheus metrics, and stateless MCP.
+
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::io::Write as _;
+use std::panic::AssertUnwindSafe;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use futures::future::BoxFuture;
+use futures_util::FutureExt as _;
+use krakozhia_api::events::{
+    AgentStatus, ReviewEvent, ReviewInitialState, WorkspaceDelta, WorkspaceDeltaChange,
+    WorkspaceSnapshot,
+};
+use krakozhia_api::types::{
+    AddRevisionRequest, CompleteAuditRunRequest, CreateReviewRequest, CreateReviewResponse,
+    FailAuditRunRequest, FileChangeType, FinalizeAuditRequest, RawFindingInput,
+    ReviewAuditDetailResponse, ReviewAuditStatus, ReviewFileInput, ReviewFindingCategory,
+    ReviewFindingHumanDecision, ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
+    ReviewFindingTriageStatus, StartAuditRequest, SubmitFixPlanRequest,
+};
+use krakozhia_server::events::{EventHub, WorkspaceHealthMeta};
+use krakozhia_server::http::{AppState, build_router};
+use krakozhia_server::metrics::MetricsRegistry;
+use krakozhia_server::reviewwf::client::{StartedWorkflow, WorkflowError, WorkflowLauncher};
+use krakozhia_server::reviewwf::workflows::{
+    RetryAuditNodeWorkflowInput, ReviewAuditWorkflowInput,
+};
+use krakozhia_server::store::Store;
+use reqwest::Client;
+use serde_json::{Value, json};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{AssertSqlSafe, PgPool};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
+
+struct TestServer {
+    base_url: String,
+    addr: std::net::SocketAddr,
+    client: Client,
+    launcher: Arc<FakeLauncher>,
+    server_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.server_task.abort();
+    }
+}
+
+#[derive(Default)]
+struct FakeLauncherState {
+    started_audits: Vec<ReviewAuditWorkflowInput>,
+    started_retries: Vec<RetryAuditNodeWorkflowInput>,
+    cancelled_audits: Vec<String>,
+    retry_already_running: bool,
+}
+
+#[derive(Default)]
+struct FakeLauncher {
+    state: Mutex<FakeLauncherState>,
+}
+
+impl FakeLauncher {
+    fn with_retry_already_running() -> Self {
+        Self {
+            state: Mutex::new(FakeLauncherState {
+                retry_already_running: true,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn started_audits(&self) -> Vec<ReviewAuditWorkflowInput> {
+        self.state
+            .lock()
+            .expect("lock launcher")
+            .started_audits
+            .clone()
+    }
+
+    fn cancelled_audits(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("lock launcher")
+            .cancelled_audits
+            .clone()
+    }
+}
+
+impl WorkflowLauncher for FakeLauncher {
+    fn start_review_audit<'a>(
+        &'a self,
+        input: ReviewAuditWorkflowInput,
+    ) -> BoxFuture<'a, Result<StartedWorkflow, WorkflowError>> {
+        Box::pin(async move {
+            let wf_id = format!("review-audit-{}", input.audit_id);
+            self.state
+                .lock()
+                .expect("lock launcher")
+                .started_audits
+                .push(input);
+            Ok(StartedWorkflow {
+                workflow_id: wf_id,
+                run_id: Some("run_fake_1".to_string()),
+            })
+        })
+    }
+
+    fn start_retry_node<'a>(
+        &'a self,
+        input: RetryAuditNodeWorkflowInput,
+    ) -> BoxFuture<'a, Result<StartedWorkflow, WorkflowError>> {
+        Box::pin(async move {
+            let mut guard = self.state.lock().expect("lock launcher");
+            if guard.retry_already_running {
+                return Err(WorkflowError::AlreadyRunning);
+            }
+            let wf_id = format!("review-audit-{}-retry", input.audit_id);
+            guard.started_retries.push(input);
+            Ok(StartedWorkflow {
+                workflow_id: wf_id,
+                run_id: Some("run_retry_1".to_string()),
+            })
+        })
+    }
+
+    fn cancel_audit_workflows<'a>(
+        &'a self,
+        audit_id: &'a str,
+    ) -> BoxFuture<'a, Result<(), WorkflowError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .expect("lock launcher")
+                .cancelled_audits
+                .push(audit_id.to_string());
+            Ok(())
+        })
+    }
+}
+
+struct TestDb {
+    schema: String,
+    admin_pool: PgPool,
+    store: Store,
+}
+
+impl TestDb {
+    async fn migrated() -> Self {
+        let dsn = std::env::var("KRAKOZHIA_TEST_DSN")
+            .expect("KRAKOZHIA_TEST_DSN must be set for HTTP/MCP integration tests");
+        let schema = format!("test_{}", Uuid::new_v4().simple());
+        let admin_pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&dsn)
+            .await
+            .expect("connect admin pool");
+        let create_sql = format!("CREATE SCHEMA \"{schema}\"");
+        sqlx::query(AssertSqlSafe(create_sql))
+            .execute(&admin_pool)
+            .await
+            .expect("create isolated test schema");
+
+        let connect_opts = PgConnectOptions::from_str(&dsn).expect("parse KRAKOZHIA_TEST_DSN");
+        let schema_for_hook = schema.clone();
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .after_connect(move |conn, _meta| {
+                let target = schema_for_hook.clone();
+                Box::pin(async move {
+                    let set_sql = format!("SET search_path TO \"{target}\"");
+                    sqlx::query(AssertSqlSafe(set_sql)).execute(conn).await?;
+                    Ok(())
+                })
+            })
+            .connect_with(connect_opts)
+            .await
+            .expect("connect schema-scoped pool");
+
+        let store = Store::from_pool(pool);
+        store.migrate().await.expect("run migrations");
+        Self {
+            schema,
+            admin_pool,
+            store,
+        }
+    }
+
+    async fn cleanup(self) {
+        self.store.pool().close().await;
+        let drop_sql = format!("DROP SCHEMA IF EXISTS \"{}\" CASCADE", self.schema);
+        let _ = sqlx::query(AssertSqlSafe(drop_sql))
+            .execute(&self.admin_pool)
+            .await;
+        self.admin_pool.close().await;
+    }
+}
+
+async fn with_test_server<F, Fut>(launcher: Arc<FakeLauncher>, test_fn: F)
+where
+    F: FnOnce(TestServer) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let db = TestDb::migrated().await;
+    let store = db.store.clone();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{addr}");
+
+    let hub = Arc::new(EventHub::new(WorkspaceHealthMeta {
+        version: "0.1.0-test".to_string(),
+        public_url: base_url.clone(),
+        temporal_ui_url: "https://temporal.example.test".to_string(),
+        temporal_enabled: true,
+    }));
+    let metrics = Arc::new(MetricsRegistry::new());
+    let state = AppState {
+        store,
+        hub,
+        metrics,
+        launcher: Some(launcher.clone()),
+        version: "0.1.0-test".to_string(),
+        public_url: base_url.clone(),
+        temporal_ui_url: "https://temporal.example.test".to_string(),
+        temporal_namespace: "default".to_string(),
+    };
+    let router = build_router(state);
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("build reqwest client");
+    let srv = TestServer {
+        base_url,
+        addr,
+        client,
+        launcher,
+        server_task,
+    };
+
+    let outcome = AssertUnwindSafe(test_fn(srv)).catch_unwind().await;
+    db.cleanup().await;
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+fn sample_create_review_request(title: &str) -> CreateReviewRequest {
+    CreateReviewRequest {
+        project: "krakozhia".to_string(),
+        repo_full_name: "rustatian/krakozhia".to_string(),
+        title: title.to_string(),
+        branch: "feat/http".to_string(),
+        base_ref: "main".to_string(),
+        base_sha: "base111".to_string(),
+        head_sha: "head222".to_string(),
+        files: vec![ReviewFileInput {
+            path: "src/lib.rs".to_string(),
+            change_type: FileChangeType::Modified,
+            language: "rust".to_string(),
+            added_lines: 2,
+            deleted_lines: 1,
+            before_content: "pub fn greet() -> i32 {\n    1\n}\n".to_string(),
+            after_content: "pub fn greet() -> i32 {\n    2\n}\n// extra\n".to_string(),
+            unified_diff:
+                "@@ -1,3 +1,4 @@\n pub fn greet() -> i32 {\n-    1\n+    2\n }\n+// extra\n"
+                    .to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[derive(Debug)]
+struct SseFrame {
+    event: String,
+    data: String,
+}
+
+async fn read_sse_frame(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+) -> Option<SseFrame> {
+    let mut event = String::new();
+    let mut data_lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("timed out reading SSE line")
+            .expect("read SSE line");
+        if n == 0 {
+            return None;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            if !event.is_empty() || !data_lines.is_empty() {
+                return Some(SseFrame {
+                    event,
+                    data: data_lines.join("\n"),
+                });
+            }
+            continue;
+        }
+        if trimmed.starts_with(':') {
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix("event:") {
+            event = val.trim().to_string();
+        } else if let Some(val) = trimmed.strip_prefix("data:") {
+            data_lines.push(val.trim_start().to_string());
+        }
+    }
+}
+
+async fn open_raw_sse(
+    addr: std::net::SocketAddr,
+    path_and_query: &str,
+    accept_encoding: Option<&str>,
+) -> (
+    String,
+    BufReader<tokio::net::tcp::OwnedReadHalf>,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
+    let stream = TcpStream::connect(addr).await.expect("connect raw TCP");
+    let (read_half, mut write_half) = stream.into_split();
+    let mut req = format!(
+        "GET {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\nConnection: keep-alive\r\n"
+    );
+    if let Some(enc) = accept_encoding {
+        req.push_str(&format!("Accept-Encoding: {enc}\r\n"));
+    }
+    req.push_str("\r\n");
+    write_half
+        .write_all(req.as_bytes())
+        .await
+        .expect("write raw SSE request");
+
+    let mut reader = BufReader::new(read_half);
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("timed out reading SSE headers")
+            .expect("read header line");
+        assert!(n > 0, "unexpected EOF reading SSE headers");
+        headers.push_str(&line);
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+    }
+    (headers, reader, write_half)
+}
+
+async fn mcp_post(client: &Client, base_url: &str, payload: Value) -> Value {
+    let resp = client
+        .post(format!("{base_url}/mcp"))
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .header("MCP-Protocol-Version", "2025-03-26")
+        .json(&payload)
+        .send()
+        .await
+        .expect("POST /mcp");
+    let status = resp.status();
+    let body = resp.text().await.expect("read /mcp response body");
+    assert!(
+        status.is_success(),
+        "POST /mcp failed with {status}: {body}"
+    );
+    serde_json::from_str(&body).unwrap_or_else(|err| panic!("invalid MCP JSON {err}: {body}"))
+}
+
+#[tokio::test]
+async fn healthz_and_metrics_and_review_hint_exact_text_and_nosniff() {
+    with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
+        let health = srv
+            .client
+            .get(format!("{}/healthz", srv.base_url))
+            .send()
+            .await
+            .expect("GET /healthz");
+        assert_eq!(health.status(), 200);
+        let health_json: Value = health.json().await.expect("healthz json");
+        assert_eq!(health_json, json!({"status": "ok", "database": "ok"}));
+
+        let valid = srv
+            .client
+            .get(format!("{}/reviews/rev_0123456789abcdef", srv.base_url))
+            .send()
+            .await
+            .expect("GET /reviews valid");
+        assert_eq!(valid.status(), 200);
+        assert_eq!(
+            valid
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            valid
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            valid.text().await.expect("valid body"),
+            "Open this review in Rex: ktui rev_0123456789abcdef\n"
+        );
+
+        let invalid = srv
+            .client
+            .get(format!("{}/reviews/-bad-id", srv.base_url))
+            .send()
+            .await
+            .expect("GET /reviews invalid");
+        assert_eq!(invalid.status(), 400);
+        assert_eq!(
+            invalid
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            invalid.text().await.expect("invalid body"),
+            "invalid review id\n"
+        );
+
+        let metrics = srv
+            .client
+            .get(format!("{}/metrics", srv.base_url))
+            .send()
+            .await
+            .expect("GET /metrics");
+        assert_eq!(metrics.status(), 200);
+        assert_eq!(
+            metrics
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; version=0.0.4; charset=utf-8")
+        );
+        let text = metrics.text().await.expect("metrics text");
+        assert!(
+            text.contains("krakozhia_http_requests_total{route=\"/healthz\",status=\"200\"} 1"),
+            "missing /healthz metric in:\n{text}"
+        );
+        assert!(
+            text.contains("krakozhia_records_total{kind=\"reviews\"} 0"),
+            "missing reviews gauge in:\n{text}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn skills_delete_missing_returns_404_with_not_found_message() {
+    with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
+        let resp = srv
+            .client
+            .delete(format!("{}/api/v1/skills/nonexistent-skill", srv.base_url))
+            .send()
+            .await
+            .expect("DELETE missing skill");
+        assert_eq!(resp.status(), 404);
+        let body: Value = resp.json().await.expect("404 JSON body");
+        assert_eq!(body["error"]["code"], json!("not_found"));
+        let msg = body["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.to_ascii_lowercase().contains("not found"),
+            "expected 'not found' in error message, got {msg:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn large_gzipped_review_push_over_2mib_succeeds() {
+    with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
+        let line = "pub fn filler_line() -> usize { 42 }\n";
+        let per_file = line.repeat(6_000); // ~222 KiB per file (under 256 KiB cap)
+        let mut files = Vec::new();
+        for idx in 0..12 {
+            files.push(ReviewFileInput {
+                path: format!("src/generated_{idx}.rs"),
+                change_type: FileChangeType::Added,
+                language: "rust".to_string(),
+                added_lines: 6_000,
+                after_content: per_file.clone(),
+                ..Default::default()
+            });
+        }
+        let req = CreateReviewRequest {
+            project: "krakozhia".to_string(),
+            title: "Large gzipped review".to_string(),
+            files,
+            ..Default::default()
+        };
+        let raw_json = serde_json::to_vec(&req).expect("serialize large review");
+        assert!(
+            raw_json.len() > 2 * 1024 * 1024,
+            "expected payload > 2 MiB, got {} bytes",
+            raw_json.len()
+        );
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&raw_json).expect("gzip write");
+        let compressed = encoder.finish().expect("gzip finish");
+
+        let resp = srv
+            .client
+            .post(format!("{}/api/v1/reviews", srv.base_url))
+            .header("Content-Type", "application/json")
+            .header("Content-Encoding", "gzip")
+            .body(compressed)
+            .send()
+            .await
+            .expect("POST large gzipped review");
+        let status = resp.status();
+        let body = resp.text().await.expect("response body");
+        assert_eq!(status, 201, "expected 201 Created, got {status}: {body}");
+        let created: CreateReviewResponse = serde_json::from_str(&body).expect("parse create resp");
+        assert!(created.review_id.starts_with("rev_"));
+        assert_eq!(created.revision, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sse_review_events_not_gzipped_and_agent_drop_emits_offline_presence() {
+    with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
+        let created: CreateReviewResponse = srv
+            .client
+            .post(format!("{}/api/v1/reviews", srv.base_url))
+            .json(&sample_create_review_request("Presence test"))
+            .send()
+            .await
+            .expect("create review")
+            .json()
+            .await
+            .expect("parse create review");
+
+        let (viewer_headers, mut viewer_reader, _viewer_write) = open_raw_sse(
+            srv.addr,
+            &format!("/api/v1/reviews/{}/events?role=viewer", created.review_id),
+            Some("gzip"),
+        )
+        .await;
+        let lower_headers = viewer_headers.to_ascii_lowercase();
+        assert!(
+            lower_headers.starts_with("http/1.1 200 ok"),
+            "unexpected status headers:\n{viewer_headers}"
+        );
+        assert!(
+            lower_headers.contains("content-type: text/event-stream"),
+            "missing text/event-stream content-type:\n{viewer_headers}"
+        );
+        assert!(
+            !lower_headers.contains("content-encoding: gzip"),
+            "SSE response must not be gzipped:\n{viewer_headers}"
+        );
+
+        let initial_frame = read_sse_frame(&mut viewer_reader)
+            .await
+            .expect("viewer initial frame");
+        let initial: ReviewInitialState =
+            serde_json::from_str(&initial_frame.data).expect("parse ReviewInitialState");
+        assert_eq!(initial.agent_status, AgentStatus::Offline);
+
+        let (agent_headers, agent_reader, agent_write) = open_raw_sse(
+            srv.addr,
+            &format!("/api/v1/reviews/{}/events?role=agent", created.review_id),
+            None,
+        )
+        .await;
+        assert!(
+            agent_headers
+                .to_ascii_lowercase()
+                .starts_with("http/1.1 200 ok"),
+            "agent SSE failed:\n{agent_headers}"
+        );
+
+        let listening_frame = read_sse_frame(&mut viewer_reader)
+            .await
+            .expect("viewer listening presence frame");
+        let listening_ev: ReviewEvent =
+            serde_json::from_str(&listening_frame.data).expect("parse listening ReviewEvent");
+        assert_eq!(listening_ev.event, "presence");
+        assert_eq!(listening_ev.agent_status, Some(AgentStatus::Listening));
+        assert_eq!(listening_ev.watchers, 1);
+
+        // Drop the agent TCP stream abruptly without closing gracefully via protocol message.
+        drop(agent_reader);
+        drop(agent_write);
+
+        let offline_frame = read_sse_frame(&mut viewer_reader)
+            .await
+            .expect("viewer offline presence frame");
+        let offline_ev: ReviewEvent =
+            serde_json::from_str(&offline_frame.data).expect("parse offline ReviewEvent");
+        assert_eq!(offline_ev.event, "presence");
+        assert_eq!(offline_ev.agent_status, Some(AgentStatus::Offline));
+        assert_eq!(offline_ev.watchers, 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn retry_node_returns_409_conflict_when_retry_workflow_already_running() {
+    let launcher = Arc::new(FakeLauncher::with_retry_already_running());
+    with_test_server(launcher, |srv| async move {
+        let created: CreateReviewResponse = srv
+            .client
+            .post(format!("{}/api/v1/reviews", srv.base_url))
+            .json(&sample_create_review_request("Retry conflict"))
+            .send()
+            .await
+            .expect("create review")
+            .json()
+            .await
+            .expect("parse create review");
+
+        // Promote revision 1 to ready without starting auto-audit.
+        let _ = mcp_post(
+            &srv.client,
+            &srv.base_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_review_notes",
+                    "arguments": {
+                        "review_id": created.review_id,
+                        "summary_md": "Ready for manual audit",
+                        "skip_audit": true
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let audit_resp = srv
+            .client
+            .post(format!(
+                "{}/api/v1/reviews/{}/audits",
+                srv.base_url, created.review_id
+            ))
+            .json(&StartAuditRequest {
+                reviewers: vec!["codex".to_string()],
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("start audit");
+        assert_eq!(audit_resp.status(), 201);
+        let audit: ReviewAuditDetailResponse = audit_resp.json().await.expect("parse audit detail");
+        assert_eq!(
+            audit.audit.workflow_id,
+            format!("review-audit-{}", audit.audit.id)
+        );
+
+        let fail_resp = srv
+            .client
+            .post(format!(
+                "{}/api/v1/audits/{}/runs/codex:full/fail",
+                srv.base_url, audit.audit.id
+            ))
+            .json(&FailAuditRunRequest {
+                error_message: "transient failure".to_string(),
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("fail codex run");
+        assert_eq!(fail_resp.status(), 200);
+
+        let retry_resp = srv
+            .client
+            .post(format!(
+                "{}/api/v1/audits/{}/runs/codex:full/retry",
+                srv.base_url, audit.audit.id
+            ))
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("retry codex run");
+        assert_eq!(retry_resp.status(), 409);
+        let err_json: Value = retry_resp.json().await.expect("409 error body");
+        assert_eq!(err_json["error"]["code"], json!("conflict"));
+
+        let after: ReviewAuditDetailResponse = srv
+            .client
+            .get(format!("{}/api/v1/audits/{}", srv.base_url, audit.audit.id))
+            .send()
+            .await
+            .expect("get audit after failed retry")
+            .json()
+            .await
+            .expect("parse audit detail");
+        let codex_run = after
+            .runs
+            .iter()
+            .find(|r| r.node_key == "codex:full")
+            .expect("codex:full run present");
+        assert_eq!(
+            codex_run.status.clone(),
+            krakozhia_api::types::ReviewAuditRunStatus::Failed
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn mcp_lists_exact_5_review_tools_and_executes_save_notes_get_review_triage_mark_fixed() {
+    let launcher = Arc::new(FakeLauncher::default());
+    with_test_server(launcher, |srv| async move {
+        let init_resp = mcp_post(
+            &srv.client,
+            &srv.base_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "1.0.0" }
+                }
+            }),
+        )
+        .await;
+        assert!(init_resp["result"]["capabilities"]["tools"].is_object());
+
+        let list_resp = mcp_post(
+            &srv.client,
+            &srv.base_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+        let tool_names: BTreeSet<String> = list_resp["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| t["name"].as_str().expect("tool name").to_string())
+            .collect();
+        let expected: BTreeSet<String> = [
+            "get_review",
+            "get_review_findings",
+            "mark_findings_fixed",
+            "save_review_notes",
+            "triage_review_findings",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(tool_names, expected);
+
+        let created: CreateReviewResponse = srv
+            .client
+            .post(format!("{}/api/v1/reviews", srv.base_url))
+            .json(&sample_create_review_request("MCP flow"))
+            .send()
+            .await
+            .expect("create review")
+            .json()
+            .await
+            .expect("parse create review");
+
+        let save_resp = mcp_post(
+            &srv.client,
+            &srv.base_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_review_notes",
+                    "arguments": {
+                        "review_id": created.review_id,
+                        "summary_md": "Full overview"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(save_resp["result"]["isError"], json!(false));
+
+        // Wait briefly for detached auto-audit launch from save_review_notes.
+        let mut started = Vec::new();
+        for _ in 0..40 {
+            started = srv.launcher.started_audits();
+            if !started.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(started.len(), 1, "expected auto-audit launch on rev 1");
+        let audit_id = started[0].audit_id.clone();
+
+        let get_resp = mcp_post(
+            &srv.client,
+            &srv.base_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_review",
+                    "arguments": { "review_id": created.review_id }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(get_resp["result"]["isError"], json!(false));
+        assert_eq!(
+            get_resp["result"]["structuredContent"]["review"]["id"],
+            json!(created.review_id)
+        );
+        assert!(
+            get_resp["result"]["structuredContent"]["files"][0]["hunks"]
+                .as_array()
+                .is_some_and(|h| !h.is_empty())
+        );
+
+        let complete_resp = srv
+            .client
+            .post(format!(
+                "{}/api/v1/audits/{audit_id}/runs/codex:full/complete",
+                srv.base_url
+            ))
+            .json(&CompleteAuditRunRequest {
+                summary_md: "Found one issue".to_string(),
+                findings: vec![RawFindingInput {
+                    severity: ReviewFindingSeverity::High,
+                    likelihood: ReviewFindingLikelihood::High,
+                    category: ReviewFindingCategory::Bug,
+                    file_path: "src/lib.rs".to_string(),
+                    side: ReviewFindingSide::After,
+                    start_line: 2,
+                    end_line: 2,
+                    title: "Wrong return value".to_string(),
+                    body_md: "Should return 1".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("complete codex:full");
+        assert_eq!(complete_resp.status(), 200);
+
+        // Finalize audit so status moves to awaiting_triage (skip planner/agy via explicit fail).
+        let _ = srv
+            .client
+            .post(format!(
+                "{}/api/v1/audits/{audit_id}/finalize",
+                srv.base_url
+            ))
+            .json(&FinalizeAuditRequest {
+                failed_reviewers: vec![],
+            })
+            .send()
+            .await
+            .expect("finalize audit");
+
+        let findings_resp = mcp_post(
+            &srv.client,
+            &srv.base_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_review_findings",
+                    "arguments": {
+                        "review_id": created.review_id,
+                        "audit_id": audit_id
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(findings_resp["result"]["isError"], json!(false));
+        let finding_id = findings_resp["result"]["structuredContent"]["findings"][0]["id"]
+            .as_i64()
+            .expect("finding id");
+
+        let triage_resp = mcp_post(
+            &srv.client,
+            &srv.base_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "triage_review_findings",
+                    "arguments": {
+                        "review_id": created.review_id,
+                        "audit_id": audit_id,
+                        "summary_md": "Confirmed finding",
+                        "decisions": [{
+                            "finding_id": finding_id,
+                            "triage_status": ReviewFindingTriageStatus::Confirmed,
+                            "main_agent_note": "Verified at src/lib.rs:2"
+                        }]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(triage_resp["result"]["isError"], json!(false));
+        assert_eq!(
+            triage_resp["result"]["structuredContent"]["audit"]["status"],
+            json!("awaiting_human")
+        );
+
+        let fix_plan_resp: ReviewAuditDetailResponse = srv
+            .client
+            .post(format!(
+                "{}/api/v1/reviews/{}/fix-plan",
+                srv.base_url, created.review_id
+            ))
+            .json(&SubmitFixPlanRequest {
+                audit_id: audit_id.clone(),
+                approved_finding_ids: vec![finding_id],
+                use_queued: false,
+            })
+            .send()
+            .await
+            .expect("submit fix plan")
+            .json()
+            .await
+            .expect("parse fix plan");
+        assert_eq!(fix_plan_resp.audit.status, ReviewAuditStatus::FixesApproved);
+        assert_eq!(
+            fix_plan_resp.findings[0].human_decision,
+            ReviewFindingHumanDecision::Approved
+        );
+
+        let rev2: CreateReviewResponse = srv
+            .client
+            .post(format!(
+                "{}/api/v1/reviews/{}/revisions",
+                srv.base_url, created.review_id
+            ))
+            .json(&AddRevisionRequest {
+                head_sha: "head333".to_string(),
+                files: vec![ReviewFileInput {
+                    path: "src/lib.rs".to_string(),
+                    change_type: FileChangeType::Modified,
+                    language: "rust".to_string(),
+                    added_lines: 1,
+                    deleted_lines: 1,
+                    before_content: "pub fn greet() -> i32 {\n    1\n}\n".to_string(),
+                    after_content: "pub fn greet() -> i32 {\n    1\n}\n".to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("add rev 2")
+            .json()
+            .await
+            .expect("parse rev 2");
+        assert_eq!(rev2.revision, 2);
+
+        let fixed_resp = mcp_post(
+            &srv.client,
+            &srv.base_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "mark_findings_fixed",
+                    "arguments": {
+                        "review_id": created.review_id,
+                        "finding_ids": [finding_id],
+                        "fixed_in_revision": 2
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(fixed_resp["result"]["isError"], json!(false));
+        assert_eq!(
+            fixed_resp["result"]["structuredContent"]["audit"]["status"],
+            json!("completed")
+        );
+        assert!(
+            srv.launcher.cancelled_audits().contains(&audit_id),
+            "expected completed audit workflow cancellation"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn workspace_events_sends_initial_snapshot_and_live_delta() {
+    with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
+        let (headers, mut reader, _write) = open_raw_sse(
+            srv.addr,
+            "/api/v1/workspace/events?reviews_limit=10&activity_limit=10",
+            Some("gzip"),
+        )
+        .await;
+        let lower = headers.to_ascii_lowercase();
+        assert!(lower.starts_with("http/1.1 200 ok"), "headers:\n{headers}");
+        assert!(
+            !lower.contains("content-encoding: gzip"),
+            "workspace SSE must not be gzipped:\n{headers}"
+        );
+
+        let snap_frame = read_sse_frame(&mut reader)
+            .await
+            .expect("workspace snapshot frame");
+        assert_eq!(snap_frame.event, "snapshot");
+        let snapshot: WorkspaceSnapshot =
+            serde_json::from_str(&snap_frame.data).expect("parse WorkspaceSnapshot");
+        assert_eq!(snapshot.health.database_status, "ok");
+        assert!(snapshot.reviews.is_empty());
+
+        let created: CreateReviewResponse = srv
+            .client
+            .post(format!("{}/api/v1/reviews", srv.base_url))
+            .json(&sample_create_review_request("Workspace delta test"))
+            .send()
+            .await
+            .expect("create review")
+            .json()
+            .await
+            .expect("parse create review");
+
+        let mut saw_upsert = false;
+        for _ in 0..8 {
+            let Some(frame) = read_sse_frame(&mut reader).await else {
+                break;
+            };
+            if frame.event == "delta" {
+                let delta: WorkspaceDelta =
+                    serde_json::from_str(&frame.data).expect("parse WorkspaceDelta");
+                if let WorkspaceDeltaChange::ReviewUpserted(summary) = delta.change
+                    && summary.review.id == created.review_id
+                {
+                    saw_upsert = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_upsert,
+            "expected review_upserted delta for {}",
+            created.review_id
+        );
+    })
+    .await;
+}
