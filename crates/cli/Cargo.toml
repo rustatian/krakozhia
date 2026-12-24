@@ -1,0 +1,33 @@
+[package]
+name = "krakozhia"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "krakozhia"
+path = "src/main.rs"
+
+[lib]
+name = "krakozhia"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+eventsource-stream = "0.2.3"
+futures-util.workspace = true
+hex.workspace = true
+krakozhia-api = { path = "../api" }
+reqwest = { workspace = true, features = ["gzip", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
