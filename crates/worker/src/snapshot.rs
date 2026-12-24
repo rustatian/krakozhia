@@ -127,7 +127,7 @@ fn absolutize(path: &Path) -> io::Result<PathBuf> {
     Ok(normalized)
 }
 
-/// Creates `dir` and missing parents with mode `0700` on Unix.
+/// Creates `dir` and missing parents with mode `0700` on Unix without modifying pre-existing dirs.
 pub(crate) fn create_dir_all_private(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -135,8 +135,7 @@ pub(crate) fn create_dir_all_private(dir: &Path) -> io::Result<()> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir)?;
-        set_mode(dir, 0o700)
+            .create(dir)
     }
     #[cfg(not(unix))]
     {
@@ -521,5 +520,28 @@ mod tests {
         assert!(!impact_path.exists());
         assert!(!snapshot_dir.join("DESIGN_DOC.md").exists());
         assert!(!snapshot_dir.join("BUNDLES.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_dir_all_private_creates_0700_dirs_without_chmodding_existing_dir() {
+        let tmp = TempDir::new().expect("tempdir");
+
+        let existing = tmp.path().join("existing");
+        fs::create_dir(&existing).expect("create existing dir");
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755))
+            .expect("set existing dir mode");
+        create_dir_all_private(&existing).expect("accept pre-existing dir");
+        let existing_mode = fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(existing_mode, 0o755);
+
+        let nested = tmp.path().join("a/b");
+        create_dir_all_private(&nested).expect("create nested private dir");
+        let nested_mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+        assert_eq!(nested_mode, 0o700);
+
+        let file_path = tmp.path().join("not-a-dir");
+        fs::write(&file_path, b"data").expect("write regular file");
+        assert!(create_dir_all_private(&file_path).is_err());
     }
 }
