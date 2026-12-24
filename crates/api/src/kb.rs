@@ -21,6 +21,10 @@ pub const KB_MAX_TAGS: usize = 32;
 pub const KB_MAX_TAG_BYTES: usize = 64;
 /// Maximum byte length allowed for one project slug.
 pub const KB_MAX_SLUG_BYTES: usize = 64;
+/// Maximum byte length allowed for one knowledge base document body.
+pub const KB_MAX_DOC_BYTES: usize = 1024 * 1024;
+/// Maximum number of chunks allowed for one knowledge base document.
+pub const KB_MAX_CHUNKS: usize = 512;
 /// Default limit for list endpoints and list tools.
 pub const KB_DEFAULT_LIST_LIMIT: i64 = 50;
 /// Maximum limit for list endpoints and list tools.
@@ -530,6 +534,9 @@ pub fn normalize_kb_tags(tags: &[String]) -> Result<Vec<String>, ApiError> {
                 "tags must not contain control characters",
             ));
         }
+        if normalized.contains(',') {
+            return Err(ApiError::invalid_argument("tag cannot contain ','"));
+        }
         if normalized.len() > KB_MAX_TAG_BYTES {
             return Err(ApiError::invalid_argument(format!(
                 "tag must not exceed {KB_MAX_TAG_BYTES} bytes"
@@ -715,6 +722,7 @@ mod tests {
             ("control_newline", vec!["a\nb".to_string()], Err(())),
             ("control_nul", vec!["a\0b".to_string()], Err(())),
             ("control_del", vec!["a\x7fb".to_string()], Err(())),
+            ("contains_comma", vec!["a,b".to_string()], Err(())),
             ("too_long_tag", vec![too_long_tag], Err(())),
             ("multibyte_too_long_tag", vec!["é".repeat(33)], Err(())),
             ("too_many_unique_tags", over_max_tags, Err(())),

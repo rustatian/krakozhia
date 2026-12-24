@@ -501,28 +501,14 @@ impl CliClient {
         req: &ListKbDocsRequest,
     ) -> Result<Vec<KbDocumentSummary>, CliClientError> {
         let mut query: Vec<(&str, String)> = Vec::new();
-        if let Some(project) = req
-            .project_slug
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            query.push(("project_slug", project.to_string()));
-        }
+        push_non_empty(&mut query, "project_slug", req.project_slug.as_deref());
         if req.include_parents {
             query.push(("include_parents", "true".to_string()));
         }
         if req.include_children {
             query.push(("include_children", "true".to_string()));
         }
-        if let Some(source_ref) = req
-            .source_ref
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            query.push(("source_ref", source_ref.to_string()));
-        }
+        push_non_empty(&mut query, "source_ref", req.source_ref.as_deref());
         if let Some(kind) = req.kind {
             query.push(("kind", kind.as_str().to_string()));
         }
@@ -556,14 +542,7 @@ impl CliClient {
         req: &KbSearchRequest,
     ) -> Result<KbSearchResponse, CliClientError> {
         let mut query: Vec<(&str, String)> = vec![("q", req.query.trim().to_string())];
-        if let Some(project) = req
-            .project_slug
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            query.push(("project_slug", project.to_string()));
-        }
+        push_non_empty(&mut query, "project_slug", req.project_slug.as_deref());
         if req.include_parents {
             query.push(("include_parents", "true".to_string()));
         }
@@ -630,55 +609,25 @@ fn join_non_empty_tags(tags: &[String]) -> String {
         .join(",")
 }
 
+fn push_non_empty<'a>(query: &mut Vec<(&'a str, String)>, key: &'a str, value: Option<&str>) {
+    if let Some(trimmed) = value.map(str::trim).filter(|v| !v.is_empty()) {
+        query.push((key, trimmed.to_string()));
+    }
+}
+
 fn kb_benchmark_query_params(req: &QueryKbBenchmarksRequest) -> Vec<(&'static str, String)> {
     let mut query: Vec<(&'static str, String)> = Vec::new();
-    let project = req.project_slug.trim();
-    if !project.is_empty() {
-        query.push(("project_slug", project.to_string()));
-    }
-    if let Some(suite) = req
-        .suite
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        query.push(("suite", suite.to_string()));
-    }
-    if let Some(name) = req.name.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
-        query.push(("name", name.to_string()));
-    }
-    if let Some(commit) = req
-        .commit_sha
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        query.push(("commit_sha", commit.to_string()));
-    }
-    if let Some(env_label) = req
-        .env_label
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        query.push(("env_label", env_label.to_string()));
-    }
-    if let Some(baseline_id) = req
-        .baseline_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        query.push(("baseline_id", baseline_id.to_string()));
-    }
-    if let Some(baseline_commit) = req
-        .baseline_commit_sha
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        query.push(("baseline_commit_sha", baseline_commit.to_string()));
-    }
+    push_non_empty(&mut query, "project_slug", Some(req.project_slug.as_str()));
+    push_non_empty(&mut query, "suite", req.suite.as_deref());
+    push_non_empty(&mut query, "name", req.name.as_deref());
+    push_non_empty(&mut query, "commit_sha", req.commit_sha.as_deref());
+    push_non_empty(&mut query, "env_label", req.env_label.as_deref());
+    push_non_empty(&mut query, "baseline_id", req.baseline_id.as_deref());
+    push_non_empty(
+        &mut query,
+        "baseline_commit_sha",
+        req.baseline_commit_sha.as_deref(),
+    );
     if let Some(limit) = req.limit {
         query.push(("limit", limit.to_string()));
     }

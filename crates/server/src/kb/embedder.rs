@@ -131,6 +131,18 @@ impl GeminiEmbedder {
     pub fn new(base_url: &str, api_key: Option<String>) -> Result<Self, EmbedderError> {
         let normalized_url = normalize_server_url(base_url)
             .map_err(|err| EmbedderError::InvalidBaseUrl(err.message))?;
+        let parsed = reqwest::Url::parse(&normalized_url)
+            .map_err(|err| EmbedderError::InvalidBaseUrl(err.to_string()))?;
+        if parsed.scheme() == "http" {
+            let is_loopback = parsed
+                .host_str()
+                .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]"));
+            if !is_loopback {
+                return Err(EmbedderError::InvalidBaseUrl(
+                    "http base URL is allowed only for loopback hosts".to_string(),
+                ));
+            }
+        }
         let cleaned_key = api_key.and_then(|raw| {
             let trimmed = raw.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -297,14 +309,14 @@ impl GeminiEmbedder {
 pub fn format_document_prompt(doc_title: &str, heading: &str, content: &str) -> String {
     let heading = heading.trim();
     let doc_title = doc_title.trim();
-    let title = if !heading.is_empty() {
-        heading
-    } else if !doc_title.is_empty() {
-        doc_title
-    } else {
-        "none"
-    };
-    format!("title: {title} | text: {content}")
+    match (doc_title.is_empty(), heading.is_empty()) {
+        (false, false) if !heading.eq_ignore_ascii_case(doc_title) => {
+            format!("title: {doc_title} - {heading} | text: {content}")
+        }
+        (false, _) => format!("title: {doc_title} | text: {content}"),
+        (true, false) => format!("title: {heading} | text: {content}"),
+        (true, true) => format!("title: none | text: {content}"),
+    }
 }
 
 /// Formats a search query for Gemini Embedding 2 retrieval search.
@@ -456,11 +468,19 @@ mod tests {
     fn prompt_formatters_follow_gemini_embedding_2_convention() {
         assert_eq!(
             format_document_prompt("Doc Title", " Section ", "chunk body"),
-            "title: Section | text: chunk body"
+            "title: Doc Title - Section | text: chunk body"
+        );
+        assert_eq!(
+            format_document_prompt("Doc Title", "doc title", "chunk body"),
+            "title: Doc Title | text: chunk body"
         );
         assert_eq!(
             format_document_prompt(" Doc Title ", "   ", "chunk body"),
             "title: Doc Title | text: chunk body"
+        );
+        assert_eq!(
+            format_document_prompt("   ", "Section", "chunk body"),
+            "title: Section | text: chunk body"
         );
         assert_eq!(
             format_document_prompt("   ", "", "chunk body"),
@@ -476,6 +496,7 @@ mod tests {
     fn new_rejects_invalid_base_urls() {
         let invalid = [
             "ftp://example.com",
+            "http://example.com",
             "https://user:pass@example.com",
             "https://example.com/v1beta",
             "https://example.com?key=abc",
@@ -488,6 +509,19 @@ mod tests {
                     Err(EmbedderError::InvalidBaseUrl(_))
                 ),
                 "expected InvalidBaseUrl for {url}"
+            );
+        }
+
+        let valid = [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "https://generativelanguage.googleapis.com",
+        ];
+        for url in valid {
+            assert!(
+                GeminiEmbedder::new(url, None).is_ok(),
+                "expected Ok for {url}"
             );
         }
     }

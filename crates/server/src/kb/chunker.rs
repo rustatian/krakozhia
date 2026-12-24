@@ -346,8 +346,13 @@ fn split_long_line(line: &str, max_chars: usize, prefer_word_break: bool) -> Vec
     let mut parts = Vec::new();
     let mut remaining = line;
 
-    while remaining.chars().count() > limit {
-        let hard_end = byte_index_at_char(remaining, limit);
+    loop {
+        let Some((hard_end, _)) = remaining.char_indices().nth(limit) else {
+            if !remaining.is_empty() || parts.is_empty() {
+                parts.push(remaining.to_string());
+            }
+            break;
+        };
         let window = &remaining[..hard_end];
         let split_at = if prefer_word_break {
             window
@@ -364,17 +369,7 @@ fn split_long_line(line: &str, max_chars: usize, prefer_word_break: bool) -> Vec
         }
     }
 
-    if !remaining.is_empty() || parts.is_empty() {
-        parts.push(remaining.to_string());
-    }
-
     parts
-}
-
-fn byte_index_at_char(text: &str, char_offset: usize) -> usize {
-    text.char_indices()
-        .nth(char_offset)
-        .map_or(text.len(), |(idx, _)| idx)
 }
 
 fn pack_section_atoms(heading: &str, atoms: Vec<Atom>, out: &mut Vec<MarkdownChunk>) {
@@ -672,5 +667,14 @@ After fences.
             assert_eq!(chunk.heading, "Юникод");
             assert!(!chunk.content.is_empty());
         }
+    }
+
+    #[test]
+    fn split_long_line_handles_very_long_single_line() {
+        let line = "x".repeat(10_000);
+        let parts = split_long_line(&line, 1200, true);
+        assert_eq!(parts.len(), 9);
+        assert_eq!(parts.iter().map(|p| p.len()).sum::<usize>(), 10_000);
+        assert!(parts.iter().all(|p| p.len() <= 1200));
     }
 }

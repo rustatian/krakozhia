@@ -102,7 +102,7 @@
   <text x="436" y="335" class="mono code">https://kb.lab.rustatian.me -&gt; :8080</text>
 
   <!-- Column 3A (Cluster): PostgreSQL 19 -->
-  <rect x="766" y="112" width="310" height="118" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>
+  <rect x="766" y="112" width="310" height="124" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>
   <path d="M 766 122 Q 766 112 776 112 L 1066 112 Q 1076 112 1076 122 L 1076 140 L 766 140 Z" fill="#efe9f9"/>
   <text x="780" y="130" class="sans card-title" fill="#5b3491">PostgreSQL 19 (CNPG)</text>
   <text x="1062" y="130" text-anchor="end" class="mono" font-size="10" fill="#5b3491">13 tables</text>

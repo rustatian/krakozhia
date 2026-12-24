@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use krakozhia_api::error::ApiError;
+use krakozhia_api::error::{ApiError, ErrorCode};
 use krakozhia_api::secrets::{redact_error, scan_secrets};
 use krakozhia_api::types::{
     FileChangeType, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditPromptPhase,
@@ -128,6 +128,15 @@ pub fn format_review_url(public_url: &str, review_id: &str) -> String {
 pub(crate) struct ResolvedNode {
     pub(crate) node_key: String,
     pub(crate) reviewer: String,
+}
+
+pub(crate) fn api_err(err: ApiError) -> StoreError {
+    match err.code {
+        ErrorCode::InvalidArgument => StoreError::InvalidArgument(err.message),
+        ErrorCode::NotFound => StoreError::NotFound(err.message),
+        ErrorCode::Conflict => StoreError::Conflict(err.message),
+        _ => StoreError::Other(err.message),
+    }
 }
 
 pub(crate) fn generate_prefixed_id(prefix: &str) -> String {

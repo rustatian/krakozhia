@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS kb_chunks (
     heading TEXT NOT NULL DEFAULT '',
     content TEXT NOT NULL,
     tsv tsvector GENERATED ALWAYS AS (
-        setweight(to_tsvector('english', coalesce(heading, '')), 'A')
+        setweight(to_tsvector('english', heading), 'A')
         || setweight(to_tsvector('english', content), 'B')
     ) STORED,
     embedding vector(1536) NULL,

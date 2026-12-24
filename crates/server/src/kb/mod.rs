@@ -1,15 +1,14 @@
 //! Knowledge base Markdown chunking, Gemini Embedding 2 client, and store orchestration.
 
-use krakozhia_api::error::{ApiError, ErrorCode};
 use krakozhia_api::kb::{
-    KB_DEFAULT_SEARCH_LIMIT, KB_EMBEDDING_MODEL, KB_MAX_SEARCH_LIMIT, KbSearchRequest,
-    KbSearchResponse, SaveKbDocRequest, SaveKbDocResponse, clamp_limit, normalize_kb_tags,
-    validate_kb_project_slug,
+    KB_DEFAULT_SEARCH_LIMIT, KB_EMBEDDING_MODEL, KB_MAX_CHUNKS, KB_MAX_DOC_BYTES,
+    KB_MAX_SEARCH_LIMIT, KbSearchRequest, KbSearchResponse, SaveKbDocRequest, SaveKbDocResponse,
+    clamp_limit, normalize_kb_tags, validate_kb_project_slug,
 };
 use sha2::{Digest, Sha256};
 
-use crate::store::kb::{KbChunkWrite, KbDocUpsertInput, KbSearchParams};
-use crate::store::{Store, StoreError, scan_labeled_secrets};
+use crate::store::kb::{KbChunkWrite, KbDocUpsertInput, KbSearchParams, scan_tags_secrets};
+use crate::store::{Store, StoreError, api_err, scan_labeled_secrets};
 
 pub mod chunker;
 pub mod embedder;
@@ -32,10 +31,17 @@ pub async fn save_document(
             "body_md is required".to_string(),
         ));
     }
+    if req.body_md.len() > KB_MAX_DOC_BYTES {
+        return Err(StoreError::InvalidArgument(format!(
+            "body_md exceeds {KB_MAX_DOC_BYTES} bytes"
+        )));
+    }
     let tags = normalize_kb_tags(&req.tags).map_err(api_err)?;
     let source_ref = req.source_ref.trim();
 
     scan_labeled_secrets("title", title)?;
+    scan_labeled_secrets("source_ref", source_ref)?;
+    scan_tags_secrets(&tags)?;
     scan_labeled_secrets("body_md", &req.body_md)?;
 
     store.ensure_kb_project_exists(&project_slug).await?;
@@ -48,10 +54,10 @@ pub async fn save_document(
         && existing.content_sha256 == content_sha256
         && existing.title == title
         && existing.embedding_model == KB_EMBEDDING_MODEL
+        && let Some(unchanged) = store
+            .touch_unchanged_kb_document(&existing, req.kind, &tags)
+            .await?
     {
-        let unchanged = store
-            .touch_unchanged_kb_document(existing.id, req.kind, title, &tags)
-            .await?;
         return Ok(SaveKbDocResponse {
             document: unchanged.document,
             chunk_count: unchanged.chunk_count,
@@ -61,6 +67,11 @@ pub async fn save_document(
     }
 
     let chunks = chunker::chunk_markdown(&req.body_md);
+    if chunks.len() > KB_MAX_CHUNKS {
+        return Err(StoreError::InvalidArgument(format!(
+            "document exceeds {KB_MAX_CHUNKS} chunks"
+        )));
+    }
     // Keep external embedding HTTP calls outside database transactions.
     let batch = embedder.embed_chunks(title, &chunks).await;
     let embedding_model = if !chunks.is_empty() && batch.embedded_count == chunks.len() {
@@ -82,12 +93,12 @@ pub async fn save_document(
     let chunk_count = chunk_writes.len();
 
     let document = store
-        .upsert_kb_document_with_chunks(&KbDocUpsertInput {
+        .upsert_kb_document_with_chunks(KbDocUpsertInput {
             project_slug,
             kind: req.kind,
             title: title.to_string(),
             source_ref: source_ref.to_string(),
-            body_md: req.body_md.clone(),
+            body_md: &req.body_md,
             tags,
             content_sha256,
             embedding_model,
@@ -154,13 +165,4 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
-}
-
-fn api_err(err: ApiError) -> StoreError {
-    match err.code {
-        ErrorCode::InvalidArgument => StoreError::InvalidArgument(err.message),
-        ErrorCode::NotFound => StoreError::NotFound(err.message),
-        ErrorCode::Conflict => StoreError::Conflict(err.message),
-        _ => StoreError::Other(err.message),
-    }
 }

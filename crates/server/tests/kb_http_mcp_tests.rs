@@ -1064,6 +1064,19 @@ async fn kb_mcp_lists_13_tools_and_round_trips_all_8_kb_tools_with_embeddings() 
         .await;
         assert_eq!(get_ambiguous["result"]["isError"], json!(true));
 
+        let get_ambiguous_project = mcp_tool_call(
+            &srv.client,
+            &srv.base_url,
+            71,
+            "kb_get_doc",
+            json!({
+                "id": saved.document.id,
+                "project_slug": "mcp-proj"
+            }),
+        )
+        .await;
+        assert_eq!(get_ambiguous_project["result"]["isError"], json!(true));
+
         let get_missing_args =
             mcp_tool_call(&srv.client, &srv.base_url, 8, "kb_get_doc", json!({})).await;
         assert_eq!(get_missing_args["result"]["isError"], json!(true));

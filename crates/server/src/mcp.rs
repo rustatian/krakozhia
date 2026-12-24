@@ -299,7 +299,7 @@ impl ReviewMcpServer {
         let source_ref = non_empty_opt(req.source_ref.as_deref());
 
         let doc = if let Some(raw_id) = id {
-            if source_ref.is_some() {
+            if source_ref.is_some() || project_slug.is_some() {
                 return Ok(tool_error(
                     "specify either id or project_slug with source_ref, not both",
                 ));

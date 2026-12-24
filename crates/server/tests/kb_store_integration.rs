@@ -5,14 +5,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use krakozhia_api::kb::{
-    KB_EMBEDDING_DIMENSIONS, KB_EMBEDDING_MODEL, KbDocumentKind, KbSearchRequest,
+    KB_EMBEDDING_DIMENSIONS, KB_EMBEDDING_MODEL, KB_MAX_DOC_BYTES, KbDocumentKind, KbSearchRequest,
     ListKbDocsRequest, PatchKbProjectRequest, QueryKbBenchmarksRequest, RecordKbBenchmarkRequest,
     SaveKbDocRequest, UpsertKbProjectRequest,
 };
 use krakozhia_api::types::{CreateReviewRequest, FileChangeType, ReviewFileInput};
 use krakozhia_server::kb::embedder::GeminiEmbedder;
 use krakozhia_server::kb::{save_document, search_documents};
-use krakozhia_server::store::kb::{KbChunkWrite, KbDocUpsertInput, KbSearchParams};
+use krakozhia_server::store::kb::{
+    KbChunkWrite, KbDocUpsertInput, KbExistingDocCheck, KbSearchParams,
+};
 use krakozhia_server::store::{Store, StoreError};
 use pgvector::Vector;
 use serde_json::json;
@@ -687,6 +689,74 @@ async fn document_crud_reembed_reuse_partial_failure_and_secret_scan() {
     assert!(matches!(err, StoreError::InvalidArgument(_)));
     assert!(!err.to_string().contains(&secret));
 
+    // Secrets in source_ref and tags are rejected without echoing them.
+    let source_ref_err = save_document(
+        &db.store,
+        &embedder,
+        &SaveKbDocRequest {
+            project_slug: "svc".to_string(),
+            kind: KbDocumentKind::Note,
+            title: "Clean".to_string(),
+            body_md: "clean body".to_string(),
+            source_ref: format!("docs/{secret}.md"),
+            tags: vec![],
+        },
+    )
+    .await
+    .expect_err("secret in source_ref rejected");
+    assert!(matches!(source_ref_err, StoreError::InvalidArgument(_)));
+    assert!(!source_ref_err.to_string().contains(&secret));
+
+    let tag_err = save_document(
+        &db.store,
+        &embedder,
+        &SaveKbDocRequest {
+            project_slug: "svc".to_string(),
+            kind: KbDocumentKind::Note,
+            title: "Clean".to_string(),
+            body_md: "clean body".to_string(),
+            source_ref: String::new(),
+            tags: vec![secret.clone()],
+        },
+    )
+    .await
+    .expect_err("secret in tag rejected");
+    assert!(matches!(tag_err, StoreError::InvalidArgument(_)));
+    assert!(!tag_err.to_string().contains(&secret));
+
+    // Oversized body_md is rejected before chunking or embedding.
+    let calls_before_oversized = mock.call_count();
+    let oversized_err = save_document(
+        &db.store,
+        &embedder,
+        &SaveKbDocRequest {
+            project_slug: "svc".to_string(),
+            kind: KbDocumentKind::Doc,
+            title: "Oversized".to_string(),
+            body_md: "a".repeat(KB_MAX_DOC_BYTES + 1),
+            source_ref: "svc/oversized.md".to_string(),
+            tags: vec![],
+        },
+    )
+    .await
+    .expect_err("oversized body rejected");
+    assert!(matches!(oversized_err, StoreError::InvalidArgument(_)));
+    assert_eq!(mock.call_count(), calls_before_oversized);
+
+    // touch_unchanged_kb_document returns Ok(None) when the guarded snapshot differs.
+    let stale_check = KbExistingDocCheck {
+        id: doc_uuid,
+        title: "Stale Title".to_string(),
+        content_sha256: replaced.document.content_sha256.clone(),
+        embedding_model: replaced.document.embedding_model.clone(),
+    };
+    let skipped = db
+        .store
+        .touch_unchanged_kb_document(&stale_check, KbDocumentKind::Note, &[])
+        .await
+        .expect("stale touch returns Ok");
+    assert_eq!(skipped, None);
+
     // Deleting a document cascades to kb_chunks.
     db.store
         .delete_kb_document(doc_uuid)
@@ -723,20 +793,21 @@ async fn hybrid_search_handles_filtered_hnsw_fts_trgm_rrf_dedup_and_scope() {
     // Insert 60 chunks in `noise` closer to axis 0 than the 2 chunks in `target`.
     for i in 0..60 {
         let weight = (i as f32) * 0.001;
+        let body_md = format!("Unrelated background memo {i}.");
         db.store
-            .upsert_kb_document_with_chunks(&KbDocUpsertInput {
+            .upsert_kb_document_with_chunks(KbDocUpsertInput {
                 project_slug: "noise".to_string(),
                 kind: KbDocumentKind::Note,
                 title: format!("Noise {i}"),
                 source_ref: format!("noise/{i}"),
-                body_md: format!("Unrelated background memo {i}."),
+                body_md: &body_md,
                 tags: vec!["noise".to_string()],
                 content_sha256: format!("noise-sha-{i}"),
                 embedding_model: KB_EMBEDDING_MODEL.to_string(),
                 chunks: vec![KbChunkWrite {
                     chunk_index: 0,
                     heading: "Noise".to_string(),
-                    content: format!("Unrelated background memo {i}."),
+                    content: body_md.clone(),
                     embedding: Some(blended_vec(0, 1, weight)),
                 }],
             })
@@ -747,12 +818,12 @@ async fn hybrid_search_handles_filtered_hnsw_fts_trgm_rrf_dedup_and_scope() {
     // Two target docs: one matches both FTS and vector closely; one matches vector only (distant from noise).
     let target_both = db
         .store
-        .upsert_kb_document_with_chunks(&KbDocUpsertInput {
+        .upsert_kb_document_with_chunks(KbDocUpsertInput {
             project_slug: "target".to_string(),
             kind: KbDocumentKind::Doc,
             title: "Target Both".to_string(),
             source_ref: "target/both".to_string(),
-            body_md: "pgvector hnsw iterative scan guide".to_string(),
+            body_md: "pgvector hnsw iterative scan guide",
             tags: vec!["db".to_string()],
             content_sha256: "target-both-sha".to_string(),
             embedding_model: KB_EMBEDDING_MODEL.to_string(),
@@ -776,12 +847,12 @@ async fn hybrid_search_handles_filtered_hnsw_fts_trgm_rrf_dedup_and_scope() {
 
     let target_vec_only = db
         .store
-        .upsert_kb_document_with_chunks(&KbDocUpsertInput {
+        .upsert_kb_document_with_chunks(KbDocUpsertInput {
             project_slug: "target".to_string(),
             kind: KbDocumentKind::Doc,
             title: "Target Vector".to_string(),
             source_ref: "target/vec".to_string(),
-            body_md: "vector recall note".to_string(),
+            body_md: "vector recall note",
             tags: vec!["db".to_string()],
             content_sha256: "target-vec-sha".to_string(),
             embedding_model: KB_EMBEDDING_MODEL.to_string(),
@@ -856,19 +927,19 @@ async fn hybrid_search_handles_filtered_hnsw_fts_trgm_rrf_dedup_and_scope() {
 
     let typo_doc = db
         .store
-        .upsert_kb_document_with_chunks(&KbDocUpsertInput {
+        .upsert_kb_document_with_chunks(KbDocUpsertInput {
             project_slug: "parent".to_string(),
             kind: KbDocumentKind::Doc,
             title: "Cluster Ingress".to_string(),
             source_ref: "parent/k8s".to_string(),
-            body_md: long_chunk.clone(),
+            body_md: &long_chunk,
             tags: vec!["infra".to_string()],
             content_sha256: "k8s-sha".to_string(),
             embedding_model: String::new(),
             chunks: vec![KbChunkWrite {
                 chunk_index: 0,
                 heading: "Ingress".to_string(),
-                content: long_chunk,
+                content: long_chunk.clone(),
                 embedding: None,
             }],
         })
@@ -877,12 +948,12 @@ async fn hybrid_search_handles_filtered_hnsw_fts_trgm_rrf_dedup_and_scope() {
 
     let child_doc = db
         .store
-        .upsert_kb_document_with_chunks(&KbDocUpsertInput {
+        .upsert_kb_document_with_chunks(KbDocUpsertInput {
             project_slug: "child".to_string(),
             kind: KbDocumentKind::Note,
             title: "Child Note".to_string(),
             source_ref: "child/note".to_string(),
-            body_md: "exact phrase zzyzxtoken".to_string(),
+            body_md: "exact phrase zzyzxtoken",
             tags: vec!["child".to_string()],
             content_sha256: "child-sha".to_string(),
             embedding_model: String::new(),
@@ -1079,6 +1150,55 @@ async fn benchmarks_and_store_stats_work_end_to_end() {
         Some(base.id.as_str())
     );
 
+    // Verify baseline_commit_sha honors env_label filter when multiple envs share a commit.
+    let ci_linux = db
+        .store
+        .record_kb_benchmark(&RecordKbBenchmarkRequest {
+            project_slug: "krakozhia".to_string(),
+            suite: "search".to_string(),
+            name: "hybrid_p95".to_string(),
+            metrics_json: json!({"latency_ms": 110.0}),
+            commit_sha: "ccc333".to_string(),
+            branch: "main".to_string(),
+            env_label: "ci-linux".to_string(),
+            params_json: json!({}),
+            notes_md: String::new(),
+        })
+        .await
+        .expect("record ci-linux baseline");
+    let _mac_m4 = db
+        .store
+        .record_kb_benchmark(&RecordKbBenchmarkRequest {
+            project_slug: "krakozhia".to_string(),
+            suite: "search".to_string(),
+            name: "hybrid_p95".to_string(),
+            metrics_json: json!({"latency_ms": 40.0}),
+            commit_sha: "ccc333".to_string(),
+            branch: "main".to_string(),
+            env_label: "mac-m4".to_string(),
+            params_json: json!({}),
+            notes_md: String::new(),
+        })
+        .await
+        .expect("record newer mac-m4 baseline");
+
+    let by_sha_env = db
+        .store
+        .query_kb_benchmarks(&QueryKbBenchmarksRequest {
+            project_slug: "krakozhia".to_string(),
+            suite: Some("search".to_string()),
+            name: Some("hybrid_p95".to_string()),
+            env_label: Some("ci-linux".to_string()),
+            baseline_commit_sha: Some("ccc333".to_string()),
+            ..Default::default()
+        })
+        .await
+        .expect("query baseline by sha and env_label");
+    assert_eq!(
+        by_sha_env.baseline.as_ref().map(|b| b.id.as_str()),
+        Some(ci_linux.id.as_str())
+    );
+
     // Verify missing baseline returns NotFound.
     let missing = db
         .store
@@ -1114,12 +1234,12 @@ async fn benchmarks_and_store_stats_work_end_to_end() {
         .expect("create review");
 
     db.store
-        .upsert_kb_document_with_chunks(&KbDocUpsertInput {
+        .upsert_kb_document_with_chunks(KbDocUpsertInput {
             project_slug: "krakozhia".to_string(),
             kind: KbDocumentKind::Note,
             title: "Stats Doc".to_string(),
             source_ref: String::new(),
-            body_md: "counted".to_string(),
+            body_md: "counted",
             tags: vec![],
             content_sha256: "stats-sha".to_string(),
             embedding_model: String::new(),
@@ -1131,7 +1251,7 @@ async fn benchmarks_and_store_stats_work_end_to_end() {
     let stats = db.store.stats().await.expect("stats");
     assert_eq!(stats.reviews, 1);
     assert_eq!(stats.kb_documents, 1);
-    assert_eq!(stats.kb_benchmarks, 2);
+    assert_eq!(stats.kb_benchmarks, 4);
 
     db.teardown().await;
 }

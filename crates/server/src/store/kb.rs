@@ -3,7 +3,6 @@
 use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use krakozhia_api::error::{ApiError, ErrorCode};
 use krakozhia_api::kb::{
     KB_DEFAULT_LIST_LIMIT, KB_EMBEDDING_DIMENSIONS, KB_MAX_LIST_LIMIT, KB_MAX_SEARCH_LIMIT,
     KbBenchmark, KbBenchmarkComparison, KbDocumentDetail, KbDocumentKind, KbDocumentSummary,
@@ -17,12 +16,10 @@ use sqlx::postgres::PgRow;
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
-use super::{Store, StoreError, normalize_repo_full_name, scan_labeled_secrets};
+use super::{Store, StoreError, api_err, normalize_repo_full_name, scan_labeled_secrets};
 
 const PG_RESTRICT_VIOLATION: &str = "23001";
 const PG_FOREIGN_KEY_VIOLATION: &str = "23503";
-
-const PROJECT_HIERARCHY_LOCK_KEY: &str = "kb_projects_hierarchy";
 
 const CHECK_ANCESTOR_CYCLE_SQL: &str = "\
 WITH RECURSIVE ancestors AS (
@@ -303,7 +300,7 @@ pub struct KbChunkWrite {
 
 /// Persisted document payload with precomputed chunks and embeddings.
 #[derive(Debug, Clone)]
-pub struct KbDocUpsertInput {
+pub struct KbDocUpsertInput<'a> {
     /// Owning project slug.
     pub project_slug: String,
     /// Entry classification.
@@ -313,7 +310,7 @@ pub struct KbDocUpsertInput {
     /// Logical source reference for idempotent upsert; empty creates a new row.
     pub source_ref: String,
     /// Markdown document body.
-    pub body_md: String,
+    pub body_md: &'a str,
     /// Normalized tags.
     pub tags: Vec<String>,
     /// Hex-encoded SHA-256 hash of `body_md`.
@@ -430,8 +427,10 @@ impl Store {
         let description = req.description.trim();
         let repo_full_name = normalize_repo_full_name(&req.repo_full_name);
         validate_json_object(&req.metadata_json, "metadata_json", false).map_err(api_err)?;
+        scan_labeled_secrets("slug", &slug)?;
         scan_labeled_secrets("name", name)?;
         scan_labeled_secrets("description", description)?;
+        scan_labeled_secrets("repo_full_name", &repo_full_name)?;
         scan_json_secrets("metadata_json", &req.metadata_json)?;
 
         let mut tx = self.pool.begin().await?;
@@ -514,8 +513,10 @@ impl Store {
             None => existing.metadata_json,
         };
 
+        scan_labeled_secrets("slug", &clean_slug)?;
         scan_labeled_secrets("name", &name)?;
         scan_labeled_secrets("description", &description)?;
+        scan_labeled_secrets("repo_full_name", &repo_full_name)?;
         scan_json_secrets("metadata_json", &metadata_json)?;
 
         if parent_slug != existing.parent_slug
@@ -618,23 +619,24 @@ impl Store {
         }))
     }
 
-    /// Updates metadata for an unchanged document and returns its existing chunk counts.
+    /// Updates metadata for an unchanged document if its guarded snapshot still matches.
     pub async fn touch_unchanged_kb_document(
         &self,
-        id: Uuid,
+        expected: &KbExistingDocCheck,
         kind: KbDocumentKind,
-        title: &str,
         tags: &[String],
-    ) -> Result<KbUnchangedDocResult, StoreError> {
-        let clean_title = require_non_empty("title", title)?;
+    ) -> Result<Option<KbUnchangedDocResult>, StoreError> {
         let clean_tags = normalize_kb_tags(tags).map_err(api_err)?;
-        scan_labeled_secrets("title", clean_title)?;
+        scan_tags_secrets(&clean_tags)?;
 
-        let row = sqlx::query(
+        let Some(row) = sqlx::query(
             "WITH updated AS (
                 UPDATE kb_documents
-                SET kind = $2, title = $3, tags = $4, updated_at = NOW()
+                SET kind = $2, tags = $3, updated_at = NOW()
                 WHERE id = $1
+                  AND content_sha256 = $4
+                  AND title = $5
+                  AND embedding_model = $6
                 RETURNING id, project_slug, kind, title, source_ref, body_md, tags,
                           content_sha256, embedding_model, created_at, updated_at
              )
@@ -645,28 +647,32 @@ impl Store {
                      WHERE c.doc_id = u.id AND c.embedding IS NOT NULL) AS embedded_chunks
              FROM updated u",
         )
-        .bind(id)
+        .bind(expected.id)
         .bind(kind.as_str())
-        .bind(clean_title)
         .bind(&clean_tags)
+        .bind(&expected.content_sha256)
+        .bind(&expected.title)
+        .bind(&expected.embedding_model)
         .fetch_optional(&self.pool)
         .await?
-        .ok_or_else(|| StoreError::NotFound(format!("kb document \"{id}\" not found")))?;
+        else {
+            return Ok(None);
+        };
 
         let chunk_count_i64: i64 = row.get("chunk_count");
         let embedded_i64: i64 = row.get("embedded_chunks");
         let document = decode_document_detail_row(row)?;
-        Ok(KbUnchangedDocResult {
+        Ok(Some(KbUnchangedDocResult {
             document,
             chunk_count: usize::try_from(chunk_count_i64).unwrap_or(0),
             embedded_chunks: usize::try_from(embedded_i64).unwrap_or(0),
-        })
+        }))
     }
 
     /// Persists a knowledge base document and replaces its chunks in a single transaction.
     pub async fn upsert_kb_document_with_chunks(
         &self,
-        input: &KbDocUpsertInput,
+        input: KbDocUpsertInput<'_>,
     ) -> Result<KbDocumentDetail, StoreError> {
         let project_slug = validate_kb_project_slug(&input.project_slug).map_err(api_err)?;
         let title = require_non_empty("title", &input.title)?;
@@ -678,7 +684,9 @@ impl Store {
         let source_ref = input.source_ref.trim();
         let tags = normalize_kb_tags(&input.tags).map_err(api_err)?;
         scan_labeled_secrets("title", title)?;
-        scan_labeled_secrets("body_md", &input.body_md)?;
+        scan_labeled_secrets("source_ref", source_ref)?;
+        scan_tags_secrets(&tags)?;
+        scan_labeled_secrets("body_md", input.body_md)?;
 
         for chunk in &input.chunks {
             if let Some(vec) = chunk.embedding.as_deref() {
@@ -709,7 +717,7 @@ impl Store {
             .bind(input.kind.as_str())
             .bind(title)
             .bind(source_ref)
-            .bind(&input.body_md)
+            .bind(input.body_md)
             .bind(&tags)
             .bind(&input.content_sha256)
             .bind(&input.embedding_model)
@@ -728,7 +736,7 @@ impl Store {
             .bind(input.kind.as_str())
             .bind(title)
             .bind(source_ref)
-            .bind(&input.body_md)
+            .bind(input.body_md)
             .bind(&tags)
             .bind(&input.content_sha256)
             .bind(&input.embedding_model)
@@ -743,8 +751,8 @@ impl Store {
             .execute(&mut *tx)
             .await?;
 
-        for chunk in &input.chunks {
-            let embedding = chunk.embedding.clone().map(Vector::from);
+        for chunk in input.chunks {
+            let embedding = chunk.embedding.map(Vector::from);
             sqlx::query(
                 "INSERT INTO kb_chunks (doc_id, chunk_index, heading, content, embedding)
                  VALUES ($1, $2, $3, $4, $5)",
@@ -904,8 +912,14 @@ impl Store {
         validate_json_object(&req.metrics_json, "metrics_json", true).map_err(api_err)?;
         validate_json_object(&req.params_json, "params_json", false).map_err(api_err)?;
         let notes_md = req.notes_md.trim();
+        let commit_sha = req.commit_sha.trim();
+        let branch = req.branch.trim();
+        let env_label = req.env_label.trim();
         scan_labeled_secrets("suite", suite)?;
         scan_labeled_secrets("name", name)?;
+        scan_labeled_secrets("commit_sha", commit_sha)?;
+        scan_labeled_secrets("branch", branch)?;
+        scan_labeled_secrets("env_label", env_label)?;
         scan_labeled_secrets("notes_md", notes_md)?;
         scan_json_secrets("metrics_json", &req.metrics_json)?;
         scan_json_secrets("params_json", &req.params_json)?;
@@ -921,9 +935,9 @@ impl Store {
         .bind(&project_slug)
         .bind(suite)
         .bind(name)
-        .bind(req.commit_sha.trim())
-        .bind(req.branch.trim())
-        .bind(req.env_label.trim())
+        .bind(commit_sha)
+        .bind(branch)
+        .bind(env_label)
         .bind(sqlx::types::Json(&req.metrics_json))
         .bind(sqlx::types::Json(&req.params_json))
         .bind(notes_md)
@@ -1008,6 +1022,7 @@ impl Store {
                    AND ($2::text IS NULL OR suite = $2::text)
                    AND ($3::text IS NULL OR name = $3::text)
                    AND commit_sha = $4
+                   AND ($5::text IS NULL OR env_label = $5::text)
                  ORDER BY recorded_at DESC, id DESC
                  LIMIT 1",
             )
@@ -1015,6 +1030,7 @@ impl Store {
             .bind(suite)
             .bind(name)
             .bind(sha)
+            .bind(env_label)
             .fetch_optional(&self.pool)
             .await?
             .ok_or_else(|| {
@@ -1043,15 +1059,6 @@ impl Store {
             baseline,
             comparisons,
         })
-    }
-}
-
-fn api_err(err: ApiError) -> StoreError {
-    match err.code {
-        ErrorCode::InvalidArgument => StoreError::InvalidArgument(err.message),
-        ErrorCode::NotFound => StoreError::NotFound(err.message),
-        ErrorCode::Conflict => StoreError::Conflict(err.message),
-        _ => StoreError::Other(err.message),
     }
 }
 
@@ -1088,6 +1095,13 @@ fn normalize_optional_slug(raw: Option<&str>) -> Result<Option<String>, StoreErr
         .transpose()
 }
 
+pub(crate) fn scan_tags_secrets(tags: &[String]) -> Result<(), StoreError> {
+    for tag in tags {
+        scan_labeled_secrets("tags", tag)?;
+    }
+    Ok(())
+}
+
 fn scan_json_secrets(label: &str, value: &Value) -> Result<(), StoreError> {
     let encoded = serde_json::to_string(value)?;
     scan_labeled_secrets(label, &encoded)
@@ -1109,10 +1123,11 @@ fn validate_vector(vec: &[f32]) -> Result<(), StoreError> {
 }
 
 async fn acquire_hierarchy_lock(tx: &mut Transaction<'_, Postgres>) -> Result<(), StoreError> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(PROJECT_HIERARCHY_LOCK_KEY)
-        .execute(&mut **tx)
-        .await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('krakozhia_kb_projects_hierarchy:' || current_schema()))",
+    )
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 

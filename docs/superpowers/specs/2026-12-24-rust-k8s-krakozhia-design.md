@@ -336,7 +336,7 @@ Output format and budgets:
   4. Execute one SQL query combining:
      - `pgvector` cosine HNSW scan (`SET LOCAL hnsw.iterative_scan = relaxed_order` inside the query transaction), top 40 chunks.
      - PostgreSQL `tsvector` rank (`websearch_to_tsquery('english', $q)`), top 40 chunks.
-     - `pg_trgm` similarity fallback (`similarity(content, $q) > 0.2`), top 20 chunks when FTS returns fewer than 10 hits.
+     - `pg_trgm` word similarity fallback (`SET LOCAL pg_trgm.word_similarity_threshold = 0.3` and `c.content %> $q` ordered by `word_similarity($q, c.content) DESC`), top 20 chunks when FTS returns fewer than 10 hits.
   5. Merge candidate rankings with Reciprocal Rank Fusion (`1.0 / (60 + rank)`), deduplicate per `doc_id` keeping the highest-scoring chunk excerpt, and return top `limit` (default `10`, max `50`).
 - Secret hygiene: read `GEMINI_API_KEY` from server environment only. Never log, echo, or include the key in errors or responses.
 
