@@ -1369,3 +1369,105 @@ async fn start_audit_invalid_revision_does_not_cancel_active_audit() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn sse_review_stream_closes_when_subscriber_lags() {
+    with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
+        let created: CreateReviewResponse = srv
+            .client
+            .post(format!("{}/api/v1/reviews", srv.base_url))
+            .json(&sample_create_review_request("Lagged SSE test"))
+            .send()
+            .await
+            .expect("create review")
+            .json()
+            .await
+            .expect("parse create review");
+
+        // Use reqwest so HTTP/1.1 chunked transfer-encoding terminates cleanly without shutting down the server.
+        let mut resp = srv
+            .client
+            .get(format!(
+                "{}/api/v1/reviews/{}/events?role=viewer",
+                srv.base_url, created.review_id
+            ))
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .expect("open SSE stream");
+        assert_eq!(resp.status(), 200);
+        let first_chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+            .await
+            .expect("timed out reading initial_state")
+            .expect("read initial_state chunk")
+            .expect("initial_state present");
+        let first_text = String::from_utf8_lossy(&first_chunk);
+        assert!(
+            first_text.contains("event: initial_state"),
+            "unexpected initial chunk: {first_text}"
+        );
+
+        // Publish more events than the review broadcast channel capacity (64) without reading.
+        for idx in 0..80 {
+            srv.hub.publish_review_event(ReviewEvent {
+                event: "audit.updated".to_string(),
+                review_id: created.review_id.clone(),
+                revision: 1,
+                status: String::new(),
+                audit_id: format!("aud_lag_{idx}"),
+                audit_status: "reviewing".to_string(),
+                finding_id: 0,
+                agent_status: None,
+                watchers: 0,
+                audit_detail: None,
+                review_summary: None,
+            });
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(_chunk) = resp.chunk().await.expect("read SSE chunk") {}
+        })
+        .await
+        .expect("lagged review SSE stream did not close promptly");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn sse_workspace_stream_closes_when_subscriber_lags() {
+    with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
+        let mut resp = srv
+            .client
+            .get(format!("{}/api/v1/workspace/events", srv.base_url))
+            .header("Accept", "text/event-stream")
+            .send()
+            .await
+            .expect("open workspace SSE stream");
+        assert_eq!(resp.status(), 200);
+        let first_chunk = tokio::time::timeout(Duration::from_secs(2), resp.chunk())
+            .await
+            .expect("timed out reading snapshot")
+            .expect("read snapshot chunk")
+            .expect("snapshot present");
+        let first_text = String::from_utf8_lossy(&first_chunk);
+        assert!(
+            first_text.contains("event: snapshot"),
+            "unexpected initial chunk: {first_text}"
+        );
+
+        // Publish more deltas than the workspace broadcast channel capacity (256) without reading.
+        for idx in 0..300 {
+            srv.hub
+                .publish_workspace_delta(WorkspaceDeltaChange::ReviewRemovedId(format!(
+                    "rev_lag_{idx}"
+                )));
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(_chunk) = resp.chunk().await.expect("read workspace SSE chunk") {}
+        })
+        .await
+        .expect("lagged workspace SSE stream did not close promptly");
+    })
+    .await;
+}
