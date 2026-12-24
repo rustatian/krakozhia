@@ -12,15 +12,19 @@ use krakozhia_api::types::{
     AddRevisionRequest, CreateReviewRequest, CreateReviewResponse, ReviewAuditMode,
     ReviewFindingSide, StartAuditRequest,
 };
+use serde::Serialize;
 
 use crate::client::{CliClient, ListReviewsParams};
 use crate::gitdiff::{ReviewOptions, collect_review_snapshot};
+use crate::impact::analyze_snapshot;
 
 /// Review command group.
 #[derive(Debug, Subcommand)]
 pub enum ReviewCommand {
     /// Upload a git diff and full-file snapshot as a review revision.
     Push(PushArgs),
+    /// Analyze untouched callers and tests impacted by local changes without contacting a server.
+    Impact(ImpactArgs),
     /// List stored code reviews.
     List(ListArgs),
     /// Wait for the next AI audit milestone or status event on a review.
@@ -29,6 +33,30 @@ pub enum ReviewCommand {
     Audit(AuditArgs),
     /// Permanently delete a code review.
     Delete(DeleteArgs),
+}
+
+/// Arguments for `krakozhia review impact`.
+#[derive(Debug, Args)]
+pub struct ImpactArgs {
+    /// Base branch or ref (defaults to origin/HEAD, main, or master).
+    #[arg(long)]
+    pub base: Option<String>,
+    /// Explicit git revision range `<base>..<head>`.
+    #[arg(long)]
+    pub range: Option<String>,
+    /// Include staged, unstaged, and untracked changes against base.
+    #[arg(long)]
+    pub working_tree: bool,
+    /// Print impact analysis as indented JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Serialize)]
+struct PushJsonResponse {
+    #[serde(flatten)]
+    response: CreateReviewResponse,
+    affected_tests: Vec<String>,
 }
 
 /// Arguments for `krakozhia review push`.
@@ -131,11 +159,37 @@ pub async fn execute(
 ) -> Result<()> {
     match command {
         ReviewCommand::Push(args) => run_push(args, client, default_agent, stdout).await,
+        ReviewCommand::Impact(args) => execute_impact(args, stdout).await,
         ReviewCommand::List(args) => run_list(args, client, stdout).await,
         ReviewCommand::Watch(args) => run_watch(args, client, stdout).await,
         ReviewCommand::Audit(args) => run_audit(args, client, stdout).await,
         ReviewCommand::Delete(args) => run_delete(args, client, stdout).await,
     }
+}
+
+/// Runs the offline deterministic `IMPACT.md` analyzer for local changes.
+pub async fn execute_impact(args: ImpactArgs, stdout: &mut (dyn Write + Send)) -> Result<()> {
+    let snap = collect_review_snapshot(&ReviewOptions {
+        work_dir: None,
+        project: None,
+        base: args.base,
+        range: args.range,
+        working_tree: args.working_tree,
+        title: None,
+        context: Vec::new(),
+    })
+    .await?;
+    let analysis = analyze_snapshot(&snap).await?;
+    if args.json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&analysis)?)?;
+        return Ok(());
+    }
+    if analysis.impact_md.is_empty() {
+        writeln!(stdout, "No untouched files impacted.")?;
+    } else {
+        write!(stdout, "{}", analysis.impact_md)?;
+    }
+    Ok(())
 }
 
 async fn run_push(
@@ -196,6 +250,8 @@ async fn run_push(
         None => String::new(),
     };
 
+    let impact = analyze_snapshot(&snap).await?;
+
     let existing_id = args
         .review
         .as_deref()
@@ -214,7 +270,7 @@ async fn run_push(
                 base_sha: snap.base_sha,
                 head_sha: snap.head_sha,
                 design_doc_md,
-                impact_md: String::new(),
+                impact_md: impact.impact_md,
                 snapshot_origin: snap.snapshot_origin,
                 source_agent,
                 files: snap.files,
@@ -231,7 +287,7 @@ async fn run_push(
                 base_sha: snap.base_sha,
                 head_sha: snap.head_sha,
                 design_doc_md,
-                impact_md: String::new(),
+                impact_md: impact.impact_md,
                 snapshot_origin: snap.snapshot_origin,
                 source_agent,
                 files: snap.files,
@@ -241,13 +297,21 @@ async fn run_push(
     };
 
     if args.json {
-        writeln!(stdout, "{}", serde_json::to_string_pretty(&resp)?)?;
+        let payload = PushJsonResponse {
+            response: resp,
+            affected_tests: impact.affected_tests,
+        };
+        writeln!(stdout, "{}", serde_json::to_string_pretty(&payload)?)?;
         return Ok(());
     }
-    print_push_summary(stdout, &resp)
+    print_push_summary(stdout, &resp, &impact.affected_tests)
 }
 
-fn print_push_summary(stdout: &mut (dyn Write + Send), resp: &CreateReviewResponse) -> Result<()> {
+fn print_push_summary(
+    stdout: &mut (dyn Write + Send),
+    resp: &CreateReviewResponse,
+    affected_tests: &[String],
+) -> Result<()> {
     writeln!(
         stdout,
         "Review URL: {}\nReview ID: {}\nProject: {}\nRevision: {}\nStatus: {}\nFiles ({}):",
@@ -280,6 +344,12 @@ fn print_push_summary(stdout: &mut (dyn Write + Send), resp: &CreateReviewRespon
             file.deleted_lines,
             extra
         )?;
+    }
+    if !affected_tests.is_empty() {
+        writeln!(stdout, "Affected tests ({}):", affected_tests.len())?;
+        for path in affected_tests {
+            writeln!(stdout, "- {path}")?;
+        }
     }
     Ok(())
 }

@@ -37,6 +37,8 @@ pub struct ReviewOptions {
 /// Collected diffs, full file contents, and metadata ready to upload.
 #[derive(Debug, Clone)]
 pub struct ReviewSnapshot {
+    /// Absolute path to the repository root.
+    pub repo_root: PathBuf,
     /// Project slug.
     pub project: String,
     /// Optional `owner/repo` slug.
@@ -245,6 +247,7 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
     };
 
     Ok(ReviewSnapshot {
+        repo_root,
         project,
         repo_full_name: normalize_repo_full_name(&workspace.repo_full_name),
         title,

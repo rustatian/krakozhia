@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod gitdiff;
+pub mod impact;
 pub mod review;
 pub mod skills;
 
@@ -87,6 +88,9 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
             Ok(())
         }
         Command::Review { command } => {
+            if let ReviewCommand::Impact(impact_args) = command {
+                return review::execute_impact(impact_args, env.stdout).await;
+            }
             let base_url = resolve_server_url(cli.url.as_deref(), env.env_url, env.config_path)?;
             let api = CliClient::new(base_url)?;
             let default_agent = read_default_source_agent(env.config_path);
