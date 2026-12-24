@@ -24,13 +24,14 @@ No exceptions:
 
 ## Coding and Review Rules
 
-- Use guard clauses and early returns to avoid deep nesting.
+- Use guard clauses and early returns to avoid deep nesting. When a change replaces an old code path (channel, goroutine, or helper), check all callers and remove the superseded path instead of keeping both branches.
 - Pass large structs by pointer to prevent copying.
 - Return a named struct with explicit methods (for example `Close() error`) instead of multiple opaque callbacks or values (for example `(func(), func(), error)`).
 - Keep methods under 350 lines. Split large wiring, setup, or handler functions into logical blocks or separate files.
 - Use typed structs instead of `map[string]any` for JSON responses. Use Go enums for status fields instead of raw strings.
 - Use `switch` with a `default` branch instead of `if-else` chains for driver dispatch or similar branching.
 - Before editing Go code and on every Go code review step, run the `use-modern-go` skill (`list` and relevant `explain` checks for the repository's Go version) and verify changed Go code follows every applicable guideline.
-- Before finishing any Go code change or Go code review when `.golangci.yml` or `.golangci.yaml` exists or CI runs `golangci-lint`, run `golangci-lint run` (and `GOOS=windows GOARCH=amd64 golangci-lint run` when CI lints Windows). Evaluate each reported finding against the real code: fix genuine issues cleanly, and add a narrow `//nolint:<linter> // <reason>` directive only for verified false positives rather than forcing awkward workarounds.
+- Before finishing any Go code change or Go code review, run `gofmt -l` on changed Go files (format with `gofmt -w`), and when `.golangci.yml` or `.golangci.yaml` exists or CI runs `golangci-lint`, run `golangci-lint run` (and `GOOS=windows GOARCH=amd64 golangci-lint run` when CI lints Windows). Evaluate each reported finding against the real code: fix genuine issues cleanly, and add a narrow `//nolint:<linter> // <reason>` directive only for verified false positives rather than forcing awkward workarounds.
+- In `testing/synctest` tests, create all contexts, channels, and leases inside the `synctest.Test` bubble (never pass an outer `cancelCtx` whose `.Done()` initializes inside the bubble), and do not use `synctest.Wait()` to observe goroutines blocked on `sync.Mutex` or `sync.RWMutex` (mutex waits are not durably blocking).
 - When building or installing Go CLI binaries on the workstation, run `go install` in `fish` with the default `GOBIN` instead of overriding `GOBIN=$HOME/.local/bin`.
 - When calling Gemini models with thinking enabled (`ThinkingLevelLow` or higher) and structured JSON output, set `MaxOutputTokens` to at least `4096` so thought tokens do not truncate the JSON response.
