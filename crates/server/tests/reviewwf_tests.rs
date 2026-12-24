@@ -1498,7 +1498,7 @@ async fn review_graph_service_skip_synthesizer_publishes_without_activity() {
         service
             .skip_audit_synthesizer(SkipSynthesizerInput {
                 review_id: review_id.clone(),
-                audit_id,
+                audit_id: audit_id.clone(),
                 reason: "skipped in test".to_string(),
             })
             .await
@@ -1520,6 +1520,17 @@ async fn review_graph_service_skip_synthesizer_publishes_without_activity() {
         );
         assert!(has_review_upserted(&skip_deltas, &review_id));
         assert_no_activity(&skip_deltas);
+
+        service
+            .skip_audit_synthesizer(SkipSynthesizerInput {
+                review_id,
+                audit_id,
+                reason: "skipped in test".to_string(),
+            })
+            .await
+            .expect("retry identical skip synthesizer");
+        assert!(drain_review_events(&mut rev_sub.rx).is_empty());
+        assert!(drain_workspace_deltas(&mut ws_sub.rx).is_empty());
     })
     .await;
 }

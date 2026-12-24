@@ -1327,7 +1327,7 @@ impl Store {
         audit_id: &str,
         node_key: &str,
         skip_reason: &str,
-    ) -> Result<ReviewAuditDetailResponse, StoreError> {
+    ) -> Result<AuditTransitionResult, StoreError> {
         let clean_review = review_id.trim();
         let clean_audit = audit_id.trim();
         if clean_review.is_empty() || clean_audit.is_empty() {
@@ -1336,13 +1336,17 @@ impl Store {
             ));
         }
         let clean_node = normalize_node_key(node_key)?;
+        let clean_reason = sanitize_audit_error(skip_reason);
 
         let mut tx = self.pool.begin().await?;
         let audit_status = lock_audit_status(&mut tx, clean_review, clean_audit).await?;
         if audit_status == ReviewAuditStatus::Cancelled {
             let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
             tx.commit().await?;
-            return Ok(detail);
+            return Ok(AuditTransitionResult {
+                detail,
+                changed: false,
+            });
         }
         let res = sqlx::query(
             "UPDATE review_audit_runs
@@ -1352,23 +1356,32 @@ impl Store {
                  error_message = '',
                  finished_at = NOW(),
                  updated_at = NOW()
-             WHERE audit_id = $1 AND node_key = $2",
+             WHERE audit_id = $1 AND node_key = $2
+               AND (
+                   status <> $3
+                   OR skip_reason <> $4
+                   OR error_message <> ''
+               )",
         )
         .bind(clean_audit)
         .bind(&clean_node)
         .bind(audit_run_status_str(ReviewAuditRunStatus::Skipped))
-        .bind(sanitize_audit_error(skip_reason))
+        .bind(&clean_reason)
         .execute(&mut *tx)
         .await?;
-        if res.rows_affected() == 0 {
+
+        let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
+        if res.rows_affected() == 0 && !detail.runs.iter().any(|r| r.node_key == clean_node) {
             return Err(StoreError::NotFound(format!(
                 "run \"{clean_node}\" not found on audit \"{clean_audit}\""
             )));
         }
 
-        let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
         tx.commit().await?;
-        Ok(detail)
+        Ok(AuditTransitionResult {
+            detail,
+            changed: res.rows_affected() > 0,
+        })
     }
 
     /// Reconciles failed reviewers and transitions audit status after Pass 1 completes.

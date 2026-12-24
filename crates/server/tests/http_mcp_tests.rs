@@ -13,8 +13,8 @@ use flate2::write::GzEncoder;
 use futures::future::BoxFuture;
 use futures_util::FutureExt as _;
 use krakozhia_api::events::{
-    AgentStatus, ReviewEvent, ReviewInitialState, WorkspaceDelta, WorkspaceDeltaChange,
-    WorkspaceSnapshot,
+    AgentStatus, ReviewEvent, ReviewInitialState, WorkspaceActivityKind, WorkspaceDelta,
+    WorkspaceDeltaChange, WorkspaceSnapshot,
 };
 use krakozhia_api::types::{
     AddRevisionRequest, CompleteAuditRunRequest, CreateReviewRequest, CreateReviewResponse,
@@ -1614,7 +1614,11 @@ async fn http_finalize_audit_publishes_once_and_returns_workflow_url_on_retry() 
         assert_eq!(first_resp.status(), 200);
         let first: ReviewAuditDetailResponse = first_resp.json().await.expect("parse first");
         assert_eq!(first.audit.status, ReviewAuditStatus::AwaitingTriage);
-        assert!(!first.workflow_url.is_empty());
+        let expected_wf_url = format!(
+            "https://temporal.example.test/namespaces/default/workflows/review-audit-{}/run_fake_1/history",
+            audit.audit.id
+        );
+        assert_eq!(first.workflow_url, expected_wf_url);
 
         let mut rev_events = Vec::new();
         while let Ok(ev) = rev_sub.rx.try_recv() {
@@ -1626,13 +1630,23 @@ async fn http_finalize_audit_publishes_once_and_returns_workflow_url_on_retry() 
             rev_events,
             vec!["audit.updated", "agent_review.ready_for_triage"]
         );
-        let mut saw_activity = false;
+        let mut activities = Vec::new();
         while let Ok(delta) = ws_sub.rx.try_recv() {
-            if matches!(delta.change, WorkspaceDeltaChange::ActivityAppended(_)) {
-                saw_activity = true;
+            if let WorkspaceDeltaChange::ActivityAppended(item) = delta.change {
+                activities.push(item);
             }
         }
-        assert!(saw_activity, "expected ActivityAppended on first finalize");
+        assert_eq!(
+            activities.len(),
+            1,
+            "expected 1 ActivityAppended on first finalize"
+        );
+        assert_eq!(activities[0].kind, WorkspaceActivityKind::Audit);
+        assert_eq!(activities[0].target_id, created.review_id);
+        assert_eq!(activities[0].project, "krakozhia");
+        assert_eq!(activities[0].title, "HTTP finalize retry test");
+        assert_eq!(activities[0].action, "awaiting_triage");
+        assert_eq!(activities[0].detail, "audit rev 1 - awaiting_triage");
 
         let second_resp = srv
             .client
@@ -1647,9 +1661,16 @@ async fn http_finalize_audit_publishes_once_and_returns_workflow_url_on_retry() 
         assert_eq!(second_resp.status(), 200);
         let second: ReviewAuditDetailResponse = second_resp.json().await.expect("parse second");
         assert_eq!(second.audit.status, ReviewAuditStatus::AwaitingTriage);
-        assert_eq!(second.workflow_url, first.workflow_url);
-        assert!(rev_sub.rx.try_recv().is_err());
-        assert!(ws_sub.rx.try_recv().is_err());
+        assert_eq!(second.workflow_url, expected_wf_url);
+        assert_eq!(second.audit.updated_at, first.audit.updated_at);
+        assert!(matches!(
+            rev_sub.rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            ws_sub.rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
     })
     .await;
 }

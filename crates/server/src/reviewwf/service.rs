@@ -551,7 +551,7 @@ impl ReviewGraphService {
         } else {
             input.reason.trim()
         };
-        let detail = self
+        let res = self
             .store
             .skip_audit_synthesizer(
                 &input.review_id,
@@ -560,9 +560,9 @@ impl ReviewGraphService {
                 reason,
             )
             .await?;
-        if detail.audit.status != ReviewAuditStatus::Cancelled {
+        if res.changed && res.detail.audit.status != ReviewAuditStatus::Cancelled {
             self.publisher
-                .publish_audit_detail_updated(detail, "")
+                .publish_audit_detail_updated(res.detail, "")
                 .await;
         }
         Ok(())
