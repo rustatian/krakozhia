@@ -133,8 +133,6 @@ pub struct GraphLayoutHits {
 pub struct ModalLayout {
     pub popup: Option<Rect>,
     pub design_doc: Option<ScrollRegion>,
-    pub submit_use_queued: Option<Rect>,
-    pub submit_no_fixes: Option<Rect>,
 }
 
 /// Interactive hit-map returned by `ui::render` for mouse routing and scroll clamping.

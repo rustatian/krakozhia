@@ -1,6 +1,9 @@
 use crate::api::{
-    AgentStatus, ReviewAuditDetailResponse, ReviewDetail, ReviewSummary, run_effective_node_key,
+    AgentStatus, ReviewAuditDetailResponse, ReviewDetail, ReviewSummary,
+    finding_matches_node_filter, run_effective_node_key,
 };
+
+use super::guards::{is_audit_findings_cleared, is_finding_visible_by_default};
 
 /// Tabs available on the review detail screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -111,9 +114,45 @@ impl DetailState {
         if !matches_review || !matches_revision {
             return false;
         }
+        let was_cleared = detail
+            .latest_audit
+            .as_ref()
+            .is_some_and(|a| is_audit_findings_cleared(a.audit.status));
+        let now_cleared = is_audit_findings_cleared(audit_detail.audit.status);
         detail.latest_audit = Some(audit_detail);
         self.prune_stale_findings_node_filter();
+        if !self.show_hidden_findings {
+            if !was_cleared && now_cleared {
+                self.selected_finding_index = 0;
+                self.detail_scroll = 0;
+            } else {
+                let visible_len = self.visible_finding_count();
+                if visible_len == 0 {
+                    self.selected_finding_index = 0;
+                    self.detail_scroll = 0;
+                } else if self.selected_finding_index >= visible_len {
+                    self.selected_finding_index = visible_len - 1;
+                    self.detail_scroll = 0;
+                }
+            }
+        }
         true
+    }
+
+    fn visible_finding_count(&self) -> usize {
+        let Some(audit) = self.detail.as_ref().and_then(|d| d.latest_audit.as_ref()) else {
+            return 0;
+        };
+        let node_filter = self.findings_node_filter.as_deref();
+        audit
+            .findings
+            .iter()
+            .filter(|finding| {
+                self.show_hidden_findings
+                    || is_finding_visible_by_default(audit.audit.status, finding)
+            })
+            .filter(|finding| node_filter.is_none_or(|key| finding_matches_node_filter(finding, key)))
+            .count()
     }
 
     /// Applies a review summary delta when it matches this review and current revision.
@@ -295,5 +334,21 @@ mod tests {
                 .map(|a| a.audit.id.as_str()),
             Some("aud_ok")
         );
+    }
+
+    #[test]
+    fn apply_audit_detail_resets_selection_and_scroll_when_findings_clear() {
+        let mut state = DetailState::new("rev_1");
+        state.apply_detail(make_detail(2, 2));
+        state.selected_finding_index = 2;
+        state.detail_scroll = 14;
+        assert!(state.apply_audit_detail(make_audit_detail(
+            "aud_1",
+            "rev_1",
+            2,
+            ReviewAuditStatus::FixesApproved,
+        )));
+        assert_eq!(state.selected_finding_index, 0);
+        assert_eq!(state.detail_scroll, 0);
     }
 }

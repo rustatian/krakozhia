@@ -1,13 +1,13 @@
 use std::time::Instant;
 
 use ktui::api::{
-    GetReviewParams, ReviewFindingHumanDecision, ReviewStatus, ReviewStreamItem, StreamEvent,
+    GetReviewParams, ReviewFindingTriageStatus, ReviewStatus, ReviewStreamItem, StreamEvent,
     StreamSubscription, SubmitFixPlanParams, WorkspaceDelta, WorkspaceDeltaChange,
 };
 use ktui::rex::format_osc_7501;
 use ktui::state::{
     AppState, DetailState, DetailTab, FocusPane, Route, ToastLevel, is_actionable_finding,
-    is_positive_timestamp,
+    is_audit_findings_cleared, is_positive_timestamp,
 };
 use ktui::ui::theme::sanitize_terminal_text;
 
@@ -245,70 +245,39 @@ pub(super) fn dispatch_effects(
                         .await;
                 });
             }
-            RuntimeEffect::SetFindingDecision {
-                finding_id,
-                decision,
-            } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .set_review_finding_decision(finding_id, decision)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::UpdatedAudit {
-                            message: "Finding decision updated.",
-                            result,
-                        })
-                        .await;
-                });
-            }
-            RuntimeEffect::StageConfirmed {
+            RuntimeEffect::SendConfirmed {
                 review_id,
                 audit_id,
             } => {
-                let client = ctx.client.clone();
-                let tx = ctx.action_tx.clone();
-                tokio::spawn(async move {
-                    let result = client
-                        .stage_confirmed_findings(&review_id, &audit_id)
-                        .await
-                        .map_err(|e| e.to_string());
-                    let _ = tx
-                        .send(ActionResult::UpdatedAudit {
-                            message: "Staged confirmed findings.",
-                            result,
-                        })
-                        .await;
-                });
-            }
-            RuntimeEffect::SubmitFixPlan {
-                review_id,
-                audit_id,
-                use_queued,
-            } => {
-                let approved_finding_ids = if use_queued {
-                    state
-                        .detail
-                        .as_ref()
-                        .and_then(|d| d.detail.as_ref())
-                        .and_then(|d| d.latest_audit.as_ref())
-                        .map(|audit| {
-                            audit
-                                .findings
-                                .iter()
-                                .filter(|f| {
-                                    is_actionable_finding(f)
-                                        && f.human_decision == ReviewFindingHumanDecision::Approved
-                                })
-                                .map(|f| f.id)
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
+                let approved_finding_ids: Vec<i64> = state
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.detail.as_ref())
+                    .and_then(|d| d.latest_audit.as_ref())
+                    .filter(|audit| {
+                        audit.audit.id == audit_id && !is_audit_findings_cleared(audit.audit.status)
+                    })
+                    .map(|audit| {
+                        audit
+                            .findings
+                            .iter()
+                            .filter(|f| {
+                                is_actionable_finding(f)
+                                    && f.triage_status == ReviewFindingTriageStatus::Confirmed
+                            })
+                            .map(|f| f.id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if approved_finding_ids.is_empty() {
+                    push_timed_toast(
+                        state,
+                        ctx,
+                        ToastLevel::Warning,
+                        "No confirmed findings to send.",
+                    );
+                    continue;
+                }
                 let client = ctx.client.clone();
                 let tx = ctx.action_tx.clone();
                 tokio::spawn(async move {
@@ -317,13 +286,13 @@ pub(super) fn dispatch_effects(
                             review_id,
                             audit_id,
                             approved_finding_ids,
-                            use_queued,
+                            use_queued: false,
                         })
                         .await
                         .map_err(|e| e.to_string());
                     let _ = tx
                         .send(ActionResult::UpdatedAudit {
-                            message: "Fix plan submitted.",
+                            message: "Confirmed findings sent.",
                             result,
                         })
                         .await;
@@ -1044,5 +1013,146 @@ mod tests {
         sync_toast_expiry(&state, &mut ctx);
         assert!(state.toast.is_some());
         assert!(ctx.toast_expires_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn send_confirmed_posts_only_confirmed_ids_with_use_queued_false_and_aborts_when_empty() {
+        use ktui::api::{
+            ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
+            ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
+        };
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let make_finding = |id: i64, triage_status, duplicate_of_id, fixed_in_revision| {
+            ReviewFinding {
+                id,
+                audit_id: "aud_1".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 1,
+                reviewer: "agy".to_string(),
+                node_key: "agy".to_string(),
+                found_by_nodes: Vec::new(),
+                anchor_verified: None,
+                duplicate_of_id,
+                severity: ReviewFindingSeverity::High,
+                likelihood: ReviewFindingLikelihood::High,
+                category: ReviewFindingCategory::Bug,
+                file_path: "src/lib.rs".to_string(),
+                side: ReviewFindingSide::After,
+                start_line: 1,
+                end_line: 1,
+                code_snippet: String::new(),
+                title: format!("f{id}"),
+                body_md: String::new(),
+                trigger_md: String::new(),
+                suggested_fix_md: String::new(),
+                references: Vec::new(),
+                triage_status,
+                main_agent_note: String::new(),
+                human_decision: ReviewFindingHumanDecision::Pending,
+                fixed_in_revision,
+                created_at: ts(1_000),
+                updated_at: ts(1_000),
+            }
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let resp_body = serde_json::to_string(
+            &make_detail("rev_1", "Active", 1, Some(ReviewAuditStatus::FixesApproved))
+                .latest_audit
+                .expect("audit"),
+        )
+        .expect("json");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.expect("read");
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            stream.write_all(raw.as_bytes()).await.expect("write");
+            let _ = stream.shutdown().await;
+            req
+        });
+
+        let client = ApiClient::connect(&format!("http://{addr}")).expect("client");
+        let (action_tx, mut rx) = mpsc::channel(4);
+        let mut ctx = RuntimeContext {
+            client,
+            action_tx,
+            review_stream: None,
+            review_fetch_seq: 0,
+            toast_expires_at: None,
+            last_toast_seq: 0,
+            last_rex_status: None,
+            last_route: None,
+            resume_token: None,
+        };
+        let mut state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
+        );
+        if let Some(audit) = state
+            .detail
+            .as_mut()
+            .and_then(|d| d.detail.as_mut())
+            .and_then(|d| d.latest_audit.as_mut())
+        {
+            audit.findings = vec![
+                make_finding(10, ReviewFindingTriageStatus::Confirmed, None, 0),
+                make_finding(11, ReviewFindingTriageStatus::Pending, None, 0),
+                make_finding(12, ReviewFindingTriageStatus::Dismissed, None, 0),
+                make_finding(13, ReviewFindingTriageStatus::Confirmed, Some(10), 0),
+                make_finding(14, ReviewFindingTriageStatus::Confirmed, None, 1),
+            ];
+        }
+
+        let _ = dispatch_effects(
+            vec![RuntimeEffect::SendConfirmed {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+            }],
+            &mut state,
+            &mut ctx,
+        );
+        let raw_req = server.await.expect("server join");
+        let body = raw_req.split("\r\n\r\n").nth(1).expect("http body");
+        let payload: serde_json::Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(payload["audit_id"], "aud_1");
+        assert_eq!(payload["use_queued"], false);
+        assert_eq!(payload["approved_finding_ids"], serde_json::json!([10]));
+        let msg = rx.recv().await.expect("action result");
+        assert!(matches!(
+            msg,
+            ActionResult::UpdatedAudit {
+                message: "Confirmed findings sent.",
+                result: Ok(_)
+            }
+        ));
+
+        let mut empty_state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
+        );
+        let _ = dispatch_effects(
+            vec![RuntimeEffect::SendConfirmed {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
+            }],
+            &mut empty_state,
+            &mut ctx,
+        );
+        assert_eq!(
+            empty_state.toast.as_ref().map(|t| (t.level, t.message.as_str())),
+            Some((ToastLevel::Warning, "No confirmed findings to send."))
+        );
     }
 }

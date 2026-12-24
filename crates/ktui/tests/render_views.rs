@@ -687,6 +687,14 @@ fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
     if let Some(detail) = state.detail.as_mut() {
         detail.select_tab(DetailTab::Findings);
         detail.findings_node_filter = Some("agy:security".to_string());
+        detail.show_hidden_findings = false;
+    }
+    let default_text = buffer_text(&render_to_buffer(&state, 80, 24));
+    assert!(
+        default_text.contains("All:1") && default_text.contains("agy:security:1"),
+        "missing default actionable pill counts at 80x24:\n{default_text}"
+    );
+    if let Some(detail) = state.detail.as_mut() {
         detail.show_hidden_findings = true;
     }
 
@@ -702,8 +710,8 @@ fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
             "missing node filter pill at {w}x{h}:\n{text}"
         );
         assert!(
-            text.contains("All:1") && text.contains("agy:security:1"),
-            "missing per-node actionable count pills at {w}x{h}:\n{text}"
+            text.contains("All:2") && text.contains("agy:security:2"),
+            "missing per-node revealed count pills at {w}x{h}:\n{text}"
         );
         if w >= 110 {
             assert!(
@@ -720,12 +728,89 @@ fn findings_view_renders_summary_filter_hidden_toggle_detail_and_queue_bar() {
             "missing finding detail title at {w}x{h}:\n{text}"
         );
         assert!(
-            text.contains("Queue"),
-            "missing sticky fix-queue bar at {w}x{h}:\n{text}"
+            text.contains("Confirmed:"),
+            "missing sticky confirmed bar at {w}x{h}:\n{text}"
+        );
+        assert!(
+            text.contains("S:Send Confirmed"),
+            "missing S:Send Confirmed hint at {w}x{h}:\n{text}"
+        );
+        assert!(
+            !text.contains("f:Queue") && !text.contains("s:Skip") && !text.contains("F:Submit"),
+            "removed fix-queue shortcuts leaked into findings bar at {w}x{h}:\n{text}"
         );
         assert!(
             !text.contains("m:Ask") && !text.contains("g:Jump"),
             "removed shortcuts leaked into findings bar at {w}x{h}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn findings_clear_on_send_and_reveal_with_matching_pills_on_hidden_toggle() {
+    for (audit_status, expected_msg) in [
+        (
+            ReviewAuditStatus::FixesApproved,
+            "Fix plan sent to agent. Press h to view sent findings.",
+        ),
+        (
+            ReviewAuditStatus::Completed,
+            "Audit complete. Press h to view findings.",
+        ),
+    ] {
+        let mut state = sample_detail_with_graph(false);
+        if let Some(detail) = state.detail.as_mut() {
+            detail.select_tab(DetailTab::Findings);
+            detail.show_hidden_findings = false;
+            detail.findings_node_filter = None;
+            detail.selected_finding_index = 1;
+            detail.detail_scroll = 9;
+            if let Some(audit) = detail.detail.as_mut().and_then(|d| d.latest_audit.as_mut()) {
+                audit.audit.status = audit_status;
+                audit.findings[0].human_decision = ReviewFindingHumanDecision::Approved;
+            }
+        }
+        let (hidden_buf, hidden_layout) = render_to_buffer_and_layout(&state, 120, 30);
+        let hidden_text = buffer_text(&hidden_buf);
+        let list_area = hidden_layout.findings.list.expect("list area").area;
+        let list_text: String = (list_area.y + 1..list_area.y + list_area.height - 1)
+            .map(|y| {
+                (list_area.x + 1..list_area.x + list_area.width - 1)
+                    .map(|x| hidden_buf.cell((x, y)).expect("cell").symbol())
+                    .collect::<String>()
+            })
+            .map(|row| row.trim().to_string())
+            .filter(|row| !row.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            hidden_text.contains("Findings (0)") && hidden_text.contains("All:0"),
+            "expected cleared counts for {audit_status:?}:\n{hidden_text}"
+        );
+        assert!(
+            list_text.contains(expected_msg),
+            "missing empty message for {audit_status:?}: got '{list_text}'"
+        );
+        assert!(
+            hidden_text.contains("(sent)"),
+            "missing sent indicator for {audit_status:?}:\n{hidden_text}"
+        );
+
+        if let Some(detail) = state.detail.as_mut() {
+            detail.show_hidden_findings = true;
+        }
+        let shown_text = buffer_text(&render_to_buffer(&state, 120, 30));
+        assert!(
+            shown_text.contains("Findings (2)") && shown_text.contains("All:2"),
+            "expected revealed counts and pills for {audit_status:?}:\n{shown_text}"
+        );
+        assert!(
+            shown_text.contains("[FIX]"),
+            "expected [FIX] badge for approved finding:\n{shown_text}"
+        );
+        assert!(
+            !shown_text.contains("[PEND]"),
+            "unexpected [PEND] badge in list:\n{shown_text}"
         );
     }
 }
@@ -765,7 +850,7 @@ fn overview_view_renders_full_width_summary_tests_and_design_doc_hint() {
 
 #[test]
 fn modals_render_cleanly_at_80x24_and_160x45() {
-    let cases: [(&str, ModalState, &str); 4] = [
+    let cases: [(&str, ModalState, &str); 5] = [
         (
             "design doc",
             ModalState::DesignDoc { scroll: 0 },
@@ -781,12 +866,20 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
         ),
         ("help overlay", ModalState::Help, "Keybindings"),
         (
-            "submit fix plan",
-            ModalState::SubmitFixPlan {
-                queued_count: 1,
-                use_queued: true,
+            "confirm send confirmed without pending",
+            ModalState::ConfirmSendConfirmed {
+                confirmed_count: 2,
+                pending_count: 0,
             },
-            "Fix Plan",
+            "Send 2 confirmed finding(s) to the agent?",
+        ),
+        (
+            "confirm send confirmed with pending warning",
+            ModalState::ConfirmSendConfirmed {
+                confirmed_count: 1,
+                pending_count: 3,
+            },
+            "Note: 3 untriaged finding(s) will be skipped.",
         ),
     ];
 
@@ -800,6 +893,12 @@ fn modals_render_cleanly_at_80x24_and_160x45() {
                 text.contains(expected),
                 "modal '{name}' missing '{expected}' at {w}x{h}:\n{text}"
             );
+            if name == "confirm send confirmed without pending" {
+                assert!(
+                    !text.contains("untriaged finding(s) will be skipped"),
+                    "unexpected pending warning at {w}x{h}:\n{text}"
+                );
+            }
             if name == "help overlay" {
                 assert!(
                     text.contains("1-3: Tab")

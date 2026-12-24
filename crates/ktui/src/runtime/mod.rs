@@ -11,9 +11,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result};
 use crossterm::event::Event;
 use ktui::api::{
-    ApiClient, Review, ReviewAuditDetailResponse, ReviewDetail, ReviewFindingHumanDecision,
-    ReviewStatus, ReviewSummary, StreamEvent, WorkspaceRequest, WorkspaceStreamItem,
-    resolve_ktui_server_url,
+    ApiClient, Review, ReviewAuditDetailResponse, ReviewDetail, ReviewStatus, ReviewSummary,
+    StreamEvent, WorkspaceRequest, WorkspaceStreamItem, resolve_ktui_server_url,
 };
 use ktui::rex::{RexResumeToken, RexStatusReport};
 use ktui::state::{
@@ -66,18 +65,9 @@ pub(super) enum RuntimeEffect {
     CancelAudit {
         audit_id: String,
     },
-    SetFindingDecision {
-        finding_id: i64,
-        decision: ReviewFindingHumanDecision,
-    },
-    StageConfirmed {
+    SendConfirmed {
         review_id: String,
         audit_id: String,
-    },
-    SubmitFixPlan {
-        review_id: String,
-        audit_id: String,
-        use_queued: bool,
     },
 }
 

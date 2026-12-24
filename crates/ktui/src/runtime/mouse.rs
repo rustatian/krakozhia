@@ -146,27 +146,6 @@ fn handle_modal_mouse(
             }
             state.modal = Some(ModalState::DesignDoc { scroll });
         }
-        ModalState::SubmitFixPlan {
-            queued_count,
-            mut use_queued,
-        } => {
-            if scroll_dir.is_none() {
-                clicks.clear();
-                if let Some(rect) = layout.modal.submit_use_queued
-                    && rect_contains(rect, col, row)
-                {
-                    use_queued = true;
-                } else if let Some(rect) = layout.modal.submit_no_fixes
-                    && rect_contains(rect, col, row)
-                {
-                    use_queued = false;
-                }
-            }
-            state.modal = Some(ModalState::SubmitFixPlan {
-                queued_count,
-                use_queued,
-            });
-        }
         other => {
             if scroll_dir.is_none() {
                 clicks.clear();
@@ -651,7 +630,7 @@ mod tests {
                     base_revision: 0,
                     workflow_id: String::new(),
                     workflow_run_id: String::new(),
-                    status: ReviewAuditStatus::Completed,
+                    status: ReviewAuditStatus::AwaitingHuman,
                     triage_summary_md: String::new(),
                     error_message: String::new(),
                     graph_edges: vec![ReviewAuditGraphEdge {
@@ -1197,43 +1176,5 @@ mod tests {
                 scroll: MOUSE_SCROLL_LINES
             })
         ));
-
-        // SubmitFixPlan clicks toggle radio option.
-        let mut plan_state = sample_detail_state(DetailTab::Findings);
-        plan_state.modal = Some(ModalState::SubmitFixPlan {
-            queued_count: 2,
-            use_queued: true,
-        });
-        let s_layout = render_layout(&plan_state, 80, 24);
-        let no_fixes = s_layout.modal.submit_no_fixes.expect("no fixes rect");
-        let use_queued = s_layout.modal.submit_use_queued.expect("use queued rect");
-        let _ = handle_mouse_event(
-            &mut plan_state,
-            &s_layout,
-            &mut clicks,
-            left_click(no_fixes.x, no_fixes.y),
-            now,
-        );
-        assert_eq!(
-            plan_state.modal,
-            Some(ModalState::SubmitFixPlan {
-                queued_count: 2,
-                use_queued: false,
-            })
-        );
-        let _ = handle_mouse_event(
-            &mut plan_state,
-            &s_layout,
-            &mut clicks,
-            left_click(use_queued.x, use_queued.y),
-            now,
-        );
-        assert_eq!(
-            plan_state.modal,
-            Some(ModalState::SubmitFixPlan {
-                queued_count: 2,
-                use_queued: true,
-            })
-        );
     }
 }

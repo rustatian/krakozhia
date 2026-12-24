@@ -7,11 +7,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap};
 
 use crate::api::{
-    ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
-    ReviewFindingTriageStatus, finding_effective_node_key, finding_matches_node_filter,
+    ReviewAuditStatus, ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
+    ReviewFindingLikelihood, ReviewFindingTriageStatus, finding_effective_node_key,
+    finding_matches_node_filter,
 };
 use crate::state::{
-    AppState, DetailState, FindingsPane, can_interact_with_fix_queue, is_actionable_finding,
+    AppState, DetailState, FindingsPane, can_send_confirmed_findings, is_actionable_finding,
+    is_audit_findings_cleared, is_finding_visible_by_default,
 };
 
 use super::layout::{
@@ -24,53 +26,55 @@ use super::theme::{
     severity_badge, truncate_chars, wrapped_line_count,
 };
 
-/// Counts findings grouped by fix-queue decision.
+/// Counts actionable primary unfixed findings relevant to `S:Send Confirmed`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct QueueCounts {
-    pub approved: usize,
-    pub rejected: usize,
+pub struct ConfirmedSendCounts {
+    pub confirmed: usize,
     pub pending: usize,
-    pub eligible: usize,
 }
 
-/// Returns findings visible under the active node filter and hidden toggle.
+/// Returns findings visible under the active audit status, node filter, and hidden toggle.
 pub fn visible_findings(detail_state: &DetailState) -> Vec<&ReviewFinding> {
-    let Some(findings) = detail_state
+    let Some(audit) = detail_state
         .detail
         .as_ref()
         .and_then(|d| d.latest_audit.as_ref())
-        .map(|a| a.findings.as_slice())
     else {
         return Vec::new();
     };
     let node_filter = detail_state.findings_node_filter.as_deref();
-    findings
+    audit
+        .findings
         .iter()
-        .filter(|finding| detail_state.show_hidden_findings || is_actionable_finding(finding))
+        .filter(|finding| {
+            detail_state.show_hidden_findings
+                || is_finding_visible_by_default(audit.audit.status, finding)
+        })
         .filter(|finding| node_filter.is_none_or(|key| finding_matches_node_filter(finding, key)))
         .collect()
 }
 
-/// Computes fix-queue counts across actionable findings of the loaded audit.
-pub fn queue_counts(detail_state: &DetailState) -> QueueCounts {
-    let mut counts = QueueCounts::default();
-    let Some(findings) = detail_state
+/// Computes confirmed and pending counts across active actionable findings of the loaded audit.
+pub fn confirmed_send_counts(detail_state: &DetailState) -> ConfirmedSendCounts {
+    let mut counts = ConfirmedSendCounts::default();
+    let Some(audit) = detail_state
         .detail
         .as_ref()
         .and_then(|d| d.latest_audit.as_ref())
-        .map(|a| a.findings.as_slice())
     else {
         return counts;
     };
-    for finding in findings {
+    if is_audit_findings_cleared(audit.audit.status) {
+        return counts;
+    }
+    for finding in &audit.findings {
         if !is_actionable_finding(finding) {
             continue;
         }
-        counts.eligible += 1;
-        match finding.human_decision {
-            ReviewFindingHumanDecision::Approved => counts.approved += 1,
-            ReviewFindingHumanDecision::Rejected => counts.rejected += 1,
-            ReviewFindingHumanDecision::Pending => counts.pending += 1,
+        match finding.triage_status {
+            ReviewFindingTriageStatus::Confirmed => counts.confirmed += 1,
+            ReviewFindingTriageStatus::Pending => counts.pending += 1,
+            ReviewFindingTriageStatus::Dismissed => {}
         }
     }
     counts
@@ -100,7 +104,7 @@ pub fn render_findings(
     };
     let Some(audit) = detail.latest_audit.as_ref() else {
         frame.render_widget(
-            Paragraph::new("No audit yet. Press u to run an audit.")
+            Paragraph::new("No audit yet.")
                 .style(muted_style())
                 .block(Block::default().borders(Borders::ALL).title(" Findings ")),
             area,
@@ -144,12 +148,26 @@ pub fn render_findings(
             .split(chunks[1]);
         (split[0], split[1])
     };
+    let empty_message = if !detail_state.show_hidden_findings {
+        match audit.audit.status {
+            ReviewAuditStatus::FixesApproved => {
+                "Fix plan sent to agent. Press h to view sent findings."
+            }
+            ReviewAuditStatus::Completed if !audit.findings.is_empty() => {
+                "Audit complete. Press h to view findings."
+            }
+            _ => "No findings match the current filter.",
+        }
+    } else {
+        "No findings match the current filter."
+    };
     render_findings_list(
         frame,
         list_area,
         &findings,
         detail_state.selected_finding_index,
         list_focused,
+        empty_message,
         layout,
     );
     let selected = findings
@@ -168,14 +186,15 @@ pub fn render_findings(
         layout,
     );
 
-    let counts = queue_counts(detail_state);
-    let interactive = can_interact_with_fix_queue(
+    let counts = confirmed_send_counts(detail_state);
+    let sent = is_audit_findings_cleared(audit.audit.status);
+    let interactive = can_send_confirmed_findings(
         detail.review.status,
         audit.audit.status,
-        counts.eligible,
+        counts.confirmed,
         detail.agent_online,
     );
-    render_queue_bar(frame, chunks[2], counts, interactive);
+    render_queue_bar(frame, chunks[2], counts, sent, interactive);
 }
 
 fn render_summary_strip(
@@ -190,19 +209,20 @@ fn render_summary_strip(
     } else {
         markdown_plain_excerpt(triage_summary_md, area.width.saturating_sub(4) as usize)
     };
-    let mut actionable_total = 0usize;
+    let mut visible_total = 0usize;
     let mut node_counts: BTreeMap<String, usize> = BTreeMap::new();
-    if let Some(findings) = detail_state
+    if let Some(audit) = detail_state
         .detail
         .as_ref()
         .and_then(|d| d.latest_audit.as_ref())
-        .map(|a| a.findings.as_slice())
     {
-        for finding in findings {
-            if !is_actionable_finding(finding) {
+        for finding in &audit.findings {
+            let visible = detail_state.show_hidden_findings
+                || is_finding_visible_by_default(audit.audit.status, finding);
+            if !visible {
                 continue;
             }
-            actionable_total += 1;
+            visible_total += 1;
             let mut producers = BTreeSet::new();
             let primary = finding_effective_node_key(finding).trim();
             if !primary.is_empty() {
@@ -248,7 +268,7 @@ fn render_summary_strip(
             }
         };
     push_pill(
-        format!(" All:{actionable_total} "),
+        format!(" All:{visible_total} "),
         if active_filter.is_none() {
             active_style
         } else {
@@ -314,6 +334,7 @@ fn render_findings_list(
     findings: &[&ReviewFinding],
     raw_selected: usize,
     focused: bool,
+    empty_message: &str,
     layout: &mut FindingsLayout,
 ) {
     let block = Block::default()
@@ -334,8 +355,9 @@ fn render_findings_list(
             total_items: 0,
         });
         frame.render_widget(
-            Paragraph::new("No findings match the current filter.")
+            Paragraph::new(empty_message)
                 .style(muted_style())
+                .wrap(Wrap { trim: false })
                 .block(block),
             area,
         );
@@ -365,7 +387,6 @@ fn render_findings_list(
         .map(|(idx, finding)| {
             let (sev_label, sev_color) = severity_badge(finding.severity);
             let (tri_label, tri_color) = super::theme::triage_badge(finding.triage_status);
-            let (dec_label, dec_color) = super::theme::decision_badge(finding.human_decision);
             let style = if idx == selected {
                 selected_style()
             } else {
@@ -380,15 +401,21 @@ fn render_findings_list(
                 "{}{dup_tag}",
                 truncate_chars(&finding.title, title_w.max(8))
             );
-            ListItem::new(Line::from(vec![
+            let mut spans = vec![
                 badge_span(sev_label, sev_color),
                 Span::raw(" "),
                 Span::styled(tri_label, Style::new().fg(tri_color)),
                 Span::raw(" "),
-                Span::styled(format!("[{dec_label}] "), Style::new().fg(dec_color)),
-                Span::raw(title),
-            ]))
-            .style(style)
+            ];
+            if finding.human_decision != ReviewFindingHumanDecision::Pending {
+                let (dec_label, dec_color) = super::theme::decision_badge(finding.human_decision);
+                spans.push(Span::styled(
+                    format!("[{dec_label}] "),
+                    Style::new().fg(dec_color),
+                ));
+            }
+            spans.push(Span::raw(title));
+            ListItem::new(Line::from(spans)).style(style)
         })
         .collect();
     frame.render_widget(List::new(items).block(block), area);
@@ -634,27 +661,30 @@ fn render_finding_detail(
     );
 }
 
-fn render_queue_bar(frame: &mut Frame<'_>, area: Rect, counts: QueueCounts, interactive: bool) {
-    let mode_note = if interactive { "ready" } else { "read-only" };
+fn render_queue_bar(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    counts: ConfirmedSendCounts,
+    sent: bool,
+    interactive: bool,
+) {
+    let mode_note = if sent {
+        "sent"
+    } else if interactive {
+        "ready"
+    } else {
+        "read-only"
+    };
     let line1 = Line::from(vec![
         Span::styled(
-            " Fix Queue: ",
+            format!(" Confirmed: {}  ", counts.confirmed),
             Style::new().fg(FG_TEXT).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("queued:{} ", counts.approved),
-            Style::new().fg(FG_SUCCESS),
-        ),
-        Span::styled(format!("skip:{} ", counts.rejected), muted_style()),
-        Span::styled(
-            format!("pending:{} ", counts.pending),
-            Style::new().fg(FG_WARNING),
         ),
         Span::styled(format!("({mode_note})"), muted_style()),
     ]);
     let line2 = Line::from(Span::styled(
         truncate_chars(
-            " Tab:Pane  f:Queue  s:Skip  0:Reset  S:Stage Confirmed  F:Submit Plan  h:Hidden  c:Clear",
+            " Tab:Pane  S:Send Confirmed  h:Hidden  c:Clear",
             area.width as usize,
         ),
         muted_style(),

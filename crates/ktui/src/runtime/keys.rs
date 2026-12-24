@@ -1,11 +1,11 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ktui::api::ReviewFindingHumanDecision;
+use ktui::api::ReviewStatus;
 use ktui::state::{
     AppState, DetailState, DetailTab, FindingsPane, FocusPane, InboxStatusFilter, ModalState,
-    Route, ToastLevel, build_review_graph_layout, can_approve_summary, can_interact_with_fix_queue,
-    is_blocking_audit_status,
+    Route, ToastLevel, build_review_graph_layout, can_approve_summary, can_send_confirmed_findings,
+    is_audit_findings_cleared, is_blocking_audit_status,
 };
-use ktui::ui::findings::{queue_counts, visible_findings};
+use ktui::ui::findings::{confirmed_send_counts, visible_findings};
 use ktui::ui::graph::flattened_nodes;
 
 use super::RuntimeEffect;
@@ -143,34 +143,26 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             }
             _ => state.modal = Some(ModalState::DesignDoc { scroll }),
         },
-        ModalState::SubmitFixPlan {
-            queued_count,
-            mut use_queued,
+        ModalState::ConfirmSendConfirmed {
+            confirmed_count,
+            pending_count,
         } => match key.code {
-            KeyCode::Esc => close_focus(state),
-            KeyCode::Tab | KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k') => {
-                use_queued = !use_queued;
-                state.modal = Some(ModalState::SubmitFixPlan {
-                    queued_count,
-                    use_queued,
-                });
-            }
-            KeyCode::Enter => {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 close_focus(state);
                 if let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref())
                     && let Some(audit) = detail.latest_audit.as_ref()
                 {
-                    effects.push(RuntimeEffect::SubmitFixPlan {
+                    effects.push(RuntimeEffect::SendConfirmed {
                         review_id: detail.review.id.clone(),
                         audit_id: audit.audit.id.clone(),
-                        use_queued,
                     });
                 }
             }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => close_focus(state),
             _ => {
-                state.modal = Some(ModalState::SubmitFixPlan {
-                    queued_count,
-                    use_queued,
+                state.modal = Some(ModalState::ConfirmSendConfirmed {
+                    confirmed_count,
+                    pending_count,
                 });
             }
         },
@@ -276,7 +268,7 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             if let Some(summary) = state.inbox.selected_review() {
                 effects.push(RuntimeEffect::UpdateReviewStatus {
                     review_id: summary.review.id.clone(),
-                    status: ktui::api::ReviewStatus::Archived,
+                    status: ReviewStatus::Archived,
                     expected_revision: summary.review.current_revision,
                 });
             }
@@ -344,7 +336,7 @@ fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runt
         .map_or(DetailTab::Graph, |d| d.active_tab);
     match tab {
         DetailTab::Graph => handle_graph_key(state, key),
-        DetailTab::Findings => handle_findings_key(state, key, effects),
+        DetailTab::Findings => handle_findings_key(state, key),
         DetailTab::Overview => handle_overview_key(state, key),
     }
 }
@@ -424,40 +416,11 @@ fn handle_graph_key(state: &mut AppState, key: KeyEvent) {
     }
 }
 
-fn require_fix_queue_writable(state: &mut AppState) -> Option<String> {
-    let detail_state = state.detail.as_ref()?;
-    let detail = detail_state.detail.as_ref()?;
-    let Some(audit) = detail.latest_audit.as_ref() else {
-        state.set_toast(ToastLevel::Info, "No audit available for fix queue.");
-        return None;
-    };
-    let counts = queue_counts(detail_state);
-    if !can_interact_with_fix_queue(
-        detail.review.status,
-        audit.audit.status,
-        counts.eligible,
-        detail.agent_online,
-    ) {
-        state.set_toast(ToastLevel::Warning, "Fix queue is read-only.");
-        return None;
-    }
-    Some(audit.audit.id.clone())
-}
-
-fn handle_findings_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
+fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
     let Some(detail_state) = state.detail.as_ref() else {
         return;
     };
-    let findings = visible_findings(detail_state);
-    let selected_id = findings
-        .get(
-            detail_state
-                .selected_finding_index
-                .min(findings.len().saturating_sub(1)),
-        )
-        .map(|f| f.id);
-    let review_id = detail_state.review_id.clone();
-    let finding_count = findings.len();
+    let finding_count = visible_findings(detail_state).len();
 
     match key.code {
         KeyCode::Tab | KeyCode::BackTab => {
@@ -479,43 +442,55 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Ru
                 detail_state.detail_scroll = 0;
             }
         }
-        KeyCode::Char('f') | KeyCode::Char('s') | KeyCode::Char('0') => {
-            if require_fix_queue_writable(state).is_none() {
-                return;
-            }
-            let decision = match key.code {
-                KeyCode::Char('f') => ReviewFindingHumanDecision::Approved,
-                KeyCode::Char('s') => ReviewFindingHumanDecision::Rejected,
-                _ => ReviewFindingHumanDecision::Pending,
-            };
-            if let Some(finding_id) = selected_id {
-                effects.push(RuntimeEffect::SetFindingDecision {
-                    finding_id,
-                    decision,
-                });
-            }
-        }
         KeyCode::Char('S') => {
-            let Some(audit_id) = require_fix_queue_writable(state) else {
+            let Some(detail_state) = state.detail.as_ref() else {
                 return;
             };
-            effects.push(RuntimeEffect::StageConfirmed {
-                review_id,
-                audit_id,
-            });
-        }
-        KeyCode::Char('F') => {
-            if require_fix_queue_writable(state).is_none() {
+            let Some(detail) = detail_state.detail.as_ref() else {
+                return;
+            };
+            let Some(audit) = detail.latest_audit.as_ref() else {
+                state.set_toast(ToastLevel::Info, "No audit available.");
+                return;
+            };
+            if is_audit_findings_cleared(audit.audit.status) {
+                state.set_toast(ToastLevel::Info, "Fix plan already sent.");
                 return;
             }
-            if let Some(detail_state) = state.detail.as_ref() {
-                let counts = queue_counts(detail_state);
-                state.modal = Some(ModalState::SubmitFixPlan {
-                    queued_count: counts.approved,
-                    use_queued: counts.approved > 0,
-                });
-                state.focus = FocusPane::Modal;
+            if is_blocking_audit_status(audit.audit.status)
+                && (audit.audit.status != ktui::api::ReviewAuditStatus::AwaitingTriage
+                    || detail.agent_online)
+            {
+                state.set_toast(ToastLevel::Warning, "Wait for audit triage before sending.");
+                return;
             }
+            if matches!(
+                detail.review.status,
+                ReviewStatus::Approved | ReviewStatus::Archived
+            ) {
+                state.set_toast(ToastLevel::Warning, "Cannot send findings for a closed review.");
+                return;
+            }
+            let counts = confirmed_send_counts(detail_state);
+            if !can_send_confirmed_findings(
+                detail.review.status,
+                audit.audit.status,
+                counts.confirmed,
+                detail.agent_online,
+            ) {
+                let message = if counts.confirmed == 0 {
+                    "No confirmed findings to send."
+                } else {
+                    "Audit is not ready to send findings."
+                };
+                state.set_toast(ToastLevel::Info, message);
+                return;
+            }
+            state.modal = Some(ModalState::ConfirmSendConfirmed {
+                confirmed_count: counts.confirmed,
+                pending_count: counts.pending,
+            });
+            state.focus = FocusPane::Modal;
         }
         _ => {
             if let Some(detail_state) = state.detail.as_mut() {
@@ -552,9 +527,10 @@ mod tests {
     use chrono::{DateTime, Utc};
     use ktui::api::{
         Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditStatus,
-        ReviewDetail, ReviewFinding, ReviewFindingCategory, ReviewFindingLikelihood,
-        ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus, ReviewRevision,
-        ReviewRevisionInfo, ReviewStatus, RevisionStatus, SnapshotOrigin,
+        ReviewDetail, ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
+        ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
+        ReviewFindingTriageStatus, ReviewRevision, ReviewRevisionInfo, RevisionStatus,
+        SnapshotOrigin,
     };
 
     use super::*;
@@ -718,66 +694,130 @@ mod tests {
     }
 
     #[test]
-    fn findings_f_queues_fix_without_quitting_and_q_quits() {
-        let mut state = state_with_findings(
+    fn findings_send_confirmed_opens_modal_and_blocks_invalid_states() {
+        let mut ready = state_with_findings(
             ReviewStatus::Open,
             Some(ReviewAuditStatus::AwaitingHuman),
             true,
         );
-        let queue_effects = handle_key_event(&mut state, key(KeyCode::Char('f')));
+        if let Some(audit) = ready
+            .detail
+            .as_mut()
+            .and_then(|d| d.detail.as_mut())
+            .and_then(|d| d.latest_audit.as_mut())
+        {
+            let mut pending = make_finding(78, 9);
+            pending.triage_status = ReviewFindingTriageStatus::Pending;
+            audit.findings.push(pending);
+        }
+        let fx = handle_key_event(&mut ready, key(KeyCode::Char('S')));
+        assert!(fx.is_empty());
+        assert_eq!(ready.focus, FocusPane::Modal);
         assert_eq!(
-            queue_effects,
-            vec![RuntimeEffect::SetFindingDecision {
-                finding_id: 77,
-                decision: ReviewFindingHumanDecision::Approved,
+            ready.modal,
+            Some(ModalState::ConfirmSendConfirmed {
+                confirmed_count: 1,
+                pending_count: 1,
+            })
+        );
+        let confirm_fx = handle_key_event(&mut ready, key(KeyCode::Enter));
+        assert_eq!(
+            confirm_fx,
+            vec![RuntimeEffect::SendConfirmed {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_1".to_string(),
             }]
         );
+        assert!(ready.modal.is_none());
+        assert_eq!(ready.focus, FocusPane::Main);
 
-        let quit_effects = handle_key_event(&mut state, key(KeyCode::Char('q')));
-        assert_eq!(quit_effects, vec![RuntimeEffect::Quit]);
-    }
+        for code in [
+            KeyCode::Char('f'),
+            KeyCode::Char('s'),
+            KeyCode::Char('0'),
+            KeyCode::Char('F'),
+        ] {
+            let mut state = state_with_findings(
+                ReviewStatus::Open,
+                Some(ReviewAuditStatus::AwaitingHuman),
+                true,
+            );
+            let effects = handle_key_event(&mut state, key(code));
+            assert!(effects.is_empty(), "removed key {code:?} emitted {effects:?}");
+            assert!(state.modal.is_none(), "removed key {code:?} opened modal");
+        }
 
-    #[test]
-    fn fix_queue_keys_are_blocked_when_read_only_or_without_audit() {
         let cases = [
             (
                 "awaiting triage while agent online",
                 ReviewStatus::Open,
                 Some(ReviewAuditStatus::AwaitingTriage),
                 true,
+                true,
+                "Wait for audit triage before sending.",
             ),
             (
-                "approved review",
+                "already sent",
+                ReviewStatus::Open,
+                Some(ReviewAuditStatus::FixesApproved),
+                false,
+                true,
+                "Fix plan already sent.",
+            ),
+            (
+                "no confirmed findings",
+                ReviewStatus::Open,
+                Some(ReviewAuditStatus::AwaitingHuman),
+                false,
+                false,
+                "No confirmed findings to send.",
+            ),
+            (
+                "failed audit not ready",
+                ReviewStatus::Open,
+                Some(ReviewAuditStatus::Failed),
+                false,
+                true,
+                "Audit is not ready to send findings.",
+            ),
+            (
+                "closed review",
                 ReviewStatus::Approved,
                 Some(ReviewAuditStatus::AwaitingHuman),
                 false,
+                true,
+                "Cannot send findings for a closed review.",
             ),
-            ("no audit loaded", ReviewStatus::Open, None, false),
+            (
+                "no audit loaded",
+                ReviewStatus::Open,
+                None,
+                false,
+                true,
+                "No audit available.",
+            ),
         ];
 
-        for (name, review_status, audit_status, agent_online) in cases {
-            for code in [
-                KeyCode::Char('f'),
-                KeyCode::Char('s'),
-                KeyCode::Char('0'),
-                KeyCode::Char('S'),
-                KeyCode::Char('F'),
-            ] {
-                let mut state = state_with_findings(review_status, audit_status, agent_online);
-                let effects = handle_key_event(&mut state, key(code));
-                assert!(
-                    effects.is_empty(),
-                    "case '{name}' key '{code:?}' emitted {effects:?}"
-                );
-                assert!(
-                    state.modal.is_none(),
-                    "case '{name}' key '{code:?}' opened modal"
-                );
-                assert!(
-                    state.toast.is_some(),
-                    "case '{name}' key '{code:?}' missing warning toast"
-                );
+        for (name, review_status, audit_status, agent_online, keep_confirmed, expected_msg) in cases
+        {
+            let mut state = state_with_findings(review_status, audit_status, agent_online);
+            if !keep_confirmed
+                && let Some(audit) = state
+                    .detail
+                    .as_mut()
+                    .and_then(|d| d.detail.as_mut())
+                    .and_then(|d| d.latest_audit.as_mut())
+            {
+                audit.findings[0].triage_status = ReviewFindingTriageStatus::Pending;
             }
+            let effects = handle_key_event(&mut state, key(KeyCode::Char('S')));
+            assert!(effects.is_empty(), "{name}: emitted {effects:?}");
+            assert!(state.modal.is_none(), "{name}: opened modal");
+            assert_eq!(
+                state.toast.as_ref().map(|t| t.message.as_str()),
+                Some(expected_msg),
+                "{name}"
+            );
         }
     }
 
@@ -895,30 +935,6 @@ mod tests {
         let _ = handle_key_event(&mut state, key(KeyCode::Char('K')));
         assert_eq!(state.detail.as_ref().map(|d| d.detail_scroll), Some(0));
 
-        let fx_queue = handle_key_event(&mut state, key(KeyCode::Char('f')));
-        assert_eq!(
-            fx_queue,
-            vec![RuntimeEffect::SetFindingDecision {
-                finding_id: 101,
-                decision: ReviewFindingHumanDecision::Approved,
-            }]
-        );
-        let fx_skip = handle_key_event(&mut state, key(KeyCode::Char('s')));
-        assert_eq!(
-            fx_skip,
-            vec![RuntimeEffect::SetFindingDecision {
-                finding_id: 101,
-                decision: ReviewFindingHumanDecision::Rejected,
-            }]
-        );
-        let fx_reset = handle_key_event(&mut state, key(KeyCode::Char('0')));
-        assert_eq!(
-            fx_reset,
-            vec![RuntimeEffect::SetFindingDecision {
-                finding_id: 101,
-                decision: ReviewFindingHumanDecision::Pending,
-            }]
-        );
         let _ = handle_key_event(&mut state, key(KeyCode::Char('h')));
         assert!(
             state

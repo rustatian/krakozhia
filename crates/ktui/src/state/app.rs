@@ -63,9 +63,9 @@ pub enum ModalState {
     DesignDoc {
         scroll: usize,
     },
-    SubmitFixPlan {
-        queued_count: usize,
-        use_queued: bool,
+    ConfirmSendConfirmed {
+        confirmed_count: usize,
+        pending_count: usize,
     },
 }
 
@@ -229,7 +229,7 @@ impl AppState {
             Some(
                 ModalState::ConfirmDelete { .. }
                     | ModalState::DesignDoc { .. }
-                    | ModalState::SubmitFixPlan { .. }
+                    | ModalState::ConfirmSendConfirmed { .. }
             )
         ) {
             self.modal = None;

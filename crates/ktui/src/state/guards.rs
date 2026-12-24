@@ -29,14 +29,30 @@ pub fn is_actionable_finding(finding: &ReviewFinding) -> bool {
             || finding.human_decision == ReviewFindingHumanDecision::Approved)
 }
 
-/// Returns true when the human reviewer can interact with the fix queue bar.
-pub fn can_interact_with_fix_queue(
+/// Returns true when an audit's findings are cleared from the default list.
+pub fn is_audit_findings_cleared(status: ReviewAuditStatus) -> bool {
+    matches!(
+        status,
+        ReviewAuditStatus::FixesApproved | ReviewAuditStatus::Completed
+    )
+}
+
+/// Returns true when a finding is visible in the default `2:Findings` view.
+pub fn is_finding_visible_by_default(
+    audit_status: ReviewAuditStatus,
+    finding: &ReviewFinding,
+) -> bool {
+    !is_audit_findings_cleared(audit_status) && is_actionable_finding(finding)
+}
+
+/// Returns true when `S:Send Confirmed` can send confirmed findings for the audit.
+pub fn can_send_confirmed_findings(
     review_status: ReviewStatus,
     audit_status: ReviewAuditStatus,
-    eligible_count: usize,
+    confirmed_count: usize,
     agent_online: bool,
 ) -> bool {
-    if eligible_count == 0
+    if confirmed_count == 0
         || matches!(
             review_status,
             ReviewStatus::Approved | ReviewStatus::Archived
@@ -217,68 +233,73 @@ mod tests {
     }
 
     #[test]
-    fn can_interact_with_fix_queue_table() {
+    fn is_finding_visible_by_default_hides_sent_and_completed_audits() {
+        let confirmed = ReviewFinding {
+            id: 1,
+            audit_id: "aud_1".to_string(),
+            review_id: "rev_1".to_string(),
+            revision: 1,
+            reviewer: "agy".to_string(),
+            node_key: "agy:security".to_string(),
+            found_by_nodes: Vec::new(),
+            anchor_verified: None,
+            duplicate_of_id: None,
+            severity: ReviewFindingSeverity::High,
+            likelihood: ReviewFindingLikelihood::High,
+            category: ReviewFindingCategory::Security,
+            file_path: String::new(),
+            side: ReviewFindingSide::After,
+            start_line: 0,
+            end_line: 0,
+            code_snippet: String::new(),
+            title: String::new(),
+            body_md: String::new(),
+            trigger_md: String::new(),
+            suggested_fix_md: String::new(),
+            references: Vec::new(),
+            triage_status: ReviewFindingTriageStatus::Confirmed,
+            main_agent_note: String::new(),
+            human_decision: ReviewFindingHumanDecision::Pending,
+            fixed_in_revision: 0,
+            created_at: ts(),
+            updated_at: ts(),
+        };
+        let mut dismissed = confirmed.clone();
+        dismissed.triage_status = ReviewFindingTriageStatus::Dismissed;
+        let mut dup = confirmed.clone();
+        dup.duplicate_of_id = Some(1);
+        let mut fixed = confirmed.clone();
+        fixed.fixed_in_revision = 2;
+
         let cases = [
-            (
-                "awaiting human with eligible findings",
-                ReviewStatus::Open,
-                ReviewAuditStatus::AwaitingHuman,
-                2,
-                true,
-                true,
-            ),
-            (
-                "awaiting triage while agent offline allows interaction",
-                ReviewStatus::ChangesRequested,
-                ReviewAuditStatus::AwaitingTriage,
-                1,
-                false,
-                true,
-            ),
-            (
-                "awaiting triage while agent online blocks interaction",
-                ReviewStatus::Open,
-                ReviewAuditStatus::AwaitingTriage,
-                1,
-                true,
-                false,
-            ),
-            (
-                "zero eligible findings blocks interaction",
-                ReviewStatus::Open,
-                ReviewAuditStatus::AwaitingHuman,
-                0,
-                false,
-                false,
-            ),
-            (
-                "approved review blocks interaction",
-                ReviewStatus::Approved,
-                ReviewAuditStatus::AwaitingHuman,
-                2,
-                false,
-                false,
-            ),
-            (
-                "archived review blocks interaction",
-                ReviewStatus::Archived,
-                ReviewAuditStatus::AwaitingHuman,
-                2,
-                false,
-                false,
-            ),
-            (
-                "reviewing audit blocks interaction",
-                ReviewStatus::Open,
-                ReviewAuditStatus::Reviewing,
-                2,
-                false,
-                false,
-            ),
+            ("awaiting human confirmed", ReviewAuditStatus::AwaitingHuman, &confirmed, true),
+            ("awaiting triage confirmed", ReviewAuditStatus::AwaitingTriage, &confirmed, true),
+            ("fixes approved clears confirmed", ReviewAuditStatus::FixesApproved, &confirmed, false),
+            ("completed clears confirmed", ReviewAuditStatus::Completed, &confirmed, false),
+            ("awaiting human hides dismissed", ReviewAuditStatus::AwaitingHuman, &dismissed, false),
+            ("awaiting human hides dup", ReviewAuditStatus::AwaitingHuman, &dup, false),
+            ("awaiting human hides fixed", ReviewAuditStatus::AwaitingHuman, &fixed, false),
         ];
-        for (name, review_status, audit_status, eligible, online, expected) in cases {
+        for (name, status, finding, expected) in cases {
+            assert_eq!(is_finding_visible_by_default(status, finding), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn can_send_confirmed_findings_table() {
+        let cases = [
+            ("awaiting human with confirmed", ReviewStatus::Open, ReviewAuditStatus::AwaitingHuman, 2, true, true),
+            ("awaiting triage offline with confirmed", ReviewStatus::ChangesRequested, ReviewAuditStatus::AwaitingTriage, 1, false, true),
+            ("awaiting triage online blocks", ReviewStatus::Open, ReviewAuditStatus::AwaitingTriage, 1, true, false),
+            ("zero confirmed blocks", ReviewStatus::Open, ReviewAuditStatus::AwaitingHuman, 0, false, false),
+            ("fixes approved blocks", ReviewStatus::Open, ReviewAuditStatus::FixesApproved, 2, false, false),
+            ("completed blocks", ReviewStatus::Open, ReviewAuditStatus::Completed, 2, false, false),
+            ("approved review blocks", ReviewStatus::Approved, ReviewAuditStatus::AwaitingHuman, 2, false, false),
+            ("archived review blocks", ReviewStatus::Archived, ReviewAuditStatus::AwaitingHuman, 2, false, false),
+        ];
+        for (name, review_status, audit_status, confirmed, online, expected) in cases {
             assert_eq!(
-                can_interact_with_fix_queue(review_status, audit_status, eligible, online),
+                can_send_confirmed_findings(review_status, audit_status, confirmed, online),
                 expected,
                 "{name}"
             );

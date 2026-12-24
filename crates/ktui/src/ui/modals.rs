@@ -9,8 +9,8 @@ use crate::state::{AppState, ModalState};
 use super::layout::{ModalLayout, ScrollRegion};
 use super::markdown::render_markdown;
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_ERROR, FG_TEXT, centered_rect, focused_border_style, muted_style,
-    sanitize_terminal_text, selected_style, truncate_chars, wrapped_line_count,
+    BG_PANEL, FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_TEXT, FG_WARNING, centered_rect,
+    focused_border_style, muted_style, sanitize_terminal_text, truncate_chars, wrapped_line_count,
 };
 
 /// Renders the active modal dialog over the current screen.
@@ -29,10 +29,10 @@ pub fn render_modal(frame: &mut Frame<'_>, area: Rect, state: &AppState, layout:
         }
         ModalState::Search { query } => render_search(frame, area, query, layout),
         ModalState::DesignDoc { scroll } => render_design_doc(frame, area, state, *scroll, layout),
-        ModalState::SubmitFixPlan {
-            queued_count,
-            use_queued,
-        } => render_submit_fix_plan(frame, area, *queued_count, *use_queued, layout),
+        ModalState::ConfirmSendConfirmed {
+            confirmed_count,
+            pending_count,
+        } => render_confirm_send_confirmed(frame, area, *confirmed_count, *pending_count, layout),
     }
 }
 
@@ -88,8 +88,7 @@ fn render_help(frame: &mut Frame<'_>, area: Rect, layout: &mut ModalLayout) {
             "2:Findings",
             Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Tab: Pane  f: Queue  s: Skip"),
-        Line::from("  0: Reset  S: Stage  F: Plan"),
+        Line::from("  Tab: Pane  S: Send Confirmed"),
         Line::from("  h: Hidden  c: Clear"),
         Line::default(),
         Line::from(Span::styled(
@@ -189,47 +188,31 @@ fn render_design_doc(
     );
 }
 
-fn render_submit_fix_plan(
+fn render_confirm_send_confirmed(
     frame: &mut Frame<'_>,
     area: Rect,
-    queued_count: usize,
-    use_queued: bool,
+    confirmed_count: usize,
+    pending_count: usize,
     layout: &mut ModalLayout,
 ) {
-    let inner = modal_frame(frame, area, 62, 36, "Submit Fix Plan", layout);
-    if inner.height >= 2 {
-        layout.submit_use_queued = Some(Rect::new(inner.x, inner.y, inner.width, 1));
-        layout.submit_no_fixes = Some(Rect::new(
-            inner.x,
-            inner.y.saturating_add(1),
-            inner.width,
-            1,
-        ));
-    }
-    let queued_marker = if use_queued { "●" } else { "○" };
-    let none_marker = if use_queued { "○" } else { "●" };
-    let lines = vec![
+    let inner = modal_frame(frame, area, 64, 34, "Send Confirmed Findings", layout);
+    let mut lines = vec![
         Line::from(Span::styled(
-            format!("{queued_marker} Use queued fixes ({queued_count})"),
-            if use_queued {
-                selected_style()
-            } else {
-                Style::default()
-            },
-        )),
-        Line::from(Span::styled(
-            format!("{none_marker} No fixes needed"),
-            if use_queued {
-                Style::default()
-            } else {
-                selected_style()
-            },
+            format!("Send {confirmed_count} confirmed finding(s) to the agent?"),
+            Style::new().fg(FG_SUCCESS).add_modifier(Modifier::BOLD),
         )),
         Line::default(),
-        Line::from(Span::styled(
-            "[Tab/j/k: Choose]   [Enter: Submit]   [Esc: Cancel]",
-            muted_style(),
-        )),
     ];
-    frame.render_widget(Paragraph::new(lines), inner);
+    if pending_count > 0 {
+        lines.push(Line::from(Span::styled(
+            format!("Note: {pending_count} untriaged finding(s) will be skipped."),
+            Style::new().fg(FG_WARNING),
+        )));
+        lines.push(Line::default());
+    }
+    lines.push(Line::from(Span::styled(
+        "[y / Enter: Send]   [n / Esc: Cancel]",
+        muted_style(),
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }

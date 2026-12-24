@@ -7,9 +7,8 @@ use krakozhia_api::error::ErrorEnvelope;
 use krakozhia_api::events::{ReviewEvent, ReviewInitialState, WorkspaceDelta, WorkspaceSnapshot};
 use krakozhia_api::secrets::redact_error;
 use krakozhia_api::types::{
-    MAX_HTTP_BODY_BYTES, Review, ReviewAuditDetailResponse, ReviewDetail,
-    ReviewFindingHumanDecision, ReviewStatus, ReviewSummary, SetFindingDecisionRequest,
-    StageConfirmedRequest, SubmitFixPlanRequest, UpdateReviewStatusRequest,
+    MAX_HTTP_BODY_BYTES, Review, ReviewAuditDetailResponse, ReviewDetail, ReviewStatus,
+    ReviewSummary, SubmitFixPlanRequest, UpdateReviewStatusRequest,
 };
 use krakozhia_api::url::encode_path_segment;
 use reqwest::{Client, Response, StatusCode};
@@ -271,42 +270,6 @@ impl ApiClient {
             .http
             .post(url)
             .json(&CancelAuditBody { reason })
-            .send()
-            .await?;
-        decode_bounded_json(resp).await
-    }
-
-    pub async fn set_review_finding_decision(
-        &self,
-        finding_id: i64,
-        decision: ReviewFindingHumanDecision,
-    ) -> Result<ReviewAuditDetailResponse, ApiError> {
-        let url = format!("{}/api/v1/findings/{finding_id}/decision", self.base_url);
-        let resp = self
-            .http
-            .patch(url)
-            .json(&SetFindingDecisionRequest { decision })
-            .send()
-            .await?;
-        decode_bounded_json(resp).await
-    }
-
-    pub async fn stage_confirmed_findings(
-        &self,
-        review_id: &str,
-        audit_id: &str,
-    ) -> Result<ReviewAuditDetailResponse, ApiError> {
-        let url = format!(
-            "{}/api/v1/reviews/{}/findings/stage",
-            self.base_url,
-            encode_path_segment(review_id)
-        );
-        let resp = self
-            .http
-            .post(url)
-            .json(&StageConfirmedRequest {
-                audit_id: audit_id.to_string(),
-            })
             .send()
             .await?;
         decode_bounded_json(resp).await
