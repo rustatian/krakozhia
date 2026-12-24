@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::time::Duration;
 
 use eventsource_stream::{Event as SseEvent, Eventsource as _};
@@ -179,10 +180,8 @@ impl ApiClient {
                     }
                 },
             )?;
-            let mut combined = Vec::with_capacity(
-                open.len() + changes.len() + draft.len() + approved.len() + archived.len(),
-            );
-            let mut seen = HashSet::new();
+            let cap = open.len() + changes.len() + draft.len() + approved.len() + archived.len();
+            let mut by_id: HashMap<String, ReviewSummary> = HashMap::with_capacity(cap);
             for row in open
                 .into_iter()
                 .chain(changes)
@@ -190,10 +189,21 @@ impl ApiClient {
                 .chain(approved)
                 .chain(archived)
             {
-                if seen.insert(row.review.id.clone()) {
-                    combined.push(row);
+                match by_id.entry(row.review.id.clone()) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(row);
+                    }
+                    Entry::Occupied(mut slot) => {
+                        let cur = slot.get();
+                        if (row.review.updated_at, row.review.current_revision)
+                            > (cur.review.updated_at, cur.review.current_revision)
+                        {
+                            slot.insert(row);
+                        }
+                    }
                 }
             }
+            let mut combined: Vec<ReviewSummary> = by_id.into_values().collect();
             combined.sort_by(crate::api::cmp_review_summary_desc);
             if filter.limit > 0 {
                 combined.truncate(filter.limit as usize);
@@ -971,9 +981,8 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn list_reviews_all_statuses_merges_active_and_archived() {
-        let make_row = |id: &str, status: ReviewStatus, updated: i64| ReviewSummary {
+    fn make_test_summary(id: &str, status: ReviewStatus, updated: i64) -> ReviewSummary {
+        ReviewSummary {
             url: String::new(),
             review: Review {
                 id: id.to_string(),
@@ -994,41 +1003,60 @@ mod tests {
             deleted_lines: 0,
             latest_revision_status: RevisionStatus::Ready,
             audit_summary: None,
-        };
-        let approved_json = serde_json::to_string(&vec![
-            make_row("r_appr_1", ReviewStatus::Approved, 500),
-            make_row("r_appr_2", ReviewStatus::Approved, 400),
-        ])
-        .expect("approved json");
-        let open_json = serde_json::to_string(&vec![make_row("r_open", ReviewStatus::Open, 200)])
-            .expect("open json");
-        let archived_json =
-            serde_json::to_string(&vec![make_row("r_arch", ReviewStatus::Archived, 300)])
-                .expect("archived json");
+        }
+    }
+
+    async fn read_request_line_with_timeout(stream: &mut tokio::net::TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("header read timeout")
+                .expect("header read");
+            assert!(n > 0, "unexpected EOF before HTTP headers");
+            bytes.extend_from_slice(&chunk[..n]);
+            if bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    async fn serve_status_responses(
+        responses: HashMap<&'static str, String>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let expected_count = responses.len();
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind status listener");
         let addr = listener.local_addr().expect("status listener addr");
-        let server_task = tokio::spawn(async move {
-            for _ in 0..5 {
-                let (mut stream, _) = listener.accept().await.expect("accept status conn");
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).await.expect("read status req");
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("");
-                let body = if path.contains("status=open") {
-                    open_json.as_str()
-                } else if path.contains("status=approved") {
-                    approved_json.as_str()
-                } else if path.contains("status=archived") {
-                    archived_json.as_str()
-                } else {
-                    "[]"
-                };
+        let handle = tokio::spawn(async move {
+            let mut seen_statuses = Vec::with_capacity(expected_count);
+            for _ in 0..expected_count {
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                        .await
+                        .expect("accept status timeout")
+                        .expect("accept status conn");
+                let first_line = read_request_line_with_timeout(&mut stream).await;
+                let path = first_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_else(|| panic!("malformed request line: {first_line}"));
+                let query = path.split_once('?').map_or("", |(_, q)| q);
+                let status = query
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("status="))
+                    .unwrap_or_else(|| panic!("missing status query in path: {path}"));
+                let body = responses
+                    .get(status)
+                    .unwrap_or_else(|| panic!("unexpected status query: {status}"));
+                seen_statuses.push(status.to_string());
                 let raw = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -1036,24 +1064,150 @@ mod tests {
                 stream.write_all(raw.as_bytes()).await.expect("write resp");
                 let _ = stream.shutdown().await;
             }
+            seen_statuses
         });
-        let client = ApiClient::connect(&format!("http://{addr}")).expect("connect client");
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn list_reviews_all_statuses_merges_active_and_archived() {
+        let all_responses = HashMap::from([
+            (
+                "open",
+                serde_json::to_string(&vec![make_test_summary("r_open", ReviewStatus::Open, 200)])
+                    .expect("open json"),
+            ),
+            (
+                "changes_requested",
+                serde_json::to_string(&vec![make_test_summary(
+                    "r_changes",
+                    ReviewStatus::ChangesRequested,
+                    250,
+                )])
+                .expect("changes json"),
+            ),
+            (
+                "draft",
+                serde_json::to_string(&vec![make_test_summary(
+                    "r_draft",
+                    ReviewStatus::Draft,
+                    150,
+                )])
+                .expect("draft json"),
+            ),
+            (
+                "approved",
+                serde_json::to_string(&vec![
+                    make_test_summary("r_appr_1", ReviewStatus::Approved, 500),
+                    make_test_summary("r_appr_2", ReviewStatus::Approved, 400),
+                ])
+                .expect("approved json"),
+            ),
+            (
+                "archived",
+                serde_json::to_string(&vec![make_test_summary(
+                    "r_arch",
+                    ReviewStatus::Archived,
+                    300,
+                )])
+                .expect("archived json"),
+            ),
+        ]);
+        let (url, server_task) = serve_status_responses(all_responses).await;
+        let client = ApiClient::connect(&url).expect("connect client");
         let rows = client
             .list_reviews(ListReviewsFilter {
                 project: "krakozhia".to_string(),
                 status: None,
                 all_statuses: true,
-                limit: 2,
+                limit: 4,
             })
             .await
             .expect("list all");
-        server_task.await.expect("join status server");
+        let mut seen = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server join timeout")
+            .expect("join status server");
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec!["approved", "archived", "changes_requested", "draft", "open"]
+        );
         assert_eq!(
             rows.iter()
                 .map(|r| r.review.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["r_open", "r_appr_1"]
+            vec!["r_changes", "r_open", "r_draft", "r_appr_1"]
         );
+
+        let active_responses = HashMap::from([
+            ("open", "[]".to_string()),
+            ("changes_requested", "[]".to_string()),
+            ("draft", "[]".to_string()),
+            ("approved", "[]".to_string()),
+        ]);
+        let (active_url, active_task) = serve_status_responses(active_responses).await;
+        let active_client = ApiClient::connect(&active_url).expect("connect client");
+        let active_rows = active_client
+            .list_reviews(ListReviewsFilter {
+                project: "krakozhia".to_string(),
+                status: None,
+                all_statuses: false,
+                limit: 10,
+            })
+            .await
+            .expect("list active");
+        assert!(active_rows.is_empty());
+        let mut active_seen = tokio::time::timeout(Duration::from_secs(5), active_task)
+            .await
+            .expect("active server timeout")
+            .expect("join active server");
+        active_seen.sort();
+        assert_eq!(
+            active_seen,
+            vec!["approved", "changes_requested", "draft", "open"]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_reviews_dedup_keeps_newest_status_snapshot() {
+        let responses = HashMap::from([
+            (
+                "open",
+                serde_json::to_string(&vec![make_test_summary("r_dup", ReviewStatus::Open, 200)])
+                    .expect("open json"),
+            ),
+            ("changes_requested", "[]".to_string()),
+            ("draft", "[]".to_string()),
+            (
+                "approved",
+                serde_json::to_string(&vec![make_test_summary(
+                    "r_dup",
+                    ReviewStatus::Approved,
+                    500,
+                )])
+                .expect("approved json"),
+            ),
+        ]);
+        let (url, server_task) = serve_status_responses(responses).await;
+        let client = ApiClient::connect(&url).expect("connect client");
+        let rows = client
+            .list_reviews(ListReviewsFilter {
+                project: "krakozhia".to_string(),
+                status: None,
+                all_statuses: false,
+                limit: 10,
+            })
+            .await
+            .expect("list dedup");
+        let _ = tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server join timeout")
+            .expect("join dedup server");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].review.id, "r_dup");
+        assert_eq!(rows[0].review.status, ReviewStatus::Approved);
+        assert_eq!(rows[0].review.updated_at.timestamp(), 500);
     }
 
     #[tokio::test]

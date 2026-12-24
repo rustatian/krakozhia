@@ -1,10 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ktui::api::{ReviewFindingTriageStatus, ReviewStatus};
+use ktui::api::ReviewStatus;
 use ktui::state::{
     AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, FocusPane,
     InboxStatusFilter, ModalState, Route, SendConfirmedBlock, ToastLevel,
-    build_review_graph_layout, can_approve_summary, is_actionable_finding,
-    is_blocking_audit_status, send_confirmed_block_reason,
+    build_review_graph_layout, can_approve_summary, is_blocking_audit_status,
+    send_confirmed_block_reason, sorted_confirmed_finding_ids,
 };
 use ktui::ui::findings::confirmed_send_counts;
 use ktui::ui::graph::flattened_nodes;
@@ -457,16 +457,7 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
                 }
                 return;
             }
-            let mut finding_ids: Vec<i64> = audit
-                .findings
-                .iter()
-                .filter(|f| {
-                    is_actionable_finding(f)
-                        && f.triage_status == ReviewFindingTriageStatus::Confirmed
-                })
-                .map(|f| f.id)
-                .collect();
-            finding_ids.sort_unstable();
+            let finding_ids = sorted_confirmed_finding_ids(&audit.findings);
             state.modal = Some(ModalState::ConfirmSendConfirmed(Box::new(
                 ConfirmSendConfirmedModal {
                     review_id: detail.review.id.clone(),

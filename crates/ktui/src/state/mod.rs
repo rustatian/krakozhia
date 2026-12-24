@@ -15,5 +15,6 @@ pub use guards::{
     SendConfirmedBlock, approve_disabled_reason, can_approve_summary, can_send_confirmed_findings,
     is_actionable_finding, is_audit_findings_cleared, is_blocking_audit_status,
     is_finding_visible_by_default, is_terminal_audit_status, send_confirmed_block_reason,
+    sorted_confirmed_finding_ids,
 };
 pub use inbox::{InboxState, InboxStatusFilter, is_positive_timestamp};

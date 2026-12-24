@@ -170,22 +170,39 @@ impl InboxState {
     }
 
     fn selected_review_id(&self) -> Option<String> {
-        self.filtered_reviews()
-            .get(self.selected_index)
+        self.filtered_reviews_iter()
+            .nth(self.selected_index)
             .map(|summary| summary.review.id.clone())
     }
 
     fn restore_selection_by_id(&mut self, previous_id: Option<&str>) {
-        if let Some(id) = previous_id
-            && let Some(pos) = self
-                .filtered_reviews()
-                .iter()
-                .position(|summary| summary.review.id == id)
-        {
-            self.selected_index = pos;
-            return;
+        let mut found = None;
+        let mut len = 0usize;
+        for (idx, summary) in self.filtered_reviews_iter().enumerate() {
+            if found.is_none() && previous_id == Some(summary.review.id.as_str()) {
+                found = Some(idx);
+            }
+            len += 1;
         }
-        self.clamp_selection();
+        if let Some(pos) = found {
+            self.selected_index = pos;
+        } else if len == 0 {
+            self.selected_index = 0;
+        } else if self.selected_index >= len {
+            self.selected_index = len - 1;
+        }
+    }
+
+    /// Selects `review_id` when it is visible in the current inbox view.
+    pub fn select_review_by_id(&mut self, review_id: &str) -> bool {
+        let pos = self
+            .filtered_reviews_iter()
+            .position(|summary| summary.review.id == review_id);
+        if let Some(pos) = pos {
+            self.selected_index = pos;
+            return true;
+        }
+        false
     }
 
     /// Replaces workspace reviews and metadata from a `WorkspaceSnapshot`.
@@ -287,8 +304,7 @@ impl InboxState {
         self.clamp_selection();
     }
 
-    /// Returns visible reviews matching the active tab, project, and search query.
-    pub fn filtered_reviews(&self) -> Vec<&ReviewSummary> {
+    fn filtered_reviews_iter(&self) -> impl Iterator<Item = &ReviewSummary> + '_ {
         let source = self.listed_reviews.as_deref().unwrap_or(&self.reviews);
         let query_lower = self.search_query.trim().to_ascii_lowercase();
         source
@@ -299,18 +315,22 @@ impl InboxState {
                     .as_deref()
                     .is_none_or(|project| summary.review.project == project)
             })
-            .filter(|summary| matches_search(summary, &query_lower))
-            .collect()
+            .filter(move |summary| matches_search(summary, &query_lower))
+    }
+
+    /// Returns visible reviews matching the active tab, project, and search query.
+    pub fn filtered_reviews(&self) -> Vec<&ReviewSummary> {
+        self.filtered_reviews_iter().collect()
     }
 
     /// Returns the currently highlighted review row, if any.
     pub fn selected_review(&self) -> Option<&ReviewSummary> {
-        self.filtered_reviews().get(self.selected_index).copied()
+        self.filtered_reviews_iter().nth(self.selected_index)
     }
 
     /// Keeps `selected_index` within bounds of `filtered_reviews`.
     pub fn clamp_selection(&mut self) {
-        let len = self.filtered_reviews().len();
+        let len = self.filtered_reviews_iter().count();
         if len == 0 {
             self.selected_index = 0;
         } else if self.selected_index >= len {

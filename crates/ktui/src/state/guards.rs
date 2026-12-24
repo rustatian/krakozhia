@@ -29,6 +29,19 @@ pub fn is_actionable_finding(finding: &ReviewFinding) -> bool {
             || finding.human_decision == ReviewFindingHumanDecision::Approved)
 }
 
+/// Returns sorted IDs of actionable confirmed findings.
+pub fn sorted_confirmed_finding_ids(findings: &[ReviewFinding]) -> Vec<i64> {
+    let mut ids: Vec<i64> = findings
+        .iter()
+        .filter(|f| {
+            is_actionable_finding(f) && f.triage_status == ReviewFindingTriageStatus::Confirmed
+        })
+        .map(|f| f.id)
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
 /// Returns true when an audit's findings are cleared from the default list.
 pub fn is_audit_findings_cleared(status: ReviewAuditStatus) -> bool {
     matches!(
@@ -362,115 +375,6 @@ mod tests {
     }
 
     #[test]
-    fn can_send_confirmed_findings_table() {
-        let cases = [
-            (
-                "queued blocks",
-                ReviewStatus::Open,
-                ReviewAuditStatus::Queued,
-                1,
-                false,
-                false,
-            ),
-            (
-                "reviewing blocks",
-                ReviewStatus::Open,
-                ReviewAuditStatus::Reviewing,
-                1,
-                false,
-                false,
-            ),
-            (
-                "awaiting human with confirmed",
-                ReviewStatus::Open,
-                ReviewAuditStatus::AwaitingHuman,
-                2,
-                true,
-                true,
-            ),
-            (
-                "awaiting triage offline with confirmed",
-                ReviewStatus::ChangesRequested,
-                ReviewAuditStatus::AwaitingTriage,
-                1,
-                false,
-                true,
-            ),
-            (
-                "awaiting triage online blocks",
-                ReviewStatus::Open,
-                ReviewAuditStatus::AwaitingTriage,
-                1,
-                true,
-                false,
-            ),
-            (
-                "zero confirmed blocks",
-                ReviewStatus::Open,
-                ReviewAuditStatus::AwaitingHuman,
-                0,
-                false,
-                false,
-            ),
-            (
-                "fixes approved blocks",
-                ReviewStatus::Open,
-                ReviewAuditStatus::FixesApproved,
-                2,
-                false,
-                false,
-            ),
-            (
-                "completed blocks",
-                ReviewStatus::Open,
-                ReviewAuditStatus::Completed,
-                2,
-                false,
-                false,
-            ),
-            (
-                "failed blocks",
-                ReviewStatus::Open,
-                ReviewAuditStatus::Failed,
-                1,
-                false,
-                false,
-            ),
-            (
-                "cancelled blocks",
-                ReviewStatus::Open,
-                ReviewAuditStatus::Cancelled,
-                1,
-                false,
-                false,
-            ),
-            (
-                "approved review blocks",
-                ReviewStatus::Approved,
-                ReviewAuditStatus::AwaitingHuman,
-                2,
-                false,
-                false,
-            ),
-            (
-                "archived review blocks",
-                ReviewStatus::Archived,
-                ReviewAuditStatus::AwaitingHuman,
-                2,
-                false,
-                false,
-            ),
-        ];
-        for (name, review_status, audit_status, confirmed, online, expected) in cases {
-            assert_eq!(
-                can_send_confirmed_findings(review_status, audit_status, confirmed, online),
-                expected,
-                "{name}"
-            );
-        }
-    }
-
-    #[test]
     fn send_confirmed_block_reason_covers_all_statuses_and_precedence() {
         let cases = [
             (
@@ -505,7 +409,7 @@ mod tests {
             ),
             (
                 "awaiting triage offline ready",
-                ReviewStatus::Open,
+                ReviewStatus::ChangesRequested,
                 ReviewAuditStatus::AwaitingTriage,
                 1,
                 false,
@@ -617,6 +521,11 @@ mod tests {
                 send_confirmed_block_reason(review_status, audit_status, confirmed, online),
                 expected,
                 "{name}"
+            );
+            assert_eq!(
+                can_send_confirmed_findings(review_status, audit_status, confirmed, online),
+                expected.is_none(),
+                "{name} bool"
             );
         }
     }

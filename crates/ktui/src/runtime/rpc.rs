@@ -1,18 +1,21 @@
 use std::time::Instant;
 
 use ktui::api::{
-    GetReviewParams, ReviewFindingTriageStatus, ReviewStatus, ReviewStreamItem, StreamEvent,
-    StreamSubscription, SubmitFixPlanParams, WorkspaceDelta, WorkspaceDeltaChange,
+    GetReviewParams, ReviewStatus, ReviewStreamItem, StreamEvent, StreamSubscription,
+    SubmitFixPlanParams, WorkspaceDelta, WorkspaceDeltaChange,
 };
 use ktui::rex::format_osc_7501;
 use ktui::state::{
     AppState, DetailState, DetailTab, FocusPane, Route, SendConfirmedBlock, ToastLevel,
-    is_actionable_finding, is_positive_timestamp, send_confirmed_block_reason,
+    is_positive_timestamp, send_confirmed_block_reason, sorted_confirmed_finding_ids,
 };
 use ktui::ui::theme::sanitize_terminal_text;
 
 use super::terminal::{current_unix_secs, emit_raw_sequences, emit_route_resume_record};
 use super::{ActionResult, DEFAULT_LIST_LIMIT, RuntimeContext, RuntimeEffect, TOAST_DURATION};
+
+const FINDINGS_CHANGED_MSG: &str =
+    "Findings changed while dialog was open. Review and press S again.";
 
 pub(in crate::runtime) struct ReviewStreamHandle {
     pub(super) review_id: String,
@@ -139,6 +142,7 @@ pub(super) fn apply_workspace_delta_and_react(
         return;
     };
     if should_auto_switch {
+        state.inbox.select_review_by_id(&notice.id);
         state.route = Route::Detail {
             review_id: notice.id.clone(),
         };
@@ -251,66 +255,34 @@ pub(super) fn dispatch_effects(
                 mut finding_ids,
             } => {
                 finding_ids.sort_unstable();
-                let Some(detail) = state.detail.as_ref().and_then(|d| d.detail.as_ref()) else {
-                    push_timed_toast(
-                        state,
-                        ctx,
-                        ToastLevel::Warning,
-                        "Findings changed while dialog was open. Review and press S again.",
-                    );
-                    continue;
-                };
-                let Some(audit) = detail.latest_audit.as_ref() else {
-                    push_timed_toast(
-                        state,
-                        ctx,
-                        ToastLevel::Warning,
-                        "Findings changed while dialog was open. Review and press S again.",
-                    );
-                    continue;
-                };
-                if detail.review.id != review_id
-                    || audit.audit.id != audit_id
-                    || audit.audit.review_id != review_id
-                {
-                    push_timed_toast(
-                        state,
-                        ctx,
-                        ToastLevel::Warning,
-                        "Findings changed while dialog was open. Review and press S again.",
-                    );
-                    continue;
-                }
-                let mut live_confirmed_ids: Vec<i64> = audit
-                    .findings
-                    .iter()
-                    .filter(|f| {
-                        is_actionable_finding(f)
-                            && f.triage_status == ReviewFindingTriageStatus::Confirmed
+                let Some((detail, audit)) = state
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.detail.as_ref())
+                    .and_then(|d| d.latest_audit.as_ref().map(|a| (d, a)))
+                    .filter(|(d, a)| {
+                        d.review.id == review_id
+                            && a.audit.id == audit_id
+                            && a.audit.review_id == review_id
                     })
-                    .map(|f| f.id)
-                    .collect();
-                live_confirmed_ids.sort_unstable();
+                else {
+                    push_timed_toast(state, ctx, ToastLevel::Warning, FINDINGS_CHANGED_MSG);
+                    continue;
+                };
+                let live_confirmed_ids = sorted_confirmed_finding_ids(&audit.findings);
                 if let Some(block) = send_confirmed_block_reason(
                     detail.review.status,
                     audit.audit.status,
                     live_confirmed_ids.len(),
                     detail.agent_online,
                 ) {
-                    let (level, message) = match block {
-                        SendConfirmedBlock::Info(msg) => (ToastLevel::Warning, msg),
-                        SendConfirmedBlock::Warning(msg) => (ToastLevel::Warning, msg),
-                    };
-                    push_timed_toast(state, ctx, level, message);
+                    let (SendConfirmedBlock::Info(message) | SendConfirmedBlock::Warning(message)) =
+                        block;
+                    push_timed_toast(state, ctx, ToastLevel::Warning, message);
                     continue;
                 }
                 if live_confirmed_ids != finding_ids {
-                    push_timed_toast(
-                        state,
-                        ctx,
-                        ToastLevel::Warning,
-                        "Findings changed while dialog was open. Review and press S again.",
-                    );
+                    push_timed_toast(state, ctx, ToastLevel::Warning, FINDINGS_CHANGED_MSG);
                     continue;
                 }
                 let client = ctx.client.clone();
@@ -757,6 +729,13 @@ mod tests {
             }
         );
         assert_eq!(
+            graph_state
+                .inbox
+                .selected_review()
+                .map(|r| r.review.id.as_str()),
+            Some("rev_new")
+        );
+        assert_eq!(
             graph_state.detail.as_ref().map(|d| d.active_tab),
             Some(DetailTab::Graph)
         );
@@ -1055,6 +1034,7 @@ mod tests {
         use ktui::api::{
             ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
             ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
+            ReviewFindingTriageStatus,
         };
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         use tokio::net::TcpListener;
@@ -1176,6 +1156,7 @@ mod tests {
                 make_finding(12, ReviewFindingTriageStatus::Dismissed, None, 0),
                 make_finding(13, ReviewFindingTriageStatus::Confirmed, Some(10), 0),
                 make_finding(14, ReviewFindingTriageStatus::Confirmed, None, 1),
+                make_finding(15, ReviewFindingTriageStatus::Confirmed, None, 0),
             ];
         }
 
@@ -1183,7 +1164,7 @@ mod tests {
             vec![RuntimeEffect::SendConfirmed {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
-                finding_ids: vec![10],
+                finding_ids: vec![15, 10],
             }],
             &mut state,
             &mut ctx,
@@ -1200,7 +1181,7 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_str(body).expect("json body");
         assert_eq!(payload["audit_id"], "aud_1");
         assert_eq!(payload["use_queued"], false);
-        assert_eq!(payload["approved_finding_ids"], serde_json::json!([10]));
+        assert_eq!(payload["approved_finding_ids"], serde_json::json!([10, 15]));
         let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
             .expect("recv timeout")
@@ -1212,6 +1193,39 @@ mod tests {
                 result: Ok(_)
             }
         ));
+
+        async fn assert_send_aborted(
+            client: &ApiClient,
+            state: &mut AppState,
+            effect: RuntimeEffect,
+            expected_msg: &str,
+        ) {
+            let (abort_tx, mut abort_rx) = mpsc::channel(4);
+            let mut abort_ctx = RuntimeContext {
+                client: client.clone(),
+                action_tx: abort_tx,
+                review_stream: None,
+                review_fetch_seq: 0,
+                toast_expires_at: None,
+                last_toast_seq: 0,
+                last_rex_status: None,
+                last_route: None,
+                resume_token: None,
+            };
+            let _ = dispatch_effects(vec![effect], state, &mut abort_ctx);
+            drop(abort_ctx);
+            assert_eq!(
+                state.toast.as_ref().map(|t| (t.level, t.message.as_str())),
+                Some((ToastLevel::Warning, expected_msg))
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), abort_rx.recv())
+                    .await
+                    .expect("abort channel close timeout")
+                    .is_none(),
+                "expected no RPC spawned on aborted SendConfirmed"
+            );
+        }
 
         let mut drifted_state = detail_state_on(
             "rev_1",
@@ -1230,25 +1244,53 @@ mod tests {
                 make_finding(11, ReviewFindingTriageStatus::Confirmed, None, 0),
             ];
         }
-        let _ = dispatch_effects(
-            vec![RuntimeEffect::SendConfirmed {
+        assert_send_aborted(
+            &ctx.client,
+            &mut drifted_state,
+            RuntimeEffect::SendConfirmed {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
                 finding_ids: vec![10],
-            }],
-            &mut drifted_state,
-            &mut ctx,
+            },
+            FINDINGS_CHANGED_MSG,
+        )
+        .await;
+
+        let mut wrong_audit_state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
         );
-        assert_eq!(
-            drifted_state
-                .toast
-                .as_ref()
-                .map(|t| (t.level, t.message.as_str())),
-            Some((
-                ToastLevel::Warning,
-                "Findings changed while dialog was open. Review and press S again."
-            ))
+        assert_send_aborted(
+            &ctx.client,
+            &mut wrong_audit_state,
+            RuntimeEffect::SendConfirmed {
+                review_id: "rev_1".to_string(),
+                audit_id: "aud_other".to_string(),
+                finding_ids: vec![10],
+            },
+            FINDINGS_CHANGED_MSG,
+        )
+        .await;
+
+        let mut wrong_review_state = detail_state_on(
+            "rev_1",
+            1,
+            DetailTab::Findings,
+            Some(ReviewAuditStatus::AwaitingHuman),
         );
+        assert_send_aborted(
+            &ctx.client,
+            &mut wrong_review_state,
+            RuntimeEffect::SendConfirmed {
+                review_id: "rev_other".to_string(),
+                audit_id: "aud_1".to_string(),
+                finding_ids: vec![10],
+            },
+            FINDINGS_CHANGED_MSG,
+        )
+        .await;
 
         let mut approved_state = detail_state_on(
             "rev_1",
@@ -1271,25 +1313,17 @@ mod tests {
                 )];
             }
         }
-        let _ = dispatch_effects(
-            vec![RuntimeEffect::SendConfirmed {
+        assert_send_aborted(
+            &ctx.client,
+            &mut approved_state,
+            RuntimeEffect::SendConfirmed {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
                 finding_ids: vec![10],
-            }],
-            &mut approved_state,
-            &mut ctx,
-        );
-        assert_eq!(
-            approved_state
-                .toast
-                .as_ref()
-                .map(|t| (t.level, t.message.as_str())),
-            Some((
-                ToastLevel::Warning,
-                "Cannot send findings for a closed review."
-            ))
-        );
+            },
+            "Cannot send findings for a closed review.",
+        )
+        .await;
 
         let mut empty_state = detail_state_on(
             "rev_1",
@@ -1297,21 +1331,16 @@ mod tests {
             DetailTab::Findings,
             Some(ReviewAuditStatus::AwaitingHuman),
         );
-        let _ = dispatch_effects(
-            vec![RuntimeEffect::SendConfirmed {
+        assert_send_aborted(
+            &ctx.client,
+            &mut empty_state,
+            RuntimeEffect::SendConfirmed {
                 review_id: "rev_1".to_string(),
                 audit_id: "aud_1".to_string(),
                 finding_ids: vec![],
-            }],
-            &mut empty_state,
-            &mut ctx,
-        );
-        assert_eq!(
-            empty_state
-                .toast
-                .as_ref()
-                .map(|t| (t.level, t.message.as_str())),
-            Some((ToastLevel::Warning, "No confirmed findings to send."))
-        );
+            },
+            "No confirmed findings to send.",
+        )
+        .await;
     }
 }
