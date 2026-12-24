@@ -21,8 +21,9 @@
 - Split PR work into small, logical, reviewable commits so the user can review changes step by step. Follow Conventional Commits 1.0.0. Keep one cohesive change per commit. Never append `(#N)` to PR titles.
 - Before creating, editing, or closing a PR, issue, doc, or CI workflow, read `~/.agents/skills/docs-and-pr-rules/SKILL.md` (and `~/.agents/skills/roadrunner-rules/SKILL.md` in `roadrunner-server` repositories).
 - When a PR solves a GitHub issue, use official GitHub closing keywords (`Closes #<N>`, `Fixes #<N>`, or `Closes owner/repo#<N>` / `Fixes owner/repo#<N>` across repositories) so merging closes the issue. Never use `Addresses` or non-closing statuses.
-- Never close or reopen PRs, change repository settings, touch `release-please`/`roadrunner-gh-app`/release PRs, or post GitHub comments under the user's account without explicit approval. Never merge a PR without explicit user approval or a Krakozhia review status of `approved` with zero open comments on the current revision.
+- Never close or reopen PRs, change repository settings, touch `release-please`/`roadrunner-gh-app`/release PRs, or post GitHub comments under the user's account without explicit approval. Never merge a PR without explicit user approval or a Krakozhia review status of `approved` with zero open comments on the current revision (excluding release PRs).
 - Merge approved PRs with `gh pr merge <N> --merge --delete-branch --subject "<PR title>"`, and delete local and remote branches after merge. Use `gh` for GitHub operations.
+- Before editing or committing after a background wait, verify the checked-out branch; if another session switched branches, leave the primary checkout untouched and use a temporary `git worktree`.
 - Keep disposable scripts, profiles, flamegraphs, screenshots, and temp notes in session scratch or `/tmp`. Save `.superpowers/` stuff to krakozhia. Never commit temporary artifacts.
 
 ## Engineering and Verification

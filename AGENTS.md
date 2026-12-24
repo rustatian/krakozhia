@@ -1,3 +1,7 @@
 # Krakozhia Repository Rules
 
 - Do not add `workflow.GetVersion`, workflow patching, or mixed-version server/worker backward-compatibility branches in `krakozhia` Temporal review workflows. Krakozhia runs on a single-user deployment where the server and workers upgrade together, and active audit workflows can be cancelled or restarted on upgrade.
+- Guard retryable PostgreSQL `UPDATE` queries in Temporal server activities with `IS DISTINCT FROM` or state-change `WHERE` predicates and return `AuditTransitionResult { detail, changed }` (or `Option`) so retries avoid no-op writes and suppress duplicate SSE or workspace events.
+- Inspect live Temporal workflows with `kubectl exec -n temporal deploy/temporal-admintools -- temporal workflow ...` because `https://temporal.lab.rustatian.me/api/v1/...` returns `unauthorized`.
+- Build `krakozhia` images on BuildKit (`wodka`, `linux/amd64`) and deploy via ArgoCD (`infrastructure/k8s/applications/krakozhia/manifests/02-deployment.yaml`, namespace `krakozhia`). When fixing server bugs that affect review or audit delivery, deploy the updated server before running a self-review in Krakozhia; rebuild workers only when `crates/worker` or embedded skills change.
+- Run PostgreSQL integration tests against an ephemeral `pgvector/pgvector:pg19` container via `KRAKOZHIA_TEST_DSN` on a free localhost port (not `5432`), and remove the container after tests finish.
