@@ -954,11 +954,13 @@ impl Store {
             tx.commit().await?;
             return Ok(None);
         }
+        let mut changed = false;
         for &(finding_id, verified) in verdicts {
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE review_findings
                  SET anchor_verified = $4, updated_at = NOW()
-                 WHERE id = $1 AND audit_id = $2 AND review_id = $3",
+                 WHERE id = $1 AND audit_id = $2 AND review_id = $3
+                   AND anchor_verified IS DISTINCT FROM $4",
             )
             .bind(finding_id)
             .bind(clean_audit)
@@ -966,9 +968,10 @@ impl Store {
             .bind(verified)
             .execute(&mut *tx)
             .await?;
+            changed |= res.rows_affected() > 0;
         }
         tx.commit().await?;
-        Ok(Some(status))
+        Ok(changed.then_some(status))
     }
 
     /// Re-queues one failed node run for retry.

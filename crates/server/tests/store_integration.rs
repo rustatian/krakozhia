@@ -2016,6 +2016,26 @@ async fn create_review_rejects_secret_in_file_with_omitted_reason() {
     db.teardown().await;
 }
 
+async fn create_test_audit(store: &Store, review_id: &str, seeds: &[AuditRunSeed]) -> String {
+    store
+        .create_audit(
+            review_id,
+            &StartAuditRequest {
+                revision: 1,
+                ..Default::default()
+            },
+            seeds,
+            &[],
+            false,
+        )
+        .await
+        .expect("create audit")
+        .detail
+        .expect("audit detail")
+        .audit
+        .id
+}
+
 #[tokio::test]
 async fn set_finding_anchor_verifications_handles_empty_active_and_cancelled_audits() {
     let db = TestDb::migrated().await;
@@ -2037,28 +2057,19 @@ async fn set_finding_anchor_verifications_handles_empty_active_and_cancelled_aud
         .await
         .expect("save notes");
 
-    let created = db
-        .store
-        .create_audit(
-            &rev.review.id,
-            &StartAuditRequest {
-                revision: 1,
-                ..Default::default()
-            },
-            &[AuditRunSeed {
-                node_key: "codex:full".to_string(),
-                reviewer: "codex".to_string(),
-                node_kind: ReviewAuditNodeKind::Reviewer,
-                label: "Codex Full".to_string(),
-                status: ReviewAuditRunStatus::Running,
-                ..Default::default()
-            }],
-            &[],
-            false,
-        )
-        .await
-        .expect("create audit");
-    let audit_id = created.detail.expect("detail").audit.id;
+    let audit_id = create_test_audit(
+        &db.store,
+        &rev.review.id,
+        &[AuditRunSeed {
+            node_key: "codex:full".to_string(),
+            reviewer: "codex".to_string(),
+            node_kind: ReviewAuditNodeKind::Reviewer,
+            label: "Codex Full".to_string(),
+            status: ReviewAuditRunStatus::Running,
+            ..Default::default()
+        }],
+    )
+    .await;
 
     let empty = db
         .store
@@ -2111,6 +2122,29 @@ async fn set_finding_anchor_verifications_handles_empty_active_and_cancelled_aud
         .await
         .expect("load active detail");
     assert_eq!(after_active.findings[0].anchor_verified, Some(false));
+
+    let retry_status = db
+        .store
+        .set_finding_anchor_verifications(&rev.review.id, &audit_id, &[(finding_id, false)])
+        .await
+        .expect("retry identical verdict");
+    assert_eq!(retry_status, None);
+    let after_retry = db
+        .store
+        .get_audit_detail(&rev.review.id, &audit_id)
+        .await
+        .expect("load detail after retry");
+    assert_eq!(
+        after_retry.findings[0].updated_at,
+        after_active.findings[0].updated_at
+    );
+
+    let missing_status = db
+        .store
+        .set_finding_anchor_verifications(&rev.review.id, &audit_id, &[(999_999_999, true)])
+        .await
+        .expect("missing finding verdict");
+    assert_eq!(missing_status, None);
 
     sqlx::query("UPDATE review_findings SET anchor_verified = NULL WHERE id = $1")
         .bind(finding_id)
@@ -2179,24 +2213,7 @@ async fn apply_audit_synthesis_and_finalize_report_changed_accurately_on_retries
     ];
 
     // Audit 1: synthesis success retry, finalize awaiting_triage retry, then cancelled synthesis/finalize.
-    let audit1 = db
-        .store
-        .create_audit(
-            &rev.review.id,
-            &StartAuditRequest {
-                revision: 1,
-                ..Default::default()
-            },
-            &seeds,
-            &[],
-            false,
-        )
-        .await
-        .expect("create audit1")
-        .detail
-        .expect("detail1")
-        .audit
-        .id;
+    let audit1 = create_test_audit(&db.store, &rev.review.id, &seeds).await;
     let completed = db
         .store
         .complete_audit_run(
@@ -2432,24 +2449,7 @@ async fn apply_audit_synthesis_and_finalize_report_changed_accurately_on_retries
     assert_eq!(fin_cancel.detail.audit.status, ReviewAuditStatus::Cancelled);
 
     // Audit 2: failed synthesis retry, single-field run updates, and completed finalize retry.
-    let audit2 = db
-        .store
-        .create_audit(
-            &rev.review.id,
-            &StartAuditRequest {
-                revision: 1,
-                ..Default::default()
-            },
-            &seeds,
-            &[],
-            false,
-        )
-        .await
-        .expect("create audit2")
-        .detail
-        .expect("detail2")
-        .audit
-        .id;
+    let audit2 = create_test_audit(&db.store, &rev.review.id, &seeds).await;
     let fail1 = SynthesizerOutput {
         session_id: "sess-fail".to_string(),
         failed_message: "err one".to_string(),
@@ -2580,24 +2580,7 @@ async fn apply_audit_synthesis_and_finalize_report_changed_accurately_on_retries
     assert_eq!(comp2.detail.audit.updated_at, comp1.detail.audit.updated_at);
 
     // Audit 3: skip_audit_synthesizer retries, NotFound, and Failed finalize retry.
-    let audit3 = db
-        .store
-        .create_audit(
-            &rev.review.id,
-            &StartAuditRequest {
-                revision: 1,
-                ..Default::default()
-            },
-            &seeds,
-            &[],
-            false,
-        )
-        .await
-        .expect("create audit3")
-        .detail
-        .expect("detail3")
-        .audit
-        .id;
+    let audit3 = create_test_audit(&db.store, &rev.review.id, &seeds).await;
     let skip1 = db
         .store
         .skip_audit_synthesizer(&rev.review.id, &audit3, "synthesizer", "no raw findings")
@@ -2681,24 +2664,7 @@ async fn apply_audit_synthesis_and_finalize_report_changed_accurately_on_retries
             ..Default::default()
         },
     ];
-    let audit4 = db
-        .store
-        .create_audit(
-            &rev.review.id,
-            &StartAuditRequest {
-                revision: 1,
-                ..Default::default()
-            },
-            &ah_seeds,
-            &[],
-            false,
-        )
-        .await
-        .expect("create audit4")
-        .detail
-        .expect("detail4")
-        .audit
-        .id;
+    let audit4 = create_test_audit(&db.store, &rev.review.id, &ah_seeds).await;
     db.store
         .complete_audit_run(
             &rev.review.id,

@@ -403,17 +403,17 @@ impl EventHub {
     }
 }
 
-struct AuditActivitySpec<'a> {
-    action: &'a str,
-    detail: &'a str,
+enum RefreshActivity<'a> {
+    None,
+    Explicit(WorkspaceActivityItem),
+    Audit { action: &'a str, detail: &'a str },
 }
 
 async fn publish_workspace_review_refresh_inner<P: AuditPublisher + ?Sized>(
     publisher: &P,
     review_id: &str,
     affects_stats: bool,
-    explicit_activity: Option<WorkspaceActivityItem>,
-    audit_activity: Option<AuditActivitySpec<'_>>,
+    activity: RefreshActivity<'_>,
 ) {
     if !publisher.hub().has_workspace_subscribers() {
         return;
@@ -430,20 +430,24 @@ async fn publish_workspace_review_refresh_inner<P: AuditPublisher + ?Sized>(
             );
         })
         .ok();
-    let derived_activity = audit_activity.map(|spec| WorkspaceActivityItem {
-        seq: 0,
-        kind: WorkspaceActivityKind::Audit,
-        action: spec.action.to_string(),
-        project: summary
-            .as_ref()
-            .map_or_else(String::new, |s| s.review.project.clone()),
-        target_id: review_id.to_string(),
-        title: summary
-            .as_ref()
-            .map_or_else(|| review_id.to_string(), |s| s.review.title.clone()),
-        detail: spec.detail.to_string(),
-        occurred_at: Some(Utc::now()),
-    });
+    let activity_item = match activity {
+        RefreshActivity::None => None,
+        RefreshActivity::Explicit(item) => Some(item),
+        RefreshActivity::Audit { action, detail } => Some(WorkspaceActivityItem {
+            seq: 0,
+            kind: WorkspaceActivityKind::Audit,
+            action: action.to_string(),
+            project: summary
+                .as_ref()
+                .map_or_else(String::new, |s| s.review.project.clone()),
+            target_id: review_id.to_string(),
+            title: summary
+                .as_ref()
+                .map_or_else(|| review_id.to_string(), |s| s.review.title.clone()),
+            detail: detail.to_string(),
+            occurred_at: Some(Utc::now()),
+        }),
+    };
     if let Some(mut summary) = summary {
         summary.url = format_review_url(publisher.public_url(), &summary.review.id);
         publisher
@@ -471,7 +475,7 @@ async fn publish_workspace_review_refresh_inner<P: AuditPublisher + ?Sized>(
                 .publish_workspace_delta(WorkspaceDeltaChange::StatsUpdated(snapshot.stats));
         }
     }
-    if let Some(item) = explicit_activity.or(derived_activity) {
+    if let Some(item) = activity_item {
         publisher
             .hub()
             .publish_workspace_delta(WorkspaceDeltaChange::ActivityAppended(item));
@@ -486,21 +490,16 @@ pub(crate) trait AuditPublisher: Sync {
     fn temporal_ui_url(&self) -> &str;
     fn temporal_namespace(&self) -> &str;
 
-    fn workflow_url(&self, workflow_id: &str, run_id: &str) -> String {
-        format_workflow_url(
-            self.temporal_ui_url(),
-            self.temporal_namespace(),
-            workflow_id,
-            run_id,
-        )
-    }
-
     fn attach_workflow_url(
         &self,
         mut detail: ReviewAuditDetailResponse,
     ) -> ReviewAuditDetailResponse {
-        detail.workflow_url =
-            self.workflow_url(&detail.audit.workflow_id, &detail.audit.workflow_run_id);
+        detail.workflow_url = format_workflow_url(
+            self.temporal_ui_url(),
+            self.temporal_namespace(),
+            &detail.audit.workflow_id,
+            &detail.audit.workflow_run_id,
+        );
         detail
     }
 
@@ -551,11 +550,14 @@ pub(crate) trait AuditPublisher: Sync {
         });
         self.hub().publish_review_event(ev);
 
-        let audit_activity = action.as_deref().map(|act| AuditActivitySpec {
-            action: act,
-            detail: activity_text,
-        });
-        publish_workspace_review_refresh_inner(self, &review_id, false, None, audit_activity).await;
+        let activity = match action.as_deref() {
+            Some(act) => RefreshActivity::Audit {
+                action: act,
+                detail: activity_text,
+            },
+            None => RefreshActivity::None,
+        };
+        publish_workspace_review_refresh_inner(self, &review_id, false, activity).await;
     }
 
     async fn publish_audit_detail_updated(
@@ -563,7 +565,6 @@ pub(crate) trait AuditPublisher: Sync {
         detail: ReviewAuditDetailResponse,
         activity_text: &str,
     ) {
-        let detail = self.attach_workflow_url(detail);
         let ev = audit_event(
             "audit.updated",
             &detail.audit.review_id,
@@ -624,18 +625,16 @@ pub(crate) trait AuditPublisher: Sync {
             self.hub().publish_review_event(triage_ev);
         }
 
-        let audit_activity = (!activity_text.is_empty()).then_some(AuditActivitySpec {
-            action: status_label,
-            detail: &activity_text,
-        });
-        publish_workspace_review_refresh_inner(
-            self,
-            &detail.audit.review_id,
-            false,
-            None,
-            audit_activity,
-        )
-        .await;
+        let activity = if activity_text.is_empty() {
+            RefreshActivity::None
+        } else {
+            RefreshActivity::Audit {
+                action: status_label,
+                detail: &activity_text,
+            }
+        };
+        publish_workspace_review_refresh_inner(self, &detail.audit.review_id, false, activity)
+            .await;
         detail
     }
 
@@ -645,8 +644,13 @@ pub(crate) trait AuditPublisher: Sync {
         affects_stats: bool,
         activity: Option<WorkspaceActivityItem>,
     ) {
-        publish_workspace_review_refresh_inner(self, review_id, affects_stats, activity, None)
-            .await;
+        publish_workspace_review_refresh_inner(
+            self,
+            review_id,
+            affects_stats,
+            activity.map_or(RefreshActivity::None, RefreshActivity::Explicit),
+        )
+        .await;
     }
 }
 
