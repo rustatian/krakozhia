@@ -19,6 +19,8 @@
 - Never force-push, reset, or rewrite published Git history.
 - Always use signed commits (`git commit -s -S`); if signing fails, stop and ask. Never add `Co-authored-by`, `Claude-Session`, a "Generated with" line, or any AI attribution to commits, PR descriptions, or comments.
 - Split PR work into small, logical, reviewable commits so the user can review changes step by step. Follow Conventional Commits 1.0.0. Keep one cohesive change per commit. Never append `(#N)` to PR titles.
+- Before creating, editing, or closing a PR, issue, doc, or CI workflow, read `~/.agents/skills/docs-and-pr-rules/SKILL.md` (and `~/.agents/skills/roadrunner-rules/SKILL.md` in `roadrunner-server` repositories).
+- When a PR solves a GitHub issue, use official GitHub closing keywords (`Closes #<N>`, `Fixes #<N>`, or `Closes owner/repo#<N>` / `Fixes owner/repo#<N>` across repositories) so merging closes the issue. Never use `Addresses` or non-closing statuses.
 - Never merge, close, or reopen PRs, change repository settings, touch `release-please`/`roadrunner-gh-app`/release PRs, or post GitHub comments under the user's account without explicit approval.
 - Merge approved PRs with `gh pr merge <N> --merge --delete-branch --subject "<PR title>"`, and delete local and remote branches after merge. Use `gh` for GitHub operations.
 - Keep disposable scripts, profiles, flamegraphs, screenshots, and temp notes in session scratch or `/tmp`. Save `.superpowers/` stuff to krakozhia. Never commit temporary artifacts.

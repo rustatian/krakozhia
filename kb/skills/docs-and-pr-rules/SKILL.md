@@ -13,8 +13,8 @@ description: Documentation formatting, commenting, verification, SVG alignment, 
 - Review English content and get approval before translating into other languages.
 - Verify every documented command, flag, code sample, and container workflow by running it in an isolated disposable container or scratch directory before opening or merging docs.
 - On every PR, check whether README SVG architecture diagrams need updates. Update diagrams and README text in the same PR when endpoints, workers, tables, or architectural components change.
-- Use repo/org templates for issues and PRs, assign `@rustatian`, and fill sidebar/project fields instead of duplicating metadata or LOC estimates in the body. Track small PR slices as a Markdown checklist in one parent issue, and mark completed checkboxes after merge.
-- Keep PR bodies as short, single-line STE bullets scoped strictly to the PR (include `closes: #<N>` for issues).
+- Use repo/org templates for issues and PRs instead of duplicating metadata or LOC estimates in the body. When creating, updating, or closing an issue, fill every applicable sidebar field: `Assignees` (`@rustatian`), `Labels`, `Type`, custom `Fields` (such as `Priority`), `Projects` (including `Status`, `Priority`, and `Size`), and `Milestone`. Track small PR slices as a Markdown checklist in one parent issue, and mark completed checkboxes after merge.
+- Keep PR bodies as short, single-line STE bullets scoped strictly to the PR. Use official GitHub closing keywords (`Closes #<N>`, `Fixes #<N>`, or `Closes owner/repo#<N>` / `Fixes owner/repo#<N>` across repositories) when a PR solves an issue; never use `Addresses` or non-closing statuses.
 - Validate automated and bot review comments (such as CodeRabbit) against real code paths: skip speculative suggestions, resolve bot threads without replying, and treat zero-comment quota notices as non-blocking.
 - Run CI job containers with `--init` so PID 1 reaps orphaned worker processes instead of leaving zombies.
-- Keep Bash, `sh`, and `Makefile` scripts simple without complex logic, rare features, or bashisms.
+- Keep Bash, `sh`, and `Makefile` scripts simple without complex logic, rare features, or bashisms. Never assign to `status` in shell commands (`status` is read-only in `zsh`); use `rc=$?` instead.
