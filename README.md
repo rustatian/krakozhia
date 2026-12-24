@@ -3,7 +3,7 @@
 [![CI](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml/badge.svg)](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml)
 ![Rust 2024](https://img.shields.io/badge/Rust-2024-000000?logo=rust&logoColor=white)
 
-Self-hosted pre-push code review server with bounded multi-agent Temporal audits, database-backed review skills, a Rust `ratatui` terminal client (`ktui`) for Rex, and plain Markdown rules and skills under `kb/`. Runs as a 5-crate Rust workspace (`edition = "2024"`) deployed to the `wodka` Kubernetes cluster with Zot images, PostgreSQL 19, and one HTTP/JSON + SSE listener on port `8080`.
+Self-hosted pre-push code review server and hybrid knowledge base with bounded multi-agent Temporal audits, database-backed review skills, a Rust `ratatui` terminal client (`ktui`) for Rex, and plain Markdown rules and skills under `kb/`. Runs as a 5-crate Rust workspace (`edition = "2024"`) deployed to the `wodka` Kubernetes cluster with Zot images, PostgreSQL 19 (`pgvector` and `pg_trgm`), and one HTTP/JSON + SSE listener on port `8080`.
 
 ## Architecture
 
@@ -12,9 +12,9 @@ Self-hosted pre-push code review server with bounded multi-agent Temporal audits
 | Crate | Package / Binary | Purpose |
 | :--- | :--- | :--- |
 | `crates/api` | `krakozhia-api` (lib) | Shared `serde` DTOs, event envelopes, error types, URL normalization, review ID validation, and secret scanner |
-| `crates/server` | `krakozhia-server` | `axum` HTTP/JSON + SSE server on `:8080`, stateless `rmcp` `/mcp` server, `sqlx` PostgreSQL store with `schema_migrations` migrator, Prometheus metrics, and bounded `temporalio-sdk` workflow worker |
+| `crates/server` | `krakozhia-server` | `axum` HTTP/JSON + SSE server on `:8080`, stateless `rmcp` `/mcp` server (13 tools), `sqlx` PostgreSQL store (`pgvector`, `pg_trgm`, `schema_migrations`), Gemini Embedding 2 client, Prometheus metrics, and bounded `temporalio-sdk` workflow worker |
 | `crates/worker` | `krakozhia-worker` | Standalone `temporalio-sdk` activity worker for isolated `agy` and `codex` reviewer pods (`krakozhia-review-agy`, `krakozhia-review-codex`) |
-| `crates/cli` | `krakozhia` | CLI for pushing review snapshots with deterministic `IMPACT.md` analysis, watching SSE events, triggering audits, checking health, and syncing review skills |
+| `crates/cli` | `krakozhia` | CLI for pushing review snapshots with deterministic `IMPACT.md` analysis, watching SSE events, triggering audits, checking health, syncing review skills, and managing the knowledge base |
 | `crates/ktui` | `ktui` | `ratatui` terminal workbench for Rex over HTTP/JSON and SSE |
 
 ## Interactive Code Reviews
@@ -28,7 +28,7 @@ Self-hosted pre-push code review server with bounded multi-agent Temporal audits
 
 Use `lazygit` or local git tools to view line-by-line diffs outside `ktui`.
 
-The database uses 9 PostgreSQL 19 tables: `reviews`, `review_revisions`, `review_files`, `review_audits`, `review_audit_runs`, `review_findings`, `review_audit_prompt_history`, `review_skills`, and `review_skill_files`. `review_revisions.impact_md` stores optional impact context materialized as `IMPACT.md` inside worker snapshots. The migrator uses `schema_migrations` with a session-level `pg_advisory_lock`.
+The database uses 13 PostgreSQL 19 tables: 9 review and skill tables (`reviews`, `review_revisions`, `review_files`, `review_audits`, `review_audit_runs`, `review_findings`, `review_audit_prompt_history`, `review_skills`, `review_skill_files`) and 4 knowledge base tables (`kb_projects`, `kb_documents`, `kb_chunks`, `kb_benchmarks`). `review_revisions.impact_md` stores optional impact context materialized as `IMPACT.md` inside worker snapshots. The migrator uses `schema_migrations` with a session-level `pg_advisory_lock`.
 
 When `KRAKOZHIA_TEMPORAL_ADDRESS` is set on `krakozhia-server`, the server runs the `krakozhia-review-workflow` worker in-process. `ReviewAuditWorkflow` (`review-audit-{audit_id}`) exits immediately after finalization. Node retries run as a separate bounded `RetryAuditNodeWorkflow` (`review-audit-{audit_id}-retry`).
 
@@ -37,6 +37,14 @@ When `KRAKOZHIA_TEMPORAL_ADDRESS` is set on `krakozhia-server`, the server runs 
 - **Stage 2 (Verify and Synthesize)**: The `validate_anchors` server activity verifies anchors deterministically in Rust. When a finding reports a broken untouched file, it must anchor on the causing diff line inside `files/<path>` (`anchor_verified = true`) and cite the broken untouched `file:line` in `references[]`. When raw findings are non-zero and `agy` is enabled, `synthesizer` clusters duplicates (`duplicate_of_id`, `found_by_nodes`) and auto-dismisses unrecoverable or previously dismissed findings while preserving valid untouched-file regressions.
 - **Isolated Kubernetes workers**: `krakozhia-worker` runs pinned `agy` (`1.6.1-5833254750781440`) and `codex` (`rust-v0.179.0`) CLIs inside `debian:bookworm-slim` containers as UID/GID `65532:65532` with `tini` as PID 1. Workers create isolated home directories under `--work-root`, symlink only required auth files, pass an allowlisted environment to child CLIs, sync back rotated auth files atomically, and materialize snapshots plus `IMPACT.md` from `GET /api/v1/audits/{audit_id}/context`. Workers receive no database DSN, API token, or GitHub token.
 - **Graceful shutdown**: On `SIGTERM`, `krakozhia-server` and `krakozhia-worker` stop accepting new work and drain cleanly.
+
+## Hybrid Knowledge Base
+
+`krakozhia` stores project metadata, parent and child project hierarchies, prose documents and notes, and benchmark records in PostgreSQL 19 (`044_kb_schema.sql`). `AGENTS.md`, rules, learnings, and skills remain plain Git-tracked Markdown under `kb/`.
+
+- **Chunking and embeddings**: Documents split on heading boundaries (about 1,500 chars with 200-char overlap within one heading section, keeping fenced code blocks intact). When `GEMINI_API_KEY` is set on `krakozhia-server`, each chunk embeds individually with `gemini-embedding-2` (`outputDimensionality: 1536`, max 8 concurrent requests, 10 s timeout). Unchanged `(project_slug, source_ref, content_sha256, title)` documents with `embedding_model = "gemini-embedding-2"` skip re-embedding.
+- **Hybrid retrieval and fallback**: `search_kb` runs one SQL query inside a transaction combining `pgvector` HNSW cosine search (`SET LOCAL hnsw.iterative_scan = relaxed_order`), PostgreSQL `tsvector` FTS (`websearch_to_tsquery`), and `pg_trgm` word-similarity fallback (`c.content %> $q` with `SET LOCAL pg_trgm.word_similarity_threshold = 0.3` when FTS returns fewer than 10 hits). Results fuse with Reciprocal Rank Fusion (`1 / (60 + rank)`) and deduplicate per document. When `GEMINI_API_KEY` is unset or an embedding call fails, writes and searches fall back automatically to FTS and `pg_trgm` and return a warning.
+- **Benchmark tracking**: Record structured JSON metrics with commit, branch, environment, and parameters. Query and compare results against a `baseline_id` or `baseline_commit_sha` to compute numeric deltas and percent changes.
 
 ## Database-Backed Review Skills
 
@@ -60,10 +68,10 @@ All traffic uses one HTTP/JSON + SSE listener on container port `8080`, exposed 
 
 | Endpoint | Auth | Purpose |
 | :--- | :--- | :--- |
-| `https://kb.lab.rustatian.me/mcp` | None | Stateless Streamable HTTP MCP server exposing `save_review_notes`, `get_review`, `get_review_findings`, `triage_review_findings`, and `mark_findings_fixed` |
-| `https://kb.lab.rustatian.me/api/v1/*` | None | REST JSON endpoints and SSE streams (`/api/v1/workspace/events`, `/api/v1/reviews/{id}/events`) for `ktui`, `krakozhia`, and `krakozhia-worker` |
+| `https://kb.lab.rustatian.me/mcp` | None | Stateless Streamable HTTP MCP server exposing 13 tools: 5 review tools (`save_review_notes`, `get_review`, `get_review_findings`, `triage_review_findings`, `mark_findings_fixed`) and 8 knowledge base tools (`kb_list_projects`, `kb_upsert_project`, `kb_save_doc`, `kb_get_doc`, `kb_list_docs`, `kb_search`, `kb_record_benchmark`, `kb_query_benchmarks`) |
+| `https://kb.lab.rustatian.me/api/v1/*` | None | REST JSON endpoints and SSE streams (`/api/v1/workspace/events`, `/api/v1/reviews/{id}/events`, `/api/v1/kb/*`) for `ktui`, `krakozhia`, and `krakozhia-worker` |
 | `https://kb.lab.rustatian.me/reviews/{id}` | None | Plain-text review link that prints `Open this review in Rex: ktui <id>` |
-| `https://kb.lab.rustatian.me/healthz`, `/metrics` | None | Health probe and Prometheus metrics |
+| `https://kb.lab.rustatian.me/healthz`, `/metrics` | None | Health probe and Prometheus metrics (`krakozhia_http_requests_total`, `krakozhia_records_total` for `reviews`, `kb_documents`, and `kb_benchmarks`) |
 
 ## Build, Install, and Test (`Makefile`)
 
@@ -76,10 +84,10 @@ Images build for `linux/amd64` on the `wodka` remote BuildKit builder and push t
 | `make sync-skills` | Run `sh kb/sync-review-skills.sh` to sync the 35 review skills into PostgreSQL |
 | `make test` | Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `kb/hooks` Python unit tests |
 
-To run PostgreSQL integration tests locally, pass `KRAKOZHIA_TEST_DSN`:
+To run PostgreSQL integration tests locally, start a `pgvector/pgvector:pg19` instance and pass `KRAKOZHIA_TEST_DSN`:
 
 ```sh
-env KRAKOZHIA_TEST_DSN=postgres://krakozhia:krakozhia@127.0.0.1:5433/krakozhia_test?sslmode=disable make test
+env KRAKOZHIA_TEST_DSN=postgres://postgres:test@127.0.0.1:5432/krakozhia_test?sslmode=disable make test
 ```
 
 ## CLI and Client Configuration
@@ -130,6 +138,7 @@ ktui --url https://kb.lab.rustatian.me
 | `krakozhia healthcheck [--url URL]` | Send a GET request to `--url` (or `<server>/healthz`) and exit `0` only on HTTP `200` |
 | `krakozhia review <push\|impact\|list\|watch\|audit\|delete> [options]` | Push pre-push snapshots with `IMPACT.md` (optional `--design-doc <file.md>`), inspect impacted untouched callers and tests offline (`impact [--json]`), list reviews, watch live SSE events, trigger audits, or delete a review |
 | `krakozhia skills <sync\|list\|show\|delete> [options]` | Validate and sync multi-file review skills to PostgreSQL with optional overlays and scope metadata, or list, inspect, and delete stored skills |
+| `krakozhia kb <projects\|docs\|search\|bench> [options]` | Manage knowledge base project hierarchies, save/get/list/delete docs and notes, run hybrid search, and record/list/compare benchmarks |
 
 <details>
 <summary><strong>Server environment variables (<code>krakozhia-server</code>)</strong></summary>
@@ -143,6 +152,8 @@ ktui --url https://kb.lab.rustatian.me
 | `KRAKOZHIA_TEMPORAL_NAMESPACE` | `default` | Temporal namespace for review audit workflows |
 | `KRAKOZHIA_TEMPORAL_TASK_QUEUE` | `krakozhia-review-workflow` | Temporal workflow task queue name |
 | `KRAKOZHIA_TEMPORAL_UI_URL` | empty | Optional Temporal Web UI base URL for workflow deep links |
+| `GEMINI_API_KEY` | empty | Optional Gemini API key for `gemini-embedding-2` knowledge base embeddings (unset uses FTS and `pg_trgm` fallback) |
+| `KRAKOZHIA_GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` | Optional override for the Gemini Embedding REST endpoint |
 
 </details>
 
