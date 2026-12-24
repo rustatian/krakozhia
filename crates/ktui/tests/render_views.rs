@@ -1049,9 +1049,14 @@ fn finding_detail_scrolls_lower_content_into_view_at_80x24() {
     }
     let after = buffer_text(&render_to_buffer(&findings_state, 80, 24));
     assert!(
-        after.contains("References:")
+        after.contains("References")
+            && !after.contains("References:")
             && after.contains("crates/ktui/src/auth/token.rs:2-3 (check)"),
         "finding detail max scroll did not clamp to References:\n{after}"
+    );
+    assert!(
+        after.contains("[100%]"),
+        "finding detail missing [100%] indicator:\n{after}"
     );
 }
 
@@ -1310,6 +1315,8 @@ fn graph_step_cards_show_per_step_finding_counts_and_keep_padding() {
 
 #[test]
 fn finding_detail_renders_markdown_and_structured_sections() {
+    use ratatui::style::Color;
+
     let mut state = sample_detail_with_graph(false);
     let long_note = format!(
         "Verified across call sites. {} END_NOTE_MARKER",
@@ -1325,24 +1332,40 @@ fn finding_detail_renders_markdown_and_structured_sections() {
             let finding = &mut audit.findings[0];
             finding.category = ReviewFindingCategory::Security;
             finding.likelihood = ReviewFindingLikelihood::High;
+            finding.triage_status = ReviewFindingTriageStatus::Pending;
+            finding.human_decision = ReviewFindingHumanDecision::Pending;
             finding.anchor_verified = Some(false);
+            finding.file_path = "handler/parse.go".to_string();
+            finding.start_line = 82;
+            finding.end_line = 89;
             finding.found_by_nodes = vec!["agy:security".to_string(), "codex:full".to_string()];
-            finding.body_md =
-                "### Root Cause\nUses **unchecked** `token`.\n```rust\nlet x = 1;\n```".to_string();
-            finding.code_snippet = "if token.is_empty() { return Ok(()); }".to_string();
+            finding.body_md = "### Root Cause\nUses **unchecked** `token`.".to_string();
+            finding.code_snippet =
+                "        if !isDataEmpty(existing) {\n            return nil\n        }".to_string();
             finding.trigger_md = "Pass an **empty** header.".to_string();
-            finding.suggested_fix_md = "Reject via `validate_token()`.".to_string();
+            finding.suggested_fix_md =
+                "Return directly:\n```go\nif !isDataEmpty(existing) {\n    return err\n}\n```"
+                    .to_string();
             finding.main_agent_note = long_note;
         }
     }
 
-    let text = buffer_text(&render_to_buffer(&state, 140, 45));
+    let (buf, layout) = render_to_buffer_and_layout(&state, 140, 50);
+    let text = buffer_text(&buf);
     for expected in [
+        "triage:PENDING",
         "Root Cause",
         "unchecked",
         "token",
-        "let x = 1;",
-        "if token.is_empty() { return Ok(()); }",
+        "╭─ Code · handler/parse.go:82-89",
+        "82 │ if !isDataEmpty(existing) {",
+        "83 │     return nil",
+        "── ▍ Trigger ─",
+        "── ▍ Suggested Fix ─",
+        "── ▍ References ─",
+        "── ▍ Triage Note ─",
+        "╭─ go",
+        "return err",
         "agy:security, codex:full",
         "[unverified]",
         "security",
@@ -1354,10 +1377,78 @@ fn finding_detail_renders_markdown_and_structured_sections() {
             "Finding Detail missing '{expected}':\n{text}"
         );
     }
-    for forbidden in ["###", "**", "`token`", "```rust"] {
+    for forbidden in [
+        "PENDING  PENDING",
+        "FIX SENT",
+        "SKIPPED",
+        "References:",
+        "###",
+        "**",
+        "`token`",
+        "```go",
+    ] {
         assert!(
             !text.contains(forbidden),
-            "Finding Detail leaked raw markdown '{forbidden}':\n{text}"
+            "Finding Detail leaked forbidden '{forbidden}':\n{text}"
         );
     }
+
+    let detail_area = layout.findings.detail.expect("detail area").area;
+    let buf_ref = &buf;
+    let rgb_code_colors: std::collections::BTreeSet<(u8, u8, u8)> = (detail_area.y + 1
+        ..detail_area.y + detail_area.height - 1)
+        .flat_map(|y| {
+            (detail_area.x + 1..detail_area.x + detail_area.width - 1).filter_map(move |x| {
+                let cell = buf_ref.cell((x, y)).expect("cell");
+                match (cell.fg, cell.bg) {
+                    (Color::Rgb(r, g, b), bg)
+                        if bg == ktui::ui::theme::BG_PANEL
+                            && !cell.symbol().trim().is_empty()
+                            && cell.symbol() != "│"
+                            && cell.symbol() != "─"
+                            && cell.symbol() != "╭"
+                            && cell.symbol() != "╮"
+                            && cell.symbol() != "╰"
+                            && cell.symbol() != "╯" =>
+                    {
+                        Some((r, g, b))
+                    }
+                    _ => None,
+                }
+            })
+        })
+        .collect();
+    assert!(
+        rgb_code_colors.len() >= 3,
+        "expected distinct RGB syntax colors on BG_PANEL, got {rgb_code_colors:?}"
+    );
+
+    if let Some(detail_state) = state.detail.as_mut()
+        && let Some(audit) = detail_state
+            .detail
+            .as_mut()
+            .and_then(|d| d.latest_audit.as_mut())
+    {
+        audit.findings[0].human_decision = ReviewFindingHumanDecision::Approved;
+    }
+    let approved_text = buffer_text(&render_to_buffer(&state, 140, 50));
+    assert!(
+        approved_text.contains("FIX SENT"),
+        "expected FIX SENT badge for non-pending approved finding:\n{approved_text}"
+    );
+
+    // Narrow height triggers overflow, [N%], and scrollbar glyph on right border.
+    let (short_buf, short_layout) = render_to_buffer_and_layout(&state, 120, 18);
+    let short_region = short_layout.findings.detail.expect("short detail region");
+    assert!(short_region.max_scroll > 0);
+    let short_text = buffer_text(&short_buf);
+    assert!(
+        short_text.contains("[0%]"),
+        "missing [0%] title indicator:\n{short_text}"
+    );
+    let right_x = short_region.area.x + short_region.area.width - 1;
+    let has_thumb =
+        (short_region.area.y + 1..short_region.area.y + short_region.area.height - 1)
+            .any(|y| short_buf.cell((right_x, y)).expect("border cell").symbol() != "│");
+    assert!(has_thumb, "missing scrollbar glyph on Finding Detail border");
 }

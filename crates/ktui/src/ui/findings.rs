@@ -16,15 +16,17 @@ use crate::state::{
     is_audit_findings_cleared, is_finding_visible_by_default,
 };
 
+use super::highlight::{CodeCardSpec, render_code_card};
 use super::layout::{
     FindingsLayout, FindingsPillAction, FindingsPillHit, ListRegion, ScrollRegion, clipped_row_rect,
 };
-use super::markdown::{markdown_plain_excerpt, render_markdown};
+use super::markdown::{markdown_plain_excerpt, render_markdown_with_lang};
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_BORDER, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, badge_span,
-    border_style, focused_border_style, muted_style, sanitize_terminal_text, selected_style,
-    severity_badge, truncate_chars, wrapped_line_count,
+    BG_PANEL, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, badge_span, border_style,
+    focused_border_style, muted_style, render_vertical_scrollbar, sanitize_terminal_text,
+    scroll_title_suffix, selected_style, severity_badge, truncate_chars, wrapped_line_count,
 };
+use super::{CachedFindingDetail, FindingRenderKey, RenderCache};
 
 /// Counts actionable primary unfixed findings relevant to `S:Send Confirmed`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -86,6 +88,7 @@ pub fn render_findings(
     area: Rect,
     state: &AppState,
     layout: &mut FindingsLayout,
+    cache: &mut RenderCache,
 ) {
     if area.width < 10 || area.height < 6 {
         return;
@@ -180,10 +183,12 @@ pub fn render_findings(
     render_finding_detail(
         frame,
         detail_area,
+        &audit.audit.id,
         selected,
         detail_state.detail_scroll,
         detail_focused,
         layout,
+        cache,
     );
 
     let counts = confirmed_send_counts(detail_state);
@@ -421,31 +426,35 @@ fn render_findings_list(
     frame.render_widget(List::new(items).block(block), area);
 }
 
-fn section_header(title: &'static str, color: Color) -> Line<'static> {
+fn section_rule(title: &'static str, color: Color, width: u16) -> Line<'static> {
+    let label_w = Span::raw(title).width();
+    let prefix_w = 5 + label_w + 1;
+    let fill_w = usize::from(width).saturating_sub(prefix_w);
     Line::from(vec![
+        Span::styled("── ", border_style()),
         Span::styled("▍ ", Style::new().fg(color)),
         Span::styled(title, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+        Span::styled(format!(" {}", "─".repeat(fill_w)), border_style()),
     ])
 }
 
 fn readable_triage_label(status: ReviewFindingTriageStatus) -> (&'static str, Color) {
     let (_, color) = super::theme::triage_badge(status);
     let label = match status {
-        ReviewFindingTriageStatus::Confirmed => "CONFIRMED",
-        ReviewFindingTriageStatus::Dismissed => "DISMISSED",
-        ReviewFindingTriageStatus::Pending => "PENDING",
+        ReviewFindingTriageStatus::Confirmed => "triage:CONFIRMED",
+        ReviewFindingTriageStatus::Dismissed => "triage:DISMISSED",
+        ReviewFindingTriageStatus::Pending => "triage:PENDING",
     };
     (label, color)
 }
 
-fn readable_decision_label(decision: ReviewFindingHumanDecision) -> (&'static str, Color) {
+fn readable_decision_label(decision: ReviewFindingHumanDecision) -> Option<(&'static str, Color)> {
     let (_, color) = super::theme::decision_badge(decision);
-    let label = match decision {
-        ReviewFindingHumanDecision::Approved => "FIX QUEUED",
-        ReviewFindingHumanDecision::Rejected => "SKIPPED",
-        ReviewFindingHumanDecision::Pending => "PENDING",
-    };
-    (label, color)
+    match decision {
+        ReviewFindingHumanDecision::Approved => Some(("FIX SENT", color)),
+        ReviewFindingHumanDecision::Rejected => Some(("SKIPPED", color)),
+        ReviewFindingHumanDecision::Pending => None,
+    }
 }
 
 const fn finding_category_label(category: ReviewFindingCategory) -> &'static str {
@@ -472,41 +481,9 @@ const fn finding_likelihood_label(likelihood: ReviewFindingLikelihood) -> &'stat
     }
 }
 
-fn render_finding_detail(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    finding: Option<&ReviewFinding>,
-    scroll: usize,
-    focused: bool,
-    layout: &mut FindingsLayout,
-) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(if focused {
-            focused_border_style()
-        } else {
-            border_style()
-        })
-        .padding(Padding::horizontal(1))
-        .title(" Finding Detail ");
-    let inner = block.inner(area);
-    let Some(finding) = finding else {
-        layout.detail = Some(ScrollRegion {
-            area,
-            max_scroll: 0,
-        });
-        frame.render_widget(
-            Paragraph::new("Select a finding to inspect details.")
-                .style(muted_style())
-                .block(block),
-            area,
-        );
-        return;
-    };
-
+fn build_finding_detail_lines(finding: &ReviewFinding, width: u16) -> CachedFindingDetail {
     let (sev_label, sev_color) = severity_badge(finding.severity);
     let (tri_label, tri_color) = readable_triage_label(finding.triage_status);
-    let (dec_label, dec_color) = readable_decision_label(finding.human_decision);
     let clean_path = sanitize_terminal_text(&finding.file_path);
 
     let mut badge_spans = vec![
@@ -516,12 +493,14 @@ fn render_finding_detail(
             tri_label,
             Style::new().fg(tri_color).add_modifier(Modifier::BOLD),
         ),
-        Span::raw("  "),
-        Span::styled(
+    ];
+    if let Some((dec_label, dec_color)) = readable_decision_label(finding.human_decision) {
+        badge_spans.push(Span::raw("  "));
+        badge_spans.push(Span::styled(
             dec_label,
             Style::new().fg(dec_color).add_modifier(Modifier::BOLD),
-        ),
-    ];
+        ));
+    }
     badge_spans.push(Span::styled(
         format!("  {}", finding_category_label(finding.category)),
         muted_style(),
@@ -540,8 +519,11 @@ fn render_finding_detail(
         format!("{clean_path}:{}", finding.start_line)
     };
     let mut loc_spans = vec![
-        Span::styled("Location: ", muted_style()),
-        Span::styled(loc, Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled("Location  ", muted_style()),
+        Span::styled(
+            loc.clone(),
+            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
+        ),
     ];
     if finding.anchor_verified == Some(false) {
         loc_spans.push(Span::styled(
@@ -564,7 +546,7 @@ fn render_finding_detail(
         }
     }
     let mut prov_spans = vec![
-        Span::styled("Found by: ", muted_style()),
+        Span::styled("Found by  ", muted_style()),
         Span::styled(
             found_by.into_iter().collect::<Vec<_>>().join(", "),
             Style::new().fg(FG_TEXT),
@@ -580,7 +562,7 @@ fn render_finding_detail(
         ));
     }
 
-    let divider = "─".repeat(inner.width.max(1) as usize);
+    let divider = "─".repeat(width.max(1) as usize);
     let mut lines = vec![
         Line::from(Span::styled(
             sanitize_terminal_text(&finding.title),
@@ -592,36 +574,53 @@ fn render_finding_detail(
         Line::from(Span::styled(divider, border_style())),
     ];
 
+    let fallback_path = (!finding.file_path.trim().is_empty()).then_some(finding.file_path.as_str());
     if !finding.body_md.trim().is_empty() {
         lines.push(Line::default());
-        lines.extend(render_markdown(&finding.body_md, inner.width));
+        lines.extend(render_markdown_with_lang(
+            &finding.body_md,
+            width,
+            fallback_path,
+        ));
     }
     if !finding.code_snippet.trim().is_empty() {
+        let code_header = if clean_path.is_empty() {
+            "Code".to_string()
+        } else {
+            format!("Code · {loc}")
+        };
+        let start_line = (finding.start_line > 0).then_some(finding.start_line as usize);
         lines.push(Line::default());
-        lines.push(section_header("Code", FG_ACCENT));
-        for line in finding.code_snippet.lines() {
-            lines.push(Line::from(vec![
-                Span::styled("│ ", Style::new().fg(FG_BORDER)),
-                Span::styled(
-                    sanitize_terminal_text(line),
-                    Style::new().fg(FG_TEXT).bg(BG_PANEL),
-                ),
-            ]));
-        }
+        lines.extend(render_code_card(&CodeCardSpec {
+            header: &code_header,
+            code: &finding.code_snippet,
+            lang_hint: None,
+            file_path: fallback_path,
+            start_line,
+            width,
+        }));
     }
     if !finding.trigger_md.trim().is_empty() {
         lines.push(Line::default());
-        lines.push(section_header("Trigger", FG_WARNING));
-        lines.extend(render_markdown(&finding.trigger_md, inner.width));
+        lines.push(section_rule("Trigger", FG_WARNING, width));
+        lines.extend(render_markdown_with_lang(
+            &finding.trigger_md,
+            width,
+            fallback_path,
+        ));
     }
     if !finding.suggested_fix_md.trim().is_empty() {
         lines.push(Line::default());
-        lines.push(section_header("Suggested Fix", FG_SUCCESS));
-        lines.extend(render_markdown(&finding.suggested_fix_md, inner.width));
+        lines.push(section_rule("Suggested Fix", FG_SUCCESS, width));
+        lines.extend(render_markdown_with_lang(
+            &finding.suggested_fix_md,
+            width,
+            fallback_path,
+        ));
     }
     if !finding.references.is_empty() {
         lines.push(Line::default());
-        lines.push(section_header("References:", FG_ACCENT));
+        lines.push(section_rule("References", FG_ACCENT, width));
         for r in &finding.references {
             let ref_path = sanitize_terminal_text(&r.file_path);
             let ref_loc = if r.start_line > 0 && r.end_line > r.start_line {
@@ -644,21 +643,92 @@ fn render_finding_detail(
     }
     if !finding.main_agent_note.trim().is_empty() {
         lines.push(Line::default());
-        lines.push(section_header("Triage Note", FG_PURPLE));
-        lines.extend(render_markdown(&finding.main_agent_note, inner.width));
+        lines.push(section_rule("Triage Note", FG_PURPLE, width));
+        lines.extend(render_markdown_with_lang(
+            &finding.main_agent_note,
+            width,
+            fallback_path,
+        ));
     }
 
-    let total_lines = wrapped_line_count(&lines, inner.width);
-    let max_scroll = total_lines.saturating_sub(inner.height as usize);
+    let total_lines = wrapped_line_count(&lines, width);
+    CachedFindingDetail { lines, total_lines }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "finding detail renderer takes frame, bounds, audit ID, finding, scroll state, focus, layout, and cache"
+)]
+fn render_finding_detail(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    audit_id: &str,
+    finding: Option<&ReviewFinding>,
+    scroll: usize,
+    focused: bool,
+    layout: &mut FindingsLayout,
+    cache: &mut RenderCache,
+) {
+    let base_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(if focused {
+            focused_border_style()
+        } else {
+            border_style()
+        })
+        .padding(Padding::horizontal(1));
+    let inner = base_block.inner(area);
+    let Some(finding) = finding else {
+        layout.detail = Some(ScrollRegion {
+            area,
+            max_scroll: 0,
+        });
+        frame.render_widget(
+            Paragraph::new("Select a finding to inspect details.")
+                .style(muted_style())
+                .block(base_block.title(" Finding Detail ")),
+            area,
+        );
+        return;
+    };
+
+    let key = FindingRenderKey {
+        audit_id: audit_id.to_string(),
+        finding_id: finding.id,
+        updated_at: finding.updated_at,
+        width: inner.width,
+    };
+    let cached = cache.get_or_build_finding_detail(key, || {
+        build_finding_detail_lines(finding, inner.width)
+    });
+    let max_scroll = cached.total_lines.saturating_sub(inner.height as usize);
+    let clamped_scroll = scroll.min(max_scroll);
     layout.detail = Some(ScrollRegion { area, max_scroll });
-    let scroll_y = scroll.min(max_scroll).min(u16::MAX as usize) as u16;
+    let scroll_y = clamped_scroll.min(u16::MAX as usize) as u16;
+    let title = format!(
+        " Finding Detail{} ",
+        scroll_title_suffix(clamped_scroll, max_scroll)
+    );
+    let borrowed_lines: Vec<Line<'_>> = cached
+        .lines
+        .iter()
+        .map(|line| {
+            Line::from(
+                line.spans
+                    .iter()
+                    .map(|span| Span::styled(span.content.as_ref(), span.style))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
     frame.render_widget(
-        Paragraph::new(lines)
+        Paragraph::new(borrowed_lines)
             .wrap(Wrap { trim: false })
             .scroll((scroll_y, 0))
-            .block(block),
+            .block(base_block.title(title)),
         area,
     );
+    render_vertical_scrollbar(frame, area, clamped_scroll, max_scroll);
 }
 
 fn render_queue_bar(

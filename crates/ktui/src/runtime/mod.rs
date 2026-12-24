@@ -18,7 +18,7 @@ use ktui::rex::{RexResumeToken, RexStatusReport};
 use ktui::state::{
     AnimClock, AppState, DetailState, InboxStatusFilter, ModalState, Route, StreamEffect,
 };
-use ktui::ui::{UiLayout, render};
+use ktui::ui::{RenderCache, UiLayout, render_with_cache};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use tokio::signal::unix::{SignalKind, signal};
@@ -184,11 +184,12 @@ pub async fn run(
 
     sync_rex_reports(&state, &mut ctx);
     let mut last_layout = UiLayout::default();
+    let mut render_cache = RenderCache::default();
     let mut click_tracker = ClickTracker::default();
     let exit_reason = loop {
         terminal
             .draw(|frame| {
-                last_layout = render(frame, &state);
+                last_layout = render_with_cache(frame, &state, &mut render_cache);
             })
             .context("failed to render TUI frame")?;
         clamp_state_scrolls(&mut state, &last_layout);
