@@ -134,12 +134,6 @@ async fn start_audit_internal(
         return Err(ApiError::internal("temporal audit workflow is not configured").into());
     };
     let selection = parse_reviewer_selection(&req.reviewers)?;
-    if !only_if_first {
-        state
-            .cancel_active_audits(review_id, None, "superseded by new audit run")
-            .await;
-    }
-
     let initial_runs = build_initial_run_seeds(&selection);
     let initial_edges = build_graph_edges(
         false,
@@ -220,6 +214,17 @@ async fn start_audit_internal(
         detail.audit.workflow_run_id = run_id;
     }
 
+    if !only_if_first {
+        state
+            .cancel_active_audits(
+                review_id,
+                None,
+                Some(&detail.audit.id),
+                "superseded by new audit run",
+            )
+            .await;
+    }
+
     let detail = state.attach_workflow_url(detail);
     let mode_label = match detail.audit.mode {
         ReviewAuditMode::Full => "full",
@@ -293,6 +298,7 @@ pub async fn handle_cancel_audit(
         .cancel_audit_in_db(&review_id, &audit_id, &reason)
         .await?;
     state.cancel_audit_workflows_best_effort(&audit_id).await;
+
     let detail = state.attach_workflow_url(detail);
     state
         .publish_audit_event(
@@ -389,6 +395,7 @@ pub async fn handle_complete_audit_run(
         .store
         .complete_audit_run(&review_id, &audit_id, &node_key, &req)
         .await?;
+
     let detail = state.attach_workflow_url(detail);
     state
         .publish_audit_event(
@@ -419,6 +426,7 @@ pub async fn handle_fail_audit_run(
         .store
         .fail_audit_run(&review_id, &audit_id, &node_key, &req)
         .await?;
+
     let detail = state.attach_workflow_url(detail);
     state
         .publish_audit_event(
@@ -531,6 +539,7 @@ pub async fn handle_finalize_audit(
         .store
         .finalize_audit(&review_id, &audit_id, &req)
         .await?;
+
     let detail = state.attach_workflow_url(detail);
     let activity_text = match detail.audit.status {
         ReviewAuditStatus::AwaitingTriage
@@ -584,6 +593,7 @@ pub async fn handle_set_finding_decision(
     Json(req): Json<SetFindingDecisionRequest>,
 ) -> Result<Json<ReviewAuditDetailResponse>, HttpError> {
     let detail = state.store.set_finding_decision(finding_id, &req).await?;
+
     let detail = state.attach_workflow_url(detail);
     state
         .publish_audit_event(
@@ -611,6 +621,7 @@ pub async fn handle_stage_confirmed_findings(
 ) -> Result<Json<ReviewAuditDetailResponse>, HttpError> {
     validate_review_id(&id)?;
     let detail = state.store.stage_confirmed_findings(&id, &req).await?;
+
     let detail = state.attach_workflow_url(detail);
     state
         .publish_audit_event(
@@ -638,6 +649,7 @@ pub async fn handle_submit_fix_plan(
 ) -> Result<Json<ReviewAuditDetailResponse>, HttpError> {
     validate_review_id(&id)?;
     let detail = state.store.submit_fix_plan(&id, &req).await?;
+
     let detail = state.attach_workflow_url(detail);
     let activity_text = match detail.audit.status {
         ReviewAuditStatus::FixesApproved | ReviewAuditStatus::Completed => format!(

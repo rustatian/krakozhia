@@ -2,6 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use krakozhia_api::bundles::clean_posix_path;
+pub use krakozhia_api::review::{
+    EFFORT_XHIGH, LENS_CORRECTNESS_SECURITY, LENS_INFRA_OPS, LENS_PERFORMANCE_SYSTEMS,
+    LENS_STANDARDS_SIMPLIFICATION, LENS_TESTS_VERIFICATION, MAX_ACTIVE_SPECIALIST_LENSES,
+    MODEL_GEMINI_HELIUM_XHIGH, SPECIALIST_LENS_CATALOG, SpecialistLensSpec, lookup_specialist_lens,
+};
 use krakozhia_api::types::{
     AGY_QUEUE, AuditPlan, AuditPlanBundle, AuditPlanSelected, AuditPlanSkipped, CODEX_QUEUE,
     ReviewAuditGraphEdge,
@@ -24,21 +30,8 @@ pub const REVIEWER_AGY: &str = "agy";
 /// Reviewer slug for `codex` workers.
 pub const REVIEWER_CODEX: &str = "codex";
 
-/// Specialist lens slug for correctness and security analysis.
-pub const LENS_CORRECTNESS_SECURITY: &str = "correctness-security";
-/// Specialist lens slug for standards and simplification analysis.
-pub const LENS_STANDARDS_SIMPLIFICATION: &str = "standards-simplification";
-/// Specialist lens slug for tests and verification analysis.
-pub const LENS_TESTS_VERIFICATION: &str = "tests-verification";
-/// Specialist lens slug for performance and systems analysis.
-pub const LENS_PERFORMANCE_SYSTEMS: &str = "performance-systems";
-/// Specialist lens slug for infrastructure and operations analysis.
-pub const LENS_INFRA_OPS: &str = "infra-ops";
-
 /// Default model assigned to the planner node.
 pub const MODEL_GEMINI_NEON_HIGH: &str = "gemini-4-neon-high";
-/// Default model assigned to `agy:general` and all specialist nodes.
-pub const MODEL_GEMINI_HELIUM_XHIGH: &str = "gemini-helium-xhigh";
 /// Default model assigned to the synthesizer node.
 pub const MODEL_GEMINI_HELIUM_MEDIUM: &str = "gemini-helium-medium";
 /// Default model assigned to `codex:full`.
@@ -46,8 +39,6 @@ pub const MODEL_CODEX_ASTRA: &str = "gpt-6.3-astra";
 
 /// Reasoning effort for `codex:full`.
 pub const EFFORT_ULTRA: &str = "ultra";
-/// Reasoning effort for `agy:general` and specialist nodes.
-pub const EFFORT_XHIGH: &str = "xhigh";
 /// Reasoning effort for the planner node.
 pub const EFFORT_HIGH: &str = "high";
 /// Reasoning effort for the synthesizer node.
@@ -60,87 +51,10 @@ pub const CODEX_PROFILE_ULTRA: &str = "krakozhia-ultra";
 pub const TINY_DIFF_MAX_NON_DOC_FILES: usize = 2;
 /// Maximum changed lines eligible for the tiny-diff fast path.
 pub const TINY_DIFF_MAX_CHANGED_LINES: usize = 60;
-/// Maximum specialist lenses activated in one audit pass.
-pub const MAX_ACTIVE_SPECIALIST_LENSES: usize = 4;
 /// Maximum planner focus bullets kept per specialist lens.
 pub const MAX_FOCUS_BULLETS_PER_LENS: usize = 6;
 /// Edit-distance search cap for Myers O(ND) diff line counting.
 pub const MAX_MYERS_EDIT_DISTANCE: usize = 256;
-
-/// Definition of one fixed specialist lens in the Review Graph catalog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpecialistLensSpec {
-    /// Lens slug identifier.
-    pub lens: &'static str,
-    /// Graph node key (`agy:<lens>`).
-    pub node_key: &'static str,
-    /// Human-readable lens label.
-    pub label: &'static str,
-    /// Default model identifier.
-    pub default_model: &'static str,
-    /// Default reasoning effort level.
-    pub default_effort: &'static str,
-    /// Focus guidance rules referencing `IMPACT.md`.
-    pub focus_rules_with_impact_md: &'static str,
-    /// Focus guidance rules without naming `IMPACT.md`.
-    pub focus_rules_default: &'static str,
-    /// Concise activation trigger description.
-    pub default_trigger: &'static str,
-}
-
-/// Fixed catalog of all 5 specialist review lenses.
-pub const SPECIALIST_LENS_CATALOG: &[SpecialistLensSpec] = &[
-    SpecialistLensSpec {
-        lens: LENS_CORRECTNESS_SECURITY,
-        node_key: "agy:correctness-security",
-        label: "Correctness & Security",
-        default_model: MODEL_GEMINI_HELIUM_XHIGH,
-        default_effort: EFFORT_XHIGH,
-        focus_rules_with_impact_md: "Focus strictly on logic bugs, concurrency races, state and data safety, authentication and secret handling, injection, unsafe/FFI soundness, and Kubernetes Pod Security Standards. Inspect IMPACT.md callers, route consumers, and SQL readers/writers for broken contracts or unsafe assumptions.",
-        focus_rules_default: "Focus strictly on logic bugs, concurrency races, state and data safety, authentication and secret handling, injection, unsafe/FFI soundness, and Kubernetes Pod Security Standards. Inspect callers, route consumers, and SQL readers/writers when available.",
-        default_trigger: "Active on code or security-relevant infra diffs.",
-    },
-    SpecialistLensSpec {
-        lens: LENS_STANDARDS_SIMPLIFICATION,
-        node_key: "agy:standards-simplification",
-        label: "Standards & Simplification",
-        default_model: MODEL_GEMINI_HELIUM_XHIGH,
-        default_effort: EFFORT_XHIGH,
-        focus_rules_with_impact_md: "Focus strictly on Go/Rust/Swift idioms, dead code, unused helpers, unnecessary wrappers, overengineering, net-less-code simplification, and compliance with active review skills. Inspect IMPACT.md untouched callers before flagging unused exports, types, constants, or parameters.",
-        focus_rules_default: "Focus strictly on Go/Rust/Swift idioms, dead code, unused helpers, unnecessary wrappers, overengineering, net-less-code simplification, and compliance with active review skills. Inspect untouched callers before flagging unused exports, types, constants, or parameters.",
-        default_trigger: "Active on non-trivial code diffs.",
-    },
-    SpecialistLensSpec {
-        lens: LENS_TESTS_VERIFICATION,
-        node_key: "agy:tests-verification",
-        label: "Tests & Verification",
-        default_model: MODEL_GEMINI_HELIUM_XHIGH,
-        default_effort: EFFORT_XHIGH,
-        focus_rules_with_impact_md: "Focus strictly on dead tests, trivial smoke tests, tautological or mock-only tests, missing edge cases, race/flaky/Windows traps, and accuracy of documented commands and claims. Inspect untouched unit and E2E tests listed in IMPACT.md for broken assertions or outdated contracts.",
-        focus_rules_default: "Focus strictly on dead tests, trivial smoke tests, tautological or mock-only tests, missing edge cases, race/flaky/Windows traps, and accuracy of documented commands and claims. Inspect untouched unit and E2E tests for broken assertions or outdated contracts.",
-        default_trigger: "Active when test files or behavior-changing code changes.",
-    },
-    SpecialistLensSpec {
-        lens: LENS_PERFORMANCE_SYSTEMS,
-        node_key: "agy:performance-systems",
-        label: "Performance & Systems",
-        default_model: MODEL_GEMINI_HELIUM_XHIGH,
-        default_effort: EFFORT_XHIGH,
-        focus_rules_with_impact_md: "Focus strictly on C/Rust hot paths, CPU cache layout, locking and allocation overhead, unbounded loops or buffers, and SQL query plans or index usage. Inspect IMPACT.md callers, route consumers, and SQL readers/writers for hidden query or hot-path regressions.",
-        focus_rules_default: "Focus strictly on C/Rust hot paths, CPU cache layout, locking and allocation overhead, unbounded loops or buffers, and SQL query plans or index usage. Inspect callers, route consumers, and SQL readers/writers for hidden query or hot-path regressions.",
-        default_trigger: "Conditional on C/Rust/SQL hot-path or store changes.",
-    },
-    SpecialistLensSpec {
-        lens: LENS_INFRA_OPS,
-        node_key: "agy:infra-ops",
-        label: "Infra & Ops",
-        default_model: MODEL_GEMINI_HELIUM_XHIGH,
-        default_effort: EFFORT_XHIGH,
-        focus_rules_with_impact_md: "Focus strictly on Kubernetes manifests, Helm charts, ArgoCD/GitOps config, Talos configs, GitHub Actions workflows, PromQL alerts, and Dockerfiles. Inspect IMPACT.md callers, route consumers, and SQL readers/writers for deployment, queue, or schema mismatches.",
-        focus_rules_default: "Focus strictly on Kubernetes manifests, Helm charts, ArgoCD/GitOps config, Talos configs, GitHub Actions workflows, PromQL alerts, and Dockerfiles. Inspect callers, route consumers, and SQL readers/writers for deployment, queue, or schema mismatches.",
-        default_trigger: "Conditional on infra, CI, or Dockerfile changes.",
-    },
-];
 
 /// Compact metadata for one eligible database-backed review skill.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,15 +149,6 @@ pub struct NodeSpec {
     /// Optional Codex profile name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub codex_profile: String,
-}
-
-/// Resolves a specialist lens specification by lens slug or `agy:<lens>` node key.
-pub fn lookup_specialist_lens(raw: &str) -> Option<&'static SpecialistLensSpec> {
-    let clean = raw.trim().to_ascii_lowercase();
-    let slug = clean.strip_prefix("agy:").unwrap_or(&clean);
-    SPECIALIST_LENS_CATALOG
-        .iter()
-        .find(|spec| spec.lens == slug)
 }
 
 /// Returns the skill-scoping lens slug for a graph node key.
@@ -770,42 +675,6 @@ fn default_skills_for_lens(candidates: &[AuditSkillCandidate], lens: &str) -> Ve
         }
     }
     seen.into_iter().collect()
-}
-
-pub(crate) fn clean_posix_path(raw: &str) -> String {
-    let normalized = raw.trim().replace('\\', "/");
-    if normalized.is_empty() {
-        return ".".to_string();
-    }
-    let rooted = normalized.starts_with('/');
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in normalized.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            if let Some(&last) = stack.last()
-                && last != ".."
-            {
-                stack.pop();
-                continue;
-            }
-            if !rooted {
-                stack.push("..");
-            }
-            continue;
-        }
-        stack.push(seg);
-    }
-    if stack.is_empty() {
-        return if rooted {
-            "/".to_string()
-        } else {
-            ".".to_string()
-        };
-    }
-    let joined = stack.join("/");
-    if rooted { format!("/{joined}") } else { joined }
 }
 
 pub(crate) fn is_doc_or_config_path(raw: &str) -> bool {

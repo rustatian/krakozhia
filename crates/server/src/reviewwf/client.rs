@@ -1,12 +1,12 @@
 //! Temporal client handle, workflow launcher trait, ID helpers, and worker bootstrap.
 
-use std::fmt::Write as _;
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use krakozhia_api::types::WORKFLOW_QUEUE;
+use krakozhia_api::url::encode_path_segment;
 use temporalio_client::errors::{WorkflowInteractionError, WorkflowStartError};
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, UntypedWorkflow, Url,
@@ -261,18 +261,6 @@ fn is_ignorable_cancel_error(err: &WorkflowInteractionError) -> bool {
         }
         _ => false,
     }
-}
-
-fn encode_path_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 impl WorkflowLauncher for TemporalHandle {

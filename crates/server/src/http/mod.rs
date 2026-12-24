@@ -1,6 +1,5 @@
 //! Axum HTTP router, shared application state, error responses, and operational endpoints.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +14,7 @@ use krakozhia_api::events::{ReviewEvent, WorkspaceActivityItem, WorkspaceDeltaCh
 use krakozhia_api::types::{
     HealthResponse, MAX_HTTP_BODY_BYTES, ReviewAuditDetailResponse, ReviewAuditStatus, ServerMeta,
 };
+use krakozhia_api::url::encode_path_segment;
 use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate as _, SizeAbove};
@@ -94,6 +94,7 @@ impl AppState {
         &self,
         review_id: &str,
         before_revision: Option<i32>,
+        exclude_audit_id: Option<&str>,
         reason: &str,
     ) -> bool {
         let active = match self
@@ -110,6 +111,9 @@ impl AppState {
 
         let mut cancelled_any = false;
         for audit in active {
+            if exclude_audit_id == Some(audit.id.as_str()) {
+                continue;
+            }
             if before_revision.is_some() && audit.status == ReviewAuditStatus::FixesApproved {
                 continue;
             }
@@ -268,7 +272,6 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
     let mcp_service = streamable_http_service(state.clone(), mcp_shutdown);
 
     let compression_predicate = SizeAbove::new(32)
-        .and(NotForContentType::GRPC)
         .and(NotForContentType::IMAGES)
         .and(NotForContentType::SSE);
 
@@ -479,16 +482,4 @@ pub(crate) fn audit_status_label(status: ReviewAuditStatus) -> &'static str {
         ReviewAuditStatus::Failed => "failed",
         ReviewAuditStatus::Cancelled => "cancelled",
     }
-}
-
-fn encode_path_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }

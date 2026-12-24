@@ -1,6 +1,5 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::time::Duration;
 
 use eventsource_stream::{Event as SseEvent, Eventsource as _};
@@ -14,6 +13,7 @@ use krakozhia_api::types::{
     ReviewSummary, SetFindingDecisionRequest, StageConfirmedRequest, StartAuditRequest,
     SubmitFixPlanRequest, UpdateReviewStatusRequest,
 };
+use krakozhia_api::url::encode_path_segment;
 use reqwest::{Client, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -22,7 +22,7 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 use super::error::ApiError;
 use super::types::{
     GetReviewParams, ListReviewsFilter, ReviewStreamItem, ServerMeta, StartReviewAuditParams,
-    SubmitFixPlanParams, WorkspaceRequest, WorkspaceStreamItem, review_status_str,
+    SubmitFixPlanParams, WorkspaceRequest, WorkspaceStreamItem,
 };
 use super::url::normalize_server_url;
 
@@ -204,7 +204,7 @@ impl ApiClient {
             query.push(("project", trimmed_project.to_string()));
         }
         if let Some(st) = status {
-            query.push(("status", review_status_str(st).to_string()));
+            query.push(("status", st.as_str().to_string()));
         }
         if limit > 0 {
             query.push(("limit", limit.to_string()));
@@ -685,18 +685,6 @@ fn append_query_params(base: &str, params: &[(&str, String)]) -> String {
         url.push_str(&encode_path_segment(value));
     }
     url
-}
-
-fn encode_path_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 #[cfg(test)]

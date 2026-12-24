@@ -25,6 +25,7 @@ use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::runtime::worker_tuner::{FixedSizeSlotSupplier, TunerHolder};
 use temporalio_sdk::{ApplicationFailure, Runtime, Worker, WorkerOptions};
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -386,7 +387,22 @@ struct ActivityHeartbeater {
     audit_id: String,
     node_key: String,
     state: Arc<Mutex<HeartbeatState>>,
+    hb_notify: Arc<Notify>,
     stop: CancellationToken,
+}
+
+fn log_heartbeat_patch_result(
+    res: Result<krakozhia_api::types::ReviewAuditRun, ApiClientError>,
+    audit_id: &str,
+    node_key: &str,
+) {
+    if let Err(err) = res {
+        if err.is_conflict() {
+            tracing::debug!(audit_id, node_key, error = %err, "ignoring 409 conflict from heartbeat status patch");
+        } else {
+            tracing::debug!(audit_id, node_key, error = %err, "heartbeat status patch failed");
+        }
+    }
 }
 
 fn spawn_status_push(
@@ -412,7 +428,9 @@ fn spawn_status_push(
         tokio::select! {
             biased;
             () = stop_token.cancelled() => {}
-            _ = client.update_audit_run(&audit_id, &node_key, &req, STATUS_PUSH_TIMEOUT) => {}
+            res = client.update_audit_run(&audit_id, &node_key, &req, STATUS_PUSH_TIMEOUT) => {
+                log_heartbeat_patch_result(res, &audit_id, &node_key);
+            }
         }
     });
     if let Some(prev) = guard.push_task.replace(handle) {
@@ -459,8 +477,10 @@ impl ActivityHeartbeater {
             bg_task: None,
         }));
         let stop = CancellationToken::new();
+        let hb_notify = Arc::new(Notify::new());
         let bg_stop = stop.clone();
         let bg_state = Arc::clone(&state);
+        let bg_notify = Arc::clone(&hb_notify);
         let bg_ctx = ctx.clone();
 
         let task = tokio::spawn(async move {
@@ -470,17 +490,20 @@ impl ActivityHeartbeater {
                 tokio::select! {
                     biased;
                     () = bg_stop.cancelled() => return,
-                    _ = interval.tick() => {
-                        let snap = {
-                            let guard = bg_state.lock().unwrap_or_else(PoisonError::into_inner);
-                            ReviewerHeartbeat {
-                                session_id: guard.session_id.clone(),
-                                stage: guard.stage.clone(),
-                            }
-                        };
-                        let _ = bg_ctx.record_heartbeat(snap).await;
-                    }
+                    _ = interval.tick() => {}
+                    () = bg_notify.notified() => {}
                 }
+                if bg_stop.is_cancelled() {
+                    return;
+                }
+                let snap = {
+                    let guard = bg_state.lock().unwrap_or_else(PoisonError::into_inner);
+                    ReviewerHeartbeat {
+                        session_id: guard.session_id.clone(),
+                        stage: guard.stage.clone(),
+                    }
+                };
+                let _ = bg_ctx.record_heartbeat(snap).await;
             }
         });
         state.lock().unwrap_or_else(PoisonError::into_inner).bg_task = Some(task);
@@ -491,6 +514,7 @@ impl ActivityHeartbeater {
             audit_id,
             node_key,
             state,
+            hb_notify,
             stop,
         };
         hb.push_status(stage).await;
@@ -534,12 +558,8 @@ impl ActivityHeartbeater {
             )
         };
 
-        let ctx = self.ctx.clone();
-        if session_changed || !ctx.is_cancelled() {
-            let hb_snap = snap.clone();
-            tokio::spawn(async move {
-                let _ = ctx.record_heartbeat(hb_snap).await;
-            });
+        if session_changed || !self.ctx.is_cancelled() {
+            self.hb_notify.notify_one();
         }
         if should_push {
             spawn_status_push(
@@ -571,7 +591,7 @@ impl ActivityHeartbeater {
             }
         };
         let _ = self.ctx.record_heartbeat(snap.clone()).await;
-        let _ = self
+        let res = self
             .client
             .update_audit_run(
                 &self.audit_id,
@@ -584,6 +604,7 @@ impl ActivityHeartbeater {
                 STATUS_PUSH_TIMEOUT,
             )
             .await;
+        log_heartbeat_patch_result(res, &self.audit_id, &self.node_key);
     }
 
     async fn push_status(&self, stage: &str) {
@@ -604,7 +625,7 @@ impl ActivityHeartbeater {
             }
         };
         let _ = self.ctx.record_heartbeat(snap.clone()).await;
-        let _ = self
+        let res = self
             .client
             .update_audit_run(
                 &self.audit_id,
@@ -618,6 +639,7 @@ impl ActivityHeartbeater {
                 STATUS_PUSH_TIMEOUT,
             )
             .await;
+        log_heartbeat_patch_result(res, &self.audit_id, &self.node_key);
     }
 
     async fn close(&self) {
@@ -1486,7 +1508,7 @@ async fn materialize_workspace(
     let design_doc_md = detail.review.design_doc_md.trim();
     let impact_md = detail.revision.impact_md.trim();
     let bundled = build_review_file_bundles(&detail.files);
-    let bundles_md = render_review_bundles_md(&bundled);
+    let bundles_md = render_review_bundles_md(&bundled.bundles, &bundled.skipped);
     let bundles_trimmed = bundles_md.trim();
     let skill_dirs: Vec<PathBuf> = db_skill_pins.iter().map(|pin| pin.dir.clone()).collect();
 
@@ -1859,7 +1881,7 @@ async fn handle_reviewer_error(
             )
             .await;
     } else {
-        let _ = state
+        let res = state
             .client
             .update_audit_run(
                 audit_id,
@@ -1873,6 +1895,7 @@ async fn handle_reviewer_error(
                 STATUS_PUSH_TIMEOUT,
             )
             .await;
+        log_heartbeat_patch_result(res, audit_id, node_key);
     }
 
     wrap_failure_error(&err_msg, merged)

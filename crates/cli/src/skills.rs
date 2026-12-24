@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use krakozhia_api::skills::{
-    ReviewSkillFileDigest, compute_skill_content_hash, validate_skill_lens, validate_skill_name,
+    ReviewSkillFileDigest, SkillFrontmatter, compute_skill_content_hash, normalize_path_patterns,
+    parse_skill_frontmatter, validate_skill_lens, validate_skill_name,
 };
 use krakozhia_api::types::{ReviewSkillFilePayload, ReviewSkillSummary, UpsertReviewSkillRequest};
 use serde::Serialize;
@@ -21,7 +22,6 @@ use crate::client::{CliClient, ListSkillsParams};
 const MAX_SKILL_FILES: usize = 512;
 const MAX_SKILL_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SKILL_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_SKILL_FRONTMATTER_BYTES: usize = 64 * 1024;
 const MAX_SKILL_OVERLAY_BYTES: usize = 256 * 1024;
 const MAX_LANGUAGE_LEN: usize = 32;
 const SKILL_MAIN_FILE: &str = "SKILL.md";
@@ -158,11 +158,6 @@ struct SkillWalkState {
     files: Vec<ReviewSkillFilePayload>,
     total_bytes: u64,
     skill_md: Option<Vec<u8>>,
-}
-
-struct SkillFrontmatter {
-    name: String,
-    description: String,
 }
 
 /// Runs `skills sync --dry-run` locally without contacting the server.
@@ -369,7 +364,8 @@ fn prepare_sync(args: &SyncArgs) -> Result<PreparedSync> {
     }
     if paths_set {
         let parsed = parse_skill_scope_flag(&args.path_pattern, "--path-pattern")?;
-        meta.path_patterns = Some(normalize_path_patterns(&parsed)?);
+        meta.path_patterns =
+            Some(normalize_path_patterns(&parsed).map_err(|err| anyhow::anyhow!(err.message))?);
     }
     if lenses_set {
         let parsed = parse_skill_scope_flag(&args.lens, "--lens")?;
@@ -814,7 +810,7 @@ fn is_executable(_meta: &fs::Metadata) -> bool {
 }
 
 fn validate_skill_frontmatter(expected_name: &str, raw: &[u8]) -> Result<SkillFrontmatter> {
-    let fm = parse_skill_frontmatter(raw)?;
+    let fm = parse_skill_frontmatter(raw).map_err(|err| anyhow::anyhow!(err.message))?;
     if fm.name.is_empty() {
         bail!("SKILL.md frontmatter must set a non-empty name");
     }
@@ -828,114 +824,6 @@ fn validate_skill_frontmatter(expected_name: &str, raw: &[u8]) -> Result<SkillFr
         bail!("SKILL.md frontmatter must set a non-empty description");
     }
     Ok(fm)
-}
-
-fn parse_skill_frontmatter(raw: &[u8]) -> Result<SkillFrontmatter> {
-    let text = std::str::from_utf8(raw).context("SKILL.md must be valid UTF-8")?;
-    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let normalized = stripped.replace("\r\n", "\n");
-    let Some(rest) = normalized.strip_prefix("---\n") else {
-        bail!("SKILL.md must start with YAML frontmatter delimiter ---");
-    };
-    let bounded = if rest.len() > MAX_SKILL_FRONTMATTER_BYTES {
-        let mut cut = MAX_SKILL_FRONTMATTER_BYTES;
-        while !rest.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        &rest[..cut]
-    } else {
-        rest
-    };
-
-    let mut header_lines = Vec::new();
-    let mut closed = false;
-    for line in bounded.split('\n') {
-        if line.trim_end_matches([' ', '\t']) == "---" {
-            closed = true;
-            break;
-        }
-        header_lines.push(line);
-    }
-    if !closed {
-        bail!("SKILL.md frontmatter is missing closing --- delimiter");
-    }
-
-    let mut name = String::new();
-    let mut description = String::new();
-    let mut idx = 0usize;
-    while idx < header_lines.len() {
-        let line = header_lines[idx];
-        let trimmed = line.trim();
-        idx += 1;
-        if trimmed.is_empty() || trimmed.starts_with('#') || line.starts_with([' ', '\t']) {
-            continue;
-        }
-        let Some((raw_key, raw_val)) = line.split_once(':') else {
-            bail!("invalid SKILL.md YAML frontmatter line");
-        };
-        let key = raw_key.trim();
-        let val = raw_val.trim();
-        if key != "name" && key != "description" {
-            continue;
-        }
-        let parsed = if matches!(val, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
-            let mut block = Vec::new();
-            while idx < header_lines.len() {
-                let next = header_lines[idx];
-                if next.starts_with([' ', '\t']) || next.trim().is_empty() {
-                    block.push(next.trim());
-                    idx += 1;
-                } else {
-                    break;
-                }
-            }
-            block.join(" ")
-        } else {
-            unquote_yaml_scalar(val)?
-        };
-        if key == "name" {
-            name = parsed.trim().to_string();
-        } else {
-            description = parsed.split_whitespace().collect::<Vec<_>>().join(" ");
-        }
-    }
-
-    Ok(SkillFrontmatter { name, description })
-}
-
-fn unquote_yaml_scalar(raw: &str) -> Result<String> {
-    if let Some(rest) = raw.strip_prefix('\'') {
-        let Some(inner) = rest.strip_suffix('\'') else {
-            bail!("unterminated single-quoted YAML value in SKILL.md");
-        };
-        return Ok(inner.replace("''", "'"));
-    }
-    if let Some(rest) = raw.strip_prefix('"') {
-        let Some(inner) = rest.strip_suffix('"') else {
-            bail!("unterminated double-quoted YAML value in SKILL.md");
-        };
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                match chars.next() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => bail!("dangling escape in SKILL.md YAML frontmatter"),
-                }
-            } else {
-                out.push(ch);
-            }
-        }
-        return Ok(out);
-    }
-    Ok(raw.to_string())
 }
 
 fn normalize_project(raw: &str) -> Result<String> {
@@ -1000,64 +888,6 @@ fn normalize_language(raw: &str) -> Result<String> {
         }
     }
     Ok(canonical.to_string())
-}
-
-fn normalize_path_patterns(raw: &[String]) -> Result<Vec<String>> {
-    let mut set = BTreeSet::new();
-    for entry in raw {
-        let clean = entry.replace('\\', "/");
-        let trimmed = clean.trim();
-        if trimmed.is_empty() {
-            bail!("empty skill path pattern");
-        }
-        if trimmed.starts_with('/') {
-            bail!("skill path pattern {entry:?} must be relative");
-        }
-        for seg in trimmed.split('/') {
-            if seg.is_empty() || seg == "." || seg == ".." {
-                bail!("invalid segment {seg:?} in skill path pattern {entry:?}");
-            }
-            if seg != "**" && !has_balanced_char_class(seg) {
-                bail!("invalid skill path pattern {entry:?}");
-            }
-        }
-        set.insert(trimmed.to_string());
-    }
-    Ok(set.into_iter().collect())
-}
-
-fn has_balanced_char_class(seg: &str) -> bool {
-    let mut chars = seg.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            if chars.next().is_none() {
-                return false;
-            }
-            continue;
-        }
-        if ch == '[' {
-            let mut closed = false;
-            let mut first = true;
-            while let Some(next) = chars.next() {
-                if next == '\\' {
-                    if chars.next().is_none() {
-                        return false;
-                    }
-                    first = false;
-                    continue;
-                }
-                if next == ']' && !first {
-                    closed = true;
-                    break;
-                }
-                first = false;
-            }
-            if !closed {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn normalize_lenses(raw: &[String]) -> Result<Vec<String>> {

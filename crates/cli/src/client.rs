@@ -1,6 +1,5 @@
 //! HTTP and SSE client for `krakozhia-server`.
 
-use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use krakozhia_api::types::{
     ReviewAuditDetailResponse, ReviewSkillDetail, ReviewSkillSummary, ReviewStatus, ReviewSummary,
     StartAuditRequest, UpsertReviewSkillRequest,
 };
-use krakozhia_api::url::{normalize_server_url, resolve_server_url};
+use krakozhia_api::url::{encode_path_segment, normalize_server_url, resolve_server_url};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -608,18 +607,6 @@ fn append_query_params(base: &str, params: &[(&str, String)]) -> String {
         url.push_str(&encode_path_segment(value));
     }
     url
-}
-
-fn encode_path_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 #[cfg(test)]

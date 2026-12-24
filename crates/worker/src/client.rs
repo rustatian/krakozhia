@@ -1,6 +1,5 @@
 //! HTTP client talking to `krakozhia-server` `/api/v1/*` endpoints.
 
-use std::fmt::Write as _;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -10,6 +9,7 @@ use krakozhia_api::types::{
     MAX_HTTP_BODY_BYTES, ReviewAuditDetailResponse, ReviewAuditPromptPhase, ReviewAuditRun,
     ReviewSkillDetail, UpdateAuditRunStatusRequest,
 };
+use krakozhia_api::url::encode_path_segment;
 use reqwest::{Client, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -62,6 +62,18 @@ impl ApiClientError {
                 status: 401 | 403,
                 ..
             }
+        )
+    }
+
+    /// Returns true when the server returned HTTP 409 or `conflict`.
+    pub fn is_conflict(&self) -> bool {
+        matches!(
+            self,
+            Self::Http { status: 409, .. }
+                | Self::Http {
+                    code: Some(ErrorCode::Conflict),
+                    ..
+                }
         )
     }
 
@@ -304,16 +316,4 @@ async fn ensure_success(resp: Response) -> Result<Vec<u8>, ApiClientError> {
 async fn decode_bounded_json<T: DeserializeOwned>(resp: Response) -> Result<T, ApiClientError> {
     let body = ensure_success(resp).await?;
     Ok(serde_json::from_slice(&body)?)
-}
-
-fn encode_path_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }

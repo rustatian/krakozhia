@@ -516,16 +516,6 @@ pub(crate) fn normalize_code_references(
     Ok(out)
 }
 
-pub(crate) fn review_status_str(status: ReviewStatus) -> &'static str {
-    match status {
-        ReviewStatus::Draft => "draft",
-        ReviewStatus::Open => "open",
-        ReviewStatus::ChangesRequested => "changes_requested",
-        ReviewStatus::Approved => "approved",
-        ReviewStatus::Archived => "archived",
-    }
-}
-
 pub(crate) fn parse_review_status(raw: &str) -> Result<ReviewStatus, StoreError> {
     match raw {
         "draft" => Ok(ReviewStatus::Draft),

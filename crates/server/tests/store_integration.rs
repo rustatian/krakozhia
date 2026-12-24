@@ -1788,3 +1788,209 @@ async fn update_review_status_enforces_approval_guards() {
 
     db.teardown().await;
 }
+
+#[tokio::test]
+async fn reset_audit_run_for_retry_rejects_gate_planner_and_disallowed_audit_statuses() {
+    let db = TestDb::migrated().await;
+    let rev = db
+        .store
+        .create_review(&sample_create_request("feat: retry guards"))
+        .await
+        .expect("create review");
+    db.store
+        .save_review_notes(
+            &SaveReviewNotesRequest {
+                review_id: rev.review.id.clone(),
+                summary_md: "Ready".to_string(),
+                ..Default::default()
+            },
+            "",
+        )
+        .await
+        .expect("save notes");
+
+    let created = db
+        .store
+        .create_audit(
+            &rev.review.id,
+            &StartAuditRequest {
+                revision: 1,
+                ..Default::default()
+            },
+            &[
+                AuditRunSeed {
+                    node_key: "gate".to_string(),
+                    reviewer: "agy".to_string(),
+                    node_kind: ReviewAuditNodeKind::Gate,
+                    label: "Gate".to_string(),
+                    status: ReviewAuditRunStatus::Failed,
+                    ..Default::default()
+                },
+                AuditRunSeed {
+                    node_key: "planner".to_string(),
+                    reviewer: "agy".to_string(),
+                    node_kind: ReviewAuditNodeKind::Planner,
+                    label: "Planner".to_string(),
+                    status: ReviewAuditRunStatus::Failed,
+                    ..Default::default()
+                },
+                AuditRunSeed {
+                    node_key: "codex:full".to_string(),
+                    reviewer: "codex".to_string(),
+                    node_kind: ReviewAuditNodeKind::Reviewer,
+                    label: "Codex Full".to_string(),
+                    status: ReviewAuditRunStatus::Failed,
+                    ..Default::default()
+                },
+            ],
+            &[],
+            false,
+        )
+        .await
+        .expect("create audit");
+    let audit_id = created.detail.expect("detail").audit.id;
+
+    // Gate and planner nodes must be rejected with InvalidArgument.
+    for node_key in ["gate", "planner"] {
+        let err = db
+            .store
+            .reset_audit_run_for_retry(&rev.review.id, &audit_id, node_key)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidArgument(_)),
+            "node {node_key} got {err:?}"
+        );
+    }
+
+    // Disallowed audit statuses must be rejected with Conflict.
+    for status in ["reviewing", "completed", "cancelled"] {
+        sqlx::query("UPDATE review_audits SET status = $2 WHERE id = $1")
+            .bind(&audit_id)
+            .bind(status)
+            .execute(db.store.pool())
+            .await
+            .expect("force audit status");
+        let err = db
+            .store
+            .reset_audit_run_for_retry(&rev.review.id, &audit_id, "codex:full")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Conflict(_)),
+            "status {status} got {err:?}"
+        );
+    }
+
+    // Allowed failed audit status resets codex:full to queued.
+    sqlx::query("UPDATE review_audits SET status = 'failed' WHERE id = $1")
+        .bind(&audit_id)
+        .execute(db.store.pool())
+        .await
+        .expect("set audit failed");
+    let reset = db
+        .store
+        .reset_audit_run_for_retry(&rev.review.id, &audit_id, "codex:full")
+        .await
+        .expect("retry failed reviewer on failed audit");
+    assert_eq!(reset.detail.audit.status, ReviewAuditStatus::Reviewing);
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn update_audit_run_status_rejects_overwriting_terminal_run_status() {
+    let db = TestDb::migrated().await;
+    let rev = db
+        .store
+        .create_review(&sample_create_request("feat: terminal run guard"))
+        .await
+        .expect("create review");
+    db.store
+        .save_review_notes(
+            &SaveReviewNotesRequest {
+                review_id: rev.review.id.clone(),
+                summary_md: "Ready".to_string(),
+                ..Default::default()
+            },
+            "",
+        )
+        .await
+        .expect("save notes");
+
+    let created = db
+        .store
+        .create_audit(
+            &rev.review.id,
+            &StartAuditRequest {
+                revision: 1,
+                ..Default::default()
+            },
+            &[
+                AuditRunSeed {
+                    node_key: "codex:full".to_string(),
+                    reviewer: "codex".to_string(),
+                    node_kind: ReviewAuditNodeKind::Reviewer,
+                    status: ReviewAuditRunStatus::Failed,
+                    ..Default::default()
+                },
+                AuditRunSeed {
+                    node_key: "agy:general".to_string(),
+                    reviewer: "agy".to_string(),
+                    node_kind: ReviewAuditNodeKind::Reviewer,
+                    status: ReviewAuditRunStatus::Completed,
+                    ..Default::default()
+                },
+            ],
+            &[],
+            false,
+        )
+        .await
+        .expect("create audit");
+    let audit_id = created.detail.expect("detail").audit.id;
+
+    for node_key in ["codex:full", "agy:general"] {
+        let err = db
+            .store
+            .update_audit_run_status(
+                &rev.review.id,
+                &audit_id,
+                node_key,
+                &UpdateAuditRunStatusRequest {
+                    status: Some(ReviewAuditRunStatus::Running),
+                    stage_message: "stale heartbeat".to_string(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Conflict(_)),
+            "node {node_key} got {err:?}"
+        );
+    }
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn create_review_rejects_secret_in_file_with_omitted_reason() {
+    let db = TestDb::migrated().await;
+    let fake_key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+    let mut req = sample_create_request("feat: secret in omitted file");
+    req.files = vec![ReviewFileInput {
+        path: "assets/blob.bin".to_string(),
+        change_type: FileChangeType::Added,
+        omitted_reason: "binary".to_string(),
+        after_content: format!("key={fake_key}\n"),
+        ..Default::default()
+    }];
+
+    let err = db.store.create_review(&req).await.unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidArgument(_)),
+        "expected InvalidArgument for secret in omitted file, got {err:?}"
+    );
+
+    db.teardown().await;
+}

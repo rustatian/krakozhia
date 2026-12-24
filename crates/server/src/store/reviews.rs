@@ -16,8 +16,7 @@ use super::{
     Store, StoreError, file_change_type_str, format_review_url, generate_prefixed_id,
     normalize_code_references, normalize_repo_full_name, normalize_review_path, parse_audit_status,
     parse_file_change_type, parse_review_status, parse_revision_status, parse_snapshot_origin,
-    review_status_str, revision_status_str, scan_labeled_secrets, snapshot_origin_str,
-    validate_project_name,
+    revision_status_str, scan_labeled_secrets, snapshot_origin_str, validate_project_name,
 };
 
 const MAX_DIAGRAM_GROUPS: usize = 16;
@@ -71,7 +70,7 @@ impl Store {
         .bind(req.base_ref.trim())
         .bind(req.base_sha.trim())
         .bind(design_doc_md)
-        .bind(review_status_str(ReviewStatus::Draft))
+        .bind(ReviewStatus::Draft.as_str())
         .execute(&mut *tx)
         .await?;
 
@@ -179,7 +178,7 @@ impl Store {
     ) -> Result<Vec<ReviewSummary>, StoreError> {
         let clamped_limit = if limit <= 0 { 50 } else { limit.min(200) };
         let project_filter = project.map(str::trim).unwrap_or("");
-        let status_filter = status.map(review_status_str).unwrap_or("");
+        let status_filter = status.map(ReviewStatus::as_str).unwrap_or("");
 
         let rows = sqlx::query(
             "SELECT r.id, r.project, r.repo_full_name, r.title, r.branch, r.base_ref, r.base_sha,
@@ -356,7 +355,7 @@ impl Store {
                            design_doc_md, status, current_revision, created_at, updated_at",
             )
             .bind(clean_id)
-            .bind(review_status_str(status))
+            .bind(status.as_str())
             .bind(exp_rev)
             .fetch_optional(&self.pool)
             .await?;
@@ -412,7 +411,7 @@ impl Store {
                        design_doc_md, status, current_revision, created_at, updated_at",
         )
         .bind(clean_id)
-        .bind(review_status_str(status))
+        .bind(status.as_str())
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -1041,9 +1040,6 @@ fn validate_and_normalize_files(
 
 fn check_files_secrets(files: &[ReviewFileInput]) -> Result<(), StoreError> {
     for file in files {
-        if !file.omitted_reason.is_empty() {
-            continue;
-        }
         scan_labeled_secrets(&format!("{} (after)", file.path), &file.after_content)?;
         scan_labeled_secrets(&format!("{} (before)", file.path), &file.before_content)?;
         scan_labeled_secrets(&format!("{} (diff)", file.path), &file.unified_diff)?;

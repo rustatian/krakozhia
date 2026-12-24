@@ -21,7 +21,7 @@ pub use types::{
     StartReviewAuditParams, StoreStats, StreamRole, SubmitFixPlanParams, WorkspaceActivityItem,
     WorkspaceActivityKind, WorkspaceDelta, WorkspaceDeltaChange, WorkspaceHealth,
     WorkspaceProjectSummary, WorkspaceRequest, WorkspaceSnapshot, WorkspaceStreamItem,
-    finding_effective_node_key, finding_matches_node_filter, review_status_str, run_display_label,
+    finding_effective_node_key, finding_matches_node_filter, run_display_label,
     run_effective_node_key,
 };
 pub use url::{

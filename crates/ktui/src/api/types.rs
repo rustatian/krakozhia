@@ -120,14 +120,3 @@ pub fn finding_matches_node_filter(finding: &ReviewFinding, filter_node_key: &st
             .iter()
             .any(|node| node.trim() == filter_node_key)
 }
-
-/// Returns the wire query string value for `ReviewStatus`.
-pub const fn review_status_str(status: ReviewStatus) -> &'static str {
-    match status {
-        ReviewStatus::Draft => "draft",
-        ReviewStatus::Open => "open",
-        ReviewStatus::ChangesRequested => "changes_requested",
-        ReviewStatus::Approved => "approved",
-        ReviewStatus::Archived => "archived",
-    }
-}

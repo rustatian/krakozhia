@@ -77,6 +77,19 @@ pub enum ReviewStatus {
     Archived,
 }
 
+impl ReviewStatus {
+    /// Returns the lowercase snake_case wire label for this status.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Open => "open",
+            Self::ChangesRequested => "changes_requested",
+            Self::Approved => "approved",
+            Self::Archived => "archived",
+        }
+    }
+}
+
 /// Review revision readiness state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

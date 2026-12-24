@@ -19,6 +19,12 @@ pub struct ListSkillsQuery {
     pub include_general: bool,
     /// Optional comma-separated language filter list.
     pub languages: Option<String>,
+    /// Include language-agnostic skills alongside a language filter.
+    #[serde(default)]
+    pub include_agnostic: bool,
+    /// Return only language-agnostic skills.
+    #[serde(default)]
+    pub language_agnostic_only: bool,
     /// Optional specialist lens filter.
     pub lens: Option<String>,
     /// Include disabled skills when true.
@@ -46,8 +52,8 @@ pub async fn handle_list_skills(
         project: query.project,
         include_general: query.include_general,
         languages,
-        include_language_agnostic: false,
-        language_agnostic_only: false,
+        include_language_agnostic: query.include_agnostic,
+        language_agnostic_only: query.language_agnostic_only,
         file_paths: Vec::new(),
         lens: query.lens,
         include_disabled: query.include_disabled,

@@ -1,15 +1,17 @@
 //! Snapshot materialization, path validation, deterministic bundling, and KB context files.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 
-use krakozhia_api::skills::is_review_lockfile;
+pub use krakozhia_api::bundles::{
+    MAX_FILES_PER_BUNDLE, ReviewBundles, ReviewFileBundle, SkippedReviewFile,
+    build_review_file_bundles, render_review_bundles_md,
+};
 use krakozhia_api::types::{
-    AuditPlanBundle, FileChangeType, Review, ReviewAuditDetailResponse, ReviewDetail, ReviewFile,
-    ReviewFinding, ReviewFindingTriageStatus, ReviewRevision,
+    FileChangeType, Review, ReviewAuditDetailResponse, ReviewDetail, ReviewFinding,
+    ReviewFindingTriageStatus, ReviewRevision,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -17,8 +19,6 @@ use uuid::Uuid;
 
 /// Maximum per-file byte size materialized into worker workspaces (2 MiB).
 pub const MAX_MATERIALIZED_FILE_SIZE: usize = 2 << 20;
-/// Maximum number of changed files placed into one review bundle.
-pub const MAX_FILES_PER_BUNDLE: usize = 10;
 
 /// Error returned during path validation or snapshot materialization.
 #[derive(Debug, Error)]
@@ -32,52 +32,6 @@ pub enum SnapshotError {
     /// JSON serialization error.
     #[error("{0}")]
     Json(#[from] serde_json::Error),
-}
-
-/// Logical group of changed files sharing one deterministic bundle identifier.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewFileBundle {
-    /// 1-based bundle index.
-    pub index: usize,
-    /// Human-readable group name and optional chunk label.
-    pub name: String,
-    /// Sorted files assigned to this bundle.
-    pub files: Vec<ReviewFile>,
-    /// Sum of added lines across `files`.
-    pub added_lines: i32,
-    /// Sum of deleted lines across `files`.
-    pub deleted_lines: i32,
-}
-
-impl ReviewFileBundle {
-    /// Converts this bundle into the shared compact summary type.
-    pub fn to_summary(&self) -> AuditPlanBundle {
-        AuditPlanBundle {
-            id: format!("B{}", self.index),
-            name: self.name.clone(),
-            files: self.files.iter().map(|f| f.path.clone()).collect(),
-            added_lines: self.added_lines,
-            deleted_lines: self.deleted_lines,
-        }
-    }
-}
-
-/// File excluded from bundling together with its skip reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SkippedReviewFile {
-    /// Normalized repository-relative path.
-    pub path: String,
-    /// Exclusion reason (`context`, `lockfile`, or `omitted_reason`).
-    pub reason: String,
-}
-
-/// Result of partitioning review files into deterministic bundles.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewBundles {
-    /// Ordered review bundles.
-    pub bundles: Vec<ReviewFileBundle>,
-    /// Sorted excluded files.
-    pub skipped: Vec<SkippedReviewFile>,
 }
 
 /// Keeps only ASCII `[A-Za-z0-9-_]` bytes and falls back to `"review"` when empty.
@@ -339,7 +293,7 @@ pub fn write_review_snapshot_dir(
         detail.review.branch,
         detail.review.base_ref,
         detail.revision.revision,
-        review_status_label(detail.review.status),
+        detail.review.status.as_str(),
     );
 
     for file in &detail.files {
@@ -428,116 +382,6 @@ pub fn materialize_audit_kb_context(
     Ok(())
 }
 
-/// Partitions reviewable changed files into deterministic bundles of at most 10 files.
-pub fn build_review_file_bundles(files: &[ReviewFile]) -> ReviewBundles {
-    let mut grouped: BTreeMap<String, Vec<ReviewFile>> = BTreeMap::new();
-    let mut skipped = Vec::new();
-
-    for file in files {
-        let clean = clean_posix_path(&file.path);
-        let mut normalized = file.clone();
-        normalized.path.clone_from(&clean);
-
-        if let Some(reason) = skip_bundle_reason(&normalized) {
-            skipped.push(SkippedReviewFile {
-                path: clean,
-                reason: reason.to_string(),
-            });
-            continue;
-        }
-        let key = bundle_group_key(&clean);
-        grouped.entry(key).or_default().push(normalized);
-    }
-
-    skipped.sort_by(|a, b| a.path.cmp(&b.path));
-
-    let mut bundles = Vec::new();
-    for (key, mut group_files) in grouped {
-        group_files.sort_by(|a, b| a.path.cmp(&b.path));
-        let total_parts = group_files.len().div_ceil(MAX_FILES_PER_BUNDLE);
-        for (part, chunk) in group_files.chunks(MAX_FILES_PER_BUNDLE).enumerate() {
-            let name = if total_parts > 1 {
-                format!("{key} (part {}/{total_parts})", part + 1)
-            } else {
-                key.clone()
-            };
-            let added_lines = chunk.iter().map(|f| f.added_lines).sum();
-            let deleted_lines = chunk.iter().map(|f| f.deleted_lines).sum();
-            bundles.push(ReviewFileBundle {
-                index: bundles.len() + 1,
-                name,
-                files: chunk.to_vec(),
-                added_lines,
-                deleted_lines,
-            });
-        }
-    }
-
-    ReviewBundles { bundles, skipped }
-}
-
-/// Renders deterministic bundles and skipped files as `BUNDLES.md`.
-pub fn render_review_bundles_md(result: &ReviewBundles) -> String {
-    if result.bundles.is_empty() && result.skipped.is_empty() {
-        return String::new();
-    }
-    let total_files: usize = result.bundles.iter().map(|b| b.files.len()).sum();
-
-    let mut out = String::from("# File Review Bundles\n\n");
-    if result.bundles.is_empty() {
-        let _ = writeln!(
-            out,
-            "All {} file(s) in this review are non-diff, omitted, or lockfiles.",
-            result.skipped.len()
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "Review all {total_files} changed file(s) across {} logical bundle(s) (maximum {MAX_FILES_PER_BUNDLE} files per bundle). Do not skip any bundle.",
-            result.bundles.len()
-        );
-    }
-
-    for bundle in &result.bundles {
-        let _ = writeln!(
-            out,
-            "\n## Bundle {} (B{}): {} ({} file(s), +{} -{})",
-            bundle.index,
-            bundle.index,
-            bundle.name,
-            bundle.files.len(),
-            bundle.added_lines,
-            bundle.deleted_lines
-        );
-        out.push('\n');
-        for file in &bundle.files {
-            let ct = change_type_label(file.change_type);
-            if !file.old_path.is_empty() && file.old_path != file.path {
-                let _ = writeln!(
-                    out,
-                    "- `{}` ({ct} from `{}`, +{} -{})",
-                    file.path, file.old_path, file.added_lines, file.deleted_lines
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "- `{}` ({ct}, +{} -{})",
-                    file.path, file.added_lines, file.deleted_lines
-                );
-            }
-        }
-    }
-
-    if !result.skipped.is_empty() {
-        out.push_str("\n## Skipped Files (Non-Diff, Omitted, or Lockfiles)\n\n");
-        for entry in &result.skipped {
-            let _ = writeln!(out, "- `{}` ({})", entry.path, entry.reason);
-        }
-    }
-
-    out
-}
-
 /// Renders prior revision triage decisions as `PRIOR_TRIAGE.md` for delta audits.
 pub fn render_prior_triage_md(prior: &ReviewAuditDetailResponse) -> String {
     let mut out = String::new();
@@ -619,85 +463,6 @@ fn write_triage_section(out: &mut String, heading: &str, guidance: &str, items: 
     }
 }
 
-fn skip_bundle_reason(file: &ReviewFile) -> Option<&str> {
-    if file.change_type == FileChangeType::Context {
-        return Some("context");
-    }
-    let omitted = file.omitted_reason.trim();
-    if !omitted.is_empty() {
-        return Some(omitted);
-    }
-    if is_review_lockfile(&file.path) {
-        return Some("lockfile");
-    }
-    None
-}
-
-fn bundle_group_key(clean_path: &str) -> String {
-    let mut parts = clean_path.split('/');
-    let first = parts.next().unwrap_or("");
-    let Some(second) = parts.next() else {
-        return "root".to_string();
-    };
-    if parts.next().is_some()
-        && matches!(
-            first,
-            "internal"
-                | "pkg"
-                | "cmd"
-                | "crates"
-                | "packages"
-                | "apps"
-                | "services"
-                | "libs"
-                | "modules"
-                | "web"
-                | "deploy"
-                | "docs"
-        )
-    {
-        format!("{first}/{second}")
-    } else {
-        first.to_string()
-    }
-}
-
-fn clean_posix_path(raw: &str) -> String {
-    let normalized = raw.trim().replace('\\', "/");
-    if normalized.is_empty() {
-        return ".".to_string();
-    }
-    let rooted = normalized.starts_with('/');
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in normalized.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            if let Some(&last) = stack.last()
-                && last != ".."
-            {
-                stack.pop();
-                continue;
-            }
-            if !rooted {
-                stack.push("..");
-            }
-            continue;
-        }
-        stack.push(seg);
-    }
-    if stack.is_empty() {
-        return if rooted {
-            "/".to_string()
-        } else {
-            ".".to_string()
-        };
-    }
-    let joined = stack.join("/");
-    if rooted { format!("/{joined}") } else { joined }
-}
-
 fn change_type_label(change_type: FileChangeType) -> &'static str {
     match change_type {
         FileChangeType::Added => "added",
@@ -705,16 +470,6 @@ fn change_type_label(change_type: FileChangeType) -> &'static str {
         FileChangeType::Deleted => "deleted",
         FileChangeType::Renamed => "renamed",
         FileChangeType::Context => "context",
-    }
-}
-
-fn review_status_label(status: krakozhia_api::types::ReviewStatus) -> &'static str {
-    match status {
-        krakozhia_api::types::ReviewStatus::Draft => "draft",
-        krakozhia_api::types::ReviewStatus::Open => "open",
-        krakozhia_api::types::ReviewStatus::ChangesRequested => "changes_requested",
-        krakozhia_api::types::ReviewStatus::Approved => "approved",
-        krakozhia_api::types::ReviewStatus::Archived => "archived",
     }
 }
 

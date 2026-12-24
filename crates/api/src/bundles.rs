@@ -3,10 +3,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use krakozhia_api::skills::is_review_lockfile;
-use krakozhia_api::types::{FileChangeType, ReviewFile};
-
-use super::graph::clean_posix_path;
+use crate::skills::is_review_lockfile;
+use crate::types::{AuditPlanBundle, FileChangeType, ReviewFile};
 
 /// Maximum number of changed files placed into one review bundle.
 pub const MAX_FILES_PER_BUNDLE: usize = 10;
@@ -24,6 +22,19 @@ pub struct ReviewFileBundle {
     pub added_lines: i32,
     /// Sum of deleted lines across `files`.
     pub deleted_lines: i32,
+}
+
+impl ReviewFileBundle {
+    /// Converts this bundle into the shared compact summary type.
+    pub fn to_summary(&self) -> AuditPlanBundle {
+        AuditPlanBundle {
+            id: bundle_id(self.index),
+            name: self.name.clone(),
+            files: self.files.iter().map(|f| f.path.clone()).collect(),
+            added_lines: self.added_lines,
+            deleted_lines: self.deleted_lines,
+        }
+    }
 }
 
 /// File excluded from bundling together with its skip reason.
@@ -49,6 +60,43 @@ pub fn bundle_id(index: usize) -> String {
     format!("B{index}")
 }
 
+/// Normalizes a POSIX-style path by replacing backslashes and collapsing `.` and `..`.
+pub fn clean_posix_path(raw: &str) -> String {
+    let normalized = raw.trim().replace('\\', "/");
+    if normalized.is_empty() {
+        return ".".to_string();
+    }
+    let rooted = normalized.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = stack.last()
+                && last != ".."
+            {
+                stack.pop();
+                continue;
+            }
+            if !rooted {
+                stack.push("..");
+            }
+            continue;
+        }
+        stack.push(seg);
+    }
+    if stack.is_empty() {
+        return if rooted {
+            "/".to_string()
+        } else {
+            ".".to_string()
+        };
+    }
+    let joined = stack.join("/");
+    if rooted { format!("/{joined}") } else { joined }
+}
+
 /// Partitions reviewable changed files into deterministic bundles of at most 10 files.
 pub fn build_review_file_bundles(files: &[ReviewFile]) -> ReviewBundles {
     let mut grouped: BTreeMap<String, Vec<ReviewFile>> = BTreeMap::new();
@@ -57,7 +105,7 @@ pub fn build_review_file_bundles(files: &[ReviewFile]) -> ReviewBundles {
     for file in files {
         let clean = clean_posix_path(&file.path);
         let mut normalized = file.clone();
-        normalized.path = clean.clone();
+        normalized.path.clone_from(&clean);
 
         if let Some(reason) = skip_bundle_reason(&normalized) {
             skipped.push(SkippedReviewFile {
@@ -95,59 +143,6 @@ pub fn build_review_file_bundles(files: &[ReviewFile]) -> ReviewBundles {
     }
 
     ReviewBundles { bundles, skipped }
-}
-
-fn skip_bundle_reason(file: &ReviewFile) -> Option<&str> {
-    if file.change_type == FileChangeType::Context {
-        return Some("context");
-    }
-    let omitted = file.omitted_reason.trim();
-    if !omitted.is_empty() {
-        return Some(omitted);
-    }
-    if is_review_lockfile(&file.path) {
-        return Some("lockfile");
-    }
-    None
-}
-
-fn bundle_group_key(clean_path: &str) -> String {
-    let mut parts = clean_path.split('/');
-    let first = parts.next().unwrap_or("");
-    let Some(second) = parts.next() else {
-        return "root".to_string();
-    };
-    if parts.next().is_some()
-        && matches!(
-            first,
-            "internal"
-                | "pkg"
-                | "cmd"
-                | "crates"
-                | "packages"
-                | "apps"
-                | "services"
-                | "libs"
-                | "modules"
-                | "web"
-                | "deploy"
-                | "docs"
-        )
-    {
-        format!("{first}/{second}")
-    } else {
-        first.to_string()
-    }
-}
-
-fn change_type_label(change_type: FileChangeType) -> &'static str {
-    match change_type {
-        FileChangeType::Added => "added",
-        FileChangeType::Modified => "modified",
-        FileChangeType::Deleted => "deleted",
-        FileChangeType::Renamed => "renamed",
-        FileChangeType::Context => "context",
-    }
 }
 
 /// Renders deterministic bundles and skipped files as `BUNDLES.md`.
@@ -213,4 +208,57 @@ pub fn render_review_bundles_md(
     }
 
     out
+}
+
+fn skip_bundle_reason(file: &ReviewFile) -> Option<&str> {
+    if file.change_type == FileChangeType::Context {
+        return Some("context");
+    }
+    let omitted = file.omitted_reason.trim();
+    if !omitted.is_empty() {
+        return Some(omitted);
+    }
+    if is_review_lockfile(&file.path) {
+        return Some("lockfile");
+    }
+    None
+}
+
+fn bundle_group_key(clean_path: &str) -> String {
+    let mut parts = clean_path.split('/');
+    let first = parts.next().unwrap_or("");
+    let Some(second) = parts.next() else {
+        return "root".to_string();
+    };
+    if parts.next().is_some()
+        && matches!(
+            first,
+            "internal"
+                | "pkg"
+                | "cmd"
+                | "crates"
+                | "packages"
+                | "apps"
+                | "services"
+                | "libs"
+                | "modules"
+                | "web"
+                | "deploy"
+                | "docs"
+        )
+    {
+        format!("{first}/{second}")
+    } else {
+        first.to_string()
+    }
+}
+
+fn change_type_label(change_type: FileChangeType) -> &'static str {
+    match change_type {
+        FileChangeType::Added => "added",
+        FileChangeType::Modified => "modified",
+        FileChangeType::Deleted => "deleted",
+        FileChangeType::Renamed => "renamed",
+        FileChangeType::Context => "context",
+    }
 }

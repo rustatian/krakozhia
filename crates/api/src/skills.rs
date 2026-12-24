@@ -1,5 +1,7 @@
 //! Review skill validation, content hashing, path matching, and lockfile detection.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -7,6 +9,16 @@ use crate::error::ApiError;
 
 const MAX_SKILL_NAME_LEN: usize = 128;
 const MAX_SKILL_LENS_LEN: usize = 64;
+const MAX_SKILL_FRONTMATTER_BYTES: usize = 64 * 1024;
+
+/// Parsed `name` and `description` fields from `SKILL.md` YAML frontmatter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillFrontmatter {
+    /// Skill name declared in frontmatter.
+    pub name: String,
+    /// Normalized single-line skill description.
+    pub description: String,
+}
 
 const REVIEW_LOCKFILES: &[&str] = &[
     "Cargo.lock",
@@ -113,6 +125,161 @@ pub fn compute_skill_content_hash(overlay_md: &str, files: &[ReviewSkillFileDige
     hex::encode(hasher.finalize())
 }
 
+/// Parses `name` and `description` from a `SKILL.md` YAML frontmatter block.
+pub fn parse_skill_frontmatter(raw: &[u8]) -> Result<SkillFrontmatter, ApiError> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| ApiError::invalid_argument("SKILL.md must be valid UTF-8"))?;
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let normalized = stripped.replace("\r\n", "\n");
+    let Some(rest) = normalized.strip_prefix("---\n") else {
+        return Err(ApiError::invalid_argument(
+            "SKILL.md must start with YAML frontmatter delimiter ---",
+        ));
+    };
+    let bounded = if rest.len() > MAX_SKILL_FRONTMATTER_BYTES {
+        let mut cut = MAX_SKILL_FRONTMATTER_BYTES;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &rest[..cut]
+    } else {
+        rest
+    };
+
+    let mut header_lines = Vec::new();
+    let mut closed = false;
+    for line in bounded.split('\n') {
+        if line.trim_end_matches([' ', '\t']) == "---" {
+            closed = true;
+            break;
+        }
+        header_lines.push(line);
+    }
+    if !closed {
+        return Err(ApiError::invalid_argument(
+            "SKILL.md frontmatter is missing closing --- delimiter",
+        ));
+    }
+
+    let mut name = String::new();
+    let mut description = String::new();
+    let mut idx = 0usize;
+    while idx < header_lines.len() {
+        let line = header_lines[idx];
+        let trimmed = line.trim();
+        idx += 1;
+        if trimmed.is_empty() || trimmed.starts_with('#') || line.starts_with([' ', '\t']) {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            return Err(ApiError::invalid_argument(
+                "invalid SKILL.md YAML frontmatter line",
+            ));
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key != "name" && key != "description" {
+            continue;
+        }
+        let parsed = if matches!(val, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+            let mut block = Vec::new();
+            while idx < header_lines.len() {
+                let next = header_lines[idx];
+                if next.starts_with([' ', '\t']) || next.trim().is_empty() {
+                    block.push(next.trim());
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            block.join(" ")
+        } else {
+            unquote_yaml_scalar(val)?
+        };
+        if key == "name" {
+            name = parsed.trim().to_string();
+        } else {
+            description = parsed.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+    }
+
+    Ok(SkillFrontmatter { name, description })
+}
+
+fn unquote_yaml_scalar(raw: &str) -> Result<String, ApiError> {
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let Some(inner) = rest.strip_suffix('\'') else {
+            return Err(ApiError::invalid_argument(
+                "unterminated single-quoted YAML value in SKILL.md",
+            ));
+        };
+        return Ok(inner.replace("''", "'"));
+    }
+    if let Some(rest) = raw.strip_prefix('"') {
+        let Some(inner) = rest.strip_suffix('"') else {
+            return Err(ApiError::invalid_argument(
+                "unterminated double-quoted YAML value in SKILL.md",
+            ));
+        };
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => {
+                        return Err(ApiError::invalid_argument(
+                            "dangling escape in SKILL.md YAML frontmatter",
+                        ));
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(out);
+    }
+    Ok(raw.to_string())
+}
+
+/// Validates, normalizes, and deduplicates repository-relative skill glob patterns.
+pub fn normalize_path_patterns(raw: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut set = BTreeSet::new();
+    for entry in raw {
+        let clean = entry.replace('\\', "/");
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::invalid_argument("empty skill path pattern"));
+        }
+        if trimmed.starts_with('/') {
+            return Err(ApiError::invalid_argument(format!(
+                "skill path pattern \"{entry}\" must be relative"
+            )));
+        }
+        for seg in trimmed.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(ApiError::invalid_argument(format!(
+                    "invalid segment \"{seg}\" in skill path pattern \"{entry}\""
+                )));
+            }
+            if seg != "**" && parse_segment_tokens(seg).is_none() {
+                return Err(ApiError::invalid_argument(format!(
+                    "invalid skill path pattern \"{entry}\""
+                )));
+            }
+        }
+        set.insert(trimmed.to_string());
+    }
+    Ok(set.into_iter().collect())
+}
+
 enum SegmentToken {
     AnySeq,
     AnyChar,
@@ -135,7 +302,6 @@ fn parse_segment_tokens(pattern: &str) -> Option<Vec<SegmentToken>> {
         match ch {
             '*' => tokens.push(SegmentToken::AnySeq),
             '?' => tokens.push(SegmentToken::AnyChar),
-            '\\' => tokens.push(SegmentToken::Literal(chars.next()?)),
             '[' => {
                 let negated = chars.next_if_eq(&'^').is_some();
                 let mut ranges = Vec::new();
@@ -147,14 +313,9 @@ fn parse_segment_tokens(pattern: &str) -> Option<Vec<SegmentToken>> {
                         break;
                     }
                     first = false;
-                    let lo = if c == '\\' { chars.next()? } else { c };
+                    let lo = c;
                     let hi = if chars.next_if_eq(&'-').is_some() {
-                        let end_ch = chars.next()?;
-                        let hi = if end_ch == '\\' {
-                            chars.next()?
-                        } else {
-                            end_ch
-                        };
+                        let hi = chars.next()?;
                         if hi < lo {
                             return None;
                         }
@@ -512,5 +673,23 @@ mod tests {
                 "case {name}"
             );
         }
+    }
+
+    #[test]
+    fn parse_skill_frontmatter_and_normalize_path_patterns_validate_edge_cases() {
+        let fm = parse_skill_frontmatter(
+            b"\xef\xbb\xbf---\r\nname: \"rust-rules\"\r\ndescription: >-\r\n  First line\r\n  second line\r\n---\r\nbody\n",
+        )
+        .expect("parse valid frontmatter");
+        assert_eq!(fm.name, "rust-rules");
+        assert_eq!(fm.description, "First line second line");
+        assert!(parse_skill_frontmatter(b"name: missing-delim").is_err());
+
+        let normalized =
+            normalize_path_patterns(&[r"crates\**\*.rs".to_string(), "crates/**/*.rs".to_string()])
+                .expect("normalize patterns");
+        assert_eq!(normalized, vec!["crates/**/*.rs"]);
+        assert!(normalize_path_patterns(&["crates/[z-a].rs".to_string()]).is_err());
+        assert!(normalize_path_patterns(&["crates/[unclosed.rs".to_string()]).is_err());
     }
 }

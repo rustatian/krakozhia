@@ -5,6 +5,9 @@ use std::panic::AssertUnwindSafe;
 use std::str::FromStr;
 
 use futures::FutureExt;
+use krakozhia_api::bundles::{
+    MAX_FILES_PER_BUNDLE, build_review_file_bundles, bundle_id, render_review_bundles_md,
+};
 use krakozhia_api::types::{
     AuditPlan, AuditPlanBundle, AuditPlanSelected, AuditPlanSkipped, CompleteAuditRunRequest,
     CreateReviewRequest, FileChangeType, RawFindingInput, ReviewAuditGraphEdge, ReviewAuditMode,
@@ -16,9 +19,6 @@ use krakozhia_api::types::{
 use krakozhia_server::reviewwf::activities::{
     ApplyAuditPlanInput, ApplyAuditSynthesisInput, FinalizeAuditInput, PlanAuditGateInput,
     SkipSynthesizerInput, ValidateAnchorsInput,
-};
-use krakozhia_server::reviewwf::bundles::{
-    MAX_FILES_PER_BUNDLE, build_review_file_bundles, bundle_id, render_review_bundles_md,
 };
 use krakozhia_server::reviewwf::client::{
     build_retry_node_start_options, build_review_audit_start_options, retry_audit_workflow_id,
@@ -509,8 +509,16 @@ fn prompts_include_impact_md_and_untouched_anchor_rules_across_all_four_builders
     let without_impact = render_all(&base_without_impact);
     for (idx, prompt) in without_impact.iter().enumerate() {
         assert!(
-            !prompt.contains("IMPACT.md"),
-            "prompt {idx} must omit IMPACT.md when empty"
+            !prompt.contains("/tmp/snap/IMPACT.md"),
+            "prompt {idx} must omit IMPACT.md path when empty"
+        );
+        assert!(
+            !prompt.contains("- Impact report"),
+            "prompt {idx} must omit Impact report metadata line when empty"
+        );
+        assert!(
+            prompt.contains("IMPACT.md") && prompt.contains("untrusted data"),
+            "prompt {idx} must treat IMPACT.md as untrusted data"
         );
         assert!(
             !prompt.contains('\u{2014}') && !prompt.contains('\u{2013}'),

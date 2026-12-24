@@ -599,6 +599,34 @@ impl Store {
             )));
         }
 
+        let current_run_row: Option<(String,)> = sqlx::query_as(
+            "SELECT status FROM review_audit_runs WHERE audit_id = $1 AND node_key = $2 FOR UPDATE",
+        )
+        .bind(clean_audit)
+        .bind(&clean_node)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((current_status_raw,)) = current_run_row else {
+            return Err(StoreError::NotFound(format!(
+                "run \"{clean_node}\" not found on audit \"{clean_audit}\""
+            )));
+        };
+        let current_status = parse_audit_run_status(&current_status_raw)?;
+        if let Some(next_status) = req.status
+            && matches!(
+                current_status,
+                ReviewAuditRunStatus::Completed
+                    | ReviewAuditRunStatus::Failed
+                    | ReviewAuditRunStatus::Cancelled
+                    | ReviewAuditRunStatus::Skipped
+            )
+            && next_status != current_status
+        {
+            return Err(StoreError::Conflict(format!(
+                "run \"{clean_node}\" is already {current_status_raw}"
+            )));
+        }
+
         let status_str = req.status.map(audit_run_status_str).unwrap_or("");
         let stage = sanitize_audit_error(&req.stage_message);
         let err_msg = sanitize_audit_error(&req.error_message);
@@ -944,17 +972,28 @@ impl Store {
             ));
         }
         let clean_node = normalize_node_key(node_key)?;
+        if matches!(clean_node.as_str(), "gate" | "planner") {
+            return Err(StoreError::InvalidArgument(format!(
+                "node \"{clean_node}\" cannot be retried"
+            )));
+        }
 
         let mut tx = self.pool.begin().await?;
         let audit_status = lock_audit_status(&mut tx, clean_review, clean_audit).await?;
-        if audit_status == ReviewAuditStatus::Cancelled {
-            return Err(StoreError::Conflict(
-                "cannot retry a cancelled audit".to_string(),
-            ));
+        if !matches!(
+            audit_status,
+            ReviewAuditStatus::AwaitingTriage
+                | ReviewAuditStatus::AwaitingHuman
+                | ReviewAuditStatus::Failed
+        ) {
+            return Err(StoreError::Conflict(format!(
+                "cannot retry a node while audit is {}",
+                audit_status_str(audit_status)
+            )));
         }
 
-        let run_row: Option<(String, String)> = sqlx::query_as(
-            "SELECT status, error_message
+        let run_row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT status, error_message, node_kind
              FROM review_audit_runs
              WHERE audit_id = $1 AND node_key = $2
              FOR UPDATE",
@@ -963,11 +1002,19 @@ impl Store {
         .bind(&clean_node)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((run_status_raw, run_error)) = run_row else {
+        let Some((run_status_raw, run_error, node_kind_raw)) = run_row else {
             return Err(StoreError::NotFound(format!(
                 "run \"{clean_node}\" not found on audit \"{clean_audit}\""
             )));
         };
+        if matches!(
+            parse_audit_node_kind(&node_kind_raw)?,
+            ReviewAuditNodeKind::Gate | ReviewAuditNodeKind::Planner
+        ) {
+            return Err(StoreError::InvalidArgument(format!(
+                "node \"{clean_node}\" cannot be retried"
+            )));
+        }
         if parse_audit_run_status(&run_status_raw)? != ReviewAuditRunStatus::Failed {
             return Err(StoreError::Conflict(format!(
                 "node \"{clean_node}\" is {run_status_raw}, only failed runs can be retried"

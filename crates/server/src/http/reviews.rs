@@ -94,7 +94,7 @@ pub async fn handle_create_review(
         detail: format!(
             "rev {} - {}",
             detail.revision.revision,
-            review_status_label(detail.review.status)
+            detail.review.status.as_str()
         ),
         occurred_at: Some(Utc::now()),
     };
@@ -163,10 +163,10 @@ pub async fn handle_update_review_status(
         } else {
             "review archived"
         };
-        state.cancel_active_audits(&id, None, reason).await;
+        state.cancel_active_audits(&id, None, None, reason).await;
     }
 
-    let status_label = review_status_label(updated.status).to_string();
+    let status_label = updated.status.as_str().to_string();
     let summary = state.store.review_summary(&id).await.ok().map(|mut s| {
         s.url = format_review_url(&state.public_url, &s.review.id);
         Box::new(s)
@@ -276,7 +276,7 @@ pub async fn handle_add_revision(
     let detail = state.store.add_review_revision(&id, &req).await?;
     let reason = format!("superseded by revision {}", detail.revision.revision);
     state
-        .cancel_active_audits(&id, Some(detail.revision.revision), &reason)
+        .cancel_active_audits(&id, Some(detail.revision.revision), None, &reason)
         .await;
 
     let summary = state.store.review_summary(&id).await.ok().map(|mut s| {
@@ -287,7 +287,7 @@ pub async fn handle_add_revision(
         event: "revision.created".to_string(),
         review_id: detail.review.id.clone(),
         revision: detail.revision.revision,
-        status: review_status_label(detail.review.status).to_string(),
+        status: detail.review.status.as_str().to_string(),
         audit_id: String::new(),
         audit_status: String::new(),
         finding_id: 0,
@@ -315,7 +315,7 @@ pub async fn save_review_notes_and_notify(
     resp.url = format_review_url(&state.public_url, &resp.review_id);
     state.hub.note_agent_activity(&resp.review_id);
 
-    let status_label = review_status_label(resp.status).to_string();
+    let status_label = resp.status.as_str().to_string();
     let summary = state
         .store
         .review_summary(&resp.review_id)
@@ -496,7 +496,7 @@ pub async fn handle_review_events(
                 event: "review.status".to_string(),
                 review_id: id.clone(),
                 revision: watch_state.current_revision,
-                status: review_status_label(watch_state.status).to_string(),
+                status: watch_state.status.as_str().to_string(),
                 audit_id: String::new(),
                 audit_status: String::new(),
                 finding_id: 0,
@@ -645,16 +645,6 @@ fn build_create_response(public_url: &str, detail: &ReviewDetail) -> CreateRevie
         status: detail.review.status,
         url: format_review_url(public_url, &detail.review.id),
         files,
-    }
-}
-
-pub(crate) fn review_status_label(status: ReviewStatus) -> &'static str {
-    match status {
-        ReviewStatus::Draft => "draft",
-        ReviewStatus::Open => "open",
-        ReviewStatus::ChangesRequested => "changes_requested",
-        ReviewStatus::Approved => "approved",
-        ReviewStatus::Archived => "archived",
     }
 }
 

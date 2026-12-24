@@ -21,7 +21,8 @@ use krakozhia_api::types::{
     FailAuditRunRequest, FileChangeType, FinalizeAuditRequest, RawFindingInput,
     ReviewAuditDetailResponse, ReviewAuditStatus, ReviewFileInput, ReviewFindingCategory,
     ReviewFindingHumanDecision, ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
-    ReviewFindingTriageStatus, StartAuditRequest, SubmitFixPlanRequest,
+    ReviewFindingTriageStatus, ReviewSkillFilePayload, StartAuditRequest, SubmitFixPlanRequest,
+    UpsertReviewSkillRequest,
 };
 use krakozhia_server::events::{EventHub, WorkspaceHealthMeta};
 use krakozhia_server::http::{AppState, build_router_with_shutdown};
@@ -703,6 +704,21 @@ async fn retry_node_returns_409_conflict_when_retry_workflow_already_running() {
             .expect("fail codex run");
         assert_eq!(fail_resp.status(), 200);
 
+        let finalize_resp = srv
+            .client
+            .post(format!(
+                "{}/api/v1/audits/{}/finalize",
+                srv.base_url, audit.audit.id
+            ))
+            .json(&FinalizeAuditRequest::default())
+            .send()
+            .await
+            .expect("finalize failed audit");
+        assert_eq!(finalize_resp.status(), 200);
+        let finalized: ReviewAuditDetailResponse =
+            finalize_resp.json().await.expect("parse finalized audit");
+        assert_eq!(finalized.audit.status, ReviewAuditStatus::Failed);
+
         let retry_resp = srv
             .client
             .post(format!(
@@ -759,6 +775,14 @@ async fn mcp_lists_exact_5_review_tools_and_executes_save_notes_get_review_triag
         )
         .await;
         assert!(init_resp["result"]["capabilities"]["tools"].is_object());
+        assert_eq!(
+            init_resp["result"]["serverInfo"]["name"],
+            json!("krakozhia")
+        );
+        assert_eq!(
+            init_resp["result"]["serverInfo"]["version"],
+            json!("0.1.0-test")
+        );
 
         let list_resp = mcp_post(
             &srv.client,
@@ -1149,6 +1173,171 @@ async fn sse_streams_close_promptly_on_shutdown_and_drop_agent_presence() {
             .await
             .expect("graceful HTTP shutdown timed out")
             .expect("HTTP server task panicked");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn skills_list_forwards_language_agnostic_query_flags() {
+    with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
+        let rust_skill = UpsertReviewSkillRequest {
+            languages: Some(vec!["rust".to_string()]),
+            files: vec![ReviewSkillFilePayload {
+                rel_path: "SKILL.md".to_string(),
+                content: b"---\nname: rust-only\ndescription: Rust rules\n---\nBody\n".to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let agnostic_skill = UpsertReviewSkillRequest {
+            languages: Some(Vec::new()),
+            files: vec![ReviewSkillFilePayload {
+                rel_path: "SKILL.md".to_string(),
+                content: b"---\nname: global-security\ndescription: Security rules\n---\nBody\n"
+                    .to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        for (name, body) in [
+            ("rust-only", rust_skill),
+            ("global-security", agnostic_skill),
+        ] {
+            let resp = srv
+                .client
+                .put(format!("{}/api/v1/skills/{name}", srv.base_url))
+                .json(&body)
+                .send()
+                .await
+                .expect("upsert skill");
+            assert_eq!(resp.status(), 200);
+        }
+
+        let only_agnostic: Vec<Value> = srv
+            .client
+            .get(format!(
+                "{}/api/v1/skills?language_agnostic_only=true",
+                srv.base_url
+            ))
+            .send()
+            .await
+            .expect("list language_agnostic_only skills")
+            .json()
+            .await
+            .expect("parse skills");
+        let only_names: BTreeSet<String> = only_agnostic
+            .iter()
+            .map(|s| s["name"].as_str().expect("name").to_string())
+            .collect();
+        assert_eq!(only_names, BTreeSet::from(["global-security".to_string()]));
+
+        let with_agnostic: Vec<Value> = srv
+            .client
+            .get(format!(
+                "{}/api/v1/skills?languages=rust&include_agnostic=true",
+                srv.base_url
+            ))
+            .send()
+            .await
+            .expect("list include_agnostic skills")
+            .json()
+            .await
+            .expect("parse skills");
+        let with_names: BTreeSet<String> = with_agnostic
+            .iter()
+            .map(|s| s["name"].as_str().expect("name").to_string())
+            .collect();
+        assert_eq!(
+            with_names,
+            BTreeSet::from(["global-security".to_string(), "rust-only".to_string()])
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn start_audit_invalid_revision_does_not_cancel_active_audit() {
+    with_test_server(Arc::new(FakeLauncher::default()), |srv| async move {
+        let created: CreateReviewResponse = srv
+            .client
+            .post(format!("{}/api/v1/reviews", srv.base_url))
+            .json(&sample_create_review_request("Invalid audit start"))
+            .send()
+            .await
+            .expect("create review")
+            .json()
+            .await
+            .expect("parse create review");
+
+        let _ = mcp_post(
+            &srv.client,
+            &srv.base_url,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_review_notes",
+                    "arguments": {
+                        "review_id": created.review_id,
+                        "summary_md": "Ready rev 1",
+                        "skip_audit": true
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let active: ReviewAuditDetailResponse = srv
+            .client
+            .post(format!(
+                "{}/api/v1/reviews/{}/audits",
+                srv.base_url, created.review_id
+            ))
+            .json(&StartAuditRequest {
+                revision: 1,
+                reviewers: vec!["codex".to_string()],
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("start active audit")
+            .json()
+            .await
+            .expect("parse active audit");
+        assert_eq!(active.audit.status, ReviewAuditStatus::Queued);
+
+        let missing_resp = srv
+            .client
+            .post(format!(
+                "{}/api/v1/reviews/{}/audits",
+                srv.base_url, created.review_id
+            ))
+            .json(&StartAuditRequest {
+                revision: 99,
+                reviewers: vec!["codex".to_string()],
+                ..Default::default()
+            })
+            .send()
+            .await
+            .expect("start audit for missing revision");
+        assert_eq!(missing_resp.status(), 404);
+
+        let still_active: ReviewAuditDetailResponse = srv
+            .client
+            .get(format!(
+                "{}/api/v1/audits/{}",
+                srv.base_url, active.audit.id
+            ))
+            .send()
+            .await
+            .expect("get existing audit")
+            .json()
+            .await
+            .expect("parse existing audit");
+        assert_eq!(still_active.audit.status, ReviewAuditStatus::Queued);
+        assert!(srv.launcher.cancelled_audits().is_empty());
     })
     .await;
 }

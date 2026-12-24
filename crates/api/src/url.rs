@@ -1,5 +1,6 @@
 //! Server URL normalization and client configuration precedence.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv6Addr};
@@ -203,6 +204,19 @@ pub fn resolve_server_url(
     Ok(DEFAULT_SERVER_URL.to_string())
 }
 
+/// Percent-encodes one URL path or query segment using RFC 3986 unreserved characters.
+pub fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -353,5 +367,12 @@ mod tests {
             !err.contains("secret-token-value"),
             "error leaked secret: {err}"
         );
+    }
+
+    #[test]
+    fn encode_path_segment_preserves_unreserved_and_encodes_others() {
+        assert_eq!(encode_path_segment("abc-123_4.5~"), "abc-123_4.5~");
+        assert_eq!(encode_path_segment("agy:general"), "agy%3Ageneral");
+        assert_eq!(encode_path_segment("a/b c?d"), "a%2Fb%20c%3Fd");
     }
 }
