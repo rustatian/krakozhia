@@ -105,7 +105,11 @@ impl Store {
         let (reviews,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM reviews")
             .fetch_one(&self.pool)
             .await?;
-        Ok(StoreStats { reviews })
+        Ok(StoreStats {
+            reviews,
+            kb_documents: 0,
+            kb_benchmarks: 0,
+        })
     }
 }
 

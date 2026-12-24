@@ -1868,6 +1868,7 @@ dependencies = [
  "futures-util",
  "hex",
  "krakozhia-api",
+ "pgvector",
  "reqwest",
  "rmcp",
  "serde",
@@ -2526,6 +2527,15 @@ dependencies = [
  "fixedbitset 0.5.9",
  "hashbrown 0.15.5",
  "indexmap",
+]
+
+[[package]]
+name = "pgvector"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3673cba5b9a124916096a423b806a9f29620972c6c97b08db5f2053e9428b481"
+dependencies = [
+ "sqlx",
 ]
 
 [[package]]

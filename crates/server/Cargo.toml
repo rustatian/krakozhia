@@ -12,6 +12,8 @@ futures.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 krakozhia-api = { path = "../api" }
+pgvector.workspace = true
+reqwest = { workspace = true, features = ["gzip", "rustls"] }
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,7 +35,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true
-reqwest.workspace = true
 
 [lints]
 workspace = true
