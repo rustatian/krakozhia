@@ -133,16 +133,10 @@ impl CacheKey for DesignDocRenderKey {
     }
 }
 
-/// Pre-wrapped lines cached for exact row-count scrolling without per-frame re-wrapping.
-#[derive(Debug)]
-pub(super) struct CachedLines {
-    pub(super) lines: Vec<Line<'static>>,
-}
-
 #[derive(Debug)]
 struct CachedEntry<K> {
     key: K,
-    value: CachedLines,
+    value: Vec<Line<'static>>,
 }
 
 #[derive(Debug)]
@@ -167,9 +161,9 @@ impl<K> Default for CacheSlot<K> {
 }
 
 impl<K: CacheKey> CacheSlot<K> {
-    fn get_or_build<F>(&mut self, key: K::Borrowed<'_>, build: F) -> &CachedLines
+    fn get_or_build<F>(&mut self, key: K::Borrowed<'_>, build: F) -> &[Line<'static>]
     where
-        F: FnOnce() -> CachedLines,
+        F: FnOnce() -> Vec<Line<'static>>,
     {
         let hit = self.entry.as_ref().is_some_and(|e| e.key.matches(key));
         if hit {
@@ -207,9 +201,9 @@ impl RenderCache {
         &mut self,
         key: FindingRenderKeyRef<'_>,
         build: F,
-    ) -> &CachedLines
+    ) -> &[Line<'static>]
     where
-        F: FnOnce() -> CachedLines,
+        F: FnOnce() -> Vec<Line<'static>>,
     {
         self.finding_detail.get_or_build(key, build)
     }
@@ -218,9 +212,9 @@ impl RenderCache {
         &mut self,
         key: OverviewRenderKeyRef<'_>,
         build: F,
-    ) -> &CachedLines
+    ) -> &[Line<'static>]
     where
-        F: FnOnce() -> CachedLines,
+        F: FnOnce() -> Vec<Line<'static>>,
     {
         self.overview.get_or_build(key, build)
     }
@@ -229,9 +223,9 @@ impl RenderCache {
         &mut self,
         key: DesignDocRenderKeyRef<'_>,
         build: F,
-    ) -> &CachedLines
+    ) -> &[Line<'static>]
     where
-        F: FnOnce() -> CachedLines,
+        F: FnOnce() -> Vec<Line<'static>>,
     {
         self.design_doc.get_or_build(key, build)
     }
@@ -321,9 +315,10 @@ mod tests {
 
     #[test]
     fn render_cache_reuses_entry_and_invalidates_on_key_change() {
-        let mut cache = RenderCache::default();
         let ts1 = DateTime::from_timestamp(100, 0).expect("ts1");
         let ts2 = DateTime::from_timestamp(200, 0).expect("ts2");
+        let build = || vec![Line::from("cached")];
+
         let base = FindingRenderKeyRef {
             audit_id: "aud_1",
             finding_id: 1,
@@ -331,16 +326,7 @@ mod tests {
             width: 80,
             content_hash: 11,
         };
-        let build = || CachedLines {
-            lines: vec![Line::from("cached")],
-        };
-
-        let _ = cache.get_or_build_finding_detail(base, build);
-        let _ = cache.get_or_build_finding_detail(base, build);
-        assert_eq!(cache.finding_detail.misses, 1);
-        assert_eq!(cache.finding_detail.hits, 1);
-
-        let variants = [
+        let finding_variants = [
             FindingRenderKeyRef {
                 audit_id: "aud_2",
                 ..base
@@ -359,15 +345,17 @@ mod tests {
                 ..base
             },
         ];
-        for (idx, variant) in variants.into_iter().enumerate() {
+        for (idx, variant) in finding_variants.into_iter().enumerate() {
+            let mut cache = RenderCache::default();
+            let _ = cache.get_or_build_finding_detail(base, build);
+            let _ = cache.get_or_build_finding_detail(base, build);
             let _ = cache.get_or_build_finding_detail(variant, build);
+            assert_eq!(cache.finding_detail.hits, 1, "finding variant {idx} hits");
             assert_eq!(
-                cache.finding_detail.misses,
-                idx + 2,
-                "variant {idx} should miss"
+                cache.finding_detail.misses, 2,
+                "finding variant {idx} misses"
             );
         }
-        assert_eq!(cache.finding_detail.hits, 1);
 
         let ov = OverviewRenderKeyRef {
             review_id: "rev_1",
@@ -375,8 +363,6 @@ mod tests {
             width: 80,
             content_hash: 1,
         };
-        let _ = cache.get_or_build_overview(ov, build);
-        let _ = cache.get_or_build_overview(ov, build);
         let ov_variants = [
             OverviewRenderKeyRef {
                 review_id: "rev_2",
@@ -390,22 +376,19 @@ mod tests {
             },
         ];
         for (idx, variant) in ov_variants.into_iter().enumerate() {
+            let mut cache = RenderCache::default();
+            let _ = cache.get_or_build_overview(ov, build);
+            let _ = cache.get_or_build_overview(ov, build);
             let _ = cache.get_or_build_overview(variant, build);
-            assert_eq!(
-                cache.overview.misses,
-                idx + 2,
-                "overview variant {idx} should miss"
-            );
+            assert_eq!(cache.overview.hits, 1, "overview variant {idx} hits");
+            assert_eq!(cache.overview.misses, 2, "overview variant {idx} misses");
         }
-        assert_eq!(cache.overview.hits, 1);
 
         let doc = DesignDocRenderKeyRef {
             review_id: "rev_1",
             width: 80,
             content_hash: 1,
         };
-        let _ = cache.get_or_build_design_doc(doc, build);
-        let _ = cache.get_or_build_design_doc(doc, build);
         let doc_variants = [
             DesignDocRenderKeyRef {
                 review_id: "rev_2",
@@ -418,13 +401,15 @@ mod tests {
             },
         ];
         for (idx, variant) in doc_variants.into_iter().enumerate() {
+            let mut cache = RenderCache::default();
+            let _ = cache.get_or_build_design_doc(doc, build);
+            let _ = cache.get_or_build_design_doc(doc, build);
             let _ = cache.get_or_build_design_doc(variant, build);
+            assert_eq!(cache.design_doc.hits, 1, "design doc variant {idx} hits");
             assert_eq!(
-                cache.design_doc.misses,
-                idx + 2,
-                "design doc variant {idx} should miss"
+                cache.design_doc.misses, 2,
+                "design doc variant {idx} misses"
             );
         }
-        assert_eq!(cache.design_doc.hits, 1);
     }
 }

@@ -16,7 +16,7 @@ use super::theme::{
     focused_border_style, muted_style, render_scrolled_lines, sanitize_terminal_text,
     truncate_chars, wrap_styled_lines,
 };
-use super::{CachedLines, DesignDocRenderKeyRef, RenderCache};
+use super::{DesignDocRenderKeyRef, RenderCache};
 
 /// Renders the active modal dialog over the current screen.
 pub fn render_modal(
@@ -196,15 +196,15 @@ fn render_design_doc(
         width: inner.width,
         content_hash: hasher.finish(),
     };
-    let cached = cache.get_or_build_design_doc(key, || CachedLines {
-        lines: wrap_styled_lines(render_markdown(body, inner.width), inner.width),
+    let cached = cache.get_or_build_design_doc(key, || {
+        wrap_styled_lines(render_markdown(body, inner.width), inner.width)
     });
-    let max_scroll = cached.lines.len().saturating_sub(usize::from(inner.height));
+    let max_scroll = cached.len().saturating_sub(usize::from(inner.height));
     layout.design_doc = Some(ScrollRegion {
         area: inner,
         max_scroll,
     });
-    render_scrolled_lines(frame, inner, &cached.lines, scroll.min(max_scroll));
+    render_scrolled_lines(frame, inner, cached, scroll.min(max_scroll));
 }
 
 fn render_confirm_send_confirmed(
@@ -233,24 +233,17 @@ fn render_confirm_send_confirmed(
         .max(52)
         .min(area.width);
     let inner_w = popup_w.saturating_sub(2).max(1);
-    let mut spaced_lines = vec![prompt_line.clone(), Line::default()];
-    if let Some(warning) = warning_line.as_ref() {
-        spaced_lines.push(warning.clone());
-        spaced_lines.push(Line::default());
+    let mut lines = vec![prompt_line, Line::default()];
+    if let Some(warning) = warning_line {
+        lines.push(warning);
+        lines.push(Line::default());
     }
-    spaced_lines.push(controls_line.clone());
-    let spaced_wrapped = wrap_styled_lines(spaced_lines, inner_w);
+    lines.push(controls_line);
+    let mut lines = wrap_styled_lines(lines, inner_w);
     let max_inner_h = area.height.saturating_sub(2);
-    let lines = if spaced_wrapped.len() <= usize::from(max_inner_h) {
-        spaced_wrapped
-    } else {
-        let mut compact = vec![prompt_line];
-        if let Some(warning) = warning_line {
-            compact.push(warning);
-        }
-        compact.push(controls_line);
-        wrap_styled_lines(compact, inner_w)
-    };
+    if lines.len() > usize::from(max_inner_h) {
+        lines.retain(|line| !line.spans.is_empty());
+    }
     let popup_h = (lines.len() as u16).saturating_add(2).min(area.height);
     let x = area
         .x

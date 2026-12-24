@@ -16,7 +16,7 @@ use super::theme::{
     render_vertical_scrollbar, scroll_title_suffix, truncate_chars, wrap_styled_lines,
 };
 
-use super::{CachedLines, OverviewRenderKeyRef, RenderCache};
+use super::{OverviewRenderKeyRef, RenderCache};
 
 /// Renders the full-width `3:Overview` view with scrollable summaries and design doc hint.
 pub fn render_overview(
@@ -137,17 +137,15 @@ fn render_notes(
             Style::new().fg(FG_PURPLE),
         )));
 
-        CachedLines {
-            lines: wrap_styled_lines(lines, inner.width),
-        }
+        wrap_styled_lines(lines, inner.width)
     });
-    let max_scroll = cached.lines.len().saturating_sub(usize::from(inner.height));
+    let max_scroll = cached.len().saturating_sub(usize::from(inner.height));
     let scroll = detail_state.overview_scroll.min(max_scroll);
     *layout = Some(ScrollRegion { area, max_scroll });
     let title = format!(" Overview{} ", scroll_title_suffix(scroll, max_scroll));
     let overview_block = base_block.title(title);
 
     frame.render_widget(overview_block, area);
-    render_scrolled_lines(frame, inner, &cached.lines, scroll);
+    render_scrolled_lines(frame, inner, cached, scroll);
     render_vertical_scrollbar(frame, area, scroll, max_scroll);
 }

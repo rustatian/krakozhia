@@ -55,9 +55,7 @@ pub fn badge_span<'a>(label: &'a str, fg: Color) -> Span<'a> {
     Span::styled(label, Style::new().fg(fg).add_modifier(Modifier::BOLD))
 }
 
-/// Removes terminal escape sequences (OSC, CSI, DCS, C1) and control characters from untrusted text.
-pub fn sanitize_terminal_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn sanitize_terminal_text_into(out: &mut String, input: &str) {
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
@@ -101,6 +99,12 @@ pub fn sanitize_terminal_text(input: &str) -> String {
             c => out.push(c),
         }
     }
+}
+
+/// Removes terminal escape sequences (OSC, CSI, DCS, C1) and control characters from untrusted text.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    sanitize_terminal_text_into(&mut out, input);
     out
 }
 
@@ -122,14 +126,21 @@ pub fn truncate_chars(input: &str, max_chars: usize) -> String {
     out
 }
 
-/// Normalizes line endings and sanitizes terminal control sequences line by line.
+/// Normalizes line endings and sanitizes terminal control sequences line by line in one pass.
 pub(super) fn sanitize_lines(input: &str) -> String {
-    input
-        .replace("\r\n", "\n")
-        .split(['\n', '\r'])
-        .map(sanitize_terminal_text)
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(input.len());
+    let mut wrote_line = false;
+    for chunk in input.split('\n') {
+        let trimmed = chunk.strip_suffix('\r').unwrap_or(chunk);
+        for segment in trimmed.split('\r') {
+            if wrote_line {
+                out.push('\n');
+            }
+            sanitize_terminal_text_into(&mut out, segment);
+            wrote_line = true;
+        }
+    }
+    out
 }
 
 /// Truncates already-sanitized text to fit within `max_width` display columns by grapheme cluster.
@@ -269,20 +280,111 @@ fn flush_grapheme_run(
     }
 }
 
-fn push_graphemes_to_row(
+fn push_single_grapheme_to_row(
     row_spans: &mut Vec<Span<'static>>,
     run_text: &mut String,
     run_style: &mut Option<Style>,
     cur_w: &mut usize,
-    items: &[StyledGrapheme<'_>],
+    g: &str,
+    width: usize,
+    style: Style,
 ) {
-    for g in items {
-        if *run_style != Some(g.style) {
-            flush_grapheme_run(row_spans, run_text, run_style);
-            *run_style = Some(g.style);
+    if *run_style != Some(style) {
+        flush_grapheme_run(row_spans, run_text, run_style);
+        *run_style = Some(style);
+    }
+    run_text.push_str(g);
+    *cur_w += width;
+}
+
+fn flush_row(
+    out: &mut Vec<Line<'static>>,
+    row_spans: &mut Vec<Span<'static>>,
+    run_text: &mut String,
+    run_style: &mut Option<Style>,
+    cur_w: &mut usize,
+) {
+    flush_grapheme_run(row_spans, run_text, run_style);
+    out.push(Line::from(std::mem::take(row_spans)));
+    *cur_w = 0;
+}
+
+struct WrapCursor {
+    out: Vec<Line<'static>>,
+    row_spans: Vec<Span<'static>>,
+    run_text: String,
+    run_style: Option<Style>,
+    cur_w: usize,
+    max_width: usize,
+}
+
+impl WrapCursor {
+    fn new(max_width: usize) -> Self {
+        Self {
+            out: Vec::new(),
+            row_spans: Vec::new(),
+            run_text: String::new(),
+            run_style: None,
+            cur_w: 0,
+            max_width,
         }
-        run_text.push_str(g.text);
-        *cur_w += g.width;
+    }
+
+    fn push_grapheme(&mut self, text: &str, width: usize, style: Style) {
+        push_single_grapheme_to_row(
+            &mut self.row_spans,
+            &mut self.run_text,
+            &mut self.run_style,
+            &mut self.cur_w,
+            text,
+            width,
+            style,
+        );
+    }
+
+    fn push_graphemes(&mut self, items: &[StyledGrapheme<'_>]) {
+        for g in items {
+            self.push_grapheme(g.text, g.width, g.style);
+        }
+    }
+
+    fn break_line(&mut self) {
+        flush_row(
+            &mut self.out,
+            &mut self.row_spans,
+            &mut self.run_text,
+            &mut self.run_style,
+            &mut self.cur_w,
+        );
+    }
+
+    fn place_word(
+        &mut self,
+        pending_ws: &mut Vec<StyledGrapheme<'_>>,
+        ws_w: &mut usize,
+        ws_overflowed: &mut bool,
+        word_buf: &mut Vec<StyledGrapheme<'_>>,
+        word_w: &mut usize,
+    ) {
+        if self.cur_w > 0 && !*ws_overflowed && self.cur_w + *ws_w + *word_w <= self.max_width {
+            self.push_graphemes(pending_ws);
+        } else if self.cur_w > 0 {
+            self.break_line();
+        }
+        pending_ws.clear();
+        *ws_w = 0;
+        *ws_overflowed = false;
+        self.push_graphemes(word_buf);
+        word_buf.clear();
+        *word_w = 0;
+    }
+
+    fn finish(mut self) -> Vec<Line<'static>> {
+        flush_grapheme_run(&mut self.row_spans, &mut self.run_text, &mut self.run_style);
+        if !self.row_spans.is_empty() || self.out.is_empty() {
+            self.out.push(Line::from(self.row_spans));
+        }
+        self.out
     }
 }
 
@@ -291,119 +393,95 @@ fn wrap_single_styled_line(line: Line<'static>, max_width: usize) -> Vec<Line<'s
         return vec![line];
     }
 
-    let mut graphemes: Vec<StyledGrapheme<'_>> = Vec::new();
+    let mut cursor = WrapCursor::new(max_width);
+    let mut pending_ws: Vec<StyledGrapheme<'_>> = Vec::new();
+    let mut ws_w = 0usize;
+    let mut ws_overflowed = false;
+    let mut word_buf: Vec<StyledGrapheme<'_>> = Vec::new();
+    let mut word_w = 0usize;
+    let mut in_overflow_word = false;
+    let mut seen_non_ws = false;
+
     for span in &line.spans {
         let style = span.style;
         for g in UnicodeSegmentation::graphemes(span.content.as_ref(), true) {
-            graphemes.push(StyledGrapheme {
-                text: g,
-                width: Span::raw(g).width(),
-                style,
-            });
-        }
-    }
-
-    let mut out = Vec::new();
-    let mut row_spans = Vec::new();
-    let mut run_text = String::new();
-    let mut run_style = None;
-    let mut cur_w = 0usize;
-    let mut pending_ws: Vec<StyledGrapheme<'_>> = Vec::new();
-    let mut idx = 0usize;
-
-    while idx < graphemes.len() {
-        let is_ws = graphemes[idx].text.chars().all(char::is_whitespace);
-        let start = idx;
-        while idx < graphemes.len() && graphemes[idx].text.chars().all(char::is_whitespace) == is_ws
-        {
-            idx += 1;
-        }
-        let token = &graphemes[start..idx];
-        if is_ws {
-            if out.is_empty() && cur_w == 0 {
-                for g in token {
-                    if cur_w > 0 && cur_w + g.width > max_width {
-                        break;
-                    }
-                    push_graphemes_to_row(
-                        &mut row_spans,
-                        &mut run_text,
-                        &mut run_style,
-                        &mut cur_w,
-                        std::slice::from_ref(g),
+            if g.chars().all(char::is_whitespace) {
+                if in_overflow_word {
+                    in_overflow_word = false;
+                } else if !word_buf.is_empty() {
+                    cursor.place_word(
+                        &mut pending_ws,
+                        &mut ws_w,
+                        &mut ws_overflowed,
+                        &mut word_buf,
+                        &mut word_w,
                     );
                 }
-            } else {
-                for g in token {
+                let gw = Span::raw(g).width();
+                if !seen_non_ws {
+                    if cursor.cur_w + gw <= max_width {
+                        cursor.push_grapheme(g, gw, style);
+                    }
+                } else if !ws_overflowed && ws_w + gw <= max_width {
                     pending_ws.push(StyledGrapheme {
-                        text: g.text,
-                        width: g.width,
-                        style: g.style,
+                        text: g,
+                        width: gw,
+                        style,
                     });
+                    ws_w += gw;
+                } else {
+                    ws_overflowed = true;
                 }
+                continue;
             }
-            continue;
-        }
 
-        let word_w: usize = token.iter().map(|g| g.width).sum();
-        let ws_w: usize = pending_ws.iter().map(|g| g.width).sum();
-        if cur_w > 0 && cur_w + ws_w + word_w <= max_width {
-            push_graphemes_to_row(
-                &mut row_spans,
-                &mut run_text,
-                &mut run_style,
-                &mut cur_w,
-                &pending_ws,
-            );
-            pending_ws.clear();
-            push_graphemes_to_row(
-                &mut row_spans,
-                &mut run_text,
-                &mut run_style,
-                &mut cur_w,
-                token,
-            );
-            continue;
-        }
-
-        if cur_w > 0 {
-            flush_grapheme_run(&mut row_spans, &mut run_text, &mut run_style);
-            out.push(Line::from(std::mem::take(&mut row_spans)));
-            cur_w = 0;
-        }
-        pending_ws.clear();
-
-        if word_w <= max_width {
-            push_graphemes_to_row(
-                &mut row_spans,
-                &mut run_text,
-                &mut run_style,
-                &mut cur_w,
-                token,
-            );
-        } else {
-            for g in token {
-                if cur_w > 0 && cur_w + g.width > max_width {
-                    flush_grapheme_run(&mut row_spans, &mut run_text, &mut run_style);
-                    out.push(Line::from(std::mem::take(&mut row_spans)));
-                    cur_w = 0;
+            seen_non_ws = true;
+            let gw = Span::raw(g).width();
+            if in_overflow_word {
+                if cursor.cur_w > 0 && cursor.cur_w + gw > max_width {
+                    cursor.break_line();
                 }
-                push_graphemes_to_row(
-                    &mut row_spans,
-                    &mut run_text,
-                    &mut run_style,
-                    &mut cur_w,
-                    std::slice::from_ref(g),
-                );
+                cursor.push_grapheme(g, gw, style);
+            } else if word_w + gw > max_width {
+                if cursor.cur_w > 0 {
+                    cursor.break_line();
+                }
+                pending_ws.clear();
+                ws_w = 0;
+                ws_overflowed = false;
+                for item in word_buf.drain(..) {
+                    if cursor.cur_w > 0 && cursor.cur_w + item.width > max_width {
+                        cursor.break_line();
+                    }
+                    cursor.push_grapheme(item.text, item.width, item.style);
+                }
+                word_w = 0;
+                if cursor.cur_w > 0 && cursor.cur_w + gw > max_width {
+                    cursor.break_line();
+                }
+                cursor.push_grapheme(g, gw, style);
+                in_overflow_word = true;
+            } else {
+                word_buf.push(StyledGrapheme {
+                    text: g,
+                    width: gw,
+                    style,
+                });
+                word_w += gw;
             }
         }
     }
 
-    flush_grapheme_run(&mut row_spans, &mut run_text, &mut run_style);
-    if !row_spans.is_empty() || out.is_empty() {
-        out.push(Line::from(row_spans));
+    if !word_buf.is_empty() {
+        cursor.place_word(
+            &mut pending_ws,
+            &mut ws_w,
+            &mut ws_overflowed,
+            &mut word_buf,
+            &mut word_w,
+        );
     }
-    out
+    cursor.finish()
 }
 
 /// Pre-wraps styled lines at word boundaries using grapheme display widths.
@@ -527,6 +605,12 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_lines_normalizes_endings_and_stops_osc_at_newline() {
+        let input = "a\x1b]7501;unterminated\r\nb\rc\x1b[31md";
+        assert_eq!(sanitize_lines(input), "a\nb\ncd");
+    }
+
+    #[test]
     fn truncate_display_width_edge_cases_table() {
         let cases = [
             ("zero width", "abcdef", 0, Some("")),
@@ -534,8 +618,14 @@ mod tests {
             ("width two", "abcdef", 2, Some("ab")),
             ("width three", "abcdef", 3, Some("abc")),
             ("ansi stripped", "ok\x1b[31mred\x1b[0m", 10, Some("okred")),
-            ("vs16 bounded", "a\u{26a0}\u{fe0f}bcd", 5, None),
-            ("cjk odd width", "日本語テスト", 7, None),
+            ("vs16 bounded", "a\u{26a0}\u{fe0f}bcd", 5, Some("a...")),
+            (
+                "vs16 fits",
+                "a\u{26a0}\u{fe0f}bcde",
+                6,
+                Some("a\u{26a0}\u{fe0f}..."),
+            ),
+            ("cjk odd width", "日本語テスト", 7, Some("日本...")),
         ];
         for (name, input, max_w, exact) in cases {
             let out = truncate_display_width(input, max_w);
@@ -543,10 +633,15 @@ mod tests {
                 Span::raw(out.as_str()).width() <= max_w,
                 "{name}: '{out}' exceeded width {max_w}"
             );
+            if name.starts_with("vs16") {
+                assert_eq!(
+                    out.contains('\u{26a0}'),
+                    out.contains('\u{fe0f}'),
+                    "{name}: split VS16 sequence in '{out}'"
+                );
+            }
             if let Some(expected) = exact {
                 assert_eq!(out, expected, "{name}");
-            } else if name == "cjk odd width" {
-                assert!(out.ends_with("..."), "{name}: expected ellipsis in '{out}'");
             }
         }
     }
@@ -566,5 +661,23 @@ mod tests {
         assert_eq!(wrapped[0].to_string(), a);
         assert_eq!(wrapped[1].to_string(), b);
         assert_eq!(wrapped[2].to_string(), c);
+    }
+
+    #[test]
+    fn wrap_styled_lines_streams_overflowing_multispan_word_preserving_styles() {
+        let red = Style::new().fg(FG_ERROR);
+        let blue = Style::new().fg(FG_ACCENT);
+        let line = Line::from(vec![
+            Span::styled("hi ", red),
+            Span::styled("ABCDE", red),
+            Span::styled("FGHIJ", blue),
+        ]);
+        let wrapped = wrap_styled_lines(vec![line], 4);
+        let rows: Vec<String> = wrapped.iter().map(ToString::to_string).collect();
+        assert_eq!(rows, vec!["hi", "ABCD", "EFGH", "IJ"]);
+        assert_eq!(wrapped[1].spans[0].style, red);
+        assert_eq!(wrapped[2].spans[0].style, red);
+        assert_eq!(wrapped[2].spans[1].style, blue);
+        assert_eq!(wrapped[3].spans[0].style, blue);
     }
 }

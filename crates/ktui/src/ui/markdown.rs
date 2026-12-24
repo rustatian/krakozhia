@@ -5,7 +5,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
-use super::highlight::{CodeCardSpec, infer_lang_label, render_code_card};
+use super::highlight::{CodeCardSpec, infer_lang_label, render_code_card_sanitized};
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_MUTED, FG_PURPLE, FG_SUCCESS, FG_TEXT, border_style, muted_style,
     sanitize_lines, sanitize_terminal_text, single_line_excerpt,
@@ -298,37 +298,43 @@ fn wrap_cell_text(text: &str, max_width: usize) -> Vec<String> {
     if display_width(text) <= max_w {
         return vec![text.to_string()];
     }
-    let graphemes: Vec<&str> = UnicodeSegmentation::graphemes(text, true).collect();
     let mut lines = Vec::new();
     let mut current = String::new();
     let mut current_w = 0usize;
-    let mut pending_ws = String::new();
+    let mut pending_ws_start = 0usize;
+    let mut pending_ws_end = 0usize;
     let mut pending_ws_w = 0usize;
-    let mut idx = 0usize;
+    let mut iter = UnicodeSegmentation::grapheme_indices(text, true).peekable();
 
-    while idx < graphemes.len() {
-        let is_ws = graphemes[idx].chars().all(char::is_whitespace);
-        let start = idx;
-        while idx < graphemes.len() && graphemes[idx].chars().all(char::is_whitespace) == is_ws {
-            idx += 1;
+    while let Some((run_start, first)) = iter.next() {
+        let is_ws = first.chars().all(char::is_whitespace);
+        let mut run_end = run_start + first.len();
+        while let Some(&(next_idx, next_g)) = iter.peek() {
+            if next_g.chars().all(char::is_whitespace) != is_ws {
+                break;
+            }
+            run_end = next_idx + next_g.len();
+            let _ = iter.next();
         }
-        let token_str: String = graphemes[start..idx].concat();
-        let token_w = display_width(&token_str);
+        let token_str = &text[run_start..run_end];
+        let token_w = display_width(token_str);
         if is_ws {
             if current.is_empty() && lines.is_empty() {
-                current.push_str(&token_str);
+                current.push_str(token_str);
                 current_w += token_w;
             } else {
-                pending_ws.push_str(&token_str);
-                pending_ws_w += token_w;
+                pending_ws_start = run_start;
+                pending_ws_end = run_end;
+                pending_ws_w = token_w;
             }
             continue;
         }
         if !current.is_empty() && current_w + pending_ws_w + token_w <= max_w {
-            current.push_str(&pending_ws);
-            current.push_str(&token_str);
+            current.push_str(&text[pending_ws_start..pending_ws_end]);
+            current.push_str(token_str);
             current_w += pending_ws_w + token_w;
-            pending_ws.clear();
+            pending_ws_start = 0;
+            pending_ws_end = 0;
             pending_ws_w = 0;
             continue;
         }
@@ -336,13 +342,14 @@ fn wrap_cell_text(text: &str, max_width: usize) -> Vec<String> {
             lines.push(std::mem::take(&mut current));
             current_w = 0;
         }
-        pending_ws.clear();
+        pending_ws_start = 0;
+        pending_ws_end = 0;
         pending_ws_w = 0;
         if token_w <= max_w {
-            current = token_str;
+            current.push_str(token_str);
             current_w = token_w;
         } else {
-            let mut parts = split_long_token(&token_str, max_w);
+            let mut parts = split_long_token(token_str, max_w);
             if let Some(last) = parts.pop() {
                 lines.extend(parts);
                 current_w = display_width(&last);
@@ -531,7 +538,7 @@ impl<'a> MarkdownRenderer<'a> {
                     .map(Cow::Owned)
             })
             .unwrap_or(Cow::Borrowed(""));
-        let card_lines = render_code_card(&CodeCardSpec {
+        let card_lines = render_code_card_sanitized(&CodeCardSpec {
             header: &inferred_header,
             code: &block.text,
             lang_hint: block.lang_hint.as_deref(),
@@ -1113,6 +1120,7 @@ let x = 1;
 | `a  b` | `a b` |";
         let text = lines_text(&render_markdown(md, 40));
         assert!(text.contains("a  b"), "double space collapsed:\n{text}");
+        assert_eq!(wrap_cell_text("a  b cdef", 6), vec!["a  b", "cdef"]);
 
         let pieces = split_long_token("cafe\u{0301}s", 4);
         assert_eq!(pieces, vec!["cafe\u{0301}", "s"]);

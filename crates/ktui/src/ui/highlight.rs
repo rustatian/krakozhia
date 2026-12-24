@@ -339,7 +339,15 @@ fn plain_code_lines(dedented: &str) -> Vec<Line<'static>> {
 /// Renders code inside a framed card with syntax highlighting and optional line numbers.
 pub fn render_code_card(spec: &CodeCardSpec<'_>) -> Vec<Line<'static>> {
     let sanitized_full = sanitize_lines(spec.code);
-    let sanitized = sanitized_full.strip_suffix('\n').unwrap_or(&sanitized_full);
+    render_code_card_sanitized(&CodeCardSpec {
+        code: &sanitized_full,
+        ..*spec
+    })
+}
+
+/// Renders already line-sanitized code inside a framed card without re-running `sanitize_lines`.
+pub(super) fn render_code_card_sanitized(spec: &CodeCardSpec<'_>) -> Vec<Line<'static>> {
+    let sanitized = spec.code.strip_suffix('\n').unwrap_or(spec.code);
     if sanitized.is_empty() {
         return Vec::new();
     }

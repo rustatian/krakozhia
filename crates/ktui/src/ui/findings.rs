@@ -28,18 +28,13 @@ use super::theme::{
     sanitize_terminal_text, scroll_title_suffix, selected_style, severity_badge, truncate_chars,
     truncate_display_width, wrap_styled_lines,
 };
-use super::{CachedLines, FindingRenderKeyRef, RenderCache};
+use super::{FindingRenderKeyRef, RenderCache};
 
 /// Counts actionable primary unfixed findings relevant to `S:Send Confirmed`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConfirmedSendCounts {
     pub confirmed: usize,
     pub pending: usize,
-}
-
-/// Returns findings visible under the active audit status, node filter, and hidden toggle.
-pub fn visible_findings(detail_state: &DetailState) -> Vec<&ReviewFinding> {
-    detail_state.visible_findings_iter().collect()
 }
 
 /// Computes confirmed and pending counts across active actionable findings of the loaded audit.
@@ -120,7 +115,7 @@ pub fn render_findings(
         layout,
     );
 
-    let findings = visible_findings(detail_state);
+    let findings: Vec<&ReviewFinding> = detail_state.visible_findings_iter().collect();
     let list_focused = detail_state.findings_pane == FindingsPane::List;
     let detail_focused = detail_state.findings_pane == FindingsPane::Detail;
     let (list_area, detail_area) = if area.width >= 110 {
@@ -492,7 +487,7 @@ fn build_finding_detail_lines(
     finding: &ReviewFinding,
     audit_sent: bool,
     width: u16,
-) -> CachedLines {
+) -> Vec<Line<'static>> {
     let (sev_label, sev_color) = severity_badge(finding.severity);
     let (tri_label, tri_color) = readable_triage_label(finding.triage_status);
     let clean_path = sanitize_terminal_text(&finding.file_path);
@@ -665,9 +660,7 @@ fn build_finding_detail_lines(
         ));
     }
 
-    CachedLines {
-        lines: wrap_styled_lines(lines, width),
-    }
+    wrap_styled_lines(lines, width)
 }
 
 struct FindingDetailView<'a> {
@@ -754,7 +747,7 @@ fn render_finding_detail(
     let cached = cache.get_or_build_finding_detail(key, || {
         build_finding_detail_lines(finding, view.audit_sent, inner.width)
     });
-    let max_scroll = cached.lines.len().saturating_sub(usize::from(inner.height));
+    let max_scroll = cached.len().saturating_sub(usize::from(inner.height));
     let clamped_scroll = view.scroll.min(max_scroll);
     layout.detail = Some(ScrollRegion {
         area: view.area,
@@ -765,7 +758,7 @@ fn render_finding_detail(
         scroll_title_suffix(clamped_scroll, max_scroll)
     );
     frame.render_widget(base_block.title(title), view.area);
-    render_scrolled_lines(frame, inner, &cached.lines, clamped_scroll);
+    render_scrolled_lines(frame, inner, cached, clamped_scroll);
     render_vertical_scrollbar(frame, view.area, clamped_scroll, max_scroll);
 }
 
@@ -952,5 +945,15 @@ mod tests {
                 "{cleared:?}"
             );
         }
+    }
+
+    #[test]
+    fn finding_content_hash_changes_when_audit_sent_flips() {
+        let mut finding = make_finding(1, ReviewFindingTriageStatus::Confirmed, None, 0);
+        finding.human_decision = ReviewFindingHumanDecision::Approved;
+        assert_ne!(
+            finding_content_hash(&finding, false),
+            finding_content_hash(&finding, true)
+        );
     }
 }
