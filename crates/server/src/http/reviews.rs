@@ -24,6 +24,7 @@ use krakozhia_api::types::{
 };
 use serde::Deserialize;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use super::{AppState, HttpError};
 use crate::events::AgentPresenceGuard;
@@ -398,10 +399,16 @@ pub async fn handle_workspace_events(
         WorkspaceStreamState {
             rx: sub.rx,
             min_seq: sub.snapshot_seq,
+            shutdown: state.hub.shutdown_token(),
         },
         |mut st| async move {
             loop {
-                match st.rx.recv().await {
+                let recv = tokio::select! {
+                    biased;
+                    () = st.shutdown.cancelled() => return None,
+                    res = st.rx.recv() => res,
+                };
+                match recv {
                     Ok(delta) => {
                         if delta.seq <= st.min_seq {
                             continue;
@@ -434,6 +441,7 @@ pub async fn handle_workspace_events(
 struct WorkspaceStreamState {
     rx: broadcast::Receiver<krakozhia_api::events::WorkspaceDelta>,
     min_seq: u64,
+    shutdown: CancellationToken,
 }
 
 /// Handles `GET /api/v1/reviews/{id}/events` SSE stream.
@@ -540,6 +548,7 @@ pub async fn handle_review_events(
     let stream_state = ReviewStreamState {
         rx: sub.rx,
         _guard: sub.guard,
+        shutdown: state.hub.shutdown_token(),
         ignore_approved,
         suppressed_rev,
         done: false,
@@ -549,7 +558,12 @@ pub async fn handle_review_events(
             return None;
         }
         loop {
-            match st.rx.recv().await {
+            let recv = tokio::select! {
+                biased;
+                () = st.shutdown.cancelled() => return None,
+                res = st.rx.recv() => res,
+            };
+            match recv {
                 Ok(ev) => {
                     let is_approved_status = ev.event == "review.status" && ev.status == "approved";
                     if ev.event == "revision.created"
@@ -596,6 +610,7 @@ struct ReviewStreamState {
     rx: broadcast::Receiver<ReviewEvent>,
     // Keeps agent presence registered until the SSE stream terminates or the client drops TCP.
     _guard: Option<AgentPresenceGuard>,
+    shutdown: CancellationToken,
     ignore_approved: bool,
     suppressed_rev: i32,
     done: bool,

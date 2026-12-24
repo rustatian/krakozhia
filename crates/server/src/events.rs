@@ -1,7 +1,6 @@
 //! In-memory broadcast hub for review and workspace SSE streams with RAII agent presence.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,6 +9,7 @@ use krakozhia_api::events::{
     AgentStatus, ReviewEvent, WorkspaceDelta, WorkspaceDeltaChange, WorkspaceHealth,
 };
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 const REVIEW_CHANNEL_CAPACITY: usize = 64;
 const WORKSPACE_CHANNEL_CAPACITY: usize = 256;
@@ -100,22 +100,34 @@ impl Drop for AgentPresenceGuard {
 pub struct EventHub {
     rooms: Mutex<HashMap<String, ReviewRoom>>,
     workspace_tx: broadcast::Sender<WorkspaceDelta>,
-    seq: AtomicU64,
+    workspace_seq: Mutex<u64>,
     health_meta: WorkspaceHealthMeta,
     activity_ttl: Duration,
+    shutdown: CancellationToken,
 }
 
 impl EventHub {
     /// Creates a new event hub using `health_meta` for workspace health snapshots.
     pub fn new(health_meta: WorkspaceHealthMeta) -> Self {
+        Self::with_shutdown(health_meta, CancellationToken::new())
+    }
+
+    /// Creates a new event hub wired to `shutdown` so active SSE streams close on server shutdown.
+    pub fn with_shutdown(health_meta: WorkspaceHealthMeta, shutdown: CancellationToken) -> Self {
         let (workspace_tx, _) = broadcast::channel(WORKSPACE_CHANNEL_CAPACITY);
         Self {
             rooms: Mutex::new(HashMap::new()),
             workspace_tx,
-            seq: AtomicU64::new(0),
+            workspace_seq: Mutex::new(0),
             health_meta,
             activity_ttl: AGENT_ACTIVITY_GRACE,
+            shutdown,
         }
+    }
+
+    /// Returns a child token cancelled when the hub shuts down.
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.child_token()
     }
 
     /// Returns the static health metadata used in workspace snapshots and health deltas.
@@ -138,16 +150,23 @@ impl EventHub {
 
     /// Subscribes to workspace deltas and captures the current sequence number before snapshot reads.
     pub fn subscribe_workspace(&self) -> WorkspaceSubscription {
+        let seq = self.lock_workspace_seq();
         let rx = self.workspace_tx.subscribe();
-        let snapshot_seq = self.seq.load(Ordering::SeqCst);
+        let snapshot_seq = *seq;
+        drop(seq);
         WorkspaceSubscription { snapshot_seq, rx }
     }
 
     /// Publishes an incremental workspace delta with a monotonically increasing sequence number.
     pub fn publish_workspace_delta(&self, change: WorkspaceDeltaChange) -> u64 {
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.workspace_tx.send(WorkspaceDelta { seq, change });
-        seq
+        let mut seq = self.lock_workspace_seq();
+        *seq += 1;
+        let current = *seq;
+        let _ = self.workspace_tx.send(WorkspaceDelta {
+            seq: current,
+            change,
+        });
+        current
     }
 
     /// Subscribes to a review event room.
@@ -363,6 +382,12 @@ impl EventHub {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    fn lock_workspace_seq(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.workspace_seq
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 fn presence_event(review_id: &str, agent_status: AgentStatus, watchers: i32) -> ReviewEvent {
@@ -378,5 +403,47 @@ fn presence_event(review_id: &str, agent_status: AgentStatus, watchers: i32) -> 
         watchers,
         audit_detail: None,
         review_summary: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use krakozhia_api::events::WorkspaceDeltaChange;
+
+    use super::{EventHub, WorkspaceHealthMeta};
+
+    #[tokio::test]
+    async fn publish_workspace_delta_delivers_strictly_monotonic_seq_under_concurrency() {
+        let hub = Arc::new(EventHub::new(WorkspaceHealthMeta::default()));
+        let mut sub = hub.subscribe_workspace();
+        assert_eq!(sub.snapshot_seq, 0);
+
+        let task_count = 8usize;
+        let per_task = 20usize;
+        let expected_total = (task_count * per_task) as u64;
+        let mut handles = Vec::with_capacity(task_count);
+        for task_idx in 0..task_count {
+            let hub = Arc::clone(&hub);
+            handles.push(tokio::spawn(async move {
+                for item_idx in 0..per_task {
+                    hub.publish_workspace_delta(WorkspaceDeltaChange::ReviewRemovedId(format!(
+                        "rev_{task_idx}_{item_idx}"
+                    )));
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("publisher task succeeded");
+        }
+
+        let mut received = Vec::with_capacity(expected_total as usize);
+        for _ in 0..expected_total {
+            let delta = sub.rx.recv().await.expect("receive workspace delta");
+            received.push(delta.seq);
+        }
+        let expected: Vec<u64> = (1..=expected_total).collect();
+        assert_eq!(received, expected);
     }
 }

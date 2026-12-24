@@ -24,7 +24,7 @@ use krakozhia_api::types::{
     ReviewFindingTriageStatus, StartAuditRequest, SubmitFixPlanRequest,
 };
 use krakozhia_server::events::{EventHub, WorkspaceHealthMeta};
-use krakozhia_server::http::{AppState, build_router};
+use krakozhia_server::http::{AppState, build_router_with_shutdown};
 use krakozhia_server::metrics::MetricsRegistry;
 use krakozhia_server::reviewwf::client::{StartedWorkflow, WorkflowError, WorkflowLauncher};
 use krakozhia_server::reviewwf::workflows::{
@@ -37,19 +37,24 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgPool};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 struct TestServer {
     base_url: String,
     addr: std::net::SocketAddr,
     client: Client,
+    hub: Arc<EventHub>,
+    shutdown: CancellationToken,
     launcher: Arc<FakeLauncher>,
-    server_task: tokio::task::JoinHandle<()>,
+    server_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for TestServer {
     fn drop(&mut self) {
-        self.server_task.abort();
+        if let Some(task) = self.server_task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -215,16 +220,20 @@ where
     let addr = listener.local_addr().expect("local addr");
     let base_url = format!("http://{addr}");
 
-    let hub = Arc::new(EventHub::new(WorkspaceHealthMeta {
-        version: "0.1.0-test".to_string(),
-        public_url: base_url.clone(),
-        temporal_ui_url: "https://temporal.example.test".to_string(),
-        temporal_enabled: true,
-    }));
+    let shutdown = CancellationToken::new();
+    let hub = Arc::new(EventHub::with_shutdown(
+        WorkspaceHealthMeta {
+            version: "0.1.0-test".to_string(),
+            public_url: base_url.clone(),
+            temporal_ui_url: "https://temporal.example.test".to_string(),
+            temporal_enabled: true,
+        },
+        shutdown.child_token(),
+    ));
     let metrics = Arc::new(MetricsRegistry::new());
     let state = AppState {
         store,
-        hub,
+        hub: Arc::clone(&hub),
         metrics,
         launcher: Some(launcher.clone()),
         version: "0.1.0-test".to_string(),
@@ -232,9 +241,12 @@ where
         temporal_ui_url: "https://temporal.example.test".to_string(),
         temporal_namespace: "default".to_string(),
     };
-    let router = build_router(state);
+    let router = build_router_with_shutdown(state, shutdown.child_token());
+    let server_shutdown = shutdown.clone();
     let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, router).await;
+        let _ = axum::serve(listener, router)
+            .with_graceful_shutdown(server_shutdown.cancelled_owned())
+            .await;
     });
 
     let client = Client::builder()
@@ -245,8 +257,10 @@ where
         base_url,
         addr,
         client,
+        hub,
+        shutdown,
         launcher,
-        server_task,
+        server_task: Some(server_task),
     };
 
     let outcome = AssertUnwindSafe(test_fn(srv)).catch_unwind().await;
@@ -1073,6 +1087,68 @@ async fn workspace_events_sends_initial_snapshot_and_live_delta() {
             "expected review_upserted delta for {}",
             created.review_id
         );
+    })
+    .await;
+}
+
+async fn wait_for_sse_eof(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>, label: &str) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while read_sse_frame(reader).await.is_some() {}
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label} SSE did not reach EOF promptly on shutdown"));
+}
+
+#[tokio::test]
+async fn sse_streams_close_promptly_on_shutdown_and_drop_agent_presence() {
+    with_test_server(Arc::new(FakeLauncher::default()), |mut srv| async move {
+        let created: CreateReviewResponse = srv
+            .client
+            .post(format!("{}/api/v1/reviews", srv.base_url))
+            .json(&sample_create_review_request("Shutdown SSE test"))
+            .send()
+            .await
+            .expect("create review")
+            .json()
+            .await
+            .expect("parse create review");
+
+        let (_ws_headers, mut ws_reader, _ws_write) =
+            open_raw_sse(srv.addr, "/api/v1/workspace/events", None).await;
+        let ws_snap = read_sse_frame(&mut ws_reader)
+            .await
+            .expect("workspace snapshot frame");
+        assert_eq!(ws_snap.event, "snapshot");
+
+        let (_agent_headers, mut agent_reader, _agent_write) = open_raw_sse(
+            srv.addr,
+            &format!("/api/v1/reviews/{}/events?role=agent", created.review_id),
+            None,
+        )
+        .await;
+        let init_frame = read_sse_frame(&mut agent_reader)
+            .await
+            .expect("agent initial state frame");
+        let initial: ReviewInitialState =
+            serde_json::from_str(&init_frame.data).expect("parse ReviewInitialState");
+        assert_eq!(initial.agent_status, AgentStatus::Listening);
+        assert!(srv.hub.is_agent_online(&created.review_id));
+        assert_eq!(srv.hub.active_agent_count(), 1);
+
+        srv.shutdown.cancel();
+
+        // Drain any pre-shutdown buffered deltas and confirm both streams reach EOF promptly.
+        wait_for_sse_eof(&mut ws_reader, "workspace").await;
+        wait_for_sse_eof(&mut agent_reader, "agent").await;
+
+        assert!(!srv.hub.is_agent_online(&created.review_id));
+        assert_eq!(srv.hub.active_agent_count(), 0);
+
+        let task = srv.server_task.take().expect("server task present");
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("graceful HTTP shutdown timed out")
+            .expect("HTTP server task panicked");
     })
     .await;
 }

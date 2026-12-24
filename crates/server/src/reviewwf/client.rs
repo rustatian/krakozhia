@@ -54,8 +54,19 @@ pub struct TemporalConfig {
     pub address: String,
     /// Temporal namespace name.
     pub namespace: String,
+    /// Temporal workflow task queue name (defaults to `WORKFLOW_QUEUE` when empty).
+    pub task_queue: String,
     /// Optional Temporal Web UI base URL.
     pub ui_url: String,
+}
+
+fn normalize_task_queue(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        WORKFLOW_QUEUE
+    } else {
+        trimmed
+    }
 }
 
 /// Returns the deterministic workflow ID for a bounded `ReviewAuditWorkflow`.
@@ -69,16 +80,23 @@ pub fn retry_audit_workflow_id(audit_id: &str) -> String {
 }
 
 /// Builds start options for `ReviewAuditWorkflow`.
-pub fn build_review_audit_start_options(audit_id: &str) -> WorkflowStartOptions {
-    WorkflowStartOptions::new(WORKFLOW_QUEUE, review_audit_workflow_id(audit_id)).build()
+pub fn build_review_audit_start_options(audit_id: &str, task_queue: &str) -> WorkflowStartOptions {
+    WorkflowStartOptions::new(
+        normalize_task_queue(task_queue),
+        review_audit_workflow_id(audit_id),
+    )
+    .build()
 }
 
 /// Builds start options for `RetryAuditNodeWorkflow`.
-pub fn build_retry_node_start_options(audit_id: &str) -> WorkflowStartOptions {
-    WorkflowStartOptions::new(WORKFLOW_QUEUE, retry_audit_workflow_id(audit_id))
-        .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
-        .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
-        .build()
+pub fn build_retry_node_start_options(audit_id: &str, task_queue: &str) -> WorkflowStartOptions {
+    WorkflowStartOptions::new(
+        normalize_task_queue(task_queue),
+        retry_audit_workflow_id(audit_id),
+    )
+    .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
+    .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
+    .build()
 }
 
 /// Trait abstracting Temporal workflow launch and cancellation for testability.
@@ -107,6 +125,7 @@ pub trait WorkflowLauncher: Send + Sync {
 pub struct TemporalHandle {
     runtime: Arc<Runtime>,
     client: Client,
+    task_queue: String,
     ui_url: String,
 }
 
@@ -140,16 +159,32 @@ impl TemporalHandle {
         let client = Client::new(conn, ClientOptions::new(namespace).build())
             .map_err(|err| WorkflowError::Other(format!("create temporal client: {err}")))?;
 
-        Ok(Self::from_parts(Arc::new(runtime), client, config.ui_url))
+        Ok(Self::from_parts(
+            Arc::new(runtime),
+            client,
+            config.task_queue,
+            config.ui_url,
+        ))
     }
 
     /// Constructs a handle from an existing SDK runtime and client.
-    pub fn from_parts(runtime: Arc<Runtime>, client: Client, ui_url: String) -> Self {
+    pub fn from_parts(
+        runtime: Arc<Runtime>,
+        client: Client,
+        task_queue: String,
+        ui_url: String,
+    ) -> Self {
         Self {
             runtime,
             client,
+            task_queue: normalize_task_queue(&task_queue).to_string(),
             ui_url: ui_url.trim().trim_end_matches('/').to_string(),
         }
+    }
+
+    /// Returns the configured Temporal workflow task queue name.
+    pub fn task_queue(&self) -> &str {
+        &self.task_queue
     }
 
     /// Returns a reference to the underlying Temporal client.
@@ -181,14 +216,14 @@ impl TemporalHandle {
         }
     }
 
-    /// Hosts the `WORKFLOW_QUEUE` worker serving server activities and bounded review workflows.
+    /// Hosts the configured workflow task queue worker serving server activities and bounded review workflows.
     pub async fn run_workflow_worker(
         self,
         _store: Store,
         graph_service: Arc<ReviewGraphService>,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), WorkflowError> {
-        let worker_options = WorkerOptions::new(WORKFLOW_QUEUE)
+        let worker_options = WorkerOptions::new(&self.task_queue)
             .register_activities(ServerActivities::new(graph_service))
             .register_workflow::<ReviewAuditWorkflow>()
             .map_err(|err| WorkflowError::Other(format!("register ReviewAuditWorkflow: {err}")))?
@@ -246,7 +281,7 @@ impl WorkflowLauncher for TemporalHandle {
         input: ReviewAuditWorkflowInput,
     ) -> BoxFuture<'a, Result<StartedWorkflow, WorkflowError>> {
         Box::pin(async move {
-            let opts = build_review_audit_start_options(&input.audit_id);
+            let opts = build_review_audit_start_options(&input.audit_id, &self.task_queue);
             let workflow_id = opts.workflow_id.clone();
             let handle = self
                 .client
@@ -265,7 +300,7 @@ impl WorkflowLauncher for TemporalHandle {
         input: RetryAuditNodeWorkflowInput,
     ) -> BoxFuture<'a, Result<StartedWorkflow, WorkflowError>> {
         Box::pin(async move {
-            let opts = build_retry_node_start_options(&input.audit_id);
+            let opts = build_retry_node_start_options(&input.audit_id, &self.task_queue);
             let workflow_id = opts.workflow_id.clone();
             let handle = self
                 .client

@@ -527,11 +527,11 @@ fn workflow_ids_and_retry_conflict_policy_match_contract() {
         "review-audit-aud_123-retry"
     );
 
-    let audit_opts = build_review_audit_start_options("aud_123");
+    let audit_opts = build_review_audit_start_options("aud_123", "");
     assert_eq!(audit_opts.workflow_id, "review-audit-aud_123");
     assert_eq!(audit_opts.task_queue, WORKFLOW_QUEUE);
 
-    let retry_opts = build_retry_node_start_options("aud_123");
+    let retry_opts = build_retry_node_start_options("aud_123", "");
     assert_eq!(retry_opts.workflow_id, "review-audit-aud_123-retry");
     assert_eq!(retry_opts.task_queue, WORKFLOW_QUEUE);
     assert_eq!(
@@ -542,6 +542,16 @@ fn workflow_ids_and_retry_conflict_policy_match_contract() {
         retry_opts.id_reuse_policy,
         WorkflowIdReusePolicy::AllowDuplicate
     );
+}
+
+#[test]
+fn start_options_use_configured_custom_task_queue() {
+    let custom_queue = "krakozhia-custom-workflow";
+    let audit_opts = build_review_audit_start_options("aud_custom", custom_queue);
+    assert_eq!(audit_opts.task_queue, custom_queue);
+
+    let retry_opts = build_retry_node_start_options("aud_custom", custom_queue);
+    assert_eq!(retry_opts.task_queue, custom_queue);
 }
 
 struct TestDb {

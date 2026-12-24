@@ -44,16 +44,10 @@ async fn main() -> Result<()> {
         tracing::info!("Temporal is not configured; audit workflows are disabled");
         None
     } else {
-        if temporal_task_queue != WORKFLOW_QUEUE {
-            tracing::warn!(
-                configured = %temporal_task_queue,
-                expected = WORKFLOW_QUEUE,
-                "KRAKOZHIA_TEMPORAL_TASK_QUEUE differs from built-in workflow queue; using built-in queue"
-            );
-        }
         let handle = TemporalHandle::connect(TemporalConfig {
             address: temporal_address,
             namespace: temporal_namespace.clone(),
+            task_queue: temporal_task_queue,
             ui_url: temporal_ui_url.clone(),
         })
         .await
@@ -65,12 +59,15 @@ async fn main() -> Result<()> {
         .map(|handle| Arc::new(handle.clone()) as Arc<dyn WorkflowLauncher>);
 
     let version = env!("CARGO_PKG_VERSION").to_string();
-    let hub = Arc::new(EventHub::new(WorkspaceHealthMeta {
-        version: version.clone(),
-        public_url: public_url.clone(),
-        temporal_ui_url: temporal_ui_url.clone(),
-        temporal_enabled: launcher.is_some(),
-    }));
+    let hub = Arc::new(EventHub::with_shutdown(
+        WorkspaceHealthMeta {
+            version: version.clone(),
+            public_url: public_url.clone(),
+            temporal_ui_url: temporal_ui_url.clone(),
+            temporal_enabled: launcher.is_some(),
+        },
+        shutdown.child_token(),
+    ));
     let metrics = Arc::new(MetricsRegistry::new());
     let state = AppState {
         store: store.clone(),
