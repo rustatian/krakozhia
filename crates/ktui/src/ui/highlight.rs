@@ -11,6 +11,7 @@ use two_face::theme::EmbeddedThemeName;
 
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_BORDER, FG_MUTED, FG_TEXT, border_style, sanitize_terminal_text,
+    truncate_display_width,
 };
 
 /// Input parameters for rendering a syntax-highlighted framed code card.
@@ -198,35 +199,6 @@ fn char_display_width(ch: char) -> usize {
     Span::raw(text).width()
 }
 
-fn prefix_within_display_width(text: &str, max_width: usize) -> String {
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let cw = char_display_width(ch);
-        if used + cw > max_width {
-            break;
-        }
-        out.push(ch);
-        used += cw;
-    }
-    out
-}
-
-fn truncate_to_display_width(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    if Span::raw(text).width() <= max_width {
-        return text.to_string();
-    }
-    if max_width <= 3 {
-        return prefix_within_display_width(text, max_width);
-    }
-    let mut out = prefix_within_display_width(text, max_width - 3);
-    out.push_str("...");
-    out
-}
-
 fn highlight_code_lines(
     code: &str,
     lang_hint: Option<&str>,
@@ -341,7 +313,7 @@ fn build_top_border(header: &str, card_w: usize) -> Line<'static> {
             card_border,
         ));
     }
-    let label = truncate_to_display_width(trimmed, card_w - 6);
+    let label = truncate_display_width(trimmed, card_w - 6);
     let label_w = Span::raw(label.as_str()).width();
     let fill_w = card_w.saturating_sub(5 + label_w);
     Line::from(vec![

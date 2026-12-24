@@ -102,7 +102,6 @@ pub(super) struct OverviewRenderKeyRef<'a> {
     pub(super) review_id: &'a str,
     pub(super) revision: i32,
     pub(super) width: u16,
-    pub(super) compact: bool,
     pub(super) content_hash: u64,
 }
 
@@ -111,7 +110,6 @@ struct OverviewRenderKey {
     review_id: String,
     revision: i32,
     width: u16,
-    compact: bool,
     content_hash: u64,
 }
 
@@ -120,7 +118,6 @@ impl OverviewRenderKey {
         self.review_id == key.review_id
             && self.revision == key.revision
             && self.width == key.width
-            && self.compact == key.compact
             && self.content_hash == key.content_hash
     }
 
@@ -129,7 +126,6 @@ impl OverviewRenderKey {
             review_id: key.review_id.to_string(),
             revision: key.revision,
             width: key.width,
-            compact: key.compact,
             content_hash: key.content_hash,
         }
     }
@@ -445,7 +441,6 @@ mod tests {
             review_id: "rev_1",
             revision: 1,
             width: 80,
-            compact: false,
             content_hash: 1,
         };
         let _ = cache.get_or_build_overview(ov, build);

@@ -479,7 +479,7 @@ fn detail_header_renders_only_three_tabs_without_action_hints() {
 }
 
 #[test]
-fn graph_renders_static_directed_edges_without_pulse_arrows_and_keeps_spinners() {
+fn graph_renders_cards_without_edges_or_arrows_and_keeps_spinners() {
     let narrow_state = sample_detail_with_graph(true);
     let narrow_buf = render_to_buffer(&narrow_state, 80, 24);
     let narrow_text = buffer_text(&narrow_buf);
@@ -542,12 +542,20 @@ fn graph_renders_static_directed_edges_without_pulse_arrows_and_keeps_spinners()
         "tick 0 must not render pulse arrow glyphs on running edges:\n{text_t0}"
     );
     assert!(
-        !arrows_t0.is_empty(),
-        "tick 0 missing static directed edge arrow '→':\n{text_t0}"
+        find_char_positions(&buf_t0, '→').is_empty(),
+        "tick 0 must not render arrow '→':\n{text_t0}"
     );
     assert!(
-        !self_loops_t0.is_empty(),
-        "tick 0 missing static self-loop glyph '↻':\n{text_t0}"
+        find_char_positions(&buf_t0, '↻').is_empty(),
+        "tick 0 must not render self-loop glyph '↻':\n{text_t0}"
+    );
+    assert!(
+        find_char_positions(&buf_t0, '↩').is_empty(),
+        "tick 0 must not render back-edge glyph '↩':\n{text_t0}"
+    );
+    assert!(
+        find_char_positions(&buf_t0, '╌').is_empty(),
+        "tick 0 must not render dashed connector '╌':\n{text_t0}"
     );
     assert!(
         !checks_t0.is_empty(),
@@ -579,10 +587,13 @@ fn graph_renders_static_directed_edges_without_pulse_arrows_and_keeps_spinners()
             && find_char_positions(&buf_t1, '▶').is_empty(),
         "tick 1 must not render pulse arrow glyphs on running edges:\n{text_t1}"
     );
-    assert_eq!(arrows_t0, arrows_t1, "static directed edges must not move");
-    assert_eq!(
-        self_loops_t0, self_loops_t1,
-        "self-loop glyph must stay static"
+    assert!(
+        arrows_t0.is_empty() && arrows_t1.is_empty(),
+        "graph must not render arrows"
+    );
+    assert!(
+        self_loops_t0.is_empty() && self_loops_t1.is_empty(),
+        "graph must not render self-loop glyphs"
     );
     assert!(
         running_border_t0.is_some(),
@@ -825,7 +836,7 @@ fn findings_clear_on_send_and_reveal_with_matching_pills_on_hidden_toggle() {
 }
 
 #[test]
-fn overview_view_renders_full_width_summary_tests_and_design_doc_hint() {
+fn overview_view_renders_full_width_summary_and_design_doc_hint() {
     let mut state = sample_detail_with_graph(false);
     if let Some(detail) = state.detail.as_mut() {
         detail.select_tab(DetailTab::Overview);
@@ -843,8 +854,12 @@ fn overview_view_renders_full_width_summary_tests_and_design_doc_hint() {
             "missing step summary at {w}x{h}:\n{text}"
         );
         assert!(
-            text.contains("cargo test"),
-            "missing tests table entry at {w}x{h}:\n{text}"
+            !text.contains("Tests"),
+            "Tests pane should be removed at {w}x{h}:\n{text}"
+        );
+        assert!(
+            !text.contains("cargo test"),
+            "test entries should not appear in overview at {w}x{h}:\n{text}"
         );
         assert!(
             text.contains("d:Design Doc"),
@@ -994,7 +1009,6 @@ fn untrusted_terminal_escape_sequences_are_stripped_before_rendering() {
             detail.review.title = "Title\x1b]7501;state=error\x1b\\Safe\x07".to_string();
             detail.revision.summary_md =
                 "Body\x1b]7501;state=error\x1b\\\u{9b}31mClean\x07".to_string();
-            detail.revision.tests[0].scope = "ktui\x1b]7501;state=error\x1b\\unit\x07".to_string();
         }
     }
 
@@ -1017,10 +1031,6 @@ fn untrusted_terminal_escape_sequences_are_stripped_before_rendering() {
         assert!(
             text.contains("BodyClean"),
             "clean summary missing at {w}x{h}:\n{text}"
-        );
-        assert!(
-            text.contains("ktuiunit"),
-            "sanitized test scope missing at {w}x{h}:\n{text}"
         );
     }
 }
@@ -1465,5 +1475,30 @@ fn finding_detail_renders_markdown_and_structured_sections() {
     assert!(
         has_thumb,
         "missing scrollbar glyph on Finding Detail border"
+    );
+}
+
+#[test]
+fn findings_list_truncates_long_title_to_exact_row_width() {
+    let mut state = sample_detail_with_graph(false);
+    if let Some(detail) = state.detail.as_mut() {
+        detail.select_tab(DetailTab::Findings);
+        detail.show_hidden_findings = false;
+        detail.findings_node_filter = None;
+        if let Some(audit) = detail.detail.as_mut().and_then(|d| d.latest_audit.as_mut()) {
+            audit.audit.status = ReviewAuditStatus::AwaitingHuman;
+            audit.findings[0].title = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string();
+        }
+    }
+    let (buf, layout) = render_to_buffer_and_layout(&state, 120, 30);
+    let list_region = layout.findings.list.expect("list region");
+    let rows = list_region.rows_area;
+    let first_row: String = (rows.x..rows.x + rows.width)
+        .map(|x| buf.cell((x, rows.y)).expect("cell").symbol())
+        .collect();
+    assert!(
+        first_row.ends_with("..."),
+        "expected truncated row to fill up to right edge (rows_w={}): '{first_row}'",
+        rows.width
     );
 }

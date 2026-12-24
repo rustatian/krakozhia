@@ -121,6 +121,38 @@ pub fn truncate_chars(input: &str, max_chars: usize) -> String {
     out
 }
 
+/// Sanitizes and truncates `input` to fit within `max_width` terminal display columns.
+pub fn truncate_display_width(input: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let clean = sanitize_terminal_text(input);
+    if Span::raw(clean.as_str()).width() <= max_width {
+        return clean;
+    }
+    let limit = if max_width <= 3 {
+        max_width
+    } else {
+        max_width - 3
+    };
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut buf = [0u8; 4];
+    for ch in clean.chars() {
+        let text: &str = ch.encode_utf8(&mut buf);
+        let cw = Span::raw(text).width();
+        if used + cw > limit {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    if max_width > 3 {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Sanitizes, flattens whitespace to spaces, and truncates `input` for single-line labels.
 pub fn single_line_excerpt(input: &str, max_chars: usize) -> String {
     let flat: String = input

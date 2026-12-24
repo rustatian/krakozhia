@@ -23,7 +23,8 @@ use super::markdown::{markdown_plain_excerpt, render_markdown_with_lang};
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, badge_span, border_style,
     focused_border_style, muted_style, render_vertical_scrollbar, sanitize_terminal_text,
-    scroll_title_suffix, selected_style, severity_badge, truncate_chars, wrapped_line_count,
+    scroll_title_suffix, selected_style, severity_badge, truncate_chars, truncate_display_width,
+    wrapped_line_count,
 };
 use super::{CachedLines, ContentHash, FindingRenderKeyRef, RenderCache, borrow_cached_lines};
 
@@ -376,8 +377,6 @@ fn render_findings_list(
         scroll_offset: scroll,
         total_items: findings.len(),
     });
-    let title_w = area.width.saturating_sub(24) as usize;
-
     let items: Vec<ListItem<'_>> = findings
         .iter()
         .enumerate()
@@ -391,15 +390,6 @@ fn render_findings_list(
             } else {
                 Style::default()
             };
-            let dup_tag = if finding.duplicate_of_id.is_some() {
-                " [DUP]"
-            } else {
-                ""
-            };
-            let title = format!(
-                "{}{dup_tag}",
-                truncate_chars(&finding.title, title_w.max(8))
-            );
             let mut spans = vec![
                 badge_span(sev_label, sev_color),
                 Span::raw(" "),
@@ -413,7 +403,21 @@ fn render_findings_list(
                     Style::new().fg(dec_color),
                 ));
             }
+            let prefix_w: usize = spans.iter().map(Span::width).sum();
+            let dup_tag = if finding.duplicate_of_id.is_some() {
+                " [DUP]"
+            } else {
+                ""
+            };
+            let dup_w = Span::raw(dup_tag).width();
+            let inner_w = usize::from(inner.width);
+            let append_dup = !dup_tag.is_empty() && prefix_w + dup_w <= inner_w;
+            let title_max = inner_w.saturating_sub(prefix_w + if append_dup { dup_w } else { 0 });
+            let title = truncate_display_width(&finding.title, title_max);
             spans.push(Span::raw(title));
+            if append_dup {
+                spans.push(Span::raw(dup_tag));
+            }
             ListItem::new(Line::from(spans)).style(style)
         })
         .collect();
