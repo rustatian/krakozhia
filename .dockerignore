@@ -1,4 +1,10 @@
 .git
-/krakozhia
+.github
+target
+docs
+kb
 .env
-tui/
+.env.*
+.claude
+.superpowers
+.DS_Store

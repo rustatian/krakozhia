@@ -85,14 +85,15 @@ class RequireLanguageSkillsHookTest(unittest.TestCase):
         return data
 
     def test_cases(self) -> None:
-        rust_rules = "/Users/valery/.agents/skills/rust-c-rules/SKILL.md"
-        rust_bp = "/Users/valery/.agents/skills/rust-best-practices/SKILL.md"
-        go_rules = "/Users/valery/.agents/skills/go-rules/SKILL.md"
-        modern_go = "/Users/valery/.agents/skills/use-modern-go/SKILL.md"
-        swift_rules = "/Users/valery/.agents/skills/swift-rules/SKILL.md"
-        swiftui_pro = "/Users/valery/.agents/skills/swiftui-pro/SKILL.md"
-        swiftui_spec = "/Users/valery/.agents/skills/xcode-skills/swiftui-specialist/SKILL.md"
-        modern_go_cmd = "sh /Users/valery/.agents/skills/use-modern-go/scripts/run-tool.sh list --file-path foo.go"
+        home = Path.home()
+        rust_rules = str(home / ".agents/skills/rust-c-rules/SKILL.md")
+        rust_bp = str(home / ".agents/skills/rust-best-practices/SKILL.md")
+        go_rules = str(home / ".agents/skills/go-rules/SKILL.md")
+        modern_go = str(home / ".agents/skills/use-modern-go/SKILL.md")
+        swift_rules = str(home / ".agents/skills/swift-rules/SKILL.md")
+        swiftui_pro = str(home / ".agents/skills/swiftui-pro/SKILL.md")
+        swiftui_spec = str(home / ".agents/skills/xcode-skills/swiftui-specialist/SKILL.md")
+        modern_go_cmd = f"sh {home / '.agents/skills/use-modern-go/scripts/run-tool.sh'} list --file-path foo.go"
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
@@ -108,7 +109,7 @@ class RequireLanguageSkillsHookTest(unittest.TestCase):
                 ("tmp_rust_allows", "/tmp/foo.rs", [], "allow", []),
                 ("private_tmp_go_allows", "/private/tmp/foo.go", [], "allow", []),
                 ("artifact_go_allows", str(artifact_dir / "scratch" / "x.go"), [], "allow", []),
-                ("gemini_path_allows", "/Users/valery/.gemini/config/hooks/x.rs", [], "allow", []),
+                ("gemini_path_allows", str(home / ".gemini/config/hooks/x.rs"), [], "allow", []),
                 (
                     "rust_without_reads_denies",
                     "/repo/src/lib.rs",

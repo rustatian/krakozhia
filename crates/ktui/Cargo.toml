@@ -1,0 +1,40 @@
+[package]
+name = "ktui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ktui"
+path = "src/main.rs"
+
+[lib]
+name = "ktui"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossterm = "0.29.0"
+eventsource-stream = "0.2.3"
+futures-util.workspace = true
+krakozhia-api = { path = "../api" }
+pulldown-cmark = { version = "0.13.6", default-features = false }
+ratatui = "0.30.2"
+reqwest = { workspace = true, features = ["gzip", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["process"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+
+[lints]
+workspace = true

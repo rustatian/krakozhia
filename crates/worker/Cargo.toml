@@ -1,0 +1,38 @@
+[package]
+name = "krakozhia-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "krakozhia-worker"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+futures.workspace = true
+hex.workspace = true
+krakozhia-api = { path = "../api" }
+libc.workspace = true
+regex.workspace = true
+reqwest = { workspace = true, features = ["gzip", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+temporalio-client.workspace = true
+temporalio-common.workspace = true
+temporalio-macros.workspace = true
+temporalio-sdk.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
