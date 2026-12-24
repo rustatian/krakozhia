@@ -1,7 +1,12 @@
-//! Stateless `rmcp 3.17.0` Streamable HTTP MCP server exposing the 5 review tools.
+//! Stateless `rmcp 3.17.0` Streamable HTTP MCP server exposing 5 review and 8 knowledge base tools.
 
 use std::sync::Arc;
 
+use krakozhia_api::kb::{
+    GetKbDocRequest, KbListDocsResponse, KbListProjectsResponse, KbSearchRequest,
+    ListKbDocsRequest, ListKbProjectsRequest, QueryKbBenchmarksRequest, RecordKbBenchmarkRequest,
+    SaveKbDocRequest, UpsertKbProjectRequest,
+};
 use krakozhia_api::types::{
     FileChangeType, GetReviewFindingsRequest, GetReviewRequest, MAX_HTTP_BODY_BYTES,
     MarkFindingsFixedRequest, McpGetReviewResponse, McpReviewFileStats, ReviewAuditStatus,
@@ -15,13 +20,14 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::http::audits::audit_event;
 use crate::http::reviews::{parse_unified_diff_hunks, save_review_notes_and_notify};
 use crate::http::{AppState, audit_status_label};
 use crate::store::{StoreError, format_review_url};
 
-/// MCP server handler exposing the exact 5 Krakozhia code review tools.
+/// MCP server handler exposing 5 code review tools and 8 knowledge base tools.
 #[derive(Clone)]
 pub struct ReviewMcpServer {
     state: AppState,
@@ -228,6 +234,169 @@ impl ReviewMcpServer {
         }
         structured_ok(&detail)
     }
+
+    #[tool(
+        name = "kb_list_projects",
+        description = "List knowledge base projects, optionally filtered by parent_slug."
+    )]
+    async fn kb_list_projects(
+        &self,
+        Parameters(req): Parameters<ListKbProjectsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let projects = match self
+            .state
+            .store
+            .list_kb_projects(req.parent_slug.as_deref())
+            .await
+        {
+            Ok(projects) => projects,
+            Err(err) => return Ok(store_tool_error(err)),
+        };
+        structured_ok(&KbListProjectsResponse { projects })
+    }
+
+    #[tool(
+        name = "kb_upsert_project",
+        description = "Create or update a knowledge base project with optional parent_slug hierarchy."
+    )]
+    async fn kb_upsert_project(
+        &self,
+        Parameters(req): Parameters<UpsertKbProjectRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let project = match self.state.store.upsert_kb_project(&req).await {
+            Ok(project) => project,
+            Err(err) => return Ok(store_tool_error(err)),
+        };
+        structured_ok(&project)
+    }
+
+    #[tool(
+        name = "kb_save_doc",
+        description = "Save a knowledge base Markdown document or note. Reuses existing embeddings when content is unchanged, or falls back to lexical indexing when embeddings are unavailable."
+    )]
+    async fn kb_save_doc(
+        &self,
+        Parameters(req): Parameters<SaveKbDocRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let saved =
+            match crate::kb::save_document(&self.state.store, &self.state.embedder, &req).await {
+                Ok(saved) => saved,
+                Err(err) => return Ok(store_tool_error(err)),
+            };
+        structured_ok(&saved)
+    }
+
+    #[tool(
+        name = "kb_get_doc",
+        description = "Fetch one knowledge base document by id, or by project_slug and source_ref."
+    )]
+    async fn kb_get_doc(
+        &self,
+        Parameters(req): Parameters<GetKbDocRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let id = non_empty_opt(req.id.as_deref());
+        let project_slug = non_empty_opt(req.project_slug.as_deref());
+        let source_ref = non_empty_opt(req.source_ref.as_deref());
+
+        let doc = if let Some(raw_id) = id {
+            if source_ref.is_some() {
+                return Ok(tool_error(
+                    "specify either id or project_slug with source_ref, not both",
+                ));
+            }
+            let Ok(doc_id) = Uuid::parse_str(raw_id) else {
+                return Ok(tool_error("invalid document id"));
+            };
+            match self.state.store.get_kb_document_by_id(doc_id).await {
+                Ok(doc) => doc,
+                Err(err) => return Ok(store_tool_error(err)),
+            }
+        } else if let Some(source_ref) = source_ref {
+            let Some(project_slug) = project_slug else {
+                return Ok(tool_error(
+                    "project_slug is required when fetching by source_ref",
+                ));
+            };
+            match self
+                .state
+                .store
+                .get_kb_document_by_source_ref(project_slug, source_ref)
+                .await
+            {
+                Ok(doc) => doc,
+                Err(err) => return Ok(store_tool_error(err)),
+            }
+        } else {
+            return Ok(tool_error("provide id or project_slug with source_ref"));
+        };
+        structured_ok(&doc)
+    }
+
+    #[tool(
+        name = "kb_list_docs",
+        description = "List knowledge base document summaries with optional project hierarchy, source_ref, kind, and tag filters."
+    )]
+    async fn kb_list_docs(
+        &self,
+        Parameters(req): Parameters<ListKbDocsRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let documents = match self.state.store.list_kb_documents(&req).await {
+            Ok(documents) => documents,
+            Err(err) => return Ok(store_tool_error(err)),
+        };
+        structured_ok(&KbListDocsResponse { documents })
+    }
+
+    #[tool(
+        name = "kb_search",
+        description = "Search knowledge base chunks using hybrid vector and lexical ranking, with automatic lexical fallback when embeddings are unavailable."
+    )]
+    async fn kb_search(
+        &self,
+        Parameters(req): Parameters<KbSearchRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let response = match crate::kb::search_documents(
+            &self.state.store,
+            &self.state.embedder,
+            &req,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(err) => return Ok(store_tool_error(err)),
+        };
+        structured_ok(&response)
+    }
+
+    #[tool(
+        name = "kb_record_benchmark",
+        description = "Record a benchmark run with structured metrics_json, optional params_json, commit metadata, and notes."
+    )]
+    async fn kb_record_benchmark(
+        &self,
+        Parameters(req): Parameters<RecordKbBenchmarkRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let saved = match self.state.store.record_kb_benchmark(&req).await {
+            Ok(saved) => saved,
+            Err(err) => return Ok(store_tool_error(err)),
+        };
+        structured_ok(&saved)
+    }
+
+    #[tool(
+        name = "kb_query_benchmarks",
+        description = "Query benchmark runs for a project and optionally compute metric deltas against a baseline_id or baseline_commit_sha."
+    )]
+    async fn kb_query_benchmarks(
+        &self,
+        Parameters(req): Parameters<QueryKbBenchmarksRequest>,
+    ) -> Result<CallToolResult, McpError> {
+        let response = match self.state.store.query_kb_benchmarks(&req).await {
+            Ok(response) => response,
+            Err(err) => return Ok(store_tool_error(err)),
+        };
+        structured_ok(&response)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -251,4 +420,8 @@ fn tool_error(message: impl Into<String>) -> CallToolResult {
 
 fn store_tool_error(err: StoreError) -> CallToolResult {
     tool_error(err.to_api_error().message)
+}
+
+fn non_empty_opt(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|val| !val.is_empty())
 }

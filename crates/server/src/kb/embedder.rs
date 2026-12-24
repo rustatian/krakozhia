@@ -94,6 +94,11 @@ struct ApiErrorDetail {
     message: String,
 }
 
+struct ChunkPrompt {
+    idx: usize,
+    text: String,
+}
+
 struct IndexedEmbedResult {
     idx: usize,
     outcome: Result<Vec<f32>, String>,
@@ -190,11 +195,21 @@ impl GeminiEmbedder {
             };
         };
 
-        let results: Vec<IndexedEmbedResult> = stream::iter(chunks.iter().enumerate())
-            .map(|(idx, chunk)| async move {
-                let prompt = format_document_prompt(doc_title, &chunk.heading, &chunk.content);
-                let outcome = self.embed_text(api_key, &prompt).await;
-                IndexedEmbedResult { idx, outcome }
+        let prompts: Vec<ChunkPrompt> = chunks
+            .iter()
+            .enumerate()
+            .map(|(idx, chunk)| ChunkPrompt {
+                idx,
+                text: format_document_prompt(doc_title, &chunk.heading, &chunk.content),
+            })
+            .collect();
+        let results: Vec<IndexedEmbedResult> = stream::iter(prompts)
+            .map(|prompt| async move {
+                let outcome = self.embed_text(api_key, &prompt.text).await;
+                IndexedEmbedResult {
+                    idx: prompt.idx,
+                    outcome,
+                }
             })
             .buffer_unordered(EMBED_MAX_CONCURRENCY)
             .collect()
