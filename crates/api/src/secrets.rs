@@ -12,19 +12,23 @@ struct SecretRule {
 }
 
 static SECRET_RULES: LazyLock<Vec<SecretRule>> = LazyLock::new(|| {
+    // Use (?-u) and [ \t\n\f\r] to match Go RE2 ASCII \b and \s semantics on UTF-8 text.
     let defs: &[(&'static str, &str)] = &[
         ("private-key", r"-{5}BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-{5}"),
-        ("aws-access-key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        ("aws-access-key", r"(?-u)\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
         (
             "github-token",
-            r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+            r"(?-u)\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
         ),
         (
             "api-key",
-            r"\b(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,})\b",
+            r"(?-u)\b(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,})\b",
         ),
-        ("slack-token", r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-        ("bearer-token", r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]{24,}=*"),
+        ("slack-token", r"(?-u)\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+        (
+            "bearer-token",
+            r"(?i-u)\bBearer[ \t\n\f\r]+[A-Za-z0-9._~+/-]{24,}=*",
+        ),
     ];
     defs.iter()
         .map(|(name, expr)| SecretRule {
@@ -149,6 +153,77 @@ mod tests {
                     rule: "bearer-token",
                     line: 1,
                 }),
+            ),
+        ];
+
+        for (name, input, expected) in cases {
+            assert_eq!(scan_secrets(input), expected, "case {name}");
+        }
+    }
+
+    #[test]
+    fn scan_secrets_uses_ascii_boundaries_and_whitespace() {
+        let cases = [
+            (
+                "cyrillic_adjacent_aws_key",
+                "токенAKIAIOSFODNN7EXAMPLE",
+                Some(SecretMatch {
+                    rule: "aws-access-key",
+                    line: 1,
+                }),
+            ),
+            (
+                "cyrillic_adjacent_github_token",
+                "ключghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+                Some(SecretMatch {
+                    rule: "github-token",
+                    line: 1,
+                }),
+            ),
+            (
+                "cyrillic_adjacent_api_key",
+                "ключsk-live_1234567890-abcdefghij",
+                Some(SecretMatch {
+                    rule: "api-key",
+                    line: 1,
+                }),
+            ),
+            (
+                "cyrillic_adjacent_slack_token",
+                concat!(
+                    "токенxox",
+                    "b-123456789012-123456789012-abcdefghijklmnopqrstuvwx"
+                ),
+                Some(SecretMatch {
+                    rule: "slack-token",
+                    line: 1,
+                }),
+            ),
+            (
+                "cyrillic_adjacent_bearer_token",
+                "заголовокBearer abcdefghijklmnopqrstuvwxyz0123==",
+                Some(SecretMatch {
+                    rule: "bearer-token",
+                    line: 1,
+                }),
+            ),
+            (
+                "bearer_with_ascii_tab",
+                "Authorization: Bearer\tabcdefghijklmnopqrstuvwxyz0123==",
+                Some(SecretMatch {
+                    rule: "bearer-token",
+                    line: 1,
+                }),
+            ),
+            (
+                "bearer_with_nbsp_ignored",
+                "Authorization: Bearer\u{00A0}abcdefghijklmnopqrstuvwxyz0123==",
+                None,
+            ),
+            (
+                "bearer_with_vertical_tab_ignored",
+                "Authorization: Bearer\u{000B}abcdefghijklmnopqrstuvwxyz0123==",
+                None,
             ),
         ];
 
