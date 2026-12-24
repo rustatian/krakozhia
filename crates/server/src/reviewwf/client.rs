@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use krakozhia_api::types::WORKFLOW_QUEUE;
-use krakozhia_api::url::encode_path_segment;
 use temporalio_client::errors::{WorkflowInteractionError, WorkflowStartError};
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, UntypedWorkflow, Url,
@@ -22,7 +21,6 @@ use super::workflows::{
     RetryAuditNodeWorkflow, RetryAuditNodeWorkflowInput, ReviewAuditWorkflow,
     ReviewAuditWorkflowInput,
 };
-use crate::store::Store;
 
 /// Error returned when launching, cancelling, or hosting Temporal audit workflows.
 #[derive(Debug, Error)]
@@ -194,32 +192,17 @@ impl TemporalHandle {
 
     /// Builds a Temporal Web UI URL for one workflow execution when `ui_url` is configured.
     pub fn workflow_url(&self, workflow_id: &str, run_id: &str) -> String {
-        let wf = workflow_id.trim();
-        if self.ui_url.is_empty() || wf.is_empty() {
-            return String::new();
-        }
-        let ns = self.client.options().namespace.as_str();
-        let ns_encoded = encode_path_segment(if ns.is_empty() { "default" } else { ns });
-        let wf_encoded = encode_path_segment(wf);
-        let rid = run_id.trim();
-        if !rid.is_empty() {
-            format!(
-                "{}/namespaces/{ns_encoded}/workflows/{wf_encoded}/{}/history",
-                self.ui_url,
-                encode_path_segment(rid)
-            )
-        } else {
-            format!(
-                "{}/namespaces/{ns_encoded}/workflows/{wf_encoded}",
-                self.ui_url
-            )
-        }
+        crate::events::format_workflow_url(
+            &self.ui_url,
+            self.client.options().namespace.as_str(),
+            workflow_id,
+            run_id,
+        )
     }
 
     /// Hosts the configured workflow task queue worker serving server activities and bounded review workflows.
     pub async fn run_workflow_worker(
         self,
-        _store: Store,
         graph_service: Arc<ReviewGraphService>,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), WorkflowError> {

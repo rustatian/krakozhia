@@ -59,6 +59,15 @@ pub struct AuditRunSeed {
     pub skip_reason: String,
 }
 
+/// Result returned by audit transition queries that may be idempotent retries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditTransitionResult {
+    /// Loaded audit detail snapshot after the query.
+    pub detail: ReviewAuditDetailResponse,
+    /// True when the query changed audit or run state.
+    pub changed: bool,
+}
+
 /// Result returned when creating a new review audit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateAuditResult {
@@ -921,12 +930,13 @@ impl Store {
     }
 
     /// Persists deterministic anchor verification verdicts for existing findings in one audit.
+    /// Returns the locked audit status when updates are applied, or `None` when skipped or cancelled.
     pub async fn set_finding_anchor_verifications(
         &self,
         review_id: &str,
         audit_id: &str,
         verdicts: &[(i64, bool)],
-    ) -> Result<(), StoreError> {
+    ) -> Result<Option<ReviewAuditStatus>, StoreError> {
         let clean_review = review_id.trim();
         let clean_audit = audit_id.trim();
         if clean_review.is_empty() || clean_audit.is_empty() {
@@ -935,16 +945,22 @@ impl Store {
             ));
         }
         if verdicts.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         let mut tx = self.pool.begin().await?;
-        let _ = lock_audit_status(&mut tx, clean_review, clean_audit).await?;
+        let status = lock_audit_status(&mut tx, clean_review, clean_audit).await?;
+        if status == ReviewAuditStatus::Cancelled {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let mut changed = false;
         for &(finding_id, verified) in verdicts {
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE review_findings
                  SET anchor_verified = $4, updated_at = NOW()
-                 WHERE id = $1 AND audit_id = $2 AND review_id = $3",
+                 WHERE id = $1 AND audit_id = $2 AND review_id = $3
+                   AND anchor_verified IS DISTINCT FROM $4",
             )
             .bind(finding_id)
             .bind(clean_audit)
@@ -952,9 +968,10 @@ impl Store {
             .bind(verified)
             .execute(&mut *tx)
             .await?;
+            changed |= res.rows_affected() > 0;
         }
         tx.commit().await?;
-        Ok(())
+        Ok(changed.then_some(status))
     }
 
     /// Re-queues one failed node run for retry.
@@ -1059,7 +1076,7 @@ impl Store {
         audit_id: &str,
         node_key: &str,
         output: &SynthesizerOutput,
-    ) -> Result<ReviewAuditDetailResponse, StoreError> {
+    ) -> Result<AuditTransitionResult, StoreError> {
         let clean_review = review_id.trim();
         let clean_audit = audit_id.trim();
         if clean_review.is_empty() || clean_audit.is_empty() {
@@ -1079,11 +1096,14 @@ impl Store {
         if audit_status == ReviewAuditStatus::Cancelled {
             let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
             tx.commit().await?;
-            return Ok(detail);
+            return Ok(AuditTransitionResult {
+                detail,
+                changed: false,
+            });
         }
 
         if !output.failed_message.trim().is_empty() {
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE review_audit_runs
                  SET status = $3,
                      stage_message = 'Failed',
@@ -1093,7 +1113,8 @@ impl Store {
                      started_at = COALESCE(started_at, NOW()),
                      finished_at = NOW(),
                      updated_at = NOW()
-                 WHERE audit_id = $1 AND node_key = $2",
+                 WHERE audit_id = $1 AND node_key = $2
+                   AND (status <> $3 OR error_message <> $6)",
             )
             .bind(clean_audit)
             .bind(&clean_node)
@@ -1105,7 +1126,10 @@ impl Store {
             .await?;
             let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
             tx.commit().await?;
-            return Ok(detail);
+            return Ok(AuditTransitionResult {
+                detail,
+                changed: res.rows_affected() > 0,
+            });
         }
 
         let findings = list_findings_tx(&mut tx, clean_audit).await?;
@@ -1158,18 +1182,6 @@ impl Store {
             }
         }
 
-        sqlx::query(
-            "UPDATE review_findings
-             SET duplicate_of_id = NULL, updated_at = NOW()
-             WHERE audit_id = $1
-               AND duplicate_of_id IS NOT NULL
-               AND human_decision = 'pending'
-               AND triage_status IN ('pending', 'dismissed')",
-        )
-        .bind(clean_audit)
-        .execute(&mut *tx)
-        .await?;
-
         let mut raw_dup_of: HashMap<i64, i64> = HashMap::new();
         let mut cluster_canonicals = HashSet::new();
         for cluster in &output.clusters {
@@ -1212,33 +1224,40 @@ impl Store {
             }
         }
 
+        let mut changed = false;
         for &id in &sorted_ids {
             let nodes: Vec<String> = found_by
                 .get(&id)
                 .map(|s| s.iter().cloned().collect())
                 .unwrap_or_default();
-            sqlx::query(
-                "UPDATE review_findings SET found_by_nodes = $3, updated_at = NOW()
-                 WHERE id = $1 AND audit_id = $2",
-            )
-            .bind(id)
-            .bind(clean_audit)
-            .bind(nodes)
-            .execute(&mut *tx)
-            .await?;
-        }
-        for &dup_id in &sorted_ids {
-            if let Some(&canon_id) = dup_of.get(&dup_id) {
+            let res = if finding_protected.contains(&id) {
                 sqlx::query(
-                    "UPDATE review_findings SET duplicate_of_id = $3, updated_at = NOW()
-                     WHERE id = $1 AND audit_id = $2 AND human_decision = 'pending'",
+                    "UPDATE review_findings
+                     SET found_by_nodes = $3, updated_at = NOW()
+                     WHERE id = $1 AND audit_id = $2
+                       AND found_by_nodes IS DISTINCT FROM $3",
                 )
-                .bind(dup_id)
+                .bind(id)
                 .bind(clean_audit)
-                .bind(canon_id)
+                .bind(nodes)
                 .execute(&mut *tx)
-                .await?;
-            }
+                .await?
+            } else {
+                let target_dup = dup_of.get(&id).copied();
+                sqlx::query(
+                    "UPDATE review_findings
+                     SET found_by_nodes = $3, duplicate_of_id = $4, updated_at = NOW()
+                     WHERE id = $1 AND audit_id = $2
+                       AND (found_by_nodes IS DISTINCT FROM $3 OR duplicate_of_id IS DISTINCT FROM $4)",
+                )
+                .bind(id)
+                .bind(clean_audit)
+                .bind(nodes)
+                .bind(target_dup)
+                .execute(&mut *tx)
+                .await?
+            };
+            changed |= res.rows_affected() > 0;
         }
 
         for dismissal in &output.dismissals {
@@ -1256,21 +1275,23 @@ impl Store {
             } else {
                 sanitized
             };
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE review_findings
                  SET triage_status = CASE WHEN triage_status = 'pending' THEN 'dismissed' ELSE triage_status END,
                      main_agent_note = CASE WHEN main_agent_note = '' THEN $3 ELSE main_agent_note END,
                      updated_at = NOW()
-                 WHERE id = $1 AND audit_id = $2",
+                 WHERE id = $1 AND audit_id = $2
+                   AND (triage_status = 'pending' OR main_agent_note = '')",
             )
             .bind(dismissal.finding_id)
             .bind(clean_audit)
             .bind(reason)
             .execute(&mut *tx)
             .await?;
+            changed |= res.rows_affected() > 0;
         }
 
-        sqlx::query(
+        let run_res = sqlx::query(
             "UPDATE review_audit_runs
              SET status = $3,
                  stage_message = 'Completed',
@@ -1280,7 +1301,13 @@ impl Store {
                  started_at = COALESCE(started_at, NOW()),
                  finished_at = NOW(),
                  updated_at = NOW()
-             WHERE audit_id = $1 AND node_key = $2",
+             WHERE audit_id = $1 AND node_key = $2
+               AND (
+                   status <> $3
+                   OR ($4 <> '' AND session_id <> $4)
+                   OR ($5 <> '' AND summary_md <> $5)
+                   OR error_message <> ''
+               )",
         )
         .bind(clean_audit)
         .bind(&clean_node)
@@ -1289,10 +1316,11 @@ impl Store {
         .bind(output.summary_md.trim())
         .execute(&mut *tx)
         .await?;
+        changed |= run_res.rows_affected() > 0;
 
         let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
         tx.commit().await?;
-        Ok(detail)
+        Ok(AuditTransitionResult { detail, changed })
     }
 
     /// Marks the synthesizer node skipped with a reason.
@@ -1302,7 +1330,7 @@ impl Store {
         audit_id: &str,
         node_key: &str,
         skip_reason: &str,
-    ) -> Result<ReviewAuditDetailResponse, StoreError> {
+    ) -> Result<AuditTransitionResult, StoreError> {
         let clean_review = review_id.trim();
         let clean_audit = audit_id.trim();
         if clean_review.is_empty() || clean_audit.is_empty() {
@@ -1311,13 +1339,17 @@ impl Store {
             ));
         }
         let clean_node = normalize_node_key(node_key)?;
+        let clean_reason = sanitize_audit_error(skip_reason);
 
         let mut tx = self.pool.begin().await?;
         let audit_status = lock_audit_status(&mut tx, clean_review, clean_audit).await?;
         if audit_status == ReviewAuditStatus::Cancelled {
             let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
             tx.commit().await?;
-            return Ok(detail);
+            return Ok(AuditTransitionResult {
+                detail,
+                changed: false,
+            });
         }
         let res = sqlx::query(
             "UPDATE review_audit_runs
@@ -1327,23 +1359,32 @@ impl Store {
                  error_message = '',
                  finished_at = NOW(),
                  updated_at = NOW()
-             WHERE audit_id = $1 AND node_key = $2",
+             WHERE audit_id = $1 AND node_key = $2
+               AND (
+                   status <> $3
+                   OR skip_reason <> $4
+                   OR error_message <> ''
+               )",
         )
         .bind(clean_audit)
         .bind(&clean_node)
         .bind(audit_run_status_str(ReviewAuditRunStatus::Skipped))
-        .bind(sanitize_audit_error(skip_reason))
+        .bind(&clean_reason)
         .execute(&mut *tx)
         .await?;
-        if res.rows_affected() == 0 {
+
+        let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
+        if res.rows_affected() == 0 && !detail.runs.iter().any(|r| r.node_key == clean_node) {
             return Err(StoreError::NotFound(format!(
                 "run \"{clean_node}\" not found on audit \"{clean_audit}\""
             )));
         }
 
-        let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
         tx.commit().await?;
-        Ok(detail)
+        Ok(AuditTransitionResult {
+            detail,
+            changed: res.rows_affected() > 0,
+        })
     }
 
     /// Reconciles failed reviewers and transitions audit status after Pass 1 completes.
@@ -1352,7 +1393,7 @@ impl Store {
         review_id: &str,
         audit_id: &str,
         req: &FinalizeAuditRequest,
-    ) -> Result<ReviewAuditDetailResponse, StoreError> {
+    ) -> Result<AuditTransitionResult, StoreError> {
         let clean_review = review_id.trim();
         let clean_audit = audit_id.trim();
         if clean_review.is_empty() || clean_audit.is_empty() {
@@ -1369,9 +1410,13 @@ impl Store {
         ) {
             let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
             tx.commit().await?;
-            return Ok(detail);
+            return Ok(AuditTransitionResult {
+                detail,
+                changed: false,
+            });
         }
 
+        let mut failed_updated = false;
         for failed in &req.failed_reviewers {
             let Ok(resolved) = resolve_node_key_and_reviewer(&failed.node_key, &failed.reviewer)
             else {
@@ -1383,7 +1428,7 @@ impl Store {
             } else {
                 sanitized
             };
-            sqlx::query(
+            let res = sqlx::query(
                 "UPDATE review_audit_runs
                  SET status = $3,
                      stage_message = 'Failed',
@@ -1398,6 +1443,9 @@ impl Store {
             .bind(err_msg)
             .execute(&mut *tx)
             .await?;
+            if res.rows_affected() > 0 {
+                failed_updated = true;
+            }
         }
 
         let runs = list_audit_runs_tx(&mut tx, clean_audit).await?;
@@ -1445,13 +1493,18 @@ impl Store {
             (ReviewAuditStatus::AwaitingTriage, "", "")
         };
 
-        sqlx::query(
+        let audit_res = sqlx::query(
             "UPDATE review_audits
              SET status = $2,
                  error_message = CASE WHEN $3 <> '' THEN $3 ELSE error_message END,
                  triage_summary_md = CASE WHEN $4 <> '' AND triage_summary_md = '' THEN $4 ELSE triage_summary_md END,
                  updated_at = NOW()
-             WHERE id = $1",
+             WHERE id = $1
+               AND (
+                   status <> $2
+                   OR ($3 <> '' AND error_message <> $3)
+                   OR ($4 <> '' AND triage_summary_md = '')
+               )",
         )
         .bind(clean_audit)
         .bind(audit_status_str(next_status))
@@ -1462,7 +1515,10 @@ impl Store {
 
         let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
         tx.commit().await?;
-        Ok(detail)
+        Ok(AuditTransitionResult {
+            detail,
+            changed: failed_updated || audit_res.rows_affected() > 0,
+        })
     }
 
     /// Records one immutable prompt snapshot in `review_audit_prompt_history`.

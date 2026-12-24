@@ -350,6 +350,7 @@ pub async fn run(
                         }
                         StreamEvent::Reconnecting { error, .. } => {
                             state.last_error = Some(error);
+                            state.mark_review_stream_reconnecting(&stream_review_id);
                         }
                         StreamEvent::Failed(err) => {
                             state.last_error = Some(err.to_string());

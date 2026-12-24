@@ -89,6 +89,7 @@ async fn main() -> Result<()> {
         temporal_namespace,
     };
 
+    let audit_publisher = state.audit_publisher();
     let router = build_router_with_shutdown(state, shutdown.clone());
     let listener = TcpListener::bind(&listen)
         .await
@@ -107,9 +108,9 @@ async fn main() -> Result<()> {
 
     // Temporal SDK worker futures are !Send, so poll the worker directly on the main task.
     if let Some(handle) = temporal_handle {
-        let graph_service = Arc::new(ReviewGraphService::new(store.clone()));
+        let graph_service = Arc::new(ReviewGraphService::new(store, audit_publisher));
         if let Err(err) = handle
-            .run_workflow_worker(store, graph_service, shutdown.cancelled())
+            .run_workflow_worker(graph_service, shutdown.cancelled())
             .await
         {
             tracing::error!(error = %err, "Temporal workflow worker stopped with error");

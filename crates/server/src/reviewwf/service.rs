@@ -21,6 +21,7 @@ use super::graph::{
     classify_diff, is_doc_or_config_path, lookup_specialist_lens, myers_edit_distance_capped,
     specialist_node_spec,
 };
+use crate::events::{AuditEventPublisher, AuditPublisher as _, audit_event, audit_status_label};
 use crate::store::anchors::verify_finding_anchor;
 use crate::store::audits::AuditRunSeed;
 use crate::store::skills::SkillFilter;
@@ -30,12 +31,13 @@ use crate::store::{Store, StoreError, infer_review_language, normalize_language}
 #[derive(Clone)]
 pub struct ReviewGraphService {
     store: Store,
+    publisher: AuditEventPublisher,
 }
 
 impl ReviewGraphService {
-    /// Creates a new Review Graph service backed by `store`.
-    pub fn new(store: Store) -> Self {
-        Self { store }
+    /// Creates a new Review Graph service backed by `store` and `publisher`.
+    pub fn new(store: Store, publisher: AuditEventPublisher) -> Self {
+        Self { store, publisher }
     }
 
     /// Executes Stage 0 diff gating, records initial graph state, and returns bundles and skills.
@@ -236,10 +238,15 @@ impl ReviewGraphService {
         }
 
         let edges = build_graph_edges(class.tiny_diff, included.codex, included.agy, &[], &[]);
-        let _ = self
+        let detail = self
             .store
             .upsert_audit_gate(&input.review_id, &input.audit_id, &seeds, &edges)
             .await?;
+        if detail.audit.status != ReviewAuditStatus::Cancelled {
+            self.publisher
+                .publish_audit_detail_updated(detail, "")
+                .await;
+        }
 
         Ok(gate)
     }
@@ -328,7 +335,7 @@ impl ReviewGraphService {
             &input.plan.selected,
             &input.plan.skipped,
         );
-        let updated = self
+        let mut detail = self
             .store
             .apply_audit_plan(
                 &input.review_id,
@@ -339,7 +346,7 @@ impl ReviewGraphService {
             )
             .await?;
 
-        if updated.audit.status == ReviewAuditStatus::Cancelled {
+        if detail.audit.status == ReviewAuditStatus::Cancelled {
             return Ok(());
         }
         if !input.gate.tiny_diff && included.agy {
@@ -348,7 +355,7 @@ impl ReviewGraphService {
             } else {
                 "Fallback plan applied"
             };
-            let _ = self
+            let planner_run = self
                 .store
                 .update_audit_run_status(
                     &input.review_id,
@@ -363,7 +370,19 @@ impl ReviewGraphService {
                     },
                 )
                 .await?;
+            if let Some(existing) = detail
+                .runs
+                .iter_mut()
+                .find(|r| r.node_key == NODE_KEY_PLANNER)
+            {
+                *existing = planner_run;
+            } else {
+                detail.runs.push(planner_run);
+            }
         }
+        self.publisher
+            .publish_audit_detail_updated(detail, "")
+            .await;
 
         Ok(())
     }
@@ -417,10 +436,27 @@ impl ReviewGraphService {
             }
         }
 
-        if !verdicts.is_empty() {
-            self.store
+        if !verdicts.is_empty()
+            && let Some(status) = self
+                .store
                 .set_finding_anchor_verifications(&input.review_id, &input.audit_id, &verdicts)
-                .await?;
+                .await?
+        {
+            self.publisher
+                .publish_audit_event(
+                    audit_event(
+                        "audit.updated",
+                        &input.review_id,
+                        revision,
+                        &input.audit_id,
+                        audit_status_label(status),
+                        0,
+                    ),
+                    None,
+                    true,
+                    "",
+                )
+                .await;
         }
 
         Ok(AnchorValidationResult {
@@ -451,7 +487,7 @@ impl ReviewGraphService {
             );
         }
 
-        match self
+        let (result, synthesizer_failed) = match self
             .store
             .apply_audit_synthesis(
                 &input.review_id,
@@ -461,7 +497,7 @@ impl ReviewGraphService {
             )
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(result) => (result, !input.output.failed_message.trim().is_empty()),
             Err(StoreError::InvalidArgument(err))
                 if input.output.failed_message.trim().is_empty() =>
             {
@@ -476,7 +512,7 @@ impl ReviewGraphService {
                     failed_message: err,
                     ..Default::default()
                 };
-                let _ = self
+                let result = self
                     .store
                     .apply_audit_synthesis(
                         &input.review_id,
@@ -485,10 +521,24 @@ impl ReviewGraphService {
                         &fallback,
                     )
                     .await?;
-                Ok(())
+                (result, true)
             }
-            Err(err) => Err(err),
+            Err(err) => return Err(err),
+        };
+        if result.changed && result.detail.audit.status != ReviewAuditStatus::Cancelled {
+            let activity_text = if synthesizer_failed {
+                format!(
+                    "audit rev {} - synthesizer failed",
+                    result.detail.audit.revision
+                )
+            } else {
+                String::new()
+            };
+            self.publisher
+                .publish_audit_detail_updated(result.detail, &activity_text)
+                .await;
         }
+        Ok(())
     }
 
     /// Marks the synthesizer node skipped with a reason.
@@ -501,7 +551,7 @@ impl ReviewGraphService {
         } else {
             input.reason.trim()
         };
-        let _ = self
+        let res = self
             .store
             .skip_audit_synthesizer(
                 &input.review_id,
@@ -510,6 +560,11 @@ impl ReviewGraphService {
                 reason,
             )
             .await?;
+        if res.changed && res.detail.audit.status != ReviewAuditStatus::Cancelled {
+            self.publisher
+                .publish_audit_detail_updated(res.detail, "")
+                .await;
+        }
         Ok(())
     }
 
@@ -518,7 +573,7 @@ impl ReviewGraphService {
         &self,
         input: FinalizeAuditInput,
     ) -> Result<FinalizeAuditOutput, StoreError> {
-        let detail = self
+        let res = self
             .store
             .finalize_audit(
                 &input.review_id,
@@ -528,6 +583,11 @@ impl ReviewGraphService {
                 },
             )
             .await?;
+        let detail = if res.changed {
+            self.publisher.publish_finalized_audit(res.detail).await
+        } else {
+            res.detail
+        };
 
         let completed_node_sessions: BTreeMap<String, String> = detail
             .runs

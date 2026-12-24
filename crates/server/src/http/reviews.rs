@@ -27,7 +27,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::{AppState, HttpError};
-use crate::events::AgentPresenceGuard;
+use crate::events::{AgentPresenceGuard, AuditPublisher as _};
 use crate::store::format_review_url;
 
 const DEFAULT_WORKSPACE_REVIEWS_LIMIT: i64 = 50;
@@ -421,8 +421,8 @@ pub async fn handle_workspace_events(
                         return Some((Ok::<Event, Infallible>(event), st));
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "workspace SSE subscriber lagged");
-                        continue;
+                        tracing::warn!(skipped, "workspace SSE subscriber lagged; closing stream");
+                        return None;
                     }
                     Err(broadcast::error::RecvError::Closed) => return None,
                 }
@@ -589,8 +589,8 @@ pub async fn handle_review_events(
                     return Some((Ok::<Event, Infallible>(event), st));
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(skipped, "review SSE subscriber lagged");
-                    continue;
+                    tracing::warn!(skipped, "review SSE subscriber lagged; closing stream");
+                    return None;
                 }
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
