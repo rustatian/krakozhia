@@ -194,6 +194,52 @@ mod tests {
     }
 
     #[test]
+    fn sorted_confirmed_finding_ids_filters_and_sorts_unsorted_findings() {
+        let make = |id: i64,
+                    triage_status: ReviewFindingTriageStatus,
+                    duplicate_of_id: Option<i64>,
+                    fixed_in_revision: i32| ReviewFinding {
+            id,
+            audit_id: "aud_1".to_string(),
+            review_id: "rev_1".to_string(),
+            revision: 1,
+            reviewer: "agy".to_string(),
+            node_key: "agy".to_string(),
+            found_by_nodes: Vec::new(),
+            anchor_verified: None,
+            duplicate_of_id,
+            severity: ReviewFindingSeverity::Medium,
+            likelihood: ReviewFindingLikelihood::Medium,
+            category: ReviewFindingCategory::Other,
+            file_path: "src/lib.rs".to_string(),
+            side: ReviewFindingSide::After,
+            start_line: 1,
+            end_line: 1,
+            code_snippet: String::new(),
+            title: format!("f{id}"),
+            body_md: String::new(),
+            trigger_md: String::new(),
+            suggested_fix_md: String::new(),
+            references: Vec::new(),
+            triage_status,
+            main_agent_note: String::new(),
+            human_decision: ReviewFindingHumanDecision::Pending,
+            fixed_in_revision,
+            created_at: ts(),
+            updated_at: ts(),
+        };
+        let findings = [
+            make(15, ReviewFindingTriageStatus::Confirmed, None, 0),
+            make(3, ReviewFindingTriageStatus::Pending, None, 0),
+            make(4, ReviewFindingTriageStatus::Dismissed, None, 0),
+            make(5, ReviewFindingTriageStatus::Confirmed, Some(15), 0),
+            make(6, ReviewFindingTriageStatus::Confirmed, None, 2),
+            make(10, ReviewFindingTriageStatus::Confirmed, None, 0),
+        ];
+        assert_eq!(sorted_confirmed_finding_ids(&findings), vec![10, 15]);
+    }
+
+    #[test]
     fn is_actionable_finding_table() {
         let cases = [
             (

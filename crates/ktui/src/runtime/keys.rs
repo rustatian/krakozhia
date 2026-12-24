@@ -292,13 +292,22 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
     }
 }
 
+pub(super) fn return_to_inbox(state: &mut AppState, effects: &mut Vec<RuntimeEffect>) {
+    if let Some(id) = state.detail.as_ref().map(|d| d.review_id.clone()) {
+        state.inbox.select_review_by_id(&id);
+    } else if let Route::Detail { review_id } = &state.route {
+        state.inbox.select_review_by_id(review_id);
+    }
+    state.route = Route::Inbox;
+    state.detail = None;
+    state.focus = FocusPane::Main;
+    effects.push(RuntimeEffect::BackToInbox);
+}
+
 fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
     match key.code {
         KeyCode::Esc => {
-            state.route = Route::Inbox;
-            state.detail = None;
-            state.focus = FocusPane::Main;
-            effects.push(RuntimeEffect::BackToInbox);
+            return_to_inbox(state, effects);
             return;
         }
         KeyCode::Char('1') => {

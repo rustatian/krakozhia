@@ -993,6 +993,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn returning_to_inbox_selects_auto_switched_review_after_status_change() {
+        let mut ctx = test_ctx();
+        let mut state = detail_state_on("rev_a", 1, DetailTab::Graph, None);
+        state
+            .inbox
+            .set_status_filter(ktui::state::InboxStatusFilter::Open);
+        state.apply_workspace_snapshot(snapshot_with_review(10, "rev_a", 1_000));
+        state.inbox.reviews[0].review.updated_at = ts(2_000);
+
+        apply_workspace_delta_and_react(
+            upsert_delta(
+                11,
+                "rev_b",
+                "krakozhia",
+                "Draft B",
+                ReviewStatus::Draft,
+                1_010,
+            ),
+            &mut state,
+            &mut ctx,
+        );
+        assert_eq!(
+            state.route,
+            Route::Detail {
+                review_id: "rev_b".to_string()
+            }
+        );
+        assert_eq!(
+            state.inbox.selected_review().map(|r| r.review.id.as_str()),
+            Some("rev_a")
+        );
+
+        // Before returning to Inbox, rev_b transitions to Open and appears at index 1.
+        apply_workspace_delta_and_react(
+            upsert_delta(
+                12,
+                "rev_b",
+                "krakozhia",
+                "Open B",
+                ReviewStatus::Open,
+                1_010,
+            ),
+            &mut state,
+            &mut ctx,
+        );
+        let mut effects = Vec::new();
+        super::super::keys::return_to_inbox(&mut state, &mut effects);
+        assert_eq!(state.route, Route::Inbox);
+        assert_eq!(effects, vec![RuntimeEffect::BackToInbox]);
+        assert_eq!(
+            state.inbox.selected_review().map(|r| r.review.id.as_str()),
+            Some("rev_b")
+        );
+    }
+
+    #[tokio::test]
     async fn sync_toast_expiry_arms_for_stream_and_key_toasts_and_clears_when_none() {
         let mut state = detail_state_on("rev_1", 2, DetailTab::Graph, None);
         let mut ctx = test_ctx();
@@ -1151,12 +1207,12 @@ mod tests {
             .and_then(|d| d.latest_audit.as_mut())
         {
             audit.findings = vec![
-                make_finding(10, ReviewFindingTriageStatus::Confirmed, None, 0),
+                make_finding(15, ReviewFindingTriageStatus::Confirmed, None, 0),
                 make_finding(11, ReviewFindingTriageStatus::Pending, None, 0),
                 make_finding(12, ReviewFindingTriageStatus::Dismissed, None, 0),
                 make_finding(13, ReviewFindingTriageStatus::Confirmed, Some(10), 0),
                 make_finding(14, ReviewFindingTriageStatus::Confirmed, None, 1),
-                make_finding(15, ReviewFindingTriageStatus::Confirmed, None, 0),
+                make_finding(10, ReviewFindingTriageStatus::Confirmed, None, 0),
             ];
         }
 

@@ -2,14 +2,16 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ktui::state::{
-    AppState, DetailTab, FindingsPane, FocusPane, ModalState, Route, build_review_graph_layout,
+    AppState, DetailTab, FindingsPane, ModalState, Route, build_review_graph_layout,
 };
 use ktui::ui::UiLayout;
 use ktui::ui::graph::flattened_nodes;
 use ktui::ui::layout::{FindingsPillAction, rect_contains};
 
 use super::RuntimeEffect;
-use super::keys::{activate_selected_graph_node, open_selected_inbox_review, switch_inbox_tab};
+use super::keys::{
+    activate_selected_graph_node, open_selected_inbox_review, return_to_inbox, switch_inbox_tab,
+};
 
 pub(super) const MOUSE_SCROLL_LINES: usize = 3;
 pub(super) const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
@@ -226,10 +228,7 @@ fn handle_detail_mouse(
             && rect_contains(back_rect, col, row)
         {
             clicks.clear();
-            state.route = Route::Inbox;
-            state.detail = None;
-            state.focus = FocusPane::Main;
-            effects.push(RuntimeEffect::BackToInbox);
+            return_to_inbox(state, effects);
             return;
         }
         if let Some(hit) = layout

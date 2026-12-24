@@ -1171,21 +1171,30 @@ mod tests {
 
     #[tokio::test]
     async fn list_reviews_dedup_keeps_newest_status_snapshot() {
+        let with_rev = |id: &str, status: ReviewStatus, updated: i64, rev: i32| {
+            let mut row = make_test_summary(id, status, updated);
+            row.review.current_revision = rev;
+            row
+        };
         let responses = HashMap::from([
             (
                 "open",
-                serde_json::to_string(&vec![make_test_summary("r_dup", ReviewStatus::Open, 200)])
-                    .expect("open json"),
+                serde_json::to_string(&vec![
+                    with_rev("r_forward", ReviewStatus::Open, 200, 1),
+                    with_rev("r_reverse", ReviewStatus::Open, 500, 1),
+                    with_rev("r_rev_tie", ReviewStatus::Open, 300, 2),
+                ])
+                .expect("open json"),
             ),
             ("changes_requested", "[]".to_string()),
             ("draft", "[]".to_string()),
             (
                 "approved",
-                serde_json::to_string(&vec![make_test_summary(
-                    "r_dup",
-                    ReviewStatus::Approved,
-                    500,
-                )])
+                serde_json::to_string(&vec![
+                    with_rev("r_forward", ReviewStatus::Approved, 500, 1),
+                    with_rev("r_reverse", ReviewStatus::Approved, 200, 1),
+                    with_rev("r_rev_tie", ReviewStatus::Approved, 300, 1),
+                ])
                 .expect("approved json"),
             ),
         ]);
@@ -1204,10 +1213,26 @@ mod tests {
             .await
             .expect("server join timeout")
             .expect("join dedup server");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].review.id, "r_dup");
-        assert_eq!(rows[0].review.status, ReviewStatus::Approved);
-        assert_eq!(rows[0].review.updated_at.timestamp(), 500);
+        let by_id: HashMap<&str, (ReviewStatus, i64, i32)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.review.id.as_str(),
+                    (
+                        r.review.status,
+                        r.review.updated_at.timestamp(),
+                        r.review.current_revision,
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(by_id.len(), 3);
+        assert_eq!(
+            by_id.get("r_forward"),
+            Some(&(ReviewStatus::Approved, 500, 1))
+        );
+        assert_eq!(by_id.get("r_reverse"), Some(&(ReviewStatus::Open, 500, 1)));
+        assert_eq!(by_id.get("r_rev_tie"), Some(&(ReviewStatus::Open, 300, 2)));
     }
 
     #[tokio::test]

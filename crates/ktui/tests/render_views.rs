@@ -1694,3 +1694,29 @@ fn confirm_send_modal_keeps_warning_and_controls_visible_at_80x12() {
         "confirmation controls hidden at 80x12:\n{text}"
     );
 }
+
+#[test]
+fn confirm_send_modal_compacts_blank_lines_at_44x7() {
+    let mut state = sample_detail_with_graph(false);
+    state.modal = Some(ModalState::ConfirmSendConfirmed(Box::new(
+        ConfirmSendConfirmedModal {
+            review_id: "rev_1".to_string(),
+            audit_id: "aud_1".to_string(),
+            finding_ids: vec![1],
+            pending_count: 2,
+        },
+    )));
+    let text = buffer_text(&render_to_buffer(&state, 44, 7));
+    assert!(
+        text.contains("Send 1 confirmed finding(s) to the agent?"),
+        "prompt hidden at 44x7:\n{text}"
+    );
+    assert!(
+        text.contains("Note: 2 untriaged finding(s) will be") && text.contains("skipped."),
+        "pending warning hidden at 44x7:\n{text}"
+    );
+    assert!(
+        text.contains("[y / Enter: Send]"),
+        "confirmation controls hidden at 44x7:\n{text}"
+    );
+}
