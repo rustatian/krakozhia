@@ -413,7 +413,10 @@ mod tests {
 
         inbox.apply_delta(WorkspaceDelta {
             seq: 10,
-            change: WorkspaceDeltaChange::StatsUpdated(StoreStats { reviews: 4 }),
+            change: WorkspaceDeltaChange::StatsUpdated(StoreStats {
+                reviews: 4,
+                ..Default::default()
+            }),
         });
         assert_eq!(inbox.stats.as_ref().map(|s| s.reviews), Some(4));
 

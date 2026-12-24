@@ -1019,7 +1019,10 @@ mod tests {
     async fn watch_workspace_decodes_snapshot_and_delta() {
         let snap = WorkspaceSnapshot {
             seq: 7,
-            stats: StoreStats { reviews: 2 },
+            stats: StoreStats {
+                reviews: 2,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let delta = WorkspaceDelta {

@@ -44,6 +44,21 @@ impl TestDb {
             .connect(&dsn)
             .await
             .expect("connect admin pool");
+        let mut ext_tx = admin_pool.begin().await.expect("begin extensions tx");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('krakozhia_test_extensions'))")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("lock test extensions");
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector SCHEMA public")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("create vector extension");
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("create pg_trgm extension");
+        ext_tx.commit().await.expect("commit extensions tx");
+
         let create_sql = format!("CREATE SCHEMA \"{schema}\"");
         sqlx::query(AssertSqlSafe(create_sql))
             .execute(&admin_pool)
@@ -57,7 +72,7 @@ impl TestDb {
             .after_connect(move |conn, _meta| {
                 let target = schema_for_hook.clone();
                 Box::pin(async move {
-                    let set_sql = format!("SET search_path TO \"{target}\"");
+                    let set_sql = format!("SET search_path TO \"{target}\", public");
                     sqlx::query(AssertSqlSafe(set_sql)).execute(conn).await?;
                     Ok(())
                 })
@@ -204,6 +219,7 @@ async fn migrate_skips_existing_001_041_042_and_applies_043_impact_md() {
             "041_drop_non_review_tables.sql",
             "042_drop_discussions_and_followups.sql",
             "043_impact_md.sql",
+            "044_kb_schema.sql",
         ]
     );
 
@@ -219,7 +235,7 @@ async fn migrate_is_idempotent_on_second_run() {
         .fetch_one(db.store.pool())
         .await
         .expect("count migrations");
-    assert_eq!(count, 4);
+    assert_eq!(count, 5);
 
     db.teardown().await;
 }

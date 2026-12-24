@@ -1,4 +1,4 @@
-//! Prometheus text exposition metrics for HTTP requests and stored review counts.
+//! Prometheus text exposition metrics for HTTP requests and stored record counts.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -80,6 +80,16 @@ impl MetricsRegistry {
                 out,
                 "krakozhia_records_total{{kind=\"reviews\"}} {}",
                 st.reviews
+            );
+            let _ = writeln!(
+                out,
+                "krakozhia_records_total{{kind=\"kb_documents\"}} {}",
+                st.kb_documents
+            );
+            let _ = writeln!(
+                out,
+                "krakozhia_records_total{{kind=\"kb_benchmarks\"}} {}",
+                st.kb_benchmarks
             );
         }
         out

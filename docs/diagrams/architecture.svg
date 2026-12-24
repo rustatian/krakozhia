@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 500" width="1120" height="500" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Architecture diagram showing coding agents with 5 MCP review tools and plain Markdown kb/ rules and skills, the ktui Rex terminal client (Inbox, Graph, Findings, Overview), and the krakozhia CLI connected over no-auth HTTPS at https://kb.lab.rustatian.me to the wodka Kubernetes cluster running krakozhia-server on port 8080, PostgreSQL 19 (9 review and skill tables), Temporal Server, and isolated krakozhia-worker pods for agy and codex.</desc>
+  <desc id="arch-desc">Architecture diagram showing coding agents with 13 MCP tools (5 review and 8 knowledge base) and plain Markdown kb/ rules and skills, the ktui Rex terminal client (Inbox, Graph, Findings, Overview), and the krakozhia CLI connected over no-auth HTTPS at https://kb.lab.rustatian.me to the wodka Kubernetes cluster running krakozhia-server on port 8080, PostgreSQL 19 (13 tables with pgvector and pg_trgm), Temporal Server, and isolated krakozhia-worker pods for agy and codex.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -53,11 +53,11 @@
   <path d="M 28 122 Q 28 112 38 112 L 332 112 Q 342 112 342 122 L 342 140 L 28 140 Z" fill="#e4f1ef"/>
   <text x="42" y="130" class="sans card-title" fill="#185c56">Coding Agents (MCP)</text>
   <text x="328" y="130" text-anchor="end" class="mono" font-size="10" fill="#185c56">/mcp (no auth)</text>
-  <text x="42" y="155" class="sans body">Claude Code, Antigravity, Codex, OpenCode</text>
-  <text x="42" y="170" class="mono code">save_review_notes  get_review</text>
-  <text x="42" y="184" class="mono code">get_review_findings  mark_findings_fixed</text>
-  <text x="42" y="198" class="mono code">triage_review_findings</text>
-  <text x="42" y="214" class="sans muted">Local symlinks: kb/AGENTS.md &amp; kb/skills/*</text>
+  <text x="42" y="153" class="sans body">Claude Code, Antigravity, Codex, OpenCode</text>
+  <text x="42" y="168" class="mono code">5 review: save_review_notes, get_review,</text>
+  <text x="42" y="181" class="mono code">get_review_findings, triage, mark_fixed</text>
+  <text x="42" y="196" class="mono code">8 KB: projects, docs, search, benchmarks</text>
+  <text x="42" y="213" class="sans muted">Local symlinks: kb/AGENTS.md &amp; kb/skills/*</text>
 
   <!-- Column 1B: ktui (Rex) -->
   <rect x="28" y="238" width="314" height="98" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
@@ -73,10 +73,11 @@
   <path d="M 28 360 Q 28 350 38 350 L 332 350 Q 342 350 342 360 L 342 378 L 28 378 Z" fill="#e7f5ed"/>
   <text x="42" y="368" class="sans card-title" fill="#1b6e42">krakozhia CLI</text>
   <text x="328" y="368" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">HTTP + SSE</text>
-  <text x="42" y="395" class="mono code">krakozhia review push|list|watch|audit</text>
-  <text x="42" y="412" class="mono code">krakozhia skills sync|list|show|delete</text>
-  <text x="42" y="429" class="mono code">krakozhia healthcheck [--url URL]</text>
-  <text x="42" y="446" class="sans muted">Default: https://kb.lab.rustatian.me</text>
+  <text x="42" y="392" class="mono code">krakozhia review push|impact|list|watch</text>
+  <text x="42" y="407" class="mono code">krakozhia kb projects|docs|search|bench</text>
+  <text x="42" y="422" class="mono code">krakozhia skills sync|list|show|delete</text>
+  <text x="42" y="437" class="mono code">krakozhia healthcheck [--url URL]</text>
+  <text x="42" y="453" class="sans muted">Default: https://kb.lab.rustatian.me</text>
 
   <!-- Column 2 (Cluster): krakozhia-server -->
   <rect x="410" y="112" width="300" height="248" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.8"/>
@@ -86,8 +87,8 @@
 
   <rect x="424" y="148" width="272" height="68" rx="7" fill="#f6f9fd" stroke="#bfd4ef" stroke-width="1"/>
   <text x="436" y="165" class="sans card-title" font-size="11.5" fill="#1c559c">HTTP Listener (:8080, no auth)</text>
-  <text x="436" y="181" class="mono code">/mcp (5 review tools, stateless rmcp)</text>
-  <text x="436" y="195" class="mono code">/api/v1/* (REST JSON + SSE streams)</text>
+  <text x="436" y="181" class="mono code">/mcp (13 tools: 5 review, 8 KB, rmcp)</text>
+  <text x="436" y="195" class="mono code">/api/v1/* (reviews, skills, kb, SSE)</text>
   <text x="436" y="209" class="mono code">/reviews/{id}  /healthz  /metrics</text>
 
   <rect x="424" y="226" width="272" height="66" rx="7" fill="#f7f4fc" stroke="#cbb9e6" stroke-width="1"/>
@@ -101,15 +102,16 @@
   <text x="436" y="335" class="mono code">https://kb.lab.rustatian.me -&gt; :8080</text>
 
   <!-- Column 3A (Cluster): PostgreSQL 19 -->
-  <rect x="766" y="112" width="310" height="118" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>
+  <rect x="766" y="112" width="310" height="124" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>
   <path d="M 766 122 Q 766 112 776 112 L 1066 112 Q 1076 112 1076 122 L 1076 140 L 766 140 Z" fill="#efe9f9"/>
   <text x="780" y="130" class="sans card-title" fill="#5b3491">PostgreSQL 19 (CNPG)</text>
-  <text x="1062" y="130" text-anchor="end" class="mono" font-size="10" fill="#5b3491">9 tables</text>
-  <text x="780" y="156" class="mono code">reviews  review_revisions  review_files</text>
-  <text x="780" y="172" class="mono code">review_audits  review_audit_runs</text>
-  <text x="780" y="188" class="mono code">review_findings</text>
-  <text x="780" y="204" class="mono code">review_audit_prompt_history</text>
-  <text x="780" y="220" class="mono code">review_skills  review_skill_files</text>
+  <text x="1062" y="130" text-anchor="end" class="mono" font-size="10" fill="#5b3491">13 tables</text>
+  <text x="780" y="154" class="mono code">reviews  review_revisions  review_files</text>
+  <text x="780" y="168" class="mono code">review_audits  review_audit_runs</text>
+  <text x="780" y="182" class="mono code">review_findings  review_audit_prompt_history</text>
+  <text x="780" y="196" class="mono code">review_skills  review_skill_files</text>
+  <text x="780" y="210" class="mono code">kb_projects  kb_documents  kb_chunks</text>
+  <text x="780" y="222" class="mono code">kb_benchmarks  (pgvector + pg_trgm + FTS)</text>
 
   <!-- Column 3B (Cluster): Temporal Server -->
   <rect x="766" y="246" width="310" height="96" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>

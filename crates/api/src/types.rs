@@ -37,6 +37,12 @@ pub struct HealthResponse {
 pub struct StoreStats {
     /// Total stored code reviews.
     pub reviews: i64,
+    /// Total stored knowledge base documents.
+    #[serde(default)]
+    pub kb_documents: i64,
+    /// Total stored knowledge base benchmarks.
+    #[serde(default)]
+    pub kb_benchmarks: i64,
 }
 
 /// Server metadata returned by `GET /api/v1/meta`.

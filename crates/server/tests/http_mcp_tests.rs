@@ -26,6 +26,7 @@ use krakozhia_api::types::{
 };
 use krakozhia_server::events::{EventHub, WorkspaceHealthMeta};
 use krakozhia_server::http::{AppState, build_router_with_shutdown};
+use krakozhia_server::kb::embedder::{DEFAULT_GEMINI_BASE_URL, GeminiEmbedder};
 use krakozhia_server::metrics::MetricsRegistry;
 use krakozhia_server::reviewwf::client::{StartedWorkflow, WorkflowError, WorkflowLauncher};
 use krakozhia_server::reviewwf::workflows::{
@@ -167,6 +168,21 @@ impl TestDb {
             .connect(&dsn)
             .await
             .expect("connect admin pool");
+        let mut ext_tx = admin_pool.begin().await.expect("begin extensions tx");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('krakozhia_test_extensions'))")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("lock test extensions");
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector SCHEMA public")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("create vector extension");
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("create pg_trgm extension");
+        ext_tx.commit().await.expect("commit extensions tx");
+
         let create_sql = format!("CREATE SCHEMA \"{schema}\"");
         sqlx::query(AssertSqlSafe(create_sql))
             .execute(&admin_pool)
@@ -180,7 +196,7 @@ impl TestDb {
             .after_connect(move |conn, _meta| {
                 let target = schema_for_hook.clone();
                 Box::pin(async move {
-                    let set_sql = format!("SET search_path TO \"{target}\"");
+                    let set_sql = format!("SET search_path TO \"{target}\", public");
                     sqlx::query(AssertSqlSafe(set_sql)).execute(conn).await?;
                     Ok(())
                 })
@@ -232,10 +248,14 @@ where
         shutdown.child_token(),
     ));
     let metrics = Arc::new(MetricsRegistry::new());
+    let embedder = Arc::new(
+        GeminiEmbedder::new(DEFAULT_GEMINI_BASE_URL, None).expect("build offline embedder"),
+    );
     let state = AppState {
         store,
         hub: Arc::clone(&hub),
         metrics,
+        embedder,
         launcher: Some(launcher.clone()),
         version: "0.1.0-test".to_string(),
         public_url: base_url.clone(),
@@ -756,7 +776,7 @@ async fn retry_node_returns_409_conflict_when_retry_workflow_already_running() {
 }
 
 #[tokio::test]
-async fn mcp_lists_exact_5_review_tools_and_executes_save_notes_get_review_triage_mark_fixed() {
+async fn mcp_lists_exact_13_tools_and_executes_save_notes_get_review_triage_mark_fixed() {
     let launcher = Arc::new(FakeLauncher::default());
     with_test_server(launcher, |srv| async move {
         let init_resp = mcp_post(
@@ -804,6 +824,14 @@ async fn mcp_lists_exact_5_review_tools_and_executes_save_notes_get_review_triag
         let expected: BTreeSet<String> = [
             "get_review",
             "get_review_findings",
+            "kb_get_doc",
+            "kb_list_docs",
+            "kb_list_projects",
+            "kb_query_benchmarks",
+            "kb_record_benchmark",
+            "kb_save_doc",
+            "kb_search",
+            "kb_upsert_project",
             "mark_findings_fixed",
             "save_review_notes",
             "triage_review_findings",

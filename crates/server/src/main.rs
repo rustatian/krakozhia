@@ -7,6 +7,7 @@ use krakozhia_api::types::WORKFLOW_QUEUE;
 use krakozhia_api::url::{DEFAULT_SERVER_URL, normalize_server_url};
 use krakozhia_server::events::{EventHub, WorkspaceHealthMeta};
 use krakozhia_server::http::{AppState, build_router_with_shutdown};
+use krakozhia_server::kb::embedder::GeminiEmbedder;
 use krakozhia_server::metrics::MetricsRegistry;
 use krakozhia_server::reviewwf::client::{TemporalConfig, TemporalHandle, WorkflowLauncher};
 use krakozhia_server::reviewwf::service::ReviewGraphService;
@@ -69,10 +70,18 @@ async fn main() -> Result<()> {
         shutdown.child_token(),
     ));
     let metrics = Arc::new(MetricsRegistry::new());
+    let embedder = Arc::new(
+        GeminiEmbedder::from_env().context("failed to initialize Gemini embedding client")?,
+    );
+    tracing::info!(
+        kb_embeddings_enabled = embedder.is_configured(),
+        "knowledge base embedder initialized"
+    );
     let state = AppState {
         store: store.clone(),
         hub,
         metrics,
+        embedder,
         launcher,
         version,
         public_url,

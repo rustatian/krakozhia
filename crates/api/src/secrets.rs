@@ -29,6 +29,7 @@ static SECRET_RULES: LazyLock<Vec<SecretRule>> = LazyLock::new(|| {
             "bearer-token",
             r"(?i-u)\bBearer[ \t\n\f\r]+[A-Za-z0-9._~+/-]{24,}=*",
         ),
+        ("google-api-key", r"(?-u)\bAIza[0-9A-Za-z_-]{35}\b"),
     ];
     defs.iter()
         .map(|(name, expr)| SecretRule {
@@ -80,7 +81,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scan_secrets_detects_all_six_rules_and_ignores_clean_text() {
+    fn scan_secrets_detects_all_rules_and_ignores_clean_text() {
         let cases = [
             (
                 "clean_markdown",
@@ -154,6 +155,20 @@ mod tests {
                     line: 1,
                 }),
             ),
+            (
+                "google_api_key",
+                concat!(
+                    "key=AIza",
+                    "0123456789",
+                    "abcdefghij",
+                    "ABCDEFGHIJ",
+                    "kl_-0\n"
+                ),
+                Some(SecretMatch {
+                    rule: "google-api-key",
+                    line: 1,
+                }),
+            ),
         ];
 
         for (name, input, expected) in cases {
@@ -204,6 +219,20 @@ mod tests {
                 "заголовокBearer abcdefghijklmnopqrstuvwxyz0123==",
                 Some(SecretMatch {
                     rule: "bearer-token",
+                    line: 1,
+                }),
+            ),
+            (
+                "cyrillic_adjacent_google_api_key",
+                concat!(
+                    "ключAIza",
+                    "0123456789",
+                    "abcdefghij",
+                    "ABCDEFGHIJ",
+                    "kl_-0"
+                ),
+                Some(SecretMatch {
+                    rule: "google-api-key",
                     line: 1,
                 }),
             ),

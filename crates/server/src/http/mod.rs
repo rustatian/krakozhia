@@ -22,12 +22,14 @@ use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::events::EventHub;
+use crate::kb::embedder::GeminiEmbedder;
 use crate::mcp::streamable_http_service;
 use crate::metrics::{MetricsRegistry, PROMETHEUS_CONTENT_TYPE};
 use crate::reviewwf::client::WorkflowLauncher;
 use crate::store::{Store, StoreError, format_review_url};
 
 pub mod audits;
+pub mod kb;
 pub mod reviews;
 pub mod skills;
 
@@ -40,6 +42,8 @@ pub struct AppState {
     pub hub: Arc<EventHub>,
     /// Prometheus HTTP request counter registry.
     pub metrics: Arc<MetricsRegistry>,
+    /// Gemini Embedding 2 client for knowledge base indexing and search.
+    pub embedder: Arc<GeminiEmbedder>,
     /// Optional Temporal workflow launcher (`None` disables audit execution).
     pub launcher: Option<Arc<dyn WorkflowLauncher>>,
     /// Server build version string.
@@ -360,6 +364,33 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
             get(skills::handle_get_skill)
                 .put(skills::handle_upsert_skill)
                 .delete(skills::handle_delete_skill),
+        )
+        .route(
+            "/api/v1/kb/projects",
+            get(kb::handle_list_projects).post(kb::handle_upsert_project),
+        )
+        .route(
+            "/api/v1/kb/projects/{slug}",
+            get(kb::handle_get_project)
+                .patch(kb::handle_patch_project)
+                .delete(kb::handle_delete_project),
+        )
+        .route(
+            "/api/v1/kb/docs",
+            get(kb::handle_list_docs).post(kb::handle_save_doc),
+        )
+        .route(
+            "/api/v1/kb/docs/{id}",
+            get(kb::handle_get_doc).delete(kb::handle_delete_doc),
+        )
+        .route("/api/v1/kb/search", get(kb::handle_search))
+        .route(
+            "/api/v1/kb/benchmarks",
+            get(kb::handle_list_benchmarks).post(kb::handle_record_benchmark),
+        )
+        .route(
+            "/api/v1/kb/benchmarks/compare",
+            get(kb::handle_compare_benchmarks),
         )
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use krakozhia_api::error::ApiError;
+use krakozhia_api::error::{ApiError, ErrorCode};
 use krakozhia_api::secrets::{redact_error, scan_secrets};
 use krakozhia_api::types::{
     FileChangeType, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditPromptPhase,
@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 pub mod anchors;
 pub mod audits;
+pub mod kb;
 pub mod migrate;
 pub mod reviews;
 pub mod skills;
@@ -102,10 +103,19 @@ impl Store {
 
     /// Returns aggregate row counts from PostgreSQL.
     pub async fn stats(&self) -> Result<StoreStats, StoreError> {
-        let (reviews,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM reviews")
-            .fetch_one(&self.pool)
-            .await?;
-        Ok(StoreStats { reviews })
+        let row = sqlx::query(
+            "SELECT
+                (SELECT COUNT(*) FROM reviews) AS reviews,
+                (SELECT COUNT(*) FROM kb_documents) AS kb_documents,
+                (SELECT COUNT(*) FROM kb_benchmarks) AS kb_benchmarks",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(StoreStats {
+            reviews: sqlx::Row::get(&row, "reviews"),
+            kb_documents: sqlx::Row::get(&row, "kb_documents"),
+            kb_benchmarks: sqlx::Row::get(&row, "kb_benchmarks"),
+        })
     }
 }
 
@@ -118,6 +128,15 @@ pub fn format_review_url(public_url: &str, review_id: &str) -> String {
 pub(crate) struct ResolvedNode {
     pub(crate) node_key: String,
     pub(crate) reviewer: String,
+}
+
+pub(crate) fn api_err(err: ApiError) -> StoreError {
+    match err.code {
+        ErrorCode::InvalidArgument => StoreError::InvalidArgument(err.message),
+        ErrorCode::NotFound => StoreError::NotFound(err.message),
+        ErrorCode::Conflict => StoreError::Conflict(err.message),
+        _ => StoreError::Other(err.message),
+    }
 }
 
 pub(crate) fn generate_prefixed_id(prefix: &str) -> String {
