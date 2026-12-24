@@ -14,14 +14,14 @@ Self-hosted pre-push code review server with bounded multi-agent Temporal audits
 | `crates/api` | `krakozhia-api` (lib) | Shared `serde` DTOs, event envelopes, error types, URL normalization, review ID validation, and secret scanner |
 | `crates/server` | `krakozhia-server` | `axum` HTTP/JSON + SSE server on `:8080`, stateless `rmcp` `/mcp` server, `sqlx` PostgreSQL store with `schema_migrations` migrator, Prometheus metrics, and bounded `temporalio-sdk` workflow worker |
 | `crates/worker` | `krakozhia-worker` | Standalone `temporalio-sdk` activity worker for isolated `agy` and `codex` reviewer pods (`krakozhia-review-agy`, `krakozhia-review-codex`) |
-| `crates/cli` | `krakozhia` | CLI for pushing review snapshots, watching SSE events, triggering audits, checking health, and syncing review skills |
+| `crates/cli` | `krakozhia` | CLI for pushing review snapshots with deterministic `IMPACT.md` analysis, watching SSE events, triggering audits, checking health, and syncing review skills |
 | `crates/ktui` | `ktui` | `ratatui` terminal workbench for Rex over HTTP/JSON and SSE |
 
 ## Interactive Code Reviews
 
 `krakozhia` hosts interactive pre-push code reviews over plain HTTP/JSON and SSE with zero auth tokens on a private LAN endpoint (`https://kb.lab.rustatian.me`). Each audit runs a one-way multi-agent pipeline orchestrated on Temporal: `Gate -> Planner + Codex -> Specialists -> Synthesizer -> Main Agent Triage -> Human Fix Queue -> Approve`.
 
-1. Run `krakozhia review push` on a feature branch to upload Git diffs and full before/after file snapshots into `review_files` as a draft revision over HTTP/JSON (responses accept gzip compression, and the server decompresses gzip requests). Pass `--design-doc <file.md>` to store a secret-scanned inline design document in `reviews.design_doc_md`.
+1. Run `krakozhia review push` on a feature branch to upload Git diffs, full before/after file snapshots, and a deterministic tree-sitter `IMPACT.md` graph into `review_files` and `review_revisions.impact_md` as a draft revision over HTTP/JSON (responses accept gzip compression, and the server decompresses gzip requests). Pass `--json` to read `affected_tests` in the JSON response, or run `krakozhia review impact [--json]` offline to inspect untouched callers and tests before pushing. Pass `--design-doc <file.md>` to store a secret-scanned inline design document in `reviews.design_doc_md`.
 2. Call MCP `save_review_notes` to attach `summary_md` for `Base -> HEAD`, `step_summary_md` for `Rev N -> Rev N+1` on revision 2 and later, test results, optional inline `design_doc_md`, and an optional structured `diagram`. Promoting Revision 1 marks the revision ready, returns its `https://kb.lab.rustatian.me/reviews/<id>` link, and starts a bounded Temporal `ReviewAuditWorkflow` when `KRAKOZHIA_TEMPORAL_ADDRESS` is set. Promoting Revision 2 or later starts a delta audit against the latest audited prior revision when one exists. Pass `skip_audit: true` to opt out.
 3. Run `krakozhia review watch --timeout 0 <id>` to receive AI triage wakeups, approved fix lists, and status changes over the SSE event stream.
 4. Read findings with MCP `get_review_findings`, verify each claim against the real code, and submit a deduplicated triage shortlist via `triage_review_findings`. After you apply approved fixes, push revision N+1, call `save_review_notes` with `step_summary_md`, and call `mark_findings_fixed`.
@@ -128,7 +128,7 @@ ktui --url https://kb.lab.rustatian.me
 | :--- | :--- |
 | `krakozhia [--url URL] help [command...]` | Show grouped CLI help or command details without requiring config |
 | `krakozhia healthcheck [--url URL]` | Send a GET request to `--url` (or `<server>/healthz`) and exit `0` only on HTTP `200` |
-| `krakozhia review <push\|list\|watch\|audit\|delete> [options]` | Push pre-push snapshots (optional `--design-doc <file.md>`), list reviews, watch live SSE events, trigger audits, or delete a review |
+| `krakozhia review <push\|impact\|list\|watch\|audit\|delete> [options]` | Push pre-push snapshots with `IMPACT.md` (optional `--design-doc <file.md>`), inspect impacted untouched callers and tests offline (`impact [--json]`), list reviews, watch live SSE events, trigger audits, or delete a review |
 | `krakozhia skills <sync\|list\|show\|delete> [options]` | Validate and sync multi-file review skills to PostgreSQL with optional overlays and scope metadata, or list, inspect, and delete stored skills |
 
 <details>
