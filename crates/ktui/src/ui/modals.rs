@@ -1,3 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -10,10 +13,10 @@ use super::layout::{ModalLayout, ScrollRegion};
 use super::markdown::render_markdown;
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_ERROR, FG_SUCCESS, FG_TEXT, FG_WARNING, centered_rect,
-    focused_border_style, muted_style, sanitize_terminal_text, truncate_chars, wrapped_line_count,
+    focused_border_style, muted_style, render_scrolled_lines, sanitize_terminal_text,
+    truncate_chars, wrap_styled_lines,
 };
-
-use super::{CachedLines, ContentHash, DesignDocRenderKeyRef, RenderCache, borrow_cached_lines};
+use super::{CachedLines, DesignDocRenderKeyRef, RenderCache};
 
 /// Renders the active modal dialog over the current screen.
 pub fn render_modal(
@@ -186,30 +189,22 @@ fn render_design_doc(
     } else {
         content
     };
-    let mut hasher = ContentHash::new();
-    hasher.write_str(body);
+    let mut hasher = DefaultHasher::new();
+    body.hash(&mut hasher);
     let key = DesignDocRenderKeyRef {
         review_id,
         width: inner.width,
         content_hash: hasher.finish(),
     };
-    let cached = cache.get_or_build_design_doc(key, || {
-        let lines = render_markdown(body, inner.width);
-        let total_lines = wrapped_line_count(&lines, inner.width);
-        CachedLines { lines, total_lines }
+    let cached = cache.get_or_build_design_doc(key, || CachedLines {
+        lines: wrap_styled_lines(render_markdown(body, inner.width), inner.width),
     });
-    let max_scroll = cached.total_lines.saturating_sub(inner.height as usize);
+    let max_scroll = cached.lines.len().saturating_sub(usize::from(inner.height));
     layout.design_doc = Some(ScrollRegion {
         area: inner,
         max_scroll,
     });
-    let scroll_y = scroll.min(max_scroll).min(u16::MAX as usize) as u16;
-    frame.render_widget(
-        Paragraph::new(borrow_cached_lines(&cached.lines))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll_y, 0)),
-        inner,
-    );
+    render_scrolled_lines(frame, inner, &cached.lines, scroll.min(max_scroll));
 }
 
 fn render_confirm_send_confirmed(
@@ -219,24 +214,59 @@ fn render_confirm_send_confirmed(
     pending_count: usize,
     layout: &mut ModalLayout,
 ) {
-    let inner = modal_frame(frame, area, 64, 34, "Send Confirmed Findings", layout);
-    let mut lines = vec![
+    let prompt_line = Line::from(Span::styled(
+        format!("Send {confirmed_count} confirmed finding(s) to the agent?"),
+        Style::new().fg(FG_SUCCESS).add_modifier(Modifier::BOLD),
+    ));
+    let warning_line = (pending_count > 0).then(|| {
         Line::from(Span::styled(
-            format!("Send {confirmed_count} confirmed finding(s) to the agent?"),
-            Style::new().fg(FG_SUCCESS).add_modifier(Modifier::BOLD),
-        )),
-        Line::default(),
-    ];
-    if pending_count > 0 {
-        lines.push(Line::from(Span::styled(
             format!("Note: {pending_count} untriaged finding(s) will be skipped."),
             Style::new().fg(FG_WARNING),
-        )));
-        lines.push(Line::default());
-    }
-    lines.push(Line::from(Span::styled(
+        ))
+    });
+    let controls_line = Line::from(Span::styled(
         "[y / Enter: Send]   [n / Esc: Cancel]",
         muted_style(),
-    )));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    ));
+
+    let popup_w = (area.width.saturating_mul(64) / 100)
+        .max(52)
+        .min(area.width);
+    let inner_w = popup_w.saturating_sub(2).max(1);
+    let mut spaced_lines = vec![prompt_line.clone(), Line::default()];
+    if let Some(warning) = warning_line.as_ref() {
+        spaced_lines.push(warning.clone());
+        spaced_lines.push(Line::default());
+    }
+    spaced_lines.push(controls_line.clone());
+    let spaced_wrapped = wrap_styled_lines(spaced_lines, inner_w);
+    let max_inner_h = area.height.saturating_sub(2);
+    let lines = if spaced_wrapped.len() <= usize::from(max_inner_h) {
+        spaced_wrapped
+    } else {
+        let mut compact = vec![prompt_line];
+        if let Some(warning) = warning_line {
+            compact.push(warning);
+        }
+        compact.push(controls_line);
+        wrap_styled_lines(compact, inner_w)
+    };
+    let popup_h = (lines.len() as u16).saturating_add(2).min(area.height);
+    let x = area
+        .x
+        .saturating_add(area.width.saturating_sub(popup_w) / 2);
+    let y = area
+        .y
+        .saturating_add(area.height.saturating_sub(popup_h) / 2);
+    let popup = Rect::new(x, y, popup_w, popup_h);
+    layout.popup = Some(popup);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(focused_border_style())
+        .style(Style::new().bg(BG_PANEL).fg(FG_TEXT))
+        .title(" Send Confirmed Findings ");
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    render_scrolled_lines(frame, inner, &lines, 0);
 }

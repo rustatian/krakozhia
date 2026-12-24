@@ -1,4 +1,6 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -22,11 +24,11 @@ use super::layout::{
 use super::markdown::{markdown_plain_excerpt, render_markdown_with_lang};
 use super::theme::{
     BG_PANEL, FG_ACCENT, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING, badge_span, border_style,
-    focused_border_style, muted_style, render_vertical_scrollbar, sanitize_terminal_text,
-    scroll_title_suffix, selected_style, severity_badge, truncate_chars, truncate_display_width,
-    wrapped_line_count,
+    focused_border_style, muted_style, render_scrolled_lines, render_vertical_scrollbar,
+    sanitize_terminal_text, scroll_title_suffix, selected_style, severity_badge, truncate_chars,
+    truncate_display_width, wrap_styled_lines,
 };
-use super::{CachedLines, ContentHash, FindingRenderKeyRef, RenderCache, borrow_cached_lines};
+use super::{CachedLines, FindingRenderKeyRef, RenderCache};
 
 /// Counts actionable primary unfixed findings relevant to `S:Send Confirmed`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -663,8 +665,9 @@ fn build_finding_detail_lines(
         ));
     }
 
-    let total_lines = wrapped_line_count(&lines, width);
-    CachedLines { lines, total_lines }
+    CachedLines {
+        lines: wrap_styled_lines(lines, width),
+    }
 }
 
 struct FindingDetailView<'a> {
@@ -677,40 +680,37 @@ struct FindingDetailView<'a> {
 }
 
 fn finding_content_hash(finding: &ReviewFinding, audit_sent: bool) -> u64 {
-    let mut hasher = ContentHash::new();
-    hasher.write_str(&finding.title);
-    hasher.write_str(severity_badge(finding.severity).0);
-    hasher.write_str(readable_triage_label(finding.triage_status).0);
-    hasher.write_bool(audit_sent);
-    hasher.write_str(
-        readable_decision_label(finding.human_decision, audit_sent)
-            .map(|(label, _)| label)
-            .unwrap_or(""),
-    );
-    hasher.write_str(finding_category_label(finding.category));
-    hasher.write_str(finding_likelihood_label(finding.likelihood));
-    hasher.write_str(&finding.file_path);
-    hasher.write_u64(finding.start_line as u64);
-    hasher.write_u64(finding.end_line as u64);
-    hasher.write_bool(finding.anchor_verified == Some(false));
-    hasher.write_u64(finding.duplicate_of_id.unwrap_or(-1) as u64);
-    hasher.write_u64(finding.fixed_in_revision as u64);
-    hasher.write_u64(finding.found_by_nodes.len() as u64);
-    for node in &finding.found_by_nodes {
-        hasher.write_str(node);
-    }
-    hasher.write_str(finding_effective_node_key(finding));
-    hasher.write_str(&finding.body_md);
-    hasher.write_str(&finding.code_snippet);
-    hasher.write_str(&finding.trigger_md);
-    hasher.write_str(&finding.suggested_fix_md);
-    hasher.write_str(&finding.main_agent_note);
-    hasher.write_u64(finding.references.len() as u64);
+    let mut hasher = DefaultHasher::new();
+    finding.title.hash(&mut hasher);
+    severity_badge(finding.severity).0.hash(&mut hasher);
+    readable_triage_label(finding.triage_status)
+        .0
+        .hash(&mut hasher);
+    audit_sent.hash(&mut hasher);
+    readable_decision_label(finding.human_decision, audit_sent)
+        .map(|(label, _)| label)
+        .hash(&mut hasher);
+    finding_category_label(finding.category).hash(&mut hasher);
+    finding_likelihood_label(finding.likelihood).hash(&mut hasher);
+    finding.file_path.hash(&mut hasher);
+    finding.start_line.hash(&mut hasher);
+    finding.end_line.hash(&mut hasher);
+    (finding.anchor_verified == Some(false)).hash(&mut hasher);
+    finding.duplicate_of_id.is_some().hash(&mut hasher);
+    finding.fixed_in_revision.hash(&mut hasher);
+    finding.found_by_nodes.hash(&mut hasher);
+    finding_effective_node_key(finding).hash(&mut hasher);
+    finding.body_md.hash(&mut hasher);
+    finding.code_snippet.hash(&mut hasher);
+    finding.trigger_md.hash(&mut hasher);
+    finding.suggested_fix_md.hash(&mut hasher);
+    finding.main_agent_note.hash(&mut hasher);
+    finding.references.len().hash(&mut hasher);
     for r in &finding.references {
-        hasher.write_str(&r.file_path);
-        hasher.write_u64(r.start_line as u64);
-        hasher.write_u64(r.end_line as u64);
-        hasher.write_str(&r.symbol);
+        r.file_path.hash(&mut hasher);
+        r.start_line.hash(&mut hasher);
+        r.end_line.hash(&mut hasher);
+        r.symbol.hash(&mut hasher);
     }
     hasher.finish()
 }
@@ -754,24 +754,18 @@ fn render_finding_detail(
     let cached = cache.get_or_build_finding_detail(key, || {
         build_finding_detail_lines(finding, view.audit_sent, inner.width)
     });
-    let max_scroll = cached.total_lines.saturating_sub(inner.height as usize);
+    let max_scroll = cached.lines.len().saturating_sub(usize::from(inner.height));
     let clamped_scroll = view.scroll.min(max_scroll);
     layout.detail = Some(ScrollRegion {
         area: view.area,
         max_scroll,
     });
-    let scroll_y = clamped_scroll.min(u16::MAX as usize) as u16;
     let title = format!(
         " Finding Detail{} ",
         scroll_title_suffix(clamped_scroll, max_scroll)
     );
-    frame.render_widget(
-        Paragraph::new(borrow_cached_lines(&cached.lines))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll_y, 0))
-            .block(base_block.title(title)),
-        view.area,
-    );
+    frame.render_widget(base_block.title(title), view.area);
+    render_scrolled_lines(frame, inner, &cached.lines, clamped_scroll);
     render_vertical_scrollbar(frame, view.area, clamped_scroll, max_scroll);
 }
 

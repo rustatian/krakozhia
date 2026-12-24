@@ -1977,6 +1977,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "two-face",
+ "unicode-segmentation",
 ]
 
 [[package]]

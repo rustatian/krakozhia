@@ -1553,3 +1553,51 @@ fn findings_list_keeps_title_visible_for_narrow_duplicate_rows() {
         "expected [DUP] omitted when row is too narrow: '{first_row}'"
     );
 }
+
+#[test]
+fn overview_long_word_wrap_reveals_final_line_at_100_percent() {
+    let mut state = sample_detail_with_graph(false);
+    let w1 = "a".repeat(40);
+    let w2 = "b".repeat(40);
+    let w3 = "c".repeat(40);
+    let mut paragraphs: Vec<String> = (0..12).map(|_| format!("{w1} {w2} {w3}")).collect();
+    paragraphs.push("FINAL_VISIBLE_MARKER".to_string());
+    if let Some(detail_state) = state.detail.as_mut() {
+        detail_state.select_tab(DetailTab::Overview);
+        detail_state.overview_scroll = usize::MAX;
+        if let Some(detail) = detail_state.detail.as_mut() {
+            detail.revision.summary_md = paragraphs.join("\n\n");
+        }
+    }
+    let text = buffer_text(&render_to_buffer(&state, 80, 24));
+    assert!(
+        text.contains("[100%]"),
+        "expected [100%] indicator:\n{text}"
+    );
+    assert!(
+        text.contains("FINAL_VISIBLE_MARKER"),
+        "expected final wrapped line visible at 100%:\n{text}"
+    );
+}
+
+#[test]
+fn confirm_send_modal_keeps_warning_and_controls_visible_at_80x12() {
+    let mut state = sample_detail_with_graph(false);
+    state.modal = Some(ModalState::ConfirmSendConfirmed(Box::new(
+        ConfirmSendConfirmedModal {
+            review_id: "rev_1".to_string(),
+            audit_id: "aud_1".to_string(),
+            finding_ids: vec![1],
+            pending_count: 2,
+        },
+    )));
+    let text = buffer_text(&render_to_buffer(&state, 80, 12));
+    assert!(
+        text.contains("Note: 2 untriaged finding(s) will be skipped."),
+        "pending warning hidden at 80x12:\n{text}"
+    );
+    assert!(
+        text.contains("[y / Enter: Send]"),
+        "confirmation controls hidden at 80x12:\n{text}"
+    );
+}

@@ -1,19 +1,22 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 
 use crate::state::AppState;
 
 use super::layout::ScrollRegion;
 use super::markdown::render_markdown;
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_MUTED, FG_PURPLE, border_style, muted_style, render_vertical_scrollbar,
-    scroll_title_suffix, truncate_chars, wrapped_line_count,
+    BG_PANEL, FG_ACCENT, FG_MUTED, FG_PURPLE, border_style, muted_style, render_scrolled_lines,
+    render_vertical_scrollbar, scroll_title_suffix, truncate_chars, wrap_styled_lines,
 };
 
-use super::{CachedLines, ContentHash, OverviewRenderKeyRef, RenderCache, borrow_cached_lines};
+use super::{CachedLines, OverviewRenderKeyRef, RenderCache};
 
 /// Renders the full-width `3:Overview` view with scrollable summaries and design doc hint.
 pub fn render_overview(
@@ -58,10 +61,10 @@ pub fn render_overview(
 }
 
 fn overview_content_hash(step_summary_md: &str, summary_md: &str, design_doc_empty: bool) -> u64 {
-    let mut hasher = ContentHash::new();
-    hasher.write_str(step_summary_md);
-    hasher.write_str(summary_md);
-    hasher.write_bool(design_doc_empty);
+    let mut hasher = DefaultHasher::new();
+    step_summary_md.hash(&mut hasher);
+    summary_md.hash(&mut hasher);
+    design_doc_empty.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -134,21 +137,17 @@ fn render_notes(
             Style::new().fg(FG_PURPLE),
         )));
 
-        let total_lines = wrapped_line_count(&lines, inner.width);
-        CachedLines { lines, total_lines }
+        CachedLines {
+            lines: wrap_styled_lines(lines, inner.width),
+        }
     });
-    let max_scroll = cached.total_lines.saturating_sub(inner.height as usize);
+    let max_scroll = cached.lines.len().saturating_sub(usize::from(inner.height));
     let scroll = detail_state.overview_scroll.min(max_scroll);
     *layout = Some(ScrollRegion { area, max_scroll });
     let title = format!(" Overview{} ", scroll_title_suffix(scroll, max_scroll));
     let overview_block = base_block.title(title);
 
-    frame.render_widget(
-        Paragraph::new(borrow_cached_lines(&cached.lines))
-            .wrap(Wrap { trim: false })
-            .scroll((scroll.min(u16::MAX as usize) as u16, 0))
-            .block(overview_block),
-        area,
-    );
+    frame.render_widget(overview_block, area);
+    render_scrolled_lines(frame, inner, &cached.lines, scroll);
     render_vertical_scrollbar(frame, area, scroll, max_scroll);
 }

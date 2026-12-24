@@ -14,49 +14,15 @@ pub use layout::UiLayout;
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
-use ratatui::text::{Line, Span};
+use ratatui::text::Line;
 
 use crate::state::{AppState, DetailTab, Route};
 
-/// Zero-allocation FNV-1a hasher with per-field tags and length prefixes for render-cache keys.
-pub(super) struct ContentHash(u64);
+trait CacheKey: Sized {
+    type Borrowed<'a>: Copy;
 
-impl ContentHash {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0100_0000_01b3;
-
-    pub(super) const fn new() -> Self {
-        Self(Self::OFFSET_BASIS)
-    }
-
-    fn write_byte(&mut self, byte: u8) {
-        self.0 ^= u64::from(byte);
-        self.0 = self.0.wrapping_mul(Self::PRIME);
-    }
-
-    pub(super) fn write_str(&mut self, s: &str) {
-        self.write_byte(0xff);
-        self.write_u64(s.len() as u64);
-        for &b in s.as_bytes() {
-            self.write_byte(b);
-        }
-    }
-
-    pub(super) fn write_u64(&mut self, v: u64) {
-        self.write_byte(0xfe);
-        for b in v.to_le_bytes() {
-            self.write_byte(b);
-        }
-    }
-
-    pub(super) fn write_bool(&mut self, b: bool) {
-        self.write_byte(0xfd);
-        self.write_byte(u8::from(b));
-    }
-
-    pub(super) const fn finish(self) -> u64 {
-        self.0
-    }
+    fn matches(&self, key: Self::Borrowed<'_>) -> bool;
+    fn from_ref(key: Self::Borrowed<'_>) -> Self;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,8 +43,10 @@ struct FindingRenderKey {
     content_hash: u64,
 }
 
-impl FindingRenderKey {
-    fn matches(&self, key: FindingRenderKeyRef<'_>) -> bool {
+impl CacheKey for FindingRenderKey {
+    type Borrowed<'a> = FindingRenderKeyRef<'a>;
+
+    fn matches(&self, key: Self::Borrowed<'_>) -> bool {
         self.audit_id == key.audit_id
             && self.finding_id == key.finding_id
             && self.updated_at == key.updated_at
@@ -86,7 +54,7 @@ impl FindingRenderKey {
             && self.content_hash == key.content_hash
     }
 
-    fn from_ref(key: FindingRenderKeyRef<'_>) -> Self {
+    fn from_ref(key: Self::Borrowed<'_>) -> Self {
         Self {
             audit_id: key.audit_id.to_string(),
             finding_id: key.finding_id,
@@ -113,15 +81,17 @@ struct OverviewRenderKey {
     content_hash: u64,
 }
 
-impl OverviewRenderKey {
-    fn matches(&self, key: OverviewRenderKeyRef<'_>) -> bool {
+impl CacheKey for OverviewRenderKey {
+    type Borrowed<'a> = OverviewRenderKeyRef<'a>;
+
+    fn matches(&self, key: Self::Borrowed<'_>) -> bool {
         self.review_id == key.review_id
             && self.revision == key.revision
             && self.width == key.width
             && self.content_hash == key.content_hash
     }
 
-    fn from_ref(key: OverviewRenderKeyRef<'_>) -> Self {
+    fn from_ref(key: Self::Borrowed<'_>) -> Self {
         Self {
             review_id: key.review_id.to_string(),
             revision: key.revision,
@@ -145,14 +115,16 @@ struct DesignDocRenderKey {
     content_hash: u64,
 }
 
-impl DesignDocRenderKey {
-    fn matches(&self, key: DesignDocRenderKeyRef<'_>) -> bool {
+impl CacheKey for DesignDocRenderKey {
+    type Borrowed<'a> = DesignDocRenderKeyRef<'a>;
+
+    fn matches(&self, key: Self::Borrowed<'_>) -> bool {
         self.review_id == key.review_id
             && self.width == key.width
             && self.content_hash == key.content_hash
     }
 
-    fn from_ref(key: DesignDocRenderKeyRef<'_>) -> Self {
+    fn from_ref(key: Self::Borrowed<'_>) -> Self {
         Self {
             review_id: key.review_id.to_string(),
             width: key.width,
@@ -161,24 +133,10 @@ impl DesignDocRenderKey {
     }
 }
 
+/// Pre-wrapped lines cached for exact row-count scrolling without per-frame re-wrapping.
 #[derive(Debug)]
 pub(super) struct CachedLines {
     pub(super) lines: Vec<Line<'static>>,
-    pub(super) total_lines: usize,
-}
-
-pub(super) fn borrow_cached_lines<'a>(lines: &'a [Line<'static>]) -> Vec<Line<'a>> {
-    lines
-        .iter()
-        .map(|line| {
-            Line::from(
-                line.spans
-                    .iter()
-                    .map(|span| Span::styled(span.content.as_ref(), span.style))
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .collect()
 }
 
 #[derive(Debug)]
@@ -187,24 +145,61 @@ struct CachedEntry<K> {
     value: CachedLines,
 }
 
+#[derive(Debug)]
+struct CacheSlot<K> {
+    entry: Option<CachedEntry<K>>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl<K> Default for CacheSlot<K> {
+    fn default() -> Self {
+        Self {
+            entry: None,
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+}
+
+impl<K: CacheKey> CacheSlot<K> {
+    fn get_or_build<F>(&mut self, key: K::Borrowed<'_>, build: F) -> &CachedLines
+    where
+        F: FnOnce() -> CachedLines,
+    {
+        let hit = self.entry.as_ref().is_some_and(|e| e.key.matches(key));
+        if hit {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+        } else {
+            #[cfg(test)]
+            {
+                self.misses += 1;
+            }
+            self.entry = None;
+        }
+        &self
+            .entry
+            .get_or_insert_with(|| CachedEntry {
+                key: K::from_ref(key),
+                value: build(),
+            })
+            .value
+    }
+}
+
 /// Reusable render cache owned by the runtime loop to avoid re-highlighting on ticks or scrolls.
 #[derive(Debug, Default)]
 pub struct RenderCache {
-    finding_detail: Option<CachedEntry<FindingRenderKey>>,
-    overview: Option<CachedEntry<OverviewRenderKey>>,
-    design_doc: Option<CachedEntry<DesignDocRenderKey>>,
-    #[cfg(test)]
-    finding_hits: usize,
-    #[cfg(test)]
-    finding_misses: usize,
-    #[cfg(test)]
-    overview_hits: usize,
-    #[cfg(test)]
-    overview_misses: usize,
-    #[cfg(test)]
-    design_doc_hits: usize,
-    #[cfg(test)]
-    design_doc_misses: usize,
+    finding_detail: CacheSlot<FindingRenderKey>,
+    overview: CacheSlot<OverviewRenderKey>,
+    design_doc: CacheSlot<DesignDocRenderKey>,
 }
 
 impl RenderCache {
@@ -216,29 +211,7 @@ impl RenderCache {
     where
         F: FnOnce() -> CachedLines,
     {
-        let hit = self
-            .finding_detail
-            .as_ref()
-            .is_some_and(|entry| entry.key.matches(key));
-        if hit {
-            #[cfg(test)]
-            {
-                self.finding_hits += 1;
-            }
-        } else {
-            #[cfg(test)]
-            {
-                self.finding_misses += 1;
-            }
-            self.finding_detail = None;
-        }
-        &self
-            .finding_detail
-            .get_or_insert_with(|| CachedEntry {
-                key: FindingRenderKey::from_ref(key),
-                value: build(),
-            })
-            .value
+        self.finding_detail.get_or_build(key, build)
     }
 
     pub(super) fn get_or_build_overview<F>(
@@ -249,29 +222,7 @@ impl RenderCache {
     where
         F: FnOnce() -> CachedLines,
     {
-        let hit = self
-            .overview
-            .as_ref()
-            .is_some_and(|entry| entry.key.matches(key));
-        if hit {
-            #[cfg(test)]
-            {
-                self.overview_hits += 1;
-            }
-        } else {
-            #[cfg(test)]
-            {
-                self.overview_misses += 1;
-            }
-            self.overview = None;
-        }
-        &self
-            .overview
-            .get_or_insert_with(|| CachedEntry {
-                key: OverviewRenderKey::from_ref(key),
-                value: build(),
-            })
-            .value
+        self.overview.get_or_build(key, build)
     }
 
     pub(super) fn get_or_build_design_doc<F>(
@@ -282,29 +233,7 @@ impl RenderCache {
     where
         F: FnOnce() -> CachedLines,
     {
-        let hit = self
-            .design_doc
-            .as_ref()
-            .is_some_and(|entry| entry.key.matches(key));
-        if hit {
-            #[cfg(test)]
-            {
-                self.design_doc_hits += 1;
-            }
-        } else {
-            #[cfg(test)]
-            {
-                self.design_doc_misses += 1;
-            }
-            self.design_doc = None;
-        }
-        &self
-            .design_doc
-            .get_or_insert_with(|| CachedEntry {
-                key: DesignDocRenderKey::from_ref(key),
-                value: build(),
-            })
-            .value
+        self.design_doc.get_or_build(key, build)
     }
 }
 
@@ -404,13 +333,12 @@ mod tests {
         };
         let build = || CachedLines {
             lines: vec![Line::from("cached")],
-            total_lines: 1,
         };
 
         let _ = cache.get_or_build_finding_detail(base, build);
         let _ = cache.get_or_build_finding_detail(base, build);
-        assert_eq!(cache.finding_misses, 1);
-        assert_eq!(cache.finding_hits, 1);
+        assert_eq!(cache.finding_detail.misses, 1);
+        assert_eq!(cache.finding_detail.hits, 1);
 
         let variants = [
             FindingRenderKeyRef {
@@ -433,9 +361,13 @@ mod tests {
         ];
         for (idx, variant) in variants.into_iter().enumerate() {
             let _ = cache.get_or_build_finding_detail(variant, build);
-            assert_eq!(cache.finding_misses, idx + 2, "variant {idx} should miss");
+            assert_eq!(
+                cache.finding_detail.misses,
+                idx + 2,
+                "variant {idx} should miss"
+            );
         }
-        assert_eq!(cache.finding_hits, 1);
+        assert_eq!(cache.finding_detail.hits, 1);
 
         let ov = OverviewRenderKeyRef {
             review_id: "rev_1",
@@ -452,8 +384,8 @@ mod tests {
             },
             build,
         );
-        assert_eq!(cache.overview_hits, 1);
-        assert_eq!(cache.overview_misses, 2);
+        assert_eq!(cache.overview.hits, 1);
+        assert_eq!(cache.overview.misses, 2);
 
         let doc = DesignDocRenderKeyRef {
             review_id: "rev_1",
@@ -469,7 +401,7 @@ mod tests {
             },
             build,
         );
-        assert_eq!(cache.design_doc_hits, 1);
-        assert_eq!(cache.design_doc_misses, 2);
+        assert_eq!(cache.design_doc.hits, 1);
+        assert_eq!(cache.design_doc.misses, 2);
     }
 }

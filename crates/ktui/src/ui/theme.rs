@@ -1,8 +1,9 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::api::{
     ReviewAuditRunStatus, ReviewAuditStatus, ReviewFindingHumanDecision, ReviewFindingSeverity,
@@ -121,14 +122,13 @@ pub fn truncate_chars(input: &str, max_chars: usize) -> String {
     out
 }
 
-/// Sanitizes and truncates `input` to fit within `max_width` terminal display columns.
-pub fn truncate_display_width(input: &str, max_width: usize) -> String {
+/// Truncates already-sanitized text to fit within `max_width` display columns by grapheme cluster.
+pub fn truncate_sanitized_display_width(clean: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
-    let clean = sanitize_terminal_text(input);
-    if Span::raw(clean.as_str()).width() <= max_width {
-        return clean;
+    if Span::raw(clean).width() <= max_width {
+        return clean.to_string();
     }
     let limit = if max_width <= 3 {
         max_width
@@ -137,20 +137,27 @@ pub fn truncate_display_width(input: &str, max_width: usize) -> String {
     };
     let mut out = String::new();
     let mut used = 0usize;
-    let mut buf = [0u8; 4];
-    for ch in clean.chars() {
-        let text: &str = ch.encode_utf8(&mut buf);
-        let cw = Span::raw(text).width();
-        if used + cw > limit {
+    for grapheme in UnicodeSegmentation::graphemes(clean, true) {
+        let gw = Span::raw(grapheme).width();
+        if used + gw > limit {
             break;
         }
-        out.push(ch);
-        used += cw;
+        out.push_str(grapheme);
+        used += gw;
     }
     if max_width > 3 {
         out.push_str("...");
     }
     out
+}
+
+/// Sanitizes and truncates `input` to fit within `max_width` terminal display columns.
+pub fn truncate_display_width(input: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let clean = sanitize_terminal_text(input);
+    truncate_sanitized_display_width(&clean, max_width)
 }
 
 /// Sanitizes, flattens whitespace to spaces, and truncates `input` for single-line labels.
@@ -234,13 +241,191 @@ pub const fn decision_badge(decision: ReviewFindingHumanDecision) -> (&'static s
     }
 }
 
-/// Returns the wrapped row count for `lines` inside a viewport of `width` columns.
-pub fn wrapped_line_count(lines: &[ratatui::text::Line<'_>], width: u16) -> usize {
-    let w = width.max(1) as usize;
-    lines
-        .iter()
-        .map(|line| line.width().div_ceil(w).max(1))
-        .sum()
+struct StyledGrapheme<'a> {
+    text: &'a str,
+    width: usize,
+    style: Style,
+}
+
+fn flush_grapheme_run(
+    spans: &mut Vec<Span<'static>>,
+    text: &mut String,
+    style: &mut Option<Style>,
+) {
+    if let Some(st) = style.take()
+        && !text.is_empty()
+    {
+        spans.push(Span::styled(std::mem::take(text), st));
+    }
+}
+
+fn push_graphemes_to_row(
+    row_spans: &mut Vec<Span<'static>>,
+    run_text: &mut String,
+    run_style: &mut Option<Style>,
+    cur_w: &mut usize,
+    items: &[StyledGrapheme<'_>],
+) {
+    for g in items {
+        if *run_style != Some(g.style) {
+            flush_grapheme_run(row_spans, run_text, run_style);
+            *run_style = Some(g.style);
+        }
+        run_text.push_str(g.text);
+        *cur_w += g.width;
+    }
+}
+
+fn wrap_single_styled_line(line: Line<'static>, max_width: usize) -> Vec<Line<'static>> {
+    if line.spans.is_empty() || line.width() <= max_width {
+        return vec![line];
+    }
+
+    let mut graphemes: Vec<StyledGrapheme<'_>> = Vec::new();
+    for span in &line.spans {
+        let style = span.style;
+        for g in UnicodeSegmentation::graphemes(span.content.as_ref(), true) {
+            graphemes.push(StyledGrapheme {
+                text: g,
+                width: Span::raw(g).width(),
+                style,
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut row_spans = Vec::new();
+    let mut run_text = String::new();
+    let mut run_style = None;
+    let mut cur_w = 0usize;
+    let mut pending_ws: Vec<StyledGrapheme<'_>> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < graphemes.len() {
+        let is_ws = graphemes[idx].text.chars().all(char::is_whitespace);
+        let start = idx;
+        while idx < graphemes.len() && graphemes[idx].text.chars().all(char::is_whitespace) == is_ws
+        {
+            idx += 1;
+        }
+        let token = &graphemes[start..idx];
+        if is_ws {
+            if out.is_empty() && cur_w == 0 {
+                for g in token {
+                    if cur_w > 0 && cur_w + g.width > max_width {
+                        break;
+                    }
+                    push_graphemes_to_row(
+                        &mut row_spans,
+                        &mut run_text,
+                        &mut run_style,
+                        &mut cur_w,
+                        std::slice::from_ref(g),
+                    );
+                }
+            } else {
+                for g in token {
+                    pending_ws.push(StyledGrapheme {
+                        text: g.text,
+                        width: g.width,
+                        style: g.style,
+                    });
+                }
+            }
+            continue;
+        }
+
+        let word_w: usize = token.iter().map(|g| g.width).sum();
+        let ws_w: usize = pending_ws.iter().map(|g| g.width).sum();
+        if cur_w > 0 && cur_w + ws_w + word_w <= max_width {
+            push_graphemes_to_row(
+                &mut row_spans,
+                &mut run_text,
+                &mut run_style,
+                &mut cur_w,
+                &pending_ws,
+            );
+            pending_ws.clear();
+            push_graphemes_to_row(
+                &mut row_spans,
+                &mut run_text,
+                &mut run_style,
+                &mut cur_w,
+                token,
+            );
+            continue;
+        }
+
+        if cur_w > 0 {
+            flush_grapheme_run(&mut row_spans, &mut run_text, &mut run_style);
+            out.push(Line::from(std::mem::take(&mut row_spans)));
+            cur_w = 0;
+        }
+        pending_ws.clear();
+
+        if word_w <= max_width {
+            push_graphemes_to_row(
+                &mut row_spans,
+                &mut run_text,
+                &mut run_style,
+                &mut cur_w,
+                token,
+            );
+        } else {
+            for g in token {
+                if cur_w > 0 && cur_w + g.width > max_width {
+                    flush_grapheme_run(&mut row_spans, &mut run_text, &mut run_style);
+                    out.push(Line::from(std::mem::take(&mut row_spans)));
+                    cur_w = 0;
+                }
+                push_graphemes_to_row(
+                    &mut row_spans,
+                    &mut run_text,
+                    &mut run_style,
+                    &mut cur_w,
+                    std::slice::from_ref(g),
+                );
+            }
+        }
+    }
+
+    flush_grapheme_run(&mut row_spans, &mut run_text, &mut run_style);
+    if !row_spans.is_empty() || out.is_empty() {
+        out.push(Line::from(row_spans));
+    }
+    out
+}
+
+/// Pre-wraps styled lines at word boundaries using grapheme display widths.
+pub(super) fn wrap_styled_lines(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let max_width = usize::from(width);
+    let mut wrapped = Vec::with_capacity(lines.len());
+    for line in lines {
+        wrapped.extend(wrap_single_styled_line(line, max_width));
+    }
+    wrapped
+}
+
+/// Renders only the visible pre-wrapped rows of `lines` without per-frame allocation or wrapping.
+pub(super) fn render_scrolled_lines(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    lines: &[Line<'static>],
+    scroll: usize,
+) {
+    if inner.width == 0 || inner.height == 0 || scroll >= lines.len() {
+        return;
+    }
+    let end = scroll
+        .saturating_add(usize::from(inner.height))
+        .min(lines.len());
+    for (row_idx, line) in lines[scroll..end].iter().enumerate() {
+        let y = inner.y.saturating_add(row_idx as u16);
+        frame.render_widget(line, Rect::new(inner.x, y, inner.width, 1));
+    }
 }
 
 /// Formats a percentage title suffix when content overflows vertically.
@@ -318,5 +503,33 @@ mod tests {
             single_line_excerpt("hi\n\x1b]0;title\x07there\x08", 20),
             "hi there"
         );
+    }
+
+    #[test]
+    fn truncate_display_width_preserves_grapheme_clusters() {
+        let with_emoji = "a👩‍💻z";
+        assert_eq!(truncate_display_width(with_emoji, 6), "a👩‍💻z");
+        let combined = "cafe\u{0301}wxyz";
+        assert_eq!(truncate_display_width(combined, 6), "caf...");
+        assert_eq!(truncate_display_width(combined, 7), "cafe\u{0301}...");
+        assert_eq!(truncate_display_width("ab👩‍💻cdef", 6), "ab...");
+        assert_eq!(truncate_display_width("ab👩‍💻cdef", 7), "ab👩‍💻...");
+    }
+
+    #[test]
+    fn wrap_styled_lines_matches_word_boundaries_for_long_identifiers() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let line = Line::from(format!("{a} {b} {c}"));
+        let wrapped = wrap_styled_lines(vec![line], 74);
+        assert_eq!(
+            wrapped.len(),
+            3,
+            "expected 3 word-wrapped rows: {wrapped:?}"
+        );
+        assert_eq!(wrapped[0].to_string(), a);
+        assert_eq!(wrapped[1].to_string(), b);
+        assert_eq!(wrapped[2].to_string(), c);
     }
 }
