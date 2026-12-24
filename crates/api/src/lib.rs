@@ -3,6 +3,7 @@
 pub mod bundles;
 pub mod error;
 pub mod events;
+pub mod kb;
 pub mod review;
 pub mod secrets;
 pub mod skills;
