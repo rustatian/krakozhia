@@ -30,6 +30,8 @@ impl Store {
     /// Applies embedded SQL migrations in filename order under a schema-scoped advisory lock.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         let mut conn = self.pool.acquire().await?;
+        // Close this connection on drop so cancellation, lock errors, or session changes never poison the pool.
+        conn.close_on_drop();
 
         sqlx::query("SELECT pg_advisory_lock(hashtext('krakozhia_migrate:' || current_schema()))")
             .execute(&mut *conn)
@@ -49,9 +51,11 @@ impl Store {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
                 tracing::warn!(error = %err, "failed to release schema migration advisory lock");
+                drop(conn.detach());
             }
             Err(_) => {
                 tracing::warn!("timed out releasing schema migration advisory lock");
+                drop(conn.detach());
             }
         }
 

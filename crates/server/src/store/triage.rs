@@ -1,6 +1,6 @@
 //! Finding triage, human fix-queue decisions, fix plans, and fix verification persistence.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use krakozhia_api::types::{
     MarkFindingsFixedRequest, ReviewAuditDetailResponse, ReviewAuditStatus,
@@ -55,10 +55,9 @@ impl Store {
             )));
         }
 
-        let valid_ids = load_audit_finding_ids(&mut tx, audit_id).await?;
-        let mut dup_targets = HashMap::new();
+        let mut effective_dups = load_audit_finding_dups(&mut tx, audit_id).await?;
         for decision in &req.decisions {
-            if !valid_ids.contains(&decision.finding_id) {
+            if !effective_dups.contains_key(&decision.finding_id) {
                 return Err(StoreError::InvalidArgument(format!(
                     "finding {} does not belong to audit {audit_id}",
                     decision.finding_id
@@ -81,16 +80,27 @@ impl Store {
                         decision.finding_id
                     )));
                 }
-                if !valid_ids.contains(&target) {
+                if !effective_dups.contains_key(&target) {
                     return Err(StoreError::InvalidArgument(format!(
                         "duplicate_of_id {target} does not belong to audit {audit_id}"
                     )));
                 }
-                dup_targets.insert(decision.finding_id, target);
             }
         }
-        for (&id, &target) in &dup_targets {
-            if dup_targets.contains_key(&target) {
+        // Apply batch overrides onto persisted duplicate links to reject chains across updates.
+        for decision in &req.decisions {
+            effective_dups.insert(decision.finding_id, decision.duplicate_of_id);
+        }
+        for (&id, dup_opt) in &effective_dups {
+            let Some(target) = dup_opt else {
+                continue;
+            };
+            if *target == id {
+                return Err(StoreError::InvalidArgument(format!(
+                    "finding {id} cannot duplicate itself"
+                )));
+            }
+            if effective_dups.get(target).is_some_and(Option::is_some) {
                 return Err(StoreError::InvalidArgument(format!(
                     "finding {id} duplicate_of_id {target} cannot chain to another duplicate"
                 )));
@@ -153,20 +163,21 @@ impl Store {
         }
 
         let mut tx = self.pool.begin().await?;
-        let lookup: Option<(String, String, Option<i64>)> = sqlx::query_as(
-            "SELECT audit_id, review_id, duplicate_of_id
+        let lookup: Option<(String, String)> = sqlx::query_as(
+            "SELECT audit_id, review_id
              FROM review_findings
              WHERE id = $1",
         )
         .bind(finding_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((audit_id, review_id, duplicate_of_id)) = lookup else {
+        let Some((audit_id, review_id)) = lookup else {
             return Err(StoreError::NotFound(format!(
                 "finding {finding_id} not found"
             )));
         };
 
+        // Lock audit before finding to match triage_findings and mark_findings_fixed lock order.
         let audit_status = lock_audit_status(&mut tx, &review_id, &audit_id).await?;
         if is_terminal_audit_status(audit_status)
             || audit_status == ReviewAuditStatus::FixesApproved
@@ -176,6 +187,22 @@ impl Store {
                 audit_status_str(audit_status)
             )));
         }
+
+        let dup_row: Option<(Option<i64>,)> = sqlx::query_as(
+            "SELECT duplicate_of_id
+             FROM review_findings
+             WHERE id = $1 AND audit_id = $2
+             FOR UPDATE",
+        )
+        .bind(finding_id)
+        .bind(&audit_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((duplicate_of_id,)) = dup_row else {
+            return Err(StoreError::NotFound(format!(
+                "finding {finding_id} not found"
+            )));
+        };
         if duplicate_of_id.is_some() {
             return Err(StoreError::InvalidArgument(format!(
                 "cannot set fix-queue decision on duplicate finding {finding_id}"
@@ -183,17 +210,22 @@ impl Store {
         }
 
         let decision_str = human_decision_str(req.decision);
-        sqlx::query(
+        let update_res = sqlx::query(
             "UPDATE review_findings
              SET human_decision = $2,
                  fixed_in_revision = CASE WHEN $2 = 'approved' THEN 0 ELSE fixed_in_revision END,
                  updated_at = NOW()
-             WHERE id = $1",
+             WHERE id = $1 AND duplicate_of_id IS NULL",
         )
         .bind(finding_id)
         .bind(decision_str)
         .execute(&mut *tx)
         .await?;
+        if update_res.rows_affected() == 0 {
+            return Err(StoreError::InvalidArgument(format!(
+                "cannot set fix-queue decision on duplicate finding {finding_id}"
+            )));
+        }
         sqlx::query("UPDATE review_audits SET updated_at = NOW() WHERE id = $1")
             .bind(&audit_id)
             .execute(&mut *tx)
@@ -303,11 +335,16 @@ impl Store {
                 }
                 dedup.insert(id);
             }
-            let valid_ids = load_audit_finding_ids(&mut tx, clean_audit).await?;
+            let finding_dups = load_audit_finding_dups(&mut tx, clean_audit).await?;
             for &id in &dedup {
-                if !valid_ids.contains(&id) {
+                let Some(dup_of) = finding_dups.get(&id) else {
                     return Err(StoreError::InvalidArgument(format!(
                         "finding {id} does not belong to audit {clean_audit}"
+                    )));
+                };
+                if dup_of.is_some() {
+                    return Err(StoreError::InvalidArgument(format!(
+                        "cannot approve duplicate finding {id}"
                     )));
                 }
             }
@@ -328,7 +365,7 @@ impl Store {
                 sqlx::query(
                     "UPDATE review_findings
                      SET human_decision = 'approved', fixed_in_revision = 0, updated_at = NOW()
-                     WHERE audit_id = $1 AND id = ANY($2)",
+                     WHERE audit_id = $1 AND id = ANY($2) AND duplicate_of_id IS NULL",
                 )
                 .bind(clean_audit)
                 .bind(&approved_ids)
@@ -477,13 +514,14 @@ impl Store {
     }
 }
 
-async fn load_audit_finding_ids(
+async fn load_audit_finding_dups(
     tx: &mut Transaction<'_, Postgres>,
     audit_id: &str,
-) -> Result<HashSet<i64>, StoreError> {
-    let rows: Vec<(i64,)> = sqlx::query_as("SELECT id FROM review_findings WHERE audit_id = $1")
-        .bind(audit_id)
-        .fetch_all(&mut **tx)
-        .await?;
-    Ok(rows.into_iter().map(|r| r.0).collect())
+) -> Result<HashMap<i64, Option<i64>>, StoreError> {
+    let rows: Vec<(i64, Option<i64>)> =
+        sqlx::query_as("SELECT id, duplicate_of_id FROM review_findings WHERE audit_id = $1")
+            .bind(audit_id)
+            .fetch_all(&mut **tx)
+            .await?;
+    Ok(rows.into_iter().collect())
 }

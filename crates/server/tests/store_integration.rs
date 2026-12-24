@@ -329,7 +329,7 @@ async fn reviews_crud_persists_impact_md_and_diagram_limits() {
 
     let updated = db
         .store
-        .update_review_status(&created.review.id, ReviewStatus::ChangesRequested)
+        .update_review_status(&created.review.id, ReviewStatus::ChangesRequested, None)
         .await
         .expect("update status");
     assert_eq!(updated.status, ReviewStatus::ChangesRequested);
@@ -1438,7 +1438,7 @@ async fn workspace_snapshot_excludes_archived_and_sorts_recent() {
         .expect("create archived");
 
     db.store
-        .update_review_status(&archived.review.id, ReviewStatus::Archived)
+        .update_review_status(&archived.review.id, ReviewStatus::Archived, None)
         .await
         .expect("archive review");
     db.store
@@ -1488,6 +1488,303 @@ async fn create_review_rejects_secret_in_impact_md() {
         !err.to_string().contains("AKIAIOSFODNN7EXAMPLE"),
         "error leaked secret: {err}"
     );
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn triage_rejects_persisted_duplicate_chain_and_duplicate_approval() {
+    let db = TestDb::migrated().await;
+    let rev = db
+        .store
+        .create_review(&sample_create_request("feat: persisted dup chain"))
+        .await
+        .expect("create review");
+    db.store
+        .save_review_notes(
+            &SaveReviewNotesRequest {
+                review_id: rev.review.id.clone(),
+                summary_md: "Ready".to_string(),
+                ..Default::default()
+            },
+            "",
+        )
+        .await
+        .expect("save notes");
+    let created = db
+        .store
+        .create_audit(
+            &rev.review.id,
+            &StartAuditRequest {
+                revision: 1,
+                ..Default::default()
+            },
+            &[AuditRunSeed {
+                node_key: "codex:full".to_string(),
+                reviewer: "codex".to_string(),
+                node_kind: ReviewAuditNodeKind::Reviewer,
+                status: ReviewAuditRunStatus::Queued,
+                ..Default::default()
+            }],
+            &[],
+            false,
+        )
+        .await
+        .expect("create audit");
+    let audit_id = created.detail.expect("detail").audit.id;
+    let after_run = db
+        .store
+        .complete_audit_run(
+            &rev.review.id,
+            &audit_id,
+            "codex:full",
+            &CompleteAuditRunRequest {
+                summary_md: "done".to_string(),
+                findings: vec![
+                    RawFindingInput {
+                        severity: ReviewFindingSeverity::High,
+                        title: "F1".to_string(),
+                        body_md: "B1".to_string(),
+                        ..Default::default()
+                    },
+                    RawFindingInput {
+                        severity: ReviewFindingSeverity::Medium,
+                        title: "F2".to_string(),
+                        body_md: "B2".to_string(),
+                        ..Default::default()
+                    },
+                    RawFindingInput {
+                        severity: ReviewFindingSeverity::Low,
+                        title: "F3".to_string(),
+                        body_md: "B3".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("complete run");
+    let (f1, f2, f3) = (
+        after_run.findings[0].id,
+        after_run.findings[1].id,
+        after_run.findings[2].id,
+    );
+
+    db.store
+        .triage_findings(&TriageFindingsRequest {
+            review_id: rev.review.id.clone(),
+            audit_id: audit_id.clone(),
+            summary_md: "Mark f2 duplicate of f1.".to_string(),
+            decisions: vec![
+                TriageDecisionInput {
+                    finding_id: f1,
+                    triage_status: ReviewFindingTriageStatus::Confirmed,
+                    likelihood: None,
+                    duplicate_of_id: None,
+                    main_agent_note: "primary".to_string(),
+                },
+                TriageDecisionInput {
+                    finding_id: f2,
+                    triage_status: ReviewFindingTriageStatus::Dismissed,
+                    likelihood: None,
+                    duplicate_of_id: Some(f1),
+                    main_agent_note: "dup of f1".to_string(),
+                },
+            ],
+        })
+        .await
+        .expect("first triage");
+
+    let persisted_chain_err = db
+        .store
+        .triage_findings(&TriageFindingsRequest {
+            review_id: rev.review.id.clone(),
+            audit_id: audit_id.clone(),
+            summary_md: "Chain f3 to f2.".to_string(),
+            decisions: vec![TriageDecisionInput {
+                finding_id: f3,
+                triage_status: ReviewFindingTriageStatus::Dismissed,
+                likelihood: None,
+                duplicate_of_id: Some(f2),
+                main_agent_note: "dup of f2".to_string(),
+            }],
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(persisted_chain_err, StoreError::InvalidArgument(_)),
+        "got {persisted_chain_err:?}"
+    );
+
+    let reverse_chain_err = db
+        .store
+        .triage_findings(&TriageFindingsRequest {
+            review_id: rev.review.id.clone(),
+            audit_id: audit_id.clone(),
+            summary_md: "Chain f1 to f3 while f2 duplicates f1.".to_string(),
+            decisions: vec![TriageDecisionInput {
+                finding_id: f1,
+                triage_status: ReviewFindingTriageStatus::Dismissed,
+                likelihood: None,
+                duplicate_of_id: Some(f3),
+                main_agent_note: "dup of f3".to_string(),
+            }],
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(reverse_chain_err, StoreError::InvalidArgument(_)),
+        "got {reverse_chain_err:?}"
+    );
+
+    let dup_decision_err = db
+        .store
+        .set_finding_decision(
+            f2,
+            &SetFindingDecisionRequest {
+                decision: ReviewFindingHumanDecision::Approved,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(dup_decision_err, StoreError::InvalidArgument(_)),
+        "got {dup_decision_err:?}"
+    );
+
+    let dup_plan_err = db
+        .store
+        .submit_fix_plan(
+            &rev.review.id,
+            &SubmitFixPlanRequest {
+                audit_id,
+                approved_finding_ids: vec![f2],
+                use_queued: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(dup_plan_err, StoreError::InvalidArgument(_)),
+        "got {dup_plan_err:?}"
+    );
+
+    db.teardown().await;
+}
+
+#[tokio::test]
+async fn update_review_status_enforces_approval_guards() {
+    let db = TestDb::migrated().await;
+    let rev = db
+        .store
+        .create_review(&sample_create_request("feat: approval guards"))
+        .await
+        .expect("create review");
+
+    let missing_rev_err = db
+        .store
+        .update_review_status(&rev.review.id, ReviewStatus::Approved, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(missing_rev_err, StoreError::InvalidArgument(_)),
+        "got {missing_rev_err:?}"
+    );
+
+    let draft_err = db
+        .store
+        .update_review_status(&rev.review.id, ReviewStatus::Approved, Some(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(draft_err, StoreError::Conflict(_)),
+        "got {draft_err:?}"
+    );
+
+    db.store
+        .save_review_notes(
+            &SaveReviewNotesRequest {
+                review_id: rev.review.id.clone(),
+                summary_md: "Ready".to_string(),
+                ..Default::default()
+            },
+            "",
+        )
+        .await
+        .expect("save notes rev 1");
+
+    let mismatch_err = db
+        .store
+        .update_review_status(&rev.review.id, ReviewStatus::Approved, Some(2))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(mismatch_err, StoreError::Conflict(_)),
+        "got {mismatch_err:?}"
+    );
+
+    let created = db
+        .store
+        .create_audit(
+            &rev.review.id,
+            &StartAuditRequest {
+                revision: 1,
+                ..Default::default()
+            },
+            &[AuditRunSeed {
+                node_key: "codex:full".to_string(),
+                reviewer: "codex".to_string(),
+                node_kind: ReviewAuditNodeKind::Reviewer,
+                status: ReviewAuditRunStatus::Queued,
+                ..Default::default()
+            }],
+            &[],
+            false,
+        )
+        .await
+        .expect("create active audit");
+    let audit_id = created.detail.expect("detail").audit.id;
+
+    let active_audit_err = db
+        .store
+        .update_review_status(&rev.review.id, ReviewStatus::Approved, Some(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(active_audit_err, StoreError::Conflict(_)),
+        "got {active_audit_err:?}"
+    );
+
+    db.store
+        .cancel_audit_in_db(&rev.review.id, &audit_id, "cancelled")
+        .await
+        .expect("cancel audit");
+
+    db.store
+        .update_review_status(&rev.review.id, ReviewStatus::Archived, None)
+        .await
+        .expect("archive review");
+    let archived_err = db
+        .store
+        .update_review_status(&rev.review.id, ReviewStatus::Approved, Some(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(archived_err, StoreError::Conflict(_)),
+        "got {archived_err:?}"
+    );
+
+    db.store
+        .update_review_status(&rev.review.id, ReviewStatus::Open, None)
+        .await
+        .expect("reopen review");
+    let approved = db
+        .store
+        .update_review_status(&rev.review.id, ReviewStatus::Approved, Some(1))
+        .await
+        .expect("approve ready review");
+    assert_eq!(approved.status, ReviewStatus::Approved);
 
     db.teardown().await;
 }

@@ -292,10 +292,13 @@ impl Store {
     }
 
     /// Updates a review lifecycle status.
+    /// Approving requires a non-archived review, a matching `expected_revision` pointing to a ready revision,
+    /// and no active audit (`queued`, `reviewing`, or `awaiting_triage`) on that revision.
     pub async fn update_review_status(
         &self,
         review_id: &str,
         status: ReviewStatus,
+        expected_revision: Option<i32>,
     ) -> Result<Review, StoreError> {
         let clean_id = review_id.trim();
         if clean_id.is_empty() {
@@ -303,10 +306,93 @@ impl Store {
                 "review id is required".to_string(),
             ));
         }
+        if let Some(rev) = expected_revision
+            && rev < 0
+        {
+            return Err(StoreError::InvalidArgument(
+                "expected_revision must be non-negative".to_string(),
+            ));
+        }
         if status == ReviewStatus::Draft {
             return Err(StoreError::InvalidArgument(
                 "cannot transition review status to draft".to_string(),
             ));
+        }
+
+        if status == ReviewStatus::Approved {
+            let Some(exp_rev) = expected_revision.filter(|&rev| rev > 0) else {
+                return Err(StoreError::InvalidArgument(
+                    "expected_revision is required to approve a review".to_string(),
+                ));
+            };
+            let row = sqlx::query(
+                "UPDATE reviews
+                 SET status = $2, updated_at = NOW()
+                 WHERE id = $1
+                   AND status <> 'archived'
+                   AND current_revision = $3
+                   AND EXISTS (
+                       SELECT 1
+                       FROM review_revisions
+                       WHERE review_id = $1 AND revision = $3 AND status = 'ready'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM review_audits
+                       WHERE review_id = $1
+                         AND revision = $3
+                         AND status IN ('queued', 'reviewing', 'awaiting_triage')
+                   )
+                 RETURNING id, project, repo_full_name, title, branch, base_ref, base_sha,
+                           design_doc_md, status, current_revision, created_at, updated_at",
+            )
+            .bind(clean_id)
+            .bind(review_status_str(status))
+            .bind(exp_rev)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(row) = row {
+                return decode_review_row(&row);
+            }
+
+            let diag: Option<(String, i32, String, String)> = sqlx::query_as(
+                "SELECT r.status,
+                        r.current_revision,
+                        COALESCE(rr.status, ''),
+                        COALESCE((
+                            SELECT status FROM review_audits
+                            WHERE review_id = r.id
+                              AND revision = r.current_revision
+                              AND status IN ('queued', 'reviewing', 'awaiting_triage')
+                            ORDER BY created_at DESC, id DESC
+                            LIMIT 1
+                        ), '')
+                 FROM reviews r
+                 LEFT JOIN review_revisions rr
+                   ON rr.review_id = r.id AND rr.revision = r.current_revision
+                 WHERE r.id = $1",
+            )
+            .bind(clean_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            let Some((cur_status, cur_rev, cur_rev_status, active_audit_status)) = diag else {
+                return Err(StoreError::NotFound(format!(
+                    "review \"{clean_id}\" not found"
+                )));
+            };
+            if cur_status == "archived" {
+                return Err(StoreError::Conflict(
+                    "review is archived, reopen it before approving".to_string(),
+                ));
+            }
+            if !active_audit_status.is_empty() {
+                return Err(StoreError::Conflict(format!(
+                    "wait for or cancel active audit ({active_audit_status}) before approving"
+                )));
+            }
+            return Err(StoreError::Conflict(format!(
+                "review is at revision {cur_rev} ({cur_rev_status}), cannot approve revision {exp_rev}"
+            )));
         }
 
         let row = sqlx::query(
