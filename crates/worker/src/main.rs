@@ -1,7 +1,9 @@
 //! Binary entry point for the standalone `krakozhia-worker` Temporal reviewer worker.
 
+use std::io::Write as _;
+
 use anyhow::{Context, Result};
-use krakozhia_worker::config::parse_config;
+use krakozhia_worker::config::{ConfigOutcome, parse_config};
 use krakozhia_worker::worker::run_workers;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -11,7 +13,13 @@ async fn main() -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let cfg = parse_config().context("failed to parse worker configuration")?;
+    let cfg = match parse_config().context("failed to parse worker configuration")? {
+        ConfigOutcome::Run(cfg) => *cfg,
+        ConfigOutcome::Display(text) => {
+            write!(std::io::stdout(), "{text}").context("failed to write help output")?;
+            return Ok(());
+        }
+    };
     let shutdown = CancellationToken::new();
     let signal_task = tokio::spawn(shutdown_signal(shutdown.clone()));
 

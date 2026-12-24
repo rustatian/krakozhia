@@ -151,8 +151,17 @@ struct CliArgs {
     codex_concurrency: usize,
 }
 
+/// Outcome of parsing CLI arguments and environment variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigOutcome {
+    /// Run the worker with the validated configuration.
+    Run(Box<WorkerConfig>),
+    /// Print help or version text to stdout and exit with code 0.
+    Display(String),
+}
+
 /// Parses CLI arguments using the current process arguments and environment.
-pub fn parse_config() -> Result<WorkerConfig, ConfigError> {
+pub fn parse_config() -> Result<ConfigOutcome, ConfigError> {
     let args: Vec<String> = std::env::args().collect();
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env: HashMap<String, String> = std::env::vars().collect();
@@ -163,8 +172,14 @@ pub fn parse_config() -> Result<WorkerConfig, ConfigError> {
 pub fn parse_config_from(
     args: &[&str],
     env: &HashMap<String, String>,
-) -> Result<WorkerConfig, ConfigError> {
-    let cli = CliArgs::try_parse_from(args).map_err(|err| ConfigError::Parse(err.to_string()))?;
+) -> Result<ConfigOutcome, ConfigError> {
+    let cli = match CliArgs::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err) if !err.use_stderr() => {
+            return Ok(ConfigOutcome::Display(err.render().to_string()));
+        }
+        Err(err) => return Err(ConfigError::Parse(err.to_string())),
+    };
 
     let temporal_address = resolve_non_empty(
         cli.temporal_address.as_deref(),
@@ -228,7 +243,7 @@ pub fn parse_config_from(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
 
-    Ok(WorkerConfig {
+    Ok(ConfigOutcome::Run(Box::new(WorkerConfig {
         temporal_address,
         temporal_namespace,
         server_url,
@@ -241,7 +256,7 @@ pub fn parse_config_from(
         agy_concurrency: cli.agy_concurrency,
         codex_concurrency: cli.codex_concurrency,
         agy_allow_auto_agent_mode_without_sandbox,
-    })
+    })))
 }
 
 fn non_empty_trimmed(raw: &str) -> Option<&str> {
@@ -313,7 +328,11 @@ mod tests {
             ),
         ]);
 
-        let from_env = parse_config_from(&["krakozhia-worker"], &env).expect("env config");
+        let ConfigOutcome::Run(from_env) =
+            parse_config_from(&["krakozhia-worker"], &env).expect("env config")
+        else {
+            panic!("expected worker config");
+        };
         assert_eq!(from_env.temporal_address, "temporal.internal:7233");
         assert_eq!(from_env.temporal_namespace, "env-ns");
         assert_eq!(from_env.server_url, "http://env.local:8080");
@@ -325,7 +344,7 @@ mod tests {
             Some("1")
         );
 
-        let overridden = parse_config_from(
+        let ConfigOutcome::Run(overridden) = parse_config_from(
             &[
                 "krakozhia-worker",
                 "--temporal-address",
@@ -347,7 +366,9 @@ mod tests {
             ],
             &env,
         )
-        .expect("override config");
+        .expect("override config") else {
+            panic!("expected worker config");
+        };
         assert_eq!(overridden.temporal_address, "cli.local:7233");
         assert_eq!(overridden.temporal_namespace, "cli-ns");
         assert_eq!(overridden.server_url, "https://cli.local");
@@ -368,6 +389,24 @@ mod tests {
         ] {
             let res = parse_config_from(&["krakozhia-worker", removed, "x"], &env);
             assert!(res.is_err(), "expected removed flag {removed} to fail");
+        }
+    }
+
+    #[test]
+    fn parse_config_from_returns_display_text_for_help_flags() {
+        let env = HashMap::new();
+        for flag in ["--help", "-h"] {
+            let outcome = parse_config_from(&["krakozhia-worker", flag], &env)
+                .unwrap_or_else(|err| panic!("expected help outcome for {flag}: {err}"));
+            match outcome {
+                ConfigOutcome::Display(text) => {
+                    assert!(
+                        text.contains("Usage: krakozhia-worker"),
+                        "missing usage for {flag}: {text}"
+                    );
+                }
+                ConfigOutcome::Run(_) => panic!("expected display text for {flag}"),
+            }
         }
     }
 }
