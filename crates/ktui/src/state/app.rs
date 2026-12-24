@@ -289,6 +289,15 @@ impl AppState {
         slot.apply_detail(detail);
     }
 
+    /// Marks the active detail review stream as disconnected so the next `initial_state` refreshes detail.
+    pub fn mark_review_stream_reconnecting(&mut self, review_id: &str) {
+        if let Some(detail_state) = &mut self.detail
+            && detail_state.review_id == review_id
+        {
+            detail_state.stream_disconnected = true;
+        }
+    }
+
     /// Applies a review SSE stream item, returning to `Inbox` on `review.deleted`.
     pub fn apply_review_stream_item(&mut self, item: ReviewStreamItem) -> StreamEffect {
         match item {
@@ -299,7 +308,7 @@ impl AppState {
                     detail_state.agent_status = Some(init.agent_status);
                     detail_state.watchers = init.watchers;
                     let next_online = is_detail_agent_online(detail_state);
-                    let mut should_refresh = false;
+                    let mut should_refresh = std::mem::take(&mut detail_state.stream_disconnected);
                     if let Some(detail) = &mut detail_state.detail {
                         detail.agent_online = next_online;
                         detail.review.status = init.review_status;
@@ -1249,5 +1258,71 @@ mod tests {
             Vec::new(),
         ));
         assert!(app.has_active_audit_for_current_review());
+    }
+
+    #[test]
+    fn initial_state_refreshes_detail_on_reconnect_even_on_same_revision() {
+        struct Case {
+            name: &'static str,
+            disconnect_review_id: Option<&'static str>,
+            init_revision: i32,
+            expected_first: StreamEffect,
+            expected_second: StreamEffect,
+        }
+
+        let cases = [
+            Case {
+                name: "initial connect on same revision does not refresh",
+                disconnect_review_id: None,
+                init_revision: 2,
+                expected_first: StreamEffect::None,
+                expected_second: StreamEffect::None,
+            },
+            Case {
+                name: "reconnect on same revision refreshes once",
+                disconnect_review_id: Some("rev_1"),
+                init_revision: 2,
+                expected_first: StreamEffect::RefreshDetail,
+                expected_second: StreamEffect::None,
+            },
+            Case {
+                name: "disconnect for another review does not mark active review disconnected",
+                disconnect_review_id: Some("rev_other"),
+                init_revision: 2,
+                expected_first: StreamEffect::None,
+                expected_second: StreamEffect::None,
+            },
+            Case {
+                name: "initial connect on newer revision still refreshes",
+                disconnect_review_id: None,
+                init_revision: 3,
+                expected_first: StreamEffect::RefreshDetail,
+                expected_second: StreamEffect::RefreshDetail,
+            },
+        ];
+
+        for case in cases {
+            let mut app = AppState::new();
+            app.route = Route::Detail {
+                review_id: "rev_1".to_string(),
+            };
+            app.apply_review_detail(detail_with_audit(ReviewStatus::Open, None, Vec::new()));
+            if let Some(id) = case.disconnect_review_id {
+                app.mark_review_stream_reconnecting(id);
+            }
+            let init = ReviewInitialState {
+                review_id: "rev_1".to_string(),
+                review_status: ReviewStatus::Open,
+                current_revision: case.init_revision,
+                agent_status: AgentStatus::Offline,
+                watchers: 0,
+            };
+
+            let first = app.apply_review_stream_item(ReviewStreamItem::InitialState(init.clone()));
+            assert_eq!(first, case.expected_first, "first: {}", case.name);
+
+            let second = app.apply_review_stream_item(ReviewStreamItem::InitialState(init));
+            assert_eq!(second, case.expected_second, "second: {}", case.name);
+        }
     }
 }
