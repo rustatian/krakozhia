@@ -24,6 +24,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "043_impact_md.sql",
         include_str!("migrations/043_impact_md.sql"),
     ),
+    (
+        "044_kb_schema.sql",
+        include_str!("migrations/044_kb_schema.sql"),
+    ),
 ];
 
 impl Store {

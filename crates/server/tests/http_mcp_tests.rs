@@ -167,6 +167,21 @@ impl TestDb {
             .connect(&dsn)
             .await
             .expect("connect admin pool");
+        let mut ext_tx = admin_pool.begin().await.expect("begin extensions tx");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('krakozhia_test_extensions'))")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("lock test extensions");
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS vector SCHEMA public")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("create vector extension");
+        sqlx::query("CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public")
+            .execute(&mut *ext_tx)
+            .await
+            .expect("create pg_trgm extension");
+        ext_tx.commit().await.expect("commit extensions tx");
+
         let create_sql = format!("CREATE SCHEMA \"{schema}\"");
         sqlx::query(AssertSqlSafe(create_sql))
             .execute(&admin_pool)
@@ -180,7 +195,7 @@ impl TestDb {
             .after_connect(move |conn, _meta| {
                 let target = schema_for_hook.clone();
                 Box::pin(async move {
-                    let set_sql = format!("SET search_path TO \"{target}\"");
+                    let set_sql = format!("SET search_path TO \"{target}\", public");
                     sqlx::query(AssertSqlSafe(set_sql)).execute(conn).await?;
                     Ok(())
                 })
