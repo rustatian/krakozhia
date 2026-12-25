@@ -5,10 +5,24 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::is_zero_i32;
-use crate::review::ReviewDiagramReference;
 
-/// Code reference excerpt attached to a review finding.
-pub type ReviewFindingReference = ReviewDiagramReference;
+/// Cross-file code reference excerpt attached to a review finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewFindingReference {
+    /// Repository-relative file path.
+    pub file_path: String,
+    /// Optional symbol, function, or struct name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub symbol: String,
+    /// 1-based starting line number (`0` if unknown).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub start_line: i32,
+    /// 1-based ending line number.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub end_line: i32,
+    /// Verbatim code snippet excerpt.
+    pub snippet: String,
+}
 
 /// Diff side anchor for hunks and findings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

@@ -1,4 +1,4 @@
-//! Audit creation, result persistence, retry/CAS transitions, and prompt registration.
+//! Audit creation, result persistence, and cancellation transitions.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -14,8 +14,8 @@ use krakozhia_protocol::finding::{
 use krakozhia_protocol::review::ReviewStatus;
 
 use super::model::{
-    AuditTransitionResult, CreateAuditResult, RecordedPrompt, ReviewState, SaveAuditResultInput,
-    StoredAudit, StoredPromptRecord, is_protected_finding, to_audit_detail,
+    AuditTransitionResult, CreateAuditResult, ReviewState, SaveAuditResultInput, StoredAudit,
+    is_protected_finding, to_audit_detail,
 };
 use crate::{StoreError, generate_prefixed_id, normalize_string_list, sanitize_audit_error};
 
@@ -140,7 +140,6 @@ impl ReviewState {
             },
             runs,
             findings: Vec::new(),
-            prompts: Vec::new(),
         };
         let detail = to_audit_detail(&stored);
         let first_finding_id = self.next_finding_id;
@@ -209,7 +208,6 @@ impl ReviewState {
 
         let mut next_run_id = self.next_run_id;
         let mut next_finding_id = self.next_finding_id;
-        let mut next_prompt_id = self.next_prompt_id;
         let review_id = self.review.id.clone();
 
         let stored = &mut self.audits[audit_idx];
@@ -234,16 +232,6 @@ impl ReviewState {
                 plan.finished_at,
                 now,
             );
-            if !plan.prompt_key.trim().is_empty() {
-                register_prompt(
-                    stored,
-                    &mut next_prompt_id,
-                    ReviewStep::Planner,
-                    &plan.prompt_key,
-                    0,
-                    now,
-                );
-            }
 
             let mut edges = Vec::new();
             if scope.includes_codex() && scope.includes_agy() {
@@ -312,16 +300,6 @@ impl ReviewState {
                 step_res.finished_at,
                 now,
             );
-            if !step_res.prompt_key.trim().is_empty() {
-                register_prompt(
-                    stored,
-                    &mut next_prompt_id,
-                    step_res.step,
-                    &step_res.prompt_key,
-                    0,
-                    now,
-                );
-            }
             for rec in &step_res.findings {
                 let db_id = next_finding_id;
                 next_finding_id += 1;
@@ -383,28 +361,11 @@ impl ReviewState {
                 run.stage_message = "Failed".to_string();
                 run.error_message = sanitize_audit_error(&synth.error_message);
             } else if let Some(out) = &synth.output {
-                if !out.failed_message.trim().is_empty() {
-                    run.status = ReviewAuditRunStatus::Failed;
-                    run.stage_message = "Failed".to_string();
-                    run.summary_md = out.summary_md.trim().to_string();
-                    run.error_message = sanitize_audit_error(&out.failed_message);
-                } else {
-                    run.status = ReviewAuditRunStatus::Completed;
-                    run.stage_message = "Completed".to_string();
-                    run.summary_md = out.summary_md.trim().to_string();
-                    run.error_message = String::new();
-                    apply_synthesis_to_findings(&mut stored.findings, out, &local_to_db, now);
-                }
-            }
-            if !synth.prompt_key.trim().is_empty() {
-                register_prompt(
-                    stored,
-                    &mut next_prompt_id,
-                    ReviewStep::Synthesizer,
-                    &synth.prompt_key,
-                    0,
-                    now,
-                );
+                run.status = ReviewAuditRunStatus::Completed;
+                run.stage_message = "Completed".to_string();
+                run.summary_md = out.summary_md.trim().to_string();
+                run.error_message = String::new();
+                apply_synthesis_to_findings(&mut stored.findings, out, &local_to_db, now);
             }
         }
 
@@ -446,44 +407,11 @@ impl ReviewState {
 
         self.next_run_id = next_run_id;
         self.next_finding_id = next_finding_id;
-        self.next_prompt_id = next_prompt_id;
         self.review.updated_at = now;
         Ok(AuditTransitionResult {
             detail,
             changed: true,
         })
-    }
-
-    /// Records a RustFS prompt archive key idempotently for `(step, phase, artifact_key)`.
-    pub fn record_prompt_key(
-        &mut self,
-        audit_id: &str,
-        step: ReviewStep,
-        artifact_key: &str,
-        explicit_attempt: i32,
-        now: DateTime<Utc>,
-    ) -> Result<RecordedPrompt, StoreError> {
-        let clean_key = artifact_key.trim();
-        if clean_key.is_empty() {
-            return Err(StoreError::InvalidArgument(
-                "artifact_key is required".to_string(),
-            ));
-        }
-        let mut next_prompt_id = self.next_prompt_id;
-        let stored = self.audit_mut(audit_id)?;
-        let (record, inserted) = register_prompt(
-            stored,
-            &mut next_prompt_id,
-            step,
-            clean_key,
-            explicit_attempt,
-            now,
-        );
-        self.next_prompt_id = next_prompt_id;
-        if inserted {
-            self.review.updated_at = now;
-        }
-        Ok(RecordedPrompt { record, inserted })
     }
 
     fn collect_prior_sessions(&self, target_rev: i32) -> BTreeMap<String, String> {
@@ -529,7 +457,6 @@ impl ReviewState {
             session_id: String::new(),
             summary_md: String::new(),
             error_message: String::new(),
-            has_prompt: false,
             started_at: None,
             finished_at: None,
             updated_at: now,
@@ -591,7 +518,6 @@ fn upsert_run<'a>(
         session_id: String::new(),
         summary_md: String::new(),
         error_message: String::new(),
-        has_prompt: false,
         started_at: None,
         finished_at: None,
         updated_at: now,
@@ -614,49 +540,6 @@ fn apply_run_timing(
     run.started_at = started_at.or(run.started_at).or(Some(now));
     run.finished_at = finished_at.or(Some(now));
     run.updated_at = now;
-}
-
-fn register_prompt(
-    stored: &mut StoredAudit,
-    next_prompt_id: &mut i64,
-    step: ReviewStep,
-    artifact_key: &str,
-    explicit_attempt: i32,
-    now: DateTime<Utc>,
-) -> (StoredPromptRecord, bool) {
-    let node_key = step.node_key();
-    let phase = step.prompt_phase();
-    if let Some(existing) = stored
-        .prompts
-        .iter()
-        .find(|p| p.node_key == node_key && p.phase == phase && p.artifact_key == artifact_key)
-    {
-        return (existing.clone(), false);
-    }
-    let max_attempt = stored
-        .prompts
-        .iter()
-        .filter(|p| p.node_key == node_key && p.phase == phase)
-        .map(|p| p.attempt)
-        .max()
-        .unwrap_or(0);
-    let attempt = (max_attempt + 1).max(explicit_attempt.max(1));
-    let id = *next_prompt_id;
-    *next_prompt_id += 1;
-    let rec = StoredPromptRecord {
-        id,
-        audit_id: stored.audit.id.clone(),
-        node_key: node_key.to_string(),
-        attempt,
-        phase,
-        artifact_key: artifact_key.to_string(),
-        created_at: now,
-    };
-    stored.prompts.push(rec.clone());
-    if let Some(run) = stored.runs.iter_mut().find(|r| r.node_key == node_key) {
-        run.has_prompt = true;
-    }
-    (rec, true)
 }
 
 fn apply_synthesis_to_findings(

@@ -54,9 +54,6 @@ fn make_revision(review_id: &str, revision: i32, status: RevisionStatus) -> Revi
         step_summary_md: String::new(),
         impact_md: String::new(),
         tests: Vec::new(),
-        diagram: None,
-        diagram_mermaid: String::new(),
-        guidance_from_revision: 0,
         snapshot_origin: SnapshotOrigin::Commit,
         status,
         source_agent: String::new(),
@@ -115,7 +112,6 @@ fn make_run(
         session_id: String::new(),
         summary_md: String::new(),
         error_message: String::new(),
-        has_prompt: false,
         started_at: None,
         finished_at: None,
         updated_at: ts(1_760_000_000),
@@ -269,7 +265,6 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
     };
 
     let mut edges = vec![
-        make_edge("gate", "planner", "", "solid"),
         make_edge("planner", "agy:security", "risk", "solid"),
         make_edge("planner", "agy:perf", "", "dashed"),
         make_edge("agy:security", "synthesizer", "", "solid"),
@@ -300,16 +295,6 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
 
     let mut audit = make_audit("aud_1", "rev_1", 2, ReviewAuditStatus::Reviewing, edges);
     audit.triage_summary_md = "One critical issue confirmed; one duplicate hidden.".to_string();
-
-    let mut gate = make_run(
-        1,
-        "gate",
-        ReviewAuditNodeKind::Gate,
-        "Gate",
-        ReviewAuditRunStatus::Completed,
-    );
-    gate.started_at = Some(ts(1_760_000_000));
-    gate.finished_at = Some(ts(1_760_000_003));
 
     let mut planner = make_run(
         2,
@@ -384,7 +369,6 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
     let detail = ReviewDetail {
         url: "http://127.0.0.1:8080/reviews/rev_1".to_string(),
         audit_workflow_url: "http://127.0.0.1:8233/namespaces/default/workflows/aud_1".to_string(),
-        temporal_ui_url: String::new(),
         agent_online: true,
         review,
         revisions: vec![
@@ -410,7 +394,7 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
         files_meta: Vec::new(),
         latest_audit: Some(ReviewAuditDetailResponse {
             audit,
-            runs: vec![gate, planner, security, perf, synth],
+            runs: vec![planner, security, perf, synth],
             findings: vec![f1, f2],
             workflow_url: "http://127.0.0.1:8233/namespaces/default/workflows/aud_1".to_string(),
         }),
@@ -1247,7 +1231,6 @@ fn graph_step_cards_show_per_step_finding_counts_and_keep_padding() {
     };
     let mut detail = DetailState::new("rev_counts");
     let edges = vec![
-        make_edge("gate", "planner", "", "solid"),
         make_edge("planner", "rev:a", "", "solid"),
         make_edge("planner", "rev:b", "", "solid"),
         make_edge("rev:a", "synthesizer", "", "solid"),
@@ -1287,7 +1270,6 @@ fn graph_step_cards_show_per_step_finding_counts_and_keep_padding() {
     detail.apply_detail(ReviewDetail {
         url: String::new(),
         audit_workflow_url: String::new(),
-        temporal_ui_url: String::new(),
         agent_online: false,
         review: make_review("rev_counts", "Counts test", "main", ReviewStatus::Open, 1),
         revisions: Vec::new(),
@@ -1303,13 +1285,6 @@ fn graph_step_cards_show_per_step_finding_counts_and_keep_padding() {
                 edges,
             ),
             runs: vec![
-                make_run(
-                    1,
-                    "gate",
-                    ReviewAuditNodeKind::Gate,
-                    "Gate",
-                    ReviewAuditRunStatus::Completed,
-                ),
                 make_run(
                     2,
                     "planner",

@@ -59,27 +59,6 @@ pub struct StoreStats {
     pub kb_benchmarks: i64,
 }
 
-/// Server metadata returned by `GET /api/v1/meta`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServerMeta {
-    /// Server build version string.
-    pub version: String,
-    /// Canonical public server URL.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub public_url: String,
-    /// Temporal Web UI base URL, if configured.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub temporal_ui_url: String,
-    /// True when Temporal workflows are configured.
-    #[serde(default)]
-    pub temporal_enabled: bool,
-    /// Database status string.
-    pub database_status: String,
-    /// Optional aggregate counts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stats: Option<StoreStats>,
-}
-
 /// Code review lifecycle state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -230,94 +209,6 @@ pub struct ReviewTestEntry {
     pub summary: String,
 }
 
-/// Collapsible code excerpt attached to a diagram node or review finding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ReviewDiagramReference {
-    /// Repository-relative file path.
-    pub file_path: String,
-    /// Optional symbol, function, or struct name.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub symbol: String,
-    /// 1-based starting line number (`0` if unknown).
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub start_line: i32,
-    /// 1-based ending line number.
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub end_line: i32,
-    /// Verbatim code snippet excerpt.
-    pub snippet: String,
-}
-
-/// Visual lane grouping container inside a structured review diagram.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ReviewDiagramGroup {
-    /// Unique group identifier inside the diagram.
-    pub id: String,
-    /// Group display title.
-    pub title: String,
-    /// Optional color tone.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub tone: String,
-}
-
-/// Step node inside a structured review diagram.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ReviewDiagramNode {
-    /// Unique node identifier inside the diagram.
-    pub id: String,
-    /// Optional parent group identifier.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub group: String,
-    /// Primary node label.
-    pub label: String,
-    /// Concise explanation shown inside the node card.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub detail: String,
-    /// Optional semantic badge role.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub role: String,
-    /// Optional cross-file code references.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub references: Vec<ReviewDiagramReference>,
-}
-
-/// Directed edge between two diagram nodes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ReviewDiagramEdge {
-    /// Source node identifier.
-    pub from: String,
-    /// Target node identifier.
-    pub to: String,
-    /// Optional connector label.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub label: String,
-    /// Optional connector style (`solid` or `dashed`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub style: String,
-}
-
-/// Structured flow diagram attached to a review revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ReviewDiagram {
-    /// Optional diagram title.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub title: String,
-    /// Optional one-sentence summary.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub subtitle: String,
-    /// Layout direction (`lr` or `tb`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub direction: String,
-    /// Optional swimlane containers.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<ReviewDiagramGroup>,
-    /// Ordered step nodes.
-    pub nodes: Vec<ReviewDiagramNode>,
-    /// Optional directed connections between nodes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub edges: Vec<ReviewDiagramEdge>,
-}
-
 /// Full metadata and notes for one review revision.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewRevision {
@@ -342,15 +233,6 @@ pub struct ReviewRevision {
     /// Verified test entries attached to this revision.
     #[serde(default)]
     pub tests: Vec<ReviewTestEntry>,
-    /// Optional structured diagram.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagram: Option<ReviewDiagram>,
-    /// Optional fallback Mermaid diagram source.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub diagram_mermaid: String,
-    /// Optional prior revision whose guidance was inherited.
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub guidance_from_revision: i32,
     /// Snapshot source kind.
     #[serde(default)]
     pub snapshot_origin: SnapshotOrigin,
@@ -550,9 +432,6 @@ pub struct ReviewDetail {
     /// Optional Temporal workflow URL for the newest audit.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub audit_workflow_url: String,
-    /// Optional Temporal Web UI base URL.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub temporal_ui_url: String,
     /// True when an implementing agent stream is online.
     #[serde(default)]
     pub agent_online: bool,
@@ -677,12 +556,6 @@ pub struct SaveReviewNotesRequest {
     /// Verified test entries attached to the revision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<ReviewTestEntry>,
-    /// Optional structured diagram.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diagram: Option<ReviewDiagram>,
-    /// Optional Mermaid diagram source.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub diagram_mermaid: String,
     /// Source agent identifier.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_agent: String,

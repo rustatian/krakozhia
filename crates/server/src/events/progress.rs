@@ -11,7 +11,6 @@ use krakozhia_protocol::audit::{
 
 const MAX_TRACKED_AUDITS: usize = 256;
 const MAX_TOMBSTONES: usize = 1024;
-const MAX_PROMPT_KEYS_PER_AUDIT: usize = 64;
 
 /// In-memory live progress snapshot for one running audit step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,8 +23,6 @@ pub struct LiveRunProgress {
     pub started_at: DateTime<Utc>,
     /// Timestamp of the latest heartbeat.
     pub updated_at: DateTime<Utc>,
-    /// True when the worker already uploaded a prompt archive for this step.
-    pub has_prompt: bool,
 }
 
 #[derive(Default)]
@@ -33,7 +30,6 @@ struct AuditProgressEntry {
     review_id: String,
     steps: HashMap<ReviewStep, LiveRunProgress>,
     cached_detail: Option<ReviewAuditDetailResponse>,
-    persisted_prompt_keys: HashSet<String>,
 }
 
 #[derive(Default)]
@@ -147,7 +143,6 @@ impl LiveProgressMap {
         let now = Utc::now();
         let stage = update.stage_message.trim();
         let session = update.session_id.trim();
-        let has_prompt = !update.prompt_key.trim().is_empty();
 
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(entry) = guard.touch_audit(audit, review) else {
@@ -160,7 +155,6 @@ impl LiveProgressMap {
             if !session.is_empty() {
                 prog.session_id = session.to_string();
             }
-            prog.has_prompt |= has_prompt;
             prog.updated_at = now;
         } else {
             entry.steps.insert(
@@ -170,7 +164,6 @@ impl LiveProgressMap {
                     session_id: session.to_string(),
                     started_at: now,
                     updated_at: now,
-                    has_prompt,
                 },
             );
         }
@@ -179,31 +172,6 @@ impl LiveProgressMap {
             detail
         });
         (true, cached)
-    }
-
-    /// Records a prompt key as needing DB registration, returning `true` only on first sight.
-    pub fn claim_prompt_key(&self, audit_id: &str, prompt_key: &str) -> bool {
-        let audit = audit_id.trim();
-        let key = prompt_key.trim();
-        if audit.is_empty() || key.is_empty() {
-            return false;
-        }
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(entry) = guard.by_audit.get_mut(audit) else {
-            return false;
-        };
-        if entry.persisted_prompt_keys.len() >= MAX_PROMPT_KEYS_PER_AUDIT {
-            return false;
-        }
-        entry.persisted_prompt_keys.insert(key.to_string())
-    }
-
-    /// Removes a prompt key claim so a failed DB registration can retry on the next heartbeat.
-    pub fn release_prompt_key(&self, audit_id: &str, prompt_key: &str) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = guard.by_audit.get_mut(audit_id.trim()) {
-            entry.persisted_prompt_keys.remove(prompt_key.trim());
-        }
     }
 
     /// Clears all transient progress and records a tombstone for a terminal or deleted audit.
@@ -257,7 +225,6 @@ fn apply_overlay_to_detail(
         if !prog.session_id.is_empty() {
             run.session_id = prog.session_id.clone();
         }
-        run.has_prompt |= prog.has_prompt;
         if prog.updated_at > run.updated_at {
             run.updated_at = prog.updated_at;
         }

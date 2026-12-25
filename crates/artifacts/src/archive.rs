@@ -30,7 +30,7 @@ const TAR_TRAILER_SLACK_BYTES: u64 = 64 * 1024;
 
 /// Size and entry limits enforced when packing or extracting `tar.zst` archives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ArchiveLimits {
+struct ArchiveLimits {
     /// Maximum allowed uncompressed bytes for one archive entry.
     pub max_entry_bytes: usize,
     /// Maximum allowed uncompressed bytes across all extracted entries.
@@ -167,18 +167,6 @@ pub async fn pack_skill_bundle_tar_zst_async(
     files: Vec<ReviewSkillFilePayload>,
 ) -> Result<PackedSkillBundle, ArtifactError> {
     tokio::task::spawn_blocking(move || pack_skill_bundle_tar_zst(&files)).await?
-}
-
-/// Packs validated raw skill files into a deterministic `.tar.zst` archive.
-pub fn pack_skill_tar_zst(files: &[ReviewSkillFilePayload]) -> Result<Bytes, ArtifactError> {
-    Ok(pack_skill_bundle_tar_zst(files)?.tarball)
-}
-
-/// Async wrapper for `pack_skill_tar_zst` running on Tokio's blocking pool.
-pub async fn pack_skill_tar_zst_async(
-    files: Vec<ReviewSkillFilePayload>,
-) -> Result<Bytes, ArtifactError> {
-    Ok(pack_skill_bundle_tar_zst_async(files).await?.tarball)
 }
 
 /// Unpacks a skill `.tar.zst` archive into raw payloads while preserving raw SHA-256 digests.
@@ -754,7 +742,7 @@ mod tests {
         ));
 
         let oversized = vec![0u8; MAX_SKILL_FILE_BYTES + 1];
-        assert!(pack_skill_tar_zst(&[skill_file("SKILL.md", &oversized, false)]).is_err());
+        assert!(pack_skill_bundle_tar_zst(&[skill_file("SKILL.md", &oversized, false)]).is_err());
 
         let tight_limits = ArchiveLimits {
             max_entry_bytes: 16,

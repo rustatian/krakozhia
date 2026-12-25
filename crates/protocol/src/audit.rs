@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
 use crate::finding::{
-    ReviewFinding, ReviewFindingHumanDecision, ReviewFindingLikelihood, ReviewFindingTriageStatus,
+    ReviewFinding, ReviewFindingLikelihood, ReviewFindingTriageStatus,
 };
 use crate::is_zero_i32;
 
@@ -230,14 +230,6 @@ impl ReviewStep {
             Self::Planner | Self::Codex | Self::General | Self::Synthesizer => None,
         }
     }
-
-    /// Returns true when this step produces raw findings during Pass 1.
-    pub const fn is_finding_producer(self) -> bool {
-        matches!(
-            self.node_kind(),
-            ReviewAuditNodeKind::Reviewer | ReviewAuditNodeKind::Specialist
-        )
-    }
 }
 
 /// Configured reviewer scope persisted per audit for deterministic retries.
@@ -398,8 +390,6 @@ impl ReviewAuditRunStatus {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewAuditNodeKind {
-    /// Deterministic Stage 0 diff gate.
-    Gate,
     /// LLM lens planner.
     Planner,
     /// Full-diff independent reviewer.
@@ -412,7 +402,6 @@ pub enum ReviewAuditNodeKind {
 }
 
 impl_str_enum!(ReviewAuditNodeKind, "audit node kind", {
-    Gate => "gate",
     Planner => "planner",
     Reviewer => "reviewer",
     Specialist => "specialist",
@@ -570,9 +559,6 @@ pub struct ReviewAuditRun {
     /// Error text when failed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error_message: String,
-    /// True when at least one prompt history record exists.
-    #[serde(default)]
-    pub has_prompt: bool,
     /// Node start timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<DateTime<Utc>>,
@@ -608,9 +594,6 @@ pub struct RunProgressUpdate {
     /// Active CLI session ID, if known.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_id: String,
-    /// Optional RustFS prompt archive key for this attempt.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub prompt_key: String,
     /// 1-based Temporal activity attempt number.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub attempt: i32,
@@ -628,28 +611,6 @@ pub struct InjectedContextItem {
     pub description: String,
     /// Materialized Markdown content.
     pub content_md: String,
-}
-
-/// Immutable prompt history row recorded for one audit node attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditPromptRecord {
-    /// Database row identifier.
-    pub id: i64,
-    /// Owning audit identifier.
-    pub audit_id: String,
-    /// Graph node key.
-    pub node_key: String,
-    /// Per-phase attempt number.
-    pub attempt: i32,
-    /// Prompt phase.
-    pub phase: ReviewAuditPromptPhase,
-    /// Rendered prompt Markdown.
-    pub prompt_md: String,
-    /// Injected context items.
-    #[serde(default)]
-    pub injected_context: Vec<InjectedContextItem>,
-    /// Creation timestamp.
-    pub created_at: DateTime<Utc>,
 }
 
 /// MCP input for `get_review_findings`.
@@ -680,19 +641,6 @@ pub struct StartAuditRequest {
     /// Optional subset of reviewer slugs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviewers: Vec<String>,
-}
-
-/// Observed failed reviewer entry passed during audit finalization.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FailedReviewerRun {
-    /// Reviewer slug.
-    pub reviewer: String,
-    /// Graph node key.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub node_key: String,
-    /// Redacted failure reason.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub error: String,
 }
 
 /// Per-finding verdict inside `triage_review_findings`.
@@ -727,20 +675,6 @@ pub struct TriageFindingsRequest {
     pub decisions: Vec<TriageDecisionInput>,
 }
 
-/// Request payload for `PATCH /api/v1/reviews/{id}/audits/{audit_id}/findings/{finding_id}/decision`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SetFindingDecisionRequest {
-    /// Human fix-queue decision.
-    pub decision: ReviewFindingHumanDecision,
-}
-
-/// Request payload for `POST /api/v1/reviews/{id}/findings/stage`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StageConfirmedRequest {
-    /// Audit identifier.
-    pub audit_id: String,
-}
-
 /// Request payload for `POST /api/v1/reviews/{id}/fix-plan`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitFixPlanRequest {
@@ -749,9 +683,6 @@ pub struct SubmitFixPlanRequest {
     /// Approved primary finding identifiers.
     #[serde(default)]
     pub approved_finding_ids: Vec<i64>,
-    /// Use currently staged decisions instead of `approved_finding_ids`.
-    #[serde(default)]
-    pub use_queued: bool,
 }
 
 /// MCP input for `mark_findings_fixed`.
@@ -873,9 +804,6 @@ pub struct SynthesizerOutput {
     /// Auto-dismissed noisy findings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dismissals: Vec<SynthesizerDismissal>,
-    /// Optional failure message when synthesis degraded gracefully.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub failed_message: String,
 }
 
 #[cfg(test)]

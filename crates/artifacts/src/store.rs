@@ -1,6 +1,7 @@
 //! RustFS (S3-compatible) client wrapper built on `object_store`.
 
 use std::fmt;
+#[cfg(test)]
 use std::io::Read as _;
 use std::sync::Arc;
 
@@ -143,7 +144,7 @@ impl ArtifactStore {
     }
 
     /// Downloads raw bytes stored at `key`, failing when the payload exceeds `max_bytes`.
-    pub async fn get_bytes_bounded(
+    async fn get_bytes_bounded(
         &self,
         key: &ArtifactKey,
         max_bytes: usize,
@@ -166,23 +167,6 @@ impl ArtifactStore {
             buf.extend_from_slice(&chunk);
         }
         Ok(Bytes::from(buf))
-    }
-
-    /// Returns true if `key` exists in the store.
-    pub async fn head(&self, key: &ArtifactKey) -> Result<bool, ArtifactError> {
-        match self.inner.head(&key.to_object_path()).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => Ok(false),
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    /// Deletes `key`, succeeding if the object is already absent.
-    pub async fn delete(&self, key: &ArtifactKey) -> Result<(), ArtifactError> {
-        match self.inner.delete(&key.to_object_path()).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(err) => Err(err.into()),
-        }
     }
 
     /// Deletes all objects matching `prefix`, returning the count removed.
@@ -243,23 +227,9 @@ impl ArtifactStore {
         .await??;
         self.put_bytes(key, Bytes::from(compressed)).await
     }
-
-    /// Downloads, decompresses, and parses bounded zstd JSON on a blocking thread.
-    pub async fn get_json_zst<T: DeserializeOwned + Send + 'static>(
-        &self,
-        key: &ArtifactKey,
-    ) -> Result<T, ArtifactError> {
-        let bytes = self
-            .get_bytes_bounded(key, MAX_ZSTD_JSON_BYTES as usize)
-            .await?;
-        tokio::task::spawn_blocking(move || {
-            let decoded = decode_bounded_json(&bytes)?;
-            Ok(serde_json::from_slice(&decoded)?)
-        })
-        .await?
-    }
 }
 
+#[cfg(test)]
 fn decode_bounded_json(compressed: &[u8]) -> Result<Vec<u8>, ArtifactError> {
     let decoder = zstd::stream::Decoder::new(compressed)?;
     let mut limited = decoder.take(MAX_ZSTD_JSON_BYTES + 1);
@@ -365,9 +335,7 @@ mod tests {
             note: "hello rustfs".to_string(),
         };
 
-        assert!(!store.head(&json_key).await.unwrap());
         store.put_json(&json_key, &sample).await.unwrap();
-        assert!(store.head(&json_key).await.unwrap());
         assert_eq!(store.get_json::<Sample>(&json_key).await.unwrap(), sample);
 
         store
@@ -379,14 +347,9 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            store.get_json_zst::<Sample>(&zst_key).await.unwrap(),
-            sample
-        );
-
-        store.delete(&json_key).await.unwrap();
-        assert!(store.get_bytes(&json_key).await.unwrap_err().is_not_found());
-        store.delete(&json_key).await.unwrap();
+        let compressed = store.get_bytes(&zst_key).await.unwrap();
+        let decoded = decode_bounded_json(&compressed).unwrap();
+        assert_eq!(serde_json::from_slice::<Sample>(&decoded).unwrap(), sample);
     }
 
     #[test]
@@ -478,13 +441,6 @@ mod tests {
 
         let get_err = store.get_bytes(&key).await.unwrap_err();
         assert!(!get_err.is_not_found(), "expected non-404, got {get_err:?}");
-        let head_err = store.head(&key).await.unwrap_err();
-        assert!(
-            !head_err.is_not_found(),
-            "expected non-404, got {head_err:?}"
-        );
-        let del_err = store.delete(&key).await.unwrap_err();
-        assert!(!del_err.is_not_found(), "expected non-404, got {del_err:?}");
         server.abort();
     }
 }

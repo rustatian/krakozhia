@@ -141,7 +141,6 @@ impl ProgressClient {
 struct ReporterState {
     session_id: String,
     stage: String,
-    prompt_key: String,
     last_push_at: Option<Instant>,
     last_sent_sid: String,
     push_task: Option<JoinHandle<()>>,
@@ -183,7 +182,6 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
         let state = Arc::new(Mutex::new(ReporterState {
             session_id: session_id.clone(),
             stage: stage.to_string(),
-            prompt_key: String::new(),
             last_push_at: None,
             last_sent_sid: session_id,
             push_task: None,
@@ -236,12 +234,6 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
         reporter
     }
 
-    /// Records the uploaded prompt archive key for subsequent progress updates.
-    pub fn set_prompt_key(&self, prompt_key: &str) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.prompt_key = prompt_key.to_string();
-    }
-
     /// Notes progress emitted by a reviewer CLI stream, throttling HTTP POSTs to 5s.
     pub fn note_progress(&self, session_id: &str, stage: &str) {
         if self.stop.is_cancelled() {
@@ -273,7 +265,6 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
                 RunProgressUpdate {
                     stage_message: guard.stage.clone(),
                     session_id: guard.session_id.clone(),
-                    prompt_key: guard.prompt_key.clone(),
                     attempt: self.attempt,
                 },
                 session_changed,
@@ -336,7 +327,6 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
             RunProgressUpdate {
                 stage_message: guard.stage.clone(),
                 session_id: guard.session_id.clone(),
-                prompt_key: guard.prompt_key.clone(),
                 attempt: self.attempt,
             }
         };

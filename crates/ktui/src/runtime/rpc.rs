@@ -297,7 +297,6 @@ pub(super) fn dispatch_effects(
                             review_id,
                             audit_id,
                             approved_finding_ids: live_confirmed_ids,
-                            use_queued: false,
                         })
                         .await
                         .map_err(|e| e.to_string());
@@ -460,7 +459,6 @@ mod tests {
         ReviewDetail {
             url: String::new(),
             audit_workflow_url: String::new(),
-            temporal_ui_url: String::new(),
             agent_online: false,
             review: Review {
                 id: id.to_string(),
@@ -493,9 +491,6 @@ mod tests {
                 step_summary_md: String::new(),
                 impact_md: String::new(),
                 tests: Vec::new(),
-                diagram: None,
-                diagram_mermaid: String::new(),
-                guidance_from_revision: 0,
                 snapshot_origin: SnapshotOrigin::Commit,
                 status: RevisionStatus::Ready,
                 source_agent: String::new(),
@@ -1251,7 +1246,6 @@ mod tests {
         let body = raw_req.split("\r\n\r\n").nth(1).expect("http body");
         let payload: serde_json::Value = serde_json::from_str(body).expect("json body");
         assert_eq!(payload["audit_id"], "aud_1");
-        assert_eq!(payload["use_queued"], false);
         assert_eq!(payload["approved_finding_ids"], serde_json::json!([10, 15]));
         let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await

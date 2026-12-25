@@ -7,8 +7,8 @@ use axum::http::{Request, StatusCode};
 use futures::future::BoxFuture;
 use krakozhia_artifacts::{ArtifactKey, ArtifactStore};
 use krakozhia_protocol::audit::{
-    AuditPromptRecord, ReviewAuditDetailResponse, ReviewAuditRunStatus, ReviewAuditStatus,
-    ReviewStep, ReviewerScope, RunProgressUpdate, StartAuditRequest,
+    ReviewAuditRunStatus, ReviewAuditStatus, ReviewStep, ReviewerScope, RunProgressUpdate,
+    StartAuditRequest,
 };
 use krakozhia_protocol::review::{
     CreateReviewRequest, ReviewDetail, ReviewFileInput, ReviewStatus, ReviewSummary,
@@ -246,7 +246,7 @@ async fn unscoped_routes_return_404_and_progress_registers_prompt_once_and_overl
         .await
         .unwrap();
 
-    // Progress POST registers prompt_key mid-run and overlays running state without DB mutation.
+    // Progress POST overlays running state without DB mutation.
     let prog_req = Request::builder()
         .method("POST")
         .uri(format!(
@@ -258,7 +258,6 @@ async fn unscoped_routes_return_404_and_progress_registers_prompt_once_and_overl
             serde_json::to_vec(&RunProgressUpdate {
                 stage_message: "Scanning src/lib.rs".to_string(),
                 session_id: "sess-live".to_string(),
-                prompt_key: prompt_key.to_string(),
                 attempt: 1,
             })
             .unwrap(),
@@ -284,41 +283,9 @@ async fn unscoped_routes_return_404_and_progress_registers_prompt_once_and_overl
             .status
             == ReviewAuditRunStatus::Queued
     );
-
-    let get_resp = call_app(
-        &router,
-        Request::builder()
-            .method("GET")
-            .uri(format!("/api/v1/reviews/{review_id}/audits/{audit_id}"))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(get_resp.status(), StatusCode::OK);
-    let decorated: ReviewAuditDetailResponse =
-        serde_json::from_slice(&to_bytes(get_resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let mut decorated = raw_db.clone();
+    state.hub.overlay_audit_detail(&mut decorated);
     assert_eq!(decorated.audit.status, ReviewAuditStatus::Reviewing);
-
-    let prompts_resp = call_app(
-        &router,
-        Request::builder()
-            .method("GET")
-            .uri(format!(
-                "/api/v1/reviews/{review_id}/audits/{audit_id}/prompts"
-            ))
-            .body(Body::empty())
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(prompts_resp.status(), StatusCode::OK);
-    let prompts: Vec<AuditPromptRecord> = serde_json::from_slice(
-        &to_bytes(prompts_resp.into_body(), usize::MAX)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(prompts.len(), 1);
-    assert_eq!(prompts[0].prompt_md, "hello prompt");
 
     // Tombstone ignores late progress updates after clearing audit.
     state.hub.clear_audit_progress(&audit_id);

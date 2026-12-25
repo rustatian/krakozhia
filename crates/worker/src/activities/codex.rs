@@ -72,7 +72,6 @@ pub(crate) async fn finish_step_execution<R: ActivityRuntime>(
                 FailureAction::Terminal(error) => Ok(StepOutcome::Failed {
                     step,
                     error,
-                    prompt_key: exec.prompt_key,
                     session_id: exec.session_id,
                     started_at: Some(exec.started_at),
                     finished_at: Some(exec.finished_at),
@@ -88,7 +87,6 @@ pub(crate) async fn finish_step_execution<R: ActivityRuntime>(
                 FailureAction::Terminal(error) => Ok(StepOutcome::Failed {
                     step,
                     error,
-                    prompt_key: exec.prompt_key,
                     session_id: exec.session_id,
                     started_at: Some(exec.started_at),
                     finished_at: Some(exec.finished_at),
@@ -108,7 +106,6 @@ pub(crate) async fn finish_step_execution<R: ActivityRuntime>(
                     FailureAction::Terminal(error) => Ok(StepOutcome::Failed {
                         step,
                         error,
-                        prompt_key: exec.prompt_key,
                         session_id: exec.session_id,
                         started_at: Some(exec.started_at),
                         finished_at: Some(exec.finished_at),
@@ -155,7 +152,6 @@ pub(crate) async fn finish_step_execution<R: ActivityRuntime>(
         step,
         output_key: output_key.to_string(),
         finding_count,
-        prompt_key: exec.prompt_key,
         session_id: exec.session_id,
         started_at: Some(exec.started_at),
         finished_at: Some(exec.finished_at),

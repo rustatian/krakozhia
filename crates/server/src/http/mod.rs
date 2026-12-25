@@ -13,7 +13,7 @@ use krakozhia_artifacts::ArtifactStore;
 use krakozhia_protocol::audit::ReviewAuditStatus;
 use krakozhia_protocol::error::{ApiError, ErrorEnvelope, validate_review_id};
 use krakozhia_protocol::events::ReviewEvent;
-use krakozhia_protocol::review::{HealthResponse, MAX_HTTP_BODY_BYTES, ServerMeta};
+use krakozhia_protocol::review::{HealthResponse, MAX_HTTP_BODY_BYTES};
 use krakozhia_store::{Store, StoreError};
 use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
@@ -202,7 +202,6 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
         .route("/metrics", get(handle_metrics))
         .route("/reviews/{id}", get(handle_review_hint))
         .route_service("/mcp", mcp_service)
-        .route("/api/v1/meta", get(handle_meta))
         .route(
             "/api/v1/workspace/events",
             get(reviews::handle_workspace_events),
@@ -229,31 +228,15 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
         )
         .route(
             "/api/v1/reviews/{id}/audits",
-            get(audits::handle_list_audits).post(audits::handle_start_audit),
-        )
-        .route(
-            "/api/v1/reviews/{id}/audits/{audit_id}",
-            get(audits::handle_get_audit),
+            post(audits::handle_start_audit),
         )
         .route(
             "/api/v1/reviews/{id}/audits/{audit_id}/cancel",
             post(audits::handle_cancel_audit),
         )
         .route(
-            "/api/v1/reviews/{id}/audits/{audit_id}/prompts",
-            get(audits::handle_get_audit_prompts),
-        )
-        .route(
             "/api/v1/reviews/{id}/audits/{audit_id}/steps/{step}/progress",
             post(audits::handle_step_progress),
-        )
-        .route(
-            "/api/v1/reviews/{id}/audits/{audit_id}/findings/{finding_id}/decision",
-            patch(audits::handle_set_finding_decision),
-        )
-        .route(
-            "/api/v1/reviews/{id}/findings/stage",
-            post(audits::handle_stage_confirmed_findings),
         )
         .route(
             "/api/v1/reviews/{id}/fix-plan",
@@ -272,9 +255,7 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
         )
         .route(
             "/api/v1/kb/projects/{slug}",
-            get(kb::handle_get_project)
-                .patch(kb::handle_patch_project)
-                .delete(kb::handle_delete_project),
+            axum::routing::delete(kb::handle_delete_project),
         )
         .route(
             "/api/v1/kb/docs",
@@ -294,6 +275,7 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
             get(kb::handle_compare_benchmarks),
         )
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
+        // Bound both the decompressed body (above) and the compressed wire body (below).
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
         .layer(RequestDecompressionLayer::new().gzip(true))
         .layer(RequestBodyLimitLayer::new(MAX_HTTP_BODY_BYTES))
@@ -378,27 +360,4 @@ async fn handle_review_hint(Path(id): Path<String>) -> Response {
         format!("Open this review in Rex: ktui {id}\n"),
     )
         .into_response()
-}
-
-async fn handle_meta(State(state): State<AppState>) -> Json<ServerMeta> {
-    let (database_status, stats) =
-        match tokio::time::timeout(Duration::from_secs(3), state.store.ping()).await {
-            Ok(Ok(())) => {
-                let stats = tokio::time::timeout(Duration::from_secs(3), state.store.stats())
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
-                ("ok".to_string(), stats)
-            }
-            Ok(Err(err)) => (err.to_string(), None),
-            Err(_) => ("database ping timed out".to_string(), None),
-        };
-    Json(ServerMeta {
-        version: state.version,
-        public_url: state.public_url,
-        temporal_ui_url: state.temporal_ui_url,
-        temporal_enabled: state.launcher.is_some(),
-        database_status,
-        stats,
-    })
 }

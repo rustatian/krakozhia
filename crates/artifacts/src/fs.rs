@@ -47,7 +47,7 @@ pub fn validate_relative_path(raw: &str) -> Result<String, ArtifactError> {
 }
 
 /// Resolves `rel_path` strictly inside `root`, rejecting traversal and symlink escapes.
-pub fn contained_target(root: &Path, rel_path: &str) -> Result<PathBuf, ArtifactError> {
+fn contained_target(root: &Path, rel_path: &str) -> Result<PathBuf, ArtifactError> {
     let clean = validate_relative_path(rel_path)?;
     let abs_root = absolutize(root)?;
     let mut current = abs_root.clone();
@@ -106,14 +106,14 @@ pub fn create_dir_all_private(dir: &Path) -> io::Result<()> {
 
 /// Sets POSIX file permissions on Unix; no-op elsewhere.
 #[cfg(unix)]
-pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 /// Sets POSIX file permissions on Unix; no-op elsewhere.
 #[cfg(not(unix))]
-pub fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 

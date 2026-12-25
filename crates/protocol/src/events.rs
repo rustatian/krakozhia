@@ -35,8 +35,6 @@ pub enum StreamRole {
     /// Passive human or TUI viewer stream.
     #[default]
     Viewer,
-    /// Legacy alias for passive observer stream.
-    Watcher,
 }
 
 /// Initial state emitted when a client connects to a review event stream.

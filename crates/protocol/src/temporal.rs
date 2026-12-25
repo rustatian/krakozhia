@@ -150,9 +150,6 @@ pub struct AuditManifest {
     /// Recorded test entries at audit start.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<ReviewTestEntry>,
-    /// Optional Mermaid diagram source at audit start.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub diagram_mermaid: String,
     /// Count of deterministic review bundles.
     #[serde(default)]
     pub bundle_count: usize,
@@ -400,9 +397,6 @@ pub struct PlanOutcome {
     /// Omitted specialist lenses with reasons.
     #[serde(default)]
     pub skipped: Vec<SkippedSpecialist>,
-    /// Optional RustFS prompt archive key.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub prompt_key: String,
     /// CLI session ID captured during planning.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_id: String,
@@ -426,9 +420,6 @@ pub enum StepOutcome {
         output_key: String,
         /// Number of findings emitted by this step.
         finding_count: usize,
-        /// RustFS key for compressed `PromptArchive`.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        prompt_key: String,
         /// Latest CLI session ID for resume.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session_id: String,
@@ -439,15 +430,12 @@ pub enum StepOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finished_at: Option<DateTime<Utc>>,
     },
-    /// Step hit a terminal error while preserving session and prompt archive key.
+    /// Step hit a terminal error while preserving session ID.
     Failed {
         /// Executed step.
         step: ReviewStep,
         /// Redacted error summary.
         error: String,
-        /// RustFS key for compressed `PromptArchive`, if uploaded.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        prompt_key: String,
         /// Latest CLI session ID, if started.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session_id: String,
@@ -468,9 +456,6 @@ pub enum SynthesisOutcome {
     Succeeded {
         /// RustFS key for sanitized `SynthesizerOutput`.
         output_key: String,
-        /// RustFS key for compressed `PromptArchive`.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        prompt_key: String,
         /// Latest CLI session ID.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session_id: String,
@@ -485,9 +470,6 @@ pub enum SynthesisOutcome {
     Failed {
         /// Redacted error summary.
         error: String,
-        /// RustFS key for compressed `PromptArchive`, if uploaded.
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        prompt_key: String,
         /// Latest CLI session ID, if started.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         session_id: String,

@@ -81,7 +81,6 @@ pub fn sanitize_synthesis_output(
             summary_md: raw.summary_md.trim().to_string(),
             clusters: flattened,
             dismissals,
-            failed_message: raw.failed_message.trim().to_string(),
         },
         dropped_count,
     }
@@ -179,7 +178,6 @@ mod tests {
                     reason: "unknown".to_string(),
                 },
             ],
-            failed_message: String::new(),
         };
         let sanitized = sanitize_synthesis_output(&raw, &valid);
         assert_eq!(sanitized.dropped_count, 3);

@@ -41,7 +41,6 @@ impl ReviewOps for FakeOps {
             step: ReviewStep::Codex,
             output_key: "audits/a/steps/codex.json".to_string(),
             finding_count: 1,
-            prompt_key: String::new(),
             session_id: "s-codex".to_string(),
             started_at: None,
             finished_at: None,
@@ -87,7 +86,6 @@ impl ReviewOps for FakeOps {
             step: ReviewStep::General,
             output_key: "audits/a/steps/general.json".to_string(),
             finding_count: 1,
-            prompt_key: String::new(),
             session_id: "s-gen".to_string(),
             started_at: None,
             finished_at: None,
@@ -110,7 +108,6 @@ impl ReviewOps for FakeOps {
             step: lens.to_step(),
             output_key: format!("audits/a/steps/{}.json", lens.as_str()),
             finding_count: 1,
-            prompt_key: String::new(),
             session_id: String::new(),
             started_at: None,
             finished_at: None,
@@ -127,7 +124,6 @@ impl ReviewOps for FakeOps {
             .push(format!("synth:{}", input.step_outputs.len()));
         Ok(SynthesisOutcome::Succeeded {
             output_key: "audits/a/synthesis/tok.json".to_string(),
-            prompt_key: String::new(),
             session_id: "s-synth".to_string(),
             started_at: None,
             finished_at: None,

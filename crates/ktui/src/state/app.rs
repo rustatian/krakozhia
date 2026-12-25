@@ -573,7 +573,6 @@ mod tests {
             session_id: String::new(),
             summary_md: String::new(),
             error_message: String::new(),
-            has_prompt: false,
             started_at: None,
             finished_at: None,
             updated_at: ts(1_000),
@@ -633,7 +632,6 @@ mod tests {
         ReviewDetail {
             url: String::new(),
             audit_workflow_url: String::new(),
-            temporal_ui_url: String::new(),
             agent_online: false,
             review: Review {
                 id: "rev_1".to_string(),
@@ -666,9 +664,6 @@ mod tests {
                 step_summary_md: String::new(),
                 impact_md: String::new(),
                 tests: Vec::new(),
-                diagram: None,
-                diagram_mermaid: String::new(),
-                guidance_from_revision: 0,
                 snapshot_origin: SnapshotOrigin::Commit,
                 status: RevisionStatus::Ready,
                 source_agent: String::new(),

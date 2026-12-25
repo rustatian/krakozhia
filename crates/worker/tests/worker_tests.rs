@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use krakozhia_artifacts::{
-    ArtifactKey, ArtifactStore, pack_revision_files_tar_zst, pack_skill_tar_zst,
+    ArtifactKey, ArtifactStore, pack_revision_files_tar_zst, pack_skill_bundle_tar_zst,
 };
 use krakozhia_protocol::audit::{ReviewAuditMode, ReviewStep};
 use krakozhia_protocol::review::{FileChangeType, ReviewFileInput};
@@ -15,7 +15,7 @@ use krakozhia_protocol::skill::{
     ReviewSkillFileDigest, ReviewSkillFilePayload, compute_skill_content_hash,
 };
 use krakozhia_protocol::temporal::{
-    AuditManifest, AuditManifestGate, AuditManifestSkill, PlanReviewInput, PromptArchive,
+    AuditManifest, AuditManifestGate, AuditManifestSkill, PlanReviewInput,
     StepFindingsOutput, StepOutcome, StepOutputRef, SynthesisOutcome, SynthesizeInput,
 };
 use krakozhia_worker::activities::WorkerState;
@@ -106,13 +106,14 @@ async fn seed_manifest(
     );
     let skill_key = ArtifactKey::skill_bundle("sample", &skill_hash).unwrap();
     if !include_missing_skill {
-        let tar = pack_skill_tar_zst(&[ReviewSkillFilePayload {
+        let tar = pack_skill_bundle_tar_zst(&[ReviewSkillFilePayload {
             rel_path: "SKILL.md".to_string(),
             content: skill_md.to_vec(),
             executable: false,
             sha256: sha,
         }])
-        .unwrap();
+        .unwrap()
+        .tarball;
         artifacts.put_bytes(&skill_key, tar).await.unwrap();
     }
 
@@ -278,7 +279,6 @@ async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
         step,
         output_key,
         finding_count,
-        prompt_key,
         session_id,
         ..
     } = codex_out
@@ -294,28 +294,9 @@ async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
         .await
         .unwrap();
     assert!(saved.findings[0].anchor_verified);
-
-    let archive: PromptArchive = artifacts
-        .get_json_zst(&ArtifactKey::parse(&prompt_key).unwrap())
-        .await
-        .unwrap();
-    assert!(
-        archive
-            .injected_context
-            .iter()
-            .any(|i| i.name == "DESIGN_DOC.md" && i.content_md.contains("Spec text"))
-    );
-    assert!(
-        archive
-            .injected_context
-            .iter()
-            .any(|i| i.name == "IMPACT.md" && i.content_md.contains("Caller line"))
-    );
-    assert!(
-        archive
-            .injected_context
-            .iter()
-            .any(|i| i.kind == "skill_overlay" && i.content_md == "Overlay note")
+    assert_eq!(
+        artifacts.delete_prefix("audits/aud_1/prompts/").await.unwrap(),
+        1
     );
 
     let plan_out = run_plan_review(

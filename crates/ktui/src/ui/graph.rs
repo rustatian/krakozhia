@@ -379,12 +379,11 @@ fn shows_finding_count(node: &GraphNodeView) -> bool {
                     | ReviewAuditNodeKind::Specialist
                     | ReviewAuditNodeKind::Synthesizer
             )
-            && !matches!(node.node_key.as_str(), "gate" | "planner"))
+            && node.node_key != "planner")
 }
 
 const fn node_kind_label(kind: ReviewAuditNodeKind) -> &'static str {
     match kind {
-        ReviewAuditNodeKind::Gate => "gate",
         ReviewAuditNodeKind::Planner => "planner",
         ReviewAuditNodeKind::Reviewer => "reviewer",
         ReviewAuditNodeKind::Specialist => "specialist",
@@ -508,9 +507,7 @@ fn draw_node_card(
             }
         } else {
             let mut meta_parts = Vec::new();
-            if node.node_kind == ReviewAuditNodeKind::Gate {
-                meta_parts.push("deterministic".to_string());
-            } else if let Some(note) = node.note.as_deref() {
+            if let Some(note) = node.note.as_deref() {
                 meta_parts.push(single_line_excerpt(note, text_w));
             } else {
                 if !node.assigned_skills.is_empty() {
@@ -565,18 +562,11 @@ fn render_selected_bar(
         return;
     };
 
-    let mut line1_parts = vec![if node.node_kind == ReviewAuditNodeKind::Gate {
-        format!(
-            "{} (gate, deterministic)",
-            sanitize_terminal_text(&node.node_key)
-        )
-    } else {
-        format!(
-            "{} ({})",
-            sanitize_terminal_text(&node.node_key),
-            node_kind_label(node.node_kind)
-        )
-    }];
+    let mut line1_parts = vec![format!(
+        "{} ({})",
+        sanitize_terminal_text(&node.node_key),
+        node_kind_label(node.node_kind)
+    )];
     if !node.model.is_empty() {
         line1_parts.push(format!("model:{}", sanitize_terminal_text(&node.model)));
     }

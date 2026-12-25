@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 
 use krakozhia_protocol::error::{ApiError, ErrorCode};
-use krakozhia_protocol::finding::ReviewFindingReference;
 use krakozhia_protocol::review::StoreStats;
 use krakozhia_protocol::secrets::{redact_error, scan_secrets};
 use sqlx::PgPool;
@@ -21,17 +20,15 @@ pub mod workspace;
 
 pub use reviews::{
     AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, MarkFindingsFixedResult,
-    NewRevisionParams, PendingAuditWakeup, RecordedPrompt, ReviewState, ReviewWatchState,
-    SaveAuditResultInput, SavePlanResult, SaveStepResult, SaveSynthesisResult, StepFindingRecord,
-    StoredAudit, StoredPromptRecord, StoredRevision,
+    NewRevisionParams, PendingAuditWakeup, ReviewState, ReviewWatchState, SaveAuditResultInput,
+    SavePlanResult, SaveStepResult, SaveSynthesisResult, StepFindingRecord, StoredAudit,
+    StoredRevision,
 };
 pub use skills::{
     SkillFilter, StoredSkill, UpsertSkillMetadataParams, UpsertSkillOutcome,
     ValidatedSkillMetadata, validate_skill_metadata_inputs,
 };
 
-const MAX_CODE_REFERENCES: usize = 12;
-const MAX_REFERENCE_SNIPPET_BYTES: usize = 8 * 1024;
 const MAX_AUDIT_ERROR_CHARS: usize = 800;
 
 /// Error returned by PostgreSQL store operations.
@@ -228,41 +225,6 @@ pub(crate) fn normalize_review_path(raw: &str) -> Result<String, StoreError> {
 
 pub(crate) fn sanitize_audit_error(raw: &str) -> String {
     redact_error(raw, MAX_AUDIT_ERROR_CHARS).trim().to_string()
-}
-
-pub(crate) fn normalize_code_references(
-    refs: &[ReviewFindingReference],
-) -> Result<Vec<ReviewFindingReference>, StoreError> {
-    let mut out = Vec::with_capacity(refs.len().min(MAX_CODE_REFERENCES));
-    for item in refs.iter().take(MAX_CODE_REFERENCES) {
-        let file_path = item.file_path.trim();
-        if file_path.is_empty() {
-            continue;
-        }
-        let clean_path = normalize_review_path(file_path)?;
-        let mut snippet = item.snippet.clone();
-        if snippet.len() > MAX_REFERENCE_SNIPPET_BYTES {
-            let mut cut = MAX_REFERENCE_SNIPPET_BYTES;
-            while !snippet.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            snippet.truncate(cut);
-        }
-        let start_line = item.start_line.max(0);
-        let end_line = if item.end_line > 0 {
-            item.end_line.max(start_line)
-        } else {
-            start_line
-        };
-        out.push(ReviewFindingReference {
-            file_path: clean_path,
-            symbol: item.symbol.trim().to_string(),
-            start_line,
-            end_line,
-            snippet,
-        });
-    }
-    Ok(out)
 }
 
 pub(crate) fn normalize_string_list(values: &[String]) -> Vec<String> {

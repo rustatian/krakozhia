@@ -69,27 +69,26 @@ async fn migration_046_replaces_legacy_tables_with_jsonb_reviews() {
 #[tokio::test]
 async fn review_ordering_save_audit_idempotency_retry_cas_and_triage_guards() {
     let db = TestDb::new().await;
-    let r_arch = db
-        .store
-        .create_review(
-            "krakozhia",
-            &sample_params("Archived", "revisions/a/1/snapshot.tar.zst"),
-        )
-        .await
-        .unwrap();
+    let now = chrono::Utc::now();
+    let r_arch_state = krakozhia_store::ReviewState::create(
+        "krakozhia",
+        &sample_params("Archived", "revisions/a/1/snapshot.tar.zst"),
+        now,
+    )
+    .unwrap();
+    let r_arch = db.store.insert_review_state(&r_arch_state).await.unwrap();
     db.store
         .update_review_status(&r_arch.review.id, ReviewStatus::Archived, None)
         .await
         .unwrap();
 
-    let r_app = db
-        .store
-        .create_review(
-            "krakozhia",
-            &sample_params("Approved", "revisions/b/1/snapshot.tar.zst"),
-        )
-        .await
-        .unwrap();
+    let r_app_state = krakozhia_store::ReviewState::create(
+        "krakozhia",
+        &sample_params("Approved", "revisions/b/1/snapshot.tar.zst"),
+        now,
+    )
+    .unwrap();
+    let r_app = db.store.insert_review_state(&r_app_state).await.unwrap();
     db.store
         .save_review_notes(
             &SaveReviewNotesRequest {
@@ -106,14 +105,13 @@ async fn review_ordering_save_audit_idempotency_retry_cas_and_triage_guards() {
         .await
         .unwrap();
 
-    let r_open = db
-        .store
-        .create_review(
-            "krakozhia",
-            &sample_params("Open", "revisions/c/1/snapshot.tar.zst"),
-        )
-        .await
-        .unwrap();
+    let r_open_state = krakozhia_store::ReviewState::create(
+        "krakozhia",
+        &sample_params("Open", "revisions/c/1/snapshot.tar.zst"),
+        now,
+    )
+    .unwrap();
+    let r_open = db.store.insert_review_state(&r_open_state).await.unwrap();
     db.store
         .save_review_notes(
             &SaveReviewNotesRequest {
@@ -191,7 +189,6 @@ async fn review_ordering_save_audit_idempotency_retry_cas_and_triage_guards() {
                         },
                     },
                 ],
-                prompt_key: "audits/a/prompts/codex-full/attempt-1-t.json.zst".to_string(),
                 session_id: String::new(),
                 started_at: None,
                 finished_at: None,
@@ -201,7 +198,6 @@ async fn review_ordering_save_audit_idempotency_retry_cas_and_triage_guards() {
                 succeeded: false,
                 error_message: "boom".to_string(),
                 findings: Vec::new(),
-                prompt_key: String::new(),
                 session_id: String::new(),
                 started_at: None,
                 finished_at: None,
@@ -219,7 +215,6 @@ async fn review_ordering_save_audit_idempotency_retry_cas_and_triage_guards() {
                     finding_id: 2,
                     reason: "unanchored".to_string(),
                 }],
-                failed_message: String::new(),
             }),
             ..Default::default()
         }),

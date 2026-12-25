@@ -478,7 +478,6 @@ mod tests {
             session_id: String::new(),
             summary_md: String::new(),
             error_message: String::new(),
-            has_prompt: false,
             started_at: None,
             finished_at: None,
             updated_at: ts(100),
@@ -582,7 +581,6 @@ mod tests {
         detail.apply_detail(ReviewDetail {
             url: String::new(),
             audit_workflow_url: String::new(),
-            temporal_ui_url: String::new(),
             agent_online: false,
             review,
             revisions: vec![
@@ -612,9 +610,6 @@ mod tests {
                 step_summary_md: String::new(),
                 impact_md: String::new(),
                 tests: Vec::new(),
-                diagram: None,
-                diagram_mermaid: String::new(),
-                guidance_from_revision: 0,
                 snapshot_origin: SnapshotOrigin::Commit,
                 status: RevisionStatus::Ready,
                 source_agent: String::new(),
@@ -653,8 +648,8 @@ mod tests {
                     ),
                     make_run(
                         2,
-                        "gate:lint",
-                        ReviewAuditNodeKind::Gate,
+                        "planner",
+                        ReviewAuditNodeKind::Planner,
                         ReviewAuditRunStatus::Queued,
                     ),
                 ],

@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::{
-    MarkFindingsFixedRequest, ReviewAuditDetailResponse, ReviewAuditStatus,
-    SetFindingDecisionRequest, StageConfirmedRequest, SubmitFixPlanRequest, TriageFindingsRequest,
+    MarkFindingsFixedRequest, ReviewAuditDetailResponse, ReviewAuditStatus, SubmitFixPlanRequest,
+    TriageFindingsRequest,
 };
 use krakozhia_protocol::finding::{ReviewFindingHumanDecision, ReviewFindingTriageStatus};
 
@@ -98,67 +98,6 @@ impl ReviewState {
         Ok(detail)
     }
 
-    /// Updates human fix-queue decision on one primary finding.
-    pub fn set_finding_decision(
-        &mut self,
-        audit_id: &str,
-        finding_id: i64,
-        req: &SetFindingDecisionRequest,
-        now: DateTime<Utc>,
-    ) -> Result<ReviewAuditDetailResponse, StoreError> {
-        let stored = self.audit_mut(audit_id)?;
-        if stored.audit.status.is_terminal() {
-            return Err(StoreError::Conflict(format!(
-                "cannot update finding decision on a \"{}\" audit",
-                stored.audit.status.as_str()
-            )));
-        }
-        let Some(finding) = stored.findings.iter_mut().find(|f| f.id == finding_id) else {
-            return Err(StoreError::NotFound(format!(
-                "finding {finding_id} not found on audit \"{audit_id}\""
-            )));
-        };
-        if finding.duplicate_of_id.is_some() {
-            return Err(StoreError::Conflict(
-                "cannot set human decision on a duplicate finding".to_string(),
-            ));
-        }
-        finding.human_decision = req.decision;
-        finding.updated_at = now;
-        stored.audit.updated_at = now;
-        let detail = to_audit_detail(stored);
-        self.review.updated_at = now;
-        Ok(detail)
-    }
-
-    /// Stages all confirmed primary pending findings as approved for fixing.
-    pub fn stage_confirmed_findings(
-        &mut self,
-        req: &StageConfirmedRequest,
-        now: DateTime<Utc>,
-    ) -> Result<ReviewAuditDetailResponse, StoreError> {
-        let stored = self.audit_mut(req.audit_id.trim())?;
-        if stored.audit.status.is_terminal() {
-            return Err(StoreError::Conflict(format!(
-                "cannot stage findings on a \"{}\" audit",
-                stored.audit.status.as_str()
-            )));
-        }
-        for f in &mut stored.findings {
-            if f.duplicate_of_id.is_none()
-                && f.triage_status == ReviewFindingTriageStatus::Confirmed
-                && f.human_decision == ReviewFindingHumanDecision::Pending
-            {
-                f.human_decision = ReviewFindingHumanDecision::Approved;
-                f.updated_at = now;
-            }
-        }
-        stored.audit.updated_at = now;
-        let detail = to_audit_detail(stored);
-        self.review.updated_at = now;
-        Ok(detail)
-    }
-
     /// Finalizes the human fix plan and moves the audit to `fixes_approved` or `completed`.
     pub fn submit_fix_plan(
         &mut self,
@@ -174,28 +113,18 @@ impl ReviewState {
         }
 
         let mut approved_count = 0usize;
-        if req.use_queued {
-            for f in &stored.findings {
-                if f.duplicate_of_id.is_none()
-                    && f.human_decision == ReviewFindingHumanDecision::Approved
-                {
-                    approved_count += 1;
-                }
+        let approved_set: HashSet<i64> = req.approved_finding_ids.iter().copied().collect();
+        for f in &mut stored.findings {
+            if f.duplicate_of_id.is_some() {
+                continue;
             }
-        } else {
-            let approved_set: HashSet<i64> = req.approved_finding_ids.iter().copied().collect();
-            for f in &mut stored.findings {
-                if f.duplicate_of_id.is_some() {
-                    continue;
-                }
-                if approved_set.contains(&f.id) {
-                    f.human_decision = ReviewFindingHumanDecision::Approved;
-                    approved_count += 1;
-                } else {
-                    f.human_decision = ReviewFindingHumanDecision::Rejected;
-                }
-                f.updated_at = now;
+            if approved_set.contains(&f.id) {
+                f.human_decision = ReviewFindingHumanDecision::Approved;
+                approved_count += 1;
+            } else {
+                f.human_decision = ReviewFindingHumanDecision::Rejected;
             }
+            f.updated_at = now;
         }
 
         stored.audit.status = if approved_count == 0 {
@@ -402,7 +331,6 @@ mod tests {
                                     ..Default::default()
                                 },
                             }],
-                            prompt_key: String::new(),
                             session_id: String::new(),
                             started_at: None,
                             finished_at: None,
@@ -412,7 +340,6 @@ mod tests {
                             succeeded: false,
                             error_message: "timeout".to_string(),
                             findings: Vec::new(),
-                            prompt_key: String::new(),
                             session_id: String::new(),
                             started_at: None,
                             finished_at: None,
@@ -486,63 +413,5 @@ mod tests {
             now,
         );
         assert!(matches!(err, Err(StoreError::InvalidArgument(_))));
-    }
-
-    #[test]
-    fn prompt_key_registration_is_idempotent_and_monotonic() {
-        let now = Utc::now();
-        let mut state = ReviewState::create("krakozhia", &sample_params("k"), now).expect("create");
-        let audit_id = state
-            .create_audit(
-                &StartAuditRequest {
-                    revision: 1,
-                    ..Default::default()
-                },
-                ReviewerScope::CodexOnly,
-                false,
-                false,
-                now,
-            )
-            .expect("audit")
-            .detail
-            .expect("detail")
-            .audit
-            .id;
-
-        let first = state
-            .record_prompt_key(
-                &audit_id,
-                ReviewStep::Codex,
-                "audits/a/prompts/1.json.zst",
-                1,
-                now,
-            )
-            .expect("first prompt");
-        assert!(first.inserted);
-        assert_eq!(first.record.attempt, 1);
-
-        let dup = state
-            .record_prompt_key(
-                &audit_id,
-                ReviewStep::Codex,
-                "audits/a/prompts/1.json.zst",
-                2,
-                now,
-            )
-            .expect("dup prompt");
-        assert!(!dup.inserted);
-        assert_eq!(dup.record.attempt, 1);
-
-        let second = state
-            .record_prompt_key(
-                &audit_id,
-                ReviewStep::Codex,
-                "audits/a/prompts/2.json.zst",
-                4,
-                now,
-            )
-            .expect("second prompt");
-        assert!(second.inserted);
-        assert_eq!(second.record.attempt, 4);
     }
 }

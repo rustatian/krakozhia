@@ -2,9 +2,8 @@
 
 use chrono::Utc;
 use krakozhia_protocol::audit::{
-    MarkFindingsFixedRequest, ReviewAudit, ReviewAuditDetailResponse, ReviewStep, ReviewerScope,
-    SetFindingDecisionRequest, StageConfirmedRequest, StartAuditRequest, SubmitFixPlanRequest,
-    TriageFindingsRequest,
+    MarkFindingsFixedRequest, ReviewAudit, ReviewAuditDetailResponse, ReviewerScope,
+    StartAuditRequest, SubmitFixPlanRequest, TriageFindingsRequest,
 };
 use krakozhia_protocol::review::{
     Review, ReviewDetail, ReviewStatus, ReviewSummary, SaveReviewNotesRequest,
@@ -14,23 +13,12 @@ use sqlx::{Postgres, Row, Transaction};
 
 use super::model::{
     AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, MarkFindingsFixedResult,
-    NewRevisionParams, PendingAuditWakeup, RecordedPrompt, ReviewState, ReviewWatchState,
-    SaveAuditResultInput, StoredFile, StoredPromptRecord,
+    NewRevisionParams, PendingAuditWakeup, ReviewState, ReviewWatchState, SaveAuditResultInput,
+    StoredFile,
 };
 use crate::{Store, StoreError, format_review_url};
 
 impl Store {
-    /// Creates a new review row with revision 1 metadata in the JSONB `reviews` table.
-    pub async fn create_review(
-        &self,
-        project: &str,
-        params: &NewRevisionParams,
-    ) -> Result<ReviewState, StoreError> {
-        let now = Utc::now();
-        let state = ReviewState::create(project, params, now)?;
-        self.insert_review_state(&state).await
-    }
-
     /// Inserts an already-validated `ReviewState` row into the JSONB `reviews` table.
     pub async fn insert_review_state(
         &self,
@@ -256,34 +244,6 @@ impl Store {
         Ok(res)
     }
 
-    /// Registers a RustFS prompt archive key idempotently for `(step, phase, artifact_key)`.
-    pub async fn record_prompt_key(
-        &self,
-        review_id: &str,
-        audit_id: &str,
-        step: ReviewStep,
-        artifact_key: &str,
-        explicit_attempt: i32,
-    ) -> Result<RecordedPrompt, StoreError> {
-        let now = Utc::now();
-        let (res, _) = self
-            .mutate_review(review_id, |st| {
-                st.record_prompt_key(audit_id, step, artifact_key, explicit_attempt, now)
-            })
-            .await?;
-        Ok(res)
-    }
-
-    /// Loads stored prompt records for `audit_id`.
-    pub async fn get_audit_prompts(
-        &self,
-        review_id: &str,
-        audit_id: &str,
-    ) -> Result<Vec<StoredPromptRecord>, StoreError> {
-        let state = self.get_review_state(review_id).await?;
-        state.audit_prompts(audit_id)
-    }
-
     /// Returns detail for one audit under `review_id`.
     pub async fn get_audit_detail(
         &self,
@@ -302,12 +262,6 @@ impl Store {
     ) -> Result<Option<ReviewAuditDetailResponse>, StoreError> {
         let state = self.get_review_state(review_id).await?;
         Ok(state.latest_audit(revision))
-    }
-
-    /// Lists audits for `review_id` newest first.
-    pub async fn list_audits(&self, review_id: &str) -> Result<Vec<ReviewAudit>, StoreError> {
-        let state = self.get_review_state(review_id).await?;
-        Ok(state.list_audits())
     }
 
     /// Lists active audits for `review_id`.
@@ -329,36 +283,6 @@ impl Store {
         let now = Utc::now();
         let (detail, _) = self
             .mutate_review(&req.review_id, |st| st.triage_findings(req, now))
-            .await?;
-        Ok(detail)
-    }
-
-    /// Sets human fix-queue decision on one finding under `review_id` / `audit_id`.
-    pub async fn set_finding_decision(
-        &self,
-        review_id: &str,
-        audit_id: &str,
-        finding_id: i64,
-        req: &SetFindingDecisionRequest,
-    ) -> Result<ReviewAuditDetailResponse, StoreError> {
-        let now = Utc::now();
-        let (detail, _) = self
-            .mutate_review(review_id, |st| {
-                st.set_finding_decision(audit_id, finding_id, req, now)
-            })
-            .await?;
-        Ok(detail)
-    }
-
-    /// Stages all confirmed primary pending findings as approved for fixing.
-    pub async fn stage_confirmed_findings(
-        &self,
-        review_id: &str,
-        req: &StageConfirmedRequest,
-    ) -> Result<ReviewAuditDetailResponse, StoreError> {
-        let now = Utc::now();
-        let (detail, _) = self
-            .mutate_review(review_id, |st| st.stage_confirmed_findings(req, now))
             .await?;
         Ok(detail)
     }

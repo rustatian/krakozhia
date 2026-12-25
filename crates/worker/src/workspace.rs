@@ -416,7 +416,6 @@ pub async fn prepare_job_workspace(
         "summary_md": manifest.summary_md,
         "step_summary_md": manifest.step_summary_md,
         "tests": manifest.tests,
-        "diagram_mermaid": manifest.diagram_mermaid,
     }))
     .unwrap_or_default();
 

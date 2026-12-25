@@ -185,7 +185,6 @@ pub async fn handle_get_review(
     let (mut detail, snapshot_key_raw, stored_files) =
         state.store.get_review_detail(&id, query.revision).await?;
     detail.url = format_review_url(&state.public_url, &detail.review.id);
-    detail.temporal_ui_url = state.temporal_ui_url.clone();
     detail.agent_online = state.hub.is_agent_online(&detail.review.id);
     if include_files && !stored_files.is_empty() {
         let key = ArtifactKey::parse(&snapshot_key_raw)

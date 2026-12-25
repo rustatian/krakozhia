@@ -554,7 +554,6 @@ async fn run_synthesis_step<O: ReviewOps>(
         Err(ReviewOpError::Cancelled) => return Err(ReviewOpError::Cancelled),
         Err(ReviewOpError::Failed(error)) => SynthesisOutcome::Failed {
             error,
-            prompt_key: String::new(),
             session_id: String::new(),
             started_at: None,
             finished_at: None,
@@ -574,7 +573,6 @@ fn unwrap_step_result(
         Err(ReviewOpError::Failed(error)) => Ok(StepOutcome::Failed {
             step,
             error,
-            prompt_key: String::new(),
             session_id: String::new(),
             started_at: None,
             finished_at: None,
@@ -622,7 +620,6 @@ fn set_step_progress<O: ReviewOps>(
                 session_id: String::new(),
                 summary_md: String::new(),
                 error_message: String::new(),
-                has_prompt: false,
                 started_at: None,
                 finished_at: None,
                 updated_at: DateTime::UNIX_EPOCH,

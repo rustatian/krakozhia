@@ -95,9 +95,6 @@ struct RunCounts {
 
 fn column_rank(run: &ReviewAuditRun) -> usize {
     let key = run_effective_node_key(run);
-    if run.node_kind == ReviewAuditNodeKind::Gate || key == "gate" {
-        return 0;
-    }
     if run.node_kind == ReviewAuditNodeKind::Planner || key == "planner" || key == "codex:full" {
         return 1;
     }
@@ -115,9 +112,6 @@ fn column_rank(run: &ReviewAuditRun) -> usize {
 
 fn row_rank(run: &ReviewAuditRun) -> usize {
     let key = run_effective_node_key(run);
-    if run.node_kind == ReviewAuditNodeKind::Gate || key == "gate" {
-        return 0;
-    }
     if run.node_kind == ReviewAuditNodeKind::Planner || key == "planner" {
         return 1;
     }
@@ -155,7 +149,7 @@ fn effective_raw_finding_count(run: &ReviewAuditRun, audit: &ReviewAuditDetailRe
     if matches!(
         run.node_kind,
         ReviewAuditNodeKind::Reviewer | ReviewAuditNodeKind::Specialist
-    ) && !matches!(key, "gate" | "planner")
+    ) && key != "planner"
     {
         return audit
             .findings
@@ -182,19 +176,10 @@ fn can_filter_findings(run: &ReviewAuditRun) -> bool {
             run.node_kind,
             ReviewAuditNodeKind::Reviewer | ReviewAuditNodeKind::Specialist
         )
-        && !matches!(
-            run_effective_node_key(run),
-            "gate" | "planner" | "synthesizer"
-        )
+        && !matches!(run_effective_node_key(run), "planner" | "synthesizer")
 }
 
 fn column_label(col_index: usize, nodes: &[GraphNodeView]) -> String {
-    if nodes
-        .iter()
-        .all(|n| n.node_kind == ReviewAuditNodeKind::Gate)
-    {
-        return "Gate".to_string();
-    }
     if nodes
         .iter()
         .all(|n| n.node_kind == ReviewAuditNodeKind::Planner)
@@ -435,7 +420,6 @@ mod tests {
             session_id: String::new(),
             summary_md: String::new(),
             error_message: String::new(),
-            has_prompt: false,
             started_at: None,
             finished_at: None,
             updated_at: ts(),
@@ -559,8 +543,6 @@ mod tests {
         let audit = make_audit_detail(
             ReviewAuditStatus::Reviewing,
             vec![
-                make_edge("gate", "planner", "solid"),
-                make_edge("gate", "codex:full", "solid"),
                 make_edge("planner", "agy:security", "solid"),
                 make_edge("planner", "agy:perf", "solid"),
                 make_edge("agy:security", "synthesizer", "solid"),
@@ -585,11 +567,6 @@ mod tests {
                     ReviewAuditNodeKind::Planner,
                     ReviewAuditRunStatus::Completed,
                 ),
-                make_run(
-                    "gate",
-                    ReviewAuditNodeKind::Gate,
-                    ReviewAuditRunStatus::Completed,
-                ),
             ],
             Vec::new(),
         );
@@ -598,7 +575,6 @@ mod tests {
         assert_eq!(
             column_keys(&layout),
             vec![
-                vec!["gate"],
                 vec!["planner", "codex:full"],
                 vec!["agy:perf", "agy:security"],
                 vec!["synthesizer"],
@@ -606,8 +582,8 @@ mod tests {
         );
         assert!(!layout.is_legacy);
         assert!(!layout.has_cycles);
-        assert_eq!(layout.total_runs, 6);
-        assert_eq!(layout.completed_runs, 4);
+        assert_eq!(layout.total_runs, 5);
+        assert_eq!(layout.completed_runs, 3);
         assert_eq!(layout.running_runs, 1);
         assert_eq!(layout.queued_runs, 1);
         assert_eq!(layout.raw_findings, 3);
@@ -617,16 +593,8 @@ mod tests {
     fn tiny_diff_graph_skips_planner_and_specialists() {
         let audit = make_audit_detail(
             ReviewAuditStatus::Completed,
+            vec![make_edge("codex:full", "synthesizer", "solid")],
             vec![
-                make_edge("gate", "codex:full", "solid"),
-                make_edge("codex:full", "synthesizer", "solid"),
-            ],
-            vec![
-                make_run(
-                    "gate",
-                    ReviewAuditNodeKind::Gate,
-                    ReviewAuditRunStatus::Completed,
-                ),
                 make_run(
                     "codex:full",
                     ReviewAuditNodeKind::Reviewer,
@@ -644,7 +612,7 @@ mod tests {
         let layout = build_review_graph_layout(&audit);
         assert_eq!(
             column_keys(&layout),
-            vec![vec!["gate"], vec!["codex:full"], vec!["synthesizer"]]
+            vec![vec!["codex:full"], vec!["synthesizer"]]
         );
     }
 
@@ -674,11 +642,6 @@ mod tests {
                     ReviewAuditNodeKind::Planner,
                     ReviewAuditRunStatus::Completed,
                 ),
-                make_run(
-                    "gate",
-                    ReviewAuditNodeKind::Gate,
-                    ReviewAuditRunStatus::Completed,
-                ),
             ],
             vec![
                 make_finding(1, "agy:security", Vec::new(), None),
@@ -692,7 +655,6 @@ mod tests {
         assert_eq!(
             column_keys(&layout),
             vec![
-                vec!["gate"],
                 vec!["planner", "codex:full"],
                 vec!["agy:security"],
                 vec!["synthesizer"],
@@ -706,18 +668,12 @@ mod tests {
         let audit = make_audit_detail(
             ReviewAuditStatus::Failed,
             vec![
-                make_edge("gate", "planner", "solid"),
                 make_edge("planner", "agy:security", "solid"),
                 make_edge("agy:security", "planner", "dashed"),
                 make_edge("agy:security", "agy:security", "dashed"),
                 make_edge("missing", "planner", "solid"),
             ],
             vec![
-                make_run(
-                    "gate",
-                    ReviewAuditNodeKind::Gate,
-                    ReviewAuditRunStatus::Completed,
-                ),
                 make_run(
                     "planner",
                     ReviewAuditNodeKind::Planner,
@@ -736,7 +692,7 @@ mod tests {
         assert!(layout.has_cycles);
         assert_eq!(
             column_keys(&layout),
-            vec![vec!["gate"], vec!["planner"], vec!["agy:security"]]
+            vec![vec!["planner"], vec!["agy:security"]]
         );
     }
 

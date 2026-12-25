@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Vector dimension count stored for knowledge base chunk embeddings.
@@ -30,15 +30,6 @@ pub const KB_MAX_SEARCH_LIMIT: i64 = 50;
 
 fn empty_json_object() -> Value {
     Value::Object(serde_json::Map::new())
-}
-
-fn deserialize_optional_nullable<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<String>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 /// Classification for a knowledge base entry.
@@ -97,30 +88,6 @@ pub struct UpsertKbProjectRequest {
     /// Arbitrary JSON object metadata for this project.
     #[serde(default = "empty_json_object")]
     pub metadata_json: Value,
-}
-
-/// Request payload to update selected fields of a knowledge base project.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PatchKbProjectRequest {
-    /// Updated human-readable project name.
-    #[serde(default)]
-    pub name: Option<String>,
-    /// Updated parent slug. Omitted leaves it unchanged; `null` clears it.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_optional_nullable"
-    )]
-    pub parent_slug: Option<Option<String>>,
-    /// Updated project description.
-    #[serde(default)]
-    pub description: Option<String>,
-    /// Updated repository full name.
-    #[serde(default)]
-    pub repo_full_name: Option<String>,
-    /// Updated JSON object metadata.
-    #[serde(default)]
-    pub metadata_json: Option<Value>,
 }
 
 /// Request payload to list knowledge base projects.

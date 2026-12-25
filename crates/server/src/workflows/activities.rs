@@ -96,7 +96,6 @@ impl ServerActivities {
             error_message: p.error_message,
             planned: p.steps,
             skipped: p.skipped,
-            prompt_key: p.prompt_key,
             session_id: p.session_id,
             started_at: p.started_at,
             finished_at: p.finished_at,
@@ -133,7 +132,6 @@ async fn load_step_result(
         StepOutcome::Succeeded {
             step,
             output_key,
-            prompt_key,
             session_id,
             started_at,
             finished_at,
@@ -156,7 +154,6 @@ async fn load_step_result(
                 succeeded: true,
                 error_message: String::new(),
                 findings,
-                prompt_key,
                 session_id,
                 started_at,
                 finished_at,
@@ -165,7 +162,6 @@ async fn load_step_result(
         StepOutcome::Failed {
             step,
             error,
-            prompt_key,
             session_id,
             started_at,
             finished_at,
@@ -174,7 +170,6 @@ async fn load_step_result(
             succeeded: false,
             error_message: error,
             findings: Vec::new(),
-            prompt_key,
             session_id,
             started_at,
             finished_at,
@@ -189,7 +184,6 @@ async fn load_synthesis_result(
     match outcome {
         SynthesisOutcome::Succeeded {
             output_key,
-            prompt_key,
             session_id,
             started_at,
             finished_at,
@@ -205,7 +199,6 @@ async fn load_synthesis_result(
                 output: Some(output),
                 skipped_reason: None,
                 error_message: String::new(),
-                prompt_key,
                 session_id,
                 started_at,
                 finished_at,
@@ -213,7 +206,6 @@ async fn load_synthesis_result(
         }
         SynthesisOutcome::Failed {
             error,
-            prompt_key,
             session_id,
             started_at,
             finished_at,
@@ -221,7 +213,6 @@ async fn load_synthesis_result(
             output: None,
             skipped_reason: None,
             error_message: error,
-            prompt_key,
             session_id,
             started_at,
             finished_at,
@@ -230,7 +221,6 @@ async fn load_synthesis_result(
             output: None,
             skipped_reason: Some(reason),
             error_message: String::new(),
-            prompt_key: String::new(),
             session_id: String::new(),
             started_at: None,
             finished_at: None,

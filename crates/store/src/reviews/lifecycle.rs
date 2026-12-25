@@ -10,7 +10,6 @@ use krakozhia_protocol::review::{
 };
 
 use super::audit::cancel_stored_audit;
-use super::diagram::normalize_review_diagram;
 use super::model::{NewRevisionParams, ReviewState, StoredFile, StoredRevision};
 use crate::{
     StoreError, generate_prefixed_id, normalize_project, normalize_review_path,
@@ -55,7 +54,6 @@ impl ReviewState {
             next_file_id: 1,
             next_run_id: 1,
             next_finding_id: 1,
-            next_prompt_id: 1,
         };
         let files = state.build_stored_files(1, &params.files)?;
         state.revisions.push(StoredRevision {
@@ -105,12 +103,6 @@ impl ReviewState {
         } else {
             params.base_sha.trim().to_string()
         };
-        let mut prior_guidance_rev = 0;
-        if let Some(prev) = self.revisions.iter().rev().find(|r| {
-            r.revision.status == RevisionStatus::Ready && !r.revision.summary_md.is_empty()
-        }) {
-            prior_guidance_rev = prev.revision.revision;
-        }
         self.revisions.push(StoredRevision {
             revision: ReviewRevision {
                 review_id: self.review.id.clone(),
@@ -118,7 +110,6 @@ impl ReviewState {
                 base_sha,
                 head_sha: params.head_sha.trim().to_string(),
                 impact_md: params.impact_md.trim().to_string(),
-                guidance_from_revision: prior_guidance_rev,
                 snapshot_origin: params.snapshot_origin,
                 status: RevisionStatus::Draft,
                 source_agent: params.source_agent.trim().to_string(),
@@ -146,7 +137,7 @@ impl ReviewState {
         Ok(next_rev)
     }
 
-    /// Saves review notes onto a revision, validates diagram & secrets, and promotes status.
+    /// Saves review notes onto a revision, validates secrets, and promotes status.
     pub fn save_notes(
         &mut self,
         req: &SaveReviewNotesRequest,
@@ -166,16 +157,11 @@ impl ReviewState {
         scan_labeled_secrets("summary_md", summary_md)?;
         scan_labeled_secrets("step_summary_md", req.step_summary_md.trim())?;
         scan_labeled_secrets("design_doc_md", req.design_doc_md.trim())?;
-        scan_labeled_secrets("diagram_mermaid", req.diagram_mermaid.trim())?;
         for (idx, test) in req.tests.iter().enumerate() {
             scan_labeled_secrets(&format!("tests[{idx}].command"), &test.command)?;
             scan_labeled_secrets(&format!("tests[{idx}].summary"), &test.summary)?;
         }
         let title = clean_title(&req.title, false)?;
-        let diagram = match &req.diagram {
-            Some(raw) => Some(normalize_review_diagram(raw)?),
-            None => None,
-        };
         let target_rev = if req.revision > 0 {
             req.revision
         } else {
@@ -196,8 +182,6 @@ impl ReviewState {
             stored_rev.revision.step_summary_md = req.step_summary_md.trim().to_string();
         }
         stored_rev.revision.tests = req.tests.clone();
-        stored_rev.revision.diagram = diagram;
-        stored_rev.revision.diagram_mermaid = req.diagram_mermaid.trim().to_string();
         if !req.source_agent.trim().is_empty() {
             stored_rev.revision.source_agent = req.source_agent.trim().to_string();
         }

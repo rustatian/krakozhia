@@ -1,8 +1,7 @@
 //! Knowledge base project CRUD and cycle-safe hierarchy operations.
 
 use krakozhia_protocol::kb::{
-    KbProject, PatchKbProjectRequest, UpsertKbProjectRequest, validate_json_object,
-    validate_kb_project_slug,
+    KbProject, UpsertKbProjectRequest, validate_json_object, validate_kb_project_slug,
 };
 use krakozhia_protocol::review::normalize_repo_full_name;
 use serde_json::Value;
@@ -62,22 +61,6 @@ impl Store {
         rows.into_iter().map(decode_project_row).collect()
     }
 
-    /// Returns one knowledge base project by slug.
-    pub async fn get_kb_project(&self, slug: &str) -> Result<KbProject, StoreError> {
-        let clean_slug = validate_kb_project_slug(slug).map_err(api_err)?;
-        let row = sqlx::query(
-            "SELECT slug, name, parent_slug, description, repo_full_name,
-                    metadata_json, created_at, updated_at
-             FROM kb_projects
-             WHERE slug = $1",
-        )
-        .bind(&clean_slug)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| StoreError::NotFound(format!("kb project \"{clean_slug}\" not found")))?;
-        decode_project_row(row)
-    }
-
     /// Creates or replaces a knowledge base project while rejecting invalid parents and cycles.
     pub async fn upsert_kb_project(
         &self,
@@ -121,90 +104,6 @@ impl Store {
         .bind(description)
         .bind(&repo_full_name)
         .bind(sqlx::types::Json(&req.metadata_json))
-        .fetch_one(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        decode_project_row(row)
-    }
-
-    /// Updates selected fields on an existing knowledge base project.
-    pub async fn patch_kb_project(
-        &self,
-        slug: &str,
-        req: &PatchKbProjectRequest,
-    ) -> Result<KbProject, StoreError> {
-        let clean_slug = validate_kb_project_slug(slug).map_err(api_err)?;
-        let mut tx = self.pool.begin().await?;
-        acquire_hierarchy_lock(&mut tx).await?;
-
-        let existing_row = sqlx::query(
-            "SELECT slug, name, parent_slug, description, repo_full_name,
-                    metadata_json, created_at, updated_at
-             FROM kb_projects
-             WHERE slug = $1
-             FOR UPDATE",
-        )
-        .bind(&clean_slug)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| StoreError::NotFound(format!("kb project \"{clean_slug}\" not found")))?;
-        let existing = decode_project_row(existing_row)?;
-
-        let name = match req.name.as_deref() {
-            Some(raw) => require_non_empty("name", raw)?.to_string(),
-            None => existing.name,
-        };
-        let parent_slug = match &req.parent_slug {
-            None => existing.parent_slug.clone(),
-            Some(None) => None,
-            Some(Some(raw)) => Some(validate_kb_project_slug(raw).map_err(api_err)?),
-        };
-        let description = match req.description.as_deref() {
-            Some(raw) => raw.trim().to_string(),
-            None => existing.description,
-        };
-        let repo_full_name = match req.repo_full_name.as_deref() {
-            Some(raw) => normalize_repo_full_name(raw),
-            None => existing.repo_full_name,
-        };
-        let metadata_json = match &req.metadata_json {
-            Some(value) => {
-                validate_json_object(value, "metadata_json", false).map_err(api_err)?;
-                value.clone()
-            }
-            None => existing.metadata_json,
-        };
-
-        scan_labeled_secrets("slug", &clean_slug)?;
-        scan_labeled_secrets("name", &name)?;
-        scan_labeled_secrets("description", &description)?;
-        scan_labeled_secrets("repo_full_name", &repo_full_name)?;
-        scan_json_secrets("metadata_json", &metadata_json)?;
-
-        if parent_slug != existing.parent_slug
-            && let Some(parent) = parent_slug.as_deref()
-        {
-            ensure_valid_parent(&mut tx, &clean_slug, parent).await?;
-        }
-
-        let row = sqlx::query(
-            "UPDATE kb_projects
-             SET name = $2,
-                 parent_slug = $3,
-                 description = $4,
-                 repo_full_name = $5,
-                 metadata_json = $6,
-                 updated_at = NOW()
-             WHERE slug = $1
-             RETURNING slug, name, parent_slug, description, repo_full_name,
-                       metadata_json, created_at, updated_at",
-        )
-        .bind(&clean_slug)
-        .bind(&name)
-        .bind(parent_slug.as_deref())
-        .bind(&description)
-        .bind(&repo_full_name)
-        .bind(sqlx::types::Json(&metadata_json))
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;

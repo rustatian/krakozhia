@@ -638,7 +638,6 @@ mod tests {
             let detail = ReviewDetail {
                 url: String::new(),
                 audit_workflow_url: String::new(),
-                temporal_ui_url: String::new(),
                 agent_online: false,
                 review: Review {
                     id: "rev_1".to_string(),
@@ -681,9 +680,6 @@ mod tests {
                     step_summary_md: String::new(),
                     impact_md: String::new(),
                     tests: Vec::new(),
-                    diagram: None,
-                    diagram_mermaid: String::new(),
-                    guidance_from_revision: 0,
                     snapshot_origin: SnapshotOrigin::Commit,
                     status: rev_status,
                     source_agent: String::new(),

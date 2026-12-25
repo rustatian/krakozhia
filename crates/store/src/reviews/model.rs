@@ -4,9 +4,8 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use krakozhia_protocol::audit::{
-    ReviewAudit, ReviewAuditDetailResponse, ReviewAuditNodeKind, ReviewAuditPromptPhase,
-    ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary, ReviewStep,
-    SynthesizerOutput,
+    ReviewAudit, ReviewAuditDetailResponse, ReviewAuditNodeKind, ReviewAuditRun,
+    ReviewAuditRunStatus, ReviewAuditStatus, ReviewAuditSummary, ReviewStep, SynthesizerOutput,
 };
 use krakozhia_protocol::diff::DiffHunk;
 use krakozhia_protocol::finding::{
@@ -35,32 +34,13 @@ pub struct StoredFile {
 /// Stored revision record paired with its immutable RustFS snapshot key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredRevision {
-    /// Revision metadata, notes, impact report, and diagram.
+    /// Revision metadata, notes, and impact report.
     pub revision: ReviewRevision,
     /// RustFS key for the immutable `snapshot.tar.zst` tarball.
     pub snapshot_key: String,
     /// File metadata and parsed hunks (without full file bodies).
     #[serde(default)]
     pub files: Vec<StoredFile>,
-}
-
-/// Prompt history record linking an audit step attempt to its RustFS archive key.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredPromptRecord {
-    /// Review-scoped monotonic identifier.
-    pub id: i64,
-    /// Owning audit identifier.
-    pub audit_id: String,
-    /// Graph node key.
-    pub node_key: String,
-    /// 1-based attempt number for `(node_key, phase)`.
-    pub attempt: i32,
-    /// Prompt phase.
-    pub phase: ReviewAuditPromptPhase,
-    /// RustFS key pointing to compressed `PromptArchive`.
-    pub artifact_key: String,
-    /// Creation timestamp.
-    pub created_at: DateTime<Utc>,
 }
 
 /// Stored multi-agent audit record embedded inside `ReviewState`.
@@ -74,9 +54,6 @@ pub struct StoredAudit {
     /// Findings recorded for this audit.
     #[serde(default)]
     pub findings: Vec<ReviewFinding>,
-    /// Prompt history records referencing RustFS archives.
-    #[serde(default)]
-    pub prompts: Vec<StoredPromptRecord>,
 }
 
 /// Single JSONB document persisted per review in the `reviews` table.
@@ -99,9 +76,6 @@ pub struct ReviewState {
     /// Next review-scoped finding ID.
     #[serde(default = "default_seq_id")]
     pub next_finding_id: i64,
-    /// Next review-scoped prompt record ID.
-    #[serde(default = "default_seq_id")]
-    pub next_prompt_id: i64,
 }
 
 const fn default_seq_id() -> i64 {
@@ -163,9 +137,6 @@ pub struct SavePlanResult {
     /// Skipped specialist steps with reasons.
     #[serde(default)]
     pub skipped: Vec<SkippedSpecialist>,
-    /// Optional RustFS prompt archive key.
-    #[serde(default)]
-    pub prompt_key: String,
     /// CLI session ID captured during planning.
     #[serde(default)]
     pub session_id: String,
@@ -190,9 +161,6 @@ pub struct SaveStepResult {
     /// Normalized findings emitted by this step.
     #[serde(default)]
     pub findings: Vec<StepFindingRecord>,
-    /// Optional RustFS prompt archive key.
-    #[serde(default)]
-    pub prompt_key: String,
     /// CLI session ID captured during execution.
     #[serde(default)]
     pub session_id: String,
@@ -216,9 +184,6 @@ pub struct SaveSynthesisResult {
     /// Redacted error message when failed.
     #[serde(default)]
     pub error_message: String,
-    /// Optional RustFS prompt archive key.
-    #[serde(default)]
-    pub prompt_key: String,
     /// CLI session ID captured during synthesis.
     #[serde(default)]
     pub session_id: String,
@@ -281,8 +246,6 @@ pub struct CreateAuditResult {
 pub struct DeletedReviewArtifacts {
     /// Review identifier prefix owner.
     pub review_id: String,
-    /// Revision numbers whose snapshot prefixes should be deleted.
-    pub revisions: Vec<i32>,
     /// Audit IDs whose artifact prefixes should be deleted.
     pub audit_ids: Vec<String>,
     /// Active audit IDs whose Temporal workflows should be cancelled.
@@ -313,15 +276,6 @@ pub struct PendingAuditWakeup {
     pub audit_id: String,
     /// Audit status slug.
     pub audit_status: String,
-}
-
-/// Result of `record_prompt_key`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordedPrompt {
-    /// Persisted or existing prompt record.
-    pub record: StoredPromptRecord,
-    /// True when a new prompt entry was appended.
-    pub inserted: bool,
 }
 
 /// Compact review watch state used by `GET /api/v1/reviews/{id}/events`.
@@ -431,7 +385,6 @@ impl ReviewState {
             ReviewDetail {
                 url: format_review_url(public_url, &self.review.id),
                 audit_workflow_url: String::new(),
-                temporal_ui_url: String::new(),
                 agent_online: false,
                 review: self.review.clone(),
                 revisions,
@@ -498,7 +451,6 @@ impl ReviewState {
     pub fn deleted_artifacts(&self) -> DeletedReviewArtifacts {
         DeletedReviewArtifacts {
             review_id: self.review.id.clone(),
-            revisions: self.revisions.iter().map(|r| r.revision.revision).collect(),
             audit_ids: self.audits.iter().map(|a| a.audit.id.clone()).collect(),
             active_audit_ids: self
                 .audits
@@ -526,11 +478,6 @@ impl ReviewState {
             .map(to_audit_detail)
     }
 
-    /// Returns all audit records for this review newest first.
-    pub fn list_audits(&self) -> Vec<ReviewAudit> {
-        self.audits.iter().rev().map(|a| a.audit.clone()).collect()
-    }
-
     /// Lists non-terminal audits optionally filtered by `exclude_audit_id` or `before_revision`.
     pub fn active_audits(
         &self,
@@ -546,19 +493,6 @@ impl ReviewState {
             })
             .map(|a| a.audit.clone())
             .collect()
-    }
-
-    /// Returns stored prompt records for `audit_id` ordered by `(node_key, phase, attempt)`.
-    pub fn audit_prompts(&self, audit_id: &str) -> Result<Vec<StoredPromptRecord>, StoreError> {
-        let idx = self.audit_index(audit_id)?;
-        let mut prompts = self.audits[idx].prompts.clone();
-        prompts.sort_by(|a, b| {
-            a.node_key
-                .cmp(&b.node_key)
-                .then_with(|| a.phase.as_str().cmp(b.phase.as_str()))
-                .then_with(|| a.attempt.cmp(&b.attempt))
-        });
-        Ok(prompts)
     }
 
     pub(super) fn audit_index(&self, audit_id: &str) -> Result<usize, StoreError> {

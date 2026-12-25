@@ -156,16 +156,6 @@ impl EventHub {
             .record_progress(review_id, audit_id, step, update)
     }
 
-    /// Claims a prompt key for one-time DB registration.
-    pub fn claim_prompt_key(&self, audit_id: &str, prompt_key: &str) -> bool {
-        self.progress.claim_prompt_key(audit_id, prompt_key)
-    }
-
-    /// Releases a claimed prompt key when DB registration failed.
-    pub fn release_prompt_key(&self, audit_id: &str, prompt_key: &str) {
-        self.progress.release_prompt_key(audit_id, prompt_key);
-    }
-
     /// Clears all transient progress and tombstones a terminal or deleted audit.
     pub fn clear_audit_progress(&self, audit_id: &str) {
         self.progress.clear_audit(audit_id);

@@ -8,9 +8,8 @@ use axum::http::StatusCode;
 use krakozhia_protocol::error::ApiError;
 use krakozhia_protocol::kb::{
     KbBenchmark, KbDocumentDetail, KbDocumentKind, KbDocumentSummary, KbProject, KbSearchRequest,
-    KbSearchResponse, ListKbDocsRequest, PatchKbProjectRequest, QueryKbBenchmarksRequest,
-    QueryKbBenchmarksResponse, RecordKbBenchmarkRequest, SaveKbDocRequest, SaveKbDocResponse,
-    UpsertKbProjectRequest,
+    KbSearchResponse, ListKbDocsRequest, QueryKbBenchmarksRequest, QueryKbBenchmarksResponse,
+    RecordKbBenchmarkRequest, SaveKbDocRequest, SaveKbDocResponse, UpsertKbProjectRequest,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -130,23 +129,6 @@ pub async fn handle_upsert_project(
     Json(req): Json<UpsertKbProjectRequest>,
 ) -> Result<Json<KbProject>, HttpError> {
     Ok(Json(state.store.upsert_kb_project(&req).await?))
-}
-
-/// Handles `GET /api/v1/kb/projects/{slug}`.
-pub async fn handle_get_project(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-) -> Result<Json<KbProject>, HttpError> {
-    Ok(Json(state.store.get_kb_project(&slug).await?))
-}
-
-/// Handles `PATCH /api/v1/kb/projects/{slug}`.
-pub async fn handle_patch_project(
-    State(state): State<AppState>,
-    Path(slug): Path<String>,
-    Json(req): Json<PatchKbProjectRequest>,
-) -> Result<Json<KbProject>, HttpError> {
-    Ok(Json(state.store.patch_kb_project(&slug, &req).await?))
 }
 
 /// Handles `DELETE /api/v1/kb/projects/{slug}`.

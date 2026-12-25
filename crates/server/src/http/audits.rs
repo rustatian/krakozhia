@@ -5,16 +5,14 @@ use std::collections::BTreeMap;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use futures::stream::{self, StreamExt as _};
 use krakozhia_artifacts::{ArtifactKey, unpack_revision_files_async};
 use krakozhia_protocol::audit::{
-    AuditPromptRecord, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditStatus,
-    ReviewStep, ReviewerScope, RunProgressUpdate, SetFindingDecisionRequest, StageConfirmedRequest,
-    StartAuditRequest, SubmitFixPlanRequest,
+    ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditStatus, ReviewStep, ReviewerScope,
+    RunProgressUpdate, StartAuditRequest, SubmitFixPlanRequest,
 };
 use krakozhia_protocol::error::{ApiError, validate_review_id};
-use krakozhia_protocol::review::{MAX_HTTP_BODY_BYTES, ReviewFile};
-use krakozhia_protocol::temporal::{AuditManifest, AuditManifestSkill, PromptArchive};
+use krakozhia_protocol::review::ReviewFile;
+use krakozhia_protocol::temporal::{AuditManifest, AuditManifestSkill};
 use krakozhia_review_graph::{
     build_review_file_bundles, evaluate_gate_with_bundles, render_prior_triage_md,
     render_review_bundles_md,
@@ -27,24 +25,12 @@ use crate::events::{AuditPublisher as _, audit_event};
 use crate::workflows::client::WorkflowError;
 use crate::workflows::review::ReviewWorkflowInput;
 
-const MAX_CONCURRENT_PROMPT_FETCHES: usize = 8;
-
 /// Request body for `POST /api/v1/reviews/{id}/audits/{audit_id}/cancel`.
 #[derive(Debug, Default, Deserialize)]
 pub struct CancelAuditRequest {
     /// Optional cancellation reason stored on the audit.
     #[serde(default)]
     pub reason: String,
-}
-
-/// Handles `GET /api/v1/reviews/{id}/audits`.
-pub async fn handle_list_audits(
-    State(state): State<AppState>,
-    Path(review_id): Path<String>,
-) -> Result<Json<Vec<ReviewAudit>>, HttpError> {
-    validate_review_id(&review_id)?;
-    let audits = state.store.list_audits(&review_id).await?;
-    Ok(Json(audits))
 }
 
 /// Handles `POST /api/v1/reviews/{id}/audits`.
@@ -232,7 +218,6 @@ async fn start_audit_internal(
         summary_md: target_rev.revision.summary_md.clone(),
         step_summary_md: target_rev.revision.step_summary_md.clone(),
         tests: target_rev.revision.tests.clone(),
-        diagram_mermaid: target_rev.revision.diagram_mermaid.clone(),
         bundle_count: gate.bundles.len(),
         bundles_md,
         prior_triage_md,
@@ -346,16 +331,6 @@ async fn cancel_failed_start(state: &AppState, review_id: &str, audit_id: &str, 
     }
 }
 
-/// Handles `GET /api/v1/reviews/{id}/audits/{audit_id}`.
-pub async fn handle_get_audit(
-    State(state): State<AppState>,
-    Path((review_id, audit_id)): Path<(String, String)>,
-) -> Result<Json<ReviewAuditDetailResponse>, HttpError> {
-    validate_review_id(&review_id)?;
-    let detail = state.store.get_audit_detail(&review_id, &audit_id).await?;
-    Ok(Json(state.decorate_audit_detail(detail)))
-}
-
 /// Handles `POST /api/v1/reviews/{id}/audits/{audit_id}/cancel`.
 pub async fn handle_cancel_audit(
     State(state): State<AppState>,
@@ -393,72 +368,6 @@ pub async fn handle_cancel_audit(
     Ok(Json(detail))
 }
 
-/// Handles `GET /api/v1/reviews/{id}/audits/{audit_id}/prompts` with bounded concurrent fetches and 64 MiB cap.
-pub async fn handle_get_audit_prompts(
-    State(state): State<AppState>,
-    Path((review_id, audit_id)): Path<(String, String)>,
-) -> Result<Json<Vec<AuditPromptRecord>>, HttpError> {
-    validate_review_id(&review_id)?;
-    let rows = state.store.get_audit_prompts(&review_id, &audit_id).await?;
-    let fetched = stream::iter(rows)
-        .map(|row| {
-            let artifacts = state.artifacts.clone();
-            let audit_id = audit_id.clone();
-            async move {
-                let Ok(key) = ArtifactKey::parse(&row.artifact_key) else {
-                    tracing::warn!(
-                        audit_id,
-                        prompt_id = row.id,
-                        "skipping invalid prompt artifact key"
-                    );
-                    return Ok(None);
-                };
-                match artifacts.get_json_zst::<PromptArchive>(&key).await {
-                    Ok(archive) => Ok(Some(AuditPromptRecord {
-                        id: row.id,
-                        audit_id: row.audit_id,
-                        node_key: row.node_key,
-                        attempt: row.attempt,
-                        phase: row.phase,
-                        prompt_md: archive.prompt_md,
-                        injected_context: archive.injected_context,
-                        created_at: row.created_at,
-                    })),
-                    Err(err) if err.is_not_found() => {
-                        tracing::warn!(audit_id, key = %key, "prompt archive missing in RustFS; skipping");
-                        Ok(None)
-                    }
-                    Err(err) => Err(ApiError::internal(format!("load prompt archive: {err}"))),
-                }
-            }
-        })
-        .buffered(MAX_CONCURRENT_PROMPT_FETCHES)
-        .collect::<Vec<_>>()
-        .await;
-
-    let mut out = Vec::with_capacity(fetched.len());
-    let mut total_bytes = 0usize;
-    for item in fetched {
-        let Some(rec) = item? else {
-            continue;
-        };
-        let rec_bytes = rec.prompt_md.len()
-            + rec
-                .injected_context
-                .iter()
-                .map(|c| c.content_md.len() + c.name.len() + c.description.len())
-                .sum::<usize>();
-        total_bytes = total_bytes.saturating_add(rec_bytes);
-        if total_bytes > MAX_HTTP_BODY_BYTES {
-            return Err(
-                ApiError::invalid_argument("prompt archives exceed 64 MiB response limit").into(),
-            );
-        }
-        out.push(rec);
-    }
-    Ok(Json(out))
-}
-
 /// Handles `POST /api/v1/reviews/{id}/audits/{audit_id}/steps/{step}/progress` without DB reads.
 pub async fn handle_step_progress(
     State(state): State<AppState>,
@@ -479,25 +388,6 @@ pub async fn handle_step_progress(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    let prompt_key = update.prompt_key.trim();
-    if !prompt_key.is_empty()
-        && ArtifactKey::parse(prompt_key).is_ok()
-        && state.hub.claim_prompt_key(clean_audit, prompt_key)
-        && let Err(err) = state
-            .store
-            .record_prompt_key(&review_id, clean_audit, step, prompt_key, update.attempt)
-            .await
-    {
-        state.hub.release_prompt_key(clean_audit, prompt_key);
-        tracing::warn!(
-            review_id,
-            audit_id = clean_audit,
-            step = step.node_key(),
-            error = %err,
-            "failed to register mid-run prompt key"
-        );
-    }
-
     if let Some(detail) = cached_detail {
         state
             .publish_audit_event(
@@ -516,63 +406,6 @@ pub async fn handle_step_progress(
             .await;
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Handles `PATCH /api/v1/reviews/{id}/audits/{audit_id}/findings/{finding_id}/decision`.
-pub async fn handle_set_finding_decision(
-    State(state): State<AppState>,
-    Path((review_id, audit_id, finding_id)): Path<(String, String, i64)>,
-    Json(req): Json<SetFindingDecisionRequest>,
-) -> Result<Json<ReviewAuditDetailResponse>, HttpError> {
-    validate_review_id(&review_id)?;
-    let detail = state
-        .store
-        .set_finding_decision(&review_id, &audit_id, finding_id, &req)
-        .await?;
-    let detail = state.decorate_audit_detail(detail);
-    state
-        .publish_audit_event(
-            audit_event(
-                "audit.updated",
-                &detail.audit.review_id,
-                detail.audit.revision,
-                &detail.audit.id,
-                detail.audit.status.as_str(),
-                finding_id,
-            ),
-            Some(detail.clone()),
-            false,
-            "",
-        )
-        .await;
-    Ok(Json(detail))
-}
-
-/// Handles `POST /api/v1/reviews/{id}/findings/stage`.
-pub async fn handle_stage_confirmed_findings(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<StageConfirmedRequest>,
-) -> Result<Json<ReviewAuditDetailResponse>, HttpError> {
-    validate_review_id(&id)?;
-    let detail = state.store.stage_confirmed_findings(&id, &req).await?;
-    let detail = state.decorate_audit_detail(detail);
-    state
-        .publish_audit_event(
-            audit_event(
-                "audit.updated",
-                &detail.audit.review_id,
-                detail.audit.revision,
-                &detail.audit.id,
-                detail.audit.status.as_str(),
-                0,
-            ),
-            Some(detail.clone()),
-            false,
-            "",
-        )
-        .await;
-    Ok(Json(detail))
 }
 
 /// Handles `POST /api/v1/reviews/{id}/fix-plan`.

@@ -18,8 +18,6 @@ pub struct SubmitFixPlanParams {
     pub audit_id: String,
     /// Explicitly approved finding identifiers.
     pub approved_finding_ids: Vec<i64>,
-    /// Use findings previously queued in the UI.
-    pub use_queued: bool,
 }
 
 #[derive(Serialize)]
@@ -78,7 +76,6 @@ impl KrakozhiaClient {
         let body = SubmitFixPlanRequest {
             audit_id: params.audit_id.clone(),
             approved_finding_ids: params.approved_finding_ids.clone(),
-            use_queued: params.use_queued,
         };
         let resp = self.http.post(url).json(&body).send().await?;
         decode_bounded_json(resp).await

@@ -170,12 +170,10 @@ impl<R: ActivityRuntime> CliJobHandle<R> {
     }
 }
 
-/// Completed or failed CLI execution result with prompt archive key and timestamps.
+/// Completed or failed CLI execution result with timestamps.
 pub struct CliJobExecution {
     /// Result of the CLI subprocess (after optional fresh-session fallback).
     pub result: Result<ReviewerCliResult, RunnerError>,
-    /// RustFS prompt archive key uploaded before launching the CLI.
-    pub prompt_key: String,
     /// Latest captured CLI session ID.
     pub session_id: String,
     /// Activity start timestamp.
@@ -401,9 +399,13 @@ async fn run_cli_with_archive_and_fallback<R: ActivityRuntime>(
     mut opts: ReviewerRunOptions,
 ) -> CliJobExecution {
     let prompt_key = archive_prompt(state, job, prompt).await;
-    job.reporter.set_prompt_key(&prompt_key);
     if !prompt_key.is_empty() {
-        job.reporter.push_now("Prompt archived").await;
+        tracing::debug!(
+            audit_id = %job.manifest.audit_id,
+            step = job.step.node_key(),
+            prompt_key = %prompt_key,
+            "archived prompt in RustFS"
+        );
     }
 
     let (run_cancel, bridge) = spawn_cancel_bridge(&job.rt);
@@ -455,7 +457,6 @@ async fn run_cli_with_archive_and_fallback<R: ActivityRuntime>(
 
     CliJobExecution {
         result: run_res,
-        prompt_key,
         session_id,
         started_at: job.started_at,
         finished_at: Utc::now(),

@@ -144,7 +144,6 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
             return match action {
                 FailureAction::Terminal(error) => Ok(SynthesisOutcome::Failed {
                     error,
-                    prompt_key: exec.prompt_key,
                     session_id: exec.session_id,
                     started_at: Some(exec.started_at),
                     finished_at: Some(exec.finished_at),
@@ -159,7 +158,6 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
             return match action {
                 FailureAction::Terminal(error) => Ok(SynthesisOutcome::Failed {
                     error,
-                    prompt_key: exec.prompt_key,
                     session_id: exec.session_id,
                     started_at: Some(exec.started_at),
                     finished_at: Some(exec.finished_at),
@@ -169,7 +167,7 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
         }
     };
 
-    let mut output: SynthesizerOutput =
+    let output: SynthesizerOutput =
         match decode_structured_json::<SynthesizerOutput>(&cli_res.final_text)
             .map_err(|e| format!("{e}: {}", cli_res.final_text))
             .and_then(|out| {
@@ -183,7 +181,6 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
                 return match action {
                     FailureAction::Terminal(error) => Ok(SynthesisOutcome::Failed {
                         error,
-                        prompt_key: exec.prompt_key,
                         session_id: exec.session_id,
                         started_at: Some(exec.started_at),
                         finished_at: Some(exec.finished_at),
@@ -192,7 +189,6 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
                 };
             }
         };
-    output.failed_message.clear();
 
     job.reporter.push_now("Uploading synthesis").await;
     let output_key = match ArtifactKey::audit_synthesis(&input.audit_id, &job.token) {
@@ -223,7 +219,6 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
     job.cleanup(state).await;
     Ok(SynthesisOutcome::Succeeded {
         output_key: output_key.to_string(),
-        prompt_key: exec.prompt_key,
         session_id: exec.session_id,
         started_at: Some(exec.started_at),
         finished_at: Some(exec.finished_at),
