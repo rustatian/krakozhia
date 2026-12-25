@@ -1,23 +1,8 @@
-//! Server URL normalization and client configuration precedence.
+//! Server URL validation and normalization.
 
-use std::fmt::Write as _;
-use std::fs;
-use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv6Addr};
-use std::path::{Path, PathBuf};
-
-use serde::Deserialize;
 
 use crate::error::ApiError;
-
-/// Default Krakozhia HTTP server URL.
-pub const DEFAULT_SERVER_URL: &str = "https://kb.lab.rustatian.me";
-
-#[derive(Deserialize)]
-struct FileConfig {
-    #[serde(default)]
-    url: Option<String>,
-}
 
 struct ParsedAuthority {
     host: String,
@@ -145,82 +130,8 @@ pub fn normalize_server_url(raw: &str) -> Result<String, ApiError> {
     }
 }
 
-fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
-    raw.map(str::trim).filter(|value| !value.is_empty())
-}
-
-fn config_candidates_from(env_config: Option<&Path>, home_dir: Option<&Path>) -> Vec<PathBuf> {
-    if let Some(path) = env_config.filter(|p| !p.as_os_str().is_empty()) {
-        return vec![path.to_path_buf()];
-    }
-    let Some(home) = home_dir.filter(|p| !p.as_os_str().is_empty()) else {
-        return Vec::new();
-    };
-    vec![
-        home.join("Library/Application Support/krakozhia/config.json"),
-        home.join(".config/krakozhia/config.json"),
-    ]
-}
-
-/// Returns candidate config file paths checked when no explicit config path is supplied.
-pub fn default_config_candidates() -> Vec<PathBuf> {
-    let env_config = std::env::var_os("KRAKOZHIA_CONFIG").map(PathBuf::from);
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-    config_candidates_from(env_config.as_deref(), home_dir.as_deref())
-}
-
-fn read_url_from_config(path: &Path) -> Result<Option<String>, ApiError> {
-    let raw = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(ApiError::internal("failed to read config file")),
-    };
-    let parsed: FileConfig = serde_json::from_str(&raw)
-        .map_err(|_| ApiError::invalid_argument("failed to parse config file"))?;
-    Ok(non_empty_trimmed(parsed.url.as_deref()).map(str::to_string))
-}
-
-/// Resolves the server URL using flag, environment variable, config file, and default fallback.
-pub fn resolve_server_url(
-    flag_url: Option<&str>,
-    env_url: Option<&str>,
-    config_path: Option<&Path>,
-) -> Result<String, ApiError> {
-    if let Some(raw) = non_empty_trimmed(flag_url) {
-        return normalize_server_url(raw);
-    }
-    if let Some(raw) = non_empty_trimmed(env_url) {
-        return normalize_server_url(raw);
-    }
-    let candidates = match config_path {
-        Some(path) => vec![path.to_path_buf()],
-        None => default_config_candidates(),
-    };
-    for candidate in candidates {
-        if let Some(raw) = read_url_from_config(&candidate)? {
-            return normalize_server_url(&raw);
-        }
-    }
-    Ok(DEFAULT_SERVER_URL.to_string())
-}
-
-/// Percent-encodes one URL path or query segment using RFC 3986 unreserved characters.
-pub fn encode_path_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use tempfile::TempDir;
-
     use super::*;
 
     #[test]
@@ -250,46 +161,5 @@ mod tests {
                 Err(()) => assert!(got.is_err(), "case {name} expected err, got {got:?}"),
             }
         }
-    }
-
-    #[test]
-    fn resolve_server_url_enforces_precedence_and_ignores_legacy_keys() {
-        let tmp = TempDir::new().expect("tempdir");
-        let cfg = tmp.path().join("config.json");
-        fs::write(
-            &cfg,
-            r#"{"url":"http://cfg.local:9000/","token":"legacy","grpc_url":"http://old"}"#,
-        )
-        .expect("write config");
-        assert_eq!(
-            resolve_server_url(
-                Some("http://flag.local"),
-                Some("http://env.local"),
-                Some(&cfg)
-            )
-            .expect("flag"),
-            "http://flag.local"
-        );
-        assert_eq!(
-            resolve_server_url(None, Some("http://env.local"), Some(&cfg)).expect("env"),
-            "http://env.local"
-        );
-        assert_eq!(
-            resolve_server_url(None, None, Some(&cfg)).expect("cfg"),
-            "http://cfg.local:9000"
-        );
-        assert_eq!(
-            resolve_server_url(None, None, Some(&tmp.path().join("missing.json"))).expect("def"),
-            DEFAULT_SERVER_URL
-        );
-    }
-
-    #[test]
-    fn encode_path_segment_encodes_reserved_bytes() {
-        assert_eq!(
-            encode_path_segment("agy:correctness-security"),
-            "agy%3Acorrectness-security"
-        );
-        assert_eq!(encode_path_segment("a b/c?d"), "a%20b%2Fc%3Fd");
     }
 }

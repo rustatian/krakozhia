@@ -4,7 +4,6 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::error::ApiError;
 use crate::finding::{ReviewFinding, ReviewFindingLikelihood, ReviewFindingTriageStatus};
 use crate::is_zero_i32;
 
@@ -112,22 +111,6 @@ impl ReviewStep {
         }
     }
 
-    /// Parses a node key or snake_case step name into a `ReviewStep`.
-    pub fn from_node_key(raw: &str) -> Result<Self, ApiError> {
-        let clean = raw.trim().to_ascii_lowercase();
-        match clean.as_str() {
-            "planner" => Ok(Self::Planner),
-            "codex:full" | "codex" => Ok(Self::Codex),
-            "agy:general" | "agy" | "general" => Ok(Self::General),
-            "synthesizer" => Ok(Self::Synthesizer),
-            _ => SpecialistLens::parse_key(&clean)
-                .map(SpecialistLens::to_step)
-                .ok_or_else(|| {
-                    ApiError::invalid_argument(format!("unknown review step \"{raw}\""))
-                }),
-        }
-    }
-
     /// Returns the graph node role for this step.
     pub const fn node_kind(self) -> ReviewAuditNodeKind {
         match self {
@@ -202,21 +185,6 @@ impl ReviewStep {
         }
     }
 
-    /// Returns the prompt history phase for this step.
-    pub const fn prompt_phase(self) -> ReviewAuditPromptPhase {
-        match self {
-            Self::Planner => ReviewAuditPromptPhase::Planner,
-            Self::Synthesizer => ReviewAuditPromptPhase::Synthesizer,
-            Self::Codex
-            | Self::General
-            | Self::CorrectnessSecurity
-            | Self::StandardsSimplification
-            | Self::TestsVerification
-            | Self::PerformanceSystems
-            | Self::InfraOps => ReviewAuditPromptPhase::Pass1,
-        }
-    }
-
     /// Returns the specialist lens when this step is a specialist reviewer.
     pub const fn lens(self) -> Option<SpecialistLens> {
         match self {
@@ -258,34 +226,6 @@ impl ReviewerScope {
     /// Returns true when the `codex` reviewer pipeline is enabled.
     pub const fn includes_codex(self) -> bool {
         matches!(self, Self::Both | Self::CodexOnly)
-    }
-
-    /// Parses a requested reviewer slug list into a canonical `ReviewerScope`.
-    pub fn from_reviewers(raw: &[String]) -> Result<Self, ApiError> {
-        if raw.is_empty() {
-            return Ok(Self::Both);
-        }
-        let mut agy = false;
-        let mut codex = false;
-        for item in raw {
-            match item.trim().to_ascii_lowercase().as_str() {
-                "agy" => agy = true,
-                "codex" => codex = true,
-                other => {
-                    return Err(ApiError::invalid_argument(format!(
-                        "unsupported reviewer \"{other}\""
-                    )));
-                }
-            }
-        }
-        match (agy, codex) {
-            (true, true) => Ok(Self::Both),
-            (true, false) => Ok(Self::AgyOnly),
-            (false, true) => Ok(Self::CodexOnly),
-            (false, false) => Err(ApiError::invalid_argument(
-                "at least one reviewer must be enabled",
-            )),
-        }
     }
 }
 
@@ -406,25 +346,6 @@ impl_str_enum!(ReviewAuditNodeKind, "audit node kind", {
     Synthesizer => "synthesizer",
 });
 
-/// Prompt history phase for an audit node attempt.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewAuditPromptPhase {
-    /// Pass 1 reviewer or specialist prompt.
-    #[default]
-    Pass1,
-    /// Planner prompt.
-    Planner,
-    /// Synthesizer prompt.
-    Synthesizer,
-}
-
-impl_str_enum!(ReviewAuditPromptPhase, "prompt phase", {
-    Pass1 => "pass1",
-    Planner => "planner",
-    Synthesizer => "synthesizer",
-});
-
 /// Compact audit progress summary attached to review list rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAuditSummary {
@@ -487,9 +408,6 @@ pub struct ReviewAudit {
     pub reviewer_scope: ReviewerScope,
     /// Temporal workflow identifier.
     pub workflow_id: String,
-    /// Temporal workflow run identifier.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub workflow_run_id: String,
     /// Audit lifecycle status.
     pub status: ReviewAuditStatus,
     /// Triage summary Markdown.
@@ -531,10 +449,7 @@ pub struct ReviewAuditRun {
     /// Planner focus instructions Markdown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub focus_md: String,
-    /// Assigned diff bundle identifiers.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub target_bundles: Vec<String>,
-    /// Assigned DB skill names.
+    /// Assigned review skill names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assigned_skills: Vec<String>,
     /// Count of raw findings emitted by this node.
@@ -580,7 +495,6 @@ impl ReviewAuditRun {
             model: step.model().to_string(),
             reasoning_effort: step.reasoning_effort().to_string(),
             focus_md: String::new(),
-            target_bundles: Vec::new(),
             assigned_skills: Vec::new(),
             raw_finding_count: 0,
             skip_reason: String::new(),
@@ -596,7 +510,7 @@ impl ReviewAuditRun {
     }
 }
 
-/// Complete audit detail response with runs, findings, and Temporal URL.
+/// Complete audit detail response with runs and findings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAuditDetailResponse {
     /// Audit metadata.
@@ -607,70 +521,9 @@ pub struct ReviewAuditDetailResponse {
     /// Findings recorded for this audit.
     #[serde(default)]
     pub findings: Vec<ReviewFinding>,
-    /// Optional Temporal Web UI link.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub workflow_url: String,
 }
 
-/// Best-effort in-memory progress update sent by workers to `POST .../progress`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunProgressUpdate {
-    /// Human-readable stage description.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub stage_message: String,
-    /// Active CLI session ID, if known.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub session_id: String,
-    /// 1-based Temporal activity attempt number.
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub attempt: i32,
-}
-
-/// Context item injected into a reviewer prompt snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InjectedContextItem {
-    /// Context item name.
-    pub name: String,
-    /// Context item kind.
-    pub kind: String,
-    /// Optional short description.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub description: String,
-    /// Materialized Markdown content.
-    pub content_md: String,
-}
-
-/// MCP input for `get_review_findings`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct GetReviewFindingsRequest {
-    /// Review identifier.
-    pub review_id: String,
-    /// Optional revision filter (`0` returns latest audit).
-    #[serde(default)]
-    pub revision: i32,
-    /// Optional explicit audit identifier.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub audit_id: String,
-}
-
-/// Request payload for `POST /api/v1/reviews/{id}/audits`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartAuditRequest {
-    /// Optional revision number (`0` uses current revision).
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub revision: i32,
-    /// Full or delta audit mode.
-    #[serde(default)]
-    pub mode: ReviewAuditMode,
-    /// Base revision number for delta audits.
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub base_revision: i32,
-    /// Optional subset of reviewer slugs.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reviewers: Vec<String>,
-}
-
-/// Per-finding verdict inside `triage_review_findings`.
+/// Per-finding verdict inside `submit_triage`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TriageDecisionInput {
     /// Finding identifier.
@@ -688,79 +541,17 @@ pub struct TriageDecisionInput {
     pub main_agent_note: String,
 }
 
-/// MCP input for `triage_review_findings`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct TriageFindingsRequest {
-    /// Review identifier.
-    pub review_id: String,
-    /// Audit identifier.
-    pub audit_id: String,
-    /// Concise triage summary Markdown.
-    pub summary_md: String,
-    /// Per-finding verdicts.
-    #[serde(default)]
-    pub decisions: Vec<TriageDecisionInput>,
-}
-
-/// Request payload for `POST /api/v1/reviews/{id}/fix-plan`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubmitFixPlanRequest {
-    /// Audit identifier.
-    pub audit_id: String,
-    /// Approved primary finding identifiers.
-    #[serde(default)]
-    pub approved_finding_ids: Vec<i64>,
-}
-
-/// MCP input for `mark_findings_fixed`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct MarkFindingsFixedRequest {
-    /// Review identifier.
-    pub review_id: String,
-    /// Finding identifiers fixed in `fixed_in_revision`.
-    #[serde(default)]
-    pub finding_ids: Vec<i64>,
-    /// Revision number containing the verified fixes.
-    pub fixed_in_revision: i32,
-}
-
-/// Deterministic diff bundle summary passed to the planner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuditPlanBundle {
-    /// Short bundle identifier (for example `B1`).
-    pub id: String,
-    /// Bundle display name.
-    pub name: String,
-    /// File paths contained in the bundle.
-    #[serde(default)]
-    pub files: Vec<String>,
-    /// Total added lines in the bundle.
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub added_lines: i32,
-    /// Total deleted lines in the bundle.
-    #[serde(default, skip_serializing_if = "is_zero_i32")]
-    pub deleted_lines: i32,
-}
-
 /// Specialist lens chosen by the planner or deterministic fallback.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditPlanSelected {
     /// Specialist lens slug.
     pub lens: String,
-    /// Graph node key.
+    /// Optional graph node key fallback.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub node_key: String,
-    /// Assigned model identifier.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub model: String,
-    /// Assigned reasoning effort.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub reasoning_effort: String,
     /// Planner focus bullets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub focus_bullets: Vec<String>,
-    /// Target bundle identifiers.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub target_bundles: Vec<String>,
     /// Assigned review skill names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assigned_skills: Vec<String>,
@@ -771,7 +562,8 @@ pub struct AuditPlanSelected {
 pub struct AuditPlanSkipped {
     /// Specialist lens slug.
     pub lens: String,
-    /// Graph node key.
+    /// Optional graph node key fallback.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub node_key: String,
     /// Short skip rationale.
     pub reason: String,
@@ -780,12 +572,6 @@ pub struct AuditPlanSkipped {
 /// Validated execution plan produced for an audit pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditPlan {
-    /// True when Stage 0 selected the tiny-diff fast path.
-    #[serde(default)]
-    pub tiny_diff: bool,
-    /// True when deterministic fallback replaced the LLM planner output.
-    #[serde(default)]
-    pub planner_used_fallback: bool,
     /// Concise plan summary.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
@@ -798,7 +584,7 @@ pub struct AuditPlan {
 }
 
 /// Duplicate finding cluster emitted by the synthesizer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SynthesizerCluster {
     /// Canonical surviving finding identifier.
     pub canonical_finding_id: i64,
@@ -811,7 +597,7 @@ pub struct SynthesizerCluster {
 }
 
 /// Auto-dismissal entry emitted by the synthesizer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SynthesizerDismissal {
     /// Dismissed finding identifier.
     pub finding_id: i64,
@@ -820,7 +606,7 @@ pub struct SynthesizerDismissal {
 }
 
 /// Output produced by the Stage 2 synthesizer activity.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SynthesizerOutput {
     /// Synthesis summary Markdown.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -838,36 +624,6 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
-
-    #[test]
-    fn reviewer_scope_from_reviewers_covers_all_combinations() {
-        let cases = [
-            ("empty_defaults_both", vec![], Ok(ReviewerScope::Both)),
-            (
-                "both_explicit",
-                vec!["agy".to_string(), "codex".to_string()],
-                Ok(ReviewerScope::Both),
-            ),
-            (
-                "agy_only",
-                vec![" AGY ".to_string()],
-                Ok(ReviewerScope::AgyOnly),
-            ),
-            (
-                "codex_only",
-                vec!["codex".to_string()],
-                Ok(ReviewerScope::CodexOnly),
-            ),
-            ("unsupported", vec!["claude".to_string()], Err(())),
-        ];
-        for (name, input, want) in cases {
-            let got = ReviewerScope::from_reviewers(&input);
-            match want {
-                Ok(expected) => assert_eq!(got, Ok(expected), "case {name}"),
-                Err(()) => assert!(got.is_err(), "case {name} expected err"),
-            }
-        }
-    }
 
     #[test]
     fn wire_enums_roundtrip_as_str_and_from_str() {

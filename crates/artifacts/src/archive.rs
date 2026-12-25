@@ -13,7 +13,7 @@ use krakozhia_protocol::skill::{
 use tar::{Archive, Builder, EntryType, Header};
 
 use crate::error::ArtifactError;
-use crate::fs::{create_dir_all_private, validate_relative_path, write_under_root};
+use crate::fs::{FastExtractor, validate_relative_path};
 
 /// Maximum per-file byte size packed for repository files and `before/` entries (256 KiB).
 pub const MAX_SNAPSHOT_FILE_BYTES: usize = 256 * 1024;
@@ -49,6 +49,8 @@ pub struct RepoSnapshotInput {
     pub meta: RevisionSnapshotMeta,
     /// Unified diff written to `diff.patch`.
     pub diff_patch: String,
+    /// Optional inline `DESIGN_DOC.md` packed at archive root.
+    pub design_doc_md: String,
     /// Full tracked repository files written to `repo/<path>`.
     pub repo_files: Vec<SnapshotFileEntry>,
     /// Pre-change contents of changed or deleted files written to `before/<path>`.
@@ -101,6 +103,20 @@ pub fn pack_repo_snapshot_tar_zst(input: &RepoSnapshotInput) -> Result<Bytes, Ar
     total_bytes = add_bounded(total_bytes, diff_bytes.len(), MAX_SNAPSHOT_TOTAL_BYTES)?;
     append_tar_bytes(&mut builder, "diff.patch", diff_bytes, 0o400)?;
 
+    let mut header_entries = 2usize;
+    let design_doc = input.design_doc_md.trim();
+    if !design_doc.is_empty() {
+        let bytes = design_doc.as_bytes();
+        if bytes.len() > MAX_SNAPSHOT_METADATA_BYTES {
+            return Err(ArtifactError::ArchiveLimit(
+                "DESIGN_DOC.md exceeds limit".to_string(),
+            ));
+        }
+        total_bytes = add_bounded(total_bytes, bytes.len(), MAX_SNAPSHOT_TOTAL_BYTES)?;
+        append_tar_bytes(&mut builder, "DESIGN_DOC.md", bytes, 0o400)?;
+        header_entries += 1;
+    }
+
     for (prefix, entries) in [("repo", &input.repo_files), ("before", &input.before_files)] {
         for entry in entries {
             let clean = validate_relative_path(&entry.rel_path)?;
@@ -113,7 +129,7 @@ pub fn pack_repo_snapshot_tar_zst(input: &RepoSnapshotInput) -> Result<Bytes, Ar
             if !seen.insert(tar_path.clone()) {
                 continue;
             }
-            if seen.len() + 2 > MAX_SNAPSHOT_ENTRIES {
+            if seen.len() + header_entries > MAX_SNAPSHOT_ENTRIES {
                 return Err(ArtifactError::ArchiveLimit(format!(
                     "snapshot exceeds {MAX_SNAPSHOT_ENTRIES} entries"
                 )));
@@ -139,15 +155,28 @@ pub fn extract_repo_snapshot(
     archive: &[u8],
     dest_dir: &Path,
 ) -> Result<RevisionSnapshotMeta, ArtifactError> {
-    create_dir_all_private(dest_dir)?;
-    let limits = ArchiveLimits {
-        max_entry_bytes: MAX_SNAPSHOT_METADATA_BYTES,
-        max_total_bytes: MAX_SNAPSHOT_TOTAL_BYTES,
-        max_entries: MAX_SNAPSHOT_ENTRIES,
-    };
+    extract_repo_snapshot_with_limits(
+        archive,
+        dest_dir,
+        &ArchiveLimits {
+            max_entry_bytes: MAX_SNAPSHOT_METADATA_BYTES,
+            max_total_bytes: MAX_SNAPSHOT_TOTAL_BYTES,
+            max_entries: MAX_SNAPSHOT_ENTRIES,
+        },
+        MAX_SNAPSHOT_FILE_BYTES,
+    )
+}
+
+fn extract_repo_snapshot_with_limits(
+    archive: &[u8],
+    dest_dir: &Path,
+    limits: &ArchiveLimits,
+    max_file_bytes: usize,
+) -> Result<RevisionSnapshotMeta, ArtifactError> {
+    let mut extractor = FastExtractor::new(dest_dir)?;
     let mut meta: Option<RevisionSnapshotMeta> = None;
     let mut seen = BTreeSet::new();
-    visit_archive_entries(archive, &limits, |entry| {
+    visit_archive_entries(archive, limits, |entry| {
         if !seen.insert(entry.rel_path.clone()) {
             return Err(ArtifactError::InvalidPath(format!(
                 "duplicate archive entry {:?}",
@@ -157,21 +186,21 @@ pub fn extract_repo_snapshot(
         if entry.rel_path == "meta.json" {
             let parsed: RevisionSnapshotMeta = serde_json::from_slice(&entry.bytes)?;
             meta = Some(parsed);
-            write_under_root(dest_dir, &entry.rel_path, &entry.bytes, 0o400)?;
+            extractor.write_new(&entry.rel_path, &entry.bytes, 0o400)?;
             return Ok(());
         }
-        if entry.rel_path == "diff.patch" {
-            write_under_root(dest_dir, &entry.rel_path, &entry.bytes, 0o400)?;
+        if matches!(entry.rel_path.as_str(), "diff.patch" | "DESIGN_DOC.md") {
+            extractor.write_new(&entry.rel_path, &entry.bytes, 0o400)?;
             return Ok(());
         }
         if entry.rel_path.starts_with("repo/") || entry.rel_path.starts_with("before/") {
-            if entry.bytes.len() > MAX_SNAPSHOT_FILE_BYTES {
+            if entry.bytes.len() > max_file_bytes {
                 return Err(ArtifactError::ArchiveLimit(format!(
-                    "snapshot file {:?} exceeds {MAX_SNAPSHOT_FILE_BYTES} bytes",
+                    "snapshot file {:?} exceeds {max_file_bytes} bytes",
                     entry.rel_path
                 )));
             }
-            write_under_root(dest_dir, &entry.rel_path, &entry.bytes, 0o400)?;
+            extractor.write_new(&entry.rel_path, &entry.bytes, 0o400)?;
             return Ok(());
         }
         Err(ArtifactError::InvalidPath(format!(
@@ -233,11 +262,6 @@ pub fn pack_skills_bundle_tar_zst(skills: &[SkillBundleInput]) -> Result<Bytes, 
                     "duplicate file {name}/{rel} in bundle"
                 )));
             }
-            if file.content.len() > MAX_SKILL_FILE_BYTES {
-                return Err(ArtifactError::ArchiveLimit(format!(
-                    "skill file {name}/{rel} exceeds {MAX_SKILL_FILE_BYTES} bytes"
-                )));
-            }
             let data = if rel == SKILL_MAIN_FILE {
                 has_skill_md = true;
                 if !overlay.is_empty() {
@@ -252,6 +276,11 @@ pub fn pack_skills_bundle_tar_zst(skills: &[SkillBundleInput]) -> Result<Bytes, 
             } else {
                 file.content.clone()
             };
+            if data.len() > MAX_SKILL_FILE_BYTES {
+                return Err(ArtifactError::ArchiveLimit(format!(
+                    "skill file {name}/{rel} exceeds {MAX_SKILL_FILE_BYTES} bytes"
+                )));
+            }
             entry_count += 1;
             if entry_count > MAX_BUNDLE_ENTRIES {
                 return Err(ArtifactError::ArchiveLimit(format!(
@@ -285,7 +314,7 @@ pub fn extract_skills_bundle(
     archive: &[u8],
     dest_dir: &Path,
 ) -> Result<SkillsBundleManifest, ArtifactError> {
-    create_dir_all_private(dest_dir)?;
+    let mut extractor = FastExtractor::new(dest_dir)?;
     let limits = ArchiveLimits {
         max_entry_bytes: MAX_SKILL_FILE_BYTES,
         max_total_bytes: MAX_BUNDLE_TOTAL_BYTES,
@@ -302,11 +331,11 @@ pub fn extract_skills_bundle(
         }
         if entry.rel_path == "manifest.json" {
             manifest = Some(serde_json::from_slice(&entry.bytes)?);
-            write_under_root(dest_dir, &entry.rel_path, &entry.bytes, 0o400)?;
+            extractor.write_new(&entry.rel_path, &entry.bytes, 0o400)?;
             return Ok(());
         }
         let mode = if entry.executable { 0o500 } else { 0o400 };
-        write_under_root(dest_dir, &entry.rel_path, &entry.bytes, mode)?;
+        extractor.write_new(&entry.rel_path, &entry.bytes, mode)?;
         Ok(())
     })?;
     manifest.ok_or_else(|| {
@@ -400,7 +429,11 @@ where
             )));
         }
         let executable = (header.mode().unwrap_or(0) & 0o111) != 0;
-        let mut buf = Vec::new();
+        let reserve = usize::try_from(declared_size)
+            .ok()
+            .map(|size| size.min(limits.max_entry_bytes))
+            .unwrap_or(0);
+        let mut buf = Vec::with_capacity(reserve);
         entry
             .take(limits.max_entry_bytes as u64 + 1)
             .read_to_end(&mut buf)?;
@@ -438,6 +471,7 @@ mod tests {
                 ..Default::default()
             },
             diff_patch: "--- a/src/lib.rs\n+++ b/src/lib.rs\n".to_string(),
+            design_doc_md: "# Design\n".to_string(),
             repo_files: vec![SnapshotFileEntry {
                 rel_path: "src/lib.rs".to_string(),
                 content: b"pub fn ok() {}\n".to_vec(),
@@ -497,5 +531,193 @@ mod tests {
         let skill_md = fs::read_to_string(tmp.path().join("rust-rules/SKILL.md")).unwrap();
         assert!(skill_md.contains("# Base"));
         assert!(skill_md.contains("Extra rule"));
+
+        let oversized_overlay = vec![SkillBundleInput {
+            meta: SkillsBundleEntry {
+                name: "rust-rules".to_string(),
+                overlay_md: "x".repeat(64),
+                content_hash: "b".repeat(64),
+                ..Default::default()
+            },
+            files: vec![ReviewSkillFilePayload {
+                rel_path: "SKILL.md".to_string(),
+                content: vec![b'a'; MAX_SKILL_FILE_BYTES],
+                executable: false,
+                sha256: String::new(),
+            }],
+        }];
+        assert!(matches!(
+            pack_skills_bundle_tar_zst(&oversized_overlay),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+    }
+
+    struct RawTarEntry<'a> {
+        path: &'a str,
+        kind: EntryType,
+        data: &'a [u8],
+    }
+
+    struct RawTarCase<'a> {
+        name: &'a str,
+        entries: Vec<RawTarEntry<'a>>,
+    }
+
+    fn build_raw_tar_zst(entries: &[RawTarEntry<'_>]) -> Vec<u8> {
+        let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL).unwrap();
+        let mut builder = Builder::new(encoder);
+        for entry in entries {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(entry.kind);
+            header.set_mode(0o400);
+            if matches!(entry.kind, EntryType::Symlink | EntryType::Link) {
+                header.set_size(0);
+                builder
+                    .append_link(&mut header, entry.path, "/etc/passwd")
+                    .unwrap();
+            } else {
+                header.set_size(entry.data.len() as u64);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, entry.path, entry.data)
+                    .unwrap();
+            }
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn extract_rejects_symlinks_hardlinks_duplicates_unexpected_paths_and_limits() {
+        let valid_meta = serde_json::to_vec(&RevisionSnapshotMeta::default()).unwrap();
+        let cases = [
+            RawTarCase {
+                name: "symlink",
+                entries: vec![
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "repo/link",
+                        kind: EntryType::Symlink,
+                        data: b"",
+                    },
+                ],
+            },
+            RawTarCase {
+                name: "hardlink",
+                entries: vec![
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "repo/hard",
+                        kind: EntryType::Link,
+                        data: b"",
+                    },
+                ],
+            },
+            RawTarCase {
+                name: "duplicate",
+                entries: vec![
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "repo/a.rs",
+                        kind: EntryType::Regular,
+                        data: b"1",
+                    },
+                    RawTarEntry {
+                        path: "repo/a.rs",
+                        kind: EntryType::Regular,
+                        data: b"2",
+                    },
+                ],
+            },
+            RawTarCase {
+                name: "unexpected_root_file",
+                entries: vec![
+                    RawTarEntry {
+                        path: "meta.json",
+                        kind: EntryType::Regular,
+                        data: &valid_meta,
+                    },
+                    RawTarEntry {
+                        path: "evil.txt",
+                        kind: EntryType::Regular,
+                        data: b"bad",
+                    },
+                ],
+            },
+            RawTarCase {
+                name: "missing_meta",
+                entries: vec![RawTarEntry {
+                    path: "repo/a.rs",
+                    kind: EntryType::Regular,
+                    data: b"ok",
+                }],
+            },
+        ];
+        for case in &cases {
+            let raw = build_raw_tar_zst(&case.entries);
+            let tmp = TempDir::new().unwrap();
+            let res = extract_repo_snapshot(&raw, tmp.path());
+            assert!(
+                matches!(res, Err(ArtifactError::InvalidPath(_))),
+                "case {} expected InvalidPath, got {res:?}",
+                case.name
+            );
+        }
+
+        let no_manifest = build_raw_tar_zst(&[RawTarEntry {
+            path: "s/SKILL.md",
+            kind: EntryType::Regular,
+            data: b"# x",
+        }]);
+        let tmp = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_skills_bundle(&no_manifest, tmp.path()),
+            Err(ArtifactError::InvalidPath(_))
+        ));
+
+        let big_entry = build_raw_tar_zst(&[
+            RawTarEntry {
+                path: "meta.json",
+                kind: EntryType::Regular,
+                data: &valid_meta,
+            },
+            RawTarEntry {
+                path: "repo/a.rs",
+                kind: EntryType::Regular,
+                data: b"0123456789",
+            },
+        ]);
+        let tight = ArchiveLimits {
+            max_entry_bytes: 256,
+            max_total_bytes: 256,
+            max_entries: 10,
+        };
+        let tmp2 = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_repo_snapshot_with_limits(&big_entry, tmp2.path(), &tight, 4),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+
+        let too_many = ArchiveLimits {
+            max_entry_bytes: 256,
+            max_total_bytes: 256,
+            max_entries: 1,
+        };
+        let tmp3 = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_repo_snapshot_with_limits(&big_entry, tmp3.path(), &too_many, 64),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
     }
 }

@@ -20,9 +20,9 @@ pub enum ArtifactError {
     /// Requested artifact object does not exist.
     #[error("artifact not found: {0}")]
     NotFound(String),
-    /// Archive content hash or file digest did not match expected metadata.
-    #[error("artifact integrity error: {0}")]
-    Integrity(String),
+    /// Conditional create failed because the artifact key already exists.
+    #[error("artifact already exists: {0}")]
+    AlreadyExists(String),
     /// Underlying object store failure.
     #[error("object store error: {0}")]
     ObjectStore(#[from] object_store::Error),
@@ -43,6 +43,14 @@ impl ArtifactError {
         matches!(
             self,
             Self::NotFound(_) | Self::ObjectStore(object_store::Error::NotFound { .. })
+        )
+    }
+
+    /// Returns true when conditional creation rejected an existing key.
+    pub fn is_already_exists(&self) -> bool {
+        matches!(
+            self,
+            Self::AlreadyExists(_) | Self::ObjectStore(object_store::Error::AlreadyExists { .. })
         )
     }
 }

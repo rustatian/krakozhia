@@ -1,5 +1,6 @@
 //! Safe relative path validation and private atomic filesystem helpers.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -158,6 +159,108 @@ fn create_new_private_file(path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Fast extraction writer for fresh directories that avoids per-file fsync and temp renames.
+pub(crate) struct FastExtractor {
+    abs_root: PathBuf,
+    created_dirs: HashSet<PathBuf>,
+}
+
+impl FastExtractor {
+    /// Resolves `root` once and prepares a cached directory tracker for extraction.
+    pub(crate) fn new(root: &Path) -> Result<Self, ArtifactError> {
+        create_dir_all_private(root)?;
+        let abs_root = absolutize(root)?;
+        let mut created_dirs = HashSet::new();
+        created_dirs.insert(abs_root.clone());
+        Ok(Self {
+            abs_root,
+            created_dirs,
+        })
+    }
+
+    /// Writes `data` directly to a new file at `rel_path` inside `abs_root` with `mode`.
+    pub(crate) fn write_new(
+        &mut self,
+        rel_path: &str,
+        data: &[u8],
+        mode: u32,
+    ) -> Result<(), ArtifactError> {
+        let clean = validate_relative_path(rel_path)?;
+        let target = self.abs_root.join(&clean);
+        if !target.starts_with(&self.abs_root) || target == self.abs_root {
+            return Err(ArtifactError::InvalidPath(format!(
+                "path {rel_path:?} escapes root directory"
+            )));
+        }
+        if let Some(parent) = target.parent()
+            && !self.created_dirs.contains(parent)
+        {
+            self.ensure_parent_dir(parent, rel_path)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&target)
+            && meta.file_type().is_symlink()
+        {
+            return Err(ArtifactError::InvalidPath(format!(
+                "path {rel_path:?} traverses a symlink"
+            )));
+        }
+        let mut file = create_new_file_with_mode(&target, mode)?;
+        file.write_all(data)?;
+        Ok(())
+    }
+
+    fn ensure_parent_dir(&mut self, parent: &Path, rel_path: &str) -> Result<(), ArtifactError> {
+        let rel_parent = parent.strip_prefix(&self.abs_root).map_err(|_| {
+            ArtifactError::InvalidPath(format!("path {rel_path:?} escapes root directory"))
+        })?;
+        let mut current = self.abs_root.clone();
+        for comp in rel_parent.components() {
+            current.push(comp);
+            if self.created_dirs.contains(&current) {
+                continue;
+            }
+            match fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        return Err(ArtifactError::InvalidPath(format!(
+                            "path {rel_path:?} traverses a non-directory or symlink"
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    create_dir_private(&current)?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+            self.created_dirs.insert(current.clone());
+        }
+        Ok(())
+    }
+}
+
+fn create_dir_private(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dir)
+    }
+}
+
+fn create_new_file_with_mode(path: &Path, mode: u32) -> io::Result<File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
     }
     opts.open(path)
 }

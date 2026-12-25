@@ -8,7 +8,7 @@ use futures_util::StreamExt as _;
 use object_store::aws::AmazonS3Builder;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt as _, PutMode, PutOptions, PutPayload};
 
 use crate::error::ArtifactError;
 use crate::keys::ArtifactKey;
@@ -123,12 +123,42 @@ impl ArtifactStore {
         }
     }
 
-    /// Uploads raw bytes to `key`.
+    /// Uploads raw bytes to `key`, overwriting any existing value.
     pub async fn put_bytes(&self, key: &ArtifactKey, data: Bytes) -> Result<(), ArtifactError> {
         self.inner
             .put(&key.to_object_path(), PutPayload::from(data))
             .await?;
         Ok(())
+    }
+
+    /// Uploads raw bytes to `key` only when it does not already exist (`If-None-Match: *`).
+    pub async fn put_bytes_create(
+        &self,
+        key: &ArtifactKey,
+        data: Bytes,
+    ) -> Result<(), ArtifactError> {
+        self.inner
+            .put_opts(
+                &key.to_object_path(),
+                PutPayload::from(data),
+                PutOptions::from(PutMode::Create),
+            )
+            .await
+            .map_err(|err| match err {
+                object_store::Error::AlreadyExists { .. } => {
+                    ArtifactError::AlreadyExists(key.to_string())
+                }
+                other => other.into(),
+            })?;
+        Ok(())
+    }
+
+    /// Deletes one object key, ignoring missing keys.
+    pub async fn delete_key(&self, key: &ArtifactKey) -> Result<(), ArtifactError> {
+        match self.inner.delete(&key.to_object_path()).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Downloads raw bytes stored at `key`, enforcing [`MAX_ARTIFACT_BYTES`].
@@ -156,8 +186,12 @@ impl ArtifactStore {
             .get(&key.to_object_path())
             .await
             .map_err(|err| map_not_found(key, err))?;
+        let reserve = usize::try_from(result.meta.size)
+            .ok()
+            .map(|size| size.min(max_bytes))
+            .unwrap_or(0);
         let mut stream = result.into_stream();
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(reserve);
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
             let next_len = buf.len().saturating_add(chunk.len());
@@ -171,15 +205,35 @@ impl ArtifactStore {
         Ok(Bytes::from(buf))
     }
 
-    /// Deletes all objects matching `prefix`, returning the count removed.
+    /// Deletes all objects matching `prefix`, requiring at least two safe path segments.
     pub async fn delete_prefix(&self, prefix: &str) -> Result<usize, ArtifactError> {
-        let clean = prefix.trim().trim_matches('/').trim();
-        if clean.is_empty() {
-            return Err(ArtifactError::InvalidKey(
-                "delete prefix must not be empty".to_string(),
-            ));
+        let trimmed = prefix.trim();
+        let clean = trimmed.strip_suffix('/').unwrap_or(trimmed);
+        if clean.is_empty()
+            || clean.starts_with('/')
+            || clean.contains('\\')
+            || clean.contains('\0')
+        {
+            return Err(ArtifactError::InvalidKey(format!(
+                "invalid delete prefix {prefix:?}"
+            )));
         }
-        let obj_prefix = ObjectPath::from(clean);
+        let segments: Vec<&str> = clean.split('/').collect();
+        if segments.len() < 2
+            || segments.iter().any(|seg| {
+                seg.is_empty()
+                    || *seg == "."
+                    || *seg == ".."
+                    || !seg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            })
+        {
+            return Err(ArtifactError::InvalidKey(format!(
+                "delete prefix {prefix:?} must contain at least two safe segments"
+            )));
+        }
+        let obj_prefix = ObjectPath::from(segments.join("/"));
         let mut stream = self.inner.list(Some(&obj_prefix));
         let mut deleted = 0usize;
         while let Some(item) = stream.next().await {
@@ -245,9 +299,16 @@ mod tests {
 
         assert_eq!(store.head_etag(&bundle_key).await.unwrap(), None);
         store
-            .put_bytes(&rev_key, Bytes::from_static(b"0123456789"))
+            .put_bytes_create(&rev_key, Bytes::from_static(b"0123456789"))
             .await
             .unwrap();
+        assert!(
+            store
+                .put_bytes_create(&rev_key, Bytes::from_static(b"overwrite"))
+                .await
+                .unwrap_err()
+                .is_already_exists()
+        );
         store
             .put_bytes(&bundle_key, Bytes::from_static(b"bundle"))
             .await
@@ -256,6 +317,24 @@ mod tests {
 
         let err = store.get_bytes_bounded(&rev_key, 5).await.unwrap_err();
         assert!(matches!(err, ArtifactError::ArchiveLimit(_)));
+
+        for bad in [
+            "",
+            "/",
+            "reviews",
+            "reviews/",
+            "reviews///",
+            "reviews/..",
+            "reviews/a//b",
+        ] {
+            assert!(
+                matches!(
+                    store.delete_prefix(bad).await,
+                    Err(ArtifactError::InvalidKey(_))
+                ),
+                "expected InvalidKey for {bad:?}"
+            );
+        }
 
         assert_eq!(store.delete_prefix("reviews/rev-1/").await.unwrap(), 1);
         assert!(store.get_bytes(&rev_key).await.unwrap_err().is_not_found());

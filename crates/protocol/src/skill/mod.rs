@@ -1,13 +1,10 @@
 //! Review skill DTOs, limits, frontmatter parsing, validation, and content hashing.
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::ApiError;
-use crate::is_false;
 
 mod glob;
 pub use self::glob::{normalize_path_patterns, skill_matches_any_path};
@@ -41,101 +38,17 @@ const REVIEW_LOCKFILES: &[&str] = &[
     "Package.resolved",
 ];
 
-/// Metadata summary for one database-backed review skill.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSkillSummary {
-    /// Skill slug name.
-    pub name: String,
-    /// Description parsed from `SKILL.md` frontmatter.
-    pub description: String,
-    /// Optional project scope slug.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub project: String,
-    /// Normalized language filters.
-    #[serde(default)]
-    pub languages: Vec<String>,
-    /// Normalized glob path patterns.
-    #[serde(default)]
-    pub path_patterns: Vec<String>,
-    /// Normalized specialist lens filters.
-    #[serde(default)]
-    pub lenses: Vec<String>,
-    /// Optional overlay Markdown text.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub overlay_md: String,
-    /// Deterministic `review-skill-v1` SHA-256 content hash.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub content_hash: String,
-    /// True when the skill is enabled.
-    #[serde(default)]
-    pub enabled: bool,
-    /// True when `overlay_md` is non-empty.
-    #[serde(default)]
-    pub has_overlay: bool,
-    /// Total file count stored in the skill.
-    #[serde(default)]
-    pub file_count: i32,
-    /// Total byte count across stored files.
-    #[serde(default)]
-    pub total_bytes: i64,
-    /// Creation timestamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub created_at: Option<DateTime<Utc>>,
-    /// Last update timestamp.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
-}
-
-/// Base64-encoded file payload for a review skill.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Raw file payload for packaging a review skill into `skills/bundle.tar.zst`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewSkillFilePayload {
     /// Skill-relative POSIX path.
     pub rel_path: String,
-    /// Raw file bytes encoded as standard base64 in JSON.
-    #[serde(with = "base64_bytes")]
+    /// Raw file bytes.
     pub content: Vec<u8>,
     /// True when the file is executable.
-    #[serde(default, skip_serializing_if = "is_false")]
     pub executable: bool,
     /// Lowercase SHA-256 hex digest of `content`.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256: String,
-}
-
-/// Full review skill metadata and file payloads.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewSkillDetail {
-    /// Skill metadata summary.
-    pub skill: ReviewSkillSummary,
-    /// Stored skill files.
-    #[serde(default)]
-    pub files: Vec<ReviewSkillFilePayload>,
-}
-
-/// Request payload for `PUT /api/v1/skills/{name}`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpsertReviewSkillRequest {
-    /// Optional project scope update.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub project: Option<String>,
-    /// Optional language filter list replacement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub languages: Option<Vec<String>>,
-    /// Optional path pattern list replacement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path_patterns: Option<Vec<String>>,
-    /// Optional lens filter list replacement.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lenses: Option<Vec<String>>,
-    /// Optional overlay Markdown update.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub overlay_md: Option<String>,
-    /// Optional enabled flag update.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    /// Full set of files belonging to the skill.
-    #[serde(default)]
-    pub files: Vec<ReviewSkillFilePayload>,
 }
 
 /// Parsed `name` and `description` fields from `SKILL.md` YAML frontmatter.
@@ -400,25 +313,6 @@ fn unquote_yaml_scalar(raw: &str) -> Result<String, ApiError> {
     Ok(raw.to_string())
 }
 
-mod base64_bytes {
-    use super::*;
-
-    pub(super) fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&STANDARD.encode(bytes))
-    }
-
-    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let encoded = String::deserialize(deserializer)?;
-        STANDARD.decode(encoded).map_err(serde::de::Error::custom)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,19 +349,5 @@ mod tests {
             compute_skill_content_hash("overlay", &a),
             compute_skill_content_hash("  overlay\n", &b)
         );
-    }
-
-    #[test]
-    fn skill_file_payload_encodes_base64() {
-        let payload = ReviewSkillFilePayload {
-            rel_path: "SKILL.md".to_string(),
-            content: b"hello".to_vec(),
-            executable: false,
-            sha256: "abc".to_string(),
-        };
-        let val = serde_json::to_value(&payload).expect("serialize");
-        assert_eq!(val["content"], serde_json::json!("aGVsbG8="));
-        let back: ReviewSkillFilePayload = serde_json::from_value(val).expect("deserialize");
-        assert_eq!(back, payload);
     }
 }

@@ -6,10 +6,14 @@ license.workspace = true
 
 [features]
 default = []
-temporal-client = ["dep:futures", "dep:temporalio-client", "dep:temporalio-common"]
+temporal-client = [
+    "dep:futures",
+    "dep:temporalio-client",
+    "dep:temporalio-common",
+    "dep:tracing",
+]
 
 [dependencies]
-base64.workspace = true
 chrono.workspace = true
 futures = { workspace = true, optional = true }
 hex.workspace = true
@@ -21,9 +25,7 @@ sha2.workspace = true
 temporalio-client = { workspace = true, optional = true }
 temporalio-common = { workspace = true, optional = true }
 thiserror.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
+tracing = { workspace = true, optional = true }
 
 [lints]
 workspace = true
