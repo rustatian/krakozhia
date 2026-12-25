@@ -134,10 +134,10 @@ fn render_confirm_delete(
     title: &str,
     layout: &mut ModalLayout,
 ) {
-    let inner = modal_frame(frame, area, 60, 32, "Delete Review", layout);
+    let inner = modal_frame(frame, area, 64, 36, "Delete Review", layout);
     let lines = vec![
         Line::from(Span::styled(
-            "Delete this review permanently?",
+            "Terminate this review workflow?",
             Style::new().fg(FG_ERROR).add_modifier(Modifier::BOLD),
         )),
         Line::default(),
@@ -146,9 +146,13 @@ fn render_confirm_delete(
             truncate_chars(title, 48),
             sanitize_terminal_text(review_id)
         )),
+        Line::from(Span::styled(
+            "Note: run `krakozhia review delete <id>` to also delete RustFS snapshots.",
+            muted_style(),
+        )),
         Line::default(),
         Line::from(Span::styled(
-            "[y / Enter: Delete]   [n / Esc: Cancel]",
+            "[y / Enter: Terminate]   [n / Esc: Cancel]",
             muted_style(),
         )),
     ];

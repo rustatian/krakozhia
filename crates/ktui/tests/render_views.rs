@@ -51,7 +51,6 @@ fn make_revision(review_id: &str, revision: i32, status: RevisionStatus) -> Revi
         head_sha: "bbbb2222".to_string(),
         summary_md: String::new(),
         step_summary_md: String::new(),
-        impact_md: String::new(),
         tests: Vec::new(),
         snapshot_origin: SnapshotOrigin::Commit,
         status,
@@ -75,7 +74,6 @@ fn make_audit(
         base_revision: 0,
         reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
         workflow_id: String::new(),
-        workflow_run_id: String::new(),
         status,
         triage_summary_md: String::new(),
         error_message: String::new(),
@@ -102,7 +100,6 @@ fn make_run(
         model: String::new(),
         reasoning_effort: String::new(),
         focus_md: String::new(),
-        target_bundles: Vec::new(),
         assigned_skills: Vec::new(),
         raw_finding_count: 0,
         skip_reason: String::new(),
@@ -210,7 +207,6 @@ fn sample_inbox_state() -> AppState {
     state.inbox.search_query = "auth".to_string();
     state.inbox.reviews = vec![
         ReviewSummary {
-            url: String::new(),
             review: make_review(
                 "rev_1",
                 "Add auth token check",
@@ -234,7 +230,6 @@ fn sample_inbox_state() -> AppState {
             }),
         },
         ReviewSummary {
-            url: String::new(),
             review: {
                 let mut rev = make_review(
                     "rev_2",
@@ -317,7 +312,6 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
     security.model = "gemini-pro".to_string();
     security.reasoning_effort = "high".to_string();
     security.assigned_skills = vec!["code-security".to_string(), "rust-c-rules".to_string()];
-    security.target_bundles = vec!["B1".to_string(), "B2".to_string()];
     security.stage_message = "Scanning auth flow".to_string();
     security.raw_finding_count = 2;
     security.started_at = Some(ts(1_760_000_010));
@@ -366,9 +360,6 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
     f2.triage_status = ReviewFindingTriageStatus::Dismissed;
 
     let detail = ReviewDetail {
-        url: "http://127.0.0.1:8080/reviews/rev_1".to_string(),
-        audit_workflow_url: "http://127.0.0.1:8233/namespaces/default/workflows/aud_1".to_string(),
-        agent_online: true,
         review,
         revisions: vec![
             ReviewRevisionInfo {
@@ -389,13 +380,10 @@ fn sample_detail_with_graph(include_self_loop: bool) -> AppState {
             },
         ],
         revision,
-        files: Vec::new(),
-        files_meta: Vec::new(),
         latest_audit: Some(ReviewAuditDetailResponse {
             audit,
             runs: vec![planner, security, perf, synth],
             findings: vec![f1, f2],
-            workflow_url: "http://127.0.0.1:8233/namespaces/default/workflows/aud_1".to_string(),
         }),
     };
 
@@ -529,10 +517,6 @@ fn graph_renders_cards_without_edges_or_arrows_and_keeps_spinners() {
     assert!(
         text_t0.contains("skills:code-security,rust-c-rules"),
         "tick 0 missing assigned_skills in selected footer:\n{text_t0}"
-    );
-    assert!(
-        text_t0.contains("bundles:B1,B2"),
-        "tick 0 missing target_bundles in selected footer:\n{text_t0}"
     );
     assert!(
         text_t0.contains(SPINNER_FRAMES[0]),
@@ -1161,7 +1145,6 @@ fn inbox_activity_adapts_to_width_and_reviews_show_full_branch() {
     let mut state = AppState::new();
     state.inbox.has_snapshot = true;
     state.inbox.reviews = vec![ReviewSummary {
-        url: String::new(),
         review: {
             let mut r = make_review(
                 "rev_1",
@@ -1259,14 +1242,9 @@ fn graph_step_cards_show_per_step_finding_counts_and_keep_padding() {
     dup.duplicate_of_id = Some(1);
 
     detail.apply_detail(ReviewDetail {
-        url: String::new(),
-        audit_workflow_url: String::new(),
-        agent_online: false,
         review: make_review("rev_counts", "Counts test", "main", ReviewStatus::Open, 1),
         revisions: Vec::new(),
         revision: make_revision("rev_counts", 1, RevisionStatus::Ready),
-        files: Vec::new(),
-        files_meta: Vec::new(),
         latest_audit: Some(ReviewAuditDetailResponse {
             audit: make_audit(
                 "aud_1",
@@ -1292,7 +1270,6 @@ fn graph_step_cards_show_per_step_finding_counts_and_keep_padding() {
                 make_finding(2, "rev:a", "Two"),
                 dup,
             ],
-            workflow_url: String::new(),
         }),
     });
     state.detail = Some(detail);

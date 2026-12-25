@@ -99,12 +99,13 @@ pub fn approve_disabled_reason(detail: &ReviewDetail) -> Option<&'static str> {
     if detail.review.status == ReviewStatus::Archived {
         return Some("Cannot approve an archived review.");
     }
-    if detail
-        .latest_audit
-        .as_ref()
-        .is_some_and(|audit| is_blocking_audit_status(audit.audit.status))
-    {
-        return Some("Wait for or cancel the running audit before approving.");
+    if let Some(audit) = detail.latest_audit.as_ref() {
+        if is_blocking_audit_status(audit.audit.status) {
+            return Some("Wait for or cancel the running audit before approving.");
+        }
+        if audit.audit.status == ReviewAuditStatus::FixesApproved {
+            return Some("Wait for the approved fixes revision before approving.");
+        }
     }
     None
 }
@@ -115,10 +116,10 @@ pub fn can_approve_summary(summary: &ReviewSummary) -> bool {
         summary.review.status,
         ReviewStatus::Approved | ReviewStatus::Archived
     ) && summary.latest_revision_status != RevisionStatus::Draft
-        && !summary
-            .audit_summary
-            .as_ref()
-            .is_some_and(|audit| is_blocking_audit_status(audit.status))
+        && !summary.audit_summary.as_ref().is_some_and(|audit| {
+            is_blocking_audit_status(audit.status)
+                || audit.status == ReviewAuditStatus::FixesApproved
+        })
 }
 
 #[cfg(test)]
@@ -565,12 +566,17 @@ mod tests {
                 Some(ReviewAuditStatus::AwaitingHuman),
                 None,
             ),
+            (
+                "fixes approved audit blocks approve",
+                ReviewStatus::Open,
+                2,
+                RevisionStatus::Ready,
+                Some(ReviewAuditStatus::FixesApproved),
+                Some("Wait for the approved fixes revision before approving."),
+            ),
         ];
         for (name, review_status, rev_num, rev_status, audit_status, expected) in cases {
             let detail = ReviewDetail {
-                url: String::new(),
-                audit_workflow_url: String::new(),
-                agent_online: false,
                 review: Review {
                     id: "rev_1".to_string(),
                     project: "krakozhia".to_string(),
@@ -610,15 +616,12 @@ mod tests {
                     head_sha: String::new(),
                     summary_md: String::new(),
                     step_summary_md: String::new(),
-                    impact_md: String::new(),
                     tests: Vec::new(),
                     snapshot_origin: SnapshotOrigin::Commit,
                     status: rev_status,
                     source_agent: String::new(),
                     created_at: ts(),
                 },
-                files: Vec::new(),
-                files_meta: Vec::new(),
                 latest_audit: audit_status.map(|status| ReviewAuditDetailResponse {
                     audit: ReviewAudit {
                         id: "aud_1".to_string(),
@@ -628,7 +631,6 @@ mod tests {
                         base_revision: 0,
                         reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                         workflow_id: String::new(),
-                        workflow_run_id: String::new(),
                         status,
                         triage_summary_md: String::new(),
                         error_message: String::new(),
@@ -638,7 +640,6 @@ mod tests {
                     },
                     runs: Vec::new(),
                     findings: Vec::new(),
-                    workflow_url: String::new(),
                 }),
             };
             assert_eq!(approve_disabled_reason(&detail), expected, "{name}");
@@ -690,10 +691,16 @@ mod tests {
                 Some(ReviewAuditStatus::AwaitingTriage),
                 false,
             ),
+            (
+                "fixes approved blocks",
+                ReviewStatus::Open,
+                RevisionStatus::Ready,
+                Some(ReviewAuditStatus::FixesApproved),
+                false,
+            ),
         ];
         for (name, status, latest_revision_status, audit_status, expected) in cases {
             let summary = ReviewSummary {
-                url: String::new(),
                 review: Review {
                     id: "rev_1".to_string(),
                     project: "krakozhia".to_string(),

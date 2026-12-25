@@ -138,22 +138,25 @@ fn rex_report(
 }
 
 fn audit_detail_progress(audit: &ReviewAuditDetailResponse) -> Option<u8> {
-    let total = audit.runs.len();
+    let mut total = 0usize;
+    let mut finished = 0usize;
+    for run in &audit.runs {
+        if run.status == ReviewAuditRunStatus::Skipped {
+            continue;
+        }
+        total += 1;
+        if matches!(
+            run.status,
+            ReviewAuditRunStatus::Completed
+                | ReviewAuditRunStatus::Failed
+                | ReviewAuditRunStatus::Cancelled
+        ) {
+            finished += 1;
+        }
+    }
     if total == 0 {
         return None;
     }
-    let finished = audit
-        .runs
-        .iter()
-        .filter(|run| {
-            matches!(
-                run.status,
-                ReviewAuditRunStatus::Completed
-                    | ReviewAuditRunStatus::Skipped
-                    | ReviewAuditRunStatus::Failed
-            )
-        })
-        .count();
     Some(((finished.saturating_mul(100)) / total).min(100) as u8)
 }
 
@@ -423,7 +426,6 @@ mod tests {
             model: String::new(),
             reasoning_effort: String::new(),
             focus_md: String::new(),
-            target_bundles: Vec::new(),
             assigned_skills: Vec::new(),
             raw_finding_count: 0,
             skip_reason: String::new(),
@@ -444,7 +446,6 @@ mod tests {
         audit_summary: Option<ReviewAuditSummary>,
     ) -> ReviewSummary {
         ReviewSummary {
-            url: String::new(),
             review: Review {
                 id: id.to_string(),
                 project: "krakozhia".to_string(),
@@ -473,9 +474,6 @@ mod tests {
         runs: Vec<ReviewAuditRun>,
     ) -> ReviewDetail {
         ReviewDetail {
-            url: String::new(),
-            audit_workflow_url: String::new(),
-            agent_online: false,
             review: Review {
                 id: "rev_1".to_string(),
                 project: "krakozhia".to_string(),
@@ -505,15 +503,12 @@ mod tests {
                 head_sha: String::new(),
                 summary_md: String::new(),
                 step_summary_md: String::new(),
-                impact_md: String::new(),
                 tests: Vec::new(),
                 snapshot_origin: SnapshotOrigin::Commit,
                 status: RevisionStatus::Ready,
                 source_agent: String::new(),
                 created_at: ts(1_000),
             },
-            files: Vec::new(),
-            files_meta: Vec::new(),
             latest_audit: audit_status.map(|status| ReviewAuditDetailResponse {
                 audit: ReviewAudit {
                     id: "aud_1".to_string(),
@@ -523,7 +518,6 @@ mod tests {
                     base_revision: 0,
                     reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                     workflow_id: String::new(),
-                    workflow_run_id: String::new(),
                     status,
                     triage_summary_md: String::new(),
                     error_message: String::new(),
@@ -533,7 +527,6 @@ mod tests {
                 },
                 runs,
                 findings: Vec::new(),
-                workflow_url: String::new(),
             }),
         }
     }

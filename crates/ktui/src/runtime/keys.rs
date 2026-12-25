@@ -553,7 +553,7 @@ mod tests {
     fn state_with_findings(
         review_status: ReviewStatus,
         audit_status: Option<ReviewAuditStatus>,
-        agent_online: bool,
+        _agent_online: bool,
     ) -> AppState {
         let mut state = AppState::new();
         state.route = Route::Detail {
@@ -562,9 +562,6 @@ mod tests {
         let mut detail = DetailState::new("rev_1");
         detail.select_tab(DetailTab::Findings);
         detail.apply_detail(ReviewDetail {
-            url: String::new(),
-            audit_workflow_url: String::new(),
-            agent_online,
             review: Review {
                 id: "rev_1".to_string(),
                 project: "krakozhia".to_string(),
@@ -604,15 +601,12 @@ mod tests {
                 head_sha: String::new(),
                 summary_md: String::new(),
                 step_summary_md: String::new(),
-                impact_md: String::new(),
                 tests: Vec::new(),
                 snapshot_origin: SnapshotOrigin::Commit,
                 status: RevisionStatus::Ready,
                 source_agent: String::new(),
                 created_at: ts(),
             },
-            files: Vec::new(),
-            files_meta: Vec::new(),
             latest_audit: audit_status.map(|status| ReviewAuditDetailResponse {
                 audit: ReviewAudit {
                     id: "aud_1".to_string(),
@@ -622,7 +616,6 @@ mod tests {
                     base_revision: 0,
                     reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                     workflow_id: String::new(),
-                    workflow_run_id: String::new(),
                     status,
                     triage_summary_md: String::new(),
                     error_message: String::new(),
@@ -632,7 +625,6 @@ mod tests {
                 },
                 runs: Vec::new(),
                 findings: vec![make_finding(77, 8)],
-                workflow_url: String::new(),
             }),
         });
         state.detail = Some(detail);
@@ -947,7 +939,6 @@ mod tests {
         let make_inbox = |audit_summary: Option<ReviewAuditSummary>| {
             let mut state = AppState::new();
             state.inbox.reviews = vec![ReviewSummary {
-                url: String::new(),
                 review: Review {
                     id: "rev_1".to_string(),
                     project: "krakozhia".to_string(),

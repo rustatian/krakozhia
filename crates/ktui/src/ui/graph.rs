@@ -595,14 +595,6 @@ fn render_selected_bar(
             .collect();
         line2_parts.push(format!("skills:{}", skills.join(",")));
     }
-    if !node.target_bundles.is_empty() {
-        let bundles: Vec<String> = node
-            .target_bundles
-            .iter()
-            .map(|b| sanitize_terminal_text(b))
-            .collect();
-        line2_parts.push(format!("bundles:{}", bundles.join(",")));
-    }
     if node.can_filter_findings {
         line2_parts.push("Enter:Filter".to_string());
     }

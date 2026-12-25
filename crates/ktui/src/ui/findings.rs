@@ -848,9 +848,6 @@ mod tests {
     fn state_with_audit(status: ReviewAuditStatus, findings: Vec<ReviewFinding>) -> DetailState {
         let mut state = DetailState::new("rev_1");
         state.apply_detail(ReviewDetail {
-            url: String::new(),
-            audit_workflow_url: String::new(),
-            agent_online: true,
             review: Review {
                 id: "rev_1".to_string(),
                 project: "krakozhia".to_string(),
@@ -873,15 +870,12 @@ mod tests {
                 head_sha: String::new(),
                 summary_md: String::new(),
                 step_summary_md: String::new(),
-                impact_md: String::new(),
                 tests: Vec::new(),
                 snapshot_origin: SnapshotOrigin::Commit,
                 status: RevisionStatus::Ready,
                 source_agent: String::new(),
                 created_at: ts(),
             },
-            files: Vec::new(),
-            files_meta: Vec::new(),
             latest_audit: Some(ReviewAuditDetailResponse {
                 audit: ReviewAudit {
                     id: "aud_1".to_string(),
@@ -891,7 +885,6 @@ mod tests {
                     base_revision: 0,
                     reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                     workflow_id: String::new(),
-                    workflow_run_id: String::new(),
                     status,
                     triage_summary_md: String::new(),
                     error_message: String::new(),
@@ -901,7 +894,6 @@ mod tests {
                 },
                 runs: Vec::new(),
                 findings,
-                workflow_url: String::new(),
             }),
         });
         state

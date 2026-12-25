@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use krakozhia_protocol::review::{ReviewStatus, ReviewSummary, StoreStats};
+use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 
 use super::helpers::cmp_review_summary_desc;
 
@@ -115,7 +115,6 @@ pub struct InboxState {
     pub reviews: Vec<ReviewSummary>,
     pub projects: Vec<InboxProjectSummary>,
     pub recent_activity: Vec<InboxActivityItem>,
-    pub stats: Option<StoreStats>,
     pub has_snapshot: bool,
     pub max_seen_created_at: Option<DateTime<Utc>>,
     pub loading: bool,
@@ -223,10 +222,6 @@ impl InboxState {
         reviews.sort_by(cmp_review_summary_desc);
         self.has_snapshot = true;
         self.loading = false;
-        self.stats = Some(StoreStats {
-            reviews: reviews.len() as i64,
-            ..Default::default()
-        });
         self.projects = derive_projects(&reviews);
         self.recent_activity = derive_recent_activity(&reviews);
         self.reviews = reviews;
@@ -237,10 +232,6 @@ impl InboxState {
     /// Removes a deleted review ID and recomputes derived inbox summaries.
     pub fn remove_review(&mut self, review_id: &str) {
         self.reviews.retain(|r| r.review.id != review_id);
-        self.stats = Some(StoreStats {
-            reviews: self.reviews.len() as i64,
-            ..Default::default()
-        });
         self.projects = derive_projects(&self.reviews);
         self.recent_activity = derive_recent_activity(&self.reviews);
         self.clamp_selection();
@@ -337,7 +328,6 @@ mod tests {
 
     fn make_summary(id: &str, project: &str, status: ReviewStatus, updated: i64) -> ReviewSummary {
         ReviewSummary {
-            url: String::new(),
             review: Review {
                 id: id.to_string(),
                 project: project.to_string(),
@@ -411,7 +401,7 @@ mod tests {
         ]);
         assert!(initial.is_empty());
         assert!(inbox.has_snapshot);
-        assert_eq!(inbox.stats.as_ref().map(|s| s.reviews), Some(2));
+        assert_eq!(inbox.reviews.len(), 2);
         assert_eq!(inbox.projects.len(), 1);
         assert_eq!(inbox.projects[0].open_reviews, 1);
         assert_eq!(inbox.recent_activity.len(), 2);
@@ -445,6 +435,6 @@ mod tests {
 
         inbox.remove_review("r2");
         assert_eq!(inbox.selected_index, 0);
-        assert_eq!(inbox.stats.as_ref().map(|s| s.reviews), Some(1));
+        assert_eq!(inbox.reviews.len(), 1);
     }
 }

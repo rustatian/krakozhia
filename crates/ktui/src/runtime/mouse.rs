@@ -442,7 +442,6 @@ mod tests {
 
     fn make_summary(id: &str, title: &str, updated: i64) -> ReviewSummary {
         ReviewSummary {
-            url: String::new(),
             review: make_review(id, title, 1, updated),
             file_count: 0,
             added_lines: 0,
@@ -468,7 +467,6 @@ mod tests {
             model: String::new(),
             reasoning_effort: String::new(),
             focus_md: String::new(),
-            target_bundles: Vec::new(),
             assigned_skills: Vec::new(),
             raw_finding_count: 0,
             skip_reason: String::new(),
@@ -578,9 +576,6 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         detail.apply_detail(ReviewDetail {
-            url: String::new(),
-            audit_workflow_url: String::new(),
-            agent_online: false,
             review,
             revisions: vec![
                 ReviewRevisionInfo {
@@ -607,15 +602,12 @@ mod tests {
                 head_sha: String::new(),
                 summary_md: String::new(),
                 step_summary_md: String::new(),
-                impact_md: String::new(),
                 tests: Vec::new(),
                 snapshot_origin: SnapshotOrigin::Commit,
                 status: RevisionStatus::Ready,
                 source_agent: String::new(),
                 created_at: ts(100),
             },
-            files: Vec::new(),
-            files_meta: Vec::new(),
             latest_audit: Some(ReviewAuditDetailResponse {
                 audit: ReviewAudit {
                     id: "aud_1".to_string(),
@@ -625,7 +617,6 @@ mod tests {
                     base_revision: 0,
                     reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                     workflow_id: String::new(),
-                    workflow_run_id: String::new(),
                     status: ReviewAuditStatus::AwaitingHuman,
                     triage_summary_md: String::new(),
                     error_message: String::new(),
@@ -675,7 +666,6 @@ mod tests {
                         ReviewFindingTriageStatus::Dismissed,
                     ),
                 ],
-                workflow_url: String::new(),
             }),
         });
         state.detail = Some(detail);

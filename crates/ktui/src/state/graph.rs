@@ -23,7 +23,6 @@ pub struct GraphNodeView {
     pub model: String,
     pub reasoning_effort: String,
     pub assigned_skills: Vec<String>,
-    pub target_bundles: Vec<String>,
     pub status: ReviewAuditRunStatus,
     pub raw_finding_count: i32,
     pub note: Option<String>,
@@ -347,7 +346,6 @@ pub fn build_review_graph_layout(audit: &ReviewAuditDetailResponse) -> GraphLayo
                 model: run.model.clone(),
                 reasoning_effort: run.reasoning_effort.clone(),
                 assigned_skills: run.assigned_skills.clone(),
-                target_bundles: run.target_bundles.clone(),
                 status: run.status,
                 raw_finding_count: raw_count,
                 note: node_status_note(run),
@@ -412,7 +410,6 @@ mod tests {
             model: String::new(),
             reasoning_effort: String::new(),
             focus_md: String::new(),
-            target_bundles: Vec::new(),
             assigned_skills: Vec::new(),
             raw_finding_count: 0,
             skip_reason: String::new(),
@@ -489,7 +486,6 @@ mod tests {
                 base_revision: 0,
                 reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                 workflow_id: String::new(),
-                workflow_run_id: String::new(),
                 status,
                 triage_summary_md: String::new(),
                 error_message: String::new(),
@@ -499,7 +495,6 @@ mod tests {
             },
             runs,
             findings,
-            workflow_url: String::new(),
         }
     }
 

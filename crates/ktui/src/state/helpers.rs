@@ -68,7 +68,6 @@ mod tests {
 
     fn summary(id: &str, status: ReviewStatus, updated_secs: i64) -> ReviewSummary {
         ReviewSummary {
-            url: String::new(),
             review: Review {
                 id: id.to_string(),
                 project: "p".to_string(),

@@ -37,12 +37,14 @@ pub(super) fn push_timed_toast(
 }
 
 pub(super) fn spawn_list_reviews(ctx: &mut RuntimeContext, limit: usize) {
+    ctx.inbox_poll_seq = ctx.inbox_poll_seq.wrapping_add(1);
     ctx.inbox_poll_in_flight = true;
+    let seq = ctx.inbox_poll_seq;
     let client = ctx.client.clone();
     let tx = ctx.action_tx.clone();
     tokio::spawn(async move {
         let result = client.list_reviews(limit).await.map_err(|e| e.to_string());
-        let _ = tx.send(ActionResult::PolledInbox(result)).await;
+        let _ = tx.send(ActionResult::PolledInbox { seq, result }).await;
     });
 }
 
@@ -82,8 +84,12 @@ pub(super) fn dispatch_effects(
                 }
             }
             RuntimeEffect::RefreshNow => {
-                spawn_list_reviews(ctx, DEFAULT_LIST_LIMIT);
-                if let Route::Detail { review_id } = &state.route {
+                if !ctx.inbox_poll_in_flight {
+                    spawn_list_reviews(ctx, DEFAULT_LIST_LIMIT);
+                }
+                if let Route::Detail { review_id } = &state.route
+                    && !ctx.detail_poll_in_flight
+                {
                     spawn_get_review(ctx, review_id.clone());
                 }
             }
@@ -221,7 +227,10 @@ pub(super) fn apply_action_result(
     ctx: &mut RuntimeContext,
 ) {
     match msg {
-        ActionResult::PolledInbox(result) => {
+        ActionResult::PolledInbox { seq, result } => {
+            if seq != ctx.inbox_poll_seq {
+                return;
+            }
             ctx.inbox_poll_in_flight = false;
             state.inbox.loading = false;
             match result {
@@ -270,6 +279,8 @@ pub(super) fn apply_action_result(
                     .as_ref()
                     .is_some_and(|d| d.review_id == wf_state.detail.review.id);
                 if matches_active {
+                    ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
+                    ctx.detail_poll_in_flight = false;
                     state.apply_review_detail(wf_state.detail);
                 }
                 push_timed_toast(state, ctx, ToastLevel::Success, message);

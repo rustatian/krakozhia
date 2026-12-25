@@ -125,7 +125,7 @@ pub(super) fn emit_route_resume_record(
         Route::Detail { review_id } => token.format_osc_7577(
             pid,
             unix_secs,
-            &["ktui", review_id.as_str()],
+            &["ktui", "--", review_id.as_str()],
             cwd.as_deref(),
         ),
     };

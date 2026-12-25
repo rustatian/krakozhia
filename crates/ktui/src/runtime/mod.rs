@@ -67,7 +67,10 @@ pub(super) enum RuntimeEffect {
 }
 
 pub(super) enum ActionResult {
-    PolledInbox(Result<Vec<ReviewSummary>, String>),
+    PolledInbox {
+        seq: u64,
+        result: Result<Vec<ReviewSummary>, String>,
+    },
     LoadedReview {
         seq: u64,
         result: Result<Box<ReviewWorkflowState>, String>,
@@ -85,6 +88,7 @@ pub(super) enum ActionResult {
 struct RuntimeContext {
     client: ReviewTemporalClient,
     action_tx: mpsc::Sender<ActionResult>,
+    inbox_poll_seq: u64,
     review_fetch_seq: u64,
     inbox_poll_in_flight: bool,
     detail_poll_in_flight: bool,
@@ -153,6 +157,7 @@ pub async fn run(
     let mut ctx = RuntimeContext {
         client,
         action_tx,
+        inbox_poll_seq: 0,
         review_fetch_seq: 0,
         inbox_poll_in_flight: false,
         detail_poll_in_flight: false,
@@ -227,7 +232,7 @@ pub async fn run(
                 }
             }
             _ = inbox_timer.tick() => {
-                if !ctx.inbox_poll_in_flight {
+                if matches!(state.route, Route::Inbox) && !ctx.inbox_poll_in_flight {
                     spawn_list_reviews(&mut ctx, DEFAULT_LIST_LIMIT);
                 }
             }

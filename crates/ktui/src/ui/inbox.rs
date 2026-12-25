@@ -64,9 +64,9 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         format!("{pad}Krakozhia Reviews "),
         Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
     )];
-    if let Some(stats) = state.inbox.stats.as_ref() {
+    if state.inbox.has_snapshot {
         spans.push(Span::styled(
-            format!("({} total) ", stats.reviews),
+            format!("({} total) ", state.inbox.reviews.len()),
             muted_style(),
         ));
     }
