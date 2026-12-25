@@ -1,6 +1,7 @@
-//! HTTP handlers for reviews, revisions, unified diff hunk parsing, and SSE event streams.
+//! HTTP handlers for reviews, revisions, and SSE event streams.
 
 use std::convert::Infallible;
+use std::str::FromStr;
 use std::time::Duration;
 
 use axum::Json;
@@ -10,25 +11,25 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use futures::Stream;
-use futures_util::StreamExt as _;
-use futures_util::stream;
-use krakozhia_api::error::{ApiError, validate_review_id};
-use krakozhia_api::events::{
+use futures_util::{StreamExt as _, stream};
+use krakozhia_protocol::diff::parse_unified_diff_hunks;
+use krakozhia_protocol::error::{ApiError, validate_review_id};
+use krakozhia_protocol::events::{
     ReviewEvent, ReviewInitialState, StreamRole, WorkspaceActivityItem, WorkspaceActivityKind,
-    WorkspaceDeltaChange,
+    WorkspaceDelta, WorkspaceDeltaChange,
 };
-use krakozhia_api::types::{
-    AddRevisionRequest, CreateReviewRequest, CreateReviewResponse, DiffHunk, FileChangeType,
-    ReviewDetail, ReviewFileManifest, ReviewFindingSide, ReviewStatus, ReviewSummary,
-    SaveReviewNotesRequest, SaveReviewNotesResponse, UpdateReviewStatusRequest,
+use krakozhia_protocol::review::{
+    AddRevisionRequest, CreateReviewRequest, CreateReviewResponse, FileChangeType, Review,
+    ReviewDetail, ReviewFileManifest, ReviewStatus, ReviewSummary, SaveReviewNotesRequest,
+    SaveReviewNotesResponse, UpdateReviewStatusRequest,
 };
+use krakozhia_store::format_review_url;
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::{AppState, HttpError};
 use crate::events::{AgentPresenceGuard, AuditPublisher as _};
-use crate::store::format_review_url;
 
 const DEFAULT_WORKSPACE_REVIEWS_LIMIT: i64 = 50;
 const DEFAULT_WORKSPACE_ACTIVITY_LIMIT: i64 = 50;
@@ -39,8 +40,11 @@ const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 pub struct ListReviewsQuery {
     /// Optional project filter.
     pub project: Option<String>,
-    /// Optional lifecycle status filter.
-    pub status: Option<ReviewStatus>,
+    /// Optional lifecycle status filter (`"all"` includes archived rows).
+    pub status: Option<String>,
+    /// Include archived reviews when no status filter is given.
+    #[serde(default)]
+    pub include_archived: bool,
     /// Maximum rows to return (default 50).
     pub limit: Option<i64>,
 }
@@ -109,10 +113,20 @@ pub async fn handle_list_reviews(
     State(state): State<AppState>,
     Query(query): Query<ListReviewsQuery>,
 ) -> Result<Json<Vec<ReviewSummary>>, HttpError> {
+    let (status, include_archived) = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) if raw.eq_ignore_ascii_case("all") => (None, true),
+        Some(raw) => (Some(ReviewStatus::from_str(raw)?), query.include_archived),
+        None => (None, query.include_archived),
+    };
     let limit = query.limit.unwrap_or(50);
     let mut rows = state
         .store
-        .list_reviews(query.project.as_deref(), query.status, limit)
+        .list_reviews(query.project.as_deref(), status, include_archived, limit)
         .await?;
     for row in &mut rows {
         row.url = format_review_url(&state.public_url, &row.review.id);
@@ -136,7 +150,7 @@ pub async fn handle_get_review(
     detail.temporal_ui_url = state.temporal_ui_url.clone();
     detail.agent_online = state.hub.is_agent_online(&detail.review.id);
     if let Some(audit) = detail.latest_audit.take() {
-        let audit = state.attach_workflow_url(audit);
+        let audit = state.decorate_audit_detail(audit);
         detail.audit_workflow_url = audit.workflow_url.clone();
         detail.latest_audit = Some(audit);
     }
@@ -148,7 +162,7 @@ pub async fn handle_update_review_status(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Json(req): Json<UpdateReviewStatusRequest>,
-) -> Result<Json<krakozhia_api::types::Review>, HttpError> {
+) -> Result<Json<Review>, HttpError> {
     validate_review_id(&id)?;
     let updated = state
         .store
@@ -218,6 +232,7 @@ pub async fn handle_delete_review(
     state.store.delete_review(&id).await?;
 
     for audit_id in active_audit_ids {
+        state.hub.clear_audit_progress(&audit_id);
         state.cancel_audit_workflows_best_effort(&audit_id).await;
     }
 
@@ -299,8 +314,10 @@ pub async fn handle_add_revision(
     state
         .publish_workspace_review_refresh(&detail.review.id, false, None)
         .await;
-    let resp = build_create_response(&state.public_url, &detail);
-    Ok((StatusCode::CREATED, Json(resp)))
+    Ok((
+        StatusCode::CREATED,
+        Json(build_create_response(&state.public_url, &detail)),
+    ))
 }
 
 /// Saves review notes, emits `revision.ready`, and triggers an automatic audit when enabled.
@@ -362,7 +379,6 @@ pub async fn save_review_notes_and_notify(
     if !req.skip_audit && state.launcher.is_some() {
         super::audits::spawn_auto_audit(state.clone(), resp.review_id.clone(), resp.revision);
     }
-
     Ok(resp)
 }
 
@@ -378,7 +394,6 @@ pub async fn handle_workspace_events(
         .activity_limit
         .unwrap_or(DEFAULT_WORKSPACE_ACTIVITY_LIMIT);
 
-    // Subscribe before querying PostgreSQL so no concurrent delta is missed.
     let sub = state.hub.subscribe_workspace();
     let mut snapshot = state
         .store
@@ -393,7 +408,6 @@ pub async fn handle_workspace_events(
     let snapshot_json = serde_json::to_string(&snapshot)
         .map_err(|_| ApiError::internal("failed to serialize workspace snapshot"))?;
     let initial = Event::default().event("snapshot").data(snapshot_json);
-
     let initial_stream = stream::once(async move { Ok::<Event, Infallible>(initial) });
     let delta_stream = stream::unfold(
         WorkspaceStreamState {
@@ -417,8 +431,10 @@ pub async fn handle_workspace_events(
                         let Ok(payload) = serde_json::to_string(&delta) else {
                             continue;
                         };
-                        let event = Event::default().event("delta").data(payload);
-                        return Some((Ok::<Event, Infallible>(event), st));
+                        return Some((
+                            Ok::<Event, Infallible>(Event::default().event("delta").data(payload)),
+                            st,
+                        ));
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(skipped, "workspace SSE subscriber lagged; closing stream");
@@ -430,8 +446,7 @@ pub async fn handle_workspace_events(
         },
     );
 
-    let combined = initial_stream.chain(delta_stream);
-    Ok(Sse::new(combined).keep_alive(
+    Ok(Sse::new(initial_stream.chain(delta_stream)).keep_alive(
         KeepAlive::new()
             .interval(SSE_KEEPALIVE_INTERVAL)
             .text("keepalive"),
@@ -439,7 +454,7 @@ pub async fn handle_workspace_events(
 }
 
 struct WorkspaceStreamState {
-    rx: broadcast::Receiver<krakozhia_api::events::WorkspaceDelta>,
+    rx: broadcast::Receiver<WorkspaceDelta>,
     min_seq: u64,
     shutdown: CancellationToken,
 }
@@ -457,8 +472,6 @@ pub async fn handle_review_events(
         );
     }
     let is_agent = query.role == StreamRole::Agent;
-
-    // Subscribe before querying PostgreSQL so concurrent transitions are not lost.
     let sub = state.hub.subscribe_review(&id, is_agent);
     let watch_state = state.store.get_review_watch_state(&id).await?;
     let initial = ReviewInitialState {
@@ -530,21 +543,18 @@ pub async fn handle_review_events(
     }
 
     if close_after_prelude {
-        // Explicit guard drop releases agent presence immediately after the terminal prelude.
         drop(sub);
         let events = prelude.into_iter().map(Ok::<Event, Infallible>);
-        let sse = Sse::new(stream::iter(events)).keep_alive(
-            KeepAlive::new()
-                .interval(SSE_KEEPALIVE_INTERVAL)
-                .text("keepalive"),
-        );
-        return Ok(sse.into_response());
+        return Ok(Sse::new(stream::iter(events))
+            .keep_alive(
+                KeepAlive::new()
+                    .interval(SSE_KEEPALIVE_INTERVAL)
+                    .text("keepalive"),
+            )
+            .into_response());
     }
 
-    let prelude_events = prelude
-        .into_iter()
-        .map(Ok::<Event, Infallible>)
-        .collect::<Vec<_>>();
+    let prelude_events: Vec<_> = prelude.into_iter().map(Ok::<Event, Infallible>).collect();
     let stream_state = ReviewStreamState {
         rx: sub.rx,
         _guard: sub.guard,
@@ -585,8 +595,10 @@ pub async fn handle_review_events(
                     let Ok(payload) = serde_json::to_string(&ev) else {
                         continue;
                     };
-                    let event = Event::default().event(ev.event).data(payload);
-                    return Some((Ok::<Event, Infallible>(event), st));
+                    return Some((
+                        Ok::<Event, Infallible>(Event::default().event(ev.event).data(payload)),
+                        st,
+                    ));
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "review SSE subscriber lagged; closing stream");
@@ -597,18 +609,17 @@ pub async fn handle_review_events(
         }
     });
 
-    let combined = stream::iter(prelude_events).chain(live_stream);
-    let sse = Sse::new(combined).keep_alive(
-        KeepAlive::new()
-            .interval(SSE_KEEPALIVE_INTERVAL)
-            .text("keepalive"),
-    );
-    Ok(sse.into_response())
+    Ok(Sse::new(stream::iter(prelude_events).chain(live_stream))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(SSE_KEEPALIVE_INTERVAL)
+                .text("keepalive"),
+        )
+        .into_response())
 }
 
 struct ReviewStreamState {
     rx: broadcast::Receiver<ReviewEvent>,
-    // Keeps agent presence registered until the SSE stream terminates or the client drops TCP.
     _guard: Option<AgentPresenceGuard>,
     shutdown: CancellationToken,
     ignore_approved: bool,
@@ -645,125 +656,5 @@ fn build_create_response(public_url: &str, detail: &ReviewDetail) -> CreateRevie
         status: detail.review.status,
         url: format_review_url(public_url, &detail.review.id),
         files,
-    }
-}
-
-/// Extracts changed line spans from a unified diff string for `file_path`.
-pub(crate) fn parse_unified_diff_hunks(file_path: &str, unified_diff: &str) -> Vec<DiffHunk> {
-    if unified_diff.trim().is_empty() {
-        return Vec::new();
-    }
-    let normalized = unified_diff.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let mut hunks = Vec::new();
-    let mut idx = 0;
-
-    while idx < lines.len() {
-        let Some(header) = parse_hunk_header(lines[idx]) else {
-            idx += 1;
-            continue;
-        };
-        idx += 1;
-
-        let mut old_line = header.old_start;
-        let mut new_line = header.new_start;
-        let mut old_rem = header.old_lines;
-        let mut new_rem = header.new_lines;
-        let mut first_added = 0;
-        let mut last_added = 0;
-        let mut first_deleted = 0;
-        let mut last_deleted = 0;
-
-        while idx < lines.len() && (old_rem > 0 || new_rem > 0) {
-            let line = lines[idx];
-            if parse_hunk_header(line).is_some() {
-                break;
-            }
-            if line.starts_with('+') {
-                if first_added == 0 {
-                    first_added = new_line;
-                }
-                last_added = new_line;
-                new_line += 1;
-                new_rem -= 1;
-            } else if line.starts_with('-') {
-                if first_deleted == 0 {
-                    first_deleted = old_line;
-                }
-                last_deleted = old_line;
-                old_line += 1;
-                old_rem -= 1;
-            } else if line.starts_with('\\') {
-                // No-newline markers do not consume hunk counts.
-            } else if line.starts_with(' ') || line.is_empty() {
-                old_line += 1;
-                new_line += 1;
-                old_rem -= 1;
-                new_rem -= 1;
-            } else {
-                break;
-            }
-            idx += 1;
-        }
-
-        if idx < lines.len() && lines[idx].starts_with('\\') {
-            idx += 1;
-        }
-
-        if first_added > 0 {
-            hunks.push(DiffHunk {
-                file: file_path.to_string(),
-                side: ReviewFindingSide::After,
-                old_start: header.old_start,
-                old_lines: header.old_lines,
-                new_start: header.new_start,
-                new_lines: header.new_lines,
-                start_line: first_added,
-                end_line: last_added,
-            });
-        } else if first_deleted > 0 {
-            hunks.push(DiffHunk {
-                file: file_path.to_string(),
-                side: ReviewFindingSide::Before,
-                old_start: header.old_start,
-                old_lines: header.old_lines,
-                new_start: header.new_start,
-                new_lines: header.new_lines,
-                start_line: first_deleted,
-                end_line: last_deleted,
-            });
-        }
-    }
-
-    hunks
-}
-
-struct ParsedHunkHeader {
-    old_start: i32,
-    old_lines: i32,
-    new_start: i32,
-    new_lines: i32,
-}
-
-fn parse_hunk_header(line: &str) -> Option<ParsedHunkHeader> {
-    let rest = line.strip_prefix("@@ ")?;
-    let (ranges, _) = rest.split_once(" @@")?;
-    let mut parts = ranges.split_whitespace();
-    let old_part = parts.next()?.strip_prefix('-')?;
-    let new_part = parts.next()?.strip_prefix('+')?;
-    let (old_start, old_lines) = parse_hunk_range(old_part)?;
-    let (new_start, new_lines) = parse_hunk_range(new_part)?;
-    Some(ParsedHunkHeader {
-        old_start,
-        old_lines,
-        new_start,
-        new_lines,
-    })
-}
-
-fn parse_hunk_range(raw: &str) -> Option<(i32, i32)> {
-    match raw.split_once(',') {
-        Some((start_s, count_s)) => Some((start_s.parse().ok()?, count_s.parse().ok()?)),
-        None => Some((raw.parse().ok()?, 1)),
     }
 }

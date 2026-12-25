@@ -9,9 +9,12 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
-use krakozhia_api::error::{ApiError, ErrorEnvelope, validate_review_id};
-use krakozhia_api::events::ReviewEvent;
-use krakozhia_api::types::{HealthResponse, MAX_HTTP_BODY_BYTES, ReviewAuditStatus, ServerMeta};
+use krakozhia_artifacts::ArtifactStore;
+use krakozhia_protocol::audit::ReviewAuditStatus;
+use krakozhia_protocol::error::{ApiError, ErrorEnvelope, validate_review_id};
+use krakozhia_protocol::events::ReviewEvent;
+use krakozhia_protocol::review::{HealthResponse, MAX_HTTP_BODY_BYTES, ServerMeta};
+use krakozhia_store::{Store, StoreError};
 use tokio_util::sync::CancellationToken;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{NotForContentType, Predicate as _, SizeAbove};
@@ -22,8 +25,7 @@ use crate::events::{AuditEventPublisher, AuditPublisher, EventHub, audit_status_
 use crate::kb::embedder::GeminiEmbedder;
 use crate::mcp::streamable_http_service;
 use crate::metrics::{MetricsRegistry, PROMETHEUS_CONTENT_TYPE};
-use crate::reviewwf::client::WorkflowLauncher;
-use crate::store::{Store, StoreError};
+use crate::workflows::client::WorkflowLauncher;
 
 pub mod audits;
 pub mod kb;
@@ -35,7 +37,9 @@ pub mod skills;
 pub struct AppState {
     /// PostgreSQL store handle.
     pub store: Store,
-    /// In-memory review and workspace SSE hub.
+    /// RustFS artifact store handle.
+    pub artifacts: ArtifactStore,
+    /// In-memory review and workspace SSE hub with live run progress overlay.
     pub hub: Arc<EventHub>,
     /// Prometheus HTTP request counter registry.
     pub metrics: Arc<MetricsRegistry>,
@@ -88,7 +92,6 @@ impl AppState {
     }
 
     /// Cancels active audits in PostgreSQL and requests Temporal workflow cancellation.
-    /// When `before_revision` is `Some`, preserves `fixes_approved` audits so fixes can land on the new revision.
     pub async fn cancel_active_audits(
         &self,
         review_id: &str,
@@ -123,6 +126,7 @@ impl AppState {
             {
                 Ok(detail) => {
                     cancelled_any = true;
+                    self.hub.clear_audit_progress(&detail.audit.id);
                     let ev = ReviewEvent {
                         event: "audit.updated".to_string(),
                         review_id: detail.audit.review_id.clone(),
@@ -190,7 +194,6 @@ pub fn build_router(state: AppState) -> Router {
 /// Builds the complete HTTP router wired to `mcp_shutdown` for clean MCP task shutdown.
 pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationToken) -> Router {
     let mcp_service = streamable_http_service(state.clone(), mcp_shutdown);
-
     let compression_predicate = SizeAbove::new(32)
         .and(NotForContentType::IMAGES)
         .and(NotForContentType::SSE);
@@ -239,36 +242,20 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
         )
         .route("/api/v1/audits/{audit_id}", get(audits::handle_get_audit))
         .route(
-            "/api/v1/audits/{audit_id}/context",
-            get(audits::handle_get_audit_context),
-        )
-        .route(
             "/api/v1/audits/{audit_id}/cancel",
             post(audits::handle_cancel_audit),
         )
         .route(
             "/api/v1/audits/{audit_id}/prompts",
-            get(audits::handle_get_audit_prompts).post(audits::handle_record_audit_prompt),
+            get(audits::handle_get_audit_prompts),
         )
         .route(
-            "/api/v1/audits/{audit_id}/runs/{node_key}",
-            patch(audits::handle_update_audit_run),
-        )
-        .route(
-            "/api/v1/audits/{audit_id}/runs/{node_key}/complete",
-            post(audits::handle_complete_audit_run),
-        )
-        .route(
-            "/api/v1/audits/{audit_id}/runs/{node_key}/fail",
-            post(audits::handle_fail_audit_run),
+            "/api/v1/audits/{audit_id}/runs/{node_key}/progress",
+            post(audits::handle_run_progress),
         )
         .route(
             "/api/v1/audits/{audit_id}/runs/{node_key}/retry",
             post(audits::handle_retry_audit_node),
-        )
-        .route(
-            "/api/v1/audits/{audit_id}/finalize",
-            post(audits::handle_finalize_audit),
         )
         .route(
             "/api/v1/findings/{finding_id}/decision",

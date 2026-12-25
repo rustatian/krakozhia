@@ -5,8 +5,8 @@ use std::str::FromStr;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use krakozhia_api::error::ApiError;
-use krakozhia_api::kb::{
+use krakozhia_protocol::error::ApiError;
+use krakozhia_protocol::kb::{
     KbBenchmark, KbDocumentDetail, KbDocumentKind, KbDocumentSummary, KbProject, KbSearchRequest,
     KbSearchResponse, ListKbDocsRequest, PatchKbProjectRequest, QueryKbBenchmarksRequest,
     QueryKbBenchmarksResponse, RecordKbBenchmarkRequest, SaveKbDocRequest, SaveKbDocResponse,
@@ -116,11 +116,12 @@ pub async fn handle_list_projects(
     State(state): State<AppState>,
     Query(query): Query<ListProjectsQuery>,
 ) -> Result<Json<Vec<KbProject>>, HttpError> {
-    let projects = state
-        .store
-        .list_kb_projects(query.parent_slug.as_deref())
-        .await?;
-    Ok(Json(projects))
+    Ok(Json(
+        state
+            .store
+            .list_kb_projects(query.parent_slug.as_deref())
+            .await?,
+    ))
 }
 
 /// Handles `POST /api/v1/kb/projects`.
@@ -128,8 +129,7 @@ pub async fn handle_upsert_project(
     State(state): State<AppState>,
     Json(req): Json<UpsertKbProjectRequest>,
 ) -> Result<Json<KbProject>, HttpError> {
-    let saved = state.store.upsert_kb_project(&req).await?;
-    Ok(Json(saved))
+    Ok(Json(state.store.upsert_kb_project(&req).await?))
 }
 
 /// Handles `GET /api/v1/kb/projects/{slug}`.
@@ -137,8 +137,7 @@ pub async fn handle_get_project(
     State(state): State<AppState>,
     Path(slug): Path<String>,
 ) -> Result<Json<KbProject>, HttpError> {
-    let project = state.store.get_kb_project(&slug).await?;
-    Ok(Json(project))
+    Ok(Json(state.store.get_kb_project(&slug).await?))
 }
 
 /// Handles `PATCH /api/v1/kb/projects/{slug}`.
@@ -147,8 +146,7 @@ pub async fn handle_patch_project(
     Path(slug): Path<String>,
     Json(req): Json<PatchKbProjectRequest>,
 ) -> Result<Json<KbProject>, HttpError> {
-    let updated = state.store.patch_kb_project(&slug, &req).await?;
-    Ok(Json(updated))
+    Ok(Json(state.store.patch_kb_project(&slug, &req).await?))
 }
 
 /// Handles `DELETE /api/v1/kb/projects/{slug}`.
@@ -174,8 +172,7 @@ pub async fn handle_list_docs(
         tags: parse_csv_tags(query.tags.as_deref()),
         limit: query.limit,
     };
-    let docs = state.store.list_kb_documents(&req).await?;
-    Ok(Json(docs))
+    Ok(Json(state.store.list_kb_documents(&req).await?))
 }
 
 /// Handles `POST /api/v1/kb/docs`.
@@ -183,8 +180,9 @@ pub async fn handle_save_doc(
     State(state): State<AppState>,
     Json(req): Json<SaveKbDocRequest>,
 ) -> Result<Json<SaveKbDocResponse>, HttpError> {
-    let saved = crate::kb::save_document(&state.store, &state.embedder, &req).await?;
-    Ok(Json(saved))
+    Ok(Json(
+        crate::kb::save_document(&state.store, &state.embedder, &req).await?,
+    ))
 }
 
 /// Handles `GET /api/v1/kb/docs/{id}`.
@@ -192,9 +190,12 @@ pub async fn handle_get_doc(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<KbDocumentDetail>, HttpError> {
-    let doc_id = parse_doc_id(&id)?;
-    let doc = state.store.get_kb_document_by_id(doc_id).await?;
-    Ok(Json(doc))
+    Ok(Json(
+        state
+            .store
+            .get_kb_document_by_id(parse_doc_id(&id)?)
+            .await?,
+    ))
 }
 
 /// Handles `DELETE /api/v1/kb/docs/{id}`.
@@ -202,8 +203,7 @@ pub async fn handle_delete_doc(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
-    let doc_id = parse_doc_id(&id)?;
-    state.store.delete_kb_document(doc_id).await?;
+    state.store.delete_kb_document(parse_doc_id(&id)?).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -226,8 +226,9 @@ pub async fn handle_search(
         tags: parse_csv_tags(query.tags.as_deref()),
         limit: query.limit,
     };
-    let response = crate::kb::search_documents(&state.store, &state.embedder, &req).await?;
-    Ok(Json(response))
+    Ok(Json(
+        crate::kb::search_documents(&state.store, &state.embedder, &req).await?,
+    ))
 }
 
 /// Handles `GET /api/v1/kb/benchmarks`.
@@ -235,9 +236,12 @@ pub async fn handle_list_benchmarks(
     State(state): State<AppState>,
     Query(query): Query<QueryBenchmarksQuery>,
 ) -> Result<Json<QueryKbBenchmarksResponse>, HttpError> {
-    let req = query.into_request()?;
-    let response = state.store.query_kb_benchmarks(&req).await?;
-    Ok(Json(response))
+    Ok(Json(
+        state
+            .store
+            .query_kb_benchmarks(&query.into_request()?)
+            .await?,
+    ))
 }
 
 /// Handles `POST /api/v1/kb/benchmarks`.
@@ -245,8 +249,7 @@ pub async fn handle_record_benchmark(
     State(state): State<AppState>,
     Json(req): Json<RecordKbBenchmarkRequest>,
 ) -> Result<Json<KbBenchmark>, HttpError> {
-    let saved = state.store.record_kb_benchmark(&req).await?;
-    Ok(Json(saved))
+    Ok(Json(state.store.record_kb_benchmark(&req).await?))
 }
 
 /// Handles `GET /api/v1/kb/benchmarks/compare`.
@@ -268,8 +271,7 @@ pub async fn handle_compare_benchmarks(
             ApiError::invalid_argument("baseline_id or baseline_commit_sha is required").into(),
         );
     }
-    let response = state.store.query_kb_benchmarks(&req).await?;
-    Ok(Json(response))
+    Ok(Json(state.store.query_kb_benchmarks(&req).await?))
 }
 
 fn parse_doc_id(raw: &str) -> Result<Uuid, HttpError> {

@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use krakozhia_api::types::WORKFLOW_QUEUE;
+use krakozhia_protocol::temporal::WORKFLOW_QUEUE;
 use temporalio_client::errors::{WorkflowInteractionError, WorkflowStartError};
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, UntypedWorkflow, Url,
@@ -16,11 +16,9 @@ use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use thiserror::Error;
 
 use super::activities::ServerActivities;
+use super::audit::{ReviewAuditWorkflow, ReviewAuditWorkflowInput};
+use super::retry::{RetryAuditNodeWorkflow, RetryAuditNodeWorkflowInput};
 use super::service::ReviewGraphService;
-use super::workflows::{
-    RetryAuditNodeWorkflow, RetryAuditNodeWorkflowInput, ReviewAuditWorkflow,
-    ReviewAuditWorkflowInput,
-};
 
 /// Error returned when launching, cancelling, or hosting Temporal audit workflows.
 #[derive(Debug, Error)]
@@ -48,7 +46,7 @@ pub struct StartedWorkflow {
 /// Connection settings for a Temporal cluster frontend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemporalConfig {
-    /// Temporal gRPC endpoint URL (for example `http://127.0.0.1:7233` or `127.0.0.1:7233`).
+    /// Temporal gRPC endpoint URL.
     pub address: String,
     /// Temporal namespace name.
     pub namespace: String,
@@ -75,26 +73,6 @@ pub fn review_audit_workflow_id(audit_id: &str) -> String {
 /// Returns the deterministic workflow ID for a bounded `RetryAuditNodeWorkflow`.
 pub fn retry_audit_workflow_id(audit_id: &str) -> String {
     format!("review-audit-{}-retry", audit_id.trim())
-}
-
-/// Builds start options for `ReviewAuditWorkflow`.
-pub fn build_review_audit_start_options(audit_id: &str, task_queue: &str) -> WorkflowStartOptions {
-    WorkflowStartOptions::new(
-        normalize_task_queue(task_queue),
-        review_audit_workflow_id(audit_id),
-    )
-    .build()
-}
-
-/// Builds start options for `RetryAuditNodeWorkflow`.
-pub fn build_retry_node_start_options(audit_id: &str, task_queue: &str) -> WorkflowStartOptions {
-    WorkflowStartOptions::new(
-        normalize_task_queue(task_queue),
-        retry_audit_workflow_id(audit_id),
-    )
-    .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
-    .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
-    .build()
 }
 
 /// Trait abstracting Temporal workflow launch and cancellation for testability.
@@ -124,7 +102,6 @@ pub struct TemporalHandle {
     runtime: Arc<Runtime>,
     client: Client,
     task_queue: String,
-    ui_url: String,
 }
 
 impl TemporalHandle {
@@ -157,50 +134,14 @@ impl TemporalHandle {
         let client = Client::new(conn, ClientOptions::new(namespace).build())
             .map_err(|err| WorkflowError::Other(format!("create temporal client: {err}")))?;
 
-        Ok(Self::from_parts(
-            Arc::new(runtime),
+        Ok(Self {
+            runtime: Arc::new(runtime),
             client,
-            config.task_queue,
-            config.ui_url,
-        ))
+            task_queue: normalize_task_queue(&config.task_queue).to_string(),
+        })
     }
 
-    /// Constructs a handle from an existing SDK runtime and client.
-    pub fn from_parts(
-        runtime: Arc<Runtime>,
-        client: Client,
-        task_queue: String,
-        ui_url: String,
-    ) -> Self {
-        Self {
-            runtime,
-            client,
-            task_queue: normalize_task_queue(&task_queue).to_string(),
-            ui_url: ui_url.trim().trim_end_matches('/').to_string(),
-        }
-    }
-
-    /// Returns the configured Temporal workflow task queue name.
-    pub fn task_queue(&self) -> &str {
-        &self.task_queue
-    }
-
-    /// Returns a reference to the underlying Temporal client.
-    pub fn client(&self) -> &Client {
-        &self.client
-    }
-
-    /// Builds a Temporal Web UI URL for one workflow execution when `ui_url` is configured.
-    pub fn workflow_url(&self, workflow_id: &str, run_id: &str) -> String {
-        crate::events::format_workflow_url(
-            &self.ui_url,
-            self.client.options().namespace.as_str(),
-            workflow_id,
-            run_id,
-        )
-    }
-
-    /// Hosts the configured workflow task queue worker serving server activities and bounded review workflows.
+    /// Hosts the workflow task queue worker serving server activities and bounded workflows.
     pub async fn run_workflow_worker(
         self,
         graph_service: Arc<ReviewGraphService>,
@@ -252,7 +193,11 @@ impl WorkflowLauncher for TemporalHandle {
         input: ReviewAuditWorkflowInput,
     ) -> BoxFuture<'a, Result<StartedWorkflow, WorkflowError>> {
         Box::pin(async move {
-            let opts = build_review_audit_start_options(&input.audit_id, &self.task_queue);
+            let opts = WorkflowStartOptions::new(
+                self.task_queue.clone(),
+                review_audit_workflow_id(&input.audit_id),
+            )
+            .build();
             let workflow_id = opts.workflow_id.clone();
             let handle = self
                 .client
@@ -271,7 +216,13 @@ impl WorkflowLauncher for TemporalHandle {
         input: RetryAuditNodeWorkflowInput,
     ) -> BoxFuture<'a, Result<StartedWorkflow, WorkflowError>> {
         Box::pin(async move {
-            let opts = build_retry_node_start_options(&input.audit_id, &self.task_queue);
+            let opts = WorkflowStartOptions::new(
+                self.task_queue.clone(),
+                retry_audit_workflow_id(&input.audit_id),
+            )
+            .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
+            .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
+            .build();
             let workflow_id = opts.workflow_id.clone();
             let handle = self
                 .client

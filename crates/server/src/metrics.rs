@@ -2,12 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use krakozhia_api::types::StoreStats;
-
-use crate::store::Store;
+use krakozhia_protocol::review::StoreStats;
+use krakozhia_store::Store;
 
 /// Content-Type header value for Prometheus text exposition format 0.0.4.
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -39,7 +38,7 @@ impl MetricsRegistry {
         let mut guard = self
             .http_requests
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         *guard.entry(key).or_insert(0) += 1;
     }
 
@@ -62,7 +61,7 @@ impl MetricsRegistry {
         let guard = self
             .http_requests
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         for (key, count) in guard.iter() {
             let escaped = escape_label_value(&key.route);
             let _ = writeln!(

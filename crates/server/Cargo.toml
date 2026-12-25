@@ -7,18 +7,20 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
 futures-util.workspace = true
 hex.workspace = true
-krakozhia-api = { path = "../api" }
-pgvector.workspace = true
+krakozhia-artifacts = { path = "../artifacts" }
+krakozhia-protocol = { path = "../protocol" }
+krakozhia-review-graph = { path = "../review-graph" }
+krakozhia-store = { path = "../store" }
 reqwest = { workspace = true, features = ["gzip", "rustls"] }
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "json", "chrono", "uuid", "tls-rustls"] }
 temporalio-client.workspace = true
 temporalio-common.workspace = true
 temporalio-macros.workspace = true
@@ -35,6 +37,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 flate2.workspace = true
+krakozhia-store = { path = "../store", features = ["test-support"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

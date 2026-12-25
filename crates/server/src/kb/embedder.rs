@@ -4,9 +4,9 @@ use std::fmt;
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt as _};
-use krakozhia_api::kb::{KB_EMBEDDING_DIMENSIONS, KB_EMBEDDING_MODEL};
-use krakozhia_api::secrets::redact_error;
-use krakozhia_api::url::normalize_server_url;
+use krakozhia_protocol::kb::{KB_EMBEDDING_DIMENSIONS, KB_EMBEDDING_MODEL};
+use krakozhia_protocol::secrets::redact_error;
+use krakozhia_protocol::url::normalize_server_url;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
