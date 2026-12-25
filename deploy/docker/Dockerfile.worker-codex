@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.100-bookworm AS rust-build
+FROM docker.io/library/rust:1.100.1-trixie AS rust-build
 WORKDIR /src
 
 RUN apt-get update \
@@ -16,11 +16,11 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
  && mkdir -p /out \
  && install -m 0755 /src/target/release/krakozhia-worker /out/krakozhia-worker
 
-FROM docker.io/library/debian:bookworm-slim AS cli-fetch
+FROM docker.io/library/debian:trixie-slim AS cli-fetch
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ARG CODEX_TAG=rust-v0.179.0
-ARG CODEX_SHA256=8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74
-ARG CODEX_CODE_MODE_HOST_SHA256=38d6eed0a9bd7c7aad9d038c9a9c3bad36edf669b9523aec4723abef11b3763a
+ARG CODEX_TAG=rust-v0.180.0
+ARG CODEX_SHA256=5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008
+ARG CODEX_CODE_MODE_HOST_SHA256=2de8c46ca180946201e04e0ccbdadc595c859b95a4530310ae07b9e6a9636c98
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
@@ -36,7 +36,7 @@ RUN apt-get update \
  && install -m 0755 /tmp/codex-code-mode-host-x86_64-unknown-linux-musl /out/codex-code-mode-host \
  && rm -f /tmp/codex-code-mode-host.tar.gz /tmp/codex-code-mode-host-x86_64-unknown-linux-musl
 
-FROM docker.io/library/debian:bookworm-slim
+FROM docker.io/library/debian:trixie-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git ripgrep tini \
  && rm -rf /var/lib/apt/lists/* \

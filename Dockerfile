@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.100-bookworm AS build
+FROM docker.io/library/rust:1.100.1-trixie AS build
 WORKDIR /src
 
 RUN apt-get update \
@@ -15,7 +15,7 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
  && mkdir -p /out \
  && install -m 0755 /src/target/release/krakozhia-server /out/krakozhia-server
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /out/krakozhia-server /krakozhia-server
 
 ENV KRAKOZHIA_LISTEN=0.0.0.0:8080

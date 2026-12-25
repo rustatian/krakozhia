@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.100-bookworm AS rust-build
+FROM docker.io/library/rust:1.100.1-trixie AS rust-build
 WORKDIR /src
 
 RUN apt-get update \
@@ -16,10 +16,10 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
  && mkdir -p /out \
  && install -m 0755 /src/target/release/krakozhia-worker /out/krakozhia-worker
 
-FROM docker.io/library/debian:bookworm-slim AS cli-fetch
+FROM docker.io/library/debian:trixie-slim AS cli-fetch
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-ARG AGY_VERSION=1.6.1-5833254750781440
-ARG AGY_SHA256=773d7e6bdcd48d5d522e09ffa100b56d3247a95d570f41ad72fe4ce4dd2f963b
+ARG AGY_VERSION=1.6.4-4620199824064512
+ARG AGY_SHA256=67034c90fbd89a50bf474a1031c2aef8a4af9233ee9bab085a103636cd417ff0
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/* \
@@ -30,7 +30,7 @@ RUN apt-get update \
  && install -m 0755 /tmp/antigravity /out/agy \
  && rm -f /tmp/agy.tar.gz /tmp/antigravity
 
-FROM docker.io/library/debian:bookworm-slim
+FROM docker.io/library/debian:trixie-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git ripgrep tini \
  && rm -rf /var/lib/apt/lists/* \
