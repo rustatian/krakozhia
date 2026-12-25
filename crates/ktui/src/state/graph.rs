@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::api::{
+use krakozhia_client::{finding_matches_node_filter, run_display_label, run_effective_node_key};
+use krakozhia_protocol::audit::{
     ReviewAuditDetailResponse, ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus,
-    finding_matches_node_filter, run_display_label, run_effective_node_key,
 };
 
 /// Single vertical column inside a `GraphLayout`.
@@ -399,9 +399,11 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     use super::*;
-    use crate::api::{
-        ReviewAudit, ReviewAuditGraphEdge, ReviewAuditMode, ReviewAuditStatus, ReviewFinding,
-        ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
+    use krakozhia_protocol::audit::{
+        ReviewAudit, ReviewAuditGraphEdge, ReviewAuditMode, ReviewAuditStatus,
+    };
+    use krakozhia_protocol::finding::{
+        ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
         ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus,
     };
 
@@ -500,6 +502,7 @@ mod tests {
                 revision: 1,
                 mode: ReviewAuditMode::Full,
                 base_revision: 0,
+                reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                 workflow_id: String::new(),
                 workflow_run_id: String::new(),
                 status,

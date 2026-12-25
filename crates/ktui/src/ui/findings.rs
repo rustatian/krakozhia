@@ -8,13 +8,15 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap};
 
-use crate::api::{
-    ReviewAuditStatus, ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
-    ReviewFindingLikelihood, ReviewFindingTriageStatus, finding_effective_node_key,
-};
 use crate::state::{
     AppState, DetailState, FindingsPane, can_send_confirmed_findings, is_actionable_finding,
     is_audit_findings_cleared, is_finding_visible_by_default,
+};
+use krakozhia_client::finding_effective_node_key;
+use krakozhia_protocol::audit::ReviewAuditStatus;
+use krakozhia_protocol::finding::{
+    ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
+    ReviewFindingTriageStatus,
 };
 
 use super::highlight::{CodeCardSpec, render_code_card};
@@ -801,10 +803,10 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     use super::*;
-    use crate::api::{
-        Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewDetail,
-        ReviewFindingSeverity, ReviewFindingSide, ReviewRevision, ReviewStatus, RevisionStatus,
-        SnapshotOrigin,
+    use krakozhia_protocol::audit::{ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode};
+    use krakozhia_protocol::finding::{ReviewFindingSeverity, ReviewFindingSide};
+    use krakozhia_protocol::review::{
+        Review, ReviewDetail, ReviewRevision, ReviewStatus, RevisionStatus, SnapshotOrigin,
     };
 
     fn ts() -> DateTime<Utc> {
@@ -897,6 +899,7 @@ mod tests {
                     revision: 1,
                     mode: ReviewAuditMode::Full,
                     base_revision: 0,
+                    reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                     workflow_id: String::new(),
                     workflow_run_id: String::new(),
                     status,

@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use crossterm::event::Event;
-use ktui::api::{
-    ApiClient, Review, ReviewAuditDetailResponse, ReviewDetail, ReviewStatus, ReviewSummary,
-    StreamEvent, WorkspaceRequest, WorkspaceStreamItem, resolve_ktui_server_url,
-};
+use krakozhia_client::{KrakozhiaClient, StreamEvent, WorkspaceRequest, WorkspaceStreamItem};
+use krakozhia_protocol::audit::ReviewAuditDetailResponse;
+use krakozhia_protocol::review::{Review, ReviewDetail, ReviewStatus, ReviewSummary};
+use krakozhia_protocol::url::resolve_server_url;
 use ktui::rex::{RexResumeToken, RexStatusReport};
 use ktui::state::{
     AnimClock, AppState, DetailState, InboxStatusFilter, ModalState, Route, StreamEffect,
@@ -86,7 +86,7 @@ pub(super) enum ActionResult {
     },
     DeletedReview {
         review_id: String,
-        result: Result<String, String>,
+        result: Result<(), String>,
     },
     UpdatedAudit {
         message: &'static str,
@@ -95,7 +95,7 @@ pub(super) enum ActionResult {
 }
 
 struct RuntimeContext {
-    client: ApiClient,
+    client: KrakozhiaClient,
     action_tx: mpsc::Sender<ActionResult>,
     review_stream: Option<ReviewStreamHandle>,
     review_fetch_seq: u64,
@@ -136,9 +136,10 @@ pub async fn run(
     initial_review_id: Option<String>,
     resume_token: Option<RexResumeToken>,
 ) -> Result<()> {
-    let server_url = resolve_ktui_server_url(url_arg.as_deref())
+    let env_url = std::env::var("KRAKOZHIA_URL").ok();
+    let server_url = resolve_server_url(url_arg.as_deref(), env_url.as_deref(), None)
         .context("failed to resolve Krakozhia server URL")?;
-    let client = ApiClient::connect(&server_url).context("failed to create HTTP client")?;
+    let client = KrakozhiaClient::connect(&server_url).context("failed to create HTTP client")?;
     tokio::task::spawn_blocking(ktui::ui::highlight::warm_engine);
 
     install_panic_hook();

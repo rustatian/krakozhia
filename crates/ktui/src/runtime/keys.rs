@@ -1,5 +1,5 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ktui::api::ReviewStatus;
+use krakozhia_protocol::review::ReviewStatus;
 use ktui::state::{
     AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, FocusPane,
     InboxStatusFilter, ModalState, Route, SendConfirmedBlock, ToastLevel,
@@ -516,12 +516,15 @@ fn handle_overview_key(state: &mut AppState, key: KeyEvent) {
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, Utc};
-    use ktui::api::{
-        Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditStatus,
-        ReviewDetail, ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
-        ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
-        ReviewFindingTriageStatus, ReviewRevision, ReviewRevisionInfo, RevisionStatus,
-        SnapshotOrigin,
+    use krakozhia_protocol::audit::{
+        ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditStatus,
+    };
+    use krakozhia_protocol::finding::{
+        ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
+        ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus,
+    };
+    use krakozhia_protocol::review::{
+        Review, ReviewDetail, ReviewRevision, ReviewRevisionInfo, RevisionStatus, SnapshotOrigin,
     };
 
     use super::*;
@@ -641,6 +644,7 @@ mod tests {
                     revision: 2,
                     mode: ReviewAuditMode::Full,
                     base_revision: 0,
+                    reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                     workflow_id: String::new(),
                     workflow_run_id: String::new(),
                     status,
@@ -961,7 +965,8 @@ mod tests {
 
     #[test]
     fn handle_inbox_x_d_r_and_u_enforce_control_plane_rules() {
-        use ktui::api::{ReviewAuditSummary, ReviewSummary};
+        use krakozhia_protocol::audit::ReviewAuditSummary;
+        use krakozhia_protocol::review::ReviewSummary;
 
         let make_inbox = |audit_summary: Option<ReviewAuditSummary>| {
             let mut state = AppState::new();

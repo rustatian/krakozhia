@@ -1,12 +1,17 @@
 use chrono::{DateTime, Utc};
-use ktui::api::{
-    Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditGraphEdge, ReviewAuditMode,
+use krakozhia_protocol::audit::{
+    ReviewAudit, ReviewAuditDetailResponse, ReviewAuditGraphEdge, ReviewAuditMode,
     ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus,
-    ReviewAuditSummary, ReviewDetail, ReviewFinding, ReviewFindingCategory,
-    ReviewFindingHumanDecision, ReviewFindingLikelihood, ReviewFindingReference,
-    ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus, ReviewRevision,
-    ReviewRevisionInfo, ReviewStatus, ReviewSummary, ReviewTestEntry, RevisionStatus,
-    SnapshotOrigin, WorkspaceActivityItem, WorkspaceActivityKind,
+    ReviewAuditSummary,
+};
+use krakozhia_protocol::events::{WorkspaceActivityItem, WorkspaceActivityKind};
+use krakozhia_protocol::finding::{
+    ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
+    ReviewFindingReference, ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus,
+};
+use krakozhia_protocol::review::{
+    Review, ReviewDetail, ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary,
+    ReviewTestEntry, RevisionStatus, SnapshotOrigin,
 };
 use ktui::state::{
     AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, InboxStatusFilter,
@@ -72,6 +77,7 @@ fn make_audit(
         revision,
         mode: ReviewAuditMode::Full,
         base_revision: 0,
+        reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
         workflow_id: String::new(),
         workflow_run_id: String::new(),
         status,

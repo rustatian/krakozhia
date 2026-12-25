@@ -18,16 +18,13 @@ base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 crossterm = "0.29.0"
-eventsource-stream = "0.2.3"
-futures-util.workspace = true
-krakozhia-api = { path = "../api" }
+krakozhia-client = { path = "../client" }
+krakozhia-protocol = { path = "../protocol" }
 pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = "0.30.2"
-reqwest = { workspace = true, features = ["gzip", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-thiserror.workspace = true
 tokio = { workspace = true, features = ["process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

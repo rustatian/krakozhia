@@ -5,10 +5,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::api::{
-    ReviewAuditRunStatus, ReviewAuditStatus, ReviewFindingHumanDecision, ReviewFindingSeverity,
-    ReviewFindingTriageStatus, ReviewStatus,
+use krakozhia_protocol::audit::{ReviewAuditRunStatus, ReviewAuditStatus};
+use krakozhia_protocol::finding::{
+    ReviewFindingHumanDecision, ReviewFindingSeverity, ReviewFindingTriageStatus,
 };
+use krakozhia_protocol::review::ReviewStatus;
 
 pub const BG_SURFACE: Color = Color::Rgb(20, 23, 29);
 pub const BG_PANEL: Color = Color::Rgb(28, 32, 40);

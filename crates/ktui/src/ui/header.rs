@@ -4,8 +4,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::api::AgentStatus;
 use crate::state::{AppState, DetailState, DetailTab, Route, ToastLevel};
+use krakozhia_protocol::events::AgentStatus;
 
 use super::layout::{DetailHeaderLayout, DetailTabHit, clipped_row_rect};
 use super::theme::{

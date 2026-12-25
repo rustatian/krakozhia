@@ -1,7 +1,8 @@
-use crate::api::{
-    AgentStatus, ReviewAuditDetailResponse, ReviewDetail, ReviewFinding, ReviewSummary,
-    finding_matches_node_filter, run_effective_node_key,
-};
+use krakozhia_client::{finding_matches_node_filter, run_effective_node_key};
+use krakozhia_protocol::audit::ReviewAuditDetailResponse;
+use krakozhia_protocol::events::AgentStatus;
+use krakozhia_protocol::finding::ReviewFinding;
+use krakozhia_protocol::review::{ReviewDetail, ReviewSummary};
 
 use super::guards::is_finding_visible_by_default;
 
@@ -193,11 +194,13 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     use super::*;
-    use crate::api::{
-        Review, ReviewAudit, ReviewAuditMode, ReviewAuditStatus, ReviewFindingCategory,
-        ReviewFindingHumanDecision, ReviewFindingLikelihood, ReviewFindingSeverity,
-        ReviewFindingSide, ReviewFindingTriageStatus, ReviewRevision, ReviewStatus, RevisionStatus,
-        SnapshotOrigin,
+    use krakozhia_protocol::audit::{ReviewAudit, ReviewAuditMode, ReviewAuditStatus};
+    use krakozhia_protocol::finding::{
+        ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
+        ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus,
+    };
+    use krakozhia_protocol::review::{
+        Review, ReviewRevision, ReviewStatus, RevisionStatus, SnapshotOrigin,
     };
 
     fn ts() -> DateTime<Utc> {
@@ -261,6 +264,7 @@ mod tests {
                 revision,
                 mode: ReviewAuditMode::Full,
                 base_revision: 0,
+                reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                 workflow_id: String::new(),
                 workflow_run_id: String::new(),
                 status,

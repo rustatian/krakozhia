@@ -4,8 +4,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Row, Table};
 
-use crate::api::ReviewSummary;
 use crate::state::{AppState, InboxStatusFilter, can_approve_summary, is_blocking_audit_status};
+use krakozhia_protocol::review::ReviewSummary;
 
 use super::layout::{InboxLayout, ListRegion, ScrollRegion, StatusTabHit, clipped_row_rect};
 use super::theme::{

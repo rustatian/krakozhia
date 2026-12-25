@@ -7,8 +7,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph};
 
-use crate::api::{ReviewAuditNodeKind, ReviewAuditRunStatus, ReviewAuditStatus};
 use crate::state::{AppState, GraphLayout, GraphNodeView, build_review_graph_layout};
+use krakozhia_protocol::audit::{ReviewAuditNodeKind, ReviewAuditRunStatus, ReviewAuditStatus};
 
 use super::layout::{GraphLayoutHits, GraphNodeHit};
 use super::theme::{

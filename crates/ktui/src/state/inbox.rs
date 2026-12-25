@@ -1,10 +1,11 @@
 use chrono::{DateTime, Utc};
 
-use crate::api::{
-    ListReviewsFilter, ReviewStatus, ReviewSummary, StoreStats, WorkspaceActivityItem,
-    WorkspaceDelta, WorkspaceDeltaChange, WorkspaceProjectSummary, WorkspaceSnapshot,
-    cmp_review_summary_desc,
+use krakozhia_client::{ListReviewsParams, cmp_review_summary_desc};
+use krakozhia_protocol::events::{
+    WorkspaceActivityItem, WorkspaceDelta, WorkspaceDeltaChange, WorkspaceProjectSummary,
+    WorkspaceSnapshot,
 };
+use krakozhia_protocol::review::{ReviewStatus, ReviewSummary, StoreStats};
 
 const DEFAULT_WATCH_LIMIT: usize = 50;
 const MAX_RECENT_ACTIVITY: usize = 64;
@@ -71,20 +72,22 @@ impl InboxStatusFilter {
         }
     }
 
-    /// Converts this filter tab into a `ListReviews` HTTP query filter.
-    pub fn to_list_filter(self, project: &str, limit: i64) -> ListReviewsFilter {
+    /// Converts this filter tab into a single-request `ListReviews` HTTP query.
+    pub fn to_list_filter(self, project: &str, limit: i64) -> ListReviewsParams {
         let status = match self {
-            Self::Active | Self::All => None,
-            Self::Open => Some(ReviewStatus::Open),
-            Self::Changes => Some(ReviewStatus::ChangesRequested),
-            Self::Approved => Some(ReviewStatus::Approved),
-            Self::Archived => Some(ReviewStatus::Archived),
-            Self::Draft => Some(ReviewStatus::Draft),
+            Self::Active => None,
+            Self::All => Some("all".to_string()),
+            Self::Open => Some(ReviewStatus::Open.as_str().to_string()),
+            Self::Changes => Some(ReviewStatus::ChangesRequested.as_str().to_string()),
+            Self::Approved => Some(ReviewStatus::Approved.as_str().to_string()),
+            Self::Archived => Some(ReviewStatus::Archived.as_str().to_string()),
+            Self::Draft => Some(ReviewStatus::Draft.as_str().to_string()),
         };
-        ListReviewsFilter {
-            project: project.to_string(),
+        let trimmed_project = project.trim();
+        ListReviewsParams {
+            project: (!trimmed_project.is_empty()).then(|| trimmed_project.to_string()),
             status,
-            all_statuses: self == Self::All,
+            include_archived: self == Self::All,
             limit,
         }
     }
@@ -342,7 +345,7 @@ impl InboxState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{Review, RevisionStatus};
+    use krakozhia_protocol::review::{Review, RevisionStatus};
 
     fn ts(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(secs, 0).expect("ts")

@@ -1,7 +1,8 @@
-use crate::api::{
-    ReviewAuditStatus, ReviewDetail, ReviewFinding, ReviewFindingHumanDecision,
-    ReviewFindingTriageStatus, ReviewStatus, ReviewSummary, RevisionStatus,
+use krakozhia_protocol::audit::ReviewAuditStatus;
+use krakozhia_protocol::finding::{
+    ReviewFinding, ReviewFindingHumanDecision, ReviewFindingTriageStatus,
 };
+use krakozhia_protocol::review::{ReviewDetail, ReviewStatus, ReviewSummary, RevisionStatus};
 
 /// Returns true when an audit status blocks approving the review.
 pub fn is_blocking_audit_status(status: ReviewAuditStatus) -> bool {
@@ -149,11 +150,13 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     use super::*;
-    use crate::api::{
-        Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditSummary,
-        ReviewFindingCategory, ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
-        ReviewRevision, ReviewRevisionInfo, SnapshotOrigin,
+    use krakozhia_protocol::audit::{
+        ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditSummary,
     };
+    use krakozhia_protocol::finding::{
+        ReviewFindingCategory, ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
+    };
+    use krakozhia_protocol::review::{Review, ReviewRevision, ReviewRevisionInfo, SnapshotOrigin};
 
     fn ts() -> DateTime<Utc> {
         DateTime::from_timestamp(1_000, 0).expect("ts")
@@ -695,6 +698,7 @@ mod tests {
                         revision: rev_num,
                         mode: ReviewAuditMode::Full,
                         base_revision: 0,
+                        reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                         workflow_id: String::new(),
                         workflow_run_id: String::new(),
                         status,

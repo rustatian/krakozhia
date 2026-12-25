@@ -1,10 +1,12 @@
 use std::time::Duration;
 
-use crate::api::{
-    AgentStatus, ReviewAuditDetailResponse, ReviewAuditRunStatus, ReviewAuditStatus, ReviewDetail,
-    ReviewEvent, ReviewStatus, ReviewStreamItem, WorkspaceDelta, WorkspaceSnapshot,
-};
 use crate::rex::{RexBlockedKind, RexStatusReport, RexStatusState};
+use krakozhia_client::ReviewStreamItem;
+use krakozhia_protocol::audit::{
+    ReviewAuditDetailResponse, ReviewAuditRunStatus, ReviewAuditStatus,
+};
+use krakozhia_protocol::events::{AgentStatus, ReviewEvent, WorkspaceDelta, WorkspaceSnapshot};
+use krakozhia_protocol::review::{ReviewDetail, ReviewStatus};
 
 use super::detail::DetailState;
 use super::guards::{approve_disabled_reason, can_approve_summary, is_blocking_audit_status};
@@ -537,13 +539,15 @@ mod tests {
     use chrono::{DateTime, Utc};
 
     use super::*;
-    use crate::api::{
-        Review, ReviewAudit, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditRun,
-        ReviewAuditSummary, ReviewInitialState, ReviewRevision, ReviewRevisionInfo, ReviewSummary,
-        RevisionStatus, SnapshotOrigin,
-    };
     use crate::rex::{RexBlockedKind, RexStatusState};
     use crate::state::detail::DetailTab;
+    use krakozhia_protocol::audit::{
+        ReviewAudit, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditSummary,
+    };
+    use krakozhia_protocol::events::ReviewInitialState;
+    use krakozhia_protocol::review::{
+        Review, ReviewRevision, ReviewRevisionInfo, ReviewSummary, RevisionStatus, SnapshotOrigin,
+    };
 
     fn ts(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(secs, 0).expect("timestamp")
@@ -679,6 +683,7 @@ mod tests {
                     revision: 2,
                     mode: ReviewAuditMode::Full,
                     base_revision: 0,
+                    reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                     workflow_id: String::new(),
                     workflow_run_id: String::new(),
                     status,

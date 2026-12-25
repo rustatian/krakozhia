@@ -1,9 +1,10 @@
 use std::time::Instant;
 
-use ktui::api::{
-    GetReviewParams, ReviewStatus, ReviewStreamItem, StreamEvent, StreamSubscription,
-    SubmitFixPlanParams, WorkspaceDelta, WorkspaceDeltaChange,
+use krakozhia_client::{
+    GetReviewParams, ReviewStreamItem, StreamEvent, StreamSubscription, SubmitFixPlanParams,
 };
+use krakozhia_protocol::events::{WorkspaceDelta, WorkspaceDeltaChange};
+use krakozhia_protocol::review::ReviewStatus;
 use ktui::rex::format_osc_7501;
 use ktui::state::{
     AppState, DetailState, DetailTab, FocusPane, Route, SendConfirmedBlock, ToastLevel,
@@ -51,7 +52,7 @@ pub(super) fn push_timed_toast(
 }
 
 pub(super) fn start_review_stream(ctx: &mut RuntimeContext, review_id: String) {
-    let sub = ctx.client.watch_review_events(review_id.clone());
+    let sub = ctx.client.watch_review_events(&review_id);
     ctx.review_stream = Some(ReviewStreamHandle { review_id, sub });
 }
 
@@ -62,7 +63,7 @@ pub(super) fn spawn_get_review(ctx: &mut RuntimeContext, review_id: String) {
     let tx = ctx.action_tx.clone();
     tokio::spawn(async move {
         let result = client
-            .get_review(GetReviewParams::metadata(review_id, 0))
+            .get_review(&GetReviewParams::metadata(review_id, 0))
             .await
             .map(Box::new)
             .map_err(|e| e.to_string());
@@ -199,7 +200,7 @@ pub(super) fn dispatch_effects(
                 let req_filter = filter.to_list_filter(&project, DEFAULT_LIST_LIMIT);
                 tokio::spawn(async move {
                     let result = client
-                        .list_reviews(req_filter)
+                        .list_reviews(&req_filter)
                         .await
                         .map_err(|e| e.to_string());
                     let _ = tx
@@ -289,7 +290,7 @@ pub(super) fn dispatch_effects(
                 let tx = ctx.action_tx.clone();
                 tokio::spawn(async move {
                     let result = client
-                        .submit_review_fix_plan(SubmitFixPlanParams {
+                        .submit_review_fix_plan(&SubmitFixPlanParams {
                             review_id,
                             audit_id,
                             approved_finding_ids: live_confirmed_ids,
@@ -412,11 +413,15 @@ pub(super) async fn recv_review_event(
 #[cfg(test)]
 mod tests {
     use chrono::{DateTime, Utc};
-    use ktui::api::{
-        ApiClient, Review, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode,
-        ReviewAuditStatus, ReviewAuditSummary, ReviewDetail, ReviewEvent, ReviewRevision,
-        ReviewRevisionInfo, ReviewStreamItem, ReviewSummary, RevisionStatus, SnapshotOrigin,
-        WorkspaceSnapshot,
+    use krakozhia_client::{KrakozhiaClient, ReviewStreamItem};
+    use krakozhia_protocol::audit::{
+        ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditStatus,
+        ReviewAuditSummary,
+    };
+    use krakozhia_protocol::events::{ReviewEvent, WorkspaceSnapshot};
+    use krakozhia_protocol::review::{
+        Review, ReviewDetail, ReviewRevision, ReviewRevisionInfo, ReviewSummary, RevisionStatus,
+        SnapshotOrigin,
     };
     use ktui::state::{ModalState, StreamEffect};
     use tokio::sync::mpsc;
@@ -428,7 +433,7 @@ mod tests {
     }
 
     fn test_ctx() -> RuntimeContext {
-        let client = ApiClient::connect("http://127.0.0.1:8080").expect("client");
+        let client = KrakozhiaClient::connect("http://127.0.0.1:8080").expect("client");
         let (action_tx, _rx) = mpsc::channel(4);
         RuntimeContext {
             client,
@@ -502,6 +507,7 @@ mod tests {
                     revision: rev,
                     mode: ReviewAuditMode::Full,
                     base_revision: 0,
+                    reviewer_scope: krakozhia_protocol::audit::ReviewerScope::Both,
                     workflow_id: String::new(),
                     workflow_run_id: String::new(),
                     status,
@@ -676,7 +682,7 @@ mod tests {
         apply_action_result(
             ActionResult::DeletedReview {
                 review_id: "rev_1".to_string(),
-                result: Ok("rev_1".to_string()),
+                result: Ok(()),
             },
             &mut state,
             &mut ctx,
@@ -1093,7 +1099,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_confirmed_posts_only_confirmed_ids_with_use_queued_false_and_aborts_when_empty() {
-        use ktui::api::{
+        use krakozhia_protocol::finding::{
             ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision,
             ReviewFindingLikelihood, ReviewFindingSeverity, ReviewFindingSide,
             ReviewFindingTriageStatus,
@@ -1187,7 +1193,7 @@ mod tests {
             req
         });
 
-        let client = ApiClient::connect(&format!("http://{addr}")).expect("client");
+        let client = KrakozhiaClient::connect(&format!("http://{addr}")).expect("client");
         let (action_tx, mut rx) = mpsc::channel(4);
         let mut ctx = RuntimeContext {
             client,
@@ -1257,7 +1263,7 @@ mod tests {
         ));
 
         async fn assert_send_aborted(
-            client: &ApiClient,
+            client: &KrakozhiaClient,
             state: &mut AppState,
             effect: RuntimeEffect,
             expected_msg: &str,
