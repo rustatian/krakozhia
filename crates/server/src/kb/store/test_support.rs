@@ -114,18 +114,28 @@ impl TestDb {
 impl Drop for TestDb {
     fn drop(&mut self) {
         if !self.cleaned {
-            let pool = self.admin_pool.clone();
+            let store_pool = self.store.pool().clone();
+            let admin_pool = self.admin_pool.clone();
             let schema = self.schema.clone();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = pool
-                        .execute(AssertSqlSafe(format!(
-                            "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
-                        )))
-                        .await;
-                    pool.close().await;
-                });
-            }
+            // Run fallback cleanup on a dedicated thread so a panicking #[tokio::test] runtime
+            // cannot cancel the drop task and leak test schemas.
+            let _ = std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(async move {
+                        store_pool.close().await;
+                        let _ = admin_pool
+                            .execute(AssertSqlSafe(format!(
+                                "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
+                            )))
+                            .await;
+                        admin_pool.close().await;
+                    });
+                }
+            })
+            .join();
         }
     }
 }

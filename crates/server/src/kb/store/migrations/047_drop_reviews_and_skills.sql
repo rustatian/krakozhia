@@ -1,2 +1,11 @@
+DROP TABLE IF EXISTS review_audit_prompt_history;
+DROP TABLE IF EXISTS review_finding_messages;
+DROP TABLE IF EXISTS review_findings;
+DROP TABLE IF EXISTS review_audit_runs;
+DROP TABLE IF EXISTS review_audits;
+DROP TABLE IF EXISTS review_comments;
+DROP TABLE IF EXISTS review_files;
+DROP TABLE IF EXISTS review_revisions;
+DROP TABLE IF EXISTS review_skill_files;
 DROP TABLE IF EXISTS review_skills;
 DROP TABLE IF EXISTS reviews;

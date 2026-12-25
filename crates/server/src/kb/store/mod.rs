@@ -95,7 +95,6 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
         Ok(StoreStats {
-            reviews: 0,
             kb_documents: sqlx::Row::get(&row, "kb_documents"),
             kb_benchmarks: sqlx::Row::get(&row, "kb_benchmarks"),
         })

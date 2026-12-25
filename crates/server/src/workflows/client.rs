@@ -1,11 +1,11 @@
 //! Temporal client handle hosting the always-on `ReviewWorkflow` worker.
 
 use std::future::Future;
-use std::str::FromStr;
 use std::sync::Arc;
 
-use krakozhia_protocol::temporal::{DEFAULT_TEMPORAL_NAMESPACE, WORKFLOW_QUEUE};
-use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, TlsOptions, Url};
+use krakozhia_protocol::temporal::WORKFLOW_QUEUE;
+use krakozhia_protocol::temporal_client::connect_temporal_client;
+use temporalio_client::Client;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use thiserror::Error;
 
@@ -50,39 +50,11 @@ pub struct TemporalHandle {
 impl TemporalHandle {
     /// Connects to Temporal using `config`.
     pub async fn connect(config: TemporalConfig) -> Result<Self, WorkflowError> {
-        let addr = config.address.trim();
-        if addr.is_empty() {
-            return Err(WorkflowError::Other(
-                "temporal address is required".to_string(),
-            ));
-        }
-        let target_str = if addr.contains("://") {
-            addr.to_string()
-        } else {
-            format!("http://{addr}")
-        };
-        let target_url = Url::from_str(&target_str)
-            .map_err(|err| WorkflowError::Other(format!("invalid temporal url: {err}")))?;
-        let namespace = if config.namespace.trim().is_empty() {
-            DEFAULT_TEMPORAL_NAMESPACE.to_string()
-        } else {
-            config.namespace.trim().to_string()
-        };
-
         let runtime = Runtime::from_current_tokio(Default::default())
             .map_err(|err| WorkflowError::Other(format!("init temporal runtime: {err}")))?;
-        let conn_opts = if target_url.scheme() == "https" {
-            ConnectionOptions::new(target_url)
-                .tls_options(TlsOptions::default())
-                .build()
-        } else {
-            ConnectionOptions::new(target_url).build()
-        };
-        let conn = Connection::connect(conn_opts)
+        let client = connect_temporal_client(&config.address, &config.namespace)
             .await
-            .map_err(|err| WorkflowError::Other(format!("connect temporal {addr}: {err}")))?;
-        let client = Client::new(conn, ClientOptions::new(namespace).build())
-            .map_err(|err| WorkflowError::Other(format!("create temporal client: {err}")))?;
+            .map_err(|err| WorkflowError::Other(err.to_string()))?;
 
         Ok(Self {
             runtime: Arc::new(runtime),

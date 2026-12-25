@@ -29,14 +29,6 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("migrations/044_kb_schema.sql"),
     ),
     (
-        "045_rustfs_artifacts.sql",
-        include_str!("migrations/045_rustfs_artifacts.sql"),
-    ),
-    (
-        "046_jsonb_reviews.sql",
-        include_str!("migrations/046_jsonb_reviews.sql"),
-    ),
-    (
         "047_drop_reviews_and_skills.sql",
         include_str!("migrations/047_drop_reviews_and_skills.sql"),
     ),
