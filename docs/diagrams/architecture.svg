@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 500" width="1120" height="500" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Architecture diagram showing coding agents with 13 MCP tools (5 review and 8 knowledge base) and plain Markdown kb/ rules and skills, the ktui Rex terminal client (Inbox, Graph, Findings, Overview), and the krakozhia CLI connected over no-auth HTTPS at https://kb.lab.rustatian.me to the wodka Kubernetes cluster running krakozhia-server on port 8080, PostgreSQL 19 (13 tables with pgvector and pg_trgm), Temporal Server, and isolated krakozhia-worker pods for agy and codex.</desc>
+  <desc id="arch-desc">Architecture diagram showing coding agents with 13 MCP tools (5 review and 8 knowledge base) and plain Markdown kb/ rules and skills, the ktui Rex terminal client (Inbox, Graph, Findings, Overview), and the krakozhia CLI connected over no-auth HTTPS at https://kb.lab.rustatian.me to the wodka Kubernetes cluster running krakozhia-server on port 8080, PostgreSQL 19 (12 tables with pgvector and pg_trgm), RustFS S3-compatible artifact storage, Temporal Server, and isolated krakozhia-worker pods for agy and codex.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -105,11 +105,11 @@
   <rect x="766" y="112" width="310" height="124" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>
   <path d="M 766 122 Q 766 112 776 112 L 1066 112 Q 1076 112 1076 122 L 1076 140 L 766 140 Z" fill="#efe9f9"/>
   <text x="780" y="130" class="sans card-title" fill="#5b3491">PostgreSQL 19 (CNPG)</text>
-  <text x="1062" y="130" text-anchor="end" class="mono" font-size="10" fill="#5b3491">13 tables</text>
+  <text x="1062" y="130" text-anchor="end" class="mono" font-size="10" fill="#5b3491">12 tables</text>
   <text x="780" y="154" class="mono code">reviews  review_revisions  review_files</text>
   <text x="780" y="168" class="mono code">review_audits  review_audit_runs</text>
   <text x="780" y="182" class="mono code">review_findings  review_audit_prompt_history</text>
-  <text x="780" y="196" class="mono code">review_skills  review_skill_files</text>
+  <text x="780" y="196" class="mono code">review_skills  +  RustFS S3 (tar.zst)</text>
   <text x="780" y="210" class="mono code">kb_projects  kb_documents  kb_chunks</text>
   <text x="780" y="222" class="mono code">kb_benchmarks  (pgvector + pg_trgm + FTS)</text>
 
@@ -154,5 +154,5 @@
 
   <!-- Edge: Workers -> Server HTTP -->
   <path d="M 766 416 L 560 416 L 560 360" fill="none" stroke="#1b6e42" stroke-width="1.4" marker-end="url(#arr-slate)"/>
-  <text x="663" y="408" text-anchor="middle" class="sans edge-lbl">HTTP :8080 (context, status, complete)</text>
+  <text x="663" y="408" text-anchor="middle" class="sans edge-lbl">HTTP :8080 (progress) + RustFS S3</text>
 </svg>

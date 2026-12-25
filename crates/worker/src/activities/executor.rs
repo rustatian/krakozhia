@@ -1,5 +1,6 @@
 //! Unified activity execution pipeline backed by RustFS archives and `LocalCache`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -30,6 +31,19 @@ use crate::workspace::{JobWorkspace, prepare_job_workspace};
 /// Minimum remaining deadline required before retrying with a fresh session (2 minutes).
 pub const FRESH_FALLBACK_MIN_HEADROOM: Duration = Duration::from_secs(120);
 const ERROR_EXCERPT_CHARS: usize = 800;
+
+/// Controls which manifest skills are staged into a node workspace.
+pub enum SkillSelection {
+    /// Stage all skills listed in the audit manifest.
+    All,
+    /// Stage only skills matching `assigned_skills` (when non-empty) or `lens`.
+    Filtered {
+        /// Reviewer lens identifier.
+        lens: String,
+        /// Explicit planner-assigned skill names.
+        assigned_skills: Vec<String>,
+    },
+}
 
 /// Per-activity execution specification passed into [`execute_cli_activity`].
 pub struct CliActivitySpec<'a> {
@@ -65,8 +79,8 @@ pub struct CliActivitySpec<'a> {
     pub base_revision: i32,
     /// Optional extra file `(filename, bytes)` staged in `job_dir` (for example `RAW_FINDINGS.json`).
     pub extra_file: Option<(String, Vec<u8>)>,
-    /// Filters eligible manifest skills for this node.
-    pub skills: Vec<AuditManifestSkill>,
+    /// Selects eligible manifest skills from the single loaded `AuditManifest`.
+    pub skill_selection: SkillSelection,
     /// Optional override for host HOME (used by isolated tests).
     pub host_home_override: Option<PathBuf>,
 }
@@ -142,13 +156,14 @@ where
         }
     };
 
+    let skills = select_manifest_skills(&manifest.skills, &spec.skill_selection);
     let ws = match prepare_job_workspace(
         &state.config.work_root,
         &state.cache,
         &state.artifacts,
         &manifest,
         spec.node_key,
-        &spec.skills,
+        &skills,
     )
     .await
     {
@@ -170,7 +185,7 @@ where
     {
         Ok(home) => home,
         Err(err) => {
-            ws.cleanup_job_dir().await;
+            ws.cleanup_and_evict(&state.cache).await;
             reporter.close().await;
             return Err(ActivityError::from(std::io::Error::other(format!(
                 "prepare isolated home: {err}"
@@ -207,7 +222,7 @@ where
     .map_err(|e| e.to_string())
     .and_then(|r| r)
     {
-        ws.cleanup_job_dir().await;
+        ws.cleanup_and_evict(&state.cache).await;
         reporter.close().await;
         return Err(ActivityError::from(std::io::Error::other(err)));
     }
@@ -219,7 +234,7 @@ where
         match ArtifactKey::prompt_archive(spec.audit_id, spec.node_key, attempt, &token) {
             Ok(k) => k,
             Err(err) => {
-                ws.cleanup_job_dir().await;
+                ws.cleanup_and_evict(&state.cache).await;
                 reporter.close().await;
                 return Err(non_retryable_invalid(err.to_string()));
             }
@@ -228,10 +243,13 @@ where
         prompt_md: prompt.clone(),
         injected_context: ws.injected_context.clone(),
     };
-    if let Err(err) = state.artifacts.put_json_zst(&prompt_key, &archive).await {
-        tracing::warn!(audit_id = spec.audit_id, node_key = spec.node_key, error = %err, "failed to upload prompt archive");
-    }
-    let prompt_key_str = prompt_key.to_string();
+    let prompt_key_str = match state.artifacts.put_json_zst(&prompt_key, &archive).await {
+        Ok(()) => prompt_key.to_string(),
+        Err(err) => {
+            tracing::warn!(audit_id = spec.audit_id, node_key = spec.node_key, error = %err, "failed to upload prompt archive");
+            String::new()
+        }
+    };
     reporter.set_prompt_key(&prompt_key_str);
 
     let out_file = ws.job_dir.join("output.json");
@@ -306,7 +324,7 @@ where
     let cli_res = match run_res {
         Ok(res) => res,
         Err(RunnerError::Cancelled) => {
-            ws.cleanup_job_dir().await;
+            ws.cleanup_and_evict(&state.cache).await;
             reporter.close().await;
             return Err(ActivityError::cancelled());
         }
@@ -318,7 +336,7 @@ where
                 format!("{message}: {}", result.stderr)
             };
             let redacted = redact_error(&detail, ERROR_EXCERPT_CHARS);
-            ws.cleanup_job_dir().await;
+            ws.cleanup_and_evict(&state.cache).await;
             reporter.close().await;
             return handle_failure(
                 attempt,
@@ -331,7 +349,7 @@ where
         }
         Err(err) => {
             let redacted = redact_error(&err.to_string(), ERROR_EXCERPT_CHARS);
-            ws.cleanup_job_dir().await;
+            ws.cleanup_and_evict(&state.cache).await;
             reporter.close().await;
             return handle_failure(
                 attempt,
@@ -348,7 +366,7 @@ where
         Ok(out) => out,
         Err(err) => {
             let redacted = redact_error(&err, ERROR_EXCERPT_CHARS);
-            ws.cleanup_job_dir().await;
+            ws.cleanup_and_evict(&state.cache).await;
             reporter.close().await;
             return handle_failure(
                 attempt,
@@ -365,7 +383,7 @@ where
     let output_key = match ArtifactKey::node_output(spec.audit_id, spec.node_key, attempt, &token) {
         Ok(k) => k,
         Err(err) => {
-            ws.cleanup_job_dir().await;
+            ws.cleanup_and_evict(&state.cache).await;
             reporter.close().await;
             return Err(non_retryable_invalid(err.to_string()));
         }
@@ -375,20 +393,59 @@ where
         .put_bytes(&output_key, bytes::Bytes::from(encoded.json_bytes))
         .await
     {
-        ws.cleanup_job_dir().await;
+        ws.cleanup_and_evict(&state.cache).await;
         reporter.close().await;
         return Err(ActivityError::from(std::io::Error::other(format!(
             "upload node output: {err}"
         ))));
     }
 
-    ws.cleanup_job_dir().await;
+    ws.cleanup_and_evict(&state.cache).await;
     reporter.close().await;
     Ok(WorkerActivityOutcome::Succeeded {
         output_key: output_key.to_string(),
         prompt_key: prompt_key_str,
         session_id,
     })
+}
+
+fn select_manifest_skills(
+    skills: &[AuditManifestSkill],
+    selection: &SkillSelection,
+) -> Vec<AuditManifestSkill> {
+    let SkillSelection::Filtered {
+        lens,
+        assigned_skills,
+    } = selection
+    else {
+        return skills.to_vec();
+    };
+    if !assigned_skills.is_empty() {
+        let wanted: HashSet<String> = assigned_skills
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .collect();
+        return skills
+            .iter()
+            .filter(|sk| wanted.contains(&sk.name.trim().to_ascii_lowercase()))
+            .cloned()
+            .collect();
+    }
+    let clean_lens = lens.trim().to_ascii_lowercase();
+    if clean_lens.is_empty() {
+        return skills.to_vec();
+    }
+    skills
+        .iter()
+        .filter(|sk| {
+            sk.lenses.is_empty()
+                || sk
+                    .lenses
+                    .iter()
+                    .any(|item| item.trim().eq_ignore_ascii_case(&clean_lens))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Returns true when the remaining activity deadline exceeds 120 seconds (or no deadline is set).

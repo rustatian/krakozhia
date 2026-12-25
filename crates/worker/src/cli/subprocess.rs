@@ -15,6 +15,8 @@ use crate::env::{FilterOptions, filter_env, kill_process_group, terminate_proces
 
 /// Maximum JSONL line length accepted from reviewer stdout (4 MiB).
 pub const MAX_REVIEWER_JSONL_LINE_BYTES: usize = 4 << 20;
+/// Maximum output file size read from reviewer `--output-last-message` (4 MiB).
+pub const MAX_REVIEWER_OUTPUT_BYTES: u64 = 4 << 20;
 /// Maximum stderr bytes captured from a reviewer subprocess (64 KiB).
 pub const MAX_REVIEWER_STDERR_BYTES: usize = 64 << 10;
 
@@ -117,6 +119,7 @@ pub async fn run_reviewer_cli(
     let mut line_buf = Vec::new();
     let mut cancelled = false;
     let mut oversized = false;
+    let mut read_error = None;
 
     loop {
         line_buf.clear();
@@ -133,7 +136,10 @@ pub async fn run_reviewer_cli(
                         oversized = true;
                         break;
                     }
-                    Err(_) => break,
+                    Err(err) => {
+                        read_error = Some(err.to_string());
+                        break;
+                    }
                     Ok(LineRead::Line) => {
                         if let Ok(line) = std::str::from_utf8(&line_buf) {
                             parser.process_line(line, &mut on_progress);
@@ -145,7 +151,7 @@ pub async fn run_reviewer_cli(
     }
     drop(stdout_reader);
 
-    let status = if cancelled || oversized {
+    let status = if cancelled || oversized || read_error.is_some() {
         terminate_and_wait(&mut child, pid, PROCESS_TERM_GRACE).await
     } else {
         tokio::select! {
@@ -173,8 +179,7 @@ pub async fn run_reviewer_cli(
     let parsed = parser.finish();
     let mut final_text = parsed.final_text;
     if let Some(out_file) = opts.out_file.clone()
-        && let Ok(Ok(raw)) =
-            tokio::task::spawn_blocking(move || std::fs::read_to_string(out_file)).await
+        && let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || read_bounded_file(out_file)).await
     {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -187,6 +192,12 @@ pub async fn run_reviewer_cli(
         stderr: stderr_text.trim().to_string(),
     };
 
+    if let Some(err) = read_error {
+        return Err(RunnerError::Exit {
+            message: format!("stdout read error: {err}"),
+            result,
+        });
+    }
     if oversized {
         return Err(RunnerError::Exit {
             message: format!("stdout line exceeded {MAX_REVIEWER_JSONL_LINE_BYTES} bytes limit"),
@@ -241,6 +252,21 @@ async fn terminate_and_wait(
                 .and_then(Result::ok)
         }
     }
+}
+
+fn read_bounded_file(path: std::path::PathBuf) -> io::Result<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(MAX_REVIEWER_OUTPUT_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_REVIEWER_OUTPUT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("output file exceeded {MAX_REVIEWER_OUTPUT_BYTES} bytes limit"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
 async fn read_bounded_line<R: AsyncRead + Unpin>(

@@ -20,6 +20,8 @@ use uuid::Uuid;
 pub const KRAKOZHIA_SKILL_MD: &str = include_str!("../../../skills/krakozhia/SKILL.md");
 
 const COMPLETE_MARKER: &str = ".complete";
+const MAX_CACHED_SNAPSHOTS: usize = 4;
+const MAX_CACHED_SKILLS: usize = 64;
 const DEFAULT_CATALOG_INTRO: &str = "Consult any skill below whose domain, language, or framework matches the reviewed diff. Read its `SKILL.md` and relevant files under its `references/` directory before reporting findings in that domain.";
 
 /// Error returned while fetching, extracting, or caching workspaces.
@@ -143,6 +145,15 @@ impl LocalCache {
 
     /// Removes unreferenced child directories under `subdir` (`"snapshots"` or `"skills"`).
     pub async fn evict_unused_under(&self, subdir: &str) -> Result<usize, WorkspaceError> {
+        self.evict_unused_excess(subdir, 0).await
+    }
+
+    /// Keeps up to `keep_newest` newest idle entries under `subdir` and deletes the rest.
+    pub async fn evict_unused_excess(
+        &self,
+        subdir: &str,
+        keep_newest: usize,
+    ) -> Result<usize, WorkspaceError> {
         let dir = self.root.join(subdir);
         let in_use = Arc::clone(&self.in_use);
         tokio::task::spawn_blocking(move || {
@@ -153,13 +164,29 @@ impl LocalCache {
                 let guard = in_use.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.keys().cloned().collect()
             };
-            let mut removed = 0usize;
+            let mut idle = Vec::new();
             for entry in entries.flatten() {
                 let path = entry.path();
-                if active.contains(&path) {
+                let is_tmp = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.contains(".tmp-"));
+                if is_tmp || active.contains(&path) {
                     continue;
                 }
-                remove_read_only_tree(&path);
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                idle.push(IdleCacheEntry { path, modified });
+            }
+            if idle.len() <= keep_newest {
+                return 0;
+            }
+            idle.sort_by_key(|a| std::cmp::Reverse(a.modified));
+            let mut removed = 0usize;
+            for entry in idle.into_iter().skip(keep_newest) {
+                remove_read_only_tree(&entry.path);
                 removed += 1;
             }
             removed
@@ -195,15 +222,32 @@ impl LocalCache {
             )
         };
         let _lock = key_lock.lock().await;
-        if !cache_dir.join(COMPLETE_MARKER).exists() {
-            populate().await?;
+        // Register the lease before checking or populating so concurrent eviction skips this path.
+        let lease = {
+            let mut guard = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard.entry(cache_dir.to_path_buf()).or_insert(0) += 1;
+            CacheLease {
+                path: cache_dir.to_path_buf(),
+                in_use: Arc::clone(&self.in_use),
+            }
+        };
+        let marker = cache_dir.join(COMPLETE_MARKER);
+        let ready = tokio::task::spawn_blocking(move || marker.exists())
+            .await
+            .map_err(WorkspaceError::from)?;
+        let res = if ready { Ok(()) } else { populate().await };
+        drop(_lock);
+        {
+            let mut guard = self
+                .key_locks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if Arc::strong_count(&key_lock) == 2 {
+                guard.remove(cache_dir);
+            }
         }
-        let mut guard = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard.entry(cache_dir.to_path_buf()).or_insert(0) += 1;
-        Ok(CacheLease {
-            path: cache_dir.to_path_buf(),
-            in_use: Arc::clone(&self.in_use),
-        })
+        res?;
+        Ok(lease)
     }
 }
 
@@ -260,11 +304,21 @@ pub struct JobWorkspace {
     _leases: Vec<CacheLease>,
 }
 
+struct IdleCacheEntry {
+    path: PathBuf,
+    modified: std::time::SystemTime,
+}
+
 impl JobWorkspace {
-    /// Removes the ephemeral `job_dir` on Tokio's blocking pool.
-    pub async fn cleanup_job_dir(&self) {
-        let dir = self.job_dir.clone();
+    /// Removes the per-attempt directory, releases cache leases, and evicts excess idle entries.
+    pub async fn cleanup_and_evict(mut self, cache: &LocalCache) {
+        let dir = self.work_dir.clone();
+        self._leases.clear();
         let _ = tokio::task::spawn_blocking(move || remove_read_only_tree(&dir)).await;
+        let _ = cache
+            .evict_unused_excess("snapshots", MAX_CACHED_SNAPSHOTS)
+            .await;
+        let _ = cache.evict_unused_excess("skills", MAX_CACHED_SKILLS).await;
     }
 }
 
@@ -308,8 +362,10 @@ pub async fn prepare_job_workspace(
     let review_dir = work_root
         .join("jobs")
         .join(sanitize_cache_name(&manifest.review_id));
-    let work_dir = review_dir.join(sanitize_cache_name(node_key));
-    let job_dir = work_dir.join(format!("run-{}", Uuid::new_v4().simple()));
+    let work_dir = review_dir
+        .join(sanitize_cache_name(node_key))
+        .join(format!("run-{}", Uuid::new_v4().simple()));
+    let job_dir = work_dir.join("job");
     let prior_triage_md = manifest.prior_triage_md.clone();
     let bundles_md = manifest.bundles_md.clone();
     let has_design = manifest.has_design_doc;

@@ -1,12 +1,8 @@
 //! Thin reviewer and specialist node adapter invoking `execute_cli_activity`.
 
-use std::collections::HashSet;
-
-use krakozhia_artifacts::ArtifactKey;
 use krakozhia_protocol::finding::RawFindingInput;
 use krakozhia_protocol::temporal::{
-    AuditManifest, AuditManifestSkill, ReviewerActivityInput, ReviewerAuditPayload,
-    WorkerActivityOutcome,
+    ReviewerActivityInput, ReviewerAuditPayload, WorkerActivityOutcome,
 };
 use krakozhia_review_graph::{
     build_audit_prompt, build_specialist_audit_prompt, review_audit_output_schema_json,
@@ -15,7 +11,7 @@ use serde::Deserialize;
 use temporalio_sdk::activities::ActivityError;
 
 use super::WorkerState;
-use super::executor::{CliActivitySpec, EncodedNodeOutput, execute_cli_activity};
+use super::executor::{CliActivitySpec, EncodedNodeOutput, SkillSelection, execute_cli_activity};
 use crate::cli::decode_structured_json;
 use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
@@ -41,14 +37,9 @@ pub async fn run_reviewer<R: ActivityRuntime>(
     } else {
         ReviewerKind::Agy
     };
-    let manifest_skills = match ArtifactKey::parse(&input.manifest_key) {
-        Ok(key) => state
-            .artifacts
-            .get_json::<AuditManifest>(&key)
-            .await
-            .map(|m| filter_skills(&m.skills, &input.spec.lens, &input.spec.assigned_skills))
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
+    let skill_selection = SkillSelection::Filtered {
+        lens: input.spec.lens.clone(),
+        assigned_skills: input.spec.assigned_skills.clone(),
     };
     let lens = input.spec.lens.clone();
     let focus_md = input.spec.focus_md.clone();
@@ -72,7 +63,7 @@ pub async fn run_reviewer<R: ActivityRuntime>(
         mode: input.mode,
         base_revision: input.base_revision,
         extra_file: None,
-        skills: manifest_skills,
+        skill_selection,
         host_home_override: None,
     };
 
@@ -113,37 +104,4 @@ pub async fn run_reviewer<R: ActivityRuntime>(
         },
     )
     .await
-}
-
-fn filter_skills(
-    skills: &[AuditManifestSkill],
-    lens: &str,
-    assigned_skills: &[String],
-) -> Vec<AuditManifestSkill> {
-    if !assigned_skills.is_empty() {
-        let wanted: HashSet<String> = assigned_skills
-            .iter()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .collect();
-        return skills
-            .iter()
-            .filter(|sk| wanted.contains(&sk.name.trim().to_ascii_lowercase()))
-            .cloned()
-            .collect();
-    }
-    let clean_lens = lens.trim().to_ascii_lowercase();
-    if clean_lens.is_empty() {
-        return skills.to_vec();
-    }
-    skills
-        .iter()
-        .filter(|sk| {
-            sk.lenses.is_empty()
-                || sk
-                    .lenses
-                    .iter()
-                    .any(|item| item.trim().eq_ignore_ascii_case(&clean_lens))
-        })
-        .cloned()
-        .collect()
 }

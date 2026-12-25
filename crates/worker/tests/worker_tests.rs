@@ -19,7 +19,8 @@ use krakozhia_protocol::temporal::{
 };
 use krakozhia_worker::activities::WorkerState;
 use krakozhia_worker::activities::executor::{
-    CliActivitySpec, EncodedNodeOutput, execute_cli_activity, has_fresh_fallback_headroom,
+    CliActivitySpec, EncodedNodeOutput, SkillSelection, execute_cli_activity,
+    has_fresh_fallback_headroom,
 };
 use krakozhia_worker::cli::{MAX_REVIEWER_JSONL_LINE_BYTES, ReviewerRunOptions, run_reviewer_cli};
 use krakozhia_worker::config::{ReviewerKind, WorkerConfig};
@@ -226,7 +227,7 @@ async fn executor_uploads_artifacts_and_preserves_metadata_on_terminal_failure()
     let host_home = tmp.path().join("host");
     fs::create_dir_all(&host_home).unwrap();
     let artifacts = ArtifactStore::in_memory();
-    let (manifest, manifest_key) = seed_manifest(&artifacts, false).await;
+    let (_manifest, manifest_key) = seed_manifest(&artifacts, false).await;
 
     let ok_bin = write_exec_script(
         tmp.path(),
@@ -281,7 +282,7 @@ async fn executor_uploads_artifacts_and_preserves_metadata_on_terminal_failure()
             mode: ReviewAuditMode::Full,
             base_revision: 0,
             extra_file: None,
-            skills: manifest.skills.clone(),
+            skill_selection: SkillSelection::All,
             host_home_override: Some(host_home.clone()),
         },
         |_m, _p, _ws| "prompt body".to_string(),
@@ -362,7 +363,7 @@ async fn executor_uploads_artifacts_and_preserves_metadata_on_terminal_failure()
             mode: ReviewAuditMode::Full,
             base_revision: 0,
             extra_file: None,
-            skills: manifest.skills,
+            skill_selection: SkillSelection::All,
             host_home_override: Some(host_home),
         },
         |_m, _p, _ws| "prompt fail".to_string(),

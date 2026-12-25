@@ -10,20 +10,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use krakozhia_client::{KrakozhiaClient, ListSkillsParams};
+use krakozhia_protocol::lang::normalize_languages;
 use krakozhia_protocol::skill::{
-    ReviewSkillFileDigest, ReviewSkillFilePayload, ReviewSkillSummary, SkillFrontmatter,
-    UpsertReviewSkillRequest, compute_skill_content_hash, normalize_path_patterns,
-    parse_skill_frontmatter, validate_skill_lens, validate_skill_name,
+    MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_OVERLAY_BYTES, MAX_SKILL_TOTAL_BYTES,
+    ReviewSkillFileDigest, ReviewSkillFilePayload, ReviewSkillSummary, SKILL_MAIN_FILE,
+    SkillFrontmatter, UpsertReviewSkillRequest, compute_skill_content_hash,
+    normalize_path_patterns, parse_skill_frontmatter, validate_skill_lens, validate_skill_name,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-
-const MAX_SKILL_FILES: usize = 512;
-const MAX_SKILL_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_SKILL_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_SKILL_OVERLAY_BYTES: usize = 256 * 1024;
-const MAX_LANGUAGE_LEN: usize = 32;
-const SKILL_MAIN_FILE: &str = "SKILL.md";
 
 /// Skills command group.
 #[derive(Debug, Subcommand)]
@@ -772,11 +767,11 @@ fn walk_skill_dir(
         ) {
             continue;
         }
-        if meta.len() > MAX_SKILL_FILE_BYTES {
+        if meta.len() > MAX_SKILL_FILE_BYTES as u64 {
             bail!("skill {name:?} file {rel_slash:?} exceeds {MAX_SKILL_FILE_BYTES} bytes");
         }
         state.total_bytes = state.total_bytes.saturating_add(meta.len());
-        if state.total_bytes > MAX_SKILL_TOTAL_BYTES {
+        if state.total_bytes > MAX_SKILL_TOTAL_BYTES as u64 {
             bail!("skill {name:?} exceeds total size limit of {MAX_SKILL_TOTAL_BYTES} bytes");
         }
         if state.files.len() >= MAX_SKILL_FILES {
@@ -838,56 +833,8 @@ fn normalize_project(raw: &str) -> Result<String> {
 }
 
 fn parse_languages(raw: &str) -> Result<Vec<String>> {
-    let mut set = BTreeSet::new();
-    for item in raw.split(',') {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        set.insert(normalize_language(trimmed)?);
-    }
-    Ok(set.into_iter().collect())
-}
-
-fn normalize_language(raw: &str) -> Result<String> {
-    let lowered = raw.trim().to_ascii_lowercase();
-    if lowered.is_empty() {
-        bail!("language cannot be empty");
-    }
-    let canonical = match lowered.as_str() {
-        "golang" => "go",
-        "rs" => "rust",
-        "c++" | "cxx" | "cc" => "cpp",
-        "c#" | "cs" => "csharp",
-        "ts" | "tsx" => "typescript",
-        "js" | "jsx" | "mjs" | "cjs" => "javascript",
-        "py" => "python",
-        "tf" | "hcl" => "terraform",
-        "sh" | "bash" | "zsh" | "fish" => "shell",
-        "dockerfile" => "docker",
-        "k8s" => "kubernetes",
-        "yml" => "yaml",
-        "rb" => "ruby",
-        "kt" => "kotlin",
-        "md" => "markdown",
-        other => other,
-    };
-    if canonical == "none" || canonical == "all" {
-        bail!("reserved language keyword {raw:?}");
-    }
-    if canonical.len() > MAX_LANGUAGE_LEN {
-        bail!("language {raw:?} exceeds {MAX_LANGUAGE_LEN} characters");
-    }
-    for (idx, byte) in canonical.bytes().enumerate() {
-        let is_alnum = byte.is_ascii_lowercase() || byte.is_ascii_digit();
-        if idx == 0 && !is_alnum {
-            bail!("invalid language {raw:?}");
-        }
-        if !is_alnum && byte != b'-' && byte != b'_' {
-            bail!("invalid language {raw:?}");
-        }
-    }
-    Ok(canonical.to_string())
+    let items: Vec<String> = raw.split(',').map(str::to_string).collect();
+    normalize_languages(&items).map_err(|err| anyhow::anyhow!(err.message))
 }
 
 fn normalize_lenses(raw: &[String]) -> Result<Vec<String>> {

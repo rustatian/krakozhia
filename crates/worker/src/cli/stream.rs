@@ -118,12 +118,12 @@ impl StreamLineParser for AgyStreamParser {
             self.saw_event = true;
             self.raw_lines.clear();
         }
-        let (res_sid, res_text, res_err) = parse_agy_result(ev.result.as_ref());
+        let parsed_res = parse_agy_result(ev.result.as_ref());
         let sid = first_non_empty(&[
             ev.conversation_id.trim(),
             ev.camel_conv_id.trim(),
             ev.session_id.trim(),
-            res_sid.as_str(),
+            parsed_res.session_id.as_str(),
         ]);
         if !sid.is_empty() {
             self.session_id = sid.to_string();
@@ -131,7 +131,7 @@ impl StreamLineParser for AgyStreamParser {
 
         if !matches!(kind, "step_update" | "tool_use" | "tool_call") {
             let ev_err = extract_error_value(ev.error.as_ref());
-            if !res_err.is_empty()
+            if !parsed_res.stream_error.is_empty()
                 || ev.is_error
                 || !ev_err.is_empty()
                 || is_error_status(&ev.status)
@@ -139,10 +139,10 @@ impl StreamLineParser for AgyStreamParser {
             {
                 let msg = extract_error_value(ev.message.as_ref());
                 self.stream_error = first_non_empty(&[
-                    &res_err,
+                    &parsed_res.stream_error,
                     &ev_err,
                     &msg,
-                    &res_text,
+                    &parsed_res.final_text,
                     ev.response.trim(),
                     ev.text.trim(),
                     ev.content.trim(),
@@ -183,8 +183,8 @@ impl StreamLineParser for AgyStreamParser {
 
         if let Some(so) = ev.structured_output.as_ref().filter(|v| v.is_object()) {
             self.last_text = so.to_string();
-        } else if !res_text.is_empty() {
-            self.last_text = res_text;
+        } else if !parsed_res.final_text.is_empty() {
+            self.last_text = parsed_res.final_text;
         } else {
             let fallback =
                 first_non_empty(&[ev.response.trim(), ev.text.trim(), ev.content.trim()]);
@@ -400,17 +400,27 @@ fn extract_error_value(raw: Option<&serde_json::Value>) -> String {
     }
 }
 
-fn parse_agy_result(raw: Option<&serde_json::Value>) -> (String, String, String) {
+#[derive(Default)]
+struct AgyResultParsed {
+    session_id: String,
+    final_text: String,
+    stream_error: String,
+}
+
+fn parse_agy_result(raw: Option<&serde_json::Value>) -> AgyResultParsed {
     let Some(val) = raw else {
-        return (String::new(), String::new(), String::new());
+        return AgyResultParsed::default();
     };
     match val {
-        serde_json::Value::String(s) => (String::new(), s.trim().to_string(), String::new()),
+        serde_json::Value::String(s) => AgyResultParsed {
+            final_text: s.trim().to_string(),
+            ..AgyResultParsed::default()
+        },
         serde_json::Value::Object(_) => {
-            let Ok(obj) = serde_json::from_value::<AgyResultObject>(val.clone()) else {
-                return (String::new(), String::new(), String::new());
+            let Ok(obj) = <AgyResultObject as serde::Deserialize>::deserialize(val) else {
+                return AgyResultParsed::default();
             };
-            let sid = first_non_empty(&[
+            let session_id = first_non_empty(&[
                 obj.conversation_id.trim(),
                 obj.camel_conv_id.trim(),
                 obj.session_id.trim(),
@@ -425,7 +435,7 @@ fn parse_agy_result(raw: Option<&serde_json::Value>) -> (String, String, String)
                 };
                 let fallback = format!("reviewer reported {}", status.to_ascii_lowercase());
                 let msg = extract_error_value(obj.message.as_ref());
-                let err_text = first_non_empty(&[
+                let stream_error = first_non_empty(&[
                     &obj_err,
                     &msg,
                     obj.response.trim(),
@@ -433,15 +443,27 @@ fn parse_agy_result(raw: Option<&serde_json::Value>) -> (String, String, String)
                     &fallback,
                 ])
                 .to_string();
-                return (sid, String::new(), err_text);
+                return AgyResultParsed {
+                    session_id,
+                    final_text: String::new(),
+                    stream_error,
+                };
             }
             if let Some(so) = obj.structured_output.as_ref().filter(|v| v.is_object()) {
-                return (sid, so.to_string(), String::new());
+                return AgyResultParsed {
+                    session_id,
+                    final_text: so.to_string(),
+                    stream_error: String::new(),
+                };
             }
-            let txt = first_non_empty(&[obj.response.trim(), obj.text.trim()]).to_string();
-            (sid, txt, String::new())
+            let final_text = first_non_empty(&[obj.response.trim(), obj.text.trim()]).to_string();
+            AgyResultParsed {
+                session_id,
+                final_text,
+                stream_error: String::new(),
+            }
         }
-        _ => (String::new(), String::new(), String::new()),
+        _ => AgyResultParsed::default(),
     }
 }
 

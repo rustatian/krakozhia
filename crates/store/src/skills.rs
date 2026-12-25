@@ -255,12 +255,30 @@ impl Store {
         let (project, languages, path_patterns, lenses, overlay_md, enabled) =
             if let Some(row) = existing {
                 (
-                    new_project.unwrap_or(row.try_get("project")?),
-                    new_languages.unwrap_or(row.try_get("languages")?),
-                    new_patterns.unwrap_or(row.try_get("path_patterns")?),
-                    new_lenses.unwrap_or(row.try_get("lenses")?),
-                    new_overlay.unwrap_or(row.try_get("overlay_md")?),
-                    params.enabled.unwrap_or(row.try_get("enabled")?),
+                    match new_project {
+                        Some(v) => v,
+                        None => row.try_get("project")?,
+                    },
+                    match new_languages {
+                        Some(v) => v,
+                        None => row.try_get("languages")?,
+                    },
+                    match new_patterns {
+                        Some(v) => v,
+                        None => row.try_get("path_patterns")?,
+                    },
+                    match new_lenses {
+                        Some(v) => v,
+                        None => row.try_get("lenses")?,
+                    },
+                    match new_overlay {
+                        Some(v) => v,
+                        None => row.try_get("overlay_md")?,
+                    },
+                    match params.enabled {
+                        Some(v) => v,
+                        None => row.try_get("enabled")?,
+                    },
                 )
             } else {
                 (

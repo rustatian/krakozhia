@@ -1,12 +1,14 @@
 //! Environment-driven server configuration.
 
+use std::fmt;
+
 use anyhow::{Context, Result};
 use krakozhia_artifacts::S3Config;
 use krakozhia_protocol::temporal::WORKFLOW_QUEUE;
 use krakozhia_protocol::url::{DEFAULT_SERVER_URL, normalize_server_url};
 
 /// Validated runtime configuration for `krakozhia-server`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerConfig {
     /// PostgreSQL DSN.
     pub db_dsn: String,
@@ -24,6 +26,21 @@ pub struct ServerConfig {
     pub temporal_ui_url: String,
     /// RustFS S3-compatible bucket configuration.
     pub s3: S3Config,
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("db_dsn", &"<redacted>")
+            .field("listen_addr", &self.listen_addr)
+            .field("public_url", &self.public_url)
+            .field("temporal_address", &self.temporal_address)
+            .field("temporal_namespace", &self.temporal_namespace)
+            .field("temporal_task_queue", &self.temporal_task_queue)
+            .field("temporal_ui_url", &self.temporal_ui_url)
+            .field("s3", &self.s3)
+            .finish()
+    }
 }
 
 impl ServerConfig {

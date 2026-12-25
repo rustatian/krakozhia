@@ -157,7 +157,13 @@ impl Store {
         .bind(&resolved.node_key)
         .fetch_optional(&mut *tx)
         .await?;
-        if current_status.as_ref().is_some_and(|(s,)| s == "completed") {
+        let Some((current_status,)) = current_status else {
+            return Err(StoreError::NotFound(format!(
+                "audit run {clean_audit}/{}: not found",
+                resolved.node_key
+            )));
+        };
+        if current_status == "completed" {
             let detail = load_audit_detail_tx(&mut tx, clean_audit).await?;
             tx.commit().await?;
             return Ok(AuditTransitionResult {
@@ -500,6 +506,10 @@ pub(crate) async fn upsert_run_seed_tx(
            OR review_audit_runs.skip_reason IS DISTINCT FROM EXCLUDED.skip_reason
            OR review_audit_runs.stage_message IS DISTINCT FROM EXCLUDED.stage_message
            OR review_audit_runs.error_message IS DISTINCT FROM EXCLUDED.error_message
+           OR (EXCLUDED.model <> '' AND review_audit_runs.model IS DISTINCT FROM EXCLUDED.model)
+           OR (EXCLUDED.reasoning_effort <> '' AND review_audit_runs.reasoning_effort IS DISTINCT FROM EXCLUDED.reasoning_effort)
+           OR (cardinality(EXCLUDED.target_bundles) > 0 AND review_audit_runs.target_bundles IS DISTINCT FROM EXCLUDED.target_bundles)
+           OR (cardinality(EXCLUDED.assigned_skills) > 0 AND review_audit_runs.assigned_skills IS DISTINCT FROM EXCLUDED.assigned_skills)
            OR (EXCLUDED.session_id <> '' AND review_audit_runs.session_id IS DISTINCT FROM EXCLUDED.session_id)
            OR (EXCLUDED.focus_md <> '' AND review_audit_runs.focus_md IS DISTINCT FROM EXCLUDED.focus_md)",
     )

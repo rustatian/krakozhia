@@ -2,7 +2,7 @@
 
 use krakozhia_artifacts::ArtifactKey;
 use krakozhia_protocol::audit::{AuditPlan, AuditPlanSelected, AuditPlanSkipped};
-use krakozhia_protocol::temporal::{AuditManifest, PlannerActivityInput, WorkerActivityOutcome};
+use krakozhia_protocol::temporal::{PlannerActivityInput, WorkerActivityOutcome};
 use krakozhia_review_graph::{
     AuditGateResult, MODEL_GEMINI_NEON_HIGH, NODE_KEY_PLANNER, build_planner_prompt,
     planner_output_schema_json,
@@ -11,7 +11,7 @@ use serde::Deserialize;
 use temporalio_sdk::activities::ActivityError;
 
 use super::WorkerState;
-use super::executor::{CliActivitySpec, EncodedNodeOutput, execute_cli_activity};
+use super::executor::{CliActivitySpec, EncodedNodeOutput, SkillSelection, execute_cli_activity};
 use crate::cli::decode_structured_json;
 use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
@@ -77,15 +77,6 @@ pub async fn run_planner<R: ActivityRuntime>(
         .get_json(&gate_key)
         .await
         .map_err(|err| ActivityError::from(std::io::Error::other(err.to_string())))?;
-    let skills = match ArtifactKey::parse(&input.manifest_key) {
-        Ok(key) => state
-            .artifacts
-            .get_json::<AuditManifest>(&key)
-            .await
-            .map(|m| m.skills)
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
     let model = if input.model.trim().is_empty() {
         MODEL_GEMINI_NEON_HIGH
     } else {
@@ -109,7 +100,7 @@ pub async fn run_planner<R: ActivityRuntime>(
         mode: input.mode,
         base_revision: input.base_revision,
         extra_file: None,
-        skills,
+        skill_selection: SkillSelection::All,
         host_home_override: None,
     };
 

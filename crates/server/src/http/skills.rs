@@ -82,11 +82,13 @@ pub async fn handle_get_skill(
     let stored = state.store.get_skill_record(&name).await?;
     let key = ArtifactKey::parse(&stored.artifact_key)
         .map_err(|err| ApiError::internal(format!("invalid skill artifact key: {err}")))?;
-    let archive = state
-        .artifacts
-        .get_bytes(&key)
-        .await
-        .map_err(|err| ApiError::internal(format!("failed to load skill bundle: {err}")))?;
+    let archive = state.artifacts.get_bytes(&key).await.map_err(|err| {
+        if err.is_not_found() {
+            ApiError::not_found(format!("skill bundle for \"{name}\" not found"))
+        } else {
+            ApiError::internal(format!("failed to load skill bundle: {err}"))
+        }
+    })?;
     let files = tokio::task::spawn_blocking(move || unpack_skill_files(&archive))
         .await
         .map_err(|err| ApiError::internal(format!("skill unpack task failed: {err}")))?

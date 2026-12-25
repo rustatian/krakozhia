@@ -260,7 +260,7 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
                 should_push,
             )
         };
-        if session_changed || !self.runtime.is_cancelled() {
+        if session_changed {
             self.notify.notify_one();
         }
         if should_push && let Some(client) = self.client.clone() {
