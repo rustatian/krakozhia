@@ -178,12 +178,22 @@ pub async fn run_reviewer_cli(
 
     let parsed = parser.finish();
     let mut final_text = parsed.final_text;
-    if let Some(out_file) = opts.out_file.clone()
-        && let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || read_bounded_file(out_file)).await
-    {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            final_text = trimmed.to_string();
+    let mut out_file_err = None;
+    if let Some(out_file) = opts.out_file.clone() {
+        match tokio::task::spawn_blocking(move || read_bounded_file(out_file)).await {
+            Ok(Ok(raw)) => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    final_text = trimmed.to_string();
+                }
+            }
+            Ok(Err(err)) if err.kind() == io::ErrorKind::NotFound => {}
+            Ok(Err(err)) => {
+                out_file_err = Some(format!("failed to read reviewer output file: {err}"));
+            }
+            Err(err) => {
+                out_file_err = Some(format!("output file reader failed: {err}"));
+            }
         }
     }
     let result = ReviewerCliResult {
@@ -191,6 +201,13 @@ pub async fn run_reviewer_cli(
         final_text: final_text.trim().to_string(),
         stderr: stderr_text.trim().to_string(),
     };
+
+    if let Some(err) = out_file_err {
+        return Err(RunnerError::Exit {
+            message: err,
+            result,
+        });
+    }
 
     if let Some(err) = read_error {
         return Err(RunnerError::Exit {

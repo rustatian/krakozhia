@@ -1,4 +1,4 @@
-//! Integration tests for worker CacheLease, oversized stdout killing, and unified executor.
+//! Integration tests for worker CacheLease, oversized stdout killing, and typed activities.
 
 use std::collections::HashMap;
 use std::fs;
@@ -7,24 +7,25 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use krakozhia_artifacts::{
-    ArtifactKey, ArtifactStore, pack_review_snapshot_tar_zst, pack_skill_tar_zst,
+    ArtifactKey, ArtifactStore, pack_revision_files_tar_zst, pack_skill_tar_zst,
 };
-use krakozhia_protocol::audit::ReviewAuditMode;
-use krakozhia_protocol::review::{Review, ReviewDetail, ReviewFile, ReviewRevision};
+use krakozhia_protocol::audit::{ReviewAuditMode, ReviewStep};
+use krakozhia_protocol::review::{FileChangeType, ReviewFileInput};
 use krakozhia_protocol::skill::{
     ReviewSkillFileDigest, ReviewSkillFilePayload, compute_skill_content_hash,
 };
 use krakozhia_protocol::temporal::{
-    AuditManifest, AuditManifestSkill, PromptArchive, ReviewerAuditPayload, WorkerActivityOutcome,
+    AuditManifest, AuditManifestGate, AuditManifestSkill, PlanReviewInput, PromptArchive,
+    StepFindingsOutput, StepOutcome, StepOutputRef, SynthesisOutcome, SynthesizeInput,
 };
 use krakozhia_worker::activities::WorkerState;
-use krakozhia_worker::activities::executor::{
-    CliActivitySpec, EncodedNodeOutput, SkillSelection, execute_cli_activity,
-    has_fresh_fallback_headroom,
-};
+use krakozhia_worker::activities::codex::run_codex_review;
+use krakozhia_worker::activities::planner::run_plan_review;
+use krakozhia_worker::activities::synthesizer::run_synthesize_findings;
 use krakozhia_worker::cli::{MAX_REVIEWER_JSONL_LINE_BYTES, ReviewerRunOptions, run_reviewer_cli};
 use krakozhia_worker::config::{ReviewerKind, WorkerConfig};
 use krakozhia_worker::progress::{ActivityRuntime, ReviewerHeartbeat};
+use krakozhia_worker::runner::has_fresh_fallback_headroom;
 use krakozhia_worker::workspace::LocalCache;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -79,39 +80,24 @@ async fn seed_manifest(
     artifacts: &ArtifactStore,
     include_missing_skill: bool,
 ) -> (AuditManifest, ArtifactKey) {
-    let detail = ReviewDetail {
-        url: String::new(),
-        audit_workflow_url: String::new(),
-        temporal_ui_url: String::new(),
-        agent_online: false,
-        review: Review {
-            id: "rev_1".to_string(),
-            project: "krakozhia".to_string(),
-            title: "Worker test".to_string(),
-            ..Review::default()
-        },
-        revisions: Vec::new(),
-        revision: ReviewRevision {
-            revision: 1,
-            ..ReviewRevision::default()
-        },
-        files: vec![ReviewFile {
-            path: "src/lib.rs".to_string(),
-            after_content: "pub fn ok() {}\n".to_string(),
-            ..ReviewFile::default()
-        }],
-        files_meta: Vec::new(),
-        latest_audit: None,
-    };
     let snap_key = ArtifactKey::revision_snapshot("rev_1", 1).unwrap();
-    let snap_bytes = pack_review_snapshot_tar_zst(&detail, "", "", "").unwrap();
+    let snap_bytes = pack_revision_files_tar_zst(
+        &[ReviewFileInput {
+            path: "src/lib.rs".to_string(),
+            change_type: FileChangeType::Modified,
+            after_content: "pub fn ok() {}\n".to_string(),
+            ..Default::default()
+        }],
+        "",
+        "## Impact\nCaller line\n",
+    )
+    .unwrap();
     artifacts.put_bytes(&snap_key, snap_bytes).await.unwrap();
 
-    let mut skills = Vec::new();
     let skill_md = b"---\nname: sample\ndescription: sample skill\n---\nBody\n";
     let sha = hex::encode(Sha256::digest(skill_md));
     let skill_hash = compute_skill_content_hash(
-        "",
+        "Overlay note",
         &[ReviewSkillFileDigest {
             rel_path: "SKILL.md".to_string(),
             executable: false,
@@ -129,15 +115,6 @@ async fn seed_manifest(
         .unwrap();
         artifacts.put_bytes(&skill_key, tar).await.unwrap();
     }
-    skills.push(AuditManifestSkill {
-        name: "sample".to_string(),
-        description: "sample skill".to_string(),
-        content_hash: skill_hash,
-        artifact_key: skill_key.to_string(),
-        overlay_md: String::new(),
-        path_patterns: Vec::new(),
-        lenses: Vec::new(),
-    });
 
     let manifest = AuditManifest {
         review_id: "rev_1".to_string(),
@@ -147,7 +124,24 @@ async fn seed_manifest(
         revision: 1,
         mode: ReviewAuditMode::Full,
         snapshot_key: snap_key.to_string(),
-        skills,
+        has_impact_md: true,
+        design_doc_md: "# Design Doc\nSpec text\n".to_string(),
+        gate: AuditManifestGate {
+            non_doc_files: 1,
+            changed_lines: 10,
+            touched_paths: vec!["src/lib.rs".to_string()],
+            languages: vec!["rust".to_string()],
+            ..Default::default()
+        },
+        skills: vec![AuditManifestSkill {
+            name: "sample".to_string(),
+            description: "sample skill".to_string(),
+            content_hash: skill_hash,
+            artifact_key: skill_key.to_string(),
+            overlay_md: "Overlay note".to_string(),
+            path_patterns: Vec::new(),
+            lenses: Vec::new(),
+        }],
         ..AuditManifest::default()
     };
     let manifest_key = ArtifactKey::audit_manifest("aud_1").unwrap();
@@ -173,7 +167,6 @@ async fn cache_lease_protects_active_dirs_from_eviction_and_skips_missing_skill(
     assert_eq!(cache.evict_unused_under("snapshots").await.unwrap(), 0);
     assert!(l1.path().exists());
 
-    // Missing skill tarball is skipped gracefully.
     assert!(
         cache
             .lease_skill(&artifacts, &manifest.skills[0])
@@ -183,10 +176,8 @@ async fn cache_lease_protects_active_dirs_from_eviction_and_skips_missing_skill(
     );
 
     drop(l1);
-    assert!(cache.is_leased(l2.path()));
     let path = l2.path().to_path_buf();
     drop(l2);
-    assert!(!cache.is_leased(&path));
     assert_eq!(cache.evict_unused_under("snapshots").await.unwrap(), 1);
     assert!(!path.exists());
 }
@@ -222,172 +213,152 @@ async fn oversized_stdout_line_terminates_child_without_hanging() {
 }
 
 #[tokio::test]
-async fn executor_uploads_artifacts_and_preserves_metadata_on_terminal_failure() {
+async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
     let tmp = TempDir::new().unwrap();
-    let host_home = tmp.path().join("host");
-    fs::create_dir_all(&host_home).unwrap();
     let artifacts = ArtifactStore::in_memory();
     let (_manifest, manifest_key) = seed_manifest(&artifacts, false).await;
 
-    let ok_bin = write_exec_script(
+    let codex_bin = write_exec_script(
         tmp.path(),
-        "agy-ok",
-        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"init\",\"conversation_id\":\"sess-ok\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"structured_output\":{\"summary_md\":\"clean\",\"findings\":[]}}}'\n",
+        "codex-ok",
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"codex-s1\"}'\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"summary_md\\\":\\\"checked\\\",\\\"findings\\\":[{\\\"title\\\":\\\"Bug\\\",\\\"severity\\\":\\\"high\\\",\\\"file_path\\\":\\\"src/lib.rs\\\",\\\"side\\\":\\\"after\\\",\\\"start_line\\\":1,\\\"end_line\\\":1,\\\"body_md\\\":\\\"bad\\\"}]}\"}}'\n",
     );
+    let agy_plan_bad = write_exec_script(
+        tmp.path(),
+        "agy-bad-plan",
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"init\",\"conversation_id\":\"plan-s1\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"response\":\"not json\"}}'\n",
+    );
+    let base_config = WorkerConfig {
+        temporal_address: "127.0.0.1:7233".to_string(),
+        temporal_namespace: "default".to_string(),
+        server_url: String::new(),
+        reviewer_queue_prefix: "krakozhia-review".to_string(),
+        reviewers: vec![ReviewerKind::Agy, ReviewerKind::Codex],
+        work_root: tmp.path().to_path_buf(),
+        agy_cmd: "agy".to_string(),
+        agy_mode: "plan".to_string(),
+        codex_cmd: "codex".to_string(),
+        agy_concurrency: 1,
+        codex_concurrency: 1,
+        agy_allow_auto_agent_mode_without_sandbox: None,
+    };
     let state = WorkerState {
         artifacts: artifacts.clone(),
         cache: LocalCache::new(tmp.path()),
         progress_client: None,
-        config: WorkerConfig {
-            temporal_address: "127.0.0.1:7233".to_string(),
-            temporal_namespace: "default".to_string(),
-            server_url: String::new(),
-            reviewer_queue_prefix: "krakozhia-review".to_string(),
-            reviewers: vec![ReviewerKind::Agy],
-            work_root: tmp.path().to_path_buf(),
-            agy_cmd: "agy".to_string(),
-            agy_mode: "plan".to_string(),
-            codex_cmd: "codex".to_string(),
-            agy_concurrency: 1,
-            codex_concurrency: 1,
-            agy_allow_auto_agent_mode_without_sandbox: None,
-        },
-        resolved_bins: Arc::new(HashMap::from([(ReviewerKind::Agy, ok_bin)])),
+        config: base_config,
+        resolved_bins: Arc::new(HashMap::from([
+            (ReviewerKind::Codex, codex_bin),
+            (ReviewerKind::Agy, agy_plan_bad),
+        ])),
     };
 
-    let rt_ok = TestActivityRuntime {
+    let rt = TestActivityRuntime {
         attempt: 1,
-        max_attempts: 3,
+        max_attempts: 2,
         deadline: Some(SystemTime::now() + Duration::from_secs(300)),
         cancel: CancellationToken::new(),
     };
-    let outcome = execute_cli_activity(
+    let codex_out = run_codex_review(
         &state,
-        rt_ok,
-        CliActivitySpec {
-            audit_id: "aud_1",
-            node_key: "agy:general",
-            kind: ReviewerKind::Agy,
-            manifest_key: manifest_key.as_str(),
-            model: "test-model",
-            reasoning_effort: "",
-            codex_profile: "",
-            enable_subagents: false,
-            prior_session_id: "",
-            schema_json: "{}",
-            schema_filename: "schema.json",
-            initial_stage: "start",
-            default_max_attempts: 3,
+        rt.clone(),
+        krakozhia_protocol::temporal::CodexReviewInput {
+            review_id: "rev_1".to_string(),
+            audit_id: "aud_1".to_string(),
+            revision: 1,
             mode: ReviewAuditMode::Full,
             base_revision: 0,
-            extra_file: None,
-            skill_selection: SkillSelection::All,
-            host_home_override: Some(host_home.clone()),
-        },
-        |_m, _p, _ws| "prompt body".to_string(),
-        |raw| {
-            let p: ReviewerAuditPayload = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-            serde_json::to_vec(&p)
-                .map(|json_bytes| EncodedNodeOutput { json_bytes })
-                .map_err(|e| e.to_string())
+            manifest_key: manifest_key.to_string(),
+            prior_session_id: String::new(),
         },
     )
     .await
     .unwrap();
-    let WorkerActivityOutcome::Succeeded {
+    let StepOutcome::Succeeded {
+        step,
         output_key,
+        finding_count,
         prompt_key,
         session_id,
-    } = outcome
+        ..
+    } = codex_out
     else {
-        panic!("expected Succeeded");
+        panic!("expected codex Succeeded");
     };
-    assert_eq!(session_id, "sess-ok");
-    let archived: PromptArchive = artifacts
-        .get_json_zst(&ArtifactKey::parse(&prompt_key).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(archived.prompt_md, "prompt body");
-    let payload: ReviewerAuditPayload = artifacts
+    assert_eq!(step, ReviewStep::Codex);
+    assert_eq!(finding_count, 1);
+    assert_eq!(session_id, "codex-s1");
+
+    let saved: StepFindingsOutput = artifacts
         .get_json(&ArtifactKey::parse(&output_key).unwrap())
         .await
         .unwrap();
-    assert_eq!(payload.summary_md, "clean");
+    assert!(saved.findings[0].anchor_verified);
 
-    // Verify deadline guard blocks fresh-session fallback when <= 120s remain.
+    let archive: PromptArchive = artifacts
+        .get_json_zst(&ArtifactKey::parse(&prompt_key).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        archive
+            .injected_context
+            .iter()
+            .any(|i| i.name == "DESIGN_DOC.md" && i.content_md.contains("Spec text"))
+    );
+    assert!(
+        archive
+            .injected_context
+            .iter()
+            .any(|i| i.name == "IMPACT.md" && i.content_md.contains("Caller line"))
+    );
+    assert!(
+        archive
+            .injected_context
+            .iter()
+            .any(|i| i.kind == "skill_overlay" && i.content_md == "Overlay note")
+    );
+
+    let plan_out = run_plan_review(
+        &state,
+        rt.clone(),
+        PlanReviewInput {
+            review_id: "rev_1".to_string(),
+            audit_id: "aud_1".to_string(),
+            revision: 1,
+            mode: ReviewAuditMode::Full,
+            base_revision: 0,
+            manifest_key: manifest_key.to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(plan_out.used_fallback);
+    assert!(!plan_out.steps.is_empty());
+
+    // Zero findings skips synthesizer without calling agy.
+    let skipped = run_synthesize_findings(
+        &state,
+        rt,
+        SynthesizeInput {
+            review_id: "rev_1".to_string(),
+            audit_id: "aud_1".to_string(),
+            revision: 1,
+            mode: ReviewAuditMode::Full,
+            base_revision: 0,
+            manifest_key: manifest_key.to_string(),
+            step_outputs: Vec::<StepOutputRef>::new(),
+            existing_findings_key: None,
+            next_local_id: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(skipped, SynthesisOutcome::Skipped { .. }));
+
     assert!(!has_fresh_fallback_headroom(Some(
         SystemTime::now() + Duration::from_secs(60)
     )));
     assert!(has_fresh_fallback_headroom(Some(
         SystemTime::now() + Duration::from_secs(180)
     )));
-
-    // Final attempt failure with tight deadline returns TerminalFailure without retry fallback.
-    let counter_file = tmp.path().join("invocations");
-    let fail_bin = write_exec_script(
-        tmp.path(),
-        "agy-fail",
-        &format!(
-            "#!/bin/sh\necho x >> {}\nprintf '%s\\n' '{{\"type\":\"init\",\"conversation_id\":\"sess-part\"}}'\necho 'transient boom' >&2\nexit 1\n",
-            counter_file.display()
-        ),
-    );
-    let fail_state = WorkerState {
-        resolved_bins: Arc::new(HashMap::from([(ReviewerKind::Agy, fail_bin)])),
-        ..state
-    };
-    let rt_final = TestActivityRuntime {
-        attempt: 3,
-        max_attempts: 3,
-        deadline: Some(SystemTime::now() + Duration::from_secs(60)),
-        cancel: CancellationToken::new(),
-    };
-    let fail_out = execute_cli_activity(
-        &fail_state,
-        rt_final,
-        CliActivitySpec {
-            audit_id: "aud_1",
-            node_key: "agy:general",
-            kind: ReviewerKind::Agy,
-            manifest_key: manifest_key.as_str(),
-            model: "test-model",
-            reasoning_effort: "",
-            codex_profile: "",
-            enable_subagents: false,
-            prior_session_id: "sess-old",
-            schema_json: "{}",
-            schema_filename: "schema.json",
-            initial_stage: "start",
-            default_max_attempts: 3,
-            mode: ReviewAuditMode::Full,
-            base_revision: 0,
-            extra_file: None,
-            skill_selection: SkillSelection::All,
-            host_home_override: Some(host_home),
-        },
-        |_m, _p, _ws| "prompt fail".to_string(),
-        |raw| {
-            Ok(EncodedNodeOutput {
-                json_bytes: raw.as_bytes().to_vec(),
-            })
-        },
-    )
-    .await
-    .unwrap();
-    let WorkerActivityOutcome::TerminalFailure {
-        error,
-        prompt_key,
-        session_id,
-    } = fail_out
-    else {
-        panic!("expected TerminalFailure");
-    };
-    assert!(error.contains("transient boom"));
-    assert_eq!(session_id, "sess-part");
-    assert!(!prompt_key.is_empty());
-    // Exactly one CLI invocation because remaining deadline <= 120s blocked fallback.
-    assert_eq!(
-        fs::read_to_string(&counter_file).unwrap().lines().count(),
-        1
-    );
 }

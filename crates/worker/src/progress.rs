@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use krakozhia_protocol::audit::RunProgressUpdate;
+use krakozhia_protocol::audit::{ReviewStep, RunProgressUpdate};
 use krakozhia_protocol::url::encode_path_segment;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -109,18 +109,31 @@ impl ProgressClient {
         })
     }
 
-    async fn post_progress(&self, audit_id: &str, node_key: &str, update: &RunProgressUpdate) {
+    async fn post_progress(
+        &self,
+        review_id: &str,
+        audit_id: &str,
+        step: ReviewStep,
+        update: &RunProgressUpdate,
+    ) {
         if self.base_url.is_empty() {
             return;
         }
         let url = format!(
-            "{}/api/v1/audits/{}/runs/{}/progress",
+            "{}/api/v1/reviews/{}/audits/{}/steps/{}/progress",
             self.base_url,
+            encode_path_segment(review_id),
             encode_path_segment(audit_id),
-            encode_path_segment(node_key),
+            encode_path_segment(step.node_key()),
         );
         if let Err(err) = self.http.post(url).json(update).send().await {
-            tracing::debug!(audit_id, node_key, error = %err, "best-effort progress POST failed");
+            tracing::debug!(
+                review_id,
+                audit_id,
+                step = step.node_key(),
+                error = %err,
+                "best-effort progress POST failed"
+            );
         }
     }
 }
@@ -139,8 +152,10 @@ struct ReporterState {
 pub struct ProgressReporter<R: ActivityRuntime> {
     runtime: R,
     client: Option<ProgressClient>,
+    review_id: String,
     audit_id: String,
-    node_key: String,
+    step: ReviewStep,
+    attempt: i32,
     state: Arc<Mutex<ReporterState>>,
     notify: Arc<Notify>,
     stop: CancellationToken,
@@ -151,11 +166,13 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
     pub async fn start(
         runtime: R,
         client: Option<ProgressClient>,
+        review_id: String,
         audit_id: String,
-        node_key: String,
+        step: ReviewStep,
         session_id: String,
         stage: &str,
     ) -> Self {
+        let attempt = runtime.attempt().min(i32::MAX as u32) as i32;
         runtime
             .record_heartbeat(ReviewerHeartbeat {
                 session_id: session_id.clone(),
@@ -207,8 +224,10 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
         let reporter = Self {
             runtime,
             client,
+            review_id,
             audit_id,
-            node_key,
+            step,
+            attempt,
             state,
             notify,
             stop,
@@ -255,6 +274,7 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
                     stage_message: guard.stage.clone(),
                     session_id: guard.session_id.clone(),
                     prompt_key: guard.prompt_key.clone(),
+                    attempt: self.attempt,
                 },
                 session_changed,
                 should_push,
@@ -264,14 +284,15 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
             self.notify.notify_one();
         }
         if should_push && let Some(client) = self.client.clone() {
+            let review_id = self.review_id.clone();
             let audit_id = self.audit_id.clone();
-            let node_key = self.node_key.clone();
+            let step = self.step;
             let stop = self.stop.clone();
             let handle = tokio::spawn(async move {
                 tokio::select! {
                     biased;
                     () = stop.cancelled() => {}
-                    () = client.post_progress(&audit_id, &node_key, &update) => {}
+                    () = client.post_progress(&review_id, &audit_id, step, &update) => {}
                 }
             });
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -316,11 +337,12 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
                 stage_message: guard.stage.clone(),
                 session_id: guard.session_id.clone(),
                 prompt_key: guard.prompt_key.clone(),
+                attempt: self.attempt,
             }
         };
         if let Some(client) = &self.client {
             client
-                .post_progress(&self.audit_id, &self.node_key, &update)
+                .post_progress(&self.review_id, &self.audit_id, self.step, &update)
                 .await;
         }
     }

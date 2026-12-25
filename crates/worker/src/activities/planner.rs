@@ -1,20 +1,24 @@
-//! Thin Stage 1 planner adapter invoking `execute_cli_activity`.
+//! Deterministic `plan_review` activity implementation returning typed `PlanOutcome`.
 
+use chrono::Utc;
 use krakozhia_artifacts::ArtifactKey;
-use krakozhia_protocol::audit::{AuditPlan, AuditPlanSelected, AuditPlanSkipped};
-use krakozhia_protocol::temporal::{PlannerActivityInput, WorkerActivityOutcome};
+use krakozhia_protocol::audit::{AuditPlan, AuditPlanSelected, AuditPlanSkipped, ReviewStep};
+use krakozhia_protocol::temporal::{AuditManifest, PlanOutcome, PlanReviewInput};
 use krakozhia_review_graph::{
-    AuditGateResult, MODEL_GEMINI_NEON_HIGH, NODE_KEY_PLANNER, build_planner_prompt,
-    planner_output_schema_json,
+    build_deterministic_fallback_steps, build_planner_prompt, planner_output_schema_json,
+    validate_plan_to_steps,
 };
 use serde::Deserialize;
 use temporalio_sdk::activities::ActivityError;
 
 use super::WorkerState;
-use super::executor::{CliActivitySpec, EncodedNodeOutput, SkillSelection, execute_cli_activity};
-use crate::cli::decode_structured_json;
+use crate::cli::{RunnerError, decode_structured_json};
 use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
+use crate::runner::{
+    FailureAction, JobSetup, classify_attempt_failure, failure_to_activity_error,
+    non_retryable_invalid, prepare_cli_job, run_agy_cli_job,
+};
 
 const DEFAULT_PLANNER_MAX_ATTEMPTS: u32 = 2;
 
@@ -64,68 +68,161 @@ impl From<RawPlannerOutput> for AuditPlan {
     }
 }
 
-/// Runs the Stage 1 planner activity on `agy`.
-pub async fn run_planner<R: ActivityRuntime>(
+/// Runs the Stage 1 planner on `agy`, returning typed specialist steps or a deterministic fallback.
+pub async fn run_plan_review<R: ActivityRuntime>(
     state: &WorkerState,
     rt: R,
-    input: PlannerActivityInput,
-) -> Result<WorkerActivityOutcome, ActivityError> {
-    let gate_key = ArtifactKey::parse(&input.gate_key)
-        .map_err(|err| ActivityError::from(std::io::Error::other(err.to_string())))?;
-    let gate: AuditGateResult = state
+    input: PlanReviewInput,
+) -> Result<PlanOutcome, ActivityError> {
+    let manifest_key = ArtifactKey::parse(&input.manifest_key)
+        .map_err(|err| non_retryable_invalid(err.to_string()))?;
+    let manifest: AuditManifest = state
         .artifacts
-        .get_json(&gate_key)
+        .get_json(&manifest_key)
         .await
-        .map_err(|err| ActivityError::from(std::io::Error::other(err.to_string())))?;
-    let model = if input.model.trim().is_empty() {
-        MODEL_GEMINI_NEON_HIGH
-    } else {
-        input.model.trim()
-    };
+        .map_err(|err| {
+            ActivityError::from(std::io::Error::other(format!(
+                "load manifest {manifest_key}: {err}"
+            )))
+        })?;
+    if manifest.gate.tiny_diff {
+        let now = Utc::now();
+        return Ok(PlanOutcome {
+            summary: "Tiny-diff fast path".to_string(),
+            used_fallback: false,
+            error_message: String::new(),
+            steps: Vec::new(),
+            skipped: Vec::new(),
+            prompt_key: String::new(),
+            session_id: String::new(),
+            started_at: Some(now),
+            finished_at: Some(now),
+        });
+    }
 
-    let spec = CliActivitySpec {
-        audit_id: &input.audit_id,
-        node_key: NODE_KEY_PLANNER,
-        kind: ReviewerKind::Agy,
-        manifest_key: &input.manifest_key,
-        model,
-        reasoning_effort: "",
-        codex_profile: "",
-        enable_subagents: false,
-        prior_session_id: "",
-        schema_json: planner_output_schema_json(),
-        schema_filename: "planner_schema.json",
-        initial_stage: "Planning specialist graph",
-        default_max_attempts: DEFAULT_PLANNER_MAX_ATTEMPTS,
-        mode: input.mode,
-        base_revision: input.base_revision,
-        extra_file: None,
-        skill_selection: SkillSelection::All,
-        host_home_override: None,
-    };
-
-    execute_cli_activity(
+    let job = prepare_cli_job(
         state,
         rt,
-        spec,
-        move |manifest, prompt_input, _ws| {
-            build_planner_prompt(
-                prompt_input,
-                &gate.bundles,
-                &manifest.skills,
-                gate.docs_only,
-                gate.non_doc_files,
-                gate.changed_lines,
-            )
-        },
-        |raw_text| {
-            let parsed: RawPlannerOutput =
-                decode_structured_json(raw_text).map_err(|e| format!("{e}: {raw_text}"))?;
-            let plan: AuditPlan = parsed.into();
-            serde_json::to_vec(&plan)
-                .map(|json_bytes| EncodedNodeOutput { json_bytes })
-                .map_err(|e| e.to_string())
+        ReviewerKind::Agy,
+        JobSetup {
+            review_id: &input.review_id,
+            audit_id: &input.audit_id,
+            step: ReviewStep::Planner,
+            manifest_key: &input.manifest_key,
+            mode: input.mode,
+            base_revision: input.base_revision,
+            prior_session_id: "",
+            initial_stage: "Planning specialist graph",
+            schema_filename: "planner_schema.json",
+            schema_json: planner_output_schema_json(),
+            extra_file: None,
+            default_max_attempts: DEFAULT_PLANNER_MAX_ATTEMPTS,
+            skill_filter: None,
+            host_home_override: None,
         },
     )
-    .await
+    .await?;
+
+    let prompt_input = job.prompt_input(input.mode, input.base_revision);
+    let prompt = build_planner_prompt(&prompt_input, &job.manifest.gate, &job.manifest.skills);
+    let exec = run_agy_cli_job(state, &job, prompt).await;
+
+    let cli_res = match exec.result {
+        Ok(res) => res,
+        Err(RunnerError::Cancelled) => {
+            job.cleanup(state).await;
+            return Err(ActivityError::cancelled());
+        }
+        Err(RunnerError::Exit { message, result }) => {
+            let action =
+                classify_attempt_failure(job.attempt, job.max_attempts, &message, &result.stderr);
+            let fallback = match action {
+                FailureAction::Terminal(error) => {
+                    let plan = build_deterministic_fallback_steps(
+                        &job.manifest.gate,
+                        &job.manifest.skills,
+                        &error,
+                    );
+                    Ok(PlanOutcome {
+                        summary: plan.summary,
+                        used_fallback: plan.used_fallback,
+                        error_message: error,
+                        steps: plan.steps,
+                        skipped: plan.skipped,
+                        prompt_key: exec.prompt_key,
+                        session_id: exec.session_id,
+                        started_at: Some(exec.started_at),
+                        finished_at: Some(exec.finished_at),
+                    })
+                }
+                other => Err(failure_to_activity_error(other)),
+            };
+            job.cleanup(state).await;
+            return fallback;
+        }
+        Err(err) => {
+            let action =
+                classify_attempt_failure(job.attempt, job.max_attempts, &err.to_string(), "");
+            let fallback = match action {
+                FailureAction::Terminal(error) => {
+                    let plan = build_deterministic_fallback_steps(
+                        &job.manifest.gate,
+                        &job.manifest.skills,
+                        &error,
+                    );
+                    Ok(PlanOutcome {
+                        summary: plan.summary,
+                        used_fallback: plan.used_fallback,
+                        error_message: error,
+                        steps: plan.steps,
+                        skipped: plan.skipped,
+                        prompt_key: exec.prompt_key,
+                        session_id: exec.session_id,
+                        started_at: Some(exec.started_at),
+                        finished_at: Some(exec.finished_at),
+                    })
+                }
+                other => Err(failure_to_activity_error(other)),
+            };
+            job.cleanup(state).await;
+            return fallback;
+        }
+    };
+
+    let outcome = match decode_structured_json::<RawPlannerOutput>(&cli_res.final_text)
+        .map_err(|e| format!("{e}: {}", cli_res.final_text))
+        .and_then(|raw| {
+            let audit_plan: AuditPlan = raw.into();
+            validate_plan_to_steps(&audit_plan, &job.manifest.gate, &job.manifest.skills)
+        }) {
+        Ok(valid) => PlanOutcome {
+            summary: valid.summary,
+            used_fallback: valid.used_fallback,
+            error_message: String::new(),
+            steps: valid.steps,
+            skipped: valid.skipped,
+            prompt_key: exec.prompt_key,
+            session_id: exec.session_id,
+            started_at: Some(exec.started_at),
+            finished_at: Some(exec.finished_at),
+        },
+        Err(err) => {
+            let fallback =
+                build_deterministic_fallback_steps(&job.manifest.gate, &job.manifest.skills, &err);
+            PlanOutcome {
+                summary: fallback.summary,
+                used_fallback: fallback.used_fallback,
+                error_message: err,
+                steps: fallback.steps,
+                skipped: fallback.skipped,
+                prompt_key: exec.prompt_key,
+                session_id: exec.session_id,
+                started_at: Some(exec.started_at),
+                finished_at: Some(exec.finished_at),
+            }
+        }
+    };
+
+    job.cleanup(state).await;
+    Ok(outcome)
 }

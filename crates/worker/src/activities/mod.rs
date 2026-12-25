@@ -9,9 +9,13 @@ use std::time::Duration;
 
 use futures::future::{LocalBoxFuture, try_join_all};
 use krakozhia_artifacts::{ArtifactStore, create_dir_all_private};
+use krakozhia_protocol::audit::SpecialistLens;
 use krakozhia_protocol::temporal::{
-    ACTIVITY_RUN_PLANNER, ACTIVITY_RUN_REVIEWER, ACTIVITY_RUN_SYNTHESIZER, PlannerActivityInput,
-    ReviewerActivityInput, SynthesizerActivityInput, WorkerActivityOutcome,
+    ACTIVITY_CODEX_REVIEW, ACTIVITY_PLAN_REVIEW, ACTIVITY_REVIEW_CORRECTNESS_SECURITY,
+    ACTIVITY_REVIEW_GENERAL, ACTIVITY_REVIEW_INFRA_OPS, ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS,
+    ACTIVITY_REVIEW_STANDARDS_SIMPLIFICATION, ACTIVITY_REVIEW_TESTS_VERIFICATION,
+    ACTIVITY_SYNTHESIZE_FINDINGS, CodexReviewInput, GeneralReviewInput, PlanOutcome,
+    PlanReviewInput, SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput,
 };
 use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
 use temporalio_macros::activities;
@@ -24,9 +28,9 @@ use crate::config::{ReviewerKind, WorkerConfig, reviewer_task_queue};
 use crate::progress::{ProgressClient, TemporalActivityRuntime};
 use crate::workspace::LocalCache;
 
-pub mod executor;
+pub mod codex;
 pub mod planner;
-pub mod reviewer;
+pub mod specialist;
 pub mod synthesizer;
 
 const WORKER_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(20 * 60);
@@ -53,34 +57,114 @@ pub struct AgyActivities {
 
 #[activities]
 impl AgyActivities {
-    /// Runs a full, general, or specialist reviewer node.
-    #[activity(name = ACTIVITY_RUN_REVIEWER)]
-    pub async fn run_reviewer(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        input: ReviewerActivityInput,
-    ) -> Result<WorkerActivityOutcome, ActivityError> {
-        reviewer::run_reviewer(&self.state, TemporalActivityRuntime(ctx), input).await
-    }
-
     /// Runs the Stage 1 planner on `agy`.
-    #[activity(name = ACTIVITY_RUN_PLANNER)]
-    pub async fn run_planner(
+    #[activity(name = ACTIVITY_PLAN_REVIEW)]
+    pub async fn plan_review(
         self: Arc<Self>,
         ctx: ActivityContext,
-        input: PlannerActivityInput,
-    ) -> Result<WorkerActivityOutcome, ActivityError> {
-        planner::run_planner(&self.state, TemporalActivityRuntime(ctx), input).await
+        input: PlanReviewInput,
+    ) -> Result<PlanOutcome, ActivityError> {
+        planner::run_plan_review(&self.state, TemporalActivityRuntime(ctx), input).await
     }
 
-    /// Runs the Stage 2 synthesizer on `agy`.
-    #[activity(name = ACTIVITY_RUN_SYNTHESIZER)]
-    pub async fn run_synthesizer(
+    /// Runs the tiny-diff general reviewer on `agy`.
+    #[activity(name = ACTIVITY_REVIEW_GENERAL)]
+    pub async fn review_general(
         self: Arc<Self>,
         ctx: ActivityContext,
-        input: SynthesizerActivityInput,
-    ) -> Result<WorkerActivityOutcome, ActivityError> {
-        synthesizer::run_synthesizer(&self.state, TemporalActivityRuntime(ctx), input).await
+        input: GeneralReviewInput,
+    ) -> Result<StepOutcome, ActivityError> {
+        specialist::run_general_review(&self.state, TemporalActivityRuntime(ctx), input).await
+    }
+
+    /// Runs the correctness and security specialist on `agy`.
+    #[activity(name = ACTIVITY_REVIEW_CORRECTNESS_SECURITY)]
+    pub async fn review_correctness_security(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: SpecialistReviewInput,
+    ) -> Result<StepOutcome, ActivityError> {
+        specialist::run_specialist_review(
+            &self.state,
+            TemporalActivityRuntime(ctx),
+            SpecialistLens::CorrectnessSecurity,
+            input,
+        )
+        .await
+    }
+
+    /// Runs the standards and simplification specialist on `agy`.
+    #[activity(name = ACTIVITY_REVIEW_STANDARDS_SIMPLIFICATION)]
+    pub async fn review_standards_simplification(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: SpecialistReviewInput,
+    ) -> Result<StepOutcome, ActivityError> {
+        specialist::run_specialist_review(
+            &self.state,
+            TemporalActivityRuntime(ctx),
+            SpecialistLens::StandardsSimplification,
+            input,
+        )
+        .await
+    }
+
+    /// Runs the tests and verification specialist on `agy`.
+    #[activity(name = ACTIVITY_REVIEW_TESTS_VERIFICATION)]
+    pub async fn review_tests_verification(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: SpecialistReviewInput,
+    ) -> Result<StepOutcome, ActivityError> {
+        specialist::run_specialist_review(
+            &self.state,
+            TemporalActivityRuntime(ctx),
+            SpecialistLens::TestsVerification,
+            input,
+        )
+        .await
+    }
+
+    /// Runs the performance and systems specialist on `agy`.
+    #[activity(name = ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS)]
+    pub async fn review_performance_systems(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: SpecialistReviewInput,
+    ) -> Result<StepOutcome, ActivityError> {
+        specialist::run_specialist_review(
+            &self.state,
+            TemporalActivityRuntime(ctx),
+            SpecialistLens::PerformanceSystems,
+            input,
+        )
+        .await
+    }
+
+    /// Runs the infrastructure and operations specialist on `agy`.
+    #[activity(name = ACTIVITY_REVIEW_INFRA_OPS)]
+    pub async fn review_infra_ops(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: SpecialistReviewInput,
+    ) -> Result<StepOutcome, ActivityError> {
+        specialist::run_specialist_review(
+            &self.state,
+            TemporalActivityRuntime(ctx),
+            SpecialistLens::InfraOps,
+            input,
+        )
+        .await
+    }
+
+    /// Runs the Stage 2 finding synthesizer on `agy`.
+    #[activity(name = ACTIVITY_SYNTHESIZE_FINDINGS)]
+    pub async fn synthesize_findings(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        input: SynthesizeInput,
+    ) -> Result<SynthesisOutcome, ActivityError> {
+        synthesizer::run_synthesize_findings(&self.state, TemporalActivityRuntime(ctx), input).await
     }
 }
 
@@ -91,14 +175,14 @@ pub struct CodexActivities {
 
 #[activities]
 impl CodexActivities {
-    /// Runs a full reviewer node on `codex`.
-    #[activity(name = ACTIVITY_RUN_REVIEWER)]
-    pub async fn run_reviewer(
+    /// Runs a full independent review on `codex`.
+    #[activity(name = ACTIVITY_CODEX_REVIEW)]
+    pub async fn codex_review(
         self: Arc<Self>,
         ctx: ActivityContext,
-        input: ReviewerActivityInput,
-    ) -> Result<WorkerActivityOutcome, ActivityError> {
-        reviewer::run_reviewer(&self.state, TemporalActivityRuntime(ctx), input).await
+        input: CodexReviewInput,
+    ) -> Result<StepOutcome, ActivityError> {
+        codex::run_codex_review(&self.state, TemporalActivityRuntime(ctx), input).await
     }
 }
 

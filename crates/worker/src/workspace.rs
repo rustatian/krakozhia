@@ -2,10 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use krakozhia_artifacts::{
     ArtifactError, ArtifactKey, ArtifactStore, create_dir_all_private, extract_skill_tar_zst_async,
     extract_snapshot_tar_zst_async, remove_read_only_tree, write_under_root,
@@ -13,6 +15,7 @@ use krakozhia_artifacts::{
 use krakozhia_protocol::audit::InjectedContextItem;
 use krakozhia_protocol::temporal::{AuditManifest, AuditManifestSkill};
 use krakozhia_protocol::url::encode_path_segment;
+use serde_json::json;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -22,6 +25,8 @@ pub const KRAKOZHIA_SKILL_MD: &str = include_str!("../../../skills/krakozhia/SKI
 const COMPLETE_MARKER: &str = ".complete";
 const MAX_CACHED_SNAPSHOTS: usize = 4;
 const MAX_CACHED_SKILLS: usize = 64;
+const MAX_CONCURRENT_SKILL_LEASES: usize = 8;
+const MAX_INJECTED_IMPACT_BYTES: usize = 256 * 1024;
 const DEFAULT_CATALOG_INTRO: &str = "Consult any skill below whose domain, language, or framework matches the reviewed diff. Read its `SKILL.md` and relevant files under its `references/` directory before reporting findings in that domain.";
 
 /// Error returned while fetching, extracting, or caching workspaces.
@@ -94,7 +99,7 @@ impl LocalCache {
             .join(sanitize_cache_name(key.as_str()));
         self.ensure_extracted(&cache_dir, || async {
             let bytes = artifacts.get_bytes(&key).await?;
-            let tmp_dir = sibling_tmp_dir(&cache_dir);
+            let tmp_dir = sibling_tmp_dir(&cache_dir, ".tmp-");
             let res = extract_snapshot_tar_zst_async(bytes, tmp_dir.clone(), 0o400).await;
             finalize_extraction(res, tmp_dir, &cache_dir).await
         })
@@ -118,7 +123,7 @@ impl LocalCache {
         match self
             .ensure_extracted(&cache_dir, || async {
                 let bytes = artifacts.get_bytes(&key).await?;
-                let tmp_dir = sibling_tmp_dir(&cache_dir);
+                let tmp_dir = sibling_tmp_dir(&cache_dir, ".tmp-");
                 let res = extract_skill_tar_zst_async(
                     bytes,
                     tmp_dir.clone(),
@@ -148,7 +153,7 @@ impl LocalCache {
         self.evict_unused_excess(subdir, 0).await
     }
 
-    /// Keeps up to `keep_newest` newest idle entries under `subdir` and deletes the rest.
+    /// Keeps up to `keep_newest` idle entries under `subdir` and deletes the rest safely.
     pub async fn evict_unused_excess(
         &self,
         subdir: &str,
@@ -160,34 +165,42 @@ impl LocalCache {
             let Ok(entries) = fs::read_dir(&dir) else {
                 return 0;
             };
-            let active: HashSet<PathBuf> = {
+            let mut to_remove = Vec::new();
+            {
+                // Hold `in_use` across scanning and renaming to `.evict-*` so a concurrent
+                // `ensure_extracted` never acquires a path while deletion runs.
                 let guard = in_use.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.keys().cloned().collect()
-            };
-            let mut idle = Vec::new();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let is_tmp = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.contains(".tmp-"));
-                if is_tmp || active.contains(&path) {
-                    continue;
+                let active: HashSet<&PathBuf> = guard.keys().collect();
+                let mut idle = Vec::new();
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.starts_with(".tmp-") || name.starts_with(".evict-") {
+                        continue;
+                    }
+                    if active.contains(&path) {
+                        continue;
+                    }
+                    let modified = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    idle.push(IdleCacheEntry { path, modified });
                 }
-                let modified = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                idle.push(IdleCacheEntry { path, modified });
+                if idle.len() <= keep_newest {
+                    return 0;
+                }
+                idle.sort_by_key(|a| std::cmp::Reverse(a.modified));
+                for entry in idle.into_iter().skip(keep_newest) {
+                    let tombstone = sibling_tmp_dir(&entry.path, ".evict-");
+                    if fs::rename(&entry.path, &tombstone).is_ok() {
+                        to_remove.push(tombstone);
+                    }
+                }
             }
-            if idle.len() <= keep_newest {
-                return 0;
-            }
-            idle.sort_by_key(|a| std::cmp::Reverse(a.modified));
-            let mut removed = 0usize;
-            for entry in idle.into_iter().skip(keep_newest) {
-                remove_read_only_tree(&entry.path);
-                removed += 1;
+            let removed = to_remove.len();
+            for path in to_remove {
+                remove_read_only_tree(&path);
             }
             removed
         })
@@ -283,7 +296,7 @@ async fn finalize_extraction(
 
 /// Prepared per-job workspace keeping all cache leases alive until dropped.
 pub struct JobWorkspace {
-    /// Ephemeral per-attempt job directory holding schema, output, and prompt artifacts.
+    /// Ephemeral per-attempt job directory holding schema, output, review.json, and DESIGN_DOC.md.
     pub job_dir: PathBuf,
     /// Reviewer CLI working directory holding `HOST_SKILLS.md` and `.agents/skills`.
     pub work_dir: PathBuf,
@@ -291,6 +304,10 @@ pub struct JobWorkspace {
     pub snapshot_dir: PathBuf,
     /// Optional read-only base snapshot directory for delta reviews.
     pub base_snapshot_dir: Option<PathBuf>,
+    /// Fresh `review.json` path written inside `job_dir`.
+    pub review_json_path: PathBuf,
+    /// Optional fresh `DESIGN_DOC.md` path written inside `job_dir`.
+    pub design_doc_path: Option<PathBuf>,
     /// Optional materialized `PRIOR_TRIAGE.md` path.
     pub prior_triage_path: Option<PathBuf>,
     /// Read-only materialized `KRAKOZHIA_SKILL.md` path.
@@ -322,7 +339,7 @@ impl JobWorkspace {
     }
 }
 
-/// Materializes snapshot, optional base snapshot, skills, catalog, and job dir asynchronously.
+/// Materializes snapshot, optional base snapshot, skills, catalog, and job dir concurrently.
 pub async fn prepare_job_workspace(
     work_root: &Path,
     cache: &LocalCache,
@@ -331,30 +348,44 @@ pub async fn prepare_job_workspace(
     node_key: &str,
     skills: &[AuditManifestSkill],
 ) -> Result<JobWorkspace, WorkspaceError> {
-    let mut leases = Vec::with_capacity(skills.len() + 2);
-    let snap_lease = cache
-        .lease_snapshot(artifacts, &manifest.snapshot_key)
-        .await?;
-    let snapshot_dir = snap_lease.path().to_path_buf();
-    leases.push(snap_lease);
-
-    let base_snapshot_dir = match manifest.base_snapshot_key.as_deref() {
-        Some(key) if !key.trim().is_empty() => {
-            let base_lease = cache.lease_snapshot(artifacts, key).await?;
-            let path = base_lease.path().to_path_buf();
-            leases.push(base_lease);
-            Some(path)
+    let base_fut = async {
+        match manifest.base_snapshot_key.as_deref() {
+            Some(key) if !key.trim().is_empty() => {
+                let lease = cache.lease_snapshot(artifacts, key).await?;
+                Ok::<Option<CacheLease>, WorkspaceError>(Some(lease))
+            }
+            _ => Ok(None),
         }
-        _ => None,
     };
+    let (snap_lease, base_lease) = tokio::try_join!(
+        cache.lease_snapshot(artifacts, &manifest.snapshot_key),
+        base_fut
+    )?;
 
-    let mut skill_entries = Vec::with_capacity(skills.len());
-    let mut skill_dirs = Vec::with_capacity(skills.len());
-    for skill in skills {
-        if let Some(lease) = cache.lease_skill(artifacts, skill).await? {
+    let snapshot_dir = snap_lease.path().to_path_buf();
+    let base_snapshot_dir = base_lease.as_ref().map(|lease| lease.path().to_path_buf());
+    let mut leases = Vec::with_capacity(skills.len() + 2);
+    leases.push(snap_lease);
+    if let Some(lease) = base_lease {
+        leases.push(lease);
+    }
+
+    let leased_skills = stream::iter(skills.iter().cloned())
+        .map(|skill| async move {
+            let lease = cache.lease_skill(artifacts, &skill).await?;
+            Ok::<_, WorkspaceError>((skill, lease))
+        })
+        .buffered(MAX_CONCURRENT_SKILL_LEASES)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    let mut skill_entries = Vec::with_capacity(leased_skills.len());
+    let mut skill_dirs = Vec::with_capacity(leased_skills.len());
+    for (skill, opt_lease) in leased_skills {
+        if let Some(lease) = opt_lease {
             let path = lease.path().to_path_buf();
             skill_dirs.push(path.clone());
-            skill_entries.push((skill.clone(), path));
+            skill_entries.push((skill, path));
             leases.push(lease);
         }
     }
@@ -366,98 +397,161 @@ pub async fn prepare_job_workspace(
         .join(sanitize_cache_name(node_key))
         .join(format!("run-{}", Uuid::new_v4().simple()));
     let job_dir = work_dir.join("job");
+
     let prior_triage_md = manifest.prior_triage_md.clone();
     let bundles_md = manifest.bundles_md.clone();
-    let has_design = manifest.has_design_doc;
+    let design_doc_md = manifest.design_doc_md.clone();
     let has_impact = manifest.has_impact_md;
     let bundle_count = manifest.bundle_count;
+    let review_json_bytes = serde_json::to_vec_pretty(&json!({
+        "review_id": manifest.review_id,
+        "audit_id": manifest.audit_id,
+        "project": manifest.project,
+        "repo_full_name": manifest.repo_full_name,
+        "title": manifest.title,
+        "branch": manifest.branch,
+        "base_ref": manifest.base_ref,
+        "base_sha": manifest.base_sha,
+        "revision": manifest.revision,
+        "summary_md": manifest.summary_md,
+        "step_summary_md": manifest.step_summary_md,
+        "tests": manifest.tests,
+        "diagram_mermaid": manifest.diagram_mermaid,
+    }))
+    .unwrap_or_default();
 
     let setup_work_dir = work_dir.clone();
     let setup_job_dir = job_dir.clone();
+    let setup_snap_dir = snapshot_dir.clone();
     let setup_skill_dirs = skill_dirs.clone();
-    let (krakozhia_skill_path, host_skills_path, prior_triage_path, injected_context) =
-        tokio::task::spawn_blocking(move || -> Result<_, WorkspaceError> {
-            create_dir_all_private(&setup_job_dir)?;
-            let krak_skill = format!("{}\n", KRAKOZHIA_SKILL_MD.trim());
-            write_under_root(
-                &setup_work_dir,
-                ".agents/skills/krakozhia/SKILL.md",
-                krak_skill.as_bytes(),
-                0o400,
-            )?;
-            let krak_path = setup_job_dir.join("KRAKOZHIA_SKILL.md");
+    let (
+        review_json_path,
+        design_doc_path,
+        krakozhia_skill_path,
+        host_skills_path,
+        prior_triage_path,
+        injected_context,
+    ) = tokio::task::spawn_blocking(move || -> Result<_, WorkspaceError> {
+        create_dir_all_private(&setup_job_dir)?;
+
+        write_under_root(&setup_job_dir, "review.json", &review_json_bytes, 0o400)?;
+        let review_json_path = setup_job_dir.join("review.json");
+
+        let design_doc_path = if !design_doc_md.trim().is_empty() {
             write_under_root(
                 &setup_job_dir,
-                "KRAKOZHIA_SKILL.md",
-                krak_skill.as_bytes(),
+                "DESIGN_DOC.md",
+                format!("{}\n", design_doc_md.trim()).as_bytes(),
                 0o400,
             )?;
+            Some(setup_job_dir.join("DESIGN_DOC.md"))
+        } else {
+            None
+        };
 
-            let prior_path = if !prior_triage_md.trim().is_empty() {
-                write_under_root(
-                    &setup_job_dir,
-                    "PRIOR_TRIAGE.md",
-                    format!("{}\n", prior_triage_md.trim()).as_bytes(),
-                    0o400,
-                )?;
-                Some(setup_job_dir.join("PRIOR_TRIAGE.md"))
-            } else {
-                None
-            };
+        let krak_skill = format!("{}\n", KRAKOZHIA_SKILL_MD.trim());
+        write_under_root(
+            &setup_work_dir,
+            ".agents/skills/krakozhia/SKILL.md",
+            krak_skill.as_bytes(),
+            0o400,
+        )?;
+        let krak_path = setup_job_dir.join("KRAKOZHIA_SKILL.md");
+        write_under_root(
+            &setup_job_dir,
+            "KRAKOZHIA_SKILL.md",
+            krak_skill.as_bytes(),
+            0o400,
+        )?;
 
-            let catalog = render_catalog(&krak_path, &setup_skill_dirs, &skill_entries);
-            write_under_root(&setup_work_dir, "HOST_SKILLS.md", catalog.as_bytes(), 0o400)?;
-            let host_skills_path = setup_work_dir.join("HOST_SKILLS.md");
-            sync_skill_symlinks(&setup_work_dir, &skill_entries)?;
+        let prior_path = if !prior_triage_md.trim().is_empty() {
+            write_under_root(
+                &setup_job_dir,
+                "PRIOR_TRIAGE.md",
+                format!("{}\n", prior_triage_md.trim()).as_bytes(),
+                0o400,
+            )?;
+            Some(setup_job_dir.join("PRIOR_TRIAGE.md"))
+        } else {
+            None
+        };
 
-            let mut injected = Vec::new();
-            if !bundles_md.trim().is_empty() {
-                injected.push(InjectedContextItem {
-                    name: "BUNDLES.md".to_string(),
-                    kind: "bundles".to_string(),
-                    description: format!("{bundle_count} logical file bundle(s)"),
-                    content_md: bundles_md,
-                });
-            }
-            if has_design {
-                injected.push(InjectedContextItem {
-                    name: "DESIGN_DOC.md".to_string(),
-                    kind: "design_doc".to_string(),
-                    description: "Inline design document".to_string(),
-                    content_md: "Materialized inside snapshot tarball.".to_string(),
-                });
-            }
-            if has_impact {
+        let catalog = render_catalog(&krak_path, &setup_skill_dirs, &skill_entries);
+        write_under_root(&setup_work_dir, "HOST_SKILLS.md", catalog.as_bytes(), 0o400)?;
+        let host_skills_path = setup_work_dir.join("HOST_SKILLS.md");
+        sync_skill_symlinks(&setup_work_dir, &skill_entries)?;
+
+        let mut injected = Vec::new();
+        if !bundles_md.trim().is_empty() {
+            injected.push(InjectedContextItem {
+                name: "BUNDLES.md".to_string(),
+                kind: "bundles".to_string(),
+                description: format!("{bundle_count} logical file bundle(s)"),
+                content_md: bundles_md,
+            });
+        }
+        if !design_doc_md.trim().is_empty() {
+            injected.push(InjectedContextItem {
+                name: "DESIGN_DOC.md".to_string(),
+                kind: "design_doc".to_string(),
+                description: "Inline design document".to_string(),
+                content_md: design_doc_md,
+            });
+        }
+        if has_impact {
+            let impact_md =
+                read_bounded_utf8(&setup_snap_dir.join("IMPACT.md"), MAX_INJECTED_IMPACT_BYTES);
+            if !impact_md.is_empty() {
                 injected.push(InjectedContextItem {
                     name: "IMPACT.md".to_string(),
                     kind: "impact".to_string(),
                     description: "Impact report".to_string(),
-                    content_md: "Materialized inside snapshot tarball.".to_string(),
+                    content_md: impact_md,
                 });
             }
-            if !prior_triage_md.trim().is_empty() {
-                injected.push(InjectedContextItem {
-                    name: "PRIOR_TRIAGE.md".to_string(),
-                    kind: "prior_triage".to_string(),
-                    description: "Prior revision triage verdicts".to_string(),
-                    content_md: prior_triage_md,
-                });
-            }
+        }
+        if !prior_triage_md.trim().is_empty() {
             injected.push(InjectedContextItem {
-                name: "HOST_SKILLS.md".to_string(),
-                kind: "skills_catalog".to_string(),
-                description: format!("{} skill(s) available", skill_entries.len() + 1),
-                content_md: catalog,
+                name: "PRIOR_TRIAGE.md".to_string(),
+                kind: "prior_triage".to_string(),
+                description: "Prior revision triage verdicts".to_string(),
+                content_md: prior_triage_md,
             });
-            Ok((krak_path, host_skills_path, prior_path, injected))
-        })
-        .await??;
+        }
+        for (skill, _) in &skill_entries {
+            if !skill.overlay_md.trim().is_empty() {
+                injected.push(InjectedContextItem {
+                    name: format!("{} (overlay)", skill.name),
+                    kind: "skill_overlay".to_string(),
+                    description: skill.description.clone(),
+                    content_md: skill.overlay_md.clone(),
+                });
+            }
+        }
+        injected.push(InjectedContextItem {
+            name: "HOST_SKILLS.md".to_string(),
+            kind: "skills_catalog".to_string(),
+            description: format!("{} skill(s) available", skill_entries.len() + 1),
+            content_md: catalog,
+        });
+        Ok((
+            review_json_path,
+            design_doc_path,
+            krak_path,
+            host_skills_path,
+            prior_path,
+            injected,
+        ))
+    })
+    .await??;
 
     Ok(JobWorkspace {
         job_dir,
         work_dir,
         snapshot_dir,
         base_snapshot_dir,
+        review_json_path,
+        design_doc_path,
         prior_triage_path,
         krakozhia_skill_path,
         host_skills_path,
@@ -465,6 +559,17 @@ pub async fn prepare_job_workspace(
         injected_context,
         _leases: leases,
     })
+}
+
+fn read_bounded_utf8(path: &Path, limit: usize) -> String {
+    let Ok(file) = File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    if file.take(limit as u64).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 fn render_catalog(
@@ -513,36 +618,13 @@ fn sync_skill_symlinks(
 ) -> Result<(), WorkspaceError> {
     let skills_base = work_dir.join(".agents/skills");
     create_dir_all_private(&skills_base)?;
-    let mut desired = HashSet::with_capacity(entries.len());
     for (skill, dir) in entries {
         let name = sanitize_cache_name(&skill.name);
         if name == "krakozhia" {
             continue;
         }
-        desired.insert(name.clone());
-        let link = skills_base.join(&name);
         let target = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
-        if let Ok(existing) = fs::read_link(&link)
-            && existing == target
-        {
-            continue;
-        }
-        let _ = fs::remove_file(&link);
-        std::os::unix::fs::symlink(&target, &link)?;
-    }
-    if let Ok(items) = fs::read_dir(&skills_base) {
-        for item in items.flatten() {
-            let name = item.file_name().to_string_lossy().into_owned();
-            if name == "krakozhia" || desired.contains(&name) {
-                continue;
-            }
-            let path = item.path();
-            if let Ok(meta) = fs::symlink_metadata(&path)
-                && meta.file_type().is_symlink()
-            {
-                let _ = fs::remove_file(&path);
-            }
-        }
+        std::os::unix::fs::symlink(&target, skills_base.join(&name))?;
     }
     Ok(())
 }
@@ -564,7 +646,7 @@ fn sanitize_cache_name(raw: &str) -> String {
     }
 }
 
-fn sibling_tmp_dir(dest: &Path) -> PathBuf {
+fn sibling_tmp_dir(dest: &Path, prefix: &str) -> PathBuf {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    parent.join(format!(".tmp-{}", Uuid::new_v4().simple()))
+    parent.join(format!("{prefix}{}", Uuid::new_v4().simple()))
 }
