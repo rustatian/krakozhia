@@ -1,4 +1,4 @@
-//! Prometheus text exposition metrics for HTTP requests and stored record counts.
+//! Prometheus text exposition metrics for HTTP requests and knowledge base counts.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -6,7 +6,8 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use krakozhia_protocol::review::StoreStats;
-use krakozhia_store::Store;
+
+use crate::Store;
 
 /// Content-Type header value for Prometheus text exposition format 0.0.4.
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -75,11 +76,6 @@ impl MetricsRegistry {
         out.push_str("# HELP krakozhia_records_total Current stored rows by kind.\n");
         out.push_str("# TYPE krakozhia_records_total gauge\n");
         if let Some(st) = stats {
-            let _ = writeln!(
-                out,
-                "krakozhia_records_total{{kind=\"reviews\"}} {}",
-                st.reviews
-            );
             let _ = writeln!(
                 out,
                 "krakozhia_records_total{{kind=\"kb_documents\"}} {}",

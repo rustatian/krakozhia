@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use futures_util::stream::{self, StreamExt as _};
+use futures::stream::{self, StreamExt as _};
 use krakozhia_protocol::kb::{KB_EMBEDDING_DIMENSIONS, KB_EMBEDDING_MODEL};
 use krakozhia_protocol::secrets::redact_error;
 use krakozhia_protocol::url::normalize_server_url;

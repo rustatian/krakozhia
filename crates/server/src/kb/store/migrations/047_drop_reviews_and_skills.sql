@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS review_skills;
+DROP TABLE IF EXISTS reviews;

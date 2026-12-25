@@ -1,16 +1,14 @@
-//! Binary entry point for the Krakozhia HTTP/JSON, SSE, MCP, and Temporal workflow server.
+//! Binary entry point for the Krakozhia KB HTTP/MCP server and Temporal `ReviewWorkflow` host.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use krakozhia_artifacts::ArtifactStore;
+use krakozhia_server::Store;
 use krakozhia_server::config::ServerConfig;
-use krakozhia_server::events::{AuditEventPublisher, EventHub, WorkspaceHealthMeta};
 use krakozhia_server::http::{AppState, build_router_with_shutdown};
 use krakozhia_server::kb::embedder::GeminiEmbedder;
 use krakozhia_server::metrics::MetricsRegistry;
-use krakozhia_server::workflows::client::{TemporalConfig, TemporalHandle, WorkflowLauncher};
-use krakozhia_store::Store;
+use krakozhia_server::workflows::client::{TemporalConfig, TemporalHandle};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -21,7 +19,6 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let cfg = ServerConfig::from_env()?;
-    let artifacts = ArtifactStore::from_s3(&cfg.s3).context("failed to initialize RustFS store")?;
     let store = Store::connect(&cfg.db_dsn)
         .await
         .context("failed to connect to PostgreSQL")?;
@@ -32,61 +29,35 @@ async fn main() -> Result<()> {
 
     let shutdown = CancellationToken::new();
     let temporal_handle: Option<TemporalHandle> = if cfg.temporal_address.is_empty() {
-        tracing::info!("Temporal is not configured; audit workflows are disabled");
+        tracing::info!("Temporal is not configured; ReviewWorkflow worker is disabled");
         None
     } else {
         let handle = TemporalHandle::connect(TemporalConfig {
             address: cfg.temporal_address,
-            namespace: cfg.temporal_namespace.clone(),
+            namespace: cfg.temporal_namespace,
             task_queue: cfg.temporal_task_queue,
-            ui_url: cfg.temporal_ui_url.clone(),
         })
         .await
         .context("failed to connect to Temporal")?;
         Some(handle)
     };
-    let launcher: Option<Arc<dyn WorkflowLauncher>> = temporal_handle
-        .as_ref()
-        .map(|handle| Arc::new(handle.clone()) as Arc<dyn WorkflowLauncher>);
 
     let version = env!("CARGO_PKG_VERSION").to_string();
-    let hub = Arc::new(EventHub::with_shutdown(
-        WorkspaceHealthMeta {
-            version: version.clone(),
-            public_url: cfg.public_url.clone(),
-            temporal_ui_url: cfg.temporal_ui_url.clone(),
-            temporal_enabled: launcher.is_some(),
-        },
-        shutdown.child_token(),
-    ));
     let metrics = Arc::new(MetricsRegistry::new());
     let embedder = Arc::new(
         GeminiEmbedder::from_env().context("failed to initialize Gemini embedding client")?,
     );
     tracing::info!(
         kb_embeddings_enabled = embedder.is_configured(),
-        s3_endpoint = %cfg.s3.endpoint,
-        s3_bucket = %cfg.s3.bucket,
+        temporal_enabled = temporal_handle.is_some(),
         "server dependencies initialized"
     );
 
-    let publisher = AuditEventPublisher::new(
-        store.clone(),
-        Arc::clone(&hub),
-        cfg.public_url.clone(),
-        cfg.temporal_ui_url.clone(),
-        cfg.temporal_namespace.clone(),
-    );
     let state = AppState {
-        store: store.clone(),
-        artifacts: artifacts.clone(),
-        hub,
-        publisher: publisher.clone(),
+        store,
         metrics,
         embedder,
-        launcher,
         version,
-        public_url: cfg.public_url,
     };
 
     let router = build_router_with_shutdown(state, shutdown.clone());
@@ -107,9 +78,7 @@ async fn main() -> Result<()> {
 
     // Temporal SDK worker futures are !Send, so poll the worker directly on the main task.
     if let Some(handle) = temporal_handle
-        && let Err(err) = handle
-            .run_workflow_worker(store, artifacts, publisher, shutdown.cancelled())
-            .await
+        && let Err(err) = handle.run_workflow_worker(shutdown.cancelled()).await
     {
         tracing::error!(error = %err, "Temporal workflow worker stopped with error");
         shutdown.cancel();

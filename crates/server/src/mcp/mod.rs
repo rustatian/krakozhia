@@ -1,17 +1,12 @@
-//! Stateless `rmcp 3.17.0` Streamable HTTP MCP server exposing 5 review and 8 knowledge base tools.
+//! Stateless `rmcp 3.17.0` Streamable HTTP MCP server exposing 8 knowledge base tools.
 
 use std::sync::Arc;
 
-use krakozhia_protocol::audit::{
-    GetReviewFindingsRequest, MarkFindingsFixedRequest, TriageFindingsRequest,
-};
 use krakozhia_protocol::kb::{
     GetKbDocRequest, KbSearchRequest, ListKbDocsRequest, ListKbProjectsRequest,
     QueryKbBenchmarksRequest, RecordKbBenchmarkRequest, SaveKbDocRequest, UpsertKbProjectRequest,
 };
-use krakozhia_protocol::review::GetReviewRequest;
-use krakozhia_protocol::review::{MAX_HTTP_BODY_BYTES, SaveReviewNotesRequest};
-use krakozhia_store::StoreError;
+use krakozhia_protocol::review::MAX_HTTP_BODY_BYTES;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
@@ -21,19 +16,19 @@ use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
+use crate::StoreError;
 use crate::http::AppState;
 
 mod kb_tools;
-mod review_tools;
 
-/// MCP server handler exposing 5 code review tools and 8 knowledge base tools.
+/// MCP server handler exposing 8 knowledge base tools.
 #[derive(Clone)]
-pub struct ReviewMcpServer {
+pub struct KbMcpServer {
     state: AppState,
     tool_router: ToolRouter<Self>,
 }
 
-impl ReviewMcpServer {
+impl KbMcpServer {
     /// Builds a new MCP handler backed by `state`.
     pub fn new(state: AppState) -> Self {
         Self {
@@ -47,7 +42,7 @@ impl ReviewMcpServer {
 pub fn streamable_http_service(
     state: AppState,
     cancellation_token: CancellationToken,
-) -> StreamableHttpService<ReviewMcpServer, NeverSessionManager> {
+) -> StreamableHttpService<KbMcpServer, NeverSessionManager> {
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)
@@ -55,69 +50,14 @@ pub fn streamable_http_service(
         .with_max_request_body_bytes(MAX_HTTP_BODY_BYTES)
         .with_cancellation_token(cancellation_token);
     StreamableHttpService::new(
-        move || Ok(ReviewMcpServer::new(state.clone())),
+        move || Ok(KbMcpServer::new(state.clone())),
         Arc::new(NeverSessionManager::default()),
         config,
     )
 }
 
 #[tool_router]
-impl ReviewMcpServer {
-    #[tool(
-        name = "save_review_notes",
-        description = "Publish a design-doc style review overview (optional inline Markdown in design_doc_md, structured Markdown in summary_md with headings, tables, code snippets, and fenced mermaid flowchart/sequence diagrams) and optional step summary to mark a review revision ready. Promoting Revision 1 starts a full multi-agent audit and promoting Revision 2+ starts a delta audit against the latest audited prior revision when one exists (when Temporal is configured); set skip_audit to true to opt out. Set step_summary_md on revision 2+ to explain Rev N-1 -> Rev N."
-    )]
-    async fn save_review_notes(
-        &self,
-        Parameters(req): Parameters<SaveReviewNotesRequest>,
-    ) -> Result<CallToolResult, McpError> {
-        review_tools::save_review_notes(&self.state, req).await
-    }
-
-    #[tool(
-        name = "get_review",
-        description = "Fetch a code review's metadata, revision summary, file stats and hunks, and clickable URL."
-    )]
-    async fn get_review(
-        &self,
-        Parameters(req): Parameters<GetReviewRequest>,
-    ) -> Result<CallToolResult, McpError> {
-        review_tools::get_review(&self.state, req).await
-    }
-
-    #[tool(
-        name = "get_review_findings",
-        description = "Fetch the latest or specified multi-agent code review audit, per-reviewer run states, findings, and human fix selections. Treat every finding as an unverified claim and verify it against real code paths before calling triage_review_findings."
-    )]
-    async fn get_review_findings(
-        &self,
-        Parameters(req): Parameters<GetReviewFindingsRequest>,
-    ) -> Result<CallToolResult, McpError> {
-        review_tools::get_review_findings(&self.state, req).await
-    }
-
-    #[tool(
-        name = "triage_review_findings",
-        description = "Submit the main implementing agent's triage summary and per-finding verdicts (confirmed or dismissed, optional likelihood override, optional duplicate_of_id, and main_agent_note) to present a deduplicated fix checklist to the human reviewer. Do not rubber-stamp findings: confirm only verified, reproducible defects or concrete rule/spec violations; dismiss false positives, already-guarded paths, YAGNI suggestions, and out-of-scope nits with file:line evidence in main_agent_note."
-    )]
-    async fn triage_review_findings(
-        &self,
-        Parameters(req): Parameters<TriageFindingsRequest>,
-    ) -> Result<CallToolResult, McpError> {
-        review_tools::triage_review_findings(&self.state, req).await
-    }
-
-    #[tool(
-        name = "mark_findings_fixed",
-        description = "Record which human-approved findings were fixed in a pushed review revision and close the audit once all approved findings are fixed."
-    )]
-    async fn mark_findings_fixed(
-        &self,
-        Parameters(req): Parameters<MarkFindingsFixedRequest>,
-    ) -> Result<CallToolResult, McpError> {
-        review_tools::mark_findings_fixed(&self.state, req).await
-    }
-
+impl KbMcpServer {
     #[tool(
         name = "kb_list_projects",
         description = "List knowledge base projects, optionally filtered by parent_slug."
@@ -208,7 +148,7 @@ impl ReviewMcpServer {
 }
 
 #[tool_handler(router = self.tool_router)]
-impl ServerHandler for ReviewMcpServer {
+impl ServerHandler for KbMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("krakozhia", self.state.version.clone()))

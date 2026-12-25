@@ -4,15 +4,13 @@ use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use krakozhia_artifacts::ArtifactStore;
 use krakozhia_protocol::kb::{
     KbDocumentKind, KbSearchResponse, SaveKbDocRequest, UpsertKbProjectRequest,
 };
-use krakozhia_server::events::{EventHub, WorkspaceHealthMeta};
 use krakozhia_server::http::{AppState, build_router};
 use krakozhia_server::kb::embedder::GeminiEmbedder;
+use krakozhia_server::kb::store::test_support::TestDb;
 use krakozhia_server::metrics::MetricsRegistry;
-use krakozhia_store::test_support::TestDb;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -43,26 +41,13 @@ async fn send(router: &axum::Router, req: Request<Body>) -> (StatusCode, Vec<u8>
 #[tokio::test]
 async fn kb_http_and_mcp_round_trip_with_lexical_fallback() {
     let db = TestDb::new().await;
-    let hub = Arc::new(EventHub::new(WorkspaceHealthMeta::default()));
-    let publisher = krakozhia_server::events::AuditEventPublisher::new(
-        db.store.clone(),
-        Arc::clone(&hub),
-        "http://127.0.0.1:8080".to_string(),
-        String::new(),
-        "default".to_string(),
-    );
     let state = AppState {
         store: db.store.clone(),
-        artifacts: ArtifactStore::in_memory(),
-        hub,
-        publisher,
         metrics: Arc::new(MetricsRegistry::new()),
         embedder: Arc::new(
             GeminiEmbedder::new("https://generativelanguage.googleapis.com", None).unwrap(),
         ),
-        launcher: None,
         version: "test".to_string(),
-        public_url: "http://127.0.0.1:8080".to_string(),
     };
     let router = build_router(state);
 

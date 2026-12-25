@@ -1,35 +1,20 @@
-//! PostgreSQL and `pgvector` repositories, migrations, and shared test harness.
-
-use std::collections::BTreeSet;
+//! PostgreSQL and `pgvector` knowledge base store, migrations, and isolated test harness.
 
 use krakozhia_protocol::error::{ApiError, ErrorCode};
 use krakozhia_protocol::review::StoreStats;
-use krakozhia_protocol::secrets::{redact_error, scan_secrets};
+use krakozhia_protocol::secrets::scan_secrets;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use thiserror::Error;
-use uuid::Uuid;
 
 pub mod kb;
 pub mod migrate;
-pub mod reviews;
-pub mod skills;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
-pub mod workspace;
 
-pub use reviews::{
-    AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, LoadedReviewDetail,
-    MarkFindingsFixedResult, NewRevisionParams, PendingAuditWakeup, ReviewState, ReviewWatchState,
-    SaveAuditResultInput, SavePlanResult, SaveStepResult, SaveSynthesisResult, StepFindingRecord,
-    StoredAudit, StoredRevision,
+pub use kb::{
+    KbChunkWrite, KbDocUpsertInput, KbExistingDocCheck, KbSearchParams, KbUnchangedDocResult,
 };
-pub use skills::{
-    SkillFilter, StoredSkill, UpsertSkillMetadataParams, UpsertSkillOutcome,
-    ValidatedSkillMetadata, validate_skill_metadata_inputs,
-};
-
-const MAX_AUDIT_ERROR_CHARS: usize = 800;
 
 /// Error returned by PostgreSQL store operations.
 #[derive(Debug, Error)]
@@ -68,7 +53,7 @@ impl StoreError {
     }
 }
 
-/// Shared PostgreSQL connection pool wrapper for JSONB reviews, skills, and KB.
+/// Shared PostgreSQL connection pool wrapper for the 4 knowledge base tables.
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
@@ -100,28 +85,21 @@ impl Store {
         Ok(())
     }
 
-    /// Returns aggregate row counts from PostgreSQL.
+    /// Returns aggregate knowledge base row counts from PostgreSQL.
     pub async fn stats(&self) -> Result<StoreStats, StoreError> {
         let row = sqlx::query(
             "SELECT
-                (SELECT COUNT(*) FROM reviews) AS reviews,
                 (SELECT COUNT(*) FROM kb_documents) AS kb_documents,
                 (SELECT COUNT(*) FROM kb_benchmarks) AS kb_benchmarks",
         )
         .fetch_one(&self.pool)
         .await?;
         Ok(StoreStats {
-            reviews: sqlx::Row::get(&row, "reviews"),
+            reviews: 0,
             kb_documents: sqlx::Row::get(&row, "kb_documents"),
             kb_benchmarks: sqlx::Row::get(&row, "kb_benchmarks"),
         })
     }
-}
-
-/// Formats a canonical review URL from an optional public base URL and review identifier.
-pub fn format_review_url(public_url: &str, review_id: &str) -> String {
-    let base = public_url.trim().trim_end_matches('/');
-    format!("{base}/reviews/{review_id}")
 }
 
 /// Converts a protocol `ApiError` into the matching `StoreError` variant.
@@ -134,6 +112,14 @@ pub fn api_err(err: ApiError) -> StoreError {
     }
 }
 
+/// Parses a string into a protocol enum implementing `FromStr<Err = ApiError>`.
+pub(crate) fn parse_enum<T>(raw: &str) -> Result<T, StoreError>
+where
+    T: std::str::FromStr<Err = ApiError>,
+{
+    raw.parse().map_err(api_err)
+}
+
 /// Scans `text` for credentials and returns a labeled `InvalidArgument` error on match.
 pub fn scan_labeled_secrets(label: &str, text: &str) -> Result<(), StoreError> {
     if let Some(found) = scan_secrets(text) {
@@ -143,61 +129,4 @@ pub fn scan_labeled_secrets(label: &str, text: &str) -> Result<(), StoreError> {
         )));
     }
     Ok(())
-}
-
-pub(crate) fn parse_enum<T>(raw: &str) -> Result<T, StoreError>
-where
-    T: std::str::FromStr<Err = ApiError>,
-{
-    raw.parse().map_err(api_err)
-}
-
-pub(crate) fn generate_prefixed_id(prefix: &str) -> String {
-    let hex_id = Uuid::new_v4().simple().to_string();
-    format!("{prefix}{}", &hex_id[..16])
-}
-
-pub(crate) fn validate_project_name(raw: &str) -> Result<String, StoreError> {
-    let clean = raw.trim();
-    if clean.is_empty() {
-        return Err(StoreError::InvalidArgument(
-            "project name is required".to_string(),
-        ));
-    }
-    if clean
-        .chars()
-        .any(|c| matches!(c, '/' | '#' | ' ' | '\t' | '\r' | '\n'))
-    {
-        return Err(StoreError::InvalidArgument(format!(
-            "project name \"{clean}\" cannot contain '/', '#', or whitespace"
-        )));
-    }
-    Ok(clean.to_string())
-}
-
-pub(crate) fn normalize_project(raw: &str) -> Result<String, StoreError> {
-    let clean = raw.trim();
-    if clean.is_empty() || clean.eq_ignore_ascii_case("general") {
-        return Ok(String::new());
-    }
-    validate_project_name(clean)
-}
-
-pub(crate) fn normalize_review_path(raw: &str) -> Result<String, StoreError> {
-    krakozhia_protocol::finding::normalize_review_path(raw).map_err(api_err)
-}
-
-pub(crate) fn sanitize_audit_error(raw: &str) -> String {
-    redact_error(raw, MAX_AUDIT_ERROR_CHARS).trim().to_string()
-}
-
-pub(crate) fn normalize_string_list(values: &[String]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    for raw in values {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            seen.insert(trimmed.to_string());
-        }
-    }
-    seen.into_iter().collect()
 }

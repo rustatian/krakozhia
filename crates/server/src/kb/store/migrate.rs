@@ -36,6 +36,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "046_jsonb_reviews.sql",
         include_str!("migrations/046_jsonb_reviews.sql"),
     ),
+    (
+        "047_drop_reviews_and_skills.sql",
+        include_str!("migrations/047_drop_reviews_and_skills.sql"),
+    ),
 ];
 
 impl Store {
@@ -128,4 +132,59 @@ async fn apply_migrations_filtered(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::kb::store::test_support::TestDb;
+
+    #[tokio::test]
+    async fn migration_047_drops_review_tables_and_preserves_kb_data() {
+        let db = TestDb::new_before("047_drop_reviews_and_skills.sql").await;
+        sqlx::query("INSERT INTO kb_projects (slug, name) VALUES ('krakozhia', 'Krakozhia')")
+            .execute(db.store.pool())
+            .await
+            .expect("insert kb_project");
+        sqlx::query(
+            "INSERT INTO kb_documents (project_slug, kind, title, body_md, content_sha256)
+             VALUES ('krakozhia', 'doc', 'Keep Me', 'KB body', 'abc123')",
+        )
+        .execute(db.store.pool())
+        .await
+        .expect("insert kb_document");
+
+        let (had_reviews,): (bool,) =
+            sqlx::query_as("SELECT to_regclass(current_schema() || '.reviews') IS NOT NULL")
+                .fetch_one(db.store.pool())
+                .await
+                .expect("check reviews exists");
+        let (had_skills,): (bool,) =
+            sqlx::query_as("SELECT to_regclass(current_schema() || '.review_skills') IS NOT NULL")
+                .fetch_one(db.store.pool())
+                .await
+                .expect("check review_skills exists");
+        assert!(had_reviews && had_skills);
+
+        db.store.migrate().await.expect("run migration 047");
+
+        let (has_reviews,): (bool,) =
+            sqlx::query_as("SELECT to_regclass(current_schema() || '.reviews') IS NOT NULL")
+                .fetch_one(db.store.pool())
+                .await
+                .expect("check reviews dropped");
+        let (has_skills,): (bool,) =
+            sqlx::query_as("SELECT to_regclass(current_schema() || '.review_skills') IS NOT NULL")
+                .fetch_one(db.store.pool())
+                .await
+                .expect("check review_skills dropped");
+        assert!(!has_reviews && !has_skills);
+
+        let (kb_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM kb_documents")
+            .fetch_one(db.store.pool())
+            .await
+            .expect("count kb_documents");
+        assert_eq!(kb_count, 1);
+
+        db.drop_schema().await;
+    }
 }

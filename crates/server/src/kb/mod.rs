@@ -5,14 +5,17 @@ use krakozhia_protocol::kb::{
     KB_MAX_SEARCH_LIMIT, KbSearchRequest, KbSearchResponse, SaveKbDocRequest, SaveKbDocResponse,
     clamp_limit, normalize_kb_tags, validate_kb_project_slug,
 };
-use krakozhia_store::kb::{KbChunkWrite, KbDocUpsertInput, KbSearchParams};
-use krakozhia_store::{Store, StoreError, api_err, scan_labeled_secrets};
 use sha2::{Digest, Sha256};
 
 pub mod chunker;
 pub mod embedder;
+pub mod store;
 
 use self::embedder::{GeminiEmbedder, QueryEmbedOutcome};
+use self::store::{
+    KbChunkWrite, KbDocUpsertInput, KbSearchParams, Store, StoreError, api_err,
+    scan_labeled_secrets,
+};
 
 /// Validates, chunks, embeds outside any DB transaction, and persists a knowledge base document.
 pub async fn save_document(
