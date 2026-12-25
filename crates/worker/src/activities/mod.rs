@@ -44,8 +44,6 @@ pub struct WorkerState {
     pub config: WorkerConfig,
     /// Resolved CLI binary paths per reviewer backend.
     pub resolved_bins: Arc<HashMap<ReviewerKind, PathBuf>>,
-    /// Global shutdown signal token.
-    pub shutdown: CancellationToken,
 }
 
 /// Activity host registered on `krakozhia-review-agy`.
@@ -154,7 +152,6 @@ pub async fn run_workers(
         progress_client,
         config: cfg.clone(),
         resolved_bins: Arc::new(resolved_bins),
-        shutdown: shutdown.clone(),
     });
 
     let mut worker_futures: Vec<LocalBoxFuture<'_, Result<(), anyhow::Error>>> = Vec::new();

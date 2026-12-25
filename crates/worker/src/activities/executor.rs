@@ -274,7 +274,7 @@ where
             .clone(),
     };
 
-    let (run_cancel, bridge) = spawn_cancel_bridge(&rt, &state.shutdown);
+    let (run_cancel, bridge) = spawn_cancel_bridge(&rt);
     let mut run_res = run_reviewer_cli(&opts, &run_cancel, |sid, stage| {
         reporter.note_progress(sid, stage);
     })
@@ -291,7 +291,6 @@ where
     if let Err(RunnerError::Exit { message, result }) = &run_res
         && !resume_session.is_empty()
         && !rt.is_cancelled()
-        && !state.shutdown.is_cancelled()
         && classify_cli_failure_hints(message, &result.stderr).can_fallback_to_fresh_session()
         && has_fresh_fallback_headroom(rt.deadline())
     {
@@ -496,20 +495,13 @@ fn non_retryable_invalid(message: String) -> ActivityError {
     )
 }
 
-fn spawn_cancel_bridge<R: ActivityRuntime>(
-    rt: &R,
-    shutdown: &CancellationToken,
-) -> (CancellationToken, JoinHandle<()>) {
+fn spawn_cancel_bridge<R: ActivityRuntime>(rt: &R) -> (CancellationToken, JoinHandle<()>) {
     let run_cancel = CancellationToken::new();
     let bridged = run_cancel.clone();
     let rt_clone = rt.clone();
-    let shutdown_clone = shutdown.clone();
     let handle = tokio::spawn(async move {
-        tokio::select! {
-            biased;
-            () = rt_clone.cancelled() => bridged.cancel(),
-            () = shutdown_clone.cancelled() => bridged.cancel(),
-        }
+        rt_clone.cancelled().await;
+        bridged.cancel();
     });
     (run_cancel, handle)
 }

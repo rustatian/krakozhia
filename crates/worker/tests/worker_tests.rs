@@ -253,7 +253,6 @@ async fn executor_uploads_artifacts_and_preserves_metadata_on_terminal_failure()
             agy_allow_auto_agent_mode_without_sandbox: None,
         },
         resolved_bins: Arc::new(HashMap::from([(ReviewerKind::Agy, ok_bin)])),
-        shutdown: CancellationToken::new(),
     };
 
     let rt_ok = TestActivityRuntime {
