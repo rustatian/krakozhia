@@ -474,16 +474,12 @@ fn graph_renders_cards_without_edges_or_arrows_and_keeps_spinners() {
     let narrow_buf = render_to_buffer(&narrow_state, 80, 24);
     let narrow_text = buffer_text(&narrow_buf);
     assert!(
-        narrow_text.contains("Gate"),
-        "narrow graph missing Gate:\n{narrow_text}"
+        narrow_text.contains("Planner"),
+        "narrow graph missing Planner:\n{narrow_text}"
     );
     assert!(
-        narrow_text.contains("deterministic"),
-        "narrow graph missing deterministic badge for gate:\n{narrow_text}"
-    );
-    assert!(
-        narrow_text.contains("3s"),
-        "narrow graph missing gate elapsed time:\n{narrow_text}"
+        narrow_text.contains("7s"),
+        "narrow graph missing planner elapsed time:\n{narrow_text}"
     );
     assert!(
         narrow_text.contains("Security") || narrow_text.contains("Graph"),
@@ -514,7 +510,7 @@ fn graph_renders_cards_without_edges_or_arrows_and_keeps_spinners() {
 
     let mut wide_state = sample_detail_with_graph(true);
     if let Some(detail) = wide_state.detail.as_mut() {
-        detail.selected_graph_node_index = 2;
+        detail.selected_graph_node_index = 1;
     }
     let buf_t0 = render_to_buffer(&wide_state, 160, 45);
     let text_t0 = buffer_text(&buf_t0);
@@ -687,8 +683,8 @@ fn graph_renders_cards_without_edges_or_arrows_and_keeps_spinners() {
         }
     }
     assert!(
-        cards_checked >= 4,
-        "expected at least 4 unselected node cards, checked {cards_checked}"
+        cards_checked >= 3,
+        "expected at least 3 unselected node cards, checked {cards_checked}"
     );
     assert!(
         !buffer_text(&long_buf).contains('…'),
@@ -1315,8 +1311,8 @@ fn graph_step_cards_show_per_step_finding_counts_and_keep_padding() {
         "expected full finding counts at 160x45:\n{wide_text}"
     );
     assert!(
-        wide_text.contains("deterministic") && wide_text.contains("planner"),
-        "gate/planner metadata missing:\n{wide_text}"
+        wide_text.contains("planner"),
+        "planner metadata missing:\n{wide_text}"
     );
     for y in 0..wide_buf.area.height {
         for x in 0..wide_buf.area.width {

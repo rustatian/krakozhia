@@ -1079,33 +1079,33 @@ mod tests {
             .map(build_review_graph_layout)
             .expect("graph");
         let flat = flattened_nodes(&graph);
-        let gate_idx = flat
+        let planner_idx = flat
             .iter()
-            .position(|n| n.node_key == "gate:lint")
-            .expect("gate index");
+            .position(|n| n.node_key == "planner")
+            .expect("planner index");
         let rev_idx = flat
             .iter()
             .position(|n| n.node_key == "reviewer:a")
             .expect("reviewer index");
 
-        let gate_hit = layout
+        let planner_hit = layout
             .graph
             .nodes
             .iter()
-            .find(|n| n.node_index == gate_idx)
-            .expect("gate hit");
+            .find(|n| n.node_index == planner_idx)
+            .expect("planner hit");
         let _ = handle_mouse_event(
             &mut state,
             &layout,
             &mut clicks,
-            left_click(gate_hit.area.x + 1, gate_hit.area.y + 1),
+            left_click(planner_hit.area.x + 1, planner_hit.area.y + 1),
             t0,
         );
         let _ = handle_mouse_event(
             &mut state,
             &layout,
             &mut clicks,
-            left_click(gate_hit.area.x + 1, gate_hit.area.y + 1),
+            left_click(planner_hit.area.x + 1, planner_hit.area.y + 1),
             t0 + Duration::from_millis(100),
         );
         assert_eq!(
