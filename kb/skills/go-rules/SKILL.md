@@ -20,7 +20,6 @@ No exceptions:
 | Any Go code (before editing and during review) | `~/.agents/skills/use-modern-go/SKILL.md` and run `sh ~/.agents/skills/use-modern-go/scripts/run-tool.sh list --file-path <file>` (call `explain <id...>` for relevant guidelines) |
 | Temporal workflows, activities, workers, or local Docker Compose Temporal | `~/.agents/skills/temporal-developer/SKILL.md` (`references/go/go.md` and matching `references/core/*.md`, `references/go/*.md`); for Temporal metrics or alerts use `~/.agents/skills/temporal-observability/SKILL.md` |
 | PostgreSQL schema, queries, indexes, migrations, or `pgx` store code | `~/.agents/skills/postgres-best-practices/SKILL.md` (matching `references/*.md`) |
-| Input handling, auth, HTTP/gRPC endpoints, file I/O, subprocesses, or crypto | `~/.agents/skills/code-security/SKILL.md` (matching `rules/*.md`) |
 
 ## Coding and Review Rules
 

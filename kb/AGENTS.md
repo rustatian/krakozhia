@@ -24,7 +24,7 @@
 - Never close or reopen PRs, change repository settings, touch `release-please`/`roadrunner-gh-app`/release PRs, or post GitHub comments under the user's account without explicit approval. Never merge a PR without explicit user approval or a Krakozhia review status of `approved` with zero open comments on the current revision (excluding release PRs).
 - Merge approved PRs with `gh pr merge <N> --merge --delete-branch --subject "<PR title>"`, and delete local and remote branches after merge. Use `gh` for GitHub operations.
 - Before editing or committing after a background wait, verify the checked-out branch; if another session switched branches, leave the primary checkout untouched and use a temporary `git worktree`.
-- Keep disposable scripts, profiles, flamegraphs, screenshots, and temp notes in session scratch or `/tmp`. Save `.superpowers/` stuff to krakozhia. Never commit temporary artifacts.
+- Keep disposable scripts, profiles, flamegraphs, screenshots, and temp notes in session scratch or `/tmp`. Save design docs and plans to krakozhia. Never commit temporary artifacts.
 
 ## Engineering and Verification
 
@@ -32,6 +32,6 @@
 - Re-audit every design choice before locking a plan or writing code. Check live cluster capabilities, upstream API contracts, and actual scale constraints on the first pass instead of settling for degraded fallbacks, regex shortcuts, or unverified infrastructure assumptions.
 - Write a failing test first for bugs and features. Confirm that each regression fixture crosses the real threshold and triggers the guarded failure path without masking from cooldowns, muted flags, or stale mocks. Derive expected values from the spec before reading the implementation. Use flat named table-driven tests covering edge cases, precedence, and validation failures. Parse structured outputs (HTML, XML, CSS, PDF) with standard decoders instead of brittle regexes or framing-only checks. Skip trivial smoke tests and widen visibility instead of adding test-only helpers.
 - Test only against the project's actual runtime stack unless researching alternatives.
-- Before pushing a PR, run `krakozhia review impact` to check untouched callers and tests, and run or update every impacted test.
+- Before pushing a PR, inspect untouched callers and tests (for example with `rg`) and run or update every impacted test.
 - Before pushing a PR, apply net-less-code simplification and run a two-axis review (Standards, Spec) to remove dead code, redundant guards, one-time helpers, heavy wrappers, and leftover flags. Validate findings on real code paths and rework defects autonomously.
 - For non-trivial PRs, use the `krakozhia` skill to publish a pre-push interactive review and open a draft PR so CI runs in parallel. Approval in Krakozhia (review status `approved` with zero open comments on the current revision, excluding release PRs) authorizes marking the PR ready, watching CI until green (rerunning failed runner or infrastructure jobs only), and merging with `gh pr merge <N> --merge --delete-branch --subject "<PR title>"`; new commits revoke prior approval.

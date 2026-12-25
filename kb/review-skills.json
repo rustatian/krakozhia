@@ -4,238 +4,228 @@
       "name": "go-rules",
       "source": "kb/skills",
       "languages": ["go"],
-      "lenses": ["codex", "correctness-security", "standards-simplification", "tests-verification"]
+      "lenses": ["correctness-security", "standards-simplification", "tests-verification"]
     },
     {
       "name": "rust-c-rules",
       "source": "kb/skills",
       "languages": ["c", "cpp", "rust"],
-      "lenses": ["codex", "correctness-security", "standards-simplification", "tests-verification", "performance-systems"]
+      "lenses": ["correctness-security", "standards-simplification", "tests-verification", "performance-systems"]
     },
     {
       "name": "swift-rules",
       "source": "kb/skills",
       "languages": ["swift"],
       "path_patterns": ["**/*.swift", "**/*.xcconfig", "**/*.pbxproj"],
-      "lenses": ["codex", "correctness-security", "standards-simplification", "tests-verification"]
+      "lenses": ["correctness-security", "standards-simplification", "tests-verification"]
     },
     {
       "name": "python-rules",
       "source": "kb/skills",
       "languages": ["python"],
-      "lenses": ["codex", "correctness-security", "standards-simplification"]
+      "lenses": ["correctness-security", "standards-simplification"]
     },
     {
       "name": "docs-and-pr-rules",
       "source": "kb/skills",
       "path_patterns": ["**/*.md", "**/*.mdx", "**/*.svg", ".github/**", "**/*.sh", "**/Makefile"],
-      "lenses": ["codex", "standards-simplification", "infra-ops"]
+      "lenses": ["standards-simplification", "infra-ops"]
     },
     {
       "name": "rapira-rules",
       "source": "kb/skills",
       "project": "rapira",
-      "lenses": ["codex", "correctness-security", "standards-simplification", "tests-verification", "performance-systems"]
+      "lenses": ["correctness-security", "standards-simplification", "tests-verification", "performance-systems"]
     },
     {
       "name": "roadrunner-rules",
       "source": "kb/skills",
       "project": "roadrunner",
-      "lenses": ["codex", "correctness-security", "standards-simplification", "tests-verification"]
+      "lenses": ["correctness-security", "standards-simplification", "tests-verification"]
+    },
+    {
+      "name": "roadrunner-release",
+      "source": "kb/skills",
+      "project": "roadrunner",
+      "lenses": ["standards-simplification", "infra-ops"]
     },
     {
       "name": "redlamp-rules",
       "source": "kb/skills",
       "project": "redlamp",
-      "lenses": ["codex", "standards-simplification"]
+      "lenses": ["standards-simplification"]
     },
     {
-      "name": "code-security",
+      "name": "security-audit",
       "source": "$AGENTS_SKILLS",
-      "lenses": ["codex", "correctness-security"]
+      "lenses": ["correctness-security"]
     },
     {
       "name": "use-modern-go",
       "source": "$AGENTS_SKILLS",
       "languages": ["go"],
       "path_patterns": ["**/*.go"],
-      "lenses": ["codex", "correctness-security", "standards-simplification", "tests-verification"]
-    },
-    {
-      "name": "rust-best-practices",
-      "source": "$AGENTS_SKILLS",
-      "languages": ["rust"],
-      "path_patterns": ["**/*.rs"],
-      "lenses": ["codex", "correctness-security", "standards-simplification", "tests-verification"]
-    },
-    {
-      "name": "rust-async-patterns",
-      "source": "$AGENTS_SKILLS",
-      "languages": ["rust"],
-      "path_patterns": ["**/*.rs"],
-      "lenses": ["codex", "correctness-security", "standards-simplification"]
-    },
-    {
-      "name": "rust-ffi",
-      "source": "$AGENTS_SKILLS",
-      "languages": ["c", "rust"],
-      "path_patterns": ["**/*.c", "**/*.h", "**/*.rs", "**/build.rs"],
-      "lenses": ["codex", "correctness-security", "standards-simplification"]
-    },
-    {
-      "name": "rust-profiling",
-      "source": "$AGENTS_SKILLS",
-      "languages": ["rust"],
-      "path_patterns": ["**/*.rs", "**/benches/**", "**/Cargo.toml"],
-      "lenses": ["codex", "performance-systems"]
-    },
-    {
-      "name": "cpu-cache-opt",
-      "source": "$AGENTS_SKILLS",
-      "languages": ["c", "cpp", "rust"],
-      "path_patterns": ["**/*.c", "**/*.h", "**/*.cc", "**/*.cpp", "**/*.rs"],
-      "lenses": ["codex", "performance-systems"]
+      "lenses": ["correctness-security", "standards-simplification", "tests-verification"]
     },
     {
       "name": "postgres-best-practices",
       "source": "$AGENTS_SKILLS",
       "languages": ["go", "rust", "sql"],
       "path_patterns": ["**/*.sql", "**/migrations/**", "**/store/**"],
-      "lenses": ["codex", "correctness-security", "performance-systems", "standards-simplification"]
+      "lenses": ["correctness-security", "performance-systems", "standards-simplification"]
     },
     {
       "name": "temporal-developer",
       "source": "$AGENTS_SKILLS",
       "languages": ["go", "rust", "yaml"],
       "path_patterns": ["**/*temporal*", "**/*workflow*", "**/workflows/**", "**/temporal/**"],
-      "lenses": ["codex", "correctness-security", "standards-simplification"]
+      "lenses": ["correctness-security", "standards-simplification"]
     },
     {
       "name": "temporal-observability",
       "source": "$AGENTS_SKILLS",
       "languages": ["go", "rust", "yaml"],
       "path_patterns": ["**/*temporal*", "**/*workflow*", "**/workflows/**", "**/temporal/**"],
-      "lenses": ["codex", "infra-ops", "standards-simplification"]
+      "lenses": ["infra-ops", "standards-simplification"]
+    },
+    {
+      "name": "rapira-release",
+      "source": "$AGENTS_SKILLS",
+      "project": "rapira",
+      "lenses": ["standards-simplification", "infra-ops"]
     },
     {
       "name": "swiftui-pro",
       "source": "$AGENTS_SKILLS",
       "languages": ["swift"],
       "path_patterns": ["**/*.swift"],
-      "lenses": ["codex", "standards-simplification"]
+      "lenses": ["standards-simplification"]
     },
     {
       "name": "swift-concurrency-pro",
       "source": "$AGENTS_SKILLS",
       "languages": ["swift"],
       "path_patterns": ["**/*.swift"],
-      "lenses": ["codex", "correctness-security", "standards-simplification"]
+      "lenses": ["correctness-security", "standards-simplification"]
     },
     {
       "name": "swiftdata-pro",
       "source": "$AGENTS_SKILLS",
       "languages": ["swift"],
       "path_patterns": ["**/*.swift"],
-      "lenses": ["codex", "correctness-security", "standards-simplification"]
-    },
-    {
-      "name": "swift-testing-pro",
-      "source": "$AGENTS_SKILLS",
-      "languages": ["swift"],
-      "path_patterns": ["**/*Tests.swift", "**/Tests/**/*.swift"],
-      "lenses": ["codex", "tests-verification"],
-      "overlay": "kb/overlays/swift-testing-pro.md"
-    },
-    {
-      "name": "github-actions-efficiency",
-      "source": "$AGENTS_SKILLS",
-      "languages": ["yaml"],
-      "path_patterns": [".github/workflows/**"],
-      "lenses": ["codex", "infra-ops"]
+      "lenses": ["correctness-security", "standards-simplification"]
     },
     {
       "name": "github-actions-hardening",
       "source": "$AGENTS_SKILLS",
       "languages": ["yaml"],
       "path_patterns": [".github/workflows/**"],
-      "lenses": ["codex", "correctness-security", "infra-ops"]
-    },
-    {
-      "name": "gitops-workflow",
-      "source": "$AGENTS_SKILLS",
-      "languages": ["yaml"],
-      "path_patterns": ["**/argocd*.yaml", "**/kustomization.yaml", "k8s/**"],
-      "lenses": ["codex", "infra-ops"]
-    },
-    {
-      "name": "helm-chart-scaffolding",
-      "source": "$AGENTS_SKILLS",
-      "languages": ["yaml"],
-      "path_patterns": ["**/Chart.yaml", "**/templates/**", "**/values*.yaml", "helm/**"],
-      "lenses": ["codex", "infra-ops"]
+      "lenses": ["correctness-security", "infra-ops"]
     },
     {
       "name": "kubernetes-skill",
       "source": "$AGENTS_SKILLS",
       "languages": ["yaml"],
-      "path_patterns": ["**/deployment*.yaml", "**/service*.yaml", "**/statefulset*.yaml", "deploy/k8s/**", "k8s/**"],
-      "lenses": ["codex", "correctness-security", "infra-ops"]
+      "path_patterns": ["**/deployment*.yaml", "**/service*.yaml", "**/statefulset*.yaml", "deploy/k8s/**", "k8s/**", "**/manifests/**"],
+      "lenses": ["correctness-security", "infra-ops"]
+    },
+    {
+      "name": "terraform-test",
+      "source": "$AGENTS_SKILLS",
+      "languages": ["hcl", "terraform"],
+      "path_patterns": ["**/*.tftest.hcl", "**/terraform/**"],
+      "lenses": ["tests-verification", "infra-ops"]
+    },
+    {
+      "name": "aws-iam",
+      "source": "$AGENTS_SKILLS",
+      "languages": ["hcl", "json", "terraform", "yaml"],
+      "path_patterns": ["**/*iam*", "**/*policy*.json", "**/*.tf", "**/terraform/**"],
+      "lenses": ["correctness-security", "infra-ops"]
+    },
+    {
+      "name": "securing-s3-buckets",
+      "source": "$AGENTS_SKILLS",
+      "languages": ["hcl", "json", "terraform", "yaml"],
+      "path_patterns": ["**/*s3*", "**/*.tf", "**/terraform/**"],
+      "lenses": ["correctness-security", "infra-ops"]
+    },
+    {
+      "name": "route53",
+      "source": "$AGENTS_SKILLS",
+      "languages": ["hcl", "terraform", "yaml"],
+      "path_patterns": ["**/*route53*", "**/*dns*", "**/*.tf", "**/terraform/**"],
+      "lenses": ["infra-ops"]
     },
     {
       "name": "promql",
       "source": "$AGENTS_SKILLS",
       "languages": ["yaml"],
       "path_patterns": ["**/*alert*", "**/*grafana*", "**/*metrics*", "**/*prometheus*", "**/*rule*.yaml"],
-      "lenses": ["codex", "infra-ops"]
+      "lenses": ["infra-ops"]
+    },
+    {
+      "name": "grafana-oss",
+      "source": "$AGENTS_SKILLS",
+      "languages": ["json", "yaml"],
+      "path_patterns": ["**/*grafana*", "**/dashboards/**", "**/provisioning/**"],
+      "lenses": ["infra-ops"]
+    },
+    {
+      "name": "dashboarding",
+      "source": "$AGENTS_SKILLS",
+      "languages": ["json", "yaml"],
+      "path_patterns": ["**/*grafana*", "**/dashboards/**"],
+      "lenses": ["infra-ops"]
     },
     {
       "name": "siderolabs",
       "source": "$AGENTS_SKILLS",
       "languages": ["yaml"],
       "path_patterns": ["**/*omni*", "**/*talos*", "**/talconfig*", "**/talos/**"],
-      "lenses": ["codex", "infra-ops"]
+      "lenses": ["infra-ops"]
     },
     {
       "name": "swiftui-specialist",
       "source": "$AGENTS_SKILLS/xcode-skills",
       "languages": ["swift"],
       "path_patterns": ["**/*.swift"],
-      "lenses": ["codex", "standards-simplification", "performance-systems"]
+      "lenses": ["standards-simplification", "performance-systems"]
     },
     {
       "name": "swiftui-whats-new-27",
       "source": "$AGENTS_SKILLS/xcode-skills",
       "languages": ["swift"],
       "path_patterns": ["**/*.swift"],
-      "lenses": ["codex", "standards-simplification"]
+      "lenses": ["standards-simplification"]
     },
     {
       "name": "app-resizability",
       "source": "$AGENTS_SKILLS/xcode-skills",
       "languages": ["swift"],
       "path_patterns": ["**/*.swift"],
-      "lenses": ["codex", "standards-simplification"]
+      "lenses": ["standards-simplification"]
     },
     {
       "name": "modernize-tests",
       "source": "$AGENTS_SKILLS/xcode-skills",
       "languages": ["swift"],
       "path_patterns": ["**/*Tests.swift", "**/Tests/**/*.swift"],
-      "lenses": ["codex", "tests-verification"]
+      "lenses": ["tests-verification"]
     },
     {
       "name": "audit-xcode-security-settings",
       "source": "$AGENTS_SKILLS/xcode-skills",
       "languages": ["swift", "c", "cpp"],
       "path_patterns": ["**/*.xcconfig", "**/*.pbxproj", "**/*.swift"],
-      "lenses": ["codex", "correctness-security"]
+      "lenses": ["correctness-security"]
     },
     {
       "name": "xctrace",
       "source": "$AGENTS_SKILLS/xcode-skills",
       "languages": ["swift"],
       "path_patterns": ["**/*.swift"],
-      "lenses": ["codex", "performance-systems"]
+      "lenses": ["performance-systems"]
     }
   ]
 }

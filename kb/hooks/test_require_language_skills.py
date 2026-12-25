@@ -87,7 +87,6 @@ class RequireLanguageSkillsHookTest(unittest.TestCase):
     def test_cases(self) -> None:
         home = Path.home()
         rust_rules = str(home / ".agents/skills/rust-c-rules/SKILL.md")
-        rust_bp = str(home / ".agents/skills/rust-best-practices/SKILL.md")
         go_rules = str(home / ".agents/skills/go-rules/SKILL.md")
         modern_go = str(home / ".agents/skills/use-modern-go/SKILL.md")
         swift_rules = str(home / ".agents/skills/swift-rules/SKILL.md")
@@ -115,19 +114,12 @@ class RequireLanguageSkillsHookTest(unittest.TestCase):
                     "/repo/src/lib.rs",
                     [],
                     "deny",
-                    ["rust-c-rules/SKILL.md", "rust-best-practices/SKILL.md"],
+                    ["rust-c-rules/SKILL.md"],
                 ),
                 (
-                    "rust_missing_best_practices_denies",
+                    "rust_with_rules_read_allows",
                     "/repo/src/lib.rs",
                     [make_read_entry(rust_rules)],
-                    "deny",
-                    ["rust-best-practices/SKILL.md"],
-                ),
-                (
-                    "rust_with_both_reads_allows",
-                    "/repo/src/lib.rs",
-                    [make_read_entry(rust_rules), make_read_entry(rust_bp)],
                     "allow",
                     [],
                 ),
@@ -214,21 +206,18 @@ class RequireLanguageSkillsHookTest(unittest.TestCase):
                     "/repo/src/lib.rs",
                     [
                         make_read_entry(rust_rules, 1),
-                        make_read_entry(rust_bp, 2),
-                        make_compact_entry(3),
+                        make_compact_entry(2),
                     ],
                     "deny",
-                    ["rust-c-rules/SKILL.md", "rust-best-practices/SKILL.md"],
+                    ["rust-c-rules/SKILL.md"],
                 ),
                 (
                     "reread_after_compaction_allows",
                     "/repo/src/lib.rs",
                     [
                         make_read_entry(rust_rules, 1),
-                        make_read_entry(rust_bp, 2),
-                        make_compact_entry(3),
-                        make_read_entry(rust_rules, 4),
-                        make_read_entry(rust_bp, 5),
+                        make_compact_entry(2),
+                        make_read_entry(rust_rules, 3),
                     ],
                     "allow",
                     [],
