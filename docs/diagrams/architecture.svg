@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 500" width="1120" height="500" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Architecture diagram showing coding agents with 13 MCP tools (5 review and 8 knowledge base) and plain Markdown kb/ rules and skills, the ktui Rex terminal client (Inbox, Graph, Findings, Overview), and the krakozhia CLI connected over no-auth HTTPS at https://kb.lab.rustatian.me to the wodka Kubernetes cluster running krakozhia-server on port 8080, PostgreSQL 19 (12 tables with pgvector and pg_trgm), RustFS S3-compatible artifact storage, Temporal Server, and isolated krakozhia-worker pods for agy and codex.</desc>
+  <desc id="arch-desc">Architecture diagram showing coding agents with 13 MCP tools (5 review and 8 knowledge base) and plain Markdown kb/ rules and skills, the ktui Rex terminal client (Inbox, Graph, Findings, Overview), and the krakozhia CLI connected over no-auth HTTPS at https://kb.lab.rustatian.me to the wodka Kubernetes cluster running krakozhia-server on port 8080, PostgreSQL 19 (6 tables with JSONB reviews, pgvector, and pg_trgm), RustFS S3 object storage, Temporal Server running one ReviewWorkflow with typed deterministic activities, and isolated krakozhia-worker pods for agy and codex.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -12,7 +12,7 @@
       .body { font-size: 11px; fill: #141918; }
       .muted { font-size: 10.2px; fill: #4a5552; }
       .code { font-size: 10px; fill: #141918; }
-      .edge-lbl { font-size: 9.8px; font-weight: 600; fill: #4a5552; paint-order: stroke; stroke: #f6f7f5; stroke-width: 3px; stroke-linejoin: round; }
+      .edge-lbl { font-size: 9.6px; font-weight: 600; fill: #4a5552; paint-order: stroke; stroke: #f6f7f5; stroke-width: 3px; stroke-linejoin: round; }
     </style>
     <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4a5552"/>
@@ -26,6 +26,9 @@
     <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#5b3491"/>
     </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8f4f0e"/>
+    </marker>
   </defs>
 
   <!-- Outer Canvas -->
@@ -33,7 +36,7 @@
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">System Architecture</text>
-  <text x="28" y="53" class="sans subtitle">Rust 2024 workspace on wodka Kubernetes, Zot images, HTTP/JSON + SSE on :8080, ktui for Rex, and kb/ Markdown rules.</text>
+  <text x="28" y="53" class="sans subtitle">Rust 2024 workspace on wodka Kubernetes, Zot images, HTTP/JSON + SSE on :8080, single ReviewWorkflow, 6 PG tables, and RustFS S3.</text>
   <line x1="28" y1="66" x2="1092" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column 1 Header -->
@@ -79,8 +82,8 @@
   <text x="42" y="437" class="mono code">krakozhia healthcheck [--url URL]</text>
   <text x="42" y="453" class="sans muted">Default: https://kb.lab.rustatian.me</text>
 
-  <!-- Column 2 (Cluster): krakozhia-server -->
-  <rect x="410" y="112" width="300" height="248" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.8"/>
+  <!-- Column 2A (Cluster): krakozhia-server -->
+  <rect x="410" y="112" width="300" height="236" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.8"/>
   <path d="M 410 122 Q 410 112 420 112 L 700 112 Q 710 112 710 122 L 710 140 L 410 140 Z" fill="#e7f0fb"/>
   <text x="426" y="130" class="mono card-title" fill="#1c559c">krakozhia-server</text>
   <text x="694" y="130" text-anchor="end" class="sans" font-size="10.2" fill="#1c559c">Rust 2024</text>
@@ -88,30 +91,36 @@
   <rect x="424" y="148" width="272" height="68" rx="7" fill="#f6f9fd" stroke="#bfd4ef" stroke-width="1"/>
   <text x="436" y="165" class="sans card-title" font-size="11.5" fill="#1c559c">HTTP Listener (:8080, no auth)</text>
   <text x="436" y="181" class="mono code">/mcp (13 tools: 5 review, 8 KB, rmcp)</text>
-  <text x="436" y="195" class="mono code">/api/v1/* (reviews, skills, kb, SSE)</text>
+  <text x="436" y="195" class="mono code">/api/v1/reviews/{id}/audits/* (SSE)</text>
   <text x="436" y="209" class="mono code">/reviews/{id}  /healthz  /metrics</text>
 
-  <rect x="424" y="226" width="272" height="66" rx="7" fill="#f7f4fc" stroke="#cbb9e6" stroke-width="1"/>
-  <text x="436" y="243" class="sans card-title" font-size="11.5" fill="#5b3491">In-Process Workflow Worker</text>
-  <text x="436" y="259" class="mono code">krakozhia-review-workflow</text>
-  <text x="436" y="273" class="sans muted">ReviewAuditWorkflow, RetryAuditNodeWorkflow</text>
-  <text x="436" y="286" class="sans muted">gate, validate_anchors, finalize</text>
+  <rect x="424" y="224" width="272" height="62" rx="7" fill="#f7f4fc" stroke="#cbb9e6" stroke-width="1"/>
+  <text x="436" y="241" class="sans card-title" font-size="11.5" fill="#5b3491">In-Process Workflow Worker</text>
+  <text x="436" y="257" class="mono code">krakozhia-review-workflow</text>
+  <text x="436" y="272" class="sans muted">ReviewWorkflow (#[query]), save_audit_result</text>
 
-  <rect x="424" y="302" width="272" height="46" rx="7" fill="#e4f1ef" stroke="#8fc4be" stroke-width="1"/>
-  <text x="436" y="319" class="sans card-title" font-size="11.5" fill="#185c56">lan-gateway TLS Route</text>
-  <text x="436" y="335" class="mono code">https://kb.lab.rustatian.me -&gt; :8080</text>
+  <rect x="424" y="294" width="272" height="42" rx="7" fill="#e4f1ef" stroke="#8fc4be" stroke-width="1"/>
+  <text x="436" y="311" class="sans card-title" font-size="11.5" fill="#185c56">lan-gateway TLS Route</text>
+  <text x="436" y="326" class="mono code">https://kb.lab.rustatian.me -&gt; :8080</text>
+
+  <!-- Column 2B (Cluster): RustFS S3 -->
+  <rect x="410" y="376" width="300" height="90" rx="10" fill="#ffffff" stroke="#d9b282" stroke-width="1.5"/>
+  <path d="M 410 386 Q 410 376 420 376 L 700 376 Q 710 376 710 386 L 710 404 L 410 404 Z" fill="#fdf2e4"/>
+  <text x="426" y="394" class="sans card-title" fill="#8f4f0e">RustFS (S3 Object Store)</text>
+  <text x="694" y="394" text-anchor="end" class="mono" font-size="10" fill="#8f4f0e">:9000</text>
+  <text x="426" y="421" class="mono code">revisions/{id}/{rev}/snapshot.tar.zst</text>
+  <text x="426" y="437" class="mono code">skills/{name}/{sha256}.tar.zst</text>
+  <text x="426" y="453" class="mono code">audits/{id}/manifest|steps|synthesis|prompts</text>
 
   <!-- Column 3A (Cluster): PostgreSQL 19 -->
-  <rect x="766" y="112" width="310" height="124" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>
+  <rect x="766" y="112" width="310" height="120" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>
   <path d="M 766 122 Q 766 112 776 112 L 1066 112 Q 1076 112 1076 122 L 1076 140 L 766 140 Z" fill="#efe9f9"/>
   <text x="780" y="130" class="sans card-title" fill="#5b3491">PostgreSQL 19 (CNPG)</text>
-  <text x="1062" y="130" text-anchor="end" class="mono" font-size="10" fill="#5b3491">12 tables</text>
-  <text x="780" y="154" class="mono code">reviews  review_revisions  review_files</text>
-  <text x="780" y="168" class="mono code">review_audits  review_audit_runs</text>
-  <text x="780" y="182" class="mono code">review_findings  review_audit_prompt_history</text>
-  <text x="780" y="196" class="mono code">review_skills  +  RustFS S3 (tar.zst)</text>
-  <text x="780" y="210" class="mono code">kb_projects  kb_documents  kb_chunks</text>
-  <text x="780" y="222" class="mono code">kb_benchmarks  (pgvector + pg_trgm + FTS)</text>
+  <text x="1062" y="130" text-anchor="end" class="mono" font-size="10" fill="#5b3491">6 tables</text>
+  <text x="780" y="158" class="mono code">reviews (id, project, status, state JSONB)</text>
+  <text x="780" y="176" class="mono code">review_skills (metadata + artifact_key)</text>
+  <text x="780" y="196" class="mono code">kb_projects  kb_documents</text>
+  <text x="780" y="213" class="mono code">kb_chunks  kb_benchmarks (pgvector + FTS)</text>
 
   <!-- Column 3B (Cluster): Temporal Server -->
   <rect x="766" y="246" width="310" height="96" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
@@ -120,16 +129,16 @@
   <text x="1062" y="264" text-anchor="end" class="mono" font-size="10" fill="#1c559c">:7233</text>
   <text x="780" y="292" class="mono code">krakozhia-review-workflow</text>
   <text x="780" y="308" class="mono code">krakozhia-review-agy / -codex</text>
-  <text x="780" y="326" class="sans muted">Bounded workflows, heartbeats, retries</text>
+  <text x="780" y="326" class="sans muted">1 workflow, typed deterministic activities</text>
 
   <!-- Column 3C (Cluster): Worker Pods -->
   <rect x="766" y="366" width="310" height="100" rx="10" fill="#ffffff" stroke="#96c7b1" stroke-width="1.5"/>
   <path d="M 766 376 Q 766 366 776 366 L 1066 366 Q 1076 366 1076 376 L 1076 394 L 766 394 Z" fill="#e7f5ed"/>
   <text x="780" y="384" class="sans card-title" fill="#1b6e42">krakozhia-worker Pods</text>
   <text x="1062" y="384" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">agy &amp; codex</text>
-  <text x="780" y="409" class="sans muted">worker-agy: isolated HOME, KEDA 0 to 4</text>
-  <text x="780" y="424" class="sans muted">worker-codex: PVC .codex, concurrency 1</text>
-  <text x="780" y="439" class="sans muted">Snapshot + IMPACT.md + SHA-256 skills</text>
+  <text x="780" y="409" class="sans muted">worker-agy: plan, general, 5 specialists, synth</text>
+  <text x="780" y="424" class="sans muted">worker-codex: codex_review, concurrency 1</text>
+  <text x="780" y="439" class="sans muted">Immutable snapshot + job review.json/skills</text>
   <text x="780" y="454" class="sans muted">No DB DSN, API token, or GitHub token</text>
 
   <!-- Edges: Clients -> Server -->
@@ -141,18 +150,25 @@
 
   <path d="M 342 404 L 382 404 L 382 202 L 410 202" fill="none" stroke="#1b6e42" stroke-width="1.5" marker-end="url(#arr-slate)"/>
 
-  <!-- Edges: Server -> PostgreSQL & Temporal -->
-  <path d="M 710 175 L 766 175" fill="none" stroke="#5b3491" stroke-width="1.5" marker-end="url(#arr-purple)"/>
-  <text x="738" y="167" text-anchor="middle" class="sans edge-lbl">sqlx</text>
+  <!-- Edges: Server -> PostgreSQL, Temporal, RustFS -->
+  <path d="M 710 172 L 766 172" fill="none" stroke="#5b3491" stroke-width="1.5" marker-end="url(#arr-purple)"/>
+  <text x="738" y="164" text-anchor="middle" class="sans edge-lbl">sqlx</text>
 
   <path d="M 710 278 L 766 278" fill="none" stroke="#1c559c" stroke-width="1.5" marker-end="url(#arr-blue)"/>
   <text x="738" y="270" text-anchor="middle" class="sans edge-lbl">Temporal</text>
+
+  <path d="M 560 348 L 560 376" fill="none" stroke="#8f4f0e" stroke-width="1.4" marker-end="url(#arr-amber)"/>
+  <text x="568" y="366" text-anchor="start" class="sans edge-lbl">S3</text>
 
   <!-- Edge: Workers -> Temporal -->
   <path d="M 921 366 L 921 342" fill="none" stroke="#4a5552" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-slate)"/>
   <text x="930" y="357" text-anchor="start" class="sans edge-lbl">activity poll</text>
 
-  <!-- Edge: Workers -> Server HTTP -->
-  <path d="M 766 416 L 560 416 L 560 360" fill="none" stroke="#1b6e42" stroke-width="1.4" marker-end="url(#arr-slate)"/>
-  <text x="663" y="408" text-anchor="middle" class="sans edge-lbl">HTTP :8080 (progress) + RustFS S3</text>
+  <!-- Edge: Workers -> RustFS -->
+  <path d="M 766 420 L 710 420" fill="none" stroke="#8f4f0e" stroke-width="1.4" marker-end="url(#arr-amber)"/>
+  <text x="738" y="412" text-anchor="middle" class="sans edge-lbl">S3</text>
+
+  <!-- Edge: Workers -> Server HTTP (progress) -->
+  <path d="M 766 384 L 738 384 L 738 202 L 710 202" fill="none" stroke="#1b6e42" stroke-width="1.4" marker-end="url(#arr-slate)"/>
+  <text x="738" y="354" text-anchor="middle" class="sans edge-lbl">HTTP :8080 (progress)</text>
 </svg>
