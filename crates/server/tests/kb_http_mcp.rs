@@ -22,7 +22,7 @@ struct TestServer {
     addr: std::net::SocketAddr,
     client: reqwest::Client,
     shutdown: CancellationToken,
-    handle: JoinHandle<()>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl TestServer {
@@ -41,7 +41,7 @@ impl TestServer {
             addr,
             client: reqwest::Client::new(),
             shutdown,
-            handle,
+            handle: Some(handle),
         }
     }
 
@@ -61,9 +61,20 @@ impl TestServer {
         (status, bytes)
     }
 
-    async fn stop(self) {
+    async fn stop(mut self) {
         self.shutdown.cancel();
-        let _ = self.handle.await;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
     }
 }
 
@@ -182,6 +193,50 @@ async fn kb_http_and_mcp_round_trip_with_lexical_fallback() {
     let mcp_search: KbSearchResponse = serde_json::from_str(text).unwrap();
     assert_eq!(mcp_search.hits.len(), 1);
     assert_eq!(mcp_search.hits[0].doc_id, doc.id);
+    let structured: KbSearchResponse =
+        serde_json::from_value(mcp_json["result"]["structuredContent"].clone()).unwrap();
+    assert_eq!(structured.hits.len(), 1);
+    assert_eq!(structured.hits[0].doc_id, doc.id);
+
+    // Non-trivial validation glue: benchmarks/compare rejects missing baseline; kb_get_doc rejects missing selector.
+    let (cmp_status, _) = server
+        .send(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/kb/benchmarks/compare?project=krakozhia")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(cmp_status, StatusCode::BAD_REQUEST);
+
+    let (get_err_status, get_err_body) = server
+        .send(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "kb_get_doc",
+                            "arguments": {}
+                        }
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(get_err_status, StatusCode::OK);
+    let get_err_json: Value = serde_json::from_slice(&get_err_body).unwrap();
+    assert!(
+        get_err_json["error"].is_object() || get_err_json["result"]["isError"] == Value::Bool(true)
+    );
 
     server.stop().await;
     db.drop_schema().await;
@@ -289,7 +344,120 @@ async fn kb_store_hybrid_search_hierarchy_unchanged_doc_benchmarks_and_secrets()
     assert_eq!(unchanged.embedded_chunks, 1);
     assert_eq!(unchanged.document.kind, KbDocumentKind::Note);
 
-    // Hybrid search from parent scope finds child doc via vector + FTS + trgm RRF.
+    // Distinct docs isolate vector-only, FTS-only, trigram fallback, and per-doc deduplication.
+    let vec_only_doc = db
+        .store
+        .upsert_kb_document_with_chunks(KbDocUpsertInput {
+            project_slug: "child".to_string(),
+            kind: KbDocumentKind::Note,
+            title: "Semantic Cluster".to_string(),
+            source_ref: "arch/semantic".to_string(),
+            body_md: "Completely unrelated lexical tokens alpha beta gamma.",
+            tags: vec!["rrf".to_string()],
+            content_sha256: "vecsha".to_string(),
+            embedding_model: "gemini-embedding-2".to_string(),
+            chunks: vec![
+                KbChunkWrite {
+                    chunk_index: 0,
+                    heading: "Chunk Zero".to_string(),
+                    content: "Completely unrelated lexical tokens alpha beta gamma.".to_string(),
+                    embedding: Some(unit_embedding(7)),
+                },
+                KbChunkWrite {
+                    chunk_index: 1,
+                    heading: "Chunk One".to_string(),
+                    content: "Another semantic chunk for deduplication verification.".to_string(),
+                    embedding: Some(unit_embedding(7)),
+                },
+            ],
+        })
+        .await
+        .unwrap();
+
+    let trgm_doc = db
+        .store
+        .upsert_kb_document_with_chunks(KbDocUpsertInput {
+            project_slug: "child".to_string(),
+            kind: KbDocumentKind::Note,
+            title: "Trigram Target".to_string(),
+            source_ref: "arch/trgm".to_string(),
+            body_md: "Kubernetes statefulset rollout configuration.",
+            tags: vec!["rrf".to_string()],
+            content_sha256: "trgmsha".to_string(),
+            embedding_model: String::new(),
+            chunks: vec![KbChunkWrite {
+                chunk_index: 0,
+                heading: "Rollout".to_string(),
+                content: "Kubernetes statefulset rollout configuration.".to_string(),
+                embedding: None,
+            }],
+        })
+        .await
+        .unwrap();
+
+    // 1. Vector-only query matches vec_only_doc (no lexical overlap) and deduplicates its 2 chunks.
+    let vec_hits = db
+        .store
+        .search_kb(&KbSearchParams {
+            query: "zzzznomatchword".to_string(),
+            query_embedding: Some(unit_embedding(7)),
+            project_slug: Some("root".to_string()),
+            include_parents: false,
+            include_children: true,
+            kind: Some(KbDocumentKind::Note),
+            tags: vec!["rrf".to_string()],
+            limit: 5,
+        })
+        .await
+        .unwrap();
+    assert_eq!(vec_hits.len(), 2);
+    assert_eq!(vec_hits[0].doc_id, vec_only_doc.id);
+    assert_eq!(
+        vec_hits
+            .iter()
+            .filter(|h| h.doc_id == vec_only_doc.id)
+            .count(),
+        1
+    );
+    assert!(vec_hits.iter().all(|h| h.doc_id != trgm_doc.id));
+
+    // 2. Typo query with no embedding triggers pg_trgm fallback when FTS returns 0 rows.
+    let trgm_hits = db
+        .store
+        .search_kb(&KbSearchParams {
+            query: "kubernetis statefulset".to_string(),
+            query_embedding: None,
+            project_slug: Some("root".to_string()),
+            include_parents: false,
+            include_children: true,
+            kind: Some(KbDocumentKind::Note),
+            tags: vec!["rrf".to_string()],
+            limit: 5,
+        })
+        .await
+        .unwrap();
+    assert_eq!(trgm_hits.len(), 1);
+    assert_eq!(trgm_hits[0].doc_id, trgm_doc.id);
+
+    // 3. Stemmed FTS-only query with no embedding matches `doc` via tsvector stemming.
+    let fts_hits = db
+        .store
+        .search_kb(&KbSearchParams {
+            query: "trigrams".to_string(),
+            query_embedding: None,
+            project_slug: Some("root".to_string()),
+            include_parents: false,
+            include_children: true,
+            kind: Some(KbDocumentKind::Note),
+            tags: vec!["rrf".to_string()],
+            limit: 5,
+        })
+        .await
+        .unwrap();
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].doc_id, doc.id);
+
+    // 4. Hybrid query where `doc` matches both vector(3) and FTS ranks `doc` first.
     let hits = db
         .store
         .search_kb(&KbSearchParams {
@@ -304,7 +472,7 @@ async fn kb_store_hybrid_search_hierarchy_unchanged_doc_benchmarks_and_secrets()
         })
         .await
         .unwrap();
-    assert_eq!(hits.len(), 1);
+    assert!(!hits.is_empty());
     assert_eq!(hits[0].doc_id, doc.id);
     assert!(hits[0].score > 0.0);
 
@@ -364,4 +532,28 @@ async fn kb_store_hybrid_search_hierarchy_unchanged_doc_benchmarks_and_secrets()
     assert!((ms_delta.delta - (-50.0)).abs() < 1e-6);
 
     db.drop_schema().await;
+}
+
+#[tokio::test]
+async fn test_db_drop_cleans_schema_without_deadlock_on_current_thread_runtime() {
+    let verifier = TestDb::new().await;
+    let dropped_schema = {
+        let ephemeral = TestDb::new().await;
+        let name = ephemeral.schema_name().to_string();
+        // Force an active connection on the current-thread runtime before dropping without drop_schema().
+        let _ = ephemeral.store.list_kb_projects(None).await.unwrap();
+        name
+    };
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM information_schema.schemata WHERE schema_name = $1)",
+    )
+    .bind(&dropped_schema)
+    .fetch_one(verifier.store.pool())
+    .await
+    .unwrap();
+    assert!(
+        !exists,
+        "TestDb::drop must remove temporary schema {dropped_schema} without hanging"
+    );
+    verifier.drop_schema().await;
 }

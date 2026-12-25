@@ -1,7 +1,9 @@
 //! Shared PostgreSQL integration test harness using isolated per-test schemas.
 
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{AssertSqlSafe, Executor as _, PgPool};
+use std::time::Duration;
+
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPoolOptions};
+use sqlx::{AssertSqlSafe, Connection as _, Executor as _, PgPool};
 use uuid::Uuid;
 
 use crate::Store;
@@ -11,6 +13,7 @@ pub struct TestDb {
     /// Store connected with `search_path` pinned to this test's schema.
     pub store: Store,
     admin_pool: PgPool,
+    base_opts: PgConnectOptions,
     schema: String,
     cleaned: bool,
 }
@@ -28,6 +31,11 @@ impl TestDb {
     /// Panics if `KRAKOZHIA_TEST_DSN` is unset or empty.
     pub async fn new_before(stop_before: &str) -> Self {
         Self::new_inner(Some(stop_before)).await
+    }
+
+    /// Returns the isolated PostgreSQL schema name for assertions in integration tests.
+    pub fn schema_name(&self) -> &str {
+        &self.schema
     }
 
     async fn new_inner(stop_before: Option<&str>) -> Self {
@@ -76,7 +84,7 @@ impl TestDb {
                     Ok(())
                 })
             })
-            .connect_with(base_opts)
+            .connect_with(base_opts.clone())
             .await
             .expect("connect schema pool");
 
@@ -91,6 +99,7 @@ impl TestDb {
         Self {
             store,
             admin_pool,
+            base_opts,
             schema,
             cleaned: false,
         }
@@ -114,24 +123,27 @@ impl TestDb {
 impl Drop for TestDb {
     fn drop(&mut self) {
         if !self.cleaned {
-            let store_pool = self.store.pool().clone();
-            let admin_pool = self.admin_pool.clone();
+            let base_opts = self.base_opts.clone();
             let schema = self.schema.clone();
-            // Run fallback cleanup on a dedicated thread so a panicking #[tokio::test] runtime
-            // cannot cancel the drop task and leak test schemas.
+            // Open a fresh connection on a dedicated runtime so unwinding a current-thread
+            // #[tokio::test] never polls pools registered on the blocked test reactor.
             let _ = std::thread::spawn(move || {
                 if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
                     rt.block_on(async move {
-                        store_pool.close().await;
-                        let _ = admin_pool
-                            .execute(AssertSqlSafe(format!(
-                                "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
-                            )))
-                            .await;
-                        admin_pool.close().await;
+                        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                            if let Ok(mut conn) = PgConnection::connect_with(&base_opts).await {
+                                let _ = conn
+                                    .execute(AssertSqlSafe(format!(
+                                        "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
+                                    )))
+                                    .await;
+                                let _ = conn.close().await;
+                            }
+                        })
+                        .await;
                     });
                 }
             })

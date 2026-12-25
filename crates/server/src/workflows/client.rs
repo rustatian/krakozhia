@@ -1,4 +1,4 @@
-//! Temporal client handle hosting the always-on `ReviewWorkflow` worker.
+//! Temporal client handle hosting the always-on workflow worker (`ReviewWorkflow` and `AuditPassWorkflow`).
 
 use std::future::Future;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use temporalio_client::Client;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use thiserror::Error;
 
+use super::audit_pass::AuditPassWorkflow;
 use super::review::ReviewWorkflow;
 
 /// Error returned when connecting to Temporal or running the workflow worker.
@@ -63,7 +64,7 @@ impl TemporalHandle {
         })
     }
 
-    /// Hosts the workflow task queue worker serving only `ReviewWorkflow`.
+    /// Hosts the workflow task queue worker serving `ReviewWorkflow` and `AuditPassWorkflow`.
     pub async fn run_workflow_worker(
         self,
         shutdown: impl Future<Output = ()>,
@@ -71,6 +72,8 @@ impl TemporalHandle {
         let worker_options = WorkerOptions::new(&self.task_queue)
             .register_workflow::<ReviewWorkflow>()
             .map_err(|err| WorkflowError::Other(format!("register ReviewWorkflow: {err}")))?
+            .register_workflow::<AuditPassWorkflow>()
+            .map_err(|err| WorkflowError::Other(format!("register AuditPassWorkflow: {err}")))?
             .build();
 
         let worker = Worker::new(&self.runtime, self.client, worker_options)
