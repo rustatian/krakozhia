@@ -53,7 +53,7 @@
       "name": "use-modern-go",
       "source": "$AGENTS_SKILLS",
       "languages": ["go"],
-      "path_patterns": ["**/*.go", "**/go.mod"],
+      "path_patterns": ["**/*.go", "**/go.mod", "**/go.work"],
       "lenses": ["correctness-security", "standards-simplification", "tests-verification"]
     },
     {

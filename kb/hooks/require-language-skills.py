@@ -9,7 +9,7 @@ from pathlib import Path
 RUST_EXTENSIONS = frozenset({".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"})
 RUST_FILENAMES = frozenset({"Cargo.toml"})
 GO_EXTENSIONS = frozenset({".go"})
-GO_FILENAMES = frozenset({"go.mod"})
+GO_FILENAMES = frozenset({"go.mod", "go.work"})
 SWIFT_EXTENSIONS = frozenset({".swift", ".xcconfig", ".pbxproj"})
 
 READ_TOOLS = frozenset({"read_file"})

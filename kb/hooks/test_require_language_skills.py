@@ -174,6 +174,24 @@ class RequireLanguageSkillsHookTest(unittest.TestCase):
                     ["run-tool.sh list"],
                 ),
                 (
+                    "go_work_without_reads_denies",
+                    "/repo/go.work",
+                    [],
+                    "deny",
+                    ["go-rules/SKILL.md", "use-modern-go/SKILL.md", "run-tool.sh list"],
+                ),
+                (
+                    "go_work_with_reads_and_run_command_allows",
+                    "/repo/go.work",
+                    [
+                        make_read_entry(go_rules),
+                        make_read_entry(modern_go),
+                        make_run_entry(modern_go_cmd),
+                    ],
+                    "allow",
+                    [],
+                ),
+                (
                     "swift_without_reads_denies",
                     "/repo/App/View.swift",
                     [],
