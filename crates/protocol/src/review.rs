@@ -140,7 +140,7 @@ impl_str_enum!(FileChangeType, "change_type", {
 });
 
 /// Top-level metadata for a pre-push code review.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Review {
     /// Review identifier.
     pub id: String,
@@ -296,7 +296,7 @@ pub struct ReviewDiagram {
 }
 
 /// Full metadata and notes for one review revision.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewRevision {
     /// Owning review identifier.
     pub review_id: String,
@@ -381,7 +381,7 @@ pub struct ReviewFileInput {
 }
 
 /// Persisted review file including diff and full before/after content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewFile {
     /// Database row identifier.
     pub id: i64,

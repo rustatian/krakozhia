@@ -658,6 +658,9 @@ pub struct SynthesizerCluster {
     /// Duplicate finding identifiers merged into the canonical entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub duplicate_ids: Vec<i64>,
+    /// Reviewer and specialist node keys that agreed on this root cause.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub found_by_nodes: Vec<String>,
 }
 
 /// Auto-dismissal entry emitted by the synthesizer.
