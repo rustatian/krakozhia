@@ -116,9 +116,6 @@ impl ProgressClient {
         step: ReviewStep,
         update: &RunProgressUpdate,
     ) {
-        if self.base_url.is_empty() {
-            return;
-        }
         let url = format!(
             "{}/api/v1/reviews/{}/audits/{}/steps/{}/progress",
             self.base_url,

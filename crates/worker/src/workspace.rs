@@ -148,11 +148,6 @@ impl LocalCache {
         }
     }
 
-    /// Removes unreferenced child directories under `subdir` (`"snapshots"` or `"skills"`).
-    pub async fn evict_unused_under(&self, subdir: &str) -> Result<usize, WorkspaceError> {
-        self.evict_unused_excess(subdir, 0).await
-    }
-
     /// Keeps up to `keep_newest` idle entries under `subdir` and deletes the rest safely.
     pub async fn evict_unused_excess(
         &self,
@@ -206,12 +201,6 @@ impl LocalCache {
         })
         .await
         .map_err(WorkspaceError::from)
-    }
-
-    /// Returns true if `path` currently has at least one active lease.
-    pub fn is_leased(&self, path: &Path) -> bool {
-        let guard = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.get(path).copied().unwrap_or(0) > 0
     }
 
     async fn ensure_extracted<F, Fut>(

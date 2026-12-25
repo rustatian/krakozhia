@@ -43,16 +43,11 @@ struct IsolatedAuthLink {
 pub struct IsolatedReviewerHome {
     /// Environment overrides (`HOME`, `XDG_CONFIG_HOME` or `CODEX_HOME`).
     pub env: Vec<(String, String)>,
-    codex_home: Option<PathBuf>,
+    pub(crate) codex_home: Option<PathBuf>,
     auth_links: Vec<IsolatedAuthLink>,
 }
 
 impl IsolatedReviewerHome {
-    /// Returns the isolated `CODEX_HOME` directory when running `codex`.
-    pub fn codex_profile_dir(&self) -> Option<&Path> {
-        self.codex_home.as_deref()
-    }
-
     /// Syncs back refreshed non-empty auth files on Tokio's blocking pool.
     pub async fn sync_back_auth_async(&self) -> Result<(), IsolateError> {
         if self.auth_links.is_empty() {

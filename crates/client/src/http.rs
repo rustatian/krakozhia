@@ -33,8 +33,7 @@ impl KrakozhiaClient {
         Self::connect_with_timeout(server_url, DEFAULT_RPC_TIMEOUT)
     }
 
-    /// Creates a client with a custom per-request RPC timeout.
-    pub fn connect_with_timeout(server_url: &str, timeout: Duration) -> Result<Self, ClientError> {
+    fn connect_with_timeout(server_url: &str, timeout: Duration) -> Result<Self, ClientError> {
         let base_url = normalize_server_url(server_url)?;
         let http = Client::builder().gzip(true).timeout(timeout).build()?;
         let stream_http = Client::builder()
@@ -46,11 +45,6 @@ impl KrakozhiaClient {
             http,
             stream_http,
         })
-    }
-
-    /// Returns the normalized base URL without a trailing slash.
-    pub fn base_url(&self) -> &str {
-        &self.base_url
     }
 }
 

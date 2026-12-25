@@ -22,7 +22,7 @@ use temporalio_macros::{activities, activity_definitions};
 use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
-use crate::events::{AuditEventPublisher, AuditPublisher as _};
+use crate::events::AuditEventPublisher;
 
 const MAX_CONCURRENT_STEP_READS: usize = 8;
 

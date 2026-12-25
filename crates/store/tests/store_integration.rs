@@ -289,8 +289,11 @@ async fn skill_metadata_supports_optimistic_overlay_cas() {
         .upsert_skill_metadata(&UpsertSkillMetadataParams {
             name: "rust-rules".to_string(),
             description: "Rust rules".to_string(),
-            languages: Some(vec!["rust".to_string()]),
-            overlay_md: Some("v1".to_string()),
+            metadata: krakozhia_store::ValidatedSkillMetadata {
+                languages: Some(vec!["rust".to_string()]),
+                overlay_md: Some("v1".to_string()),
+                ..Default::default()
+            },
             content_hash: hash.clone(),
             artifact_key: format!("skills/rust-rules/{hash}.tar.zst"),
             file_count: 1,

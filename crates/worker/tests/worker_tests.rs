@@ -164,8 +164,7 @@ async fn cache_lease_protects_active_dirs_from_eviction_and_skips_missing_skill(
     let l1 = l1.unwrap();
     let l2 = l2.unwrap();
     assert_eq!(l1.path(), l2.path());
-    assert!(cache.is_leased(l1.path()));
-    assert_eq!(cache.evict_unused_under("snapshots").await.unwrap(), 0);
+    assert_eq!(cache.evict_unused_excess("snapshots", 0).await.unwrap(), 0);
     assert!(l1.path().exists());
 
     assert!(
@@ -179,7 +178,7 @@ async fn cache_lease_protects_active_dirs_from_eviction_and_skips_missing_skill(
     drop(l1);
     let path = l2.path().to_path_buf();
     drop(l2);
-    assert_eq!(cache.evict_unused_under("snapshots").await.unwrap(), 1);
+    assert_eq!(cache.evict_unused_excess("snapshots", 0).await.unwrap(), 1);
     assert!(!path.exists());
 }
 
@@ -195,7 +194,7 @@ async fn oversized_stdout_line_terminates_child_without_hanging() {
         ),
     );
     let opts = ReviewerRunOptions {
-        reviewer: "agy".to_string(),
+        reviewer: ReviewerKind::Agy,
         binary: script,
         prompt: "hi".to_string(),
         work_dir: tmp.path().to_path_buf(),

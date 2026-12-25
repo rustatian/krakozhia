@@ -52,8 +52,7 @@ impl ClientError {
         }
     }
 
-    /// Returns true when an agent watch stream should stop immediately.
-    pub fn is_permanent_watch_error(&self) -> bool {
+    pub(crate) fn is_permanent_watch_error(&self) -> bool {
         matches!(
             self,
             Self::Http {

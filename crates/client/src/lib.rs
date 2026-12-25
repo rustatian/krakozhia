@@ -17,6 +17,5 @@ pub use reviews::{
 };
 pub use skills::ListSkillsParams;
 pub use sse::{
-    DEFAULT_INITIAL_BACKOFF, MAX_RECONNECT_BACKOFF, ReviewStreamItem, STREAM_HEALTHY_RESET_AFTER,
-    StreamEvent, StreamSubscription, WorkspaceRequest, WorkspaceStreamItem, next_backoff,
+    ReviewStreamItem, StreamEvent, StreamSubscription, WorkspaceRequest, WorkspaceStreamItem,
 };

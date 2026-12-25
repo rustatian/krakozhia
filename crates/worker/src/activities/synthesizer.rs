@@ -10,22 +10,25 @@ use krakozhia_protocol::finding::{
     ReviewFinding, ReviewFindingHumanDecision, ReviewFindingTriageStatus,
 };
 use krakozhia_protocol::temporal::{StepFindingsOutput, SynthesisOutcome, SynthesizeInput};
-use krakozhia_review_graph::{build_synthesizer_prompt, synthesizer_output_schema_json};
+use krakozhia_review_graph::{
+    build_synthesizer_prompt, flatten_duplicate_edges, synthesizer_output_schema_json,
+};
 use temporalio_sdk::activities::ActivityError;
 
 use super::WorkerState;
-use crate::cli::{RunnerError, decode_structured_json};
+use crate::cli::decode_structured_json;
 use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
 use crate::runner::{
-    FailureAction, JobSetup, classify_attempt_failure, failure_to_activity_error,
-    non_retryable_invalid, prepare_cli_job, run_agy_cli_job,
+    FailureAction, JobSetup, ResolvedCliFailure, classify_output_failure,
+    failure_to_activity_error, non_retryable_invalid, prepare_cli_job, resolve_cli_result,
+    run_agy_cli_job,
 };
 
 const DEFAULT_SYNTH_MAX_ATTEMPTS: u32 = 2;
 const MAX_CONCURRENT_STEP_FETCHES: usize = 8;
 
-/// Merges step outputs, runs `agy`, and uploads synthesis JSON.
+/// Merges step outputs, runs `agy`, flattens duplicate chains, and uploads synthesis JSON.
 pub async fn run_synthesize_findings<R: ActivityRuntime>(
     state: &WorkerState,
     rt: R,
@@ -118,7 +121,7 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
             extra_file: Some(("RAW_FINDINGS.json".to_string(), raw_json)),
             default_max_attempts: DEFAULT_SYNTH_MAX_ATTEMPTS,
             skill_filter: None,
-            host_home_override: None,
+            preloaded_manifest: None,
         },
     )
     .await?;
@@ -131,43 +134,28 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
     );
     let exec = run_agy_cli_job(state, &job, prompt).await;
 
-    let cli_res = match exec.result {
+    let cli_res = match resolve_cli_result(job.attempt, job.max_attempts, exec.result) {
         Ok(res) => res,
-        Err(RunnerError::Cancelled) => {
+        Err(ResolvedCliFailure::Cancelled) => {
             job.cleanup(state).await;
             return Err(ActivityError::cancelled());
         }
-        Err(RunnerError::Exit { message, result }) => {
-            let action =
-                classify_attempt_failure(job.attempt, job.max_attempts, &message, &result.stderr);
+        Err(ResolvedCliFailure::Terminal(error)) => {
             job.cleanup(state).await;
-            return match action {
-                FailureAction::Terminal(error) => Ok(SynthesisOutcome::Failed {
-                    error,
-                    session_id: exec.session_id,
-                    started_at: Some(exec.started_at),
-                    finished_at: Some(exec.finished_at),
-                }),
-                other => Err(failure_to_activity_error(other)),
-            };
+            return Ok(SynthesisOutcome::Failed {
+                error,
+                session_id: exec.session_id,
+                started_at: Some(exec.started_at),
+                finished_at: Some(exec.finished_at),
+            });
         }
-        Err(err) => {
-            let action =
-                classify_attempt_failure(job.attempt, job.max_attempts, &err.to_string(), "");
+        Err(ResolvedCliFailure::Retryable(err)) => {
             job.cleanup(state).await;
-            return match action {
-                FailureAction::Terminal(error) => Ok(SynthesisOutcome::Failed {
-                    error,
-                    session_id: exec.session_id,
-                    started_at: Some(exec.started_at),
-                    finished_at: Some(exec.finished_at),
-                }),
-                other => Err(failure_to_activity_error(other)),
-            };
+            return Err(err);
         }
     };
 
-    let output: SynthesizerOutput =
+    let mut output: SynthesizerOutput =
         match decode_structured_json::<SynthesizerOutput>(&cli_res.final_text)
             .map_err(|e| format!("{e}: {}", cli_res.final_text))
             .and_then(|out| {
@@ -176,7 +164,7 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
             }) {
             Ok(out) => out,
             Err(err) => {
-                let action = classify_attempt_failure(job.attempt, job.max_attempts, &err, "");
+                let action = classify_output_failure(job.attempt, job.max_attempts, &err);
                 job.cleanup(state).await;
                 return match action {
                     FailureAction::Terminal(error) => Ok(SynthesisOutcome::Failed {
@@ -189,6 +177,7 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
                 };
             }
         };
+    output.clusters = flatten_duplicate_edges(&output.clusters);
 
     job.reporter.push_now("Uploading synthesis").await;
     let output_key = match ArtifactKey::audit_synthesis(&input.audit_id, &job.token) {
@@ -198,18 +187,7 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
             return Err(non_retryable_invalid(err.to_string()));
         }
     };
-    let encoded = match serde_json::to_vec(&output) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            job.cleanup(state).await;
-            return Err(ActivityError::from(std::io::Error::other(err.to_string())));
-        }
-    };
-    if let Err(err) = state
-        .artifacts
-        .put_bytes(&output_key, bytes::Bytes::from(encoded))
-        .await
-    {
+    if let Err(err) = state.artifacts.put_json(&output_key, &output).await {
         job.cleanup(state).await;
         return Err(ActivityError::from(std::io::Error::other(format!(
             "upload synthesis output: {err}"

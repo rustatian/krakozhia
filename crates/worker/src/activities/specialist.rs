@@ -9,10 +9,9 @@ use krakozhia_review_graph::{
 use temporalio_sdk::activities::ActivityError;
 
 use super::WorkerState;
-use super::codex::finish_step_execution;
 use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
-use crate::runner::{JobSetup, prepare_cli_job, run_agy_cli_job};
+use crate::runner::{JobSetup, finish_step_execution, prepare_cli_job, run_agy_cli_job};
 
 const DEFAULT_AGY_MAX_ATTEMPTS: u32 = 3;
 
@@ -40,7 +39,7 @@ pub async fn run_general_review<R: ActivityRuntime>(
             extra_file: None,
             default_max_attempts: DEFAULT_AGY_MAX_ATTEMPTS,
             skill_filter: None,
-            host_home_override: None,
+            preloaded_manifest: None,
         },
     )
     .await?;
@@ -77,7 +76,7 @@ pub async fn run_specialist_review<R: ActivityRuntime>(
             extra_file: None,
             default_max_attempts: DEFAULT_AGY_MAX_ATTEMPTS,
             skill_filter: Some(input.assigned_skills.clone()),
-            host_home_override: None,
+            preloaded_manifest: None,
         },
     )
     .await?;

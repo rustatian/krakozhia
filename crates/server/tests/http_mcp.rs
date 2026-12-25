@@ -18,7 +18,7 @@ use krakozhia_protocol::skill::{
     ReviewSkillDetail, ReviewSkillFileDigest, ReviewSkillFilePayload, ReviewSkillSummary,
     UpsertReviewSkillRequest, compute_skill_content_hash,
 };
-use krakozhia_protocol::temporal::{AuditProgressSnapshot, PromptArchive};
+use krakozhia_protocol::temporal::PromptArchive;
 use krakozhia_server::events::{EventHub, WorkspaceHealthMeta};
 use krakozhia_server::http::{AppState, build_router};
 use krakozhia_server::kb::embedder::GeminiEmbedder;
@@ -88,13 +88,6 @@ impl WorkflowLauncher for StubLauncher {
         })
     }
 
-    fn query_progress<'a>(
-        &'a self,
-        _audit_id: &'a str,
-    ) -> BoxFuture<'a, Result<AuditProgressSnapshot, WorkflowError>> {
-        Box::pin(async { Ok(AuditProgressSnapshot::default()) })
-    }
-
     fn cancel_review_workflow<'a>(
         &'a self,
         _audit_id: &'a str,
@@ -105,15 +98,24 @@ impl WorkflowLauncher for StubLauncher {
 
 fn build_state(db: &TestDb) -> (AppState, ArtifactStore) {
     let artifacts = ArtifactStore::in_memory();
+    let hub = Arc::new(EventHub::new(WorkspaceHealthMeta {
+        version: "test".to_string(),
+        public_url: "http://127.0.0.1:8080".to_string(),
+        temporal_ui_url: String::new(),
+        temporal_enabled: true,
+    }));
+    let publisher = krakozhia_server::events::AuditEventPublisher::new(
+        db.store.clone(),
+        Arc::clone(&hub),
+        "http://127.0.0.1:8080".to_string(),
+        String::new(),
+        "default".to_string(),
+    );
     let state = AppState {
         store: db.store.clone(),
         artifacts: artifacts.clone(),
-        hub: Arc::new(EventHub::new(WorkspaceHealthMeta {
-            version: "test".to_string(),
-            public_url: "http://127.0.0.1:8080".to_string(),
-            temporal_ui_url: String::new(),
-            temporal_enabled: true,
-        })),
+        hub,
+        publisher,
         metrics: Arc::new(MetricsRegistry::new()),
         embedder: Arc::new(
             GeminiEmbedder::new("https://generativelanguage.googleapis.com", None).unwrap(),
@@ -121,8 +123,6 @@ fn build_state(db: &TestDb) -> (AppState, ArtifactStore) {
         launcher: Some(Arc::new(StubLauncher::default())),
         version: "test".to_string(),
         public_url: "http://127.0.0.1:8080".to_string(),
-        temporal_ui_url: String::new(),
-        temporal_namespace: "default".to_string(),
     };
     (state, artifacts)
 }

@@ -26,12 +26,9 @@ const WATCH_BACKOFFS: [Duration; 5] = [
     Duration::from_secs(5),
 ];
 
-/// Default initial reconnect backoff for TUI SSE streams.
-pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
-/// Maximum reconnect backoff for TUI SSE streams.
-pub const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
-/// Minimum healthy stream duration before resetting reconnect backoff.
-pub const STREAM_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(5);
+const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
+const STREAM_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(5);
 
 /// Parameters for `GET /api/v1/workspace/events`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,8 +88,7 @@ impl<T> Drop for StreamSubscription<T> {
     }
 }
 
-/// Computes the next exponential reconnect backoff capped at `max`.
-pub fn next_backoff(current: Duration, max: Duration) -> Duration {
+fn next_backoff(current: Duration, max: Duration) -> Duration {
     current.saturating_mul(2).min(max)
 }
 

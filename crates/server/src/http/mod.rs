@@ -21,7 +21,7 @@ use tower_http::compression::predicate::{NotForContentType, Predicate as _, Size
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 
-use crate::events::{AuditEventPublisher, AuditPublisher, EventHub};
+use crate::events::{AuditEventPublisher, EventHub};
 use crate::kb::embedder::GeminiEmbedder;
 use crate::mcp::streamable_http_service;
 use crate::metrics::{MetricsRegistry, PROMETHEUS_CONTENT_TYPE};
@@ -41,6 +41,8 @@ pub struct AppState {
     pub artifacts: ArtifactStore,
     /// In-memory review and workspace SSE hub with bounded live progress overlay.
     pub hub: Arc<EventHub>,
+    /// Shared audit and workspace SSE publisher.
+    pub publisher: AuditEventPublisher,
     /// Prometheus HTTP request counter registry.
     pub metrics: Arc<MetricsRegistry>,
     /// Gemini Embedding 2 client for knowledge base indexing and search.
@@ -51,46 +53,9 @@ pub struct AppState {
     pub version: String,
     /// Normalized canonical public base URL.
     pub public_url: String,
-    /// Optional Temporal Web UI base URL.
-    pub temporal_ui_url: String,
-    /// Temporal namespace used to format workflow history links.
-    pub temporal_namespace: String,
-}
-
-impl AuditPublisher for AppState {
-    fn store(&self) -> &Store {
-        &self.store
-    }
-
-    fn hub(&self) -> &EventHub {
-        &self.hub
-    }
-
-    fn public_url(&self) -> &str {
-        &self.public_url
-    }
-
-    fn temporal_ui_url(&self) -> &str {
-        &self.temporal_ui_url
-    }
-
-    fn temporal_namespace(&self) -> &str {
-        &self.temporal_namespace
-    }
 }
 
 impl AppState {
-    /// Builds a shared publisher for review SSE events, workflow links, and workspace deltas.
-    pub fn audit_publisher(&self) -> AuditEventPublisher {
-        AuditEventPublisher::new(
-            self.store.clone(),
-            Arc::clone(&self.hub),
-            self.public_url.clone(),
-            self.temporal_ui_url.clone(),
-            self.temporal_namespace.clone(),
-        )
-    }
-
     /// Cancels active audits in PostgreSQL and requests Temporal workflow cancellation.
     pub async fn cancel_active_audits(
         &self,
@@ -138,7 +103,9 @@ impl AppState {
                         audit_detail: None,
                         review_summary: None,
                     };
-                    self.publish_audit_event(ev, Some(detail), true, "").await;
+                    self.publisher
+                        .publish_audit_event(ev, Some(detail), true, "")
+                        .await;
                     self.cancel_audit_workflows_best_effort(&audit.id).await;
                 }
                 Ok(_) => {}

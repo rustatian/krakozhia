@@ -19,10 +19,10 @@ pub mod test_support;
 pub mod workspace;
 
 pub use reviews::{
-    AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, MarkFindingsFixedResult,
-    NewRevisionParams, PendingAuditWakeup, ReviewState, ReviewWatchState, SaveAuditResultInput,
-    SavePlanResult, SaveStepResult, SaveSynthesisResult, StepFindingRecord, StoredAudit,
-    StoredRevision,
+    AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, LoadedReviewDetail,
+    MarkFindingsFixedResult, NewRevisionParams, PendingAuditWakeup, ReviewState, ReviewWatchState,
+    SaveAuditResultInput, SavePlanResult, SaveStepResult, SaveSynthesisResult, StepFindingRecord,
+    StoredAudit, StoredRevision,
 };
 pub use skills::{
     SkillFilter, StoredSkill, UpsertSkillMetadataParams, UpsertSkillOutcome,
@@ -184,43 +184,7 @@ pub(crate) fn normalize_project(raw: &str) -> Result<String, StoreError> {
 }
 
 pub(crate) fn normalize_review_path(raw: &str) -> Result<String, StoreError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(StoreError::InvalidArgument(
-            "file path is required".to_string(),
-        ));
-    }
-    if trimmed.contains('\0') || trimmed.contains('\\') {
-        return Err(StoreError::InvalidArgument(format!(
-            "invalid file path \"{raw}\""
-        )));
-    }
-    if trimmed.starts_with('/') {
-        return Err(StoreError::InvalidArgument(format!(
-            "file path \"{raw}\" must be repository-relative"
-        )));
-    }
-    let mut stack = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            if stack.pop().is_none() {
-                return Err(StoreError::InvalidArgument(format!(
-                    "invalid relative file path \"{raw}\""
-                )));
-            }
-            continue;
-        }
-        stack.push(seg);
-    }
-    if stack.is_empty() {
-        return Err(StoreError::InvalidArgument(format!(
-            "invalid relative file path \"{raw}\""
-        )));
-    }
-    Ok(stack.join("/"))
+    krakozhia_protocol::finding::normalize_review_path(raw).map_err(api_err)
 }
 
 pub(crate) fn sanitize_audit_error(raw: &str) -> String {

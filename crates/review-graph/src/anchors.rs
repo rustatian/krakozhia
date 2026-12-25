@@ -4,87 +4,14 @@ use std::fs;
 use std::path::Path;
 
 use krakozhia_protocol::error::ApiError;
-use krakozhia_protocol::finding::{RawFindingInput, ReviewFindingReference, ReviewFindingSide};
+use krakozhia_protocol::finding::{
+    RawFindingInput, ReviewFindingReference, ReviewFindingSide, normalize_code_references,
+    normalize_review_path,
+};
 use krakozhia_protocol::temporal::VerifiedFinding;
 
-const MAX_CODE_REFERENCES: usize = 12;
-const MAX_REFERENCE_SNIPPET_BYTES: usize = 8 * 1024;
 const MAX_SNIPPET_LINES: usize = 30;
 const MAX_SNIPPET_BYTES: usize = 4096;
-
-/// Validates and normalizes a repository-relative POSIX path without traversal.
-pub fn normalize_review_path(raw: &str) -> Result<String, ApiError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ApiError::invalid_argument("file path is required"));
-    }
-    if trimmed.contains('\0') || trimmed.contains('\\') {
-        return Err(ApiError::invalid_argument(format!(
-            "invalid file path \"{raw}\""
-        )));
-    }
-    if trimmed.starts_with('/') {
-        return Err(ApiError::invalid_argument(format!(
-            "file path \"{raw}\" must be repository-relative"
-        )));
-    }
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err(ApiError::invalid_argument(format!(
-            "file path \"{raw}\" must be repository-relative"
-        )));
-    }
-    let mut stack = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            if stack.pop().is_none() {
-                return Err(ApiError::invalid_argument(format!(
-                    "invalid relative file path \"{raw}\""
-                )));
-            }
-            continue;
-        }
-        stack.push(seg);
-    }
-    if stack.is_empty() {
-        return Err(ApiError::invalid_argument(format!(
-            "invalid relative file path \"{raw}\""
-        )));
-    }
-    Ok(stack.join("/"))
-}
-
-/// Validates and bounds cross-file code references attached to a finding.
-pub fn normalize_code_references(
-    refs: &[ReviewFindingReference],
-) -> Result<Vec<ReviewFindingReference>, ApiError> {
-    let mut out = Vec::with_capacity(refs.len().min(MAX_CODE_REFERENCES));
-    for item in refs.iter().take(MAX_CODE_REFERENCES) {
-        let file_path = item.file_path.trim();
-        if file_path.is_empty() {
-            continue;
-        }
-        let clean_path = normalize_review_path(file_path)?;
-        let snippet = truncate_utf8(&item.snippet, MAX_REFERENCE_SNIPPET_BYTES);
-        let start_line = item.start_line.max(0);
-        let end_line = if item.end_line > 0 {
-            item.end_line.max(start_line)
-        } else {
-            start_line
-        };
-        out.push(ReviewFindingReference {
-            file_path: clean_path,
-            symbol: item.symbol.trim().to_string(),
-            start_line,
-            end_line,
-            snippet,
-        });
-    }
-    Ok(out)
-}
 
 /// Verifies a finding anchor directly against materialized snapshot files on disk.
 pub fn verify_and_normalize_finding_on_disk(

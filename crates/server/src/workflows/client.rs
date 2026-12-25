@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use krakozhia_artifacts::ArtifactStore;
-use krakozhia_protocol::temporal::{AuditProgressSnapshot, WORKFLOW_QUEUE};
+use krakozhia_protocol::temporal::WORKFLOW_QUEUE;
 use krakozhia_store::Store;
 use temporalio_client::errors::{WorkflowInteractionError, WorkflowStartError};
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, UntypedWorkflow, Url,
-    WorkflowCancelOptions, WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowQueryOptions,
-    WorkflowStartOptions, tonic,
+    WorkflowCancelOptions, WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowStartOptions,
+    tonic,
 };
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use thiserror::Error;
@@ -71,19 +71,13 @@ pub fn review_workflow_id(audit_id: &str) -> String {
     format!("review-audit-{}", audit_id.trim())
 }
 
-/// Trait abstracting Temporal workflow launch, query, and cancellation for testability.
+/// Trait abstracting Temporal workflow launch and cancellation for testability.
 pub trait WorkflowLauncher: Send + Sync {
-    /// Starts a bounded `ReviewWorkflow` execution (or single-step retry).
+    /// Starts a bounded `ReviewWorkflow` execution.
     fn start_review_workflow<'a>(
         &'a self,
         input: ReviewWorkflowInput,
     ) -> BoxFuture<'a, Result<StartedWorkflow, WorkflowError>>;
-
-    /// Queries the live deterministic progress snapshot of `ReviewWorkflow`.
-    fn query_progress<'a>(
-        &'a self,
-        audit_id: &'a str,
-    ) -> BoxFuture<'a, Result<AuditProgressSnapshot, WorkflowError>>;
 
     /// Requests cancellation of `ReviewWorkflow` for `audit_id`.
     fn cancel_review_workflow<'a>(
@@ -206,25 +200,6 @@ impl WorkflowLauncher for TemporalHandle {
                 workflow_id,
                 run_id: handle.run_id().map(str::to_owned),
             })
-        })
-    }
-
-    fn query_progress<'a>(
-        &'a self,
-        audit_id: &'a str,
-    ) -> BoxFuture<'a, Result<AuditProgressSnapshot, WorkflowError>> {
-        Box::pin(async move {
-            let handle = self
-                .client
-                .get_workflow_handle::<ReviewWorkflow>(review_workflow_id(audit_id));
-            handle
-                .query(
-                    ReviewWorkflow::get_progress,
-                    (),
-                    WorkflowQueryOptions::default(),
-                )
-                .await
-                .map_err(|err| WorkflowError::Other(err.to_string()))
         })
     }
 

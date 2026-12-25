@@ -43,10 +43,19 @@ async fn send(router: &axum::Router, req: Request<Body>) -> (StatusCode, Vec<u8>
 #[tokio::test]
 async fn kb_http_and_mcp_round_trip_with_lexical_fallback() {
     let db = TestDb::new().await;
+    let hub = Arc::new(EventHub::new(WorkspaceHealthMeta::default()));
+    let publisher = krakozhia_server::events::AuditEventPublisher::new(
+        db.store.clone(),
+        Arc::clone(&hub),
+        "http://127.0.0.1:8080".to_string(),
+        String::new(),
+        "default".to_string(),
+    );
     let state = AppState {
         store: db.store.clone(),
         artifacts: ArtifactStore::in_memory(),
-        hub: Arc::new(EventHub::new(WorkspaceHealthMeta::default())),
+        hub,
+        publisher,
         metrics: Arc::new(MetricsRegistry::new()),
         embedder: Arc::new(
             GeminiEmbedder::new("https://generativelanguage.googleapis.com", None).unwrap(),
@@ -54,8 +63,6 @@ async fn kb_http_and_mcp_round_trip_with_lexical_fallback() {
         launcher: None,
         version: "test".to_string(),
         public_url: "http://127.0.0.1:8080".to_string(),
-        temporal_ui_url: String::new(),
-        temporal_namespace: "default".to_string(),
     };
     let router = build_router(state);
 

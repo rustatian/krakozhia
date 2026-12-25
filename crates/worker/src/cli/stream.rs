@@ -18,12 +18,54 @@ pub struct ParsedStreamResult {
     pub stream_error: String,
 }
 
-/// Typed line-by-line stdout parser for one reviewer backend.
-pub trait StreamLineParser: Send {
+/// Shared raw-line fallback buffer when a CLI prints plain text without JSONL events.
+#[derive(Default)]
+struct RawFallbackBuffer {
+    saw_event: bool,
+    lines: Vec<String>,
+}
+
+impl RawFallbackBuffer {
+    fn push(&mut self, line: &str) {
+        if !self.saw_event && self.lines.len() < MAX_RAW_FALLBACK_LINES {
+            self.lines.push(line.to_string());
+        }
+    }
+
+    fn mark_event(&mut self) {
+        self.saw_event = true;
+        self.lines.clear();
+    }
+
+    fn take_fallback(&mut self) -> Option<String> {
+        (!self.saw_event && !self.lines.is_empty()).then(|| self.lines.join("\n"))
+    }
+}
+
+/// Static-dispatch stdout parser for `agy` or `codex`.
+pub enum StreamParser {
+    /// Parser for `agy --output-format stream-json`.
+    Agy(AgyStreamParser),
+    /// Parser for `codex exec --json`.
+    Codex(CodexStreamParser),
+}
+
+impl StreamParser {
     /// Processes one UTF-8 line from stdout, emitting optional `(session_id, stage)` updates.
-    fn process_line(&mut self, raw_line: &str, on_progress: &mut dyn FnMut(&str, &str));
+    pub fn process_line(&mut self, raw_line: &str, on_progress: &mut dyn FnMut(&str, &str)) {
+        match self {
+            Self::Agy(p) => p.process_line(raw_line, on_progress),
+            Self::Codex(p) => p.process_line(raw_line, on_progress),
+        }
+    }
+
     /// Finalizes parsing and returns extracted session ID, text, and stream error.
-    fn finish(self: Box<Self>) -> ParsedStreamResult;
+    pub fn finish(self) -> ParsedStreamResult {
+        match self {
+            Self::Agy(p) => p.finish(),
+            Self::Codex(p) => p.finish(),
+        }
+    }
 }
 
 /// Typed JSONL parser for `agy --output-format stream-json`.
@@ -32,8 +74,7 @@ pub struct AgyStreamParser {
     session_id: String,
     last_text: String,
     stream_error: String,
-    saw_event: bool,
-    raw_lines: Vec<String>,
+    fallback: RawFallbackBuffer,
 }
 
 #[derive(Deserialize)]
@@ -98,15 +139,14 @@ struct AgyStreamEvent {
     name: String,
 }
 
-impl StreamLineParser for AgyStreamParser {
-    fn process_line(&mut self, raw_line: &str, on_progress: &mut dyn FnMut(&str, &str)) {
+impl AgyStreamParser {
+    /// Processes one UTF-8 line from `agy` stdout.
+    pub fn process_line(&mut self, raw_line: &str, on_progress: &mut dyn FnMut(&str, &str)) {
         let line = raw_line.trim();
         if line.is_empty() {
             return;
         }
-        if !self.saw_event && self.raw_lines.len() < MAX_RAW_FALLBACK_LINES {
-            self.raw_lines.push(line.to_string());
-        }
+        self.fallback.push(line);
         if !line.starts_with('{') {
             return;
         }
@@ -115,8 +155,7 @@ impl StreamLineParser for AgyStreamParser {
         };
         let kind = first_non_empty(&[ev.event_type.trim(), ev.event.trim()]);
         if !kind.is_empty() {
-            self.saw_event = true;
-            self.raw_lines.clear();
+            self.fallback.mark_event();
         }
         let parsed_res = parse_agy_result(ev.result.as_ref());
         let sid = first_non_empty(&[
@@ -197,13 +236,13 @@ impl StreamLineParser for AgyStreamParser {
         }
     }
 
-    fn finish(mut self: Box<Self>) -> ParsedStreamResult {
-        if !self.saw_event
-            && self.last_text.is_empty()
+    /// Finalizes `agy` stream parsing.
+    pub fn finish(mut self) -> ParsedStreamResult {
+        if self.last_text.is_empty()
             && self.stream_error.is_empty()
-            && !self.raw_lines.is_empty()
+            && let Some(raw) = self.fallback.take_fallback()
         {
-            self.last_text = self.raw_lines.join("\n");
+            self.last_text = raw;
         }
         ParsedStreamResult {
             session_id: self.session_id,
@@ -219,8 +258,7 @@ pub struct CodexStreamParser {
     thread_id: String,
     last_agent_text: String,
     stream_error: String,
-    saw_event: bool,
-    raw_lines: Vec<String>,
+    fallback: RawFallbackBuffer,
 }
 
 #[derive(Deserialize)]
@@ -245,15 +283,14 @@ struct CodexStreamEvent {
     item: Option<CodexItem>,
 }
 
-impl StreamLineParser for CodexStreamParser {
-    fn process_line(&mut self, raw_line: &str, on_progress: &mut dyn FnMut(&str, &str)) {
+impl CodexStreamParser {
+    /// Processes one UTF-8 line from `codex` stdout.
+    pub fn process_line(&mut self, raw_line: &str, on_progress: &mut dyn FnMut(&str, &str)) {
         let line = raw_line.trim();
         if line.is_empty() {
             return;
         }
-        if !self.saw_event && self.raw_lines.len() < MAX_RAW_FALLBACK_LINES {
-            self.raw_lines.push(line.to_string());
-        }
+        self.fallback.push(line);
         if !line.starts_with('{') {
             return;
         }
@@ -262,8 +299,7 @@ impl StreamLineParser for CodexStreamParser {
         };
         let kind = ev.event_type.trim();
         if !kind.is_empty() {
-            self.saw_event = true;
-            self.raw_lines.clear();
+            self.fallback.mark_event();
         }
         if !ev.thread_id.trim().is_empty() {
             self.thread_id = ev.thread_id.trim().to_string();
@@ -311,13 +347,13 @@ impl StreamLineParser for CodexStreamParser {
         }
     }
 
-    fn finish(mut self: Box<Self>) -> ParsedStreamResult {
-        if !self.saw_event
-            && self.last_agent_text.is_empty()
+    /// Finalizes `codex` stream parsing.
+    pub fn finish(mut self) -> ParsedStreamResult {
+        if self.last_agent_text.is_empty()
             && self.stream_error.is_empty()
-            && !self.raw_lines.is_empty()
+            && let Some(raw) = self.fallback.take_fallback()
         {
-            self.last_agent_text = self.raw_lines.join("\n");
+            self.last_agent_text = raw;
         }
         ParsedStreamResult {
             session_id: self.thread_id,
@@ -473,7 +509,7 @@ mod tests {
 
     #[test]
     fn agy_and_codex_parsers_extract_sessions_text_and_errors() {
-        let mut agy: Box<dyn StreamLineParser> = Box::new(AgyStreamParser::default());
+        let mut agy = StreamParser::Agy(AgyStreamParser::default());
         let mut stages = Vec::new();
         agy.process_line(
             r#"{"type":"init","conversation_id":"agy-1"}"#,
@@ -488,7 +524,7 @@ mod tests {
         assert!(out.final_text.contains(r#""summary_md":"ok""#));
         assert!(out.stream_error.is_empty());
 
-        let mut codex: Box<dyn StreamLineParser> = Box::new(CodexStreamParser::default());
+        let mut codex = StreamParser::Codex(CodexStreamParser::default());
         codex.process_line(
             r#"{"type":"thread.started","thread_id":"th-9"}"#,
             &mut |_, _| {},

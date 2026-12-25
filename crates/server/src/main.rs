@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use krakozhia_artifacts::ArtifactStore;
 use krakozhia_server::config::ServerConfig;
-use krakozhia_server::events::{EventHub, WorkspaceHealthMeta};
+use krakozhia_server::events::{AuditEventPublisher, EventHub, WorkspaceHealthMeta};
 use krakozhia_server::http::{AppState, build_router_with_shutdown};
 use krakozhia_server::kb::embedder::GeminiEmbedder;
 use krakozhia_server::metrics::MetricsRegistry;
@@ -70,20 +70,25 @@ async fn main() -> Result<()> {
         "server dependencies initialized"
     );
 
+    let publisher = AuditEventPublisher::new(
+        store.clone(),
+        Arc::clone(&hub),
+        cfg.public_url.clone(),
+        cfg.temporal_ui_url.clone(),
+        cfg.temporal_namespace.clone(),
+    );
     let state = AppState {
         store: store.clone(),
         artifacts: artifacts.clone(),
         hub,
+        publisher: publisher.clone(),
         metrics,
         embedder,
         launcher,
         version,
         public_url: cfg.public_url,
-        temporal_ui_url: cfg.temporal_ui_url,
-        temporal_namespace: cfg.temporal_namespace,
     };
 
-    let audit_publisher = state.audit_publisher();
     let router = build_router_with_shutdown(state, shutdown.clone());
     let listener = TcpListener::bind(&cfg.listen_addr)
         .await
@@ -103,7 +108,7 @@ async fn main() -> Result<()> {
     // Temporal SDK worker futures are !Send, so poll the worker directly on the main task.
     if let Some(handle) = temporal_handle
         && let Err(err) = handle
-            .run_workflow_worker(store, artifacts, audit_publisher, shutdown.cancelled())
+            .run_workflow_worker(store, artifacts, publisher, shutdown.cancelled())
             .await
     {
         tracing::error!(error = %err, "Temporal workflow worker stopped with error");

@@ -7,18 +7,13 @@ use clap::Parser;
 use krakozhia_protocol::url::resolve_server_url;
 use thiserror::Error;
 
-/// Default Temporal namespace.
-pub const DEFAULT_TEMPORAL_NAMESPACE: &str = "default";
+const DEFAULT_TEMPORAL_NAMESPACE: &str = "default";
 /// Default Temporal reviewer task queue prefix.
 pub const DEFAULT_REVIEWER_QUEUE_PREFIX: &str = "krakozhia-review";
-/// Default isolated workspace root inside worker containers.
-pub const DEFAULT_WORK_ROOT: &str = "/work";
-/// Default `agy` mode flag.
-pub const DEFAULT_AGY_MODE: &str = "plan";
-/// Default concurrency for `agy` workers.
-pub const DEFAULT_AGY_CONCURRENCY: usize = 2;
-/// Default concurrency for `codex` workers.
-pub const DEFAULT_CODEX_CONCURRENCY: usize = 1;
+const DEFAULT_WORK_ROOT: &str = "/work";
+const DEFAULT_AGY_MODE: &str = "plan";
+const DEFAULT_AGY_CONCURRENCY: usize = 2;
+const DEFAULT_CODEX_CONCURRENCY: usize = 1;
 
 /// Configuration validation and parsing errors.
 #[derive(Debug, Error)]
@@ -32,9 +27,10 @@ pub enum ConfigError {
 }
 
 /// Supported reviewer backends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ReviewerKind {
     /// `agy` CLI reviewer.
+    #[default]
     Agy,
     /// `codex` CLI reviewer.
     Codex,

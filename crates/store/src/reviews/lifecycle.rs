@@ -226,16 +226,15 @@ impl ReviewState {
                 "cannot approve a review whose current revision is still draft".to_string(),
             ));
         }
-        if next == ReviewStatus::Approved {
+        if matches!(next, ReviewStatus::Approved | ReviewStatus::Archived) {
+            let reason = if next == ReviewStatus::Approved {
+                "review approved"
+            } else {
+                "review archived"
+            };
             for stored_audit in &mut self.audits {
                 if !stored_audit.audit.status.is_terminal() {
-                    cancel_stored_audit(stored_audit, "review approved", now);
-                }
-            }
-        } else if next == ReviewStatus::Archived {
-            for stored_audit in &mut self.audits {
-                if !stored_audit.audit.status.is_terminal() {
-                    cancel_stored_audit(stored_audit, "review archived", now);
+                    cancel_stored_audit(stored_audit, reason, now);
                 }
             }
         }

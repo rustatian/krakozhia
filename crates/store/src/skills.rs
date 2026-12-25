@@ -63,16 +63,8 @@ pub struct UpsertSkillMetadataParams {
     pub name: String,
     /// Description parsed from `SKILL.md` frontmatter.
     pub description: String,
-    /// Optional project scope replacement.
-    pub project: Option<String>,
-    /// Optional language filter replacement.
-    pub languages: Option<Vec<String>>,
-    /// Optional path pattern replacement.
-    pub path_patterns: Option<Vec<String>>,
-    /// Optional lens filter replacement.
-    pub lenses: Option<Vec<String>>,
-    /// Optional overlay Markdown replacement.
-    pub overlay_md: Option<String>,
+    /// Pre-validated metadata fields (project, languages, path patterns, lenses, overlay).
+    pub metadata: ValidatedSkillMetadata,
     /// Optimistic existing overlay check used when caller omitted `overlay_md` before hashing.
     pub expected_existing_overlay: Option<String>,
     /// Optional enabled flag replacement.
@@ -286,13 +278,7 @@ impl Store {
             ));
         }
 
-        let meta = validate_skill_metadata_inputs(
-            params.project.as_deref(),
-            params.languages.as_deref(),
-            params.path_patterns.as_deref(),
-            params.lenses.as_deref(),
-            params.overlay_md.as_deref(),
-        )?;
+        let meta = params.metadata.clone();
 
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('review_skill:' || $1, 0))")

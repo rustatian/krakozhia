@@ -438,29 +438,10 @@ impl ReviewState {
     ) -> ReviewAuditRun {
         let id = self.next_run_id;
         self.next_run_id += 1;
-        ReviewAuditRun {
-            id,
-            audit_id: audit_id.to_string(),
-            reviewer: step.reviewer().to_string(),
-            node_key: step.node_key().to_string(),
-            node_kind: step.node_kind(),
-            label: step.label().to_string(),
-            model: step.model().to_string(),
-            reasoning_effort: step.reasoning_effort().to_string(),
-            focus_md: String::new(),
-            target_bundles: Vec::new(),
-            assigned_skills: Vec::new(),
-            raw_finding_count: 0,
-            skip_reason: String::new(),
-            status,
-            stage_message: status.as_str().to_string(),
-            session_id: String::new(),
-            summary_md: String::new(),
-            error_message: String::new(),
-            started_at: None,
-            finished_at: None,
-            updated_at: now,
-        }
+        let mut run = ReviewAuditRun::queued(id, audit_id, step, now);
+        run.status = status;
+        run.stage_message = status.as_str().to_string();
+        run
     }
 }
 
@@ -499,29 +480,9 @@ fn upsert_run<'a>(
     }
     let id = *next_run_id;
     *next_run_id += 1;
-    stored.runs.push(ReviewAuditRun {
-        id,
-        audit_id: stored.audit.id.clone(),
-        reviewer: step.reviewer().to_string(),
-        node_key: node_key.to_string(),
-        node_kind: step.node_kind(),
-        label: step.label().to_string(),
-        model: step.model().to_string(),
-        reasoning_effort: step.reasoning_effort().to_string(),
-        focus_md: String::new(),
-        target_bundles: Vec::new(),
-        assigned_skills: Vec::new(),
-        raw_finding_count: 0,
-        skip_reason: String::new(),
-        status: ReviewAuditRunStatus::Queued,
-        stage_message: "Queued".to_string(),
-        session_id: String::new(),
-        summary_md: String::new(),
-        error_message: String::new(),
-        started_at: None,
-        finished_at: None,
-        updated_at: now,
-    });
+    stored
+        .runs
+        .push(ReviewAuditRun::queued(id, &stored.audit.id, step, now));
     let last = stored.runs.len() - 1;
     &mut stored.runs[last]
 }

@@ -60,8 +60,8 @@ pub struct JobSetup<'a> {
     pub default_max_attempts: u32,
     /// Optional subset of manifest skills to stage (empty list stages none; `None` stages all).
     pub skill_filter: Option<Vec<String>>,
-    /// Optional override for host HOME (used by isolated tests).
-    pub host_home_override: Option<PathBuf>,
+    /// Optional manifest already downloaded by the caller (avoids double RustFS fetch).
+    pub preloaded_manifest: Option<AuditManifest>,
 }
 
 /// Prepared job resources with one deterministic cleanup method.
@@ -197,6 +197,30 @@ pub enum FailureAction {
     Terminal(String),
 }
 
+/// Outcome returned by `resolve_cli_result`.
+pub enum ResolvedCliFailure {
+    /// Subprocess was cancelled.
+    Cancelled,
+    /// Terminal redacted error preserving session ID and timestamps.
+    Terminal(String),
+    /// Retryable or rate-limited Temporal `ActivityError`.
+    Retryable(ActivityError),
+}
+
+/// Downloads and validates an immutable `AuditManifest` from RustFS.
+pub async fn load_audit_manifest(
+    state: &WorkerState,
+    raw_key: &str,
+) -> Result<AuditManifest, ActivityError> {
+    let manifest_key =
+        ArtifactKey::parse(raw_key).map_err(|err| non_retryable_invalid(err.to_string()))?;
+    state.artifacts.get_json(&manifest_key).await.map_err(|err| {
+        ActivityError::from(std::io::Error::other(format!(
+            "load manifest {manifest_key}: {err}"
+        )))
+    })
+}
+
 /// Sets up progress reporting, manifest loading, workspace caching, isolated HOME, and schema files.
 pub async fn prepare_cli_job<R: ActivityRuntime>(
     state: &WorkerState,
@@ -231,21 +255,15 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
     )
     .await;
 
-    let manifest_key = match ArtifactKey::parse(setup.manifest_key) {
-        Ok(k) => k,
-        Err(err) => {
-            reporter.close().await;
-            return Err(non_retryable_invalid(err.to_string()));
-        }
-    };
-    let manifest: AuditManifest = match state.artifacts.get_json(&manifest_key).await {
-        Ok(m) => m,
-        Err(err) => {
-            reporter.close().await;
-            return Err(ActivityError::from(std::io::Error::other(format!(
-                "load manifest {manifest_key}: {err}"
-            ))));
-        }
+    let manifest = match setup.preloaded_manifest {
+        Some(m) => m,
+        None => match load_audit_manifest(state, setup.manifest_key).await {
+            Ok(m) => m,
+            Err(err) => {
+                reporter.close().await;
+                return Err(err);
+            }
+        },
     };
 
     let skills = select_skills(&manifest.skills, setup.step, setup.skill_filter.as_deref());
@@ -268,13 +286,9 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
         }
     };
 
-    let iso_home = match prepare_isolated_reviewer_env_async(
-        state.config.work_root.clone(),
-        setup.host_home_override,
-        kind,
-    )
-    .await
-    {
+    let iso_home =
+        match prepare_isolated_reviewer_env_async(state.config.work_root.clone(), None, kind).await
+        {
         Ok(home) => home,
         Err(err) => {
             ws.cleanup_and_evict(&state.cache).await;
@@ -334,7 +348,7 @@ pub async fn run_codex_cli_job<R: ActivityRuntime>(
     prompt: String,
 ) -> CliJobExecution {
     let mut codex_profile = String::new();
-    if let Some(codex_dir) = job.iso_home.codex_profile_dir()
+    if let Some(codex_dir) = job.iso_home.codex_home.as_deref()
         && let Ok(Some(profile)) = ensure_codex_effort_profile_async(
             codex_dir.to_path_buf(),
             job.step.reasoning_effort().to_string(),
@@ -344,13 +358,13 @@ pub async fn run_codex_cli_job<R: ActivityRuntime>(
         codex_profile = profile;
     }
     let opts = ReviewerRunOptions {
-        reviewer: "codex".to_string(),
+        reviewer: ReviewerKind::Codex,
         binary: job.bin.clone(),
         agy_mode: state.config.agy_mode.clone(),
         model: job.step.model().to_string(),
         enable_subagents: true,
         codex_profile,
-        prompt: prompt.clone(),
+        prompt,
         work_dir: job.ws.work_dir.clone(),
         ref_dir: job.ws.snapshot_dir.clone(),
         skill_dirs: job.ws.skill_dirs.clone(),
@@ -360,7 +374,7 @@ pub async fn run_codex_cli_job<R: ActivityRuntime>(
         env: job.iso_home.env.clone(),
         agy_sandbox_flag: None,
     };
-    run_cli_with_archive_and_fallback(state, job, prompt, opts).await
+    run_cli_with_archive_and_fallback(state, job, opts).await
 }
 
 /// Uploads the prompt archive, pushes progress immediately, and runs `agy`.
@@ -370,13 +384,13 @@ pub async fn run_agy_cli_job<R: ActivityRuntime>(
     prompt: String,
 ) -> CliJobExecution {
     let opts = ReviewerRunOptions {
-        reviewer: "agy".to_string(),
+        reviewer: ReviewerKind::Agy,
         binary: job.bin.clone(),
         agy_mode: state.config.agy_mode.clone(),
         model: job.step.model().to_string(),
         enable_subagents: false,
         codex_profile: String::new(),
-        prompt: prompt.clone(),
+        prompt,
         work_dir: job.ws.work_dir.clone(),
         ref_dir: job.ws.snapshot_dir.clone(),
         skill_dirs: job.ws.skill_dirs.clone(),
@@ -389,16 +403,15 @@ pub async fn run_agy_cli_job<R: ActivityRuntime>(
             .agy_allow_auto_agent_mode_without_sandbox
             .clone(),
     };
-    run_cli_with_archive_and_fallback(state, job, prompt, opts).await
+    run_cli_with_archive_and_fallback(state, job, opts).await
 }
 
 async fn run_cli_with_archive_and_fallback<R: ActivityRuntime>(
     state: &WorkerState,
     job: &CliJobHandle<R>,
-    prompt: String,
     mut opts: ReviewerRunOptions,
 ) -> CliJobExecution {
-    let prompt_key = archive_prompt(state, job, prompt).await;
+    let prompt_key = archive_prompt(state, job, opts.prompt.clone()).await;
     if !prompt_key.is_empty() {
         tracing::debug!(
             audit_id = %job.manifest.audit_id,
@@ -414,13 +427,7 @@ async fn run_cli_with_archive_and_fallback<R: ActivityRuntime>(
     })
     .await;
 
-    let mut session_id = match &run_res {
-        Ok(res) if !res.session_id.is_empty() => res.session_id.clone(),
-        Err(RunnerError::Exit { result, .. }) if !result.session_id.is_empty() => {
-            result.session_id.clone()
-        }
-        _ => job.resume_session.clone(),
-    };
+    let mut session_id = extract_session_id(&run_res, &job.resume_session);
 
     if let Err(RunnerError::Exit { message, result }) = &run_res
         && !job.resume_session.is_empty()
@@ -441,13 +448,7 @@ async fn run_cli_with_archive_and_fallback<R: ActivityRuntime>(
             job.reporter.note_progress(sid, stage);
         })
         .await;
-        match &run_res {
-            Ok(res) if !res.session_id.is_empty() => session_id = res.session_id.clone(),
-            Err(RunnerError::Exit { result, .. }) if !result.session_id.is_empty() => {
-                session_id = result.session_id.clone();
-            }
-            _ => {}
-        }
+        session_id = extract_session_id(&run_res, &session_id);
     }
 
     bridge.abort();
@@ -463,7 +464,126 @@ async fn run_cli_with_archive_and_fallback<R: ActivityRuntime>(
     }
 }
 
-/// Classifies a CLI or decode error into retryable, rate-limited, or terminal failure action.
+/// Classifies an LLM output decode or validation error without scanning model text for CLI markers.
+pub fn classify_output_failure(attempt: u32, max_attempts: u32, err: &str) -> FailureAction {
+    let error = redact_error(err, ERROR_EXCERPT_CHARS);
+    if attempt >= max_attempts {
+        FailureAction::Terminal(error)
+    } else {
+        FailureAction::Retryable(error)
+    }
+}
+
+/// Maps a CLI subprocess result into either stdout output or a classified failure action.
+pub fn resolve_cli_result(
+    attempt: u32,
+    max_attempts: u32,
+    exec_result: Result<ReviewerCliResult, RunnerError>,
+) -> Result<ReviewerCliResult, ResolvedCliFailure> {
+    match exec_result {
+        Ok(res) => Ok(res),
+        Err(RunnerError::Cancelled) => Err(ResolvedCliFailure::Cancelled),
+        Err(RunnerError::Exit { message, result }) => {
+            match classify_attempt_failure(attempt, max_attempts, &message, &result.stderr) {
+                FailureAction::Terminal(error) => Err(ResolvedCliFailure::Terminal(error)),
+                other => Err(ResolvedCliFailure::Retryable(failure_to_activity_error(
+                    other,
+                ))),
+            }
+        }
+        Err(err) => match classify_attempt_failure(attempt, max_attempts, &err.to_string(), "") {
+            FailureAction::Terminal(error) => Err(ResolvedCliFailure::Terminal(error)),
+            other => Err(ResolvedCliFailure::Retryable(failure_to_activity_error(
+                other,
+            ))),
+        },
+    }
+}
+
+/// Verifies reviewer findings against the snapshot on disk, uploads output JSON, and cleans up.
+pub async fn finish_step_execution<R: ActivityRuntime>(
+    state: &WorkerState,
+    job: CliJobHandle<R>,
+    exec: CliJobExecution,
+    audit_id: &str,
+) -> Result<krakozhia_protocol::temporal::StepOutcome, ActivityError> {
+    use krakozhia_protocol::temporal::{StepFindingsOutput, StepOutcome};
+
+    let step = job.step;
+    let cli_res = match resolve_cli_result(job.attempt, job.max_attempts, exec.result) {
+        Ok(res) => res,
+        Err(ResolvedCliFailure::Cancelled) => {
+            job.cleanup(state).await;
+            return Err(ActivityError::cancelled());
+        }
+        Err(ResolvedCliFailure::Terminal(error)) => {
+            job.cleanup(state).await;
+            return Ok(StepOutcome::Failed {
+                step,
+                error,
+                session_id: exec.session_id,
+                started_at: Some(exec.started_at),
+                finished_at: Some(exec.finished_at),
+            });
+        }
+        Err(ResolvedCliFailure::Retryable(err)) => {
+            job.cleanup(state).await;
+            return Err(err);
+        }
+    };
+
+    let (summary_md, findings) =
+        match verify_findings_on_disk(&cli_res.final_text, &job.ws.snapshot_dir) {
+            Ok(out) => out,
+            Err(err) => {
+                let action = classify_output_failure(job.attempt, job.max_attempts, &err);
+                job.cleanup(state).await;
+                return match action {
+                    FailureAction::Terminal(error) => Ok(StepOutcome::Failed {
+                        step,
+                        error,
+                        session_id: exec.session_id,
+                        started_at: Some(exec.started_at),
+                        finished_at: Some(exec.finished_at),
+                    }),
+                    other => Err(failure_to_activity_error(other)),
+                };
+            }
+        };
+
+    job.reporter.push_now("Uploading findings").await;
+    let output_key =
+        match ArtifactKey::step_output(audit_id, step.node_key(), job.attempt, &job.token) {
+            Ok(k) => k,
+            Err(err) => {
+                job.cleanup(state).await;
+                return Err(non_retryable_invalid(err.to_string()));
+            }
+        };
+    let finding_count = findings.len();
+    let payload = StepFindingsOutput {
+        summary_md,
+        findings,
+    };
+    if let Err(err) = state.artifacts.put_json(&output_key, &payload).await {
+        job.cleanup(state).await;
+        return Err(ActivityError::from(std::io::Error::other(format!(
+            "upload step output: {err}"
+        ))));
+    }
+
+    job.cleanup(state).await;
+    Ok(StepOutcome::Succeeded {
+        step,
+        output_key: output_key.to_string(),
+        finding_count,
+        session_id: exec.session_id,
+        started_at: Some(exec.started_at),
+        finished_at: Some(exec.finished_at),
+    })
+}
+
+/// Classifies a CLI failure into retryable, rate-limited, or terminal failure action.
 pub fn classify_attempt_failure(
     attempt: u32,
     max_attempts: u32,
@@ -613,6 +733,16 @@ fn select_skills(
         .collect()
 }
 
+fn extract_session_id(run_res: &Result<ReviewerCliResult, RunnerError>, fallback: &str) -> String {
+    match run_res {
+        Ok(res) if !res.session_id.is_empty() => res.session_id.clone(),
+        Err(RunnerError::Exit { result, .. }) if !result.session_id.is_empty() => {
+            result.session_id.clone()
+        }
+        _ => fallback.to_string(),
+    }
+}
+
 fn spawn_cancel_bridge<R: ActivityRuntime>(rt: &R) -> (CancellationToken, JoinHandle<()>) {
     let run_cancel = CancellationToken::new();
     let bridged = run_cancel.clone();
@@ -622,4 +752,22 @@ fn spawn_cancel_bridge<R: ActivityRuntime>(rt: &R) -> (CancellationToken, JoinHa
         bridged.cancel();
     });
     (run_cancel, handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_output_failure_ignores_auth_and_rate_limit_markers_in_model_text() {
+        let noisy = "invalid json: model quoted 401 unauthorized and rate limit in diff";
+        assert!(matches!(
+            classify_output_failure(1, 3, noisy),
+            FailureAction::Retryable(_)
+        ));
+        assert!(matches!(
+            classify_output_failure(3, 3, noisy),
+            FailureAction::Terminal(_)
+        ));
+    }
 }

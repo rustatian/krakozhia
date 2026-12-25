@@ -9,7 +9,7 @@ use rmcp::ErrorData as McpError;
 use rmcp::model::CallToolResult;
 
 use super::{store_tool_error, structured_ok, tool_error};
-use crate::events::{AuditPublisher as _, audit_event};
+use crate::events::audit_event;
 use crate::http::AppState;
 use crate::http::reviews::save_review_notes_and_notify;
 
@@ -35,8 +35,8 @@ pub(super) async fn get_review(
         Ok(st) => st,
         Err(err) => return Ok(store_tool_error(err)),
     };
-    let (detail, _, _) = match review_state.to_detail(rev, &state.public_url) {
-        Ok(res) => res,
+    let detail = match review_state.to_detail(rev, &state.public_url) {
+        Ok(res) => res.detail,
         Err(err) => return Ok(store_tool_error(err)),
     };
     let files = review_state.mcp_file_stats(detail.revision.revision);
@@ -74,7 +74,7 @@ pub(super) async fn get_review_findings(
             Err(err) => return Ok(store_tool_error(err)),
         }
     };
-    structured_ok(&state.decorate_audit_detail(detail))
+    structured_ok(&state.publisher.decorate_audit_detail(detail))
 }
 
 pub(super) async fn triage_review_findings(
@@ -86,8 +86,9 @@ pub(super) async fn triage_review_findings(
         Err(err) => return Ok(store_tool_error(err)),
     };
     state.hub.note_agent_activity(&detail.audit.review_id);
-    let detail = state.decorate_audit_detail(detail);
+    let detail = state.publisher.decorate_audit_detail(detail);
     state
+        .publisher
         .publish_audit_event(
             audit_event(
                 "audit.updated",
@@ -116,13 +117,14 @@ pub(super) async fn mark_findings_fixed(
     state
         .hub
         .note_agent_activity(&result.detail.audit.review_id);
-    let detail = state.decorate_audit_detail(result.detail);
+    let detail = state.publisher.decorate_audit_detail(result.detail);
     let activity_text = if detail.audit.status == ReviewAuditStatus::Completed {
         format!("audit rev {} - fixes verified", detail.audit.revision)
     } else {
         String::new()
     };
     state
+        .publisher
         .publish_audit_event(
             audit_event(
                 "audit.updated",

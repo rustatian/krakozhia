@@ -9,8 +9,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use super::args::{ReviewerRunOptions, build_reviewer_command_args, normalize_agent_kind};
-use super::stream::{AgyStreamParser, CodexStreamParser, StreamLineParser};
+use super::args::{ReviewerRunOptions, build_reviewer_command_args};
+use super::stream::{AgyStreamParser, CodexStreamParser, StreamParser};
+use crate::config::ReviewerKind;
 use crate::env::{FilterOptions, filter_env, kill_process_group, terminate_process_group};
 
 /// Maximum JSONL line length accepted from reviewer stdout (4 MiB).
@@ -26,9 +27,6 @@ const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Error returned while preparing or executing reviewer CLI subprocesses.
 #[derive(Debug, Error)]
 pub enum RunnerError {
-    /// Unsupported reviewer backend.
-    #[error("unsupported reviewer {0}")]
-    UnsupportedReviewer(String),
     /// Invalid effort or argument value.
     #[error("{0}")]
     Invalid(String),
@@ -68,11 +66,11 @@ pub async fn run_reviewer_cli(
     cancel: &CancellationToken,
     mut on_progress: impl FnMut(&str, &str) + Send,
 ) -> Result<ReviewerCliResult, RunnerError> {
-    let kind = normalize_agent_kind(&opts.reviewer, &opts.binary)?;
     let args = build_reviewer_command_args(opts)?;
 
     let mut base_env: Vec<(String, String)> = std::env::vars().collect();
-    if kind == "agy"
+    let is_agy = opts.reviewer == ReviewerKind::Agy;
+    if is_agy
         && let Some(val) = opts.agy_sandbox_flag.as_deref()
         && !val.trim().is_empty()
     {
@@ -84,7 +82,7 @@ pub async fn run_reviewer_cli(
     let filtered_env = filter_env(
         &base_env,
         &FilterOptions {
-            allow_agy_sandbox_flag: kind == "agy",
+            allow_agy_sandbox_flag: is_agy,
             extra: &opts.env,
         },
     );
@@ -110,10 +108,9 @@ pub async fn run_reviewer_cli(
     };
 
     let mut stderr_task = tokio::spawn(read_stderr_capped(stderr));
-    let mut parser: Box<dyn StreamLineParser> = if kind == "codex" {
-        Box::new(CodexStreamParser::default())
-    } else {
-        Box::new(AgyStreamParser::default())
+    let mut parser = match opts.reviewer {
+        ReviewerKind::Codex => StreamParser::Codex(CodexStreamParser::default()),
+        ReviewerKind::Agy => StreamParser::Agy(AgyStreamParser::default()),
     };
     let mut stdout_reader = BufReader::new(stdout);
     let mut line_buf = Vec::new();

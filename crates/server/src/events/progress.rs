@@ -25,9 +25,17 @@ pub struct LiveRunProgress {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Result returned when recording a worker heartbeat in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressRecordResult {
+    /// False when the audit was empty or already tombstoned.
+    pub accepted: bool,
+    /// Overlaid cached detail snapshot ready for SSE broadcast, if cached.
+    pub detail: Option<ReviewAuditDetailResponse>,
+}
+
 #[derive(Default)]
 struct AuditProgressEntry {
-    review_id: String,
     steps: HashMap<ReviewStep, LiveRunProgress>,
     cached_detail: Option<ReviewAuditDetailResponse>,
 }
@@ -41,7 +49,7 @@ struct ProgressState {
 }
 
 impl ProgressState {
-    fn touch_audit(&mut self, audit_id: &str, review_id: &str) -> Option<&mut AuditProgressEntry> {
+    fn touch_audit(&mut self, audit_id: &str) -> Option<&mut AuditProgressEntry> {
         if self.tombstones.contains(audit_id) {
             return None;
         }
@@ -54,19 +62,10 @@ impl ProgressState {
                 }
             }
             self.audit_order.push_back(audit_id.to_string());
-            self.by_audit.insert(
-                audit_id.to_string(),
-                AuditProgressEntry {
-                    review_id: review_id.to_string(),
-                    ..Default::default()
-                },
-            );
+            self.by_audit
+                .insert(audit_id.to_string(), AuditProgressEntry::default());
         }
-        let entry = self.by_audit.get_mut(audit_id)?;
-        if !review_id.is_empty() {
-            entry.review_id = review_id.to_string();
-        }
-        Some(entry)
+        self.by_audit.get_mut(audit_id)
     }
 
     fn clear_with_tombstone(&mut self, audit_id: &str) {
@@ -97,56 +96,44 @@ impl LiveProgressMap {
         Self::default()
     }
 
-    /// Re-opens an audit for progress tracking (for example when retrying a failed step).
-    pub fn reopen_audit(&self, audit_id: &str, detail: ReviewAuditDetailResponse) {
+    /// Seeds an audit for progress tracking and caches its initial detail snapshot.
+    pub fn seed_audit(&self, audit_id: &str, detail: ReviewAuditDetailResponse) {
         let audit = audit_id.trim();
         if audit.is_empty() {
             return;
         }
-        let review_id = detail.audit.review_id.clone();
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.tombstones.remove(audit);
         guard.tombstone_order.retain(|id| id != audit);
-        if let Some(entry) = guard.touch_audit(audit, &review_id) {
+        if let Some(entry) = guard.touch_audit(audit) {
             entry.cached_detail = Some(detail);
         }
     }
 
-    /// Caches a non-terminal audit detail snapshot for zero-DB-read heartbeat SSE broadcasts.
-    pub fn cache_audit_detail(&self, detail: &ReviewAuditDetailResponse) {
-        if detail.audit.status.is_terminal() {
-            self.clear_audit(&detail.audit.id);
-            return;
-        }
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = guard.touch_audit(&detail.audit.id, &detail.audit.review_id) {
-            entry.cached_detail = Some(detail.clone());
-        }
-    }
-
-    /// Records a best-effort worker heartbeat for `(review_id, audit_id, step)`.
-    ///
-    /// Returns the overlaid cached `ReviewAuditDetailResponse` when available, or `None` when
-    /// the audit has already been tombstoned.
+    /// Records a best-effort worker heartbeat for `(audit_id, step)`.
     pub fn record_progress(
         &self,
-        review_id: &str,
         audit_id: &str,
         step: ReviewStep,
         update: &RunProgressUpdate,
-    ) -> (bool, Option<ReviewAuditDetailResponse>) {
+    ) -> ProgressRecordResult {
         let audit = audit_id.trim();
-        let review = review_id.trim();
         if audit.is_empty() {
-            return (false, None);
+            return ProgressRecordResult {
+                accepted: false,
+                detail: None,
+            };
         }
         let now = Utc::now();
         let stage = update.stage_message.trim();
         let session = update.session_id.trim();
 
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(entry) = guard.touch_audit(audit, review) else {
-            return (false, None);
+        let Some(entry) = guard.touch_audit(audit) else {
+            return ProgressRecordResult {
+                accepted: false,
+                detail: None,
+            };
         };
         if let Some(prog) = entry.steps.get_mut(&step) {
             if !stage.is_empty() {
@@ -167,11 +154,14 @@ impl LiveProgressMap {
                 },
             );
         }
-        let cached = entry.cached_detail.clone().map(|mut detail| {
+        let detail = entry.cached_detail.clone().map(|mut detail| {
             apply_overlay_to_detail(&mut detail, &entry.steps);
             detail
         });
-        (true, cached)
+        ProgressRecordResult {
+            accepted: true,
+            detail,
+        }
     }
 
     /// Clears all transient progress and records a tombstone for a terminal or deleted audit.
@@ -191,7 +181,7 @@ impl LiveProgressMap {
             return;
         }
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(entry) = guard.touch_audit(&detail.audit.id, &detail.audit.review_id) else {
+        let Some(entry) = guard.touch_audit(&detail.audit.id) else {
             return;
         };
         entry.cached_detail = Some(detail.clone());

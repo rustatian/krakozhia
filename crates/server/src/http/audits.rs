@@ -21,7 +21,7 @@ use krakozhia_store::{SkillFilter, StoredRevision};
 use serde::Deserialize;
 
 use super::{AppState, HttpError};
-use crate::events::{AuditPublisher as _, audit_event};
+use crate::events::audit_event;
 use crate::workflows::client::WorkflowError;
 use crate::workflows::review::ReviewWorkflowInput;
 
@@ -238,7 +238,7 @@ async fn start_audit_internal(
 
     state
         .hub
-        .reopen_audit_progress(&detail.audit.id, detail.clone());
+        .seed_audit_progress(&detail.audit.id, detail.clone());
 
     let node_sessions: BTreeMap<String, String> = created.prior_sessions;
     let wf_input = ReviewWorkflowInput {
@@ -290,9 +290,10 @@ async fn start_audit_internal(
             .await;
     }
 
-    let detail = state.decorate_audit_detail(detail);
+    let detail = state.publisher.decorate_audit_detail(detail);
     let mode_label = detail.audit.mode.as_str();
     state
+        .publisher
         .publish_audit_event(
             audit_event(
                 "audit.updated",
@@ -314,6 +315,7 @@ async fn cancel_failed_start(state: &AppState, review_id: &str, audit_id: &str, 
     if let Ok(res) = state.store.cancel_audit(review_id, audit_id, reason).await {
         state.hub.clear_audit_progress(&res.detail.audit.id);
         state
+            .publisher
             .publish_audit_event(
                 audit_event(
                     "audit.updated",
@@ -349,8 +351,9 @@ pub async fn handle_cancel_audit(
     state.hub.clear_audit_progress(&audit_id);
     state.cancel_audit_workflows_best_effort(&audit_id).await;
 
-    let detail = state.decorate_audit_detail(res.detail);
+    let detail = state.publisher.decorate_audit_detail(res.detail);
     state
+        .publisher
         .publish_audit_event(
             audit_event(
                 "audit.updated",
@@ -380,16 +383,14 @@ pub async fn handle_step_progress(
         return Err(ApiError::invalid_argument("audit_id is required").into());
     }
     let step = ReviewStep::from_node_key(&step_raw)?;
-    let (accepted, cached_detail) =
-        state
-            .hub
-            .record_progress(&review_id, clean_audit, step, &update);
-    if !accepted {
+    let recorded = state.hub.record_progress(clean_audit, step, &update);
+    if !recorded.accepted {
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    if let Some(detail) = cached_detail {
+    if let Some(detail) = recorded.detail {
         state
+            .publisher
             .publish_audit_event(
                 audit_event(
                     "audit.updated",
@@ -416,7 +417,7 @@ pub async fn handle_submit_fix_plan(
 ) -> Result<Json<ReviewAuditDetailResponse>, HttpError> {
     validate_review_id(&id)?;
     let detail = state.store.submit_fix_plan(&id, &req).await?;
-    let detail = state.decorate_audit_detail(detail);
+    let detail = state.publisher.decorate_audit_detail(detail);
     let activity_text = match detail.audit.status {
         ReviewAuditStatus::FixesApproved | ReviewAuditStatus::Completed => format!(
             "audit rev {} - {}",
@@ -426,6 +427,7 @@ pub async fn handle_submit_fix_plan(
         _ => String::new(),
     };
     state
+        .publisher
         .publish_audit_event(
             audit_event(
                 "audit.updated",
@@ -443,6 +445,7 @@ pub async fn handle_submit_fix_plan(
     match detail.audit.status {
         ReviewAuditStatus::FixesApproved => {
             state
+                .publisher
                 .publish_audit_event(
                     audit_event(
                         "findings.fix_approved",

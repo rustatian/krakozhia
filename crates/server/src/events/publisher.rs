@@ -12,204 +12,7 @@ use krakozhia_store::{Store, format_review_url};
 
 use super::hub::EventHub;
 
-enum RefreshActivity<'a> {
-    None,
-    Explicit(WorkspaceActivityItem),
-    Audit { action: &'a str, detail: &'a str },
-}
-
-/// Shared trait for publishing review SSE events, workflow URLs, and workspace deltas.
-pub trait AuditPublisher: Sync {
-    /// Returns the PostgreSQL store.
-    fn store(&self) -> &Store;
-    /// Returns the SSE event hub.
-    fn hub(&self) -> &EventHub;
-    /// Returns the normalized canonical server URL.
-    fn public_url(&self) -> &str;
-    /// Returns the optional Temporal Web UI base URL.
-    fn temporal_ui_url(&self) -> &str;
-    /// Returns the Temporal namespace.
-    fn temporal_namespace(&self) -> &str;
-
-    /// Attaches `workflow_url` and overlays transient in-memory node progress.
-    fn decorate_audit_detail(
-        &self,
-        mut detail: ReviewAuditDetailResponse,
-    ) -> ReviewAuditDetailResponse {
-        self.hub().overlay_audit_detail(&mut detail);
-        detail.workflow_url = format_workflow_url(
-            self.temporal_ui_url(),
-            self.temporal_namespace(),
-            &detail.audit.workflow_id,
-            &detail.audit.workflow_run_id,
-        );
-        detail
-    }
-
-    /// Publishes an audit event, loading detail only when review subscribers exist.
-    fn publish_audit_event(
-        &self,
-        mut ev: ReviewEvent,
-        detail: Option<ReviewAuditDetailResponse>,
-        skip_workspace: bool,
-        activity_text: &str,
-    ) -> impl std::future::Future<Output = ()> + Send {
-        async move {
-            if let Some(d) = detail {
-                ev.audit_detail = Some(Box::new(self.decorate_audit_detail(d)));
-            } else if !ev.review_id.is_empty()
-                && !ev.audit_id.is_empty()
-                && self.hub().has_review_subscribers(&ev.review_id)
-                && let Ok(fetched) = self
-                    .store()
-                    .get_audit_detail(&ev.review_id, &ev.audit_id)
-                    .await
-                    .inspect_err(|err| {
-                        tracing::warn!(
-                            review_id = %ev.review_id,
-                            audit_id = %ev.audit_id,
-                            error = %err,
-                            "failed to load audit detail for SSE event"
-                        );
-                    })
-            {
-                let decorated = self.decorate_audit_detail(fetched);
-                ev.revision = decorated.audit.revision;
-                ev.audit_status = decorated.audit.status.as_str().to_string();
-                ev.audit_detail = Some(Box::new(decorated));
-            }
-
-            if skip_workspace || !self.hub().has_workspace_subscribers() {
-                self.hub().publish_review_event(ev);
-                return;
-            }
-            let review_id = ev.review_id.clone();
-            let action = (!activity_text.is_empty()).then(|| {
-                if ev.audit_status.is_empty() {
-                    ev.event.clone()
-                } else {
-                    ev.audit_status.clone()
-                }
-            });
-            self.hub().publish_review_event(ev);
-            let activity = match action.as_deref() {
-                Some(act) => RefreshActivity::Audit {
-                    action: act,
-                    detail: activity_text,
-                },
-                None => RefreshActivity::None,
-            };
-            publish_workspace_review_refresh_inner(self, &review_id, false, activity).await;
-        }
-    }
-
-    /// Publishes an `audit.updated` event for an already-loaded audit detail snapshot.
-    fn publish_audit_detail_updated(
-        &self,
-        detail: ReviewAuditDetailResponse,
-        activity_text: &str,
-    ) -> impl std::future::Future<Output = ()> + Send {
-        async move {
-            let decorated = self.decorate_audit_detail(detail);
-            let ev = audit_event(
-                "audit.updated",
-                &decorated.audit.review_id,
-                decorated.audit.revision,
-                &decorated.audit.id,
-                decorated.audit.status.as_str(),
-                0,
-            );
-            self.publish_audit_event(ev, Some(decorated), false, activity_text)
-                .await;
-        }
-    }
-
-    /// Clears live progress on terminal transitions and emits final audit SSE notifications.
-    fn publish_finalized_audit(
-        &self,
-        detail: ReviewAuditDetailResponse,
-    ) -> impl std::future::Future<Output = ReviewAuditDetailResponse> + Send {
-        async move {
-            let detail = self.decorate_audit_detail(detail);
-            if detail.audit.status.is_terminal() {
-                self.hub().clear_audit_progress(&detail.audit.id);
-            }
-            if detail.audit.status == ReviewAuditStatus::Cancelled {
-                return detail;
-            }
-            let status_label = detail.audit.status.as_str();
-            let activity_text = match detail.audit.status {
-                ReviewAuditStatus::AwaitingTriage
-                | ReviewAuditStatus::Completed
-                | ReviewAuditStatus::Failed => {
-                    format!("audit rev {} - {status_label}", detail.audit.revision)
-                }
-                _ => String::new(),
-            };
-            let has_review_subs = self.hub().has_review_subscribers(&detail.audit.review_id);
-
-            let mut updated_ev = audit_event(
-                "audit.updated",
-                &detail.audit.review_id,
-                detail.audit.revision,
-                &detail.audit.id,
-                status_label,
-                0,
-            );
-            if has_review_subs {
-                updated_ev.audit_detail = Some(Box::new(detail.clone()));
-            }
-            self.hub().publish_review_event(updated_ev);
-
-            if detail.audit.status == ReviewAuditStatus::AwaitingTriage {
-                let mut triage_ev = audit_event(
-                    "agent_review.ready_for_triage",
-                    &detail.audit.review_id,
-                    detail.audit.revision,
-                    &detail.audit.id,
-                    status_label,
-                    0,
-                );
-                if has_review_subs {
-                    triage_ev.audit_detail = Some(Box::new(detail.clone()));
-                }
-                self.hub().publish_review_event(triage_ev);
-            }
-
-            let activity = if activity_text.is_empty() {
-                RefreshActivity::None
-            } else {
-                RefreshActivity::Audit {
-                    action: status_label,
-                    detail: &activity_text,
-                }
-            };
-            publish_workspace_review_refresh_inner(self, &detail.audit.review_id, false, activity)
-                .await;
-            detail
-        }
-    }
-
-    /// Emits incremental workspace refresh deltas for `review_id`.
-    fn publish_workspace_review_refresh(
-        &self,
-        review_id: &str,
-        affects_stats: bool,
-        activity: Option<WorkspaceActivityItem>,
-    ) -> impl std::future::Future<Output = ()> + Send {
-        async move {
-            publish_workspace_review_refresh_inner(
-                self,
-                review_id,
-                affects_stats,
-                activity.map_or(RefreshActivity::None, RefreshActivity::Explicit),
-            )
-            .await;
-        }
-    }
-}
-
-/// Shared publisher handle injected into Temporal server activities.
+/// Shared concrete publisher for review SSE events, workflow links, and workspace deltas.
 #[derive(Clone)]
 pub struct AuditEventPublisher {
     store: Store,
@@ -236,100 +39,209 @@ impl AuditEventPublisher {
             temporal_namespace,
         }
     }
-}
 
-impl AuditPublisher for AuditEventPublisher {
-    fn store(&self) -> &Store {
-        &self.store
+    /// Attaches `workflow_url` and overlays transient in-memory node progress.
+    pub fn decorate_audit_detail(
+        &self,
+        mut detail: ReviewAuditDetailResponse,
+    ) -> ReviewAuditDetailResponse {
+        self.hub.overlay_audit_detail(&mut detail);
+        detail.workflow_url = format_workflow_url(
+            &self.temporal_ui_url,
+            &self.temporal_namespace,
+            &detail.audit.workflow_id,
+            &detail.audit.workflow_run_id,
+        );
+        detail
     }
 
-    fn hub(&self) -> &EventHub {
-        &self.hub
-    }
+    /// Publishes an audit event, loading detail only when review subscribers exist.
+    pub async fn publish_audit_event(
+        &self,
+        mut ev: ReviewEvent,
+        detail: Option<ReviewAuditDetailResponse>,
+        skip_workspace: bool,
+        activity_text: &str,
+    ) {
+        if let Some(d) = detail {
+            ev.audit_detail = Some(Box::new(self.decorate_audit_detail(d)));
+        } else if !ev.review_id.is_empty()
+            && !ev.audit_id.is_empty()
+            && self.hub.has_review_subscribers(&ev.review_id)
+            && let Ok(fetched) = self
+                .store
+                .get_audit_detail(&ev.review_id, &ev.audit_id)
+                .await
+                .inspect_err(|err| {
+                    tracing::warn!(
+                        review_id = %ev.review_id,
+                        audit_id = %ev.audit_id,
+                        error = %err,
+                        "failed to load audit detail for SSE event"
+                    );
+                })
+        {
+            let decorated = self.decorate_audit_detail(fetched);
+            ev.revision = decorated.audit.revision;
+            ev.audit_status = decorated.audit.status.as_str().to_string();
+            ev.audit_detail = Some(Box::new(decorated));
+        }
 
-    fn public_url(&self) -> &str {
-        &self.public_url
-    }
-
-    fn temporal_ui_url(&self) -> &str {
-        &self.temporal_ui_url
-    }
-
-    fn temporal_namespace(&self) -> &str {
-        &self.temporal_namespace
-    }
-}
-
-async fn publish_workspace_review_refresh_inner<P: AuditPublisher + ?Sized>(
-    publisher: &P,
-    review_id: &str,
-    affects_stats: bool,
-    activity: RefreshActivity<'_>,
-) {
-    if !publisher.hub().has_workspace_subscribers() {
-        return;
-    }
-    let summary = publisher
-        .store()
-        .review_summary(review_id)
-        .await
-        .inspect_err(|err| {
-            tracing::warn!(
-                review_id,
-                error = %err,
-                "failed to load review summary for workspace refresh"
-            );
-        })
-        .ok();
-    let activity_item = match activity {
-        RefreshActivity::None => None,
-        RefreshActivity::Explicit(item) => Some(item),
-        RefreshActivity::Audit { action, detail } => Some(WorkspaceActivityItem {
+        if skip_workspace || !self.hub.has_workspace_subscribers() {
+            self.hub.publish_review_event(ev);
+            return;
+        }
+        let review_id = ev.review_id.clone();
+        let action = (!activity_text.is_empty()).then(|| {
+            if ev.audit_status.is_empty() {
+                ev.event.clone()
+            } else {
+                ev.audit_status.clone()
+            }
+        });
+        self.hub.publish_review_event(ev);
+        let activity = action.map(|act| WorkspaceActivityItem {
             seq: 0,
             kind: WorkspaceActivityKind::Audit,
-            action: action.to_string(),
-            project: summary
-                .as_ref()
-                .map_or_else(String::new, |s| s.review.project.clone()),
-            target_id: review_id.to_string(),
-            title: summary
-                .as_ref()
-                .map_or_else(|| review_id.to_string(), |s| s.review.title.clone()),
-            detail: detail.to_string(),
+            action: act,
+            project: String::new(),
+            target_id: review_id.clone(),
+            title: String::new(),
+            detail: activity_text.to_string(),
             occurred_at: Some(Utc::now()),
-        }),
-    };
-    if let Some(mut summary) = summary {
-        summary.url = format_review_url(publisher.public_url(), &summary.review.id);
-        publisher
-            .hub()
-            .publish_workspace_delta(WorkspaceDeltaChange::ReviewUpserted(Box::new(summary)));
+        });
+        self.publish_workspace_review_refresh(&review_id, false, activity)
+            .await;
     }
-    if let Ok(snapshot) = publisher
-        .store()
-        .workspace_snapshot(1, 1)
-        .await
-        .inspect_err(|err| {
-            tracing::warn!(
-                review_id,
-                error = %err,
-                "failed to load workspace snapshot for refresh"
-            );
-        })
-    {
-        publisher
-            .hub()
-            .publish_workspace_delta(WorkspaceDeltaChange::ProjectsUpdated(snapshot.projects));
-        if affects_stats {
-            publisher
-                .hub()
-                .publish_workspace_delta(WorkspaceDeltaChange::StatsUpdated(snapshot.stats));
+
+    /// Clears live progress on terminal transitions and emits final audit SSE notifications.
+    pub async fn publish_finalized_audit(
+        &self,
+        detail: ReviewAuditDetailResponse,
+    ) -> ReviewAuditDetailResponse {
+        let detail = self.decorate_audit_detail(detail);
+        if detail.audit.status.is_terminal() {
+            self.hub.clear_audit_progress(&detail.audit.id);
         }
+        if detail.audit.status == ReviewAuditStatus::Cancelled {
+            return detail;
+        }
+        let status_label = detail.audit.status.as_str();
+        let activity_text = match detail.audit.status {
+            ReviewAuditStatus::AwaitingTriage
+            | ReviewAuditStatus::Completed
+            | ReviewAuditStatus::Failed => {
+                format!("audit rev {} - {status_label}", detail.audit.revision)
+            }
+            _ => String::new(),
+        };
+        let has_review_subs = self.hub.has_review_subscribers(&detail.audit.review_id);
+
+        let mut updated_ev = audit_event(
+            "audit.updated",
+            &detail.audit.review_id,
+            detail.audit.revision,
+            &detail.audit.id,
+            status_label,
+            0,
+        );
+        if has_review_subs {
+            updated_ev.audit_detail = Some(Box::new(detail.clone()));
+        }
+        self.hub.publish_review_event(updated_ev);
+
+        if detail.audit.status == ReviewAuditStatus::AwaitingTriage {
+            let mut triage_ev = audit_event(
+                "agent_review.ready_for_triage",
+                &detail.audit.review_id,
+                detail.audit.revision,
+                &detail.audit.id,
+                status_label,
+                0,
+            );
+            if has_review_subs {
+                triage_ev.audit_detail = Some(Box::new(detail.clone()));
+            }
+            self.hub.publish_review_event(triage_ev);
+        }
+
+        let activity = (!activity_text.is_empty()).then(|| WorkspaceActivityItem {
+            seq: 0,
+            kind: WorkspaceActivityKind::Audit,
+            action: status_label.to_string(),
+            project: String::new(),
+            target_id: detail.audit.review_id.clone(),
+            title: String::new(),
+            detail: activity_text,
+            occurred_at: Some(Utc::now()),
+        });
+        self.publish_workspace_review_refresh(&detail.audit.review_id, false, activity)
+            .await;
+        detail
     }
-    if let Some(item) = activity_item {
-        publisher
-            .hub()
-            .publish_workspace_delta(WorkspaceDeltaChange::ActivityAppended(item));
+
+    /// Emits incremental workspace refresh deltas for `review_id`.
+    pub async fn publish_workspace_review_refresh(
+        &self,
+        review_id: &str,
+        affects_stats: bool,
+        mut activity: Option<WorkspaceActivityItem>,
+    ) {
+        if !self.hub.has_workspace_subscribers() {
+            return;
+        }
+        let summary = self
+            .store
+            .review_summary(review_id)
+            .await
+            .inspect_err(|err| {
+                tracing::warn!(
+                    review_id,
+                    error = %err,
+                    "failed to load review summary for workspace refresh"
+                );
+            })
+            .ok();
+        if let Some(item) = &mut activity {
+            if item.project.is_empty()
+                && let Some(s) = &summary
+            {
+                item.project = s.review.project.clone();
+            }
+            if item.title.is_empty() {
+                item.title = summary
+                    .as_ref()
+                    .map_or_else(|| review_id.to_string(), |s| s.review.title.clone());
+            }
+        }
+        if let Some(mut summary) = summary {
+            summary.url = format_review_url(&self.public_url, &summary.review.id);
+            self.hub
+                .publish_workspace_delta(WorkspaceDeltaChange::ReviewUpserted(Box::new(summary)));
+        }
+        if let Ok(snapshot) = self
+            .store
+            .workspace_snapshot(1, 1)
+            .await
+            .inspect_err(|err| {
+                tracing::warn!(
+                    review_id,
+                    error = %err,
+                    "failed to load workspace snapshot for refresh"
+                );
+            })
+        {
+            self.hub
+                .publish_workspace_delta(WorkspaceDeltaChange::ProjectsUpdated(snapshot.projects));
+            if affects_stats {
+                self.hub
+                    .publish_workspace_delta(WorkspaceDeltaChange::StatsUpdated(snapshot.stats));
+            }
+        }
+        if let Some(item) = activity {
+            self.hub
+                .publish_workspace_delta(WorkspaceDeltaChange::ActivityAppended(item));
+        }
     }
 }
 

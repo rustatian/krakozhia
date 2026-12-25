@@ -6,15 +6,14 @@ use krakozhia_protocol::audit::{
     StartAuditRequest, SubmitFixPlanRequest, TriageFindingsRequest,
 };
 use krakozhia_protocol::review::{
-    Review, ReviewDetail, ReviewStatus, ReviewSummary, SaveReviewNotesRequest,
-    SaveReviewNotesResponse,
+    Review, ReviewStatus, ReviewSummary, SaveReviewNotesRequest, SaveReviewNotesResponse,
 };
 use sqlx::{Postgres, Row, Transaction};
 
 use super::model::{
-    AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, MarkFindingsFixedResult,
-    NewRevisionParams, PendingAuditWakeup, ReviewState, ReviewWatchState, SaveAuditResultInput,
-    StoredFile,
+    AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, LoadedReviewDetail,
+    MarkFindingsFixedResult, NewRevisionParams, PendingAuditWakeup, ReviewState, ReviewWatchState,
+    SaveAuditResultInput,
 };
 use crate::{Store, StoreError, format_review_url};
 
@@ -122,7 +121,7 @@ impl Store {
         &self,
         review_id: &str,
         revision: Option<i32>,
-    ) -> Result<(ReviewDetail, String, Vec<StoredFile>), StoreError> {
+    ) -> Result<LoadedReviewDetail, StoreError> {
         let state = self.get_review_state(review_id).await?;
         state.to_detail(revision, "")
     }
@@ -218,7 +217,7 @@ impl Store {
         Ok(changed)
     }
 
-    /// Persists full or single-step retry workflow results idempotently.
+    /// Persists workflow results idempotently.
     pub async fn save_audit_result(
         &self,
         input: &SaveAuditResultInput,

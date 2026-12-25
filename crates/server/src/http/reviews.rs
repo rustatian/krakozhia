@@ -32,7 +32,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::{AppState, HttpError};
-use crate::events::{AgentPresenceGuard, AuditPublisher as _};
+use crate::events::AgentPresenceGuard;
 
 const DEFAULT_WORKSPACE_REVIEWS_LIMIT: i64 = 50;
 const DEFAULT_WORKSPACE_ACTIVITY_LIMIT: i64 = 50;
@@ -143,6 +143,7 @@ pub async fn handle_create_review(
         occurred_at: Some(Utc::now()),
     };
     state
+        .publisher
         .publish_workspace_review_refresh(&saved.review.id, true, Some(activity))
         .await;
     Ok((StatusCode::CREATED, Json(resp)))
@@ -182,8 +183,10 @@ pub async fn handle_get_review(
 ) -> Result<Json<ReviewDetail>, HttpError> {
     validate_review_id(&id)?;
     let include_files = query.include_files.unwrap_or(true);
-    let (mut detail, snapshot_key_raw, stored_files) =
-        state.store.get_review_detail(&id, query.revision).await?;
+    let loaded = state.store.get_review_detail(&id, query.revision).await?;
+    let mut detail = loaded.detail;
+    let snapshot_key_raw = loaded.snapshot_key;
+    let stored_files = loaded.files;
     detail.url = format_review_url(&state.public_url, &detail.review.id);
     detail.agent_online = state.hub.is_agent_online(&detail.review.id);
     if include_files && !stored_files.is_empty() {
@@ -200,7 +203,7 @@ pub async fn handle_get_review(
             .map_err(|err| ApiError::internal(format!("unpack revision snapshot: {err}")))?;
     }
     if let Some(audit) = detail.latest_audit.take() {
-        let audit = state.decorate_audit_detail(audit);
+        let audit = state.publisher.decorate_audit_detail(audit);
         detail.audit_workflow_url = audit.workflow_url.clone();
         detail.latest_audit = Some(audit);
     }
@@ -259,6 +262,7 @@ pub async fn handle_update_review_status(
         occurred_at: Some(Utc::now()),
     };
     state
+        .publisher
         .publish_workspace_review_refresh(&id, false, Some(activity))
         .await;
     Ok(Json(updated))
@@ -394,6 +398,7 @@ pub async fn handle_add_revision(
         review_summary: summary,
     });
     state
+        .publisher
         .publish_workspace_review_refresh(&saved.review.id, false, None)
         .await;
     Ok((
@@ -449,6 +454,7 @@ pub async fn save_review_notes_and_notify(
         review_summary: summary,
     });
     state
+        .publisher
         .publish_workspace_review_refresh(
             &resp.review_id,
             false,

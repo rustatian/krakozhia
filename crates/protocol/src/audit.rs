@@ -569,6 +569,35 @@ pub struct ReviewAuditRun {
     pub updated_at: DateTime<Utc>,
 }
 
+impl ReviewAuditRun {
+    /// Builds a queued run record with canonical metadata derived from `step`.
+    pub fn queued(id: i64, audit_id: &str, step: ReviewStep, now: DateTime<Utc>) -> Self {
+        Self {
+            id,
+            audit_id: audit_id.to_string(),
+            reviewer: step.reviewer().to_string(),
+            node_key: step.node_key().to_string(),
+            node_kind: step.node_kind(),
+            label: step.label().to_string(),
+            model: step.model().to_string(),
+            reasoning_effort: step.reasoning_effort().to_string(),
+            focus_md: String::new(),
+            target_bundles: Vec::new(),
+            assigned_skills: Vec::new(),
+            raw_finding_count: 0,
+            skip_reason: String::new(),
+            status: ReviewAuditRunStatus::Queued,
+            stage_message: "Queued".to_string(),
+            session_id: String::new(),
+            summary_md: String::new(),
+            error_message: String::new(),
+            started_at: None,
+            finished_at: None,
+            updated_at: now,
+        }
+    }
+}
+
 /// Complete audit detail response with runs, findings, and Temporal URL.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAuditDetailResponse {

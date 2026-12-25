@@ -7,8 +7,8 @@ pub mod store;
 mod triage;
 
 pub use model::{
-    AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, MarkFindingsFixedResult,
-    NewRevisionParams, PendingAuditWakeup, ReviewState, ReviewWatchState, SaveAuditResultInput,
-    SavePlanResult, SaveStepResult, SaveSynthesisResult, StepFindingRecord, StoredAudit,
-    StoredFile, StoredRevision,
+    AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, LoadedReviewDetail,
+    MarkFindingsFixedResult, NewRevisionParams, PendingAuditWakeup, ReviewState, ReviewWatchState,
+    SaveAuditResultInput, SavePlanResult, SaveStepResult, SaveSynthesisResult, StepFindingRecord,
+    StoredAudit, StoredFile, StoredRevision,
 };

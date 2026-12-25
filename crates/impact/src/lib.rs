@@ -1,14 +1,14 @@
 //! Deterministic tree-sitter `IMPACT.md` analyzer for code reviews.
 
-pub mod contracts;
-pub mod imports;
-pub mod lang;
-pub mod matchers;
-pub mod render;
-pub mod resolve;
-pub mod symbols;
+mod contracts;
+mod imports;
+mod lang;
+mod matchers;
+mod render;
+mod resolve;
+mod symbols;
 pub mod tree;
-pub mod ui;
+mod ui;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -50,12 +50,9 @@ use crate::tree::{
 };
 use crate::ui::extract_ui_literals;
 
-/// Default per-file cap for each `IMPACT.md` subsection.
-pub const DEFAULT_MAX_PER_SECTION: usize = 10;
-/// Default hard byte budget for rendered `IMPACT.md`.
-pub const DEFAULT_MAX_TOTAL_BYTES: usize = 65_536;
-/// Default line radius above and below each match hit.
-pub const DEFAULT_CONTEXT_RADIUS: usize = 3;
+const DEFAULT_MAX_PER_SECTION: usize = 10;
+const DEFAULT_MAX_TOTAL_BYTES: usize = 65_536;
+const DEFAULT_CONTEXT_RADIUS: usize = 3;
 
 /// Limits controlling per-file caps, context windows, and total Markdown size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

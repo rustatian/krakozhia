@@ -134,26 +134,19 @@ impl EventHub {
         self.shutdown.child_token()
     }
 
-    /// Re-opens an audit for progress tracking and caches its detail snapshot.
-    pub fn reopen_audit_progress(&self, audit_id: &str, detail: ReviewAuditDetailResponse) {
-        self.progress.reopen_audit(audit_id, detail);
-    }
-
-    /// Caches a non-terminal audit detail snapshot for zero-DB-read heartbeat broadcasts.
-    pub fn cache_audit_detail(&self, detail: &ReviewAuditDetailResponse) {
-        self.progress.cache_audit_detail(detail);
+    /// Seeds an audit for progress tracking and caches its detail snapshot.
+    pub fn seed_audit_progress(&self, audit_id: &str, detail: ReviewAuditDetailResponse) {
+        self.progress.seed_audit(audit_id, detail);
     }
 
     /// Records a worker progress heartbeat in memory and returns the overlaid cached snapshot.
     pub fn record_progress(
         &self,
-        review_id: &str,
         audit_id: &str,
         step: ReviewStep,
         update: &RunProgressUpdate,
-    ) -> (bool, Option<ReviewAuditDetailResponse>) {
-        self.progress
-            .record_progress(review_id, audit_id, step, update)
+    ) -> super::progress::ProgressRecordResult {
+        self.progress.record_progress(audit_id, step, update)
     }
 
     /// Clears all transient progress and tombstones a terminal or deleted audit.

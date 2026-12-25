@@ -7,7 +7,7 @@ use krakozhia_protocol::review::{FileChangeType, ReviewFile};
 use krakozhia_protocol::skill::is_review_lockfile;
 use krakozhia_protocol::temporal::AuditManifestGate;
 
-use crate::bundles::{ReviewBundles, build_review_file_bundles, clean_posix_path};
+use crate::bundles::{ReviewBundles, clean_posix_path};
 
 /// Maximum non-documentation changed files eligible for the tiny-diff fast path.
 pub const TINY_DIFF_MAX_NON_DOC_FILES: usize = 2;
@@ -23,15 +23,6 @@ pub struct DiffClassification {
     pub docs_only: bool,
     /// True when the diff fits within tiny-diff thresholds.
     pub tiny_diff: bool,
-}
-
-/// Evaluates Stage 0 bundles, line churn, touched paths, and languages.
-pub fn evaluate_gate(
-    current_files: &[ReviewFile],
-    base_files: Option<&[ReviewFile]>,
-) -> AuditManifestGate {
-    let bundled = build_review_file_bundles(current_files);
-    evaluate_gate_with_bundles(&bundled, base_files)
 }
 
 /// Evaluates Stage 0 counts, bundles, touched paths, and languages from prebuilt bundles.
@@ -308,7 +299,8 @@ mod tests {
             deleted_lines: 50,
             ..ReviewFile::default()
         }];
-        let gate = evaluate_gate(&current, Some(&base));
+        let bundled = crate::bundles::build_review_file_bundles(&current);
+        let gate = evaluate_gate_with_bundles(&bundled, Some(&base));
         assert_eq!(gate.changed_lines, 2);
         assert_eq!(gate.non_doc_files, 1);
         assert!(gate.tiny_diff);

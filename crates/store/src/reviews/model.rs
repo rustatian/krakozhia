@@ -278,6 +278,17 @@ pub struct PendingAuditWakeup {
     pub audit_status: String,
 }
 
+/// Review detail paired with its immutable snapshot key and stored file metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedReviewDetail {
+    /// Public review detail payload.
+    pub detail: ReviewDetail,
+    /// RustFS key for the revision snapshot archive.
+    pub snapshot_key: String,
+    /// Stored file metadata and hunks for the selected revision.
+    pub files: Vec<StoredFile>,
+}
+
 /// Compact review watch state used by `GET /api/v1/reviews/{id}/events`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewWatchState {
@@ -343,7 +354,7 @@ impl ReviewState {
         &self,
         revision: Option<i32>,
         public_url: &str,
-    ) -> Result<(ReviewDetail, String, Vec<StoredFile>), StoreError> {
+    ) -> Result<LoadedReviewDetail, StoreError> {
         let target = match revision {
             Some(rev) if rev > 0 => self
                 .revisions
@@ -381,8 +392,8 @@ impl ReviewState {
             .or_else(|| self.audits.last())
             .map(to_audit_detail);
 
-        Ok((
-            ReviewDetail {
+        Ok(LoadedReviewDetail {
+            detail: ReviewDetail {
                 url: format_review_url(public_url, &self.review.id),
                 audit_workflow_url: String::new(),
                 agent_online: false,
@@ -393,9 +404,9 @@ impl ReviewState {
                 files_meta,
                 latest_audit,
             },
-            target.snapshot_key.clone(),
-            target.files.clone(),
-        ))
+            snapshot_key: target.snapshot_key.clone(),
+            files: target.files.clone(),
+        })
     }
 
     /// Converts stored file metadata and hunks into `CreateReviewResponse` manifest entries.

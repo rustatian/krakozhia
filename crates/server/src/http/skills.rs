@@ -155,11 +155,13 @@ pub async fn handle_upsert_skill(
             .upsert_skill_metadata(&UpsertSkillMetadataParams {
                 name: normalized_name.clone(),
                 description: fm.description.clone(),
-                project: meta.project.clone(),
-                languages: meta.languages.clone(),
-                path_patterns: meta.path_patterns.clone(),
-                lenses: meta.lenses.clone(),
-                overlay_md: Some(current_overlay.clone()),
+                metadata: krakozhia_store::ValidatedSkillMetadata {
+                    project: meta.project.clone(),
+                    languages: meta.languages.clone(),
+                    path_patterns: meta.path_patterns.clone(),
+                    lenses: meta.lenses.clone(),
+                    overlay_md: Some(current_overlay.clone()),
+                },
                 expected_existing_overlay,
                 enabled: req.enabled,
                 content_hash,

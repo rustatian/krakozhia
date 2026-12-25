@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use krakozhia_artifacts::fs::{create_dir_all_private, write_file_atomic};
 
 use super::subprocess::RunnerError;
+use crate::config::ReviewerKind;
 
 /// Options used to build and run one `agy` or `codex` CLI invocation.
 #[derive(Debug, Clone, Default)]
 pub struct ReviewerRunOptions {
-    /// Reviewer backend slug (`agy` or `codex`).
-    pub reviewer: String,
+    /// Reviewer backend (`Agy` or `Codex`).
+    pub reviewer: ReviewerKind,
     /// Resolved executable path.
     pub binary: PathBuf,
     /// `agy` `--mode` flag value.
@@ -42,33 +43,11 @@ pub struct ReviewerRunOptions {
     pub agy_sandbox_flag: Option<String>,
 }
 
-/// Normalizes reviewer kind to `"agy"` or `"codex"`, rejecting unsupported backends.
-pub fn normalize_agent_kind(reviewer: &str, binary: &Path) -> Result<&'static str, RunnerError> {
-    let clean = reviewer.trim().to_ascii_lowercase();
-    match clean.as_str() {
-        "codex" => return Ok("codex"),
-        "agy" => return Ok("agy"),
-        "" => {}
-        other => return Err(RunnerError::UnsupportedReviewer(other.to_string())),
-    }
-    let name = binary
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match name.as_str() {
-        "codex" => Ok("codex"),
-        "agy" => Ok("agy"),
-        other => Err(RunnerError::UnsupportedReviewer(other.to_string())),
-    }
-}
-
 /// Builds exact CLI arguments for `codex` or `agy`.
 pub fn build_reviewer_command_args(opts: &ReviewerRunOptions) -> Result<Vec<String>, RunnerError> {
-    if normalize_agent_kind(&opts.reviewer, &opts.binary)? == "codex" {
-        Ok(build_codex_args(opts))
-    } else {
-        Ok(build_agy_args(opts))
+    match opts.reviewer {
+        ReviewerKind::Codex => Ok(build_codex_args(opts)),
+        ReviewerKind::Agy => Ok(build_agy_args(opts)),
     }
 }
 
