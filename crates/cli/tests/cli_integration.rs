@@ -95,7 +95,7 @@ async fn gitdiff_collects_committed_range_and_working_tree_and_omits_lockfile_bi
 async fn gitdiff_blocks_secret_in_changed_file_before_upload() {
     let repo = init_test_repo();
     run_git(repo.path(), &["checkout", "-b", "feat/secret"]);
-    let fake_token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890";
+    let fake_token = concat!("ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890");
     fs::write(
         repo.path().join("config.txt"),
         format!("token = {fake_token}\n"),
