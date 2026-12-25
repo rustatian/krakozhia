@@ -1182,7 +1182,8 @@ mod tests {
                 serde_json::to_string(&vec![
                     with_rev("r_forward", ReviewStatus::Open, 200, 1),
                     with_rev("r_reverse", ReviewStatus::Open, 500, 1),
-                    with_rev("r_rev_tie", ReviewStatus::Open, 300, 2),
+                    with_rev("r_rev_tie_reverse", ReviewStatus::Open, 300, 2),
+                    with_rev("r_rev_tie_forward", ReviewStatus::Open, 300, 1),
                 ])
                 .expect("open json"),
             ),
@@ -1193,7 +1194,8 @@ mod tests {
                 serde_json::to_string(&vec![
                     with_rev("r_forward", ReviewStatus::Approved, 500, 1),
                     with_rev("r_reverse", ReviewStatus::Approved, 200, 1),
-                    with_rev("r_rev_tie", ReviewStatus::Approved, 300, 1),
+                    with_rev("r_rev_tie_reverse", ReviewStatus::Approved, 300, 1),
+                    with_rev("r_rev_tie_forward", ReviewStatus::Approved, 300, 2),
                 ])
                 .expect("approved json"),
             ),
@@ -1213,6 +1215,7 @@ mod tests {
             .await
             .expect("server join timeout")
             .expect("join dedup server");
+        assert_eq!(rows.len(), 4);
         let by_id: HashMap<&str, (ReviewStatus, i64, i32)> = rows
             .iter()
             .map(|r| {
@@ -1226,13 +1229,20 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(by_id.len(), 3);
+        assert_eq!(by_id.len(), 4);
         assert_eq!(
             by_id.get("r_forward"),
             Some(&(ReviewStatus::Approved, 500, 1))
         );
         assert_eq!(by_id.get("r_reverse"), Some(&(ReviewStatus::Open, 500, 1)));
-        assert_eq!(by_id.get("r_rev_tie"), Some(&(ReviewStatus::Open, 300, 2)));
+        assert_eq!(
+            by_id.get("r_rev_tie_reverse"),
+            Some(&(ReviewStatus::Open, 300, 2))
+        );
+        assert_eq!(
+            by_id.get("r_rev_tie_forward"),
+            Some(&(ReviewStatus::Approved, 300, 2))
+        );
     }
 
     #[tokio::test]

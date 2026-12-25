@@ -159,6 +159,45 @@ mod tests {
         DateTime::from_timestamp(1_000, 0).expect("ts")
     }
 
+    fn make_finding(
+        id: i64,
+        triage_status: ReviewFindingTriageStatus,
+        human_decision: ReviewFindingHumanDecision,
+        duplicate_of_id: Option<i64>,
+        fixed_in_revision: i32,
+    ) -> ReviewFinding {
+        ReviewFinding {
+            id,
+            audit_id: "aud_1".to_string(),
+            review_id: "rev_1".to_string(),
+            revision: 1,
+            reviewer: "agy".to_string(),
+            node_key: "agy".to_string(),
+            found_by_nodes: Vec::new(),
+            anchor_verified: None,
+            duplicate_of_id,
+            severity: ReviewFindingSeverity::Medium,
+            likelihood: ReviewFindingLikelihood::Medium,
+            category: ReviewFindingCategory::Other,
+            file_path: "src/lib.rs".to_string(),
+            side: ReviewFindingSide::After,
+            start_line: 1,
+            end_line: 1,
+            code_snippet: String::new(),
+            title: format!("f{id}"),
+            body_md: String::new(),
+            trigger_md: String::new(),
+            suggested_fix_md: String::new(),
+            references: Vec::new(),
+            triage_status,
+            main_agent_note: String::new(),
+            human_decision,
+            fixed_in_revision,
+            created_at: ts(),
+            updated_at: ts(),
+        }
+    }
+
     #[test]
     fn is_blocking_audit_status_covers_all_variants() {
         let cases = [
@@ -195,46 +234,49 @@ mod tests {
 
     #[test]
     fn sorted_confirmed_finding_ids_filters_and_sorts_unsorted_findings() {
-        let make = |id: i64,
-                    triage_status: ReviewFindingTriageStatus,
-                    duplicate_of_id: Option<i64>,
-                    fixed_in_revision: i32| ReviewFinding {
-            id,
-            audit_id: "aud_1".to_string(),
-            review_id: "rev_1".to_string(),
-            revision: 1,
-            reviewer: "agy".to_string(),
-            node_key: "agy".to_string(),
-            found_by_nodes: Vec::new(),
-            anchor_verified: None,
-            duplicate_of_id,
-            severity: ReviewFindingSeverity::Medium,
-            likelihood: ReviewFindingLikelihood::Medium,
-            category: ReviewFindingCategory::Other,
-            file_path: "src/lib.rs".to_string(),
-            side: ReviewFindingSide::After,
-            start_line: 1,
-            end_line: 1,
-            code_snippet: String::new(),
-            title: format!("f{id}"),
-            body_md: String::new(),
-            trigger_md: String::new(),
-            suggested_fix_md: String::new(),
-            references: Vec::new(),
-            triage_status,
-            main_agent_note: String::new(),
-            human_decision: ReviewFindingHumanDecision::Pending,
-            fixed_in_revision,
-            created_at: ts(),
-            updated_at: ts(),
-        };
         let findings = [
-            make(15, ReviewFindingTriageStatus::Confirmed, None, 0),
-            make(3, ReviewFindingTriageStatus::Pending, None, 0),
-            make(4, ReviewFindingTriageStatus::Dismissed, None, 0),
-            make(5, ReviewFindingTriageStatus::Confirmed, Some(15), 0),
-            make(6, ReviewFindingTriageStatus::Confirmed, None, 2),
-            make(10, ReviewFindingTriageStatus::Confirmed, None, 0),
+            make_finding(
+                15,
+                ReviewFindingTriageStatus::Confirmed,
+                ReviewFindingHumanDecision::Pending,
+                None,
+                0,
+            ),
+            make_finding(
+                3,
+                ReviewFindingTriageStatus::Pending,
+                ReviewFindingHumanDecision::Pending,
+                None,
+                0,
+            ),
+            make_finding(
+                4,
+                ReviewFindingTriageStatus::Dismissed,
+                ReviewFindingHumanDecision::Pending,
+                None,
+                0,
+            ),
+            make_finding(
+                5,
+                ReviewFindingTriageStatus::Confirmed,
+                ReviewFindingHumanDecision::Pending,
+                Some(15),
+                0,
+            ),
+            make_finding(
+                6,
+                ReviewFindingTriageStatus::Confirmed,
+                ReviewFindingHumanDecision::Pending,
+                None,
+                2,
+            ),
+            make_finding(
+                10,
+                ReviewFindingTriageStatus::Confirmed,
+                ReviewFindingHumanDecision::Pending,
+                None,
+                0,
+            ),
         ];
         assert_eq!(sorted_confirmed_finding_ids(&findings), vec![10, 15]);
     }
@@ -294,78 +336,47 @@ mod tests {
         for (name, duplicate_of_id, fixed_in_revision, triage_status, human_decision, expected) in
             cases
         {
-            let finding = ReviewFinding {
-                id: 1,
-                audit_id: "aud_1".to_string(),
-                review_id: "rev_1".to_string(),
-                revision: 1,
-                reviewer: "agy".to_string(),
-                node_key: "agy:security".to_string(),
-                found_by_nodes: Vec::new(),
-                anchor_verified: None,
-                duplicate_of_id,
-                severity: ReviewFindingSeverity::Medium,
-                likelihood: ReviewFindingLikelihood::Medium,
-                category: ReviewFindingCategory::Other,
-                file_path: String::new(),
-                side: ReviewFindingSide::After,
-                start_line: 0,
-                end_line: 0,
-                code_snippet: String::new(),
-                title: String::new(),
-                body_md: String::new(),
-                trigger_md: String::new(),
-                suggested_fix_md: String::new(),
-                references: Vec::new(),
+            let finding = make_finding(
+                1,
                 triage_status,
-                main_agent_note: String::new(),
                 human_decision,
+                duplicate_of_id,
                 fixed_in_revision,
-                created_at: ts(),
-                updated_at: ts(),
-            };
+            );
             assert_eq!(is_actionable_finding(&finding), expected, "{name}");
         }
     }
 
     #[test]
     fn is_finding_visible_by_default_hides_sent_and_completed_audits() {
-        let confirmed = ReviewFinding {
-            id: 1,
-            audit_id: "aud_1".to_string(),
-            review_id: "rev_1".to_string(),
-            revision: 1,
-            reviewer: "agy".to_string(),
-            node_key: "agy:security".to_string(),
-            found_by_nodes: Vec::new(),
-            anchor_verified: None,
-            duplicate_of_id: None,
-            severity: ReviewFindingSeverity::High,
-            likelihood: ReviewFindingLikelihood::High,
-            category: ReviewFindingCategory::Security,
-            file_path: String::new(),
-            side: ReviewFindingSide::After,
-            start_line: 0,
-            end_line: 0,
-            code_snippet: String::new(),
-            title: String::new(),
-            body_md: String::new(),
-            trigger_md: String::new(),
-            suggested_fix_md: String::new(),
-            references: Vec::new(),
-            triage_status: ReviewFindingTriageStatus::Confirmed,
-            main_agent_note: String::new(),
-            human_decision: ReviewFindingHumanDecision::Pending,
-            fixed_in_revision: 0,
-            created_at: ts(),
-            updated_at: ts(),
-        };
-        let mut dismissed = confirmed.clone();
-        dismissed.triage_status = ReviewFindingTriageStatus::Dismissed;
-        let mut dup = confirmed.clone();
-        dup.duplicate_of_id = Some(1);
-        let mut fixed = confirmed.clone();
-        fixed.fixed_in_revision = 2;
+        let confirmed = make_finding(
+            1,
+            ReviewFindingTriageStatus::Confirmed,
+            ReviewFindingHumanDecision::Pending,
+            None,
+            0,
+        );
+        let dismissed = make_finding(
+            1,
+            ReviewFindingTriageStatus::Dismissed,
+            ReviewFindingHumanDecision::Pending,
+            None,
+            0,
+        );
+        let dup = make_finding(
+            1,
+            ReviewFindingTriageStatus::Confirmed,
+            ReviewFindingHumanDecision::Pending,
+            Some(1),
+            0,
+        );
+        let fixed = make_finding(
+            1,
+            ReviewFindingTriageStatus::Confirmed,
+            ReviewFindingHumanDecision::Pending,
+            None,
+            2,
+        );
 
         let cases = [
             (

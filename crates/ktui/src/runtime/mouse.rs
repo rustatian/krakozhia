@@ -863,6 +863,14 @@ mod tests {
     #[test]
     fn detail_header_clicks_switch_tabs_and_return_to_inbox() {
         let mut state = sample_detail_state(DetailTab::Graph);
+        state.inbox.has_snapshot = true;
+        state.inbox.reviews = (0..3)
+            .map(|i| make_summary(&format!("rev_{i}"), &format!("Review {i}"), 100 - i as i64))
+            .collect();
+        assert_eq!(
+            state.inbox.selected_review().map(|r| r.review.id.as_str()),
+            Some("rev_0")
+        );
         let mut clicks = ClickTracker::default();
         let now = Instant::now();
         let layout = render_layout(&state, 100, 30);
@@ -895,6 +903,10 @@ mod tests {
         assert_eq!(state.route, Route::Inbox);
         assert!(state.detail.is_none());
         assert_eq!(effects, vec![RuntimeEffect::BackToInbox]);
+        assert_eq!(
+            state.inbox.selected_review().map(|r| r.review.id.as_str()),
+            Some("rev_1")
+        );
     }
 
     #[test]

@@ -1038,9 +1038,15 @@ mod tests {
             &mut state,
             &mut ctx,
         );
-        let mut effects = Vec::new();
-        super::super::keys::return_to_inbox(&mut state, &mut effects);
+        let effects = super::super::keys::handle_key_event(
+            &mut state,
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
         assert_eq!(state.route, Route::Inbox);
+        assert!(state.detail.is_none());
         assert_eq!(effects, vec![RuntimeEffect::BackToInbox]);
         assert_eq!(
             state.inbox.selected_review().map(|r| r.review.id.as_str()),
