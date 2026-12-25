@@ -6,10 +6,10 @@ license.workspace = true
 
 [dependencies]
 aho-corasick = "1.1.5"
-anyhow.workspace = true
 ignore = "0.4.35"
 krakozhia-protocol = { path = "../protocol" }
 serde.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "process"] }
 tree-sitter = "0.27.3"
 tree-sitter-go = "0.25.0"

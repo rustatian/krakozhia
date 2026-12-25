@@ -140,28 +140,6 @@ pub(super) async fn run_git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> 
     Ok(output.stdout)
 }
 
-pub(super) fn normalize_repo_full_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let clean = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let Some((owner, repo)) = clean.split_once('/') else {
-        return String::new();
-    };
-    if is_safe_repo_segment(owner) && is_safe_repo_segment(repo) {
-        format!("{owner}/{repo}")
-    } else {
-        String::new()
-    }
-}
-
-fn is_safe_repo_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg != "."
-        && seg != ".."
-        && seg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
 pub(super) fn resolve_workspace(
     workspace_path: &Path,
     home_dir: Option<&Path>,

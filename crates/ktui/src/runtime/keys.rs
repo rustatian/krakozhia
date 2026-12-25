@@ -272,6 +272,7 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
                     && !audit.audit_id.trim().is_empty()
                 {
                     effects.push(RuntimeEffect::CancelAudit {
+                        review_id: summary.review.id.clone(),
                         audit_id: audit.audit_id.clone(),
                     });
                 } else {
@@ -1003,6 +1004,7 @@ mod tests {
         assert_eq!(
             handle_key_event(&mut blocking, key(KeyCode::Char('x'))),
             vec![RuntimeEffect::CancelAudit {
+                review_id: "rev_1".to_string(),
                 audit_id: "aud_9".to_string(),
             }]
         );

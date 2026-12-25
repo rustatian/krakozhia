@@ -383,7 +383,31 @@ async fn run_sse_stream_loop<T, MapFn>(
     T: Send + 'static,
     MapFn: Fn(SseEvent) -> StreamFrame<T> + Send + 'static,
 {
-    let mut retry = RetryState::new(DEFAULT_INITIAL_BACKOFF, STREAM_HEALTHY_RESET_AFTER);
+    run_sse_stream_loop_with_retry(
+        client,
+        url,
+        closed_error,
+        DEFAULT_INITIAL_BACKOFF,
+        STREAM_HEALTHY_RESET_AFTER,
+        map_event,
+        tx,
+    )
+    .await;
+}
+
+async fn run_sse_stream_loop_with_retry<T, MapFn>(
+    client: Client,
+    url: String,
+    closed_error: &'static str,
+    initial_backoff: Duration,
+    healthy_reset_after: Duration,
+    map_event: MapFn,
+    tx: Sender<StreamEvent<T>>,
+) where
+    T: Send + 'static,
+    MapFn: Fn(SseEvent) -> StreamFrame<T> + Send + 'static,
+{
+    let mut retry = RetryState::new(initial_backoff, healthy_reset_after);
 
     loop {
         if tx.is_closed() {
@@ -402,6 +426,7 @@ async fn run_sse_stream_loop<T, MapFn>(
             Ok(mut stream) => {
                 let mut delivered = false;
                 let mut connected_at = None;
+                let mut stream_errored = false;
                 while let Some(frame) = stream.next().await {
                     match frame {
                         Ok(sse_event) => match map_event(sse_event) {
@@ -427,6 +452,7 @@ async fn run_sse_stream_loop<T, MapFn>(
                             }
                         },
                         Err(err) => {
+                            stream_errored = true;
                             retry.reset_if_healthy(connected_at);
                             let api_err = ClientError::Stream(redact_error(
                                 &err.to_string(),
@@ -439,17 +465,19 @@ async fn run_sse_stream_loop<T, MapFn>(
                         }
                     }
                 }
-                retry.reset_if_healthy(connected_at);
-                retry.attempt = retry.attempt.saturating_add(1);
-                if tx
-                    .send(StreamEvent::Reconnecting {
-                        attempt: retry.attempt,
-                        error: closed_error.to_string(),
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
+                if !stream_errored {
+                    retry.reset_if_healthy(connected_at);
+                    retry.attempt = retry.attempt.saturating_add(1);
+                    if tx
+                        .send(StreamEvent::Reconnecting {
+                            attempt: retry.attempt,
+                            error: closed_error.to_string(),
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
                 }
             }
             Err(err) => {
@@ -484,4 +512,60 @@ async fn emit_stream_error<T>(
     })
     .await
     .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn spawn_sse_server(responses: Vec<&'static str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            for body in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}/events")
+    }
+
+    #[tokio::test]
+    async fn sse_loop_emits_single_reconnect_on_stream_error_and_handles_permanent_failure() {
+        let url = spawn_sse_server(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nZ\r\nbad\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 51\r\n\r\n{\"error\":{\"code\":\"not_found\",\"message\":\"missing\"}}",
+        ])
+        .await;
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let task = tokio::spawn(run_sse_stream_loop_with_retry(
+            Client::new(),
+            url,
+            "closed",
+            Duration::from_millis(10),
+            Duration::from_secs(5),
+            |_ev| StreamFrame::<()>::Skip,
+            tx,
+        ));
+
+        let ev1 = rx.recv().await.expect("first reconnect");
+        assert!(matches!(ev1, StreamEvent::Reconnecting { attempt: 1, .. }));
+        let ev2 = rx.recv().await.expect("second reconnect on clean close");
+        assert!(
+            matches!(ev2, StreamEvent::Reconnecting { attempt: 2, error } if error == "closed")
+        );
+        let ev3 = rx.recv().await.expect("permanent failure");
+        assert!(matches!(ev3, StreamEvent::Failed(_)));
+        task.await.expect("task finish");
+    }
 }

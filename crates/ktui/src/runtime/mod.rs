@@ -63,6 +63,7 @@ pub(super) enum RuntimeEffect {
         review_id: String,
     },
     CancelAudit {
+        review_id: String,
         audit_id: String,
     },
     SendConfirmed {

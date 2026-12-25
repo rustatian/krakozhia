@@ -5,12 +5,13 @@ use std::fs;
 use std::path::Path;
 use std::process::Stdio;
 
-use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
 use krakozhia_protocol::review::{FileChangeType, SnapshotOrigin};
 use krakozhia_protocol::skill::is_review_lockfile;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+
+use crate::ImpactError;
 
 /// Maximum untouched source file size indexed by the impact analyzer (512 KiB).
 pub const MAX_UNTOUCHED_FILE_BYTES: usize = 512 * 1024;
@@ -330,7 +331,7 @@ pub async fn load_untouched_files(
     head_sha: &str,
     origin: SnapshotOrigin,
     changed_paths: &HashSet<String>,
-) -> Result<LoadedTree> {
+) -> Result<LoadedTree, ImpactError> {
     match origin {
         SnapshotOrigin::Commit => load_from_git_tree(repo_root, head_sha, changed_paths).await,
         SnapshotOrigin::WorkingTree => load_from_working_tree(repo_root, changed_paths),
@@ -341,7 +342,7 @@ async fn load_from_git_tree(
     repo_root: &Path,
     head_sha: &str,
     changed_paths: &HashSet<String>,
-) -> Result<LoadedTree> {
+) -> Result<LoadedTree, ImpactError> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -356,14 +357,12 @@ async fn load_from_git_tree(
             head_sha,
         ])
         .output()
-        .await
-        .context("run git ls-tree")?;
+        .await?;
     if !out.status.success() {
-        bail!(
-            "git ls-tree {} failed: {}",
-            head_sha,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        return Err(ImpactError::Git {
+            command: format!("ls-tree {head_sha}"),
+            message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
     }
 
     let entries = parse_ls_tree_entries(&out.stdout, changed_paths);
@@ -379,21 +378,20 @@ async fn load_from_git_tree(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .spawn()
-        .context("spawn git cat-file --batch")?;
+        .spawn()?;
 
     let mut stdin = child
         .stdin
         .take()
-        .context("open stdin for git cat-file --batch")?;
+        .ok_or_else(|| ImpactError::InvalidInput("missing stdin for git cat-file".to_string()))?;
     let stdout = child
         .stdout
         .take()
-        .context("open stdout for git cat-file --batch")?;
+        .ok_or_else(|| ImpactError::InvalidInput("missing stdout for git cat-file".to_string()))?;
     let stderr = child
         .stderr
         .take()
-        .context("open stderr for git cat-file --batch")?;
+        .ok_or_else(|| ImpactError::InvalidInput("missing stderr for git cat-file".to_string()))?;
 
     let oids: Vec<String> = entries.iter().map(|entry| entry.oid.clone()).collect();
     let writer = async move {
@@ -402,7 +400,7 @@ async fn load_from_git_tree(
             stdin.write_all(b"\n").await?;
         }
         stdin.shutdown().await?;
-        Ok::<(), anyhow::Error>(())
+        Ok::<(), ImpactError>(())
     };
 
     let reader = async move {
@@ -415,47 +413,56 @@ async fn load_from_git_tree(
             header.clear();
             let read_len = buf_reader.read_line(&mut header).await?;
             if read_len == 0 {
-                bail!(
-                    "unexpected EOF reading git cat-file header for {}",
-                    entry.path
-                );
+                return Err(ImpactError::Git {
+                    command: "cat-file --batch".to_string(),
+                    message: format!("unexpected EOF reading header for {}", entry.path),
+                });
             }
             let trimmed = header.trim_end_matches(['\r', '\n']);
             let mut parts = trimmed.split_whitespace();
             let _oid = parts.next();
             let Some(kind) = parts.next() else {
-                bail!("malformed git cat-file header: {trimmed:?}");
+                return Err(ImpactError::Git {
+                    command: "cat-file --batch".to_string(),
+                    message: format!("malformed header: {trimmed:?}"),
+                });
             };
             if kind == "missing" {
                 continue;
             }
             let Some(size_str) = parts.next() else {
-                bail!("missing size in git cat-file header: {trimmed:?}");
+                return Err(ImpactError::Git {
+                    command: "cat-file --batch".to_string(),
+                    message: format!("missing size in header: {trimmed:?}"),
+                });
             };
-            let size: usize = size_str
-                .parse()
-                .with_context(|| format!("parse blob size {size_str:?} for {}", entry.path))?;
+            let size: usize = size_str.parse().map_err(|err| {
+                ImpactError::InvalidInput(format!(
+                    "parse blob size {size_str:?} for {}: {err}",
+                    entry.path
+                ))
+            })?;
             let max_allowed = if entry.is_untouched {
                 MAX_UNTOUCHED_FILE_BYTES
             } else {
                 MAX_METADATA_FILE_BYTES
             };
             if size > max_allowed || kind != "blob" {
-                let to_skip = size
-                    .checked_add(1)
-                    .context("blob size overflow reading git cat-file")?;
+                let to_skip = size.checked_add(1).ok_or_else(|| {
+                    ImpactError::InvalidInput("blob size overflow reading git cat-file".to_string())
+                })?;
                 discard_bytes(&mut buf_reader, to_skip).await?;
                 continue;
             }
             let mut data = vec![0u8; size];
             buf_reader.read_exact(&mut data).await?;
             let mut nl = [0u8; 1];
-            buf_reader
-                .read_exact(&mut nl)
-                .await
-                .with_context(|| format!("read trailing newline for {}", entry.path))?;
+            buf_reader.read_exact(&mut nl).await?;
             if nl[0] != b'\n' {
-                bail!("malformed git cat-file framing after {}", entry.path);
+                return Err(ImpactError::Git {
+                    command: "cat-file --batch".to_string(),
+                    message: format!("malformed framing after {}", entry.path),
+                });
             }
 
             if data.contains(&0) {
@@ -475,23 +482,23 @@ async fn load_from_git_tree(
                 });
             }
         }
-        Ok::<LoadedTree, anyhow::Error>(LoadedTree { files, repo_meta })
+        Ok::<LoadedTree, ImpactError>(LoadedTree { files, repo_meta })
     };
 
     let stderr_reader = async move {
         let mut buf = Vec::new();
         let mut err_reader = BufReader::new(stderr);
         err_reader.read_to_end(&mut buf).await?;
-        Ok::<Vec<u8>, anyhow::Error>(buf)
+        Ok::<Vec<u8>, ImpactError>(buf)
     };
 
     let (_, mut tree, err_bytes) = tokio::try_join!(writer, reader, stderr_reader)?;
-    let status = child.wait().await.context("wait git cat-file --batch")?;
+    let status = child.wait().await?;
     if !status.success() {
-        bail!(
-            "git cat-file --batch failed: {}",
-            String::from_utf8_lossy(&err_bytes).trim()
-        );
+        return Err(ImpactError::Git {
+            command: "cat-file --batch".to_string(),
+            message: String::from_utf8_lossy(&err_bytes).trim().to_string(),
+        });
     }
     tree.files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(tree)
@@ -500,7 +507,7 @@ async fn load_from_git_tree(
 async fn discard_bytes<R: AsyncReadExt + Unpin>(
     reader: &mut R,
     mut remaining: usize,
-) -> Result<()> {
+) -> Result<(), ImpactError> {
     let mut scratch = [0u8; 4096];
     while remaining > 0 {
         let chunk = remaining.min(scratch.len());
@@ -569,7 +576,10 @@ fn has_skipped_dir_segment(clean_path: &str) -> bool {
     false
 }
 
-fn load_from_working_tree(repo_root: &Path, changed_paths: &HashSet<String>) -> Result<LoadedTree> {
+fn load_from_working_tree(
+    repo_root: &Path,
+    changed_paths: &HashSet<String>,
+) -> Result<LoadedTree, ImpactError> {
     let mut files = Vec::new();
     let mut repo_meta = RepoMeta::default();
 

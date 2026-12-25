@@ -13,9 +13,28 @@ pub mod ui;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use anyhow::Result;
 use krakozhia_protocol::review::{FileChangeType, ReviewFileInput, SnapshotOrigin};
 use serde::Serialize;
+use thiserror::Error;
+
+/// Error returned while scanning repository files or invoking `git` for impact analysis.
+#[derive(Debug, Error)]
+pub enum ImpactError {
+    /// Filesystem or subprocess I/O failure.
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    /// A `git` subprocess failed or returned malformed output.
+    #[error("git {command} failed: {message}")]
+    Git {
+        /// Git subcommand description.
+        command: String,
+        /// Redacted error detail.
+        message: String,
+    },
+    /// Invalid or overflowed input data.
+    #[error("{0}")]
+    InvalidInput(String),
+}
 
 use crate::contracts::extract_contract_tokens;
 use crate::imports::{FileImports, extract_imports};
@@ -84,7 +103,7 @@ pub async fn analyze_repo(
     head_sha: &str,
     snapshot_origin: SnapshotOrigin,
     files: &[ReviewFileInput],
-) -> Result<ImpactAnalysis> {
+) -> Result<ImpactAnalysis, ImpactError> {
     let changed_paths: HashSet<String> = files
         .iter()
         .filter(|f| f.change_type != FileChangeType::Context)

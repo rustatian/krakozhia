@@ -43,15 +43,17 @@ impl KrakozhiaClient {
         decode_bounded_json(resp).await
     }
 
-    /// Sends `POST /api/v1/audits/{id}/cancel`.
+    /// Sends `POST /api/v1/reviews/{review_id}/audits/{audit_id}/cancel`.
     pub async fn cancel_review_audit(
         &self,
+        review_id: &str,
         audit_id: &str,
         reason: &str,
     ) -> Result<ReviewAuditDetailResponse, ClientError> {
         let url = format!(
-            "{}/api/v1/audits/{}/cancel",
+            "{}/api/v1/reviews/{}/audits/{}/cancel",
             self.base_url,
+            encode_path_segment(review_id),
             encode_path_segment(audit_id)
         );
         let resp = self

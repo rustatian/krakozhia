@@ -234,12 +234,15 @@ pub(super) fn dispatch_effects(
                         .await;
                 });
             }
-            RuntimeEffect::CancelAudit { audit_id } => {
+            RuntimeEffect::CancelAudit {
+                review_id,
+                audit_id,
+            } => {
                 let client = ctx.client.clone();
                 let tx = ctx.action_tx.clone();
                 tokio::spawn(async move {
                     let result = client
-                        .cancel_review_audit(&audit_id, "cancelled from ktui")
+                        .cancel_review_audit(&review_id, &audit_id, "cancelled from ktui")
                         .await
                         .map_err(|e| e.to_string());
                     let _ = tx

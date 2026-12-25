@@ -15,7 +15,6 @@ path = "src/lib.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-futures-util.workspace = true
 hex.workspace = true
 krakozhia-client = { path = "../client" }
 krakozhia-impact = { path = "../impact" }
@@ -23,7 +22,6 @@ krakozhia-protocol = { path = "../protocol" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "process"] }
 
 [dev-dependencies]

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use krakozhia_protocol::review::{ReviewFileInput, SnapshotOrigin};
+use krakozhia_protocol::review::{ReviewFileInput, SnapshotOrigin, normalize_repo_full_name};
 
 mod files;
 mod parse;
@@ -15,10 +15,7 @@ use self::files::{
     check_local_snapshot_secrets, collect_context_review_files,
 };
 use self::parse::{parse_git_null_list, parse_git_numstat, parse_git_raw};
-use self::refs::{
-    normalize_repo_full_name, resolve_git_review_refs, resolve_workspace, run_git_bytes,
-    run_git_trimmed,
-};
+use self::refs::{resolve_git_review_refs, resolve_workspace, run_git_bytes, run_git_trimmed};
 
 /// Options controlling local git snapshot collection.
 #[derive(Debug, Clone, Default)]
