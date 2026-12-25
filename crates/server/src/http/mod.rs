@@ -21,7 +21,7 @@ use tower_http::compression::predicate::{NotForContentType, Predicate as _, Size
 use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 
-use crate::events::{AuditEventPublisher, AuditPublisher, EventHub, audit_status_label};
+use crate::events::{AuditEventPublisher, AuditPublisher, EventHub};
 use crate::kb::embedder::GeminiEmbedder;
 use crate::mcp::streamable_http_service;
 use crate::metrics::{MetricsRegistry, PROMETHEUS_CONTENT_TYPE};
@@ -39,7 +39,7 @@ pub struct AppState {
     pub store: Store,
     /// RustFS artifact store handle.
     pub artifacts: ArtifactStore,
-    /// In-memory review and workspace SSE hub with live run progress overlay.
+    /// In-memory review and workspace SSE hub with bounded live progress overlay.
     pub hub: Arc<EventHub>,
     /// Prometheus HTTP request counter registry.
     pub metrics: Arc<MetricsRegistry>,
@@ -101,7 +101,7 @@ impl AppState {
     ) -> bool {
         let active = match self
             .store
-            .list_active_audits_for_review(review_id, before_revision)
+            .list_active_audits_for_review(review_id, before_revision, exclude_audit_id)
             .await
         {
             Ok(list) => list,
@@ -113,19 +113,17 @@ impl AppState {
 
         let mut cancelled_any = false;
         for audit in active {
-            if exclude_audit_id == Some(audit.id.as_str()) {
-                continue;
-            }
             if before_revision.is_some() && audit.status == ReviewAuditStatus::FixesApproved {
                 continue;
             }
             match self
                 .store
-                .cancel_audit_in_db(&audit.review_id, &audit.id, reason)
+                .cancel_audit(&audit.review_id, &audit.id, reason)
                 .await
             {
-                Ok(detail) => {
+                Ok(res) if res.changed => {
                     cancelled_any = true;
+                    let detail = res.detail;
                     self.hub.clear_audit_progress(&detail.audit.id);
                     let ev = ReviewEvent {
                         event: "audit.updated".to_string(),
@@ -133,7 +131,7 @@ impl AppState {
                         revision: detail.audit.revision,
                         status: String::new(),
                         audit_id: detail.audit.id.clone(),
-                        audit_status: audit_status_label(detail.audit.status).to_string(),
+                        audit_status: detail.audit.status.as_str().to_string(),
                         finding_id: 0,
                         agent_status: None,
                         watchers: 0,
@@ -143,6 +141,7 @@ impl AppState {
                     self.publish_audit_event(ev, Some(detail), true, "").await;
                     self.cancel_audit_workflows_best_effort(&audit.id).await;
                 }
+                Ok(_) => {}
                 Err(err) => {
                     tracing::warn!(review_id, audit_id = %audit.id, error = %err, "failed to cancel audit in store");
                 }
@@ -156,8 +155,8 @@ impl AppState {
         let Some(launcher) = &self.launcher else {
             return;
         };
-        if let Err(err) = launcher.cancel_audit_workflows(audit_id).await {
-            tracing::warn!(audit_id, error = %err, "failed to cancel temporal audit workflows");
+        if let Err(err) = launcher.cancel_review_workflow(audit_id).await {
+            tracing::warn!(audit_id, error = %err, "failed to cancel temporal audit workflow");
         }
     }
 }
@@ -233,33 +232,36 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
             get(audits::handle_list_audits).post(audits::handle_start_audit),
         )
         .route(
+            "/api/v1/reviews/{id}/audits/{audit_id}",
+            get(audits::handle_get_audit),
+        )
+        .route(
+            "/api/v1/reviews/{id}/audits/{audit_id}/cancel",
+            post(audits::handle_cancel_audit),
+        )
+        .route(
+            "/api/v1/reviews/{id}/audits/{audit_id}/prompts",
+            get(audits::handle_get_audit_prompts),
+        )
+        .route(
+            "/api/v1/reviews/{id}/audits/{audit_id}/steps/{step}/progress",
+            post(audits::handle_step_progress),
+        )
+        .route(
+            "/api/v1/reviews/{id}/audits/{audit_id}/steps/{step}/retry",
+            post(audits::handle_retry_audit_step),
+        )
+        .route(
+            "/api/v1/reviews/{id}/audits/{audit_id}/findings/{finding_id}/decision",
+            patch(audits::handle_set_finding_decision),
+        )
+        .route(
             "/api/v1/reviews/{id}/findings/stage",
             post(audits::handle_stage_confirmed_findings),
         )
         .route(
             "/api/v1/reviews/{id}/fix-plan",
             post(audits::handle_submit_fix_plan),
-        )
-        .route("/api/v1/audits/{audit_id}", get(audits::handle_get_audit))
-        .route(
-            "/api/v1/audits/{audit_id}/cancel",
-            post(audits::handle_cancel_audit),
-        )
-        .route(
-            "/api/v1/audits/{audit_id}/prompts",
-            get(audits::handle_get_audit_prompts),
-        )
-        .route(
-            "/api/v1/audits/{audit_id}/runs/{node_key}/progress",
-            post(audits::handle_run_progress),
-        )
-        .route(
-            "/api/v1/audits/{audit_id}/runs/{node_key}/retry",
-            post(audits::handle_retry_audit_node),
-        )
-        .route(
-            "/api/v1/findings/{finding_id}/decision",
-            patch(audits::handle_set_finding_decision),
         )
         .route("/api/v1/skills", get(skills::handle_list_skills))
         .route(

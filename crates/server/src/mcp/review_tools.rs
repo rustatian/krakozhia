@@ -3,17 +3,13 @@
 use krakozhia_protocol::audit::{
     GetReviewFindingsRequest, MarkFindingsFixedRequest, ReviewAuditStatus, TriageFindingsRequest,
 };
-use krakozhia_protocol::diff::parse_unified_diff_hunks;
-use krakozhia_protocol::review::{
-    FileChangeType, GetReviewRequest, McpGetReviewResponse, McpReviewFileStats,
-    SaveReviewNotesRequest,
-};
+use krakozhia_protocol::review::{GetReviewRequest, McpGetReviewResponse, SaveReviewNotesRequest};
 use krakozhia_store::format_review_url;
 use rmcp::ErrorData as McpError;
 use rmcp::model::CallToolResult;
 
 use super::{store_tool_error, structured_ok, tool_error};
-use crate::events::{AuditPublisher as _, audit_event, audit_status_label};
+use crate::events::{AuditPublisher as _, audit_event};
 use crate::http::AppState;
 use crate::http::reviews::save_review_notes_and_notify;
 
@@ -35,32 +31,15 @@ pub(super) async fn get_review(
         return Ok(tool_error("revision must be non-negative"));
     }
     let rev = (req.revision > 0).then_some(req.revision);
-    let detail = match state.store.get_review(&req.review_id, rev, true).await {
-        Ok(detail) => detail,
+    let review_state = match state.store.get_review_state(&req.review_id).await {
+        Ok(st) => st,
         Err(err) => return Ok(store_tool_error(err)),
     };
-    let files = detail
-        .files
-        .iter()
-        .map(|f| {
-            let hunks = if f.change_type != FileChangeType::Context && f.omitted_reason.is_empty() {
-                parse_unified_diff_hunks(&f.path, &f.unified_diff)
-            } else {
-                Vec::new()
-            };
-            McpReviewFileStats {
-                id: f.id,
-                path: f.path.clone(),
-                old_path: f.old_path.clone(),
-                change_type: f.change_type,
-                language: f.language.clone(),
-                added_lines: f.added_lines,
-                deleted_lines: f.deleted_lines,
-                omitted_reason: f.omitted_reason.clone(),
-                hunks,
-            }
-        })
-        .collect();
+    let (detail, _, _) = match review_state.to_detail(rev, &state.public_url) {
+        Ok(res) => res,
+        Err(err) => return Ok(store_tool_error(err)),
+    };
+    let files = review_state.mcp_file_stats(detail.revision.revision);
     structured_ok(&McpGetReviewResponse {
         url: format_review_url(&state.public_url, &detail.review.id),
         review: detail.review,
@@ -115,7 +94,7 @@ pub(super) async fn triage_review_findings(
                 &detail.audit.review_id,
                 detail.audit.revision,
                 &detail.audit.id,
-                audit_status_label(detail.audit.status),
+                detail.audit.status.as_str(),
                 0,
             ),
             Some(detail.clone()),
@@ -150,7 +129,7 @@ pub(super) async fn mark_findings_fixed(
                 &detail.audit.review_id,
                 detail.audit.revision,
                 &detail.audit.id,
-                audit_status_label(detail.audit.status),
+                detail.audit.status.as_str(),
                 0,
             ),
             Some(detail.clone()),

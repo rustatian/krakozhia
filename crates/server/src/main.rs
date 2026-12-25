@@ -10,7 +10,6 @@ use krakozhia_server::http::{AppState, build_router_with_shutdown};
 use krakozhia_server::kb::embedder::GeminiEmbedder;
 use krakozhia_server::metrics::MetricsRegistry;
 use krakozhia_server::workflows::client::{TemporalConfig, TemporalHandle, WorkflowLauncher};
-use krakozhia_server::workflows::service::ReviewGraphService;
 use krakozhia_store::Store;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -102,15 +101,13 @@ async fn main() -> Result<()> {
     });
 
     // Temporal SDK worker futures are !Send, so poll the worker directly on the main task.
-    if let Some(handle) = temporal_handle {
-        let graph_service = Arc::new(ReviewGraphService::new(store, artifacts, audit_publisher));
-        if let Err(err) = handle
-            .run_workflow_worker(graph_service, shutdown.cancelled())
+    if let Some(handle) = temporal_handle
+        && let Err(err) = handle
+            .run_workflow_worker(store, artifacts, audit_publisher, shutdown.cancelled())
             .await
-        {
-            tracing::error!(error = %err, "Temporal workflow worker stopped with error");
-            shutdown.cancel();
-        }
+    {
+        tracing::error!(error = %err, "Temporal workflow worker stopped with error");
+        shutdown.cancel();
     }
 
     let server_result = server_task.await.context("HTTP server task panicked")?;

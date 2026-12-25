@@ -1,26 +1,27 @@
-//! Temporal client handle, workflow launcher trait, ID helpers, and worker bootstrap.
+//! Temporal client handle, single workflow launcher trait, query helper, and worker bootstrap.
 
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use krakozhia_protocol::temporal::WORKFLOW_QUEUE;
+use krakozhia_artifacts::ArtifactStore;
+use krakozhia_protocol::temporal::{AuditProgressSnapshot, WORKFLOW_QUEUE};
+use krakozhia_store::Store;
 use temporalio_client::errors::{WorkflowInteractionError, WorkflowStartError};
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, UntypedWorkflow, Url,
-    WorkflowCancelOptions, WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowStartOptions,
-    tonic,
+    WorkflowCancelOptions, WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowQueryOptions,
+    WorkflowStartOptions, tonic,
 };
 use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use thiserror::Error;
 
 use super::activities::ServerActivities;
-use super::audit::{ReviewAuditWorkflow, ReviewAuditWorkflowInput};
-use super::retry::{RetryAuditNodeWorkflow, RetryAuditNodeWorkflowInput};
-use super::service::ReviewGraphService;
+use super::review::{ReviewWorkflow, ReviewWorkflowInput};
+use crate::events::AuditEventPublisher;
 
-/// Error returned when launching, cancelling, or hosting Temporal audit workflows.
+/// Error returned when launching, querying, cancelling, or hosting Temporal audit workflows.
 #[derive(Debug, Error)]
 pub enum WorkflowError {
     /// A workflow execution with the same ID is already running.
@@ -65,32 +66,27 @@ fn normalize_task_queue(raw: &str) -> &str {
     }
 }
 
-/// Returns the deterministic workflow ID for a bounded `ReviewAuditWorkflow`.
-pub fn review_audit_workflow_id(audit_id: &str) -> String {
+/// Returns the deterministic workflow ID for `ReviewWorkflow`.
+pub fn review_workflow_id(audit_id: &str) -> String {
     format!("review-audit-{}", audit_id.trim())
 }
 
-/// Returns the deterministic workflow ID for a bounded `RetryAuditNodeWorkflow`.
-pub fn retry_audit_workflow_id(audit_id: &str) -> String {
-    format!("review-audit-{}-retry", audit_id.trim())
-}
-
-/// Trait abstracting Temporal workflow launch and cancellation for testability.
+/// Trait abstracting Temporal workflow launch, query, and cancellation for testability.
 pub trait WorkflowLauncher: Send + Sync {
-    /// Starts a bounded `ReviewAuditWorkflow` execution.
-    fn start_review_audit<'a>(
+    /// Starts a bounded `ReviewWorkflow` execution (or single-step retry).
+    fn start_review_workflow<'a>(
         &'a self,
-        input: ReviewAuditWorkflowInput,
+        input: ReviewWorkflowInput,
     ) -> BoxFuture<'a, Result<StartedWorkflow, WorkflowError>>;
 
-    /// Starts a bounded `RetryAuditNodeWorkflow` execution.
-    fn start_retry_node<'a>(
+    /// Queries the live deterministic progress snapshot of `ReviewWorkflow`.
+    fn query_progress<'a>(
         &'a self,
-        input: RetryAuditNodeWorkflowInput,
-    ) -> BoxFuture<'a, Result<StartedWorkflow, WorkflowError>>;
+        audit_id: &'a str,
+    ) -> BoxFuture<'a, Result<AuditProgressSnapshot, WorkflowError>>;
 
-    /// Requests cancellation of the audit and retry workflows for `audit_id`.
-    fn cancel_audit_workflows<'a>(
+    /// Requests cancellation of `ReviewWorkflow` for `audit_id`.
+    fn cancel_review_workflow<'a>(
         &'a self,
         audit_id: &'a str,
     ) -> BoxFuture<'a, Result<(), WorkflowError>>;
@@ -141,18 +137,18 @@ impl TemporalHandle {
         })
     }
 
-    /// Hosts the workflow task queue worker serving server activities and bounded workflows.
+    /// Hosts the workflow task queue worker serving `save_audit_result` and `ReviewWorkflow`.
     pub async fn run_workflow_worker(
         self,
-        graph_service: Arc<ReviewGraphService>,
+        store: Store,
+        artifacts: ArtifactStore,
+        publisher: AuditEventPublisher,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), WorkflowError> {
         let worker_options = WorkerOptions::new(&self.task_queue)
-            .register_activities(ServerActivities::new(graph_service))
-            .register_workflow::<ReviewAuditWorkflow>()
-            .map_err(|err| WorkflowError::Other(format!("register ReviewAuditWorkflow: {err}")))?
-            .register_workflow::<RetryAuditNodeWorkflow>()
-            .map_err(|err| WorkflowError::Other(format!("register RetryAuditNodeWorkflow: {err}")))?
+            .register_activities(ServerActivities::new(store, artifacts, publisher))
+            .register_workflow::<ReviewWorkflow>()
+            .map_err(|err| WorkflowError::Other(format!("register ReviewWorkflow: {err}")))?
             .build();
 
         let worker = Worker::new(&self.runtime, self.client, worker_options)
@@ -188,37 +184,14 @@ fn is_ignorable_cancel_error(err: &WorkflowInteractionError) -> bool {
 }
 
 impl WorkflowLauncher for TemporalHandle {
-    fn start_review_audit<'a>(
+    fn start_review_workflow<'a>(
         &'a self,
-        input: ReviewAuditWorkflowInput,
+        input: ReviewWorkflowInput,
     ) -> BoxFuture<'a, Result<StartedWorkflow, WorkflowError>> {
         Box::pin(async move {
             let opts = WorkflowStartOptions::new(
                 self.task_queue.clone(),
-                review_audit_workflow_id(&input.audit_id),
-            )
-            .build();
-            let workflow_id = opts.workflow_id.clone();
-            let handle = self
-                .client
-                .start_workflow(ReviewAuditWorkflow, input, opts)
-                .await
-                .map_err(map_start_error)?;
-            Ok(StartedWorkflow {
-                workflow_id,
-                run_id: handle.run_id().map(str::to_owned),
-            })
-        })
-    }
-
-    fn start_retry_node<'a>(
-        &'a self,
-        input: RetryAuditNodeWorkflowInput,
-    ) -> BoxFuture<'a, Result<StartedWorkflow, WorkflowError>> {
-        Box::pin(async move {
-            let opts = WorkflowStartOptions::new(
-                self.task_queue.clone(),
-                retry_audit_workflow_id(&input.audit_id),
+                review_workflow_id(&input.audit_id),
             )
             .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
             .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
@@ -226,7 +199,7 @@ impl WorkflowLauncher for TemporalHandle {
             let workflow_id = opts.workflow_id.clone();
             let handle = self
                 .client
-                .start_workflow(RetryAuditNodeWorkflow, input, opts)
+                .start_workflow(ReviewWorkflow::run, input, opts)
                 .await
                 .map_err(map_start_error)?;
             Ok(StartedWorkflow {
@@ -236,21 +209,37 @@ impl WorkflowLauncher for TemporalHandle {
         })
     }
 
-    fn cancel_audit_workflows<'a>(
+    fn query_progress<'a>(
+        &'a self,
+        audit_id: &'a str,
+    ) -> BoxFuture<'a, Result<AuditProgressSnapshot, WorkflowError>> {
+        Box::pin(async move {
+            let handle = self
+                .client
+                .get_workflow_handle::<ReviewWorkflow>(review_workflow_id(audit_id));
+            handle
+                .query(
+                    ReviewWorkflow::get_progress,
+                    (),
+                    WorkflowQueryOptions::default(),
+                )
+                .await
+                .map_err(|err| WorkflowError::Other(err.to_string()))
+        })
+    }
+
+    fn cancel_review_workflow<'a>(
         &'a self,
         audit_id: &'a str,
     ) -> BoxFuture<'a, Result<(), WorkflowError>> {
         Box::pin(async move {
-            for wf_id in [
-                review_audit_workflow_id(audit_id),
-                retry_audit_workflow_id(audit_id),
-            ] {
-                let handle = self.client.get_workflow_handle::<UntypedWorkflow>(wf_id);
-                if let Err(err) = handle.cancel(WorkflowCancelOptions::default()).await
-                    && !is_ignorable_cancel_error(&err)
-                {
-                    return Err(WorkflowError::Other(err.to_string()));
-                }
+            let handle = self
+                .client
+                .get_workflow_handle::<UntypedWorkflow>(review_workflow_id(audit_id));
+            if let Err(err) = handle.cancel(WorkflowCancelOptions::default()).await
+                && !is_ignorable_cancel_error(&err)
+            {
+                return Err(WorkflowError::Other(err.to_string()));
             }
             Ok(())
         })

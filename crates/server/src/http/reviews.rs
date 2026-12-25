@@ -1,4 +1,4 @@
-//! HTTP handlers for reviews, revisions, and SSE event streams.
+//! HTTP handlers for reviews, immutable RustFS snapshots, revisions, and SSE event streams.
 
 use std::convert::Infallible;
 use std::str::FromStr;
@@ -12,18 +12,21 @@ use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use futures::Stream;
 use futures_util::{StreamExt as _, stream};
-use krakozhia_protocol::diff::parse_unified_diff_hunks;
+use krakozhia_artifacts::{
+    ArtifactKey, pack_revision_files_tar_zst_async, unpack_revision_files_async,
+};
 use krakozhia_protocol::error::{ApiError, validate_review_id};
 use krakozhia_protocol::events::{
     ReviewEvent, ReviewInitialState, StreamRole, WorkspaceActivityItem, WorkspaceActivityKind,
     WorkspaceDelta, WorkspaceDeltaChange,
 };
 use krakozhia_protocol::review::{
-    AddRevisionRequest, CreateReviewRequest, CreateReviewResponse, FileChangeType, Review,
-    ReviewDetail, ReviewFileManifest, ReviewStatus, ReviewSummary, SaveReviewNotesRequest,
+    AddRevisionRequest, CreateReviewRequest, CreateReviewResponse, Review, ReviewDetail,
+    ReviewFile, ReviewFileInput, ReviewStatus, ReviewSummary, SaveReviewNotesRequest,
     SaveReviewNotesResponse, UpdateReviewStatusRequest,
 };
-use krakozhia_store::format_review_url;
+use krakozhia_review_graph::{build_review_file_bundles, render_review_bundles_md};
+use krakozhia_store::{NewRevisionParams, ReviewState, format_review_url};
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -34,6 +37,7 @@ use crate::events::{AgentPresenceGuard, AuditPublisher as _};
 const DEFAULT_WORKSPACE_REVIEWS_LIMIT: i64 = 50;
 const DEFAULT_WORKSPACE_ACTIVITY_LIMIT: i64 = 50;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const DELETE_PREFIX_ATTEMPTS: usize = 3;
 
 /// Query parameters for `GET /api/v1/reviews`.
 #[derive(Debug, Default, Deserialize)]
@@ -52,9 +56,9 @@ pub struct ListReviewsQuery {
 /// Query parameters for `GET /api/v1/reviews/{id}`.
 #[derive(Debug, Default, Deserialize)]
 pub struct GetReviewQuery {
-    /// Optional revision number (`0` or omitted returns the latest ready revision).
+    /// Optional revision number (`0` or omitted returns the latest revision).
     pub revision: Option<i32>,
-    /// Include full before/after file bodies when true (default true).
+    /// Include full before/after file bodies from RustFS when true (default true).
     pub include_files: Option<bool>,
 }
 
@@ -81,29 +85,65 @@ pub struct ReviewEventsQuery {
     pub ignore_approved_revision: i32,
 }
 
-/// Handles `POST /api/v1/reviews`.
+/// Handles `POST /api/v1/reviews` by validating, packing an immutable snapshot, and inserting JSONB state.
 pub async fn handle_create_review(
     State(state): State<AppState>,
     Json(req): Json<CreateReviewRequest>,
 ) -> Result<(StatusCode, Json<CreateReviewResponse>), HttpError> {
-    let detail = state.store.create_review(&req).await?;
-    let resp = build_create_response(&state.public_url, &detail);
+    // Validate inputs and generate review_id before uploading to RustFS so bad payloads leave no orphans.
+    let probe_params = NewRevisionParams {
+        repo_full_name: req.repo_full_name,
+        title: req.title,
+        branch: req.branch,
+        base_ref: req.base_ref,
+        base_sha: req.base_sha,
+        head_sha: req.head_sha,
+        design_doc_md: req.design_doc_md,
+        impact_md: req.impact_md,
+        snapshot_origin: req.snapshot_origin,
+        source_agent: req.source_agent,
+        snapshot_key: "pending".to_string(),
+        files: req.files,
+    };
+    let mut draft = ReviewState::create(&req.project, &probe_params, Utc::now())?;
+    let snapshot_key = ArtifactKey::revision_snapshot(&draft.review.id, 1)
+        .map_err(|err| ApiError::internal(format!("build snapshot key: {err}")))?;
+    let bundles_md = render_bundles_for_inputs(&draft.review.id, 1, &probe_params.files);
+    let tarball = pack_revision_files_tar_zst_async(
+        probe_params.files.clone(),
+        bundles_md,
+        probe_params.impact_md.clone(),
+    )
+    .await
+    .map_err(|err| ApiError::internal(format!("pack revision snapshot: {err}")))?;
+    state
+        .artifacts
+        .put_bytes(&snapshot_key, tarball)
+        .await
+        .map_err(|err| ApiError::internal(format!("upload revision snapshot: {err}")))?;
+
+    draft.revisions[0].snapshot_key = snapshot_key.to_string();
+    let saved = state.store.insert_review_state(&draft).await?;
+    let resp = CreateReviewResponse {
+        review_id: saved.review.id.clone(),
+        project: saved.review.project.clone(),
+        revision: 1,
+        status: saved.review.status,
+        url: format_review_url(&state.public_url, &saved.review.id),
+        files: saved.file_manifests(1),
+    };
     let activity = WorkspaceActivityItem {
         seq: 0,
         kind: WorkspaceActivityKind::Review,
         action: "created".to_string(),
-        project: detail.review.project.clone(),
-        target_id: detail.review.id.clone(),
-        title: detail.review.title.clone(),
-        detail: format!(
-            "rev {} - {}",
-            detail.revision.revision,
-            detail.review.status.as_str()
-        ),
+        project: saved.review.project.clone(),
+        target_id: saved.review.id.clone(),
+        title: saved.review.title.clone(),
+        detail: format!("rev 1 - {}", saved.review.status.as_str()),
         occurred_at: Some(Utc::now()),
     };
     state
-        .publish_workspace_review_refresh(&detail.review.id, true, Some(activity))
+        .publish_workspace_review_refresh(&saved.review.id, true, Some(activity))
         .await;
     Ok((StatusCode::CREATED, Json(resp)))
 }
@@ -134,7 +174,7 @@ pub async fn handle_list_reviews(
     Ok(Json(rows))
 }
 
-/// Handles `GET /api/v1/reviews/{id}`.
+/// Handles `GET /api/v1/reviews/{id}`, reading RustFS only when `include_files=true`.
 pub async fn handle_get_review(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -142,13 +182,24 @@ pub async fn handle_get_review(
 ) -> Result<Json<ReviewDetail>, HttpError> {
     validate_review_id(&id)?;
     let include_files = query.include_files.unwrap_or(true);
-    let mut detail = state
-        .store
-        .get_review(&id, query.revision, include_files)
-        .await?;
+    let (mut detail, snapshot_key_raw, stored_files) =
+        state.store.get_review_detail(&id, query.revision).await?;
     detail.url = format_review_url(&state.public_url, &detail.review.id);
     detail.temporal_ui_url = state.temporal_ui_url.clone();
     detail.agent_online = state.hub.is_agent_online(&detail.review.id);
+    if include_files && !stored_files.is_empty() {
+        let key = ArtifactKey::parse(&snapshot_key_raw)
+            .map_err(|err| ApiError::internal(format!("invalid snapshot key: {err}")))?;
+        let archive = state
+            .artifacts
+            .get_bytes(&key)
+            .await
+            .map_err(|err| ApiError::internal(format!("load revision snapshot: {err}")))?;
+        let metas: Vec<_> = stored_files.into_iter().map(|f| f.meta).collect();
+        detail.files = unpack_revision_files_async(archive, metas)
+            .await
+            .map_err(|err| ApiError::internal(format!("unpack revision snapshot: {err}")))?;
+    }
     if let Some(audit) = detail.latest_audit.take() {
         let audit = state.decorate_audit_detail(audit);
         detail.audit_workflow_url = audit.workflow_url.clone();
@@ -214,27 +265,24 @@ pub async fn handle_update_review_status(
     Ok(Json(updated))
 }
 
-/// Handles `DELETE /api/v1/reviews/{id}`.
+/// Handles `DELETE /api/v1/reviews/{id}`, cancelling workflows and deleting owned RustFS prefixes.
 pub async fn handle_delete_review(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
     validate_review_id(&id)?;
-    let active_audit_ids: Vec<String> = state
-        .store
-        .list_active_audits_for_review(&id, None)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|audit| audit.id)
-        .collect();
-    let prev = state.store.review_summary(&id).await.ok();
-    state.store.delete_review(&id).await?;
+    let deleted = state.store.delete_review(&id).await?;
 
-    for audit_id in active_audit_ids {
-        state.hub.clear_audit_progress(&audit_id);
-        state.cancel_audit_workflows_best_effort(&audit_id).await;
+    for audit_id in &deleted.active_audit_ids {
+        state.hub.clear_audit_progress(audit_id);
+        state.cancel_audit_workflows_best_effort(audit_id).await;
     }
+    let mut prefixes = Vec::with_capacity(deleted.audit_ids.len() + 1);
+    prefixes.push(format!("revisions/{}/", deleted.review_id));
+    for audit_id in &deleted.audit_ids {
+        prefixes.push(format!("audits/{audit_id}/"));
+    }
+    delete_prefixes_with_retry(&state.artifacts, prefixes).await;
 
     state.hub.publish_review_event(ReviewEvent {
         event: "review.deleted".to_string(),
@@ -260,10 +308,6 @@ pub async fn handle_delete_review(
             .hub
             .publish_workspace_delta(WorkspaceDeltaChange::StatsUpdated(snapshot.stats));
     }
-    let (project, title) = match prev {
-        Some(summary) => (summary.review.project, summary.review.title),
-        None => (String::new(), id.clone()),
-    };
     state
         .hub
         .publish_workspace_delta(WorkspaceDeltaChange::ActivityAppended(
@@ -271,9 +315,9 @@ pub async fn handle_delete_review(
                 seq: 0,
                 kind: WorkspaceActivityKind::Review,
                 action: "deleted".to_string(),
-                project,
+                project: deleted.project,
                 target_id: id,
-                title,
+                title: deleted.title,
                 detail: "deleted".to_string(),
                 occurred_at: Some(Utc::now()),
             },
@@ -288,10 +332,49 @@ pub async fn handle_add_revision(
     Json(req): Json<AddRevisionRequest>,
 ) -> Result<(StatusCode, Json<CreateReviewResponse>), HttpError> {
     validate_review_id(&id)?;
-    let detail = state.store.add_review_revision(&id, &req).await?;
-    let reason = format!("superseded by revision {}", detail.revision.revision);
+    let existing = state.store.get_review_state(&id).await?;
+    let params = NewRevisionParams {
+        repo_full_name: req.repo_full_name,
+        title: req.title,
+        branch: String::new(),
+        base_ref: String::new(),
+        base_sha: req.base_sha,
+        head_sha: req.head_sha,
+        design_doc_md: req.design_doc_md,
+        impact_md: req.impact_md,
+        snapshot_origin: req.snapshot_origin,
+        source_agent: req.source_agent,
+        snapshot_key: "pending".to_string(),
+        files: req.files,
+    };
+    // Validate revision inputs against a clone before uploading any snapshot blob to RustFS.
+    let mut probe = existing;
+    let probed_rev = probe.add_revision(&params, None, Utc::now())?;
+    let snapshot_key = ArtifactKey::revision_snapshot(&id, probed_rev)
+        .map_err(|err| ApiError::internal(format!("build snapshot key: {err}")))?;
+    let bundles_md = render_bundles_for_inputs(&id, probed_rev, &params.files);
+    let tarball = pack_revision_files_tar_zst_async(
+        params.files.clone(),
+        bundles_md,
+        params.impact_md.clone(),
+    )
+    .await
+    .map_err(|err| ApiError::internal(format!("pack revision snapshot: {err}")))?;
     state
-        .cancel_active_audits(&id, Some(detail.revision.revision), None, &reason)
+        .artifacts
+        .put_bytes(&snapshot_key, tarball)
+        .await
+        .map_err(|err| ApiError::internal(format!("upload revision snapshot: {err}")))?;
+
+    let mut upload_params = params;
+    upload_params.snapshot_key = snapshot_key.to_string();
+    let (saved, rev) = state
+        .store
+        .add_review_revision(&id, &upload_params, Some(probed_rev))
+        .await?;
+    let reason = format!("superseded by revision {rev}");
+    state
+        .cancel_active_audits(&id, Some(rev), None, &reason)
         .await;
 
     let summary = state.store.review_summary(&id).await.ok().map(|mut s| {
@@ -300,9 +383,9 @@ pub async fn handle_add_revision(
     });
     state.hub.publish_review_event(ReviewEvent {
         event: "revision.created".to_string(),
-        review_id: detail.review.id.clone(),
-        revision: detail.revision.revision,
-        status: detail.review.status.as_str().to_string(),
+        review_id: saved.review.id.clone(),
+        revision: rev,
+        status: saved.review.status.as_str().to_string(),
         audit_id: String::new(),
         audit_status: String::new(),
         finding_id: 0,
@@ -312,11 +395,18 @@ pub async fn handle_add_revision(
         review_summary: summary,
     });
     state
-        .publish_workspace_review_refresh(&detail.review.id, false, None)
+        .publish_workspace_review_refresh(&saved.review.id, false, None)
         .await;
     Ok((
         StatusCode::CREATED,
-        Json(build_create_response(&state.public_url, &detail)),
+        Json(CreateReviewResponse {
+            review_id: saved.review.id.clone(),
+            project: saved.review.project.clone(),
+            revision: rev,
+            status: saved.review.status,
+            url: format_review_url(&state.public_url, &saved.review.id),
+            files: saved.file_manifests(rev),
+        }),
     ))
 }
 
@@ -627,34 +717,47 @@ struct ReviewStreamState {
     done: bool,
 }
 
-fn build_create_response(public_url: &str, detail: &ReviewDetail) -> CreateReviewResponse {
-    let files = detail
-        .files
+fn render_bundles_for_inputs(review_id: &str, revision: i32, inputs: &[ReviewFileInput]) -> String {
+    let files: Vec<ReviewFile> = inputs
         .iter()
-        .map(|f| {
-            let hunks = if f.change_type != FileChangeType::Context && f.omitted_reason.is_empty() {
-                parse_unified_diff_hunks(&f.path, &f.unified_diff)
-            } else {
-                Vec::new()
-            };
-            ReviewFileManifest {
-                id: f.id,
-                path: f.path.clone(),
-                old_path: f.old_path.clone(),
-                change_type: f.change_type,
-                added_lines: f.added_lines,
-                deleted_lines: f.deleted_lines,
-                omitted_reason: f.omitted_reason.clone(),
-                hunks,
-            }
+        .enumerate()
+        .map(|(idx, f)| ReviewFile {
+            id: (idx + 1) as i64,
+            review_id: review_id.to_string(),
+            revision,
+            path: f.path.clone(),
+            old_path: f.old_path.clone(),
+            change_type: f.change_type,
+            language: f.language.clone(),
+            added_lines: f.added_lines,
+            deleted_lines: f.deleted_lines,
+            before_content: f.before_content.clone(),
+            after_content: f.after_content.clone(),
+            before_sha: f.before_sha.clone(),
+            after_sha: f.after_sha.clone(),
+            unified_diff: f.unified_diff.clone(),
+            omitted_reason: f.omitted_reason.clone(),
         })
         .collect();
-    CreateReviewResponse {
-        review_id: detail.review.id.clone(),
-        project: detail.review.project.clone(),
-        revision: detail.revision.revision,
-        status: detail.review.status,
-        url: format_review_url(public_url, &detail.review.id),
-        files,
+    let bundled = build_review_file_bundles(&files);
+    render_review_bundles_md(&bundled.bundles, &bundled.skipped)
+}
+
+async fn delete_prefixes_with_retry(
+    artifacts: &krakozhia_artifacts::ArtifactStore,
+    prefixes: Vec<String>,
+) {
+    for prefix in prefixes {
+        for attempt in 1..=DELETE_PREFIX_ATTEMPTS {
+            match artifacts.delete_prefix(&prefix).await {
+                Ok(_) => break,
+                Err(err) if attempt == DELETE_PREFIX_ATTEMPTS => {
+                    tracing::warn!(prefix, error = %err, "failed to delete RustFS prefix");
+                }
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;
+                }
+            }
+        }
     }
 }

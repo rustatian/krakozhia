@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use krakozhia_protocol::audit::{ReviewAuditDetailResponse, RunProgressUpdate};
+use krakozhia_protocol::audit::{ReviewAuditDetailResponse, ReviewStep, RunProgressUpdate};
 use krakozhia_protocol::events::{
     AgentStatus, ReviewEvent, WorkspaceDelta, WorkspaceDeltaChange, WorkspaceHealth,
 };
@@ -134,32 +134,39 @@ impl EventHub {
         self.shutdown.child_token()
     }
 
-    /// Returns the static health metadata used in workspace snapshots.
-    pub fn health_meta(&self) -> &WorkspaceHealthMeta {
-        &self.health_meta
+    /// Re-opens an audit for progress tracking and caches its detail snapshot.
+    pub fn reopen_audit_progress(&self, audit_id: &str, detail: ReviewAuditDetailResponse) {
+        self.progress.reopen_audit(audit_id, detail);
     }
 
-    /// Caches `audit_id -> review_id` for zero-DB-query progress heartbeats.
-    pub fn cache_audit_review_id(&self, audit_id: &str, review_id: &str) {
-        self.progress.cache_audit_review_id(audit_id, review_id);
+    /// Caches a non-terminal audit detail snapshot for zero-DB-read heartbeat broadcasts.
+    pub fn cache_audit_detail(&self, detail: &ReviewAuditDetailResponse) {
+        self.progress.cache_audit_detail(detail);
     }
 
-    /// Returns the cached `review_id` for `audit_id`, if present.
-    pub fn cached_audit_review_id(&self, audit_id: &str) -> Option<String> {
-        self.progress.cached_audit_review_id(audit_id)
+    /// Records a worker progress heartbeat in memory and returns the overlaid cached snapshot.
+    pub fn record_progress(
+        &self,
+        review_id: &str,
+        audit_id: &str,
+        step: ReviewStep,
+        update: &RunProgressUpdate,
+    ) -> (bool, Option<ReviewAuditDetailResponse>) {
+        self.progress
+            .record_progress(review_id, audit_id, step, update)
     }
 
-    /// Records a worker progress heartbeat in memory.
-    pub fn record_progress(&self, audit_id: &str, node_key: &str, update: &RunProgressUpdate) {
-        self.progress.record_progress(audit_id, node_key, update);
+    /// Claims a prompt key for one-time DB registration.
+    pub fn claim_prompt_key(&self, audit_id: &str, prompt_key: &str) -> bool {
+        self.progress.claim_prompt_key(audit_id, prompt_key)
     }
 
-    /// Clears transient progress for one finished node.
-    pub fn clear_node_progress(&self, audit_id: &str, node_key: &str) {
-        self.progress.clear_node(audit_id, node_key);
+    /// Releases a claimed prompt key when DB registration failed.
+    pub fn release_prompt_key(&self, audit_id: &str, prompt_key: &str) {
+        self.progress.release_prompt_key(audit_id, prompt_key);
     }
 
-    /// Clears all transient progress for a terminal or deleted audit.
+    /// Clears all transient progress and tombstones a terminal or deleted audit.
     pub fn clear_audit_progress(&self, audit_id: &str) {
         self.progress.clear_audit(audit_id);
     }

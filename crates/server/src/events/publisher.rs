@@ -75,7 +75,7 @@ pub trait AuditPublisher: Sync {
             {
                 let decorated = self.decorate_audit_detail(fetched);
                 ev.revision = decorated.audit.revision;
-                ev.audit_status = audit_status_label(decorated.audit.status).to_string();
+                ev.audit_status = decorated.audit.status.as_str().to_string();
                 ev.audit_detail = Some(Box::new(decorated));
             }
 
@@ -116,7 +116,7 @@ pub trait AuditPublisher: Sync {
                 &decorated.audit.review_id,
                 decorated.audit.revision,
                 &decorated.audit.id,
-                audit_status_label(decorated.audit.status),
+                decorated.audit.status.as_str(),
                 0,
             );
             self.publish_audit_event(ev, Some(decorated), false, activity_text)
@@ -137,7 +137,7 @@ pub trait AuditPublisher: Sync {
             if detail.audit.status == ReviewAuditStatus::Cancelled {
                 return detail;
             }
-            let status_label = audit_status_label(detail.audit.status);
+            let status_label = detail.audit.status.as_str();
             let activity_text = match detail.audit.status {
                 ReviewAuditStatus::AwaitingTriage
                 | ReviewAuditStatus::Completed
@@ -361,11 +361,6 @@ pub fn format_workflow_url(
             encode_path_segment(rid)
         )
     }
-}
-
-/// Returns the canonical wire label for an audit status.
-pub const fn audit_status_label(status: ReviewAuditStatus) -> &'static str {
-    status.as_str()
 }
 
 /// Builds a `ReviewEvent` scoped to an audit lifecycle update.

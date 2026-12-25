@@ -1,4 +1,4 @@
-//! In-memory SSE broadcast hub, live run progress overlay, and audit event publishing.
+//! In-memory SSE broadcast hub, bounded live progress overlay, and audit event publishing.
 
 mod hub;
 mod progress;
@@ -8,6 +8,4 @@ pub use self::hub::{
     AgentPresenceGuard, EventHub, ReviewSubscription, WorkspaceHealthMeta, WorkspaceSubscription,
 };
 pub use self::progress::{LiveProgressMap, LiveRunProgress};
-pub use self::publisher::{
-    AuditEventPublisher, AuditPublisher, audit_event, audit_status_label, format_workflow_url,
-};
+pub use self::publisher::{AuditEventPublisher, AuditPublisher, audit_event, format_workflow_url};

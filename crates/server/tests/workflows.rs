@@ -1,547 +1,259 @@
-//! Integration tests for Review Graph workflows, retries, and idempotent service transitions.
+//! Unit tests for `run_review_workflow` orchestration across full, tiny-diff, Codex-only, retry, and cancel paths.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
-use krakozhia_artifacts::{ArtifactKey, ArtifactStore};
 use krakozhia_protocol::audit::{
-    AuditPlan, AuditPlanSelected, ReviewAuditMode, ReviewAuditRunStatus, ReviewAuditStatus,
-    ReviewerScope, StartAuditRequest, SynthesizerCluster, SynthesizerOutput,
+    ReviewAuditMode, ReviewAuditStatus, ReviewStep, ReviewerScope, SpecialistLens,
 };
-use krakozhia_protocol::finding::{
-    RawFindingInput, ReviewFindingCategory, ReviewFindingLikelihood, ReviewFindingSeverity,
-    ReviewFindingSide,
-};
-use krakozhia_protocol::review::{CreateReviewRequest, ReviewFileInput};
 use krakozhia_protocol::temporal::{
-    NodeSpec, PlannerActivityInput, ReviewerActivityInput, ReviewerAuditPayload,
-    SynthesizerActivityInput, WorkerActivityOutcome,
+    AuditProgressSnapshot, CodexReviewInput, GeneralReviewInput, PlanOutcome, PlanReviewInput,
+    PlannedSpecialist, SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput,
 };
-use krakozhia_review_graph::{
-    LENS_CORRECTNESS_SECURITY, MODEL_GEMINI_HELIUM_XHIGH, NODE_KEY_AGY_GENERAL,
-    NODE_KEY_CODEX_FULL, NODE_KEY_PLANNER, NODE_KEY_SYNTHESIZER, initial_graph,
+use krakozhia_server::workflows::activities::PersistAuditResultInput;
+use krakozhia_server::workflows::review::{
+    RetryStepSpec, ReviewOpError, ReviewOps, ReviewWorkflowInput, run_review_workflow,
 };
-use krakozhia_server::events::{AuditEventPublisher, EventHub, WorkspaceHealthMeta};
-use krakozhia_server::workflows::activities::{
-    ApplyAuditPlanInput, ApplyAuditSynthesisInput, CommitNodeResultInput, FinalizeAuditInput,
-    FinalizeAuditOutput, PrepareAuditInput, PrepareAuditOutput, RecordNodeFailureInput,
-    SkipSynthesizerInput, StageSynthesisInput, StageSynthesisOutput,
-};
-use krakozhia_server::workflows::audit::{
-    AuditOpError, AuditOps, ReviewAuditWorkflowInput, run_review_audit_graph,
-};
-use krakozhia_server::workflows::retry::{RetryAuditNodeWorkflowInput, run_retry_audit_node};
-use krakozhia_server::workflows::service::ReviewGraphService;
-use krakozhia_store::test_support::TestDb;
-use krakozhia_store::{Store, StoreError};
 
-struct LiveAuditOps {
-    svc: ReviewGraphService,
-    artifacts: ArtifactStore,
+#[derive(Default)]
+struct FakeOps {
     calls: Mutex<Vec<String>>,
-    fail_codex_once: Mutex<bool>,
+    saved: Mutex<Vec<PersistAuditResultInput>>,
+    fail_specialist: bool,
+    cancel_planner: bool,
+    tiny_plan: bool,
 }
 
-impl LiveAuditOps {
-    fn new(svc: ReviewGraphService, artifacts: ArtifactStore, fail_codex: bool) -> Self {
-        Self {
-            svc,
-            artifacts,
-            calls: Mutex::new(Vec::new()),
-            fail_codex_once: Mutex::new(fail_codex),
-        }
-    }
-
-    fn recorded_calls(&self) -> Vec<String> {
+impl FakeOps {
+    fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
+
+    fn last_saved(&self) -> PersistAuditResultInput {
+        self.saved.lock().unwrap().last().unwrap().clone()
+    }
 }
 
-impl AuditOps for LiveAuditOps {
-    async fn prepare_audit_artifacts(
-        &self,
-        input: PrepareAuditInput,
-    ) -> Result<PrepareAuditOutput, AuditOpError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("prepare:apply_gate={}", input.apply_gate_patch));
-        self.svc
-            .prepare_audit_artifacts(input)
-            .await
-            .map_err(store_op_err)
-    }
-
-    async fn run_planner(
-        &self,
-        input: PlannerActivityInput,
-    ) -> Result<WorkerActivityOutcome, AuditOpError> {
-        self.calls.lock().unwrap().push("run_planner".to_string());
-        let gate: krakozhia_review_graph::AuditGateResult = self
-            .artifacts
-            .get_json(&ArtifactKey::parse(&input.gate_key).unwrap())
-            .await
-            .unwrap();
-        let plan = AuditPlan {
-            summary: "Pick correctness-security".to_string(),
-            selected: vec![AuditPlanSelected {
-                lens: LENS_CORRECTNESS_SECURITY.to_string(),
-                node_key: format!("agy:{LENS_CORRECTNESS_SECURITY}"),
-                model: MODEL_GEMINI_HELIUM_XHIGH.to_string(),
-                reasoning_effort: "xhigh".to_string(),
-                focus_bullets: vec!["Check error handling".to_string()],
-                target_bundles: gate.bundles.iter().map(|b| b.id.clone()).collect(),
-                assigned_skills: Vec::new(),
-            }],
-            ..Default::default()
-        };
-        let out_key = ArtifactKey::node_output(&input.audit_id, NODE_KEY_PLANNER, 1, "p1").unwrap();
-        self.artifacts.put_json(&out_key, &plan).await.unwrap();
-        Ok(WorkerActivityOutcome::Succeeded {
-            output_key: out_key.to_string(),
+impl ReviewOps for FakeOps {
+    async fn codex_review(&self, _input: CodexReviewInput) -> Result<StepOutcome, ReviewOpError> {
+        self.calls.lock().unwrap().push("codex".to_string());
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::Codex,
+            output_key: "audits/a/steps/codex.json".to_string(),
+            finding_count: 1,
             prompt_key: String::new(),
-            session_id: "sess-plan".to_string(),
+            session_id: "s-codex".to_string(),
+            started_at: None,
+            finished_at: None,
         })
     }
 
-    async fn apply_audit_plan(
-        &self,
-        input: ApplyAuditPlanInput,
-    ) -> Result<Vec<NodeSpec>, AuditOpError> {
-        self.calls.lock().unwrap().push("apply_plan".to_string());
-        self.svc.apply_audit_plan(input).await.map_err(store_op_err)
-    }
-
-    async fn run_reviewer(
-        &self,
-        input: ReviewerActivityInput,
-    ) -> Result<WorkerActivityOutcome, AuditOpError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("run_reviewer:{}", input.spec.node_key));
-        if input.spec.node_key == NODE_KEY_CODEX_FULL {
-            let mut fail = self.fail_codex_once.lock().unwrap();
-            if *fail {
-                *fail = false;
-                return Ok(WorkerActivityOutcome::TerminalFailure {
-                    error: "codex timeout".to_string(),
-                    prompt_key: String::new(),
-                    session_id: "sess-codex-partial".to_string(),
-                });
-            }
+    async fn plan_review(&self, _input: PlanReviewInput) -> Result<PlanOutcome, ReviewOpError> {
+        self.calls.lock().unwrap().push("planner".to_string());
+        if self.cancel_planner {
+            return Err(ReviewOpError::Cancelled);
         }
-        let payload = ReviewerAuditPayload {
-            summary_md: format!("reviewed by {}", input.spec.node_key),
-            findings: vec![RawFindingInput {
-                severity: ReviewFindingSeverity::High,
-                likelihood: ReviewFindingLikelihood::High,
-                category: ReviewFindingCategory::Bug,
-                file_path: "src/lib.rs".to_string(),
-                side: ReviewFindingSide::After,
-                start_line: 1,
-                end_line: 1,
-                title: "Same root cause".to_string(),
-                body_md: "Shared bug".to_string(),
-                ..Default::default()
-            }],
-        };
-        let out_key =
-            ArtifactKey::node_output(&input.audit_id, &input.spec.node_key, 1, "r1").unwrap();
-        let prompt_key =
-            ArtifactKey::prompt_archive(&input.audit_id, &input.spec.node_key, 1, "r1").unwrap();
-        self.artifacts.put_json(&out_key, &payload).await.unwrap();
-        self.artifacts
-            .put_json_zst(
-                &prompt_key,
-                &krakozhia_protocol::temporal::PromptArchive {
-                    prompt_md: format!("prompt for {}", input.spec.node_key),
-                    injected_context: Vec::new(),
-                },
-            )
-            .await
-            .unwrap();
-        Ok(WorkerActivityOutcome::Succeeded {
-            output_key: out_key.to_string(),
-            prompt_key: prompt_key.to_string(),
-            session_id: format!("sess-{}", input.spec.node_key),
-        })
-    }
-
-    async fn commit_node_result(&self, input: CommitNodeResultInput) -> Result<(), AuditOpError> {
-        self.svc
-            .commit_node_result(input)
-            .await
-            .map_err(store_op_err)
-    }
-
-    async fn record_node_failure(&self, input: RecordNodeFailureInput) -> Result<(), AuditOpError> {
-        self.svc
-            .record_node_failure(input)
-            .await
-            .map_err(store_op_err)
-    }
-
-    async fn validate_anchors_and_stage_synthesis(
-        &self,
-        input: StageSynthesisInput,
-    ) -> Result<StageSynthesisOutput, AuditOpError> {
-        self.svc
-            .validate_anchors_and_stage_synthesis(input)
-            .await
-            .map_err(store_op_err)
-    }
-
-    async fn run_synthesizer(
-        &self,
-        input: SynthesizerActivityInput,
-    ) -> Result<WorkerActivityOutcome, AuditOpError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push("run_synthesizer".to_string());
-        let raw_findings: Vec<krakozhia_protocol::finding::ReviewFinding> = self
-            .artifacts
-            .get_json(&ArtifactKey::parse(&input.raw_findings_key).unwrap())
-            .await
-            .unwrap();
-        let clusters = if raw_findings.len() >= 2 {
-            vec![SynthesizerCluster {
-                canonical_finding_id: raw_findings[0].id,
-                duplicate_ids: raw_findings[1..].iter().map(|f| f.id).collect(),
-                found_by_nodes: raw_findings.iter().map(|f| f.node_key.clone()).collect(),
-            }]
-        } else {
+        let steps = if self.tiny_plan {
             Vec::new()
+        } else {
+            vec![
+                PlannedSpecialist {
+                    lens: SpecialistLens::CorrectnessSecurity,
+                    focus_bullets: Vec::new(),
+                    target_bundles: Vec::new(),
+                    assigned_skills: Vec::new(),
+                },
+                PlannedSpecialist {
+                    lens: SpecialistLens::StandardsSimplification,
+                    focus_bullets: Vec::new(),
+                    target_bundles: Vec::new(),
+                    assigned_skills: Vec::new(),
+                },
+            ]
         };
-        let output = SynthesizerOutput {
-            summary_md: "deduplicated".to_string(),
-            clusters,
-            dismissals: Vec::new(),
-            failed_message: String::new(),
-        };
-        let out_key =
-            ArtifactKey::node_output(&input.audit_id, NODE_KEY_SYNTHESIZER, 1, "s1").unwrap();
-        self.artifacts.put_json(&out_key, &output).await.unwrap();
-        Ok(WorkerActivityOutcome::Succeeded {
-            output_key: out_key.to_string(),
-            prompt_key: String::new(),
-            session_id: "sess-synth".to_string(),
+        Ok(PlanOutcome {
+            summary: "plan".to_string(),
+            steps,
+            ..Default::default()
         })
     }
 
-    async fn apply_audit_synthesis(
+    async fn review_general(
         &self,
-        input: ApplyAuditSynthesisInput,
-    ) -> Result<(), AuditOpError> {
-        self.svc
-            .apply_audit_synthesis(input)
-            .await
-            .map_err(store_op_err)
+        _input: GeneralReviewInput,
+    ) -> Result<StepOutcome, ReviewOpError> {
+        self.calls.lock().unwrap().push("general".to_string());
+        Ok(StepOutcome::Succeeded {
+            step: ReviewStep::General,
+            output_key: "audits/a/steps/general.json".to_string(),
+            finding_count: 1,
+            prompt_key: String::new(),
+            session_id: "s-gen".to_string(),
+            started_at: None,
+            finished_at: None,
+        })
     }
 
-    async fn skip_audit_synthesizer(
+    async fn review_specialist(
         &self,
-        input: SkipSynthesizerInput,
-    ) -> Result<(), AuditOpError> {
+        lens: SpecialistLens,
+        _input: SpecialistReviewInput,
+    ) -> Result<StepOutcome, ReviewOpError> {
         self.calls
             .lock()
             .unwrap()
-            .push("skip_synthesizer".to_string());
-        self.svc
-            .skip_audit_synthesizer(input)
-            .await
-            .map_err(store_op_err)
-    }
-
-    async fn finalize_audit(
-        &self,
-        input: FinalizeAuditInput,
-    ) -> Result<FinalizeAuditOutput, AuditOpError> {
-        self.svc.finalize_audit(input).await.map_err(store_op_err)
-    }
-}
-
-fn store_op_err(err: StoreError) -> AuditOpError {
-    AuditOpError::Failed(err.to_string())
-}
-
-async fn seed_review(store: &Store, large: bool) -> String {
-    let files = if large {
-        vec![
-            ReviewFileInput {
-                path: "src/lib.rs".to_string(),
-                after_content: "pub fn alpha() -> i32 { 1 }\n".to_string(),
-                added_lines: 40,
-                ..Default::default()
-            },
-            ReviewFileInput {
-                path: "src/b.rs".to_string(),
-                after_content: "pub fn beta() -> i32 { 2 }\n".to_string(),
-                added_lines: 40,
-                ..Default::default()
-            },
-            ReviewFileInput {
-                path: "src/c.rs".to_string(),
-                after_content: "pub fn gamma() -> i32 { 3 }\n".to_string(),
-                added_lines: 40,
-                ..Default::default()
-            },
-        ]
-    } else {
-        vec![ReviewFileInput {
-            path: "src/lib.rs".to_string(),
-            after_content: "pub fn alpha() -> i32 { 1 }\n".to_string(),
-            added_lines: 5,
-            ..Default::default()
-        }]
-    };
-    let created = store
-        .create_review(&CreateReviewRequest {
-            project: "krakozhia".to_string(),
-            title: "Workflow test".to_string(),
-            files,
-            ..Default::default()
+            .push(format!("specialist:{}", lens.as_str()));
+        if self.fail_specialist && lens == SpecialistLens::StandardsSimplification {
+            return Err(ReviewOpError::Failed("worker died".to_string()));
+        }
+        Ok(StepOutcome::Succeeded {
+            step: lens.to_step(),
+            output_key: format!("audits/a/steps/{}.json", lens.as_str()),
+            finding_count: 1,
+            prompt_key: String::new(),
+            session_id: String::new(),
+            started_at: None,
+            finished_at: None,
         })
-        .await
-        .unwrap();
-    store
-        .save_review_notes(
-            &krakozhia_protocol::review::SaveReviewNotesRequest {
-                review_id: created.review.id.clone(),
-                revision: 1,
-                summary_md: "ready".to_string(),
-                skip_audit: true,
-                ..Default::default()
-            },
-            "http://127.0.0.1:8080",
-        )
-        .await
-        .unwrap();
-    created.review.id
+    }
+
+    async fn synthesize_findings(
+        &self,
+        input: SynthesizeInput,
+    ) -> Result<SynthesisOutcome, ReviewOpError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("synth:{}", input.step_outputs.len()));
+        Ok(SynthesisOutcome::Succeeded {
+            output_key: "audits/a/synthesis/tok.json".to_string(),
+            prompt_key: String::new(),
+            session_id: "s-synth".to_string(),
+            started_at: None,
+            finished_at: None,
+        })
+    }
+
+    async fn save_audit_result(
+        &self,
+        input: PersistAuditResultInput,
+    ) -> Result<ReviewAuditStatus, ReviewOpError> {
+        self.calls.lock().unwrap().push("save".to_string());
+        self.saved.lock().unwrap().push(input);
+        Ok(ReviewAuditStatus::AwaitingTriage)
+    }
+
+    fn update_progress(&self, f: impl FnOnce(&mut AuditProgressSnapshot)) {
+        let mut snap = AuditProgressSnapshot::default();
+        f(&mut snap);
+    }
+}
+
+fn base_input(scope: ReviewerScope, tiny_diff: bool) -> ReviewWorkflowInput {
+    ReviewWorkflowInput {
+        review_id: "rev_1".to_string(),
+        audit_id: "aud_1".to_string(),
+        revision: 1,
+        mode: ReviewAuditMode::Full,
+        base_revision: 0,
+        reviewer_scope: scope,
+        manifest_key: "audits/aud_1/manifest.json".to_string(),
+        tiny_diff,
+        first_finding_id: 1,
+        node_sessions: BTreeMap::new(),
+        only_step: None,
+    }
 }
 
 #[tokio::test]
-async fn specialist_graph_runs_deduplicates_and_suppresses_duplicate_sse_on_retry() {
-    let Some(db) = TestDb::new().await else {
-        return;
+async fn full_specialist_fan_out_orders_steps_and_persists_partial_failure() {
+    let ops = FakeOps {
+        fail_specialist: true,
+        ..Default::default()
     };
-    let review_id = seed_review(&db.store, true).await;
-    let init = initial_graph(ReviewerScope::Both);
-    let created = db
-        .store
-        .create_audit(
-            &review_id,
-            &StartAuditRequest::default(),
-            ReviewerScope::Both,
-            &init.runs,
-            &init.edges,
-            false,
-        )
+    let out = run_review_workflow(&ops, &base_input(ReviewerScope::Both, false))
         .await
         .unwrap();
-    let audit_id = created.detail.unwrap().audit.id;
-
-    let artifacts = ArtifactStore::in_memory();
-    let hub = Arc::new(EventHub::new(WorkspaceHealthMeta::default()));
-    let mut sub = hub.subscribe_review(&review_id, false);
-    let pub_handle = AuditEventPublisher::new(
-        db.store.clone(),
-        Arc::clone(&hub),
-        "http://127.0.0.1:8080".to_string(),
-        String::new(),
-        "default".to_string(),
-    );
-    let svc = ReviewGraphService::new(db.store.clone(), artifacts.clone(), pub_handle);
-    let ops = LiveAuditOps::new(svc.clone(), artifacts, false);
-
-    let out = run_review_audit_graph(
-        &ops,
-        &ReviewAuditWorkflowInput {
-            audit_id: audit_id.clone(),
-            review_id: review_id.clone(),
-            revision: 1,
-            mode: ReviewAuditMode::Full,
-            base_revision: 0,
-            reviewer_scope: ReviewerScope::Both,
-            node_sessions: BTreeMap::new(),
-        },
-    )
-    .await
-    .unwrap();
     assert_eq!(out.status, ReviewAuditStatus::AwaitingTriage);
 
-    let detail = db
-        .store
-        .get_audit_detail(&review_id, &audit_id)
-        .await
-        .unwrap();
-    assert_eq!(detail.findings.len(), 2);
-    assert!(detail.findings.iter().any(|f| f.duplicate_of_id.is_some()));
-    assert!(
-        detail
-            .findings
-            .iter()
-            .all(|f| f.anchor_verified == Some(true))
-    );
-    assert!(
-        detail
-            .runs
-            .iter()
-            .any(|r| r.node_key == NODE_KEY_CODEX_FULL && r.has_prompt)
-    );
-
-    while sub.rx.try_recv().is_ok() {}
-    // Replaying finalize_audit must emit zero duplicate SSE events.
-    svc.finalize_audit(FinalizeAuditInput {
-        review_id,
-        audit_id,
-        failed_reviewers: Vec::new(),
-    })
-    .await
-    .unwrap();
-    assert!(sub.rx.try_recv().is_err());
-
-    db.drop_schema().await;
+    let saved = ops.last_saved();
+    assert!(!saved.is_single_step_retry);
+    assert_eq!(saved.steps.len(), 3);
+    assert!(matches!(
+        saved.steps[0],
+        StepOutcome::Succeeded {
+            step: ReviewStep::Codex,
+            ..
+        }
+    ));
+    assert!(matches!(
+        saved.steps[1],
+        StepOutcome::Succeeded {
+            step: ReviewStep::CorrectnessSecurity,
+            ..
+        }
+    ));
+    assert!(matches!(
+        saved.steps[2],
+        StepOutcome::Failed {
+            step: ReviewStep::StandardsSimplification,
+            ..
+        }
+    ));
+    assert!(matches!(
+        saved.synthesis,
+        Some(SynthesisOutcome::Succeeded { .. })
+    ));
+    assert!(ops.calls().contains(&"synth:2".to_string()));
 }
 
 #[tokio::test]
-async fn tiny_diff_and_codex_only_retry_preserve_graph_and_never_run_synthesizer() {
-    let Some(db) = TestDb::new().await else {
-        return;
+async fn tiny_diff_skips_planner_and_codex_only_skips_synthesizer() {
+    let tiny_ops = FakeOps::default();
+    run_review_workflow(&tiny_ops, &base_input(ReviewerScope::Both, true))
+        .await
+        .unwrap();
+    let tiny_calls = tiny_ops.calls();
+    assert!(tiny_calls.contains(&"general".to_string()));
+    assert!(!tiny_calls.contains(&"planner".to_string()));
+    assert!(tiny_calls.contains(&"synth:2".to_string()));
+
+    let codex_ops = FakeOps::default();
+    run_review_workflow(&codex_ops, &base_input(ReviewerScope::CodexOnly, false))
+        .await
+        .unwrap();
+    let codex_calls = codex_ops.calls();
+    assert_eq!(codex_calls, vec!["codex", "save"]);
+}
+
+#[tokio::test]
+async fn single_step_retry_and_cancellation_behave_deterministically() {
+    let retry_ops = FakeOps::default();
+    let mut input = base_input(ReviewerScope::Both, false);
+    input.first_finding_id = 7;
+    input.only_step = Some(RetryStepSpec {
+        step: ReviewStep::StandardsSimplification,
+        focus_bullets: vec!["Check dead code".to_string()],
+        target_bundles: vec!["B1".to_string()],
+        assigned_skills: vec![],
+        existing_findings_key: Some("audits/aud_1/existing-findings-t.json".to_string()),
+        prior_session_id: "old".to_string(),
+    });
+    run_review_workflow(&retry_ops, &input).await.unwrap();
+    let saved = retry_ops.last_saved();
+    assert!(saved.is_single_step_retry);
+    assert_eq!(saved.steps.len(), 1);
+    assert!(matches!(
+        saved.synthesis,
+        Some(SynthesisOutcome::Succeeded { .. })
+    ));
+
+    let cancel_ops = FakeOps {
+        cancel_planner: true,
+        ..Default::default()
     };
-    let artifacts = ArtifactStore::in_memory();
-    let hub = Arc::new(EventHub::new(WorkspaceHealthMeta::default()));
-    let pub_handle = AuditEventPublisher::new(
-        db.store.clone(),
-        Arc::clone(&hub),
-        "http://127.0.0.1:8080".to_string(),
-        String::new(),
-        "default".to_string(),
-    );
-    let svc = ReviewGraphService::new(db.store.clone(), artifacts.clone(), pub_handle);
-
-    // Tiny diff runs agy:general instead of planner.
-    let tiny_rev = seed_review(&db.store, false).await;
-    let init_both = initial_graph(ReviewerScope::Both);
-    let tiny_audit = db
-        .store
-        .create_audit(
-            &tiny_rev,
-            &StartAuditRequest::default(),
-            ReviewerScope::Both,
-            &init_both.runs,
-            &init_both.edges,
-            false,
-        )
+    let err = run_review_workflow(&cancel_ops, &base_input(ReviewerScope::AgyOnly, false))
         .await
-        .unwrap()
-        .detail
-        .unwrap()
-        .audit
-        .id;
-    let tiny_ops = LiveAuditOps::new(svc.clone(), artifacts.clone(), false);
-    run_review_audit_graph(
-        &tiny_ops,
-        &ReviewAuditWorkflowInput {
-            audit_id: tiny_audit.clone(),
-            review_id: tiny_rev.clone(),
-            revision: 1,
-            mode: ReviewAuditMode::Full,
-            base_revision: 0,
-            reviewer_scope: ReviewerScope::Both,
-            node_sessions: BTreeMap::new(),
-        },
-    )
-    .await
-    .unwrap();
-    let tiny_calls = tiny_ops.recorded_calls();
-    assert!(tiny_calls.contains(&format!("run_reviewer:{NODE_KEY_AGY_GENERAL}")));
-    assert!(!tiny_calls.contains(&"run_planner".to_string()));
-
-    // Codex-only fails once, then retries without patching graph or calling synthesizer.
-    let codex_rev = seed_review(&db.store, true).await;
-    let init_codex = initial_graph(ReviewerScope::CodexOnly);
-    let codex_audit = db
-        .store
-        .create_audit(
-            &codex_rev,
-            &StartAuditRequest {
-                reviewers: vec!["codex".to_string()],
-                ..Default::default()
-            },
-            ReviewerScope::CodexOnly,
-            &init_codex.runs,
-            &init_codex.edges,
-            false,
-        )
-        .await
-        .unwrap()
-        .detail
-        .unwrap()
-        .audit
-        .id;
-    let codex_ops = LiveAuditOps::new(svc, artifacts, true);
-    let first = run_review_audit_graph(
-        &codex_ops,
-        &ReviewAuditWorkflowInput {
-            audit_id: codex_audit.clone(),
-            review_id: codex_rev.clone(),
-            revision: 1,
-            mode: ReviewAuditMode::Full,
-            base_revision: 0,
-            reviewer_scope: ReviewerScope::CodexOnly,
-            node_sessions: BTreeMap::new(),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(first.status, ReviewAuditStatus::Failed);
-    let calls_before = codex_ops.recorded_calls();
-    assert!(!calls_before.iter().any(|c| c.contains("synthesizer")));
-
-    db.store
-        .reset_audit_run_for_retry(&codex_rev, &codex_audit, NODE_KEY_CODEX_FULL)
-        .await
-        .unwrap();
-    let retried = run_retry_audit_node(
-        &codex_ops,
-        &RetryAuditNodeWorkflowInput {
-            audit_id: codex_audit.clone(),
-            review_id: codex_rev.clone(),
-            revision: 1,
-            mode: ReviewAuditMode::Full,
-            base_revision: 0,
-            reviewer_scope: ReviewerScope::CodexOnly,
-            node_spec: Some(krakozhia_review_graph::codex_full_node_spec()),
-            prior_session_id: "sess-codex-partial".to_string(),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(retried.status, ReviewAuditStatus::AwaitingTriage);
-    let all_calls = codex_ops.recorded_calls();
-    assert!(all_calls.contains(&"prepare:apply_gate=false".to_string()));
-    assert!(!all_calls.iter().any(|c| c.contains("synthesizer")));
-
-    let codex_detail = db
-        .store
-        .get_audit_detail(&codex_rev, &codex_audit)
-        .await
-        .unwrap();
-    assert!(
-        codex_detail
-            .runs
-            .iter()
-            .all(|r| r.node_key != NODE_KEY_SYNTHESIZER)
-    );
-    assert!(
-        codex_detail
-            .runs
-            .iter()
-            .any(|r| r.node_key == NODE_KEY_CODEX_FULL
-                && r.status == ReviewAuditRunStatus::Completed)
-    );
-
-    db.drop_schema().await;
+        .unwrap_err();
+    assert_eq!(err, ReviewOpError::Cancelled);
 }

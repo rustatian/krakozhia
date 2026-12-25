@@ -1,7 +1,5 @@
-//! Bounded deterministic Temporal workflows and server activities for Review Graph audits.
+//! Single bounded `ReviewWorkflow`, typed remote activities, and Temporal client handle.
 
 pub mod activities;
-pub mod audit;
 pub mod client;
-pub mod retry;
-pub mod service;
+pub mod review;

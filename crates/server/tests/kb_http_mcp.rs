@@ -42,9 +42,7 @@ async fn send(router: &axum::Router, req: Request<Body>) -> (StatusCode, Vec<u8>
 
 #[tokio::test]
 async fn kb_http_and_mcp_round_trip_with_lexical_fallback() {
-    let Some(db) = TestDb::new().await else {
-        return;
-    };
+    let db = TestDb::new().await;
     let state = AppState {
         store: db.store.clone(),
         artifacts: ArtifactStore::in_memory(),

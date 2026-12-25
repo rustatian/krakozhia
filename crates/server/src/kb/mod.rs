@@ -1,14 +1,12 @@
 //! Knowledge base Markdown chunking, Gemini Embedding 2 client, and store orchestration.
 
-use krakozhia_protocol::error::{ApiError, ErrorCode};
 use krakozhia_protocol::kb::{
     KB_DEFAULT_SEARCH_LIMIT, KB_EMBEDDING_MODEL, KB_MAX_CHUNKS, KB_MAX_DOC_BYTES,
     KB_MAX_SEARCH_LIMIT, KbSearchRequest, KbSearchResponse, SaveKbDocRequest, SaveKbDocResponse,
     clamp_limit, normalize_kb_tags, validate_kb_project_slug,
 };
-use krakozhia_protocol::secrets::scan_secrets;
 use krakozhia_store::kb::{KbChunkWrite, KbDocUpsertInput, KbSearchParams};
-use krakozhia_store::{Store, StoreError};
+use krakozhia_store::{Store, StoreError, api_err, scan_labeled_secrets};
 use sha2::{Digest, Sha256};
 
 pub mod chunker;
@@ -168,23 +166,4 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
-}
-
-fn api_err(err: ApiError) -> StoreError {
-    match err.code {
-        ErrorCode::InvalidArgument => StoreError::InvalidArgument(err.message),
-        ErrorCode::NotFound => StoreError::NotFound(err.message),
-        ErrorCode::Conflict => StoreError::Conflict(err.message),
-        _ => StoreError::Other(err.message),
-    }
-}
-
-fn scan_labeled_secrets(label: &str, text: &str) -> Result<(), StoreError> {
-    if let Some(found) = scan_secrets(text) {
-        return Err(StoreError::InvalidArgument(format!(
-            "{label} appears to contain a secret ({})",
-            found.rule
-        )));
-    }
-    Ok(())
 }

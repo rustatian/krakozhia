@@ -1,334 +1,336 @@
-//! Server-side Temporal activities and remote worker activity contracts.
+//! Server persistence activity and typed remote activity declarations for `agy` and `codex`.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use krakozhia_protocol::audit::{ReviewAuditMode, ReviewAuditStatus, ReviewerScope};
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
+use krakozhia_artifacts::{ArtifactKey, ArtifactStore};
+use krakozhia_protocol::audit::{ReviewAuditStatus, SynthesizerOutput};
 use krakozhia_protocol::temporal::{
-    ACTIVITY_RUN_PLANNER, ACTIVITY_RUN_REVIEWER, ACTIVITY_RUN_SYNTHESIZER, ERR_TYPE_INVALID_INPUT,
-    NodeSpec, PlannerActivityInput, ReviewerActivityInput, SynthesizerActivityInput,
-    WorkerActivityOutcome,
+    ACTIVITY_CODEX_REVIEW, ACTIVITY_PLAN_REVIEW, ACTIVITY_REVIEW_CORRECTNESS_SECURITY,
+    ACTIVITY_REVIEW_GENERAL, ACTIVITY_REVIEW_INFRA_OPS, ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS,
+    ACTIVITY_REVIEW_STANDARDS_SIMPLIFICATION, ACTIVITY_REVIEW_TESTS_VERIFICATION,
+    ACTIVITY_SAVE_AUDIT_RESULT, ACTIVITY_SYNTHESIZE_FINDINGS, CodexReviewInput,
+    ERR_TYPE_INVALID_INPUT, GeneralReviewInput, PlanOutcome, PlanReviewInput,
+    SpecialistReviewInput, StepFindingsOutput, StepOutcome, SynthesisOutcome, SynthesizeInput,
 };
-use krakozhia_store::StoreError;
+use krakozhia_store::{
+    SaveAuditResultInput, SavePlanResult, SaveStepResult, SaveSynthesisResult, StepFindingRecord,
+    Store, StoreError,
+};
 use serde::{Deserialize, Serialize};
 use temporalio_macros::{activities, activity_definitions};
 use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 
-use super::service::ReviewGraphService;
+use crate::events::{AuditEventPublisher, AuditPublisher as _};
 
-/// Input payload for `prepare_audit_artifacts`.
+const MAX_CONCURRENT_STEP_READS: usize = 8;
+
+/// Wire input sent by `ReviewWorkflow` to the server's single `save_audit_result` activity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrepareAuditInput {
+pub struct PersistAuditResultInput {
     /// Review identifier.
     pub review_id: String,
     /// Audit identifier.
     pub audit_id: String,
-    /// Audited revision number.
-    pub revision: i32,
-    /// Full or delta audit mode.
-    pub mode: ReviewAuditMode,
-    /// Base revision number for delta audits.
+    /// Planner outcome when `plan_review` executed.
     #[serde(default)]
-    pub base_revision: i32,
-    /// Enabled reviewer scope persisted on the audit row.
-    pub reviewer_scope: ReviewerScope,
-    /// True on initial audit runs; false on node retries so graph edges are preserved.
-    pub apply_gate_patch: bool,
-}
-
-/// Output payload returned by `prepare_audit_artifacts`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrepareAuditOutput {
-    /// RustFS key for `AuditManifest`.
-    pub manifest_key: String,
-    /// RustFS key for `AuditGateResult`.
-    pub gate_key: String,
-    /// True when Stage 0 selected the tiny-diff fast path.
-    pub tiny_diff: bool,
-}
-
-/// Input payload for `apply_audit_plan`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApplyAuditPlanInput {
-    /// Review identifier.
-    pub review_id: String,
-    /// Audit identifier.
-    pub audit_id: String,
-    /// Enabled reviewer scope.
-    pub reviewer_scope: ReviewerScope,
-    /// RustFS key for `AuditGateResult`.
-    pub gate_key: String,
-    /// Outcome returned by `run_planner`.
-    pub planner_outcome: WorkerActivityOutcome,
-}
-
-/// Input payload for `commit_node_result`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommitNodeResultInput {
-    /// Review identifier.
-    pub review_id: String,
-    /// Audit identifier.
-    pub audit_id: String,
-    /// Audited revision number.
-    pub revision: i32,
-    /// Graph node key.
-    pub node_key: String,
-    /// Reviewer queue slug.
-    pub reviewer: String,
-    /// RustFS key for `ReviewerAuditPayload`.
-    pub output_key: String,
-    /// RustFS key for `PromptArchive`.
+    pub plan: Option<PlanOutcome>,
+    /// Finding-producing step outcomes in deterministic synthesis order.
     #[serde(default)]
-    pub prompt_key: String,
-    /// Latest CLI session identifier.
+    pub steps: Vec<StepOutcome>,
+    /// Synthesizer outcome when synthesis ran or was skipped.
     #[serde(default)]
-    pub session_id: String,
-}
-
-/// Input payload for `record_node_failure`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RecordNodeFailureInput {
-    /// Review identifier.
-    pub review_id: String,
-    /// Audit identifier.
-    pub audit_id: String,
-    /// Graph node key.
-    pub node_key: String,
-    /// Reviewer queue slug.
-    pub reviewer: String,
-    /// Redacted failure message.
-    pub error: String,
-    /// Optional CLI session ID captured before failure.
+    pub synthesis: Option<SynthesisOutcome>,
+    /// Optional terminal workflow failure message.
     #[serde(default)]
-    pub session_id: String,
-    /// Optional RustFS prompt archive key uploaded before failure.
+    pub terminal_error: Option<String>,
+    /// True when this workflow execution retried one step.
     #[serde(default)]
-    pub prompt_key: String,
+    pub is_single_step_retry: bool,
+    /// Starting finding ID used by `synthesize_findings` for new findings in `steps`.
+    pub first_finding_id: i64,
 }
 
-/// Input payload for `validate_anchors_and_stage_synthesis`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StageSynthesisInput {
-    /// Review identifier.
-    pub review_id: String,
-    /// Audit identifier.
-    pub audit_id: String,
-    /// Audited revision number.
-    pub revision: i32,
-}
-
-/// Output payload returned by `validate_anchors_and_stage_synthesis`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StageSynthesisOutput {
-    /// Total raw findings recorded on the audit.
-    pub raw_finding_count: usize,
-    /// RustFS key for `raw_findings.json` when findings exist.
-    #[serde(default)]
-    pub raw_findings_key: String,
-}
-
-/// Input payload for `apply_audit_synthesis`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApplyAuditSynthesisInput {
-    /// Review identifier.
-    pub review_id: String,
-    /// Audit identifier.
-    pub audit_id: String,
-    /// Outcome returned by `run_synthesizer`.
-    pub synth_outcome: WorkerActivityOutcome,
-}
-
-/// Input payload for `skip_audit_synthesizer`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkipSynthesizerInput {
-    /// Review identifier.
-    pub review_id: String,
-    /// Audit identifier.
-    pub audit_id: String,
-    /// Short skip rationale.
-    pub reason: String,
-}
-
-/// Input payload for `finalize_audit`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FinalizeAuditInput {
-    /// Review identifier.
-    pub review_id: String,
-    /// Audit identifier.
-    pub audit_id: String,
-    /// Failed reviewer runs observed by the workflow.
-    #[serde(default)]
-    pub failed_reviewers: Vec<krakozhia_protocol::audit::FailedReviewerRun>,
-}
-
-/// Output payload returned by `finalize_audit`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FinalizeAuditOutput {
-    /// Resulting audit status.
-    pub status: ReviewAuditStatus,
-    /// Completed reviewer session IDs keyed by node key.
-    #[serde(default)]
-    pub completed_node_sessions: BTreeMap<String, String>,
-}
-
-/// Activities hosted by the server workflow worker on `WORKFLOW_QUEUE`.
+/// Server-hosted Temporal activities registered on `WORKFLOW_QUEUE`.
 pub struct ServerActivities {
-    graph_service: Arc<ReviewGraphService>,
+    store: Store,
+    artifacts: ArtifactStore,
+    publisher: AuditEventPublisher,
 }
 
 impl ServerActivities {
-    /// Creates a server activity handler wrapping `graph_service`.
-    pub fn new(graph_service: Arc<ReviewGraphService>) -> Self {
-        Self { graph_service }
-    }
-}
-
-fn map_service_error(err: StoreError) -> ActivityError {
-    match err {
-        StoreError::InvalidArgument(msg) => ActivityError::application(
-            ApplicationFailure::builder(std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))
-                .type_name(ERR_TYPE_INVALID_INPUT.to_string())
-                .non_retryable(true)
-                .build(),
-        ),
-        other => ActivityError::from(other),
+    /// Creates a server activity handler backed by PostgreSQL, RustFS, and SSE publishing.
+    pub fn new(store: Store, artifacts: ArtifactStore, publisher: AuditEventPublisher) -> Self {
+        Self {
+            store,
+            artifacts,
+            publisher,
+        }
     }
 }
 
 #[activities]
 impl ServerActivities {
-    /// Stages immutable revision snapshot, gate JSON, and manifest JSON in RustFS.
-    #[activity(name = "prepare_audit_artifacts")]
-    pub async fn prepare_audit_artifacts(
+    /// Loads RustFS step and synthesis blobs, persists the audit idempotently, and emits SSE.
+    #[activity(name = ACTIVITY_SAVE_AUDIT_RESULT)]
+    pub async fn save_audit_result(
         self: Arc<Self>,
         _ctx: ActivityContext,
-        input: PrepareAuditInput,
-    ) -> Result<PrepareAuditOutput, ActivityError> {
-        self.graph_service
-            .prepare_audit_artifacts(input)
-            .await
-            .map_err(map_service_error)
-    }
+        input: PersistAuditResultInput,
+    ) -> Result<ReviewAuditStatus, ActivityError> {
+        let store_steps = stream::iter(input.steps)
+            .map(|outcome| {
+                let artifacts = self.artifacts.clone();
+                async move { load_step_result(&artifacts, outcome).await }
+            })
+            .buffered(MAX_CONCURRENT_STEP_READS)
+            .try_collect::<Vec<_>>()
+            .await?;
 
-    /// Validates planner output or builds fallback plan and patches the audit graph atomically.
-    #[activity(name = "apply_audit_plan")]
-    pub async fn apply_audit_plan(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: ApplyAuditPlanInput,
-    ) -> Result<Vec<NodeSpec>, ActivityError> {
-        self.graph_service
-            .apply_audit_plan(input)
-            .await
-            .map_err(map_service_error)
-    }
+        let synthesis = match input.synthesis {
+            Some(synth) => Some(load_synthesis_result(&self.artifacts, synth).await?),
+            None => None,
+        };
 
-    /// Persists reviewer findings, run state, and prompt archive key from RustFS.
-    #[activity(name = "commit_node_result")]
-    pub async fn commit_node_result(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: CommitNodeResultInput,
-    ) -> Result<(), ActivityError> {
-        self.graph_service
-            .commit_node_result(input)
-            .await
-            .map_err(map_service_error)
-    }
+        let plan = input.plan.map(|p| SavePlanResult {
+            used_fallback: p.used_fallback,
+            summary: p.summary,
+            error_message: p.error_message,
+            planned: p.steps,
+            skipped: p.skipped,
+            prompt_key: p.prompt_key,
+            session_id: p.session_id,
+            started_at: p.started_at,
+            finished_at: p.finished_at,
+        });
 
-    /// Records a terminal node failure while preserving session and prompt archive key.
-    #[activity(name = "record_node_failure")]
-    pub async fn record_node_failure(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: RecordNodeFailureInput,
-    ) -> Result<(), ActivityError> {
-        self.graph_service
-            .record_node_failure(input)
-            .await
-            .map_err(map_service_error)
-    }
+        let payload = SaveAuditResultInput {
+            review_id: input.review_id,
+            audit_id: input.audit_id,
+            plan,
+            steps: store_steps,
+            synthesis,
+            terminal_error: input.terminal_error,
+            is_single_step_retry: input.is_single_step_retry,
+            first_finding_id: input.first_finding_id,
+        };
 
-    /// Verifies unverified anchors and uploads `raw_findings.json` for synthesis.
-    #[activity(name = "validate_anchors_and_stage_synthesis")]
-    pub async fn validate_anchors_and_stage_synthesis(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: StageSynthesisInput,
-    ) -> Result<StageSynthesisOutput, ActivityError> {
-        self.graph_service
-            .validate_anchors_and_stage_synthesis(input)
+        let res = self
+            .store
+            .save_audit_result(&payload)
             .await
-            .map_err(map_service_error)
-    }
-
-    /// Applies sanitized Stage 2 duplicate clusters and auto-dismissals from RustFS.
-    #[activity(name = "apply_audit_synthesis")]
-    pub async fn apply_audit_synthesis(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: ApplyAuditSynthesisInput,
-    ) -> Result<(), ActivityError> {
-        self.graph_service
-            .apply_audit_synthesis(input)
-            .await
-            .map_err(map_service_error)
-    }
-
-    /// Marks the synthesizer node skipped idempotently.
-    #[activity(name = "skip_audit_synthesizer")]
-    pub async fn skip_audit_synthesizer(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: SkipSynthesizerInput,
-    ) -> Result<(), ActivityError> {
-        self.graph_service
-            .skip_audit_synthesizer(input)
-            .await
-            .map_err(map_service_error)
-    }
-
-    /// Reconciles failed reviewers and finalizes audit status idempotently.
-    #[activity(name = "finalize_audit")]
-    pub async fn finalize_audit(
-        self: Arc<Self>,
-        _ctx: ActivityContext,
-        input: FinalizeAuditInput,
-    ) -> Result<FinalizeAuditOutput, ActivityError> {
-        self.graph_service
-            .finalize_audit(input)
-            .await
-            .map_err(map_service_error)
+            .map_err(map_store_error)?;
+        let status = res.detail.audit.status;
+        if res.changed {
+            self.publisher.publish_finalized_audit(res.detail).await;
+        }
+        Ok(status)
     }
 }
 
-/// Declarations for remote reviewer, planner, and synthesizer activities hosted on worker queues.
-pub struct RemoteReviewerActivities;
+async fn load_step_result(
+    artifacts: &ArtifactStore,
+    outcome: StepOutcome,
+) -> Result<SaveStepResult, ActivityError> {
+    match outcome {
+        StepOutcome::Succeeded {
+            step,
+            output_key,
+            prompt_key,
+            session_id,
+            started_at,
+            finished_at,
+            ..
+        } => {
+            let key =
+                ArtifactKey::parse(&output_key).map_err(|err| invalid_input(err.to_string()))?;
+            let blob: StepFindingsOutput = artifacts.get_json(&key).await.map_err(|err| {
+                ActivityError::from(std::io::Error::other(format!(
+                    "load step output {key}: {err}"
+                )))
+            })?;
+            let findings = blob
+                .findings
+                .into_iter()
+                .map(|finding| StepFindingRecord { step, finding })
+                .collect();
+            Ok(SaveStepResult {
+                step,
+                succeeded: true,
+                error_message: String::new(),
+                findings,
+                prompt_key,
+                session_id,
+                started_at,
+                finished_at,
+            })
+        }
+        StepOutcome::Failed {
+            step,
+            error,
+            prompt_key,
+            session_id,
+            started_at,
+            finished_at,
+        } => Ok(SaveStepResult {
+            step,
+            succeeded: false,
+            error_message: error,
+            findings: Vec::new(),
+            prompt_key,
+            session_id,
+            started_at,
+            finished_at,
+        }),
+    }
+}
+
+async fn load_synthesis_result(
+    artifacts: &ArtifactStore,
+    outcome: SynthesisOutcome,
+) -> Result<SaveSynthesisResult, ActivityError> {
+    match outcome {
+        SynthesisOutcome::Succeeded {
+            output_key,
+            prompt_key,
+            session_id,
+            started_at,
+            finished_at,
+        } => {
+            let key =
+                ArtifactKey::parse(&output_key).map_err(|err| invalid_input(err.to_string()))?;
+            let output: SynthesizerOutput = artifacts.get_json(&key).await.map_err(|err| {
+                ActivityError::from(std::io::Error::other(format!(
+                    "load synthesis output {key}: {err}"
+                )))
+            })?;
+            Ok(SaveSynthesisResult {
+                output: Some(output),
+                skipped_reason: None,
+                error_message: String::new(),
+                prompt_key,
+                session_id,
+                started_at,
+                finished_at,
+            })
+        }
+        SynthesisOutcome::Failed {
+            error,
+            prompt_key,
+            session_id,
+            started_at,
+            finished_at,
+        } => Ok(SaveSynthesisResult {
+            output: None,
+            skipped_reason: None,
+            error_message: error,
+            prompt_key,
+            session_id,
+            started_at,
+            finished_at,
+        }),
+        SynthesisOutcome::Skipped { reason } => Ok(SaveSynthesisResult {
+            output: None,
+            skipped_reason: Some(reason),
+            error_message: String::new(),
+            prompt_key: String::new(),
+            session_id: String::new(),
+            started_at: None,
+            finished_at: None,
+        }),
+    }
+}
+
+fn map_store_error(err: StoreError) -> ActivityError {
+    match err {
+        StoreError::InvalidArgument(msg) => invalid_input(msg),
+        other => ActivityError::from(other),
+    }
+}
+
+fn invalid_input(message: String) -> ActivityError {
+    ActivityError::application(
+        ApplicationFailure::builder(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            message,
+        ))
+        .type_name(ERR_TYPE_INVALID_INPUT.to_string())
+        .non_retryable(true)
+        .build(),
+    )
+}
+
+/// Declarations for remote Codex activities hosted on `CODEX_QUEUE`.
+pub struct RemoteCodexActivities;
 
 #[activity_definitions]
-impl RemoteReviewerActivities {
-    /// Executes one reviewer or specialist node on `AGY_QUEUE` or `CODEX_QUEUE`.
-    #[activity(name = ACTIVITY_RUN_REVIEWER)]
-    pub fn run_reviewer(
-        _input: ReviewerActivityInput,
-    ) -> Result<WorkerActivityOutcome, ActivityError> {
+impl RemoteCodexActivities {
+    /// Executes a full independent review on `CODEX_QUEUE`.
+    #[activity(name = ACTIVITY_CODEX_REVIEW)]
+    pub fn codex_review(_input: CodexReviewInput) -> Result<StepOutcome, ActivityError> {
+        unimplemented!()
+    }
+}
+
+/// Declarations for remote Agy activities hosted on `AGY_QUEUE`.
+pub struct RemoteAgyActivities;
+
+#[activity_definitions]
+impl RemoteAgyActivities {
+    /// Runs the Stage 1 specialist planner on `AGY_QUEUE`.
+    #[activity(name = ACTIVITY_PLAN_REVIEW)]
+    pub fn plan_review(_input: PlanReviewInput) -> Result<PlanOutcome, ActivityError> {
         unimplemented!()
     }
 
-    /// Executes the Stage 1 planner on `AGY_QUEUE`.
-    #[activity(name = ACTIVITY_RUN_PLANNER)]
-    pub fn run_planner(
-        _input: PlannerActivityInput,
-    ) -> Result<WorkerActivityOutcome, ActivityError> {
+    /// Runs the tiny-diff general reviewer on `AGY_QUEUE`.
+    #[activity(name = ACTIVITY_REVIEW_GENERAL)]
+    pub fn review_general(_input: GeneralReviewInput) -> Result<StepOutcome, ActivityError> {
         unimplemented!()
     }
 
-    /// Executes the Stage 2 synthesizer on `AGY_QUEUE`.
-    #[activity(name = ACTIVITY_RUN_SYNTHESIZER)]
-    pub fn run_synthesizer(
-        _input: SynthesizerActivityInput,
-    ) -> Result<WorkerActivityOutcome, ActivityError> {
+    /// Runs the correctness and security specialist on `AGY_QUEUE`.
+    #[activity(name = ACTIVITY_REVIEW_CORRECTNESS_SECURITY)]
+    pub fn review_correctness_security(
+        _input: SpecialistReviewInput,
+    ) -> Result<StepOutcome, ActivityError> {
+        unimplemented!()
+    }
+
+    /// Runs the standards and simplification specialist on `AGY_QUEUE`.
+    #[activity(name = ACTIVITY_REVIEW_STANDARDS_SIMPLIFICATION)]
+    pub fn review_standards_simplification(
+        _input: SpecialistReviewInput,
+    ) -> Result<StepOutcome, ActivityError> {
+        unimplemented!()
+    }
+
+    /// Runs the tests and verification specialist on `AGY_QUEUE`.
+    #[activity(name = ACTIVITY_REVIEW_TESTS_VERIFICATION)]
+    pub fn review_tests_verification(
+        _input: SpecialistReviewInput,
+    ) -> Result<StepOutcome, ActivityError> {
+        unimplemented!()
+    }
+
+    /// Runs the performance and systems specialist on `AGY_QUEUE`.
+    #[activity(name = ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS)]
+    pub fn review_performance_systems(
+        _input: SpecialistReviewInput,
+    ) -> Result<StepOutcome, ActivityError> {
+        unimplemented!()
+    }
+
+    /// Runs the infrastructure and operations specialist on `AGY_QUEUE`.
+    #[activity(name = ACTIVITY_REVIEW_INFRA_OPS)]
+    pub fn review_infra_ops(_input: SpecialistReviewInput) -> Result<StepOutcome, ActivityError> {
+        unimplemented!()
+    }
+
+    /// Runs the Stage 2 finding synthesizer on `AGY_QUEUE`.
+    #[activity(name = ACTIVITY_SYNTHESIZE_FINDINGS)]
+    pub fn synthesize_findings(_input: SynthesizeInput) -> Result<SynthesisOutcome, ActivityError> {
         unimplemented!()
     }
 }
