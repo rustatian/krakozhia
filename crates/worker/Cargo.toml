@@ -10,10 +10,13 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 clap.workspace = true
 futures.workspace = true
 hex.workspace = true
-krakozhia-api = { path = "../api" }
+krakozhia-artifacts = { path = "../artifacts" }
+krakozhia-protocol = { path = "../protocol" }
+krakozhia-review-graph = { path = "../review-graph" }
 libc.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["gzip", "rustls"] }

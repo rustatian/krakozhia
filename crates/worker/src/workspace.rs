@@ -1,0 +1,514 @@
+//! RustFS-backed snapshot and skill cache with per-key locks and refcount leases.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use krakozhia_artifacts::{
+    ArtifactError, ArtifactKey, ArtifactStore, create_dir_all_private, extract_skill_tar_zst_async,
+    extract_snapshot_tar_zst_async, remove_read_only_tree, write_under_root,
+};
+use krakozhia_protocol::audit::InjectedContextItem;
+use krakozhia_protocol::temporal::{AuditManifest, AuditManifestSkill};
+use krakozhia_protocol::url::encode_path_segment;
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Embedded bundled `krakozhia` skill written into every reviewer workspace.
+pub const KRAKOZHIA_SKILL_MD: &str = include_str!("../../../skills/krakozhia/SKILL.md");
+
+const COMPLETE_MARKER: &str = ".complete";
+const DEFAULT_CATALOG_INTRO: &str = "Consult any skill below whose domain, language, or framework matches the reviewed diff. Read its `SKILL.md` and relevant files under its `references/` directory before reporting findings in that domain.";
+
+/// Error returned while fetching, extracting, or caching workspaces.
+#[derive(Debug, Error)]
+pub enum WorkspaceError {
+    /// RustFS or archive error.
+    #[error("{0}")]
+    Artifact(#[from] ArtifactError),
+    /// Filesystem I/O failure.
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    /// Blocking task join failure.
+    #[error("{0}")]
+    Join(#[from] tokio::task::JoinError),
+}
+
+/// Active refcount lease protecting a cached directory from eviction.
+pub struct CacheLease {
+    path: PathBuf,
+    in_use: Arc<Mutex<HashMap<PathBuf, usize>>>,
+}
+
+impl CacheLease {
+    /// Returns the leased directory path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for CacheLease {
+    fn drop(&mut self) {
+        let mut guard = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = guard.get_mut(&self.path) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.path);
+            }
+        }
+    }
+}
+
+/// Thread-safe RustFS extraction cache under `<work_root>/_cache/{snapshots,skills}`.
+#[derive(Clone)]
+pub struct LocalCache {
+    root: PathBuf,
+    key_locks: Arc<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
+    in_use: Arc<Mutex<HashMap<PathBuf, usize>>>,
+}
+
+impl LocalCache {
+    /// Creates a cache rooted under `<work_root>/_cache`.
+    pub fn new(work_root: &Path) -> Self {
+        Self {
+            root: work_root.join("_cache"),
+            key_locks: Arc::new(Mutex::new(HashMap::new())),
+            in_use: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Ensures a revision snapshot tarball is extracted and returns an active lease.
+    pub async fn lease_snapshot(
+        &self,
+        artifacts: &ArtifactStore,
+        snapshot_key: &str,
+    ) -> Result<CacheLease, WorkspaceError> {
+        let key = ArtifactKey::parse(snapshot_key)?;
+        let cache_dir = self
+            .root
+            .join("snapshots")
+            .join(sanitize_cache_name(key.as_str()));
+        self.ensure_extracted(&cache_dir, || async {
+            let bytes = artifacts.get_bytes(&key).await?;
+            let tmp_dir = sibling_tmp_dir(&cache_dir);
+            let res = extract_snapshot_tar_zst_async(bytes, tmp_dir.clone(), 0o400).await;
+            finalize_extraction(res, tmp_dir, &cache_dir).await
+        })
+        .await
+    }
+
+    /// Ensures a skill tarball is extracted; returns `Ok(None)` when missing in RustFS.
+    pub async fn lease_skill(
+        &self,
+        artifacts: &ArtifactStore,
+        skill: &AuditManifestSkill,
+    ) -> Result<Option<CacheLease>, WorkspaceError> {
+        let key = ArtifactKey::parse(&skill.artifact_key)?;
+        let cache_dir = self.root.join("skills").join(format!(
+            "{}-{}",
+            sanitize_cache_name(&skill.name),
+            sanitize_cache_name(&skill.content_hash)
+        ));
+        let overlay = skill.overlay_md.clone();
+        let expected_hash = skill.content_hash.clone();
+        match self
+            .ensure_extracted(&cache_dir, || async {
+                let bytes = artifacts.get_bytes(&key).await?;
+                let tmp_dir = sibling_tmp_dir(&cache_dir);
+                let res = extract_skill_tar_zst_async(
+                    bytes,
+                    tmp_dir.clone(),
+                    overlay,
+                    Some(expected_hash),
+                )
+                .await;
+                finalize_extraction(res, tmp_dir, &cache_dir).await
+            })
+            .await
+        {
+            Ok(lease) => Ok(Some(lease)),
+            Err(WorkspaceError::Artifact(err)) if err.is_not_found() => {
+                tracing::warn!(
+                    skill = %skill.name,
+                    key = %skill.artifact_key,
+                    "skill bundle missing in RustFS; skipping skill"
+                );
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Removes unreferenced child directories under `subdir` (`"snapshots"` or `"skills"`).
+    pub async fn evict_unused_under(&self, subdir: &str) -> Result<usize, WorkspaceError> {
+        let dir = self.root.join(subdir);
+        let in_use = Arc::clone(&self.in_use);
+        tokio::task::spawn_blocking(move || {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                return 0;
+            };
+            let active: HashSet<PathBuf> = {
+                let guard = in_use.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.keys().cloned().collect()
+            };
+            let mut removed = 0usize;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if active.contains(&path) {
+                    continue;
+                }
+                remove_read_only_tree(&path);
+                removed += 1;
+            }
+            removed
+        })
+        .await
+        .map_err(WorkspaceError::from)
+    }
+
+    /// Returns true if `path` currently has at least one active lease.
+    pub fn is_leased(&self, path: &Path) -> bool {
+        let guard = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get(path).copied().unwrap_or(0) > 0
+    }
+
+    async fn ensure_extracted<F, Fut>(
+        &self,
+        cache_dir: &Path,
+        populate: F,
+    ) -> Result<CacheLease, WorkspaceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), WorkspaceError>>,
+    {
+        let key_lock = {
+            let mut guard = self
+                .key_locks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(
+                guard
+                    .entry(cache_dir.to_path_buf())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _lock = key_lock.lock().await;
+        if !cache_dir.join(COMPLETE_MARKER).exists() {
+            populate().await?;
+        }
+        let mut guard = self.in_use.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard.entry(cache_dir.to_path_buf()).or_insert(0) += 1;
+        Ok(CacheLease {
+            path: cache_dir.to_path_buf(),
+            in_use: Arc::clone(&self.in_use),
+        })
+    }
+}
+
+async fn finalize_extraction(
+    extract_res: Result<(), ArtifactError>,
+    tmp_dir: PathBuf,
+    dest_dir: &Path,
+) -> Result<(), WorkspaceError> {
+    let dest = dest_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = extract_res {
+            remove_read_only_tree(&tmp_dir);
+            return Err(WorkspaceError::Artifact(err));
+        }
+        if let Some(parent) = dest.parent() {
+            create_dir_all_private(parent)?;
+        }
+        write_under_root(&tmp_dir, COMPLETE_MARKER, b"", 0o400)?;
+        if dest.exists() {
+            remove_read_only_tree(&dest);
+        }
+        if let Err(err) = fs::rename(&tmp_dir, &dest) {
+            remove_read_only_tree(&tmp_dir);
+            if dest.join(COMPLETE_MARKER).exists() {
+                return Ok(());
+            }
+            return Err(WorkspaceError::Io(err));
+        }
+        Ok(())
+    })
+    .await?
+}
+
+/// Prepared per-job workspace keeping all cache leases alive until dropped.
+pub struct JobWorkspace {
+    /// Ephemeral per-attempt job directory holding schema, output, and prompt artifacts.
+    pub job_dir: PathBuf,
+    /// Reviewer CLI working directory holding `HOST_SKILLS.md` and `.agents/skills`.
+    pub work_dir: PathBuf,
+    /// Read-only target snapshot directory.
+    pub snapshot_dir: PathBuf,
+    /// Optional read-only base snapshot directory for delta reviews.
+    pub base_snapshot_dir: Option<PathBuf>,
+    /// Optional materialized `PRIOR_TRIAGE.md` path.
+    pub prior_triage_path: Option<PathBuf>,
+    /// Read-only materialized `KRAKOZHIA_SKILL.md` path.
+    pub krakozhia_skill_path: PathBuf,
+    /// Read-only materialized `HOST_SKILLS.md` path.
+    pub host_skills_path: PathBuf,
+    /// Active skill directories passed as `--add-dir` to `agy`.
+    pub skill_dirs: Vec<PathBuf>,
+    /// Injected context metadata recorded in `PromptArchive`.
+    pub injected_context: Vec<InjectedContextItem>,
+    _leases: Vec<CacheLease>,
+}
+
+impl JobWorkspace {
+    /// Removes the ephemeral `job_dir` on Tokio's blocking pool.
+    pub async fn cleanup_job_dir(&self) {
+        let dir = self.job_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || remove_read_only_tree(&dir)).await;
+    }
+}
+
+/// Materializes snapshot, optional base snapshot, skills, catalog, and job dir asynchronously.
+pub async fn prepare_job_workspace(
+    work_root: &Path,
+    cache: &LocalCache,
+    artifacts: &ArtifactStore,
+    manifest: &AuditManifest,
+    node_key: &str,
+    skills: &[AuditManifestSkill],
+) -> Result<JobWorkspace, WorkspaceError> {
+    let mut leases = Vec::with_capacity(skills.len() + 2);
+    let snap_lease = cache
+        .lease_snapshot(artifacts, &manifest.snapshot_key)
+        .await?;
+    let snapshot_dir = snap_lease.path().to_path_buf();
+    leases.push(snap_lease);
+
+    let base_snapshot_dir = match manifest.base_snapshot_key.as_deref() {
+        Some(key) if !key.trim().is_empty() => {
+            let base_lease = cache.lease_snapshot(artifacts, key).await?;
+            let path = base_lease.path().to_path_buf();
+            leases.push(base_lease);
+            Some(path)
+        }
+        _ => None,
+    };
+
+    let mut skill_entries = Vec::with_capacity(skills.len());
+    let mut skill_dirs = Vec::with_capacity(skills.len());
+    for skill in skills {
+        if let Some(lease) = cache.lease_skill(artifacts, skill).await? {
+            let path = lease.path().to_path_buf();
+            skill_dirs.push(path.clone());
+            skill_entries.push((skill.clone(), path));
+            leases.push(lease);
+        }
+    }
+
+    let review_dir = work_root
+        .join("jobs")
+        .join(sanitize_cache_name(&manifest.review_id));
+    let work_dir = review_dir.join(sanitize_cache_name(node_key));
+    let job_dir = work_dir.join(format!("run-{}", Uuid::new_v4().simple()));
+    let prior_triage_md = manifest.prior_triage_md.clone();
+    let bundles_md = manifest.bundles_md.clone();
+    let has_design = manifest.has_design_doc;
+    let has_impact = manifest.has_impact_md;
+    let bundle_count = manifest.bundle_count;
+
+    let setup_work_dir = work_dir.clone();
+    let setup_job_dir = job_dir.clone();
+    let setup_skill_dirs = skill_dirs.clone();
+    let (krakozhia_skill_path, host_skills_path, prior_triage_path, injected_context) =
+        tokio::task::spawn_blocking(move || -> Result<_, WorkspaceError> {
+            create_dir_all_private(&setup_job_dir)?;
+            let krak_skill = format!("{}\n", KRAKOZHIA_SKILL_MD.trim());
+            write_under_root(
+                &setup_work_dir,
+                ".agents/skills/krakozhia/SKILL.md",
+                krak_skill.as_bytes(),
+                0o400,
+            )?;
+            let krak_path = setup_job_dir.join("KRAKOZHIA_SKILL.md");
+            write_under_root(
+                &setup_job_dir,
+                "KRAKOZHIA_SKILL.md",
+                krak_skill.as_bytes(),
+                0o400,
+            )?;
+
+            let prior_path = if !prior_triage_md.trim().is_empty() {
+                write_under_root(
+                    &setup_job_dir,
+                    "PRIOR_TRIAGE.md",
+                    format!("{}\n", prior_triage_md.trim()).as_bytes(),
+                    0o400,
+                )?;
+                Some(setup_job_dir.join("PRIOR_TRIAGE.md"))
+            } else {
+                None
+            };
+
+            let catalog = render_catalog(&krak_path, &setup_skill_dirs, &skill_entries);
+            write_under_root(&setup_work_dir, "HOST_SKILLS.md", catalog.as_bytes(), 0o400)?;
+            let host_skills_path = setup_work_dir.join("HOST_SKILLS.md");
+            sync_skill_symlinks(&setup_work_dir, &skill_entries)?;
+
+            let mut injected = Vec::new();
+            if !bundles_md.trim().is_empty() {
+                injected.push(InjectedContextItem {
+                    name: "BUNDLES.md".to_string(),
+                    kind: "bundles".to_string(),
+                    description: format!("{bundle_count} logical file bundle(s)"),
+                    content_md: bundles_md,
+                });
+            }
+            if has_design {
+                injected.push(InjectedContextItem {
+                    name: "DESIGN_DOC.md".to_string(),
+                    kind: "design_doc".to_string(),
+                    description: "Inline design document".to_string(),
+                    content_md: "Materialized inside snapshot tarball.".to_string(),
+                });
+            }
+            if has_impact {
+                injected.push(InjectedContextItem {
+                    name: "IMPACT.md".to_string(),
+                    kind: "impact".to_string(),
+                    description: "Impact report".to_string(),
+                    content_md: "Materialized inside snapshot tarball.".to_string(),
+                });
+            }
+            if !prior_triage_md.trim().is_empty() {
+                injected.push(InjectedContextItem {
+                    name: "PRIOR_TRIAGE.md".to_string(),
+                    kind: "prior_triage".to_string(),
+                    description: "Prior revision triage verdicts".to_string(),
+                    content_md: prior_triage_md,
+                });
+            }
+            injected.push(InjectedContextItem {
+                name: "HOST_SKILLS.md".to_string(),
+                kind: "skills_catalog".to_string(),
+                description: format!("{} skill(s) available", skill_entries.len() + 1),
+                content_md: catalog,
+            });
+            Ok((krak_path, host_skills_path, prior_path, injected))
+        })
+        .await??;
+
+    Ok(JobWorkspace {
+        job_dir,
+        work_dir,
+        snapshot_dir,
+        base_snapshot_dir,
+        prior_triage_path,
+        krakozhia_skill_path,
+        host_skills_path,
+        skill_dirs,
+        injected_context,
+        _leases: leases,
+    })
+}
+
+fn render_catalog(
+    krak_path: &Path,
+    skill_dirs: &[PathBuf],
+    entries: &[(AuditManifestSkill, PathBuf)],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# Available Host Skills\n\n{DEFAULT_CATALOG_INTRO}\n");
+    if !skill_dirs.is_empty() {
+        out.push_str("Host skill roots: ");
+        for (i, dir) in skill_dirs.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "`{}`", dir.display());
+        }
+        out.push_str("\n\n");
+    }
+    let _ = writeln!(
+        out,
+        "- `krakozhia` (`{}`): Publish interactive pre-push code reviews, triage findings, and manage skills.",
+        krak_path.display()
+    );
+    for (skill, dir) in entries {
+        let path = dir.join("SKILL.md");
+        if skill.description.trim().is_empty() {
+            let _ = writeln!(out, "- `{}` (`{}`)", skill.name, path.display());
+        } else {
+            let _ = writeln!(
+                out,
+                "- `{}` (`{}`): {}",
+                skill.name,
+                path.display(),
+                skill.description.trim()
+            );
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn sync_skill_symlinks(
+    work_dir: &Path,
+    entries: &[(AuditManifestSkill, PathBuf)],
+) -> Result<(), WorkspaceError> {
+    let skills_base = work_dir.join(".agents/skills");
+    create_dir_all_private(&skills_base)?;
+    let mut desired = HashSet::with_capacity(entries.len());
+    for (skill, dir) in entries {
+        let name = sanitize_cache_name(&skill.name);
+        if name == "krakozhia" {
+            continue;
+        }
+        desired.insert(name.clone());
+        let link = skills_base.join(&name);
+        let target = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if let Ok(existing) = fs::read_link(&link)
+            && existing == target
+        {
+            continue;
+        }
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link)?;
+    }
+    if let Ok(items) = fs::read_dir(&skills_base) {
+        for item in items.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name == "krakozhia" || desired.contains(&name) {
+                continue;
+            }
+            let path = item.path();
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.file_type().is_symlink()
+            {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_skill_symlinks(
+    _work_dir: &Path,
+    _entries: &[(AuditManifestSkill, PathBuf)],
+) -> Result<(), WorkspaceError> {
+    Ok(())
+}
+
+fn sanitize_cache_name(raw: &str) -> String {
+    let encoded = encode_path_segment(raw.trim());
+    if encoded.is_empty() {
+        "item".to_string()
+    } else {
+        encoded.replace(['/', '\\', ':'], "_")
+    }
+}
+
+fn sibling_tmp_dir(dest: &Path) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(".tmp-{}", Uuid::new_v4().simple()))
+}

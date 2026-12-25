@@ -1,10 +1,9 @@
-//! Standalone Temporal reviewer worker for `agy` and `codex` CLI agents.
+//! Standalone Temporal reviewer worker for `agy` and `codex` backed by RustFS.
 
-pub mod client;
+pub mod activities;
+pub mod cli;
 pub mod config;
 pub mod env;
 pub mod isolate;
-pub mod runner;
-pub mod skills;
-pub mod snapshot;
-pub mod worker;
+pub mod progress;
+pub mod workspace;

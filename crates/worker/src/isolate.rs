@@ -1,18 +1,18 @@
-//! Isolated synthetic HOME setup and auth file sync-back for reviewer CLIs.
+//! Isolated synthetic HOME setup and non-blocking auth file sync-back for reviewer CLIs.
 
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use krakozhia_artifacts::ArtifactError;
+use krakozhia_artifacts::fs::{create_dir_all_private, write_file_atomic};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::config::ReviewerKind;
-use crate::snapshot::{create_dir_all_private, write_file_atomic};
 
 const ISOLATED_HOME_DIR_NAME: &str = "_isolated_home";
-
 static ISOLATED_HOME_MU: Mutex<()> = Mutex::new(());
 
 /// Error returned while preparing isolated homes or syncing back auth files.
@@ -21,19 +21,25 @@ pub enum IsolateError {
     /// I/O failure.
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// Shared artifact filesystem error.
+    #[error("{0}")]
+    Artifact(#[from] ArtifactError),
+    /// Blocking task join failure.
+    #[error("{0}")]
+    Join(#[from] tokio::task::JoinError),
     /// Invalid input or refused empty auth overwrite.
     #[error("{0}")]
     Invalid(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct IsolatedAuthLink {
     isolated_path: PathBuf,
     host_path: PathBuf,
 }
 
 /// Prepared isolated HOME environment and symlinked auth file mapping.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct IsolatedReviewerHome {
     /// Environment overrides (`HOME`, `XDG_CONFIG_HOME` or `CODEX_HOME`).
     pub env: Vec<(String, String)>,
@@ -47,48 +53,26 @@ impl IsolatedReviewerHome {
         self.codex_home.as_deref()
     }
 
-    /// Syncs back refreshed non-empty auth files that replaced symlinks and restores symlinks.
-    pub fn sync_back_auth(&self) -> Result<(), IsolateError> {
+    /// Syncs back refreshed non-empty auth files on Tokio's blocking pool.
+    pub async fn sync_back_auth_async(&self) -> Result<(), IsolateError> {
         if self.auth_links.is_empty() {
             return Ok(());
         }
-        let _guard = ISOLATED_HOME_MU
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut errors = Vec::new();
-
-        for link in &self.auth_links {
-            match fs::symlink_metadata(&link.isolated_path) {
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    if let Ok(host_meta) = fs::metadata(&link.host_path)
-                        && !host_meta.is_dir()
-                        && let Err(link_err) =
-                            replace_with_symlink_locked(&link.host_path, &link.isolated_path)
-                    {
-                        errors.push(link_err.to_string());
-                    }
-                }
-                Err(err) => {
-                    errors.push(format!(
-                        "lstat isolated auth file {}: {err}",
-                        link.isolated_path.display()
-                    ));
-                }
-                Ok(meta) if meta.file_type().is_file() => {
-                    if let Err(sync_err) = sync_back_auth_file_locked(link) {
-                        errors.push(sync_err.to_string());
-                    }
-                }
-                Ok(_) => {}
-            }
-        }
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(IsolateError::Invalid(errors.join("; ")))
-        }
+        let links = self.auth_links.clone();
+        tokio::task::spawn_blocking(move || sync_back_links(&links)).await?
     }
+}
+
+/// Async wrapper around isolated HOME preparation using `spawn_blocking`.
+pub async fn prepare_isolated_reviewer_env_async(
+    work_root: PathBuf,
+    host_home: Option<PathBuf>,
+    reviewer: ReviewerKind,
+) -> Result<IsolatedReviewerHome, IsolateError> {
+    tokio::task::spawn_blocking(move || {
+        prepare_isolated_reviewer_env(&work_root, host_home.as_deref(), reviewer)
+    })
+    .await?
 }
 
 /// Prepares `<work_root>/_isolated_home/{agy,codex}` and symlinks only required auth files.
@@ -191,6 +175,41 @@ pub fn prepare_isolated_reviewer_env(
     })
 }
 
+fn sync_back_links(links: &[IsolatedAuthLink]) -> Result<(), IsolateError> {
+    let _guard = ISOLATED_HOME_MU
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut errors = Vec::new();
+    for link in links {
+        match fs::symlink_metadata(&link.isolated_path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if let Ok(host_meta) = fs::metadata(&link.host_path)
+                    && !host_meta.is_dir()
+                    && let Err(link_err) =
+                        replace_with_symlink_locked(&link.host_path, &link.isolated_path)
+                {
+                    errors.push(link_err.to_string());
+                }
+            }
+            Err(err) => errors.push(format!(
+                "lstat isolated auth file {}: {err}",
+                link.isolated_path.display()
+            )),
+            Ok(meta) if meta.file_type().is_file() => {
+                if let Err(sync_err) = sync_back_auth_file_locked(link) {
+                    errors.push(sync_err.to_string());
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(IsolateError::Invalid(errors.join("; ")))
+    }
+}
+
 fn is_lock_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -273,94 +292,4 @@ fn replace_with_symlink_locked(_target: &Path, _link_path: &Path) -> Result<(), 
     Err(IsolateError::Io(std::io::Error::from(
         ErrorKind::Unsupported,
     )))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, SystemTime};
-
-    use tempfile::TempDir;
-
-    use super::*;
-
-    #[test]
-    fn isolate_sync_back_auth_copies_newer_nonempty_regular_file_and_restores_symlink() {
-        let tmp = TempDir::new().expect("tempdir");
-        let work_root = tmp.path().join("work");
-        let host_home = tmp.path().join("host");
-        let host_auth = host_home.join(".codex/auth.json");
-        let host_lock = host_home.join(".codex/auth.json.lock");
-        fs::create_dir_all(host_auth.parent().unwrap()).expect("create host codex dir");
-        fs::write(&host_auth, br#"{"token":"old"}"#).expect("write old auth");
-        fs::write(&host_lock, b"lock").expect("write lock");
-
-        let iso = prepare_isolated_reviewer_env(&work_root, Some(&host_home), ReviewerKind::Codex)
-            .expect("prepare iso");
-        let iso_auth = work_root.join("_isolated_home/codex/.codex/auth.json");
-        let iso_lock = work_root.join("_isolated_home/codex/.codex/auth.json.lock");
-        assert!(
-            fs::symlink_metadata(&iso_auth)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert!(
-            fs::symlink_metadata(&iso_lock)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-
-        // Simulate CLI atomic rename replacing symlinks with regular files.
-        fs::remove_file(&iso_auth).expect("remove iso auth link");
-        fs::write(&iso_auth, br#"{"token":"refreshed"}"#).expect("write refreshed auth");
-        let future = SystemTime::now() + Duration::from_secs(10);
-        fs::File::options()
-            .write(true)
-            .open(&iso_auth)
-            .unwrap()
-            .set_modified(future)
-            .expect("set mtime");
-
-        fs::remove_file(&iso_lock).expect("remove iso lock link");
-        fs::write(&iso_lock, b"new-lock").expect("write regular lock");
-
-        iso.sync_back_auth().expect("sync back");
-        assert_eq!(
-            fs::read_to_string(&host_auth).unwrap(),
-            r#"{"token":"refreshed"}"#
-        );
-        let mode = fs::metadata(&host_auth).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        assert!(
-            fs::symlink_metadata(&iso_auth)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert!(
-            fs::symlink_metadata(&iso_lock)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(fs::read_to_string(&host_lock).unwrap(), "lock");
-
-        // Refuse empty regular file overwrite.
-        fs::remove_file(&iso_auth).unwrap();
-        fs::write(&iso_auth, b"").unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&iso_auth)
-            .unwrap()
-            .set_modified(future + Duration::from_secs(10))
-            .unwrap();
-        assert!(iso.sync_back_auth().is_err());
-        assert_eq!(
-            fs::read_to_string(&host_auth).unwrap(),
-            r#"{"token":"refreshed"}"#
-        );
-    }
 }

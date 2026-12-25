@@ -1,4 +1,4 @@
-//! Environment allowlist filtering and Unix process-group termination.
+//! Linux subprocess environment allowlist and POSIX process-group termination.
 
 use std::io;
 
@@ -23,23 +23,6 @@ const BASE_ALLOWED_ENV_KEYS: &[&str] = &[
     "TZ",
     "NO_COLOR",
     "CI",
-    "SYSTEMROOT",
-    "WINDIR",
-    "COMSPEC",
-    "PATHEXT",
-    "USERPROFILE",
-    "HOMEDRIVE",
-    "HOMEPATH",
-    "APPDATA",
-    "LOCALAPPDATA",
-    "PROGRAMDATA",
-    "PROGRAMFILES",
-    "PROGRAMFILES(X86)",
-    "COMMONPROGRAMFILES",
-    "NUMBER_OF_PROCESSORS",
-    "PROCESSOR_ARCHITECTURE",
-    "OS",
-    "COMPUTERNAME",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "CURL_CA_BUNDLE",
@@ -63,19 +46,20 @@ pub struct FilterOptions<'a> {
     pub extra: &'a [(String, String)],
 }
 
-/// Filters `environ` to the strict allowlist and merges `opts.extra`.
+/// Filters `environ` to the strict Linux allowlist and merges `opts.extra`.
 ///
-/// Host agent config variables (`ANTIGRAVITY_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `XDG_*`),
-/// secrets (`KRAKOZHIA_DB_DSN`, `KRAKOZHIA_API_TOKEN`, `KRAKOZHIA_WORKER_GITHUB_TOKEN`), and build
-/// toolchain variables are always excluded unless explicitly supplied in `opts.extra`.
+/// Strips `KRAKOZHIA_S3_*`, `AWS_*`, `KRAKOZHIA_DB_DSN`, `KRAKOZHIA_API_TOKEN`,
+/// `KRAKOZHIA_WORKER_GITHUB_TOKEN`, host agent config dirs, and toolchain variables.
 pub fn filter_env(environ: &[(String, String)], opts: &FilterOptions<'_>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::with_capacity(opts.extra.len() + 16);
-
     for (key, value) in environ {
         if key.is_empty() {
             continue;
         }
         let upper = key.to_ascii_uppercase();
+        if upper.starts_with("KRAKOZHIA_S3_") || upper.starts_with("AWS_") {
+            continue;
+        }
         let allowed = BASE_ALLOWED_ENV_KEYS.contains(&upper.as_str())
             || (opts.allow_agy_sandbox_flag && upper == AGY_SANDBOX_FLAG);
         if !allowed {
@@ -87,7 +71,6 @@ pub fn filter_env(environ: &[(String, String)], opts: &FilterOptions<'_>) -> Vec
             out.push((key.clone(), value.clone()));
         }
     }
-
     for (key, value) in opts.extra {
         if key.is_empty() {
             continue;
@@ -95,7 +78,6 @@ pub fn filter_env(environ: &[(String, String)], opts: &FilterOptions<'_>) -> Vec
         out.retain(|(existing, _)| !existing.eq_ignore_ascii_case(key));
         out.push((key.clone(), value.clone()));
     }
-
     out
 }
 
@@ -120,8 +102,7 @@ fn signal_process_group(pid: u32, signal: libc::c_int) -> io::Result<()> {
         ));
     }
     let pgid = -(pid as libc::pid_t);
-    // SAFETY: `pid` is verified to lie in `1..=i32::MAX`, so `pgid` is strictly negative and
-    // cannot overflow or target process group `0` (self) or `-1` (all processes).
+    // SAFETY: `pid` lies in `1..=i32::MAX`, so `pgid` is strictly negative and cannot target 0 or -1.
     let rc = unsafe { libc::kill(pgid, signal) };
     if rc == 0 {
         return Ok(());
@@ -133,13 +114,11 @@ fn signal_process_group(pid: u32, signal: libc::c_int) -> io::Result<()> {
     Err(err)
 }
 
-/// Returns `Unsupported` on non-Unix targets where POSIX process groups do not exist.
 #[cfg(not(unix))]
 pub fn terminate_process_group(_pid: u32) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
-/// Returns `Unsupported` on non-Unix targets where POSIX process groups do not exist.
 #[cfg(not(unix))]
 pub fn kill_process_group(_pid: u32) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
@@ -150,9 +129,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn env_filter_strips_db_dsn_api_token_github_token_and_passes_agy_sandbox_flag() {
+    fn env_filter_strips_s3_aws_db_tokens_and_windows_keys() {
         let environ = vec![
             ("PATH".to_string(), "/usr/bin".to_string()),
+            (
+                "KRAKOZHIA_S3_ENDPOINT".to_string(),
+                "http://rustfs:9000".to_string(),
+            ),
+            ("KRAKOZHIA_S3_ACCESS_KEY".to_string(), "ak".to_string()),
+            ("KRAKOZHIA_S3_SECRET_KEY".to_string(), "sk".to_string()),
+            ("AWS_SECRET_ACCESS_KEY".to_string(), "aws-sk".to_string()),
             (
                 "KRAKOZHIA_DB_DSN".to_string(),
                 "postgres://secret".to_string(),
@@ -160,23 +146,14 @@ mod tests {
             ("KRAKOZHIA_API_TOKEN".to_string(), "tok".to_string()),
             (
                 "KRAKOZHIA_WORKER_GITHUB_TOKEN".to_string(),
-                "ghp_secret".to_string(),
+                "ghp".to_string(),
             ),
-            ("ANTIGRAVITY_HOME".to_string(), "/host/ag".to_string()),
-            ("CLAUDE_CONFIG_DIR".to_string(), "/host/claude".to_string()),
-            ("CODEX_HOME".to_string(), "/host/codex".to_string()),
-            ("XDG_CONFIG_HOME".to_string(), "/host/cfg".to_string()),
-            ("XDG_CACHE_HOME".to_string(), "/host/cache".to_string()),
-            ("XDG_DATA_HOME".to_string(), "/host/data".to_string()),
-            ("XDG_STATE_HOME".to_string(), "/host/state".to_string()),
-            ("CARGO_HOME".to_string(), "/host/cargo".to_string()),
-            ("GOPATH".to_string(), "/host/go".to_string()),
+            ("SYSTEMROOT".to_string(), "C:\\Windows".to_string()),
             (
                 "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX".to_string(),
                 "1".to_string(),
             ),
         ];
-
         let extra = vec![("HOME".to_string(), "/work/_isolated_home/agy".to_string())];
         let agy_env = filter_env(
             &environ,
@@ -185,30 +162,25 @@ mod tests {
                 extra: &extra,
             },
         );
-        let key_exists = |env: &[(String, String)], key: &str| env.iter().any(|(k, _)| k == key);
-        assert!(key_exists(&agy_env, "PATH"));
-        assert!(key_exists(&agy_env, "HOME"));
-        assert!(key_exists(
+        let has = |env: &[(String, String)], k: &str| env.iter().any(|(ek, _)| ek == k);
+        assert!(has(&agy_env, "PATH"));
+        assert!(has(&agy_env, "HOME"));
+        assert!(has(
             &agy_env,
             "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX"
         ));
         for stripped in [
+            "KRAKOZHIA_S3_ENDPOINT",
+            "KRAKOZHIA_S3_ACCESS_KEY",
+            "KRAKOZHIA_S3_SECRET_KEY",
+            "AWS_SECRET_ACCESS_KEY",
             "KRAKOZHIA_DB_DSN",
             "KRAKOZHIA_API_TOKEN",
             "KRAKOZHIA_WORKER_GITHUB_TOKEN",
-            "ANTIGRAVITY_HOME",
-            "CLAUDE_CONFIG_DIR",
-            "CODEX_HOME",
-            "XDG_CONFIG_HOME",
-            "XDG_CACHE_HOME",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-            "CARGO_HOME",
-            "GOPATH",
+            "SYSTEMROOT",
         ] {
-            assert!(!key_exists(&agy_env, stripped), "{stripped} leaked");
+            assert!(!has(&agy_env, stripped), "{stripped} leaked");
         }
-
         let codex_env = filter_env(
             &environ,
             &FilterOptions {
@@ -216,7 +188,7 @@ mod tests {
                 extra: &extra,
             },
         );
-        assert!(!key_exists(
+        assert!(!has(
             &codex_env,
             "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX"
         ));

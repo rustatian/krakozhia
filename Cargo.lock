@@ -2053,10 +2053,13 @@ name = "krakozhia-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "clap",
  "futures",
  "hex",
- "krakozhia-api",
+ "krakozhia-artifacts",
+ "krakozhia-protocol",
+ "krakozhia-review-graph",
  "libc",
  "regex",
  "reqwest",
