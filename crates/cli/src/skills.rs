@@ -9,15 +9,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
-use krakozhia_api::skills::{
-    ReviewSkillFileDigest, SkillFrontmatter, compute_skill_content_hash, normalize_path_patterns,
+use krakozhia_client::{KrakozhiaClient, ListSkillsParams};
+use krakozhia_protocol::skill::{
+    ReviewSkillFileDigest, ReviewSkillFilePayload, ReviewSkillSummary, SkillFrontmatter,
+    UpsertReviewSkillRequest, compute_skill_content_hash, normalize_path_patterns,
     parse_skill_frontmatter, validate_skill_lens, validate_skill_name,
 };
-use krakozhia_api::types::{ReviewSkillFilePayload, ReviewSkillSummary, UpsertReviewSkillRequest};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-
-use crate::client::{CliClient, ListSkillsParams};
 
 const MAX_SKILL_FILES: usize = 512;
 const MAX_SKILL_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -177,7 +176,7 @@ pub fn execute_dry_run_sync(args: &SyncArgs, stdout: &mut (dyn Write + Send)) ->
 /// Dispatches a `skills` subcommand against `client`.
 pub async fn execute(
     command: SkillsCommand,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     match command {
@@ -190,7 +189,7 @@ pub async fn execute(
 
 async fn run_sync(
     args: SyncArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     if args.dry_run {
@@ -240,6 +239,7 @@ async fn run_sync(
         let local_hash = compute_skill_content_hash(effective_overlay, &digests);
 
         if let Some(sk) = existing
+            && sk.file_count > 0
             && local_hash == sk.content_hash
             && !meta_changed
         {
@@ -405,7 +405,7 @@ fn prepare_sync(args: &SyncArgs) -> Result<PreparedSync> {
 
 async fn run_list(
     args: ListArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let mut language_agnostic_only = false;
@@ -471,7 +471,7 @@ async fn run_list(
 
 async fn run_show(
     args: ShowArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let detail = client.get_skill(&args.name).await?;
@@ -533,7 +533,7 @@ async fn run_show(
 
 async fn run_delete(
     args: DeleteArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     client.delete_skill(&args.name).await?;

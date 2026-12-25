@@ -1,145 +1,16 @@
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
-use std::sync::{Arc, Mutex};
 
+use common::{CwdGuard, MockResponse, init_repo, run_cli, run_git, spawn_mock_server};
 use krakozhia::gitdiff::{ReviewOptions, collect_review_snapshot};
-use krakozhia::{RunEnv, run};
-use krakozhia_api::types::{FileChangeType, MAX_REVIEW_FILE_BYTES, SnapshotOrigin};
+use krakozhia_protocol::review::{FileChangeType, MAX_REVIEW_FILE_BYTES, SnapshotOrigin};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-
-#[derive(Clone, Default)]
-struct RecordedRequest {
-    method: String,
-    target: String,
-    body: String,
-}
-
-#[derive(Clone)]
-struct MockResponse {
-    status: &'static str,
-    content_type: &'static str,
-    body: String,
-}
-
-async fn spawn_mock_server<F>(handler: F) -> (String, Arc<Mutex<Vec<RecordedRequest>>>)
-where
-    F: Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock server");
-    let addr = listener.local_addr().expect("mock server addr");
-    let recorded = Arc::new(Mutex::new(Vec::new()));
-    let recorded_task = Arc::clone(&recorded);
-    let handler = Arc::new(handler);
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let recorded_conn = Arc::clone(&recorded_task);
-            let handler_conn = Arc::clone(&handler);
-            tokio::spawn(async move {
-                let _ = handle_mock_conn(stream, recorded_conn, handler_conn).await;
-            });
-        }
-    });
-
-    (format!("http://{addr}"), recorded)
-}
-
-async fn handle_mock_conn<F>(
-    mut stream: TcpStream,
-    recorded: Arc<Mutex<Vec<RecordedRequest>>>,
-    handler: Arc<F>,
-) -> std::io::Result<()>
-where
-    F: Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static,
-{
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-
-    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let mut lines = header_text.split("\r\n");
-    let request_line = lines.next().unwrap_or_default();
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_string();
-    let target = parts.next().unwrap_or_default().to_string();
-
-    let mut content_length = 0usize;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse().unwrap_or(0);
-        }
-    }
-
-    let mut body_bytes = buf[header_end..].to_vec();
-    while body_bytes.len() < content_length {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        body_bytes.extend_from_slice(&tmp[..n]);
-    }
-    body_bytes.truncate(content_length);
-
-    let req = RecordedRequest {
-        method,
-        target,
-        body: String::from_utf8_lossy(&body_bytes).to_string(),
-    };
-    recorded.lock().expect("lock recorded").push(req.clone());
-
-    let resp = handler(&req);
-    let head = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        resp.status,
-        resp.content_type,
-        resp.body.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(resp.body.as_bytes()).await?;
-    stream.flush().await
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .expect("run git");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
 
 fn init_test_repo() -> TempDir {
-    let tmp = TempDir::new().expect("create temp repo");
-    run_git(tmp.path(), &["init", "-b", "main"]);
-    run_git(tmp.path(), &["config", "user.name", "Test User"]);
-    run_git(tmp.path(), &["config", "user.email", "test@example.com"]);
+    let tmp = init_repo();
     fs::write(tmp.path().join("README.md"), "hello\n").expect("write readme");
     run_git(tmp.path(), &["add", "README.md"]);
     run_git(tmp.path(), &["commit", "-m", "initial commit"]);
@@ -154,29 +25,6 @@ fn write_skill(root: &Path, name: &str, description: &str) {
         format!("---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n"),
     )
     .expect("write SKILL.md");
-}
-
-async fn run_cli(
-    args: &[&str],
-    config_path: Option<&Path>,
-) -> (anyhow::Result<()>, String, String) {
-    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let result = {
-        let mut env = RunEnv {
-            env_url: None,
-            config_path,
-            stdout: &mut stdout,
-            stderr: &mut stderr,
-        };
-        run(&owned, &mut env).await
-    };
-    (
-        result,
-        String::from_utf8_lossy(&stdout).to_string(),
-        String::from_utf8_lossy(&stderr).to_string(),
-    )
 }
 
 #[tokio::test]
@@ -277,7 +125,7 @@ async fn skills_sync_parses_exact_sync_review_skills_sh_flags_including_empty_st
     let overlay_path = tmp.path().join("swift-testing-pro.md");
     fs::write(&overlay_path, "Overlay guidance\n").expect("write overlay");
 
-    let (res1, out1, _err1) = run_cli(
+    let out1 = run_cli(
         &[
             "skills",
             "sync",
@@ -298,12 +146,16 @@ async fn skills_sync_parses_exact_sync_review_skills_sh_flags_including_empty_st
         None,
     )
     .await;
-    assert!(res1.is_ok(), "sync docs-and-pr-rules failed: {res1:?}");
-    let v1: serde_json::Value = serde_json::from_str(&out1).expect("parse dry-run json");
+    assert!(
+        out1.result.is_ok(),
+        "sync docs-and-pr-rules failed: {:?}",
+        out1.result
+    );
+    let v1: serde_json::Value = serde_json::from_str(&out1.stdout).expect("parse dry-run json");
     assert_eq!(v1["dry_run"], true);
     assert_eq!(v1["skills"], serde_json::json!(["docs-and-pr-rules"]));
 
-    let (res2, out2, _err2) = run_cli(
+    let out2 = run_cli(
         &[
             "skills",
             "sync",
@@ -327,8 +179,16 @@ async fn skills_sync_parses_exact_sync_review_skills_sh_flags_including_empty_st
         None,
     )
     .await;
-    assert!(res2.is_ok(), "sync swift-testing-pro failed: {res2:?}");
-    assert!(out2.contains("[dry-run]"), "expected [dry-run] in {out2}");
+    assert!(
+        out2.result.is_ok(),
+        "sync swift-testing-pro failed: {:?}",
+        out2.result
+    );
+    assert!(
+        out2.stdout.contains("[dry-run]"),
+        "expected [dry-run] in {}",
+        out2.stdout
+    );
 }
 
 #[tokio::test]
@@ -349,13 +209,13 @@ async fn skills_delete_prints_not_found_error_and_exits_nonzero_on_404() {
     })
     .await;
 
-    let (res, _out, _err) = run_cli(
+    let out = run_cli(
         &["--url", &base_url, "skills", "delete", "m10-performance"],
         None,
     )
     .await;
 
-    let err = res.expect_err("delete 404 must return error");
+    let err = out.result.expect_err("delete 404 must return error");
     assert!(
         err.to_string().to_ascii_lowercase().contains("not found"),
         "expected 'not found' in error: {err}"
@@ -364,14 +224,6 @@ async fn skills_delete_prints_not_found_error_and_exits_nonzero_on_404() {
     assert_eq!(reqs.len(), 1);
     assert_eq!(reqs[0].method, "DELETE");
     assert_eq!(reqs[0].target, "/api/v1/skills/m10-performance");
-}
-
-struct CwdGuard(std::path::PathBuf);
-
-impl Drop for CwdGuard {
-    fn drop(&mut self) {
-        let _ = std::env::set_current_dir(&self.0);
-    }
 }
 
 #[tokio::test]
@@ -426,8 +278,8 @@ async fn review_push_and_watch_sse_and_healthcheck_roundtrip() {
     .await;
 
     let health_url = format!("{base_url}/healthz");
-    let (hc_res, _hc_out, _hc_err) = run_cli(&["healthcheck", "--url", &health_url], None).await;
-    assert!(hc_res.is_ok(), "healthcheck failed: {hc_res:?}");
+    let hc = run_cli(&["healthcheck", "--url", &health_url], None).await;
+    assert!(hc.result.is_ok(), "healthcheck failed: {:?}", hc.result);
 
     let repo = init_test_repo();
     run_git(repo.path(), &["checkout", "-b", "feat/roundtrip"]);
@@ -437,7 +289,7 @@ async fn review_push_and_watch_sse_and_healthcheck_roundtrip() {
 
     let prev_dir = CwdGuard(std::env::current_dir().expect("current dir"));
     std::env::set_current_dir(repo.path()).expect("chdir temp repo");
-    let (push_res, push_out, _push_err) = run_cli(
+    let push = run_cli(
         &[
             "--url",
             &base_url,
@@ -452,11 +304,11 @@ async fn review_push_and_watch_sse_and_healthcheck_roundtrip() {
     .await;
     drop(prev_dir);
 
-    assert!(push_res.is_ok(), "review push failed: {push_res:?}");
-    let push_json: serde_json::Value = serde_json::from_str(&push_out).expect("parse push json");
+    assert!(push.result.is_ok(), "review push failed: {:?}", push.result);
+    let push_json: serde_json::Value = serde_json::from_str(&push.stdout).expect("parse push json");
     assert_eq!(push_json["review_id"], "rev_123");
 
-    let (watch_res, watch_out, _watch_err) = run_cli(
+    let watch = run_cli(
         &[
             "--url",
             &base_url,
@@ -469,8 +321,13 @@ async fn review_push_and_watch_sse_and_healthcheck_roundtrip() {
         None,
     )
     .await;
-    assert!(watch_res.is_ok(), "review watch failed: {watch_res:?}");
-    let watch_json: serde_json::Value = serde_json::from_str(&watch_out).expect("parse watch json");
+    assert!(
+        watch.result.is_ok(),
+        "review watch failed: {:?}",
+        watch.result
+    );
+    let watch_json: serde_json::Value =
+        serde_json::from_str(&watch.stdout).expect("parse watch json");
     assert_eq!(watch_json["event"], "agent_review.ready_for_triage");
     assert_eq!(watch_json["audit_id"], "aud_1");
 

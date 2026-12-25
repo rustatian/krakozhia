@@ -7,14 +7,13 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Subcommand};
-use krakozhia_api::kb::{
+use krakozhia_client::KrakozhiaClient;
+use krakozhia_protocol::kb::{
     KbBenchmark, KbDocumentDetail, KbDocumentKind, KbSearchRequest, ListKbDocsRequest,
     QueryKbBenchmarksRequest, RecordKbBenchmarkRequest, SaveKbDocRequest, UpsertKbProjectRequest,
     normalize_kb_tags, validate_json_object,
 };
 use serde_json::{Map, Value};
-
-use crate::client::CliClient;
 
 /// Knowledge base command group.
 #[derive(Debug, Subcommand)]
@@ -321,7 +320,7 @@ pub struct CompareBenchArgs {
 /// Dispatches a `kb` subcommand against `client`.
 pub async fn execute(
     command: KbCommand,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     match command {
@@ -334,7 +333,7 @@ pub async fn execute(
 
 async fn execute_projects(
     command: ProjectsCommand,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     match command {
@@ -346,7 +345,7 @@ async fn execute_projects(
 
 async fn execute_docs(
     command: DocsCommand,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     match command {
@@ -359,7 +358,7 @@ async fn execute_docs(
 
 async fn execute_bench(
     command: BenchCommand,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     match command {
@@ -371,7 +370,7 @@ async fn execute_bench(
 
 async fn run_projects_list(
     args: ListProjectsArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let projects = client.list_kb_projects(args.parent.as_deref()).await?;
@@ -397,7 +396,7 @@ async fn run_projects_list(
 
 async fn run_projects_upsert(
     args: UpsertProjectArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let metadata_json = parse_json_object_flag(args.metadata.as_deref(), "metadata_json", false)?;
@@ -420,7 +419,7 @@ async fn run_projects_upsert(
 
 async fn run_projects_delete(
     args: DeleteProjectArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     client.delete_kb_project(&args.slug).await?;
@@ -430,7 +429,7 @@ async fn run_projects_delete(
 
 async fn run_docs_save(
     args: SaveDocArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let body_md = read_doc_body(args.file.as_deref(), args.body.as_deref())?;
@@ -464,7 +463,7 @@ async fn run_docs_save(
 
 async fn run_docs_get(
     args: GetDocArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let doc = match (args.id, args.project, args.source_ref) {
@@ -532,7 +531,7 @@ fn write_doc_detail(stdout: &mut (dyn Write + Send), doc: &KbDocumentDetail) -> 
 
 async fn run_docs_list(
     args: ListDocsArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let kind = parse_optional_kind(args.kind.as_deref())?;
@@ -574,7 +573,7 @@ async fn run_docs_list(
 
 async fn run_docs_delete(
     args: DeleteDocArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     client.delete_kb_doc(&args.id).await?;
@@ -584,7 +583,7 @@ async fn run_docs_delete(
 
 async fn run_search(
     args: SearchArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let query = args.query.trim();
@@ -634,7 +633,7 @@ async fn run_search(
 
 async fn run_bench_record(
     args: RecordBenchArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let metrics_json = parse_json_object_flag(Some(&args.metrics), "metrics_json", true)?;
@@ -670,7 +669,7 @@ async fn run_bench_record(
 
 async fn run_bench_list(
     args: ListBenchArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let resp = client
@@ -701,7 +700,7 @@ async fn run_bench_list(
 
 async fn run_bench_compare(
     args: CompareBenchArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let (baseline_id, baseline_commit_sha) = match (args.baseline_id, args.baseline_commit) {

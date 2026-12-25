@@ -1,8 +1,6 @@
 //! Command-line client for Krakozhia code reviews, review skills, and knowledge base.
 
-pub mod client;
 pub mod gitdiff;
-pub mod impact;
 pub mod kb;
 pub mod review;
 pub mod skills;
@@ -13,10 +11,10 @@ use std::path::Path;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use krakozhia_api::url::{default_config_candidates, resolve_server_url};
+use krakozhia_client::{KrakozhiaClient, healthcheck, resolve_healthcheck_url};
+use krakozhia_protocol::url::{default_config_candidates, resolve_server_url};
 use serde::Deserialize;
 
-use crate::client::CliClient;
 use crate::kb::KbCommand;
 use crate::review::ReviewCommand;
 use crate::skills::SkillsCommand;
@@ -89,9 +87,8 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
 
     match cli.command {
         Command::Healthcheck => {
-            let target =
-                client::resolve_healthcheck_url(cli.url.as_deref(), env.env_url, env.config_path)?;
-            client::healthcheck(&target).await?;
+            let target = resolve_healthcheck_url(cli.url.as_deref(), env.env_url, env.config_path)?;
+            healthcheck(&target).await?;
             Ok(())
         }
         Command::Review { command } => {
@@ -99,7 +96,7 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
                 return review::execute_impact(impact_args, env.stdout).await;
             }
             let base_url = resolve_server_url(cli.url.as_deref(), env.env_url, env.config_path)?;
-            let api = CliClient::new(base_url)?;
+            let api = KrakozhiaClient::connect(&base_url)?;
             let default_agent = read_default_source_agent(env.config_path);
             review::execute(command, &api, default_agent.as_deref(), env.stdout).await
         }
@@ -110,12 +107,12 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
                 return skills::execute_dry_run_sync(sync_args, env.stdout);
             }
             let base_url = resolve_server_url(cli.url.as_deref(), env.env_url, env.config_path)?;
-            let api = CliClient::new(base_url)?;
+            let api = KrakozhiaClient::connect(&base_url)?;
             skills::execute(command, &api, env.stdout).await
         }
         Command::Kb { command } => {
             let base_url = resolve_server_url(cli.url.as_deref(), env.env_url, env.config_path)?;
-            let api = CliClient::new(base_url)?;
+            let api = KrakozhiaClient::connect(&base_url)?;
             kb::execute(command, &api, env.stdout).await
         }
     }
@@ -143,38 +140,4 @@ fn read_default_source_agent(config_path: Option<&Path>) -> Option<String> {
         }
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn run_writes_help_to_stdout_and_returns_ok() {
-        for flag in ["--help", "-h", "help"] {
-            let args = vec![flag.to_string()];
-            let mut stdout = Vec::new();
-            let mut stderr = Vec::new();
-            let res = {
-                let mut env = RunEnv {
-                    env_url: None,
-                    config_path: None,
-                    stdout: &mut stdout,
-                    stderr: &mut stderr,
-                };
-                run(&args, &mut env).await
-            };
-            assert!(res.is_ok(), "flag {flag} failed: {res:?}");
-            let out = String::from_utf8_lossy(&stdout);
-            assert!(
-                out.contains("Usage: krakozhia"),
-                "flag {flag} missing usage in stdout: {out}"
-            );
-            assert!(
-                stderr.is_empty(),
-                "flag {flag} wrote unexpected stderr: {}",
-                String::from_utf8_lossy(&stderr)
-            );
-        }
-    }
 }

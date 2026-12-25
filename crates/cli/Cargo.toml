@@ -13,29 +13,18 @@ name = "krakozhia"
 path = "src/lib.rs"
 
 [dependencies]
-aho-corasick = "1.1.5"
 anyhow.workspace = true
 clap.workspace = true
-eventsource-stream = "0.2.3"
 futures-util.workspace = true
 hex.workspace = true
-ignore = "0.4.35"
-krakozhia-api = { path = "../api" }
-reqwest = { workspace = true, features = ["gzip", "rustls"] }
+krakozhia-client = { path = "../client" }
+krakozhia-impact = { path = "../impact" }
+krakozhia-protocol = { path = "../protocol" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "process"] }
-tree-sitter = "0.27.3"
-tree-sitter-go = "0.25.0"
-tree-sitter-html = "0.23.2"
-tree-sitter-javascript = "0.25.0"
-tree-sitter-python = "0.25.0"
-tree-sitter-rust = "0.24.2"
-tree-sitter-sequel = "0.3.13"
-tree-sitter-swift = "0.7.4"
-tree-sitter-typescript = "0.23.2"
 
 [dev-dependencies]
 tempfile.workspace = true

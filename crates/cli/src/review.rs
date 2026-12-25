@@ -6,17 +6,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
-use krakozhia_api::events::ReviewEvent;
-use krakozhia_api::secrets::scan_secrets;
-use krakozhia_api::types::{
-    AddRevisionRequest, CreateReviewRequest, CreateReviewResponse, ReviewAuditMode,
-    ReviewFindingSide, StartAuditRequest,
-};
+use krakozhia_client::{KrakozhiaClient, ListReviewsParams};
+use krakozhia_impact::analyze_repo;
+use krakozhia_protocol::audit::{ReviewAuditMode, StartAuditRequest};
+use krakozhia_protocol::events::ReviewEvent;
+use krakozhia_protocol::review::{AddRevisionRequest, CreateReviewRequest, CreateReviewResponse};
+use krakozhia_protocol::secrets::scan_secrets;
 use serde::Serialize;
 
-use crate::client::{CliClient, ListReviewsParams};
 use crate::gitdiff::{ReviewOptions, collect_review_snapshot};
-use crate::impact::analyze_snapshot;
 
 /// Review command group.
 #[derive(Debug, Subcommand)]
@@ -153,7 +151,7 @@ pub struct DeleteArgs {
 /// Dispatches a `review` subcommand.
 pub async fn execute(
     command: ReviewCommand,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     default_agent: Option<&str>,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
@@ -179,7 +177,13 @@ pub async fn execute_impact(args: ImpactArgs, stdout: &mut (dyn Write + Send)) -
         context: Vec::new(),
     })
     .await?;
-    let analysis = analyze_snapshot(&snap).await?;
+    let analysis = analyze_repo(
+        &snap.repo_root,
+        &snap.head_sha,
+        snap.snapshot_origin,
+        &snap.files,
+    )
+    .await?;
     if args.json {
         writeln!(stdout, "{}", serde_json::to_string_pretty(&analysis)?)?;
         return Ok(());
@@ -194,7 +198,7 @@ pub async fn execute_impact(args: ImpactArgs, stdout: &mut (dyn Write + Send)) -
 
 async fn run_push(
     args: PushArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     default_agent: Option<&str>,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
@@ -250,7 +254,13 @@ async fn run_push(
         None => String::new(),
     };
 
-    let impact = analyze_snapshot(&snap).await?;
+    let impact = analyze_repo(
+        &snap.repo_root,
+        &snap.head_sha,
+        snap.snapshot_origin,
+        &snap.files,
+    )
+    .await?;
 
     let existing_id = args
         .review
@@ -319,7 +329,7 @@ fn print_push_summary(
         resp.review_id,
         resp.project,
         resp.revision,
-        format_review_status(resp.status),
+        resp.status.as_str(),
         resp.files.len()
     )?;
     for file in &resp.files {
@@ -329,7 +339,7 @@ fn print_push_summary(
             let hunks: Vec<String> = file
                 .hunks
                 .iter()
-                .map(|h| format!("{}:{}-{}", format_side(h.side), h.start_line, h.end_line))
+                .map(|h| format!("{}:{}-{}", h.side.as_str(), h.start_line, h.end_line))
                 .collect();
             format!(" hunks={}", hunks.join(","))
         } else {
@@ -339,7 +349,7 @@ fn print_push_summary(
             stdout,
             "- {} ({} +{} -{}{})",
             file.path,
-            format_change_type(file.change_type),
+            file.change_type.as_str(),
             file.added_lines,
             file.deleted_lines,
             extra
@@ -356,13 +366,18 @@ fn print_push_summary(
 
 async fn run_list(
     args: ListArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
+    let include_archived = args
+        .status
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("all"));
     let rows = client
         .list_reviews(&ListReviewsParams {
             project: args.project,
             status: args.status,
+            include_archived,
             limit: args.limit,
         })
         .await?;
@@ -382,7 +397,7 @@ async fn run_list(
             row.review.id,
             row.review.project,
             row.review.current_revision,
-            format_review_status(row.review.status),
+            row.review.status.as_str(),
             row.review.title,
             row.added_lines,
             row.deleted_lines,
@@ -395,7 +410,7 @@ async fn run_list(
 
 async fn run_watch(
     args: WatchArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let timeout = parse_duration(&args.timeout)?;
@@ -440,7 +455,7 @@ async fn run_watch(
 
 async fn run_audit(
     args: AuditArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let mode = match args.mode.trim().to_ascii_lowercase().as_str() {
@@ -487,7 +502,7 @@ async fn run_audit(
         detail.audit.review_id,
         detail.audit.revision,
         mode_label,
-        format_audit_status(detail.audit.status),
+        detail.audit.status.as_str(),
         detail.audit.workflow_id
     )?;
     if !detail.workflow_url.is_empty() {
@@ -498,7 +513,7 @@ async fn run_audit(
 
 async fn run_delete(
     args: DeleteArgs,
-    client: &CliClient,
+    client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     let id = args.id.trim();
@@ -589,47 +604,6 @@ async fn shutdown_signal() {
 #[cfg(not(unix))]
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
-}
-
-fn format_audit_status(status: krakozhia_api::types::ReviewAuditStatus) -> &'static str {
-    match status {
-        krakozhia_api::types::ReviewAuditStatus::Queued => "queued",
-        krakozhia_api::types::ReviewAuditStatus::Reviewing => "reviewing",
-        krakozhia_api::types::ReviewAuditStatus::AwaitingTriage => "awaiting_triage",
-        krakozhia_api::types::ReviewAuditStatus::AwaitingHuman => "awaiting_human",
-        krakozhia_api::types::ReviewAuditStatus::FixesApproved => "fixes_approved",
-        krakozhia_api::types::ReviewAuditStatus::Completed => "completed",
-        krakozhia_api::types::ReviewAuditStatus::Failed => "failed",
-        krakozhia_api::types::ReviewAuditStatus::Cancelled => "cancelled",
-    }
-}
-
-fn format_review_status(status: krakozhia_api::types::ReviewStatus) -> &'static str {
-    match status {
-        krakozhia_api::types::ReviewStatus::Draft => "draft",
-        krakozhia_api::types::ReviewStatus::Open => "open",
-        krakozhia_api::types::ReviewStatus::ChangesRequested => "changes_requested",
-        krakozhia_api::types::ReviewStatus::Approved => "approved",
-        krakozhia_api::types::ReviewStatus::Archived => "archived",
-    }
-}
-
-fn format_change_type(ct: krakozhia_api::types::FileChangeType) -> &'static str {
-    match ct {
-        krakozhia_api::types::FileChangeType::Added => "added",
-        krakozhia_api::types::FileChangeType::Modified => "modified",
-        krakozhia_api::types::FileChangeType::Deleted => "deleted",
-        krakozhia_api::types::FileChangeType::Renamed => "renamed",
-        krakozhia_api::types::FileChangeType::Context => "context",
-    }
-}
-
-fn format_side(side: ReviewFindingSide) -> &'static str {
-    match side {
-        ReviewFindingSide::After => "after",
-        ReviewFindingSide::Before => "before",
-        ReviewFindingSide::General => "general",
-    }
 }
 
 #[cfg(test)]

@@ -1,146 +1,40 @@
-use std::fs;
-use std::sync::{Arc, Mutex};
+mod common;
 
-use krakozhia::{RunEnv, run};
+use std::fs;
+
+use common::{CliRunOutput, spawn_mock_server};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 
-#[derive(Clone, Default)]
-struct RecordedRequest {
-    method: String,
-    target: String,
-    body: String,
-}
-
-#[derive(Clone)]
 struct MockResponse {
     status: &'static str,
     body: String,
 }
 
-struct CliRunOutput {
-    result: anyhow::Result<()>,
-    stdout: String,
+impl From<MockResponse> for common::MockResponse {
+    fn from(resp: MockResponse) -> Self {
+        common::MockResponse::json(resp.status, resp.body)
+    }
 }
 
-async fn spawn_mock_server<F>(handler: F) -> (String, Arc<Mutex<Vec<RecordedRequest>>>)
+async fn spawn_kb_server<F>(
+    handler: F,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<common::RecordedRequest>>>,
+)
 where
-    F: Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static,
+    F: Fn(&common::RecordedRequest) -> MockResponse + Send + Sync + 'static,
 {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock server");
-    let addr = listener.local_addr().expect("mock server addr");
-    let recorded = Arc::new(Mutex::new(Vec::new()));
-    let recorded_task = Arc::clone(&recorded);
-    let handler = Arc::new(handler);
-
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let recorded_conn = Arc::clone(&recorded_task);
-            let handler_conn = Arc::clone(&handler);
-            tokio::spawn(async move {
-                let _ = handle_mock_conn(stream, recorded_conn, handler_conn).await;
-            });
-        }
-    });
-
-    (format!("http://{addr}"), recorded)
-}
-
-async fn handle_mock_conn<F>(
-    mut stream: TcpStream,
-    recorded: Arc<Mutex<Vec<RecordedRequest>>>,
-    handler: Arc<F>,
-) -> std::io::Result<()>
-where
-    F: Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static,
-{
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-
-    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
-    let mut lines = header_text.split("\r\n");
-    let request_line = lines.next().unwrap_or_default();
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_string();
-    let target = parts.next().unwrap_or_default().to_string();
-
-    let mut content_length = 0usize;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse().unwrap_or(0);
-        }
-    }
-
-    let mut body_bytes = buf[header_end..].to_vec();
-    while body_bytes.len() < content_length {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        body_bytes.extend_from_slice(&tmp[..n]);
-    }
-    body_bytes.truncate(content_length);
-
-    let req = RecordedRequest {
-        method,
-        target,
-        body: String::from_utf8_lossy(&body_bytes).to_string(),
-    };
-    recorded.lock().expect("lock recorded").push(req.clone());
-
-    let resp = handler(&req);
-    let head = format!(
-        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        resp.status,
-        resp.body.len()
-    );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(resp.body.as_bytes()).await?;
-    stream.flush().await
+    spawn_mock_server(move |req| handler(req).into()).await
 }
 
 async fn run_cli(server_url: &str, args: &[&str]) -> CliRunOutput {
-    let mut owned = vec!["--url".to_string(), server_url.to_string()];
-    owned.extend(args.iter().map(|s| (*s).to_string()));
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let result = {
-        let mut env = RunEnv {
-            env_url: None,
-            config_path: None,
-            stdout: &mut stdout,
-            stderr: &mut stderr,
-        };
-        run(&owned, &mut env).await
-    };
-    assert!(
-        stderr.is_empty(),
-        "unexpected stderr: {}",
-        String::from_utf8_lossy(&stderr)
-    );
-    CliRunOutput {
-        result,
-        stdout: String::from_utf8_lossy(&stdout).into_owned(),
-    }
+    let mut owned = vec!["--url", server_url];
+    owned.extend_from_slice(args);
+    let out = common::run_cli(&owned, None).await;
+    assert!(out.stderr.is_empty(), "unexpected stderr: {}", out.stderr);
+    out
 }
 
 fn sample_project_json(slug: &str, parent_slug: Option<&str>) -> Value {
@@ -205,31 +99,30 @@ fn sample_benchmark_json(id: &str, commit_sha: &str, p99_ms: f64) -> Value {
 
 #[tokio::test]
 async fn kb_projects_commands_send_expected_requests_and_format_output() {
-    let (url, recorded) =
-        spawn_mock_server(|req| match (req.method.as_str(), req.target.as_str()) {
-            ("GET", "/api/v1/kb/projects?parent_slug=platform") => MockResponse {
-                status: "200 OK",
-                body: json!([sample_project_json("krakozhia", Some("platform"))]).to_string(),
-            },
-            ("GET", "/api/v1/kb/projects") => MockResponse {
-                status: "200 OK",
-                body: "[]".to_string(),
-            },
-            ("POST", "/api/v1/kb/projects") => MockResponse {
-                status: "200 OK",
-                body: sample_project_json("krakozhia", Some("platform")).to_string(),
-            },
-            ("DELETE", "/api/v1/kb/projects/krakozhia") => MockResponse {
-                status: "204 No Content",
-                body: String::new(),
-            },
-            _ => MockResponse {
-                status: "404 Not Found",
-                body: json!({"error": {"code": "not_found", "message": "unexpected route"}})
-                    .to_string(),
-            },
-        })
-        .await;
+    let (url, recorded) = spawn_kb_server(|req| match (req.method.as_str(), req.target.as_str()) {
+        ("GET", "/api/v1/kb/projects?parent_slug=platform") => MockResponse {
+            status: "200 OK",
+            body: json!([sample_project_json("krakozhia", Some("platform"))]).to_string(),
+        },
+        ("GET", "/api/v1/kb/projects") => MockResponse {
+            status: "200 OK",
+            body: "[]".to_string(),
+        },
+        ("POST", "/api/v1/kb/projects") => MockResponse {
+            status: "200 OK",
+            body: sample_project_json("krakozhia", Some("platform")).to_string(),
+        },
+        ("DELETE", "/api/v1/kb/projects/krakozhia") => MockResponse {
+            status: "204 No Content",
+            body: String::new(),
+        },
+        _ => MockResponse {
+            status: "404 Not Found",
+            body: json!({"error": {"code": "not_found", "message": "unexpected route"}})
+                .to_string(),
+        },
+    })
+    .await;
 
     let listed = run_cli(&url, &["kb", "projects", "list", "--parent", "platform"]).await;
     assert!(listed.result.is_ok(), "{:?}", listed.result);
@@ -301,7 +194,7 @@ async fn kb_docs_commands_handle_save_get_list_delete_and_warnings() {
     fs::write(&md_path, "# Guide\n\nBody from file.\n").expect("write md file");
     let md_path_str = md_path.to_str().expect("utf8 path");
 
-    let (url, recorded) = spawn_mock_server(|req| {
+    let (url, recorded) = spawn_kb_server(|req| {
         if req.method == "POST" && req.target == "/api/v1/kb/docs" {
             let body: Value = serde_json::from_str(&req.body).expect("save body json");
             let doc_body = body["body_md"].as_str().unwrap_or_default();
@@ -500,7 +393,7 @@ async fn kb_docs_commands_handle_save_get_list_delete_and_warnings() {
 #[tokio::test]
 async fn kb_search_encodes_query_params_and_surfaces_warning() {
     let expected_target = "/api/v1/kb/search?q=rust%20%26%20borrow%20rules&project_slug=krakozhia&include_parents=true&include_children=true&kind=doc&tags=api%2Crust&limit=3";
-    let (url, recorded) = spawn_mock_server(move |req| {
+    let (url, recorded) = spawn_kb_server(move |req| {
         if req.method == "GET" && req.target == expected_target {
             return MockResponse {
                 status: "200 OK",
@@ -595,7 +488,7 @@ async fn kb_search_encodes_query_params_and_surfaces_warning() {
 
 #[tokio::test]
 async fn kb_bench_commands_record_list_and_compare() {
-    let (url, recorded) = spawn_mock_server(|req| match (req.method.as_str(), req.target.as_str()) {
+    let (url, recorded) = spawn_kb_server(|req| match (req.method.as_str(), req.target.as_str()) {
         ("POST", "/api/v1/kb/benchmarks") => MockResponse {
             status: "200 OK",
             body: sample_benchmark_json("bench-2", "def456", 12.5).to_string(),
@@ -786,7 +679,7 @@ async fn kb_bench_commands_record_list_and_compare() {
 
 #[tokio::test]
 async fn kb_validation_errors_fail_before_network_requests() {
-    let (url, recorded) = spawn_mock_server(|_| MockResponse {
+    let (url, recorded) = spawn_kb_server(|_| MockResponse {
         status: "500 Internal Server Error",
         body: String::new(),
     })
@@ -845,7 +738,7 @@ async fn kb_validation_errors_fail_before_network_requests() {
                 "--body",
                 "hi",
             ],
-            "invalid kb document kind: wiki",
+            "unknown kb document kind \"wiki\"",
         ),
         (
             "docs_get_missing_selector",
@@ -879,7 +772,7 @@ async fn kb_validation_errors_fail_before_network_requests() {
         (
             "docs_list_invalid_kind",
             &["kb", "docs", "list", "--kind", "memo"],
-            "invalid kb document kind: memo",
+            "unknown kb document kind \"memo\"",
         ),
         (
             "search_empty_query",
@@ -889,7 +782,7 @@ async fn kb_validation_errors_fail_before_network_requests() {
         (
             "search_invalid_kind",
             &["kb", "search", "rust", "--kind", "memo"],
-            "invalid kb document kind: memo",
+            "unknown kb document kind \"memo\"",
         ),
         (
             "projects_upsert_invalid_metadata_json",
@@ -1009,27 +902,4 @@ async fn kb_validation_errors_fail_before_network_requests() {
         recorded.lock().expect("lock recorded").is_empty(),
         "validation errors must not issue HTTP requests"
     );
-}
-
-#[tokio::test]
-async fn kb_help_lists_all_subcommand_groups() {
-    let args = vec!["kb".to_string(), "--help".to_string()];
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let res = {
-        let mut env = RunEnv {
-            env_url: None,
-            config_path: None,
-            stdout: &mut stdout,
-            stderr: &mut stderr,
-        };
-        run(&args, &mut env).await
-    };
-    assert!(res.is_ok(), "{res:?}");
-    let out = String::from_utf8_lossy(&stdout);
-    assert!(out.contains("projects"), "missing projects in help: {out}");
-    assert!(out.contains("docs"), "missing docs in help: {out}");
-    assert!(out.contains("search"), "missing search in help: {out}");
-    assert!(out.contains("bench"), "missing bench in help: {out}");
-    assert!(stderr.is_empty());
 }
