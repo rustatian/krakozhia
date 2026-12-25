@@ -1,11 +1,8 @@
-//! Activity runtime abstraction and best-effort throttled progress reporting.
+//! Thin Temporal activity runtime and background heartbeat reporter.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
-use krakozhia_protocol::audit::{ReviewStep, RunProgressUpdate};
-use krakozhia_protocol::url::encode_path_segment;
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use temporalio_sdk::activities::ActivityContext;
 use tokio::sync::Notify;
@@ -13,8 +10,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-const STATUS_PUSH_MIN_GAP: Duration = Duration::from_secs(5);
-const STATUS_PUSH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Heartbeat payload stored in Temporal for session resume across retries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,83 +87,23 @@ impl ActivityRuntime for TemporalActivityRuntime {
     }
 }
 
-/// Shared HTTP client for best-effort worker progress heartbeats.
-#[derive(Clone)]
-pub struct ProgressClient {
-    http: Client,
-    base_url: String,
-}
-
-impl ProgressClient {
-    /// Builds a progress client targeting `server_url`.
-    pub fn new(server_url: &str) -> Result<Self, reqwest::Error> {
-        let http = Client::builder().timeout(STATUS_PUSH_TIMEOUT).build()?;
-        Ok(Self {
-            http,
-            base_url: server_url.trim().trim_end_matches('/').to_string(),
-        })
-    }
-
-    async fn post_progress(
-        &self,
-        review_id: &str,
-        audit_id: &str,
-        step: ReviewStep,
-        update: &RunProgressUpdate,
-    ) {
-        let url = format!(
-            "{}/api/v1/reviews/{}/audits/{}/steps/{}/progress",
-            self.base_url,
-            encode_path_segment(review_id),
-            encode_path_segment(audit_id),
-            encode_path_segment(step.node_key()),
-        );
-        if let Err(err) = self.http.post(url).json(update).send().await {
-            tracing::debug!(
-                review_id,
-                audit_id,
-                step = step.node_key(),
-                error = %err,
-                "best-effort progress POST failed"
-            );
-        }
-    }
-}
-
-struct ReporterState {
+struct HeartbeatState {
     session_id: String,
     stage: String,
-    last_push_at: Option<Instant>,
-    last_sent_sid: String,
-    push_task: Option<JoinHandle<()>>,
     bg_task: Option<JoinHandle<()>>,
 }
 
-/// Sends throttled best-effort progress POSTs alongside Temporal heartbeats.
-pub struct ProgressReporter<R: ActivityRuntime> {
+/// Records periodic Temporal heartbeats with zero HTTP callbacks.
+pub struct HeartbeatReporter<R: ActivityRuntime> {
     runtime: R,
-    client: Option<ProgressClient>,
-    review_id: String,
-    audit_id: String,
-    step: ReviewStep,
-    attempt: i32,
-    state: Arc<Mutex<ReporterState>>,
+    state: Arc<Mutex<HeartbeatState>>,
     notify: Arc<Notify>,
     stop: CancellationToken,
 }
 
-impl<R: ActivityRuntime> ProgressReporter<R> {
-    /// Starts background Temporal heartbeating and sends an initial progress update.
-    pub async fn start(
-        runtime: R,
-        client: Option<ProgressClient>,
-        review_id: String,
-        audit_id: String,
-        step: ReviewStep,
-        session_id: String,
-        stage: &str,
-    ) -> Self {
-        let attempt = runtime.attempt().min(i32::MAX as u32) as i32;
+impl<R: ActivityRuntime> HeartbeatReporter<R> {
+    /// Starts background Temporal heartbeating and sends an initial heartbeat.
+    pub async fn start(runtime: R, session_id: String, stage: &str) -> Self {
         runtime
             .record_heartbeat(ReviewerHeartbeat {
                 session_id: session_id.clone(),
@@ -176,12 +111,9 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
             })
             .await;
 
-        let state = Arc::new(Mutex::new(ReporterState {
-            session_id: session_id.clone(),
+        let state = Arc::new(Mutex::new(HeartbeatState {
+            session_id,
             stage: stage.to_string(),
-            last_push_at: None,
-            last_sent_sid: session_id,
-            push_task: None,
             bg_task: None,
         }));
         let stop = CancellationToken::new();
@@ -216,77 +148,32 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
         });
         state.lock().unwrap_or_else(PoisonError::into_inner).bg_task = Some(bg_task);
 
-        let reporter = Self {
+        Self {
             runtime,
-            client,
-            review_id,
-            audit_id,
-            step,
-            attempt,
             state,
             notify,
             stop,
-        };
-        reporter.push_now(stage).await;
-        reporter
+        }
     }
 
-    /// Notes progress emitted by a reviewer CLI stream, throttling HTTP POSTs to 5s.
+    /// Updates tracked session ID and stage message, nudging the heartbeat loop on session change.
     pub fn note_progress(&self, session_id: &str, stage: &str) {
         if self.stop.is_cancelled() {
             return;
         }
-        let (update, session_changed, should_push) = {
+        let session_changed = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.stop.is_cancelled() {
-                return;
-            }
-            let session_changed = !session_id.is_empty() && session_id != guard.session_id;
+            let changed = !session_id.is_empty() && session_id != guard.session_id;
             if !session_id.is_empty() {
                 guard.session_id = session_id.to_string();
             }
             if !stage.is_empty() {
                 guard.stage = stage.to_string();
             }
-            let elapsed_ok = guard
-                .last_push_at
-                .is_none_or(|prev| prev.elapsed() >= STATUS_PUSH_MIN_GAP);
-            let sid_changed =
-                !guard.session_id.is_empty() && guard.session_id != guard.last_sent_sid;
-            let should_push = sid_changed || elapsed_ok;
-            if should_push {
-                guard.last_push_at = Some(Instant::now());
-                guard.last_sent_sid = guard.session_id.clone();
-            }
-            (
-                RunProgressUpdate {
-                    stage_message: guard.stage.clone(),
-                    session_id: guard.session_id.clone(),
-                    attempt: self.attempt,
-                },
-                session_changed,
-                should_push,
-            )
+            changed
         };
         if session_changed {
             self.notify.notify_one();
-        }
-        if should_push && let Some(client) = self.client.clone() {
-            let review_id = self.review_id.clone();
-            let audit_id = self.audit_id.clone();
-            let step = self.step;
-            let stop = self.stop.clone();
-            let handle = tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => {}
-                    () = client.post_progress(&review_id, &audit_id, step, &update) => {}
-                }
-            });
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(prev) = guard.push_task.replace(handle) {
-                prev.abort();
-            }
         }
     }
 
@@ -295,13 +182,8 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
         let hb = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.session_id.clear();
-            guard.last_sent_sid.clear();
-            guard.last_push_at = Some(Instant::now());
             if !stage.is_empty() {
                 guard.stage = stage.to_string();
-            }
-            if let Some(prev) = guard.push_task.take() {
-                prev.abort();
             }
             ReviewerHeartbeat {
                 session_id: String::new(),
@@ -309,43 +191,34 @@ impl<R: ActivityRuntime> ProgressReporter<R> {
             }
         };
         self.runtime.record_heartbeat(hb).await;
-        self.push_now(stage).await;
     }
 
-    /// Sends one immediate best-effort progress POST.
+    /// Records one immediate heartbeat with `stage`.
     pub async fn push_now(&self, stage: &str) {
-        let update = {
+        let hb = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if !stage.is_empty() {
                 guard.stage = stage.to_string();
             }
-            guard.last_push_at = Some(Instant::now());
-            guard.last_sent_sid = guard.session_id.clone();
-            RunProgressUpdate {
-                stage_message: guard.stage.clone(),
+            ReviewerHeartbeat {
                 session_id: guard.session_id.clone(),
-                attempt: self.attempt,
+                stage: guard.stage.clone(),
             }
         };
-        if let Some(client) = &self.client {
-            client
-                .post_progress(&self.review_id, &self.audit_id, self.step, &update)
-                .await;
-        }
+        self.runtime.record_heartbeat(hb).await;
     }
 
-    /// Stops background heartbeat and in-flight HTTP tasks cleanly.
+    /// Stops the background heartbeat loop cleanly.
     pub async fn close(self) {
         self.stop.cancel();
-        let (push_task, bg_task) = {
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            (guard.push_task.take(), guard.bg_task.take())
-        };
-        if let Some(task) = push_task {
-            task.abort();
-            let _ = task.await;
-        }
+        let bg_task = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bg_task
+            .take();
         if let Some(task) = bg_task {
+            task.abort();
             let _ = task.await;
         }
     }

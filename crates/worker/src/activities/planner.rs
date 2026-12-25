@@ -15,8 +15,7 @@ use crate::cli::decode_structured_json;
 use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
 use crate::runner::{
-    JobSetup, ResolvedCliFailure, load_audit_manifest, prepare_cli_job, resolve_cli_result,
-    run_agy_cli_job,
+    JobSetup, ResolvedCliFailure, prepare_cli_job, resolve_cli_result, run_agy_cli_job,
 };
 
 const DEFAULT_PLANNER_MAX_ATTEMPTS: u32 = 2;
@@ -73,8 +72,7 @@ pub async fn run_plan_review<R: ActivityRuntime>(
     rt: R,
     input: PlanReviewInput,
 ) -> Result<PlanOutcome, ActivityError> {
-    let manifest = load_audit_manifest(state, &input.manifest_key).await?;
-    if manifest.gate.tiny_diff {
+    if input.ctx.gate.tiny_diff {
         let now = Utc::now();
         return Ok(PlanOutcome {
             summary: "Tiny-diff fast path".to_string(),
@@ -93,12 +91,8 @@ pub async fn run_plan_review<R: ActivityRuntime>(
         rt,
         ReviewerKind::Agy,
         JobSetup {
-            review_id: &input.review_id,
-            audit_id: &input.audit_id,
+            ctx: &input.ctx,
             step: ReviewStep::Planner,
-            manifest_key: &input.manifest_key,
-            mode: input.mode,
-            base_revision: input.base_revision,
             prior_session_id: "",
             initial_stage: "Planning specialist graph",
             schema_filename: "planner_schema.json",
@@ -106,27 +100,23 @@ pub async fn run_plan_review<R: ActivityRuntime>(
             extra_file: None,
             default_max_attempts: DEFAULT_PLANNER_MAX_ATTEMPTS,
             skill_filter: None,
-            preloaded_manifest: Some(manifest),
         },
     )
     .await?;
 
-    let prompt_input = job.prompt_input(input.mode, input.base_revision);
-    let prompt = build_planner_prompt(&prompt_input, &job.manifest.gate, &job.manifest.skills);
+    let prompt_input = job.prompt_input();
+    let prompt = build_planner_prompt(&prompt_input, &job.ctx.gate, &job.candidate_skills);
     let exec = run_agy_cli_job(state, &job, prompt).await;
 
     let cli_res = match resolve_cli_result(job.attempt, job.max_attempts, exec.result) {
         Ok(res) => res,
         Err(ResolvedCliFailure::Cancelled) => {
-            job.cleanup(state).await;
+            job.cleanup().await;
             return Err(ActivityError::cancelled());
         }
         Err(ResolvedCliFailure::Terminal(error)) => {
-            let plan = build_deterministic_fallback_steps(
-                &job.manifest.gate,
-                &job.manifest.skills,
-                &error,
-            );
+            let plan =
+                build_deterministic_fallback_steps(&job.ctx.gate, &job.candidate_skills, &error);
             let out = PlanOutcome {
                 summary: plan.summary,
                 used_fallback: plan.used_fallback,
@@ -137,11 +127,11 @@ pub async fn run_plan_review<R: ActivityRuntime>(
                 started_at: Some(exec.started_at),
                 finished_at: Some(exec.finished_at),
             };
-            job.cleanup(state).await;
+            job.cleanup().await;
             return Ok(out);
         }
         Err(ResolvedCliFailure::Retryable(err)) => {
-            job.cleanup(state).await;
+            job.cleanup().await;
             return Err(err);
         }
     };
@@ -150,7 +140,7 @@ pub async fn run_plan_review<R: ActivityRuntime>(
         .map_err(|e| format!("{e}: {}", cli_res.final_text))
         .and_then(|raw| {
             let audit_plan: AuditPlan = raw.into();
-            validate_plan_to_steps(&audit_plan, &job.manifest.gate, &job.manifest.skills)
+            validate_plan_to_steps(&audit_plan, &job.ctx.gate, &job.candidate_skills)
         }) {
         Ok(valid) => PlanOutcome {
             summary: valid.summary,
@@ -164,7 +154,7 @@ pub async fn run_plan_review<R: ActivityRuntime>(
         },
         Err(err) => {
             let fallback =
-                build_deterministic_fallback_steps(&job.manifest.gate, &job.manifest.skills, &err);
+                build_deterministic_fallback_steps(&job.ctx.gate, &job.candidate_skills, &err);
             PlanOutcome {
                 summary: fallback.summary,
                 used_fallback: fallback.used_fallback,
@@ -178,6 +168,6 @@ pub async fn run_plan_review<R: ActivityRuntime>(
         }
     };
 
-    job.cleanup(state).await;
+    job.cleanup().await;
     Ok(outcome)
 }

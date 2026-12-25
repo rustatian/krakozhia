@@ -1,4 +1,4 @@
-//! Integration tests for worker CacheLease, oversized stdout killing, and typed activities.
+//! Integration tests for skills ETag caching, full-repo job materialization, and inline activities.
 
 use std::collections::HashMap;
 use std::fs;
@@ -7,16 +7,16 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use krakozhia_artifacts::{
-    ArtifactKey, ArtifactStore, pack_revision_files_tar_zst, pack_skill_bundle_tar_zst,
+    ArtifactKey, ArtifactStore, RepoSnapshotInput, SkillBundleInput, SnapshotFileEntry,
+    pack_repo_snapshot_tar_zst, pack_skills_bundle_tar_zst,
 };
 use krakozhia_protocol::audit::{ReviewAuditMode, ReviewStep};
-use krakozhia_protocol::review::{FileChangeType, ReviewFileInput};
-use krakozhia_protocol::skill::{
-    ReviewSkillFileDigest, ReviewSkillFilePayload, compute_skill_content_hash,
-};
+use krakozhia_protocol::finding::ReviewFinding;
+use krakozhia_protocol::review::{RevisionChangedFile, RevisionSnapshotMeta};
+use krakozhia_protocol::skill::{ReviewSkillFilePayload, SkillsBundleEntry};
 use krakozhia_protocol::temporal::{
-    AuditManifest, AuditManifestGate, AuditManifestSkill, PlanReviewInput, StepFindingsOutput,
-    StepOutcome, StepOutputRef, SynthesisOutcome, SynthesizeInput,
+    AuditManifestGate, CodexReviewInput, PlanReviewInput, ReviewActivityContext, StepOutcome,
+    SynthesisOutcome, SynthesizeInput,
 };
 use krakozhia_worker::activities::WorkerState;
 use krakozhia_worker::activities::codex::run_codex_review;
@@ -26,8 +26,7 @@ use krakozhia_worker::cli::{MAX_REVIEWER_JSONL_LINE_BYTES, ReviewerRunOptions, r
 use krakozhia_worker::config::{ReviewerKind, WorkerConfig};
 use krakozhia_worker::progress::{ActivityRuntime, ReviewerHeartbeat};
 use krakozhia_worker::runner::has_fresh_fallback_headroom;
-use krakozhia_worker::workspace::LocalCache;
-use sha2::{Digest, Sha256};
+use krakozhia_worker::workspace::{SkillsBundleCache, materialize_repo_job};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -76,48 +75,59 @@ fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) -> std::path
     path
 }
 
-async fn seed_manifest(
-    artifacts: &ArtifactStore,
-    include_missing_skill: bool,
-) -> (AuditManifest, ArtifactKey) {
+async fn seed_context_and_bundle(artifacts: &ArtifactStore) -> ReviewActivityContext {
     let snap_key = ArtifactKey::revision_snapshot("rev_1", 1).unwrap();
-    let snap_bytes = pack_revision_files_tar_zst(
-        &[ReviewFileInput {
-            path: "src/lib.rs".to_string(),
-            change_type: FileChangeType::Modified,
-            after_content: "pub fn ok() {}\n".to_string(),
+    let snap_bytes = pack_repo_snapshot_tar_zst(&RepoSnapshotInput {
+        meta: RevisionSnapshotMeta {
+            changed_files: vec![RevisionChangedFile {
+                path: "src/lib.rs".to_string(),
+                change_type: krakozhia_protocol::review::FileChangeType::Modified,
+                added_lines: 1,
+                deleted_lines: 1,
+                omitted_reason: String::new(),
+                ..Default::default()
+            }],
+            tracked_file_count: 1,
             ..Default::default()
+        },
+        diff_patch:
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-pub fn old() {}\n+pub fn ok() {}\n"
+                .to_string(),
+        repo_files: vec![SnapshotFileEntry {
+            rel_path: "src/lib.rs".to_string(),
+            content: b"pub fn ok() {}\n".to_vec(),
         }],
-        "",
-        "## Impact\nCaller line\n",
-    )
+        before_files: vec![SnapshotFileEntry {
+            rel_path: "src/lib.rs".to_string(),
+            content: b"pub fn old() {}\n".to_vec(),
+        }],
+    })
     .unwrap();
     artifacts.put_bytes(&snap_key, snap_bytes).await.unwrap();
 
-    let skill_md = b"---\nname: sample\ndescription: sample skill\n---\nBody\n";
-    let sha = hex::encode(Sha256::digest(skill_md));
-    let skill_hash = compute_skill_content_hash(
-        "Overlay note",
-        &[ReviewSkillFileDigest {
+    let bundle_bytes = pack_skills_bundle_tar_zst(&[SkillBundleInput {
+        meta: SkillsBundleEntry {
+            name: "sample".to_string(),
+            description: "sample skill".to_string(),
+            languages: vec!["rust".to_string()],
+            overlay_md: "Overlay note".to_string(),
+            content_hash: "a".repeat(64),
+            ..Default::default()
+        },
+        files: vec![ReviewSkillFilePayload {
             rel_path: "SKILL.md".to_string(),
+            content: b"---\nname: sample\ndescription: sample skill\n---\nBody\n".to_vec(),
             executable: false,
-            sha256: sha.clone(),
+            sha256: String::new(),
         }],
-    );
-    let skill_key = ArtifactKey::skill_bundle("sample", &skill_hash).unwrap();
-    if !include_missing_skill {
-        let tar = pack_skill_bundle_tar_zst(&[ReviewSkillFilePayload {
-            rel_path: "SKILL.md".to_string(),
-            content: skill_md.to_vec(),
-            executable: false,
-            sha256: sha,
-        }])
-        .unwrap()
-        .tarball;
-        artifacts.put_bytes(&skill_key, tar).await.unwrap();
-    }
+    }])
+    .unwrap();
+    artifacts
+        .put_bytes(&ArtifactKey::skills_bundle(), bundle_bytes)
+        .await
+        .unwrap();
 
-    let manifest = AuditManifest {
+    ReviewActivityContext {
         review_id: "rev_1".to_string(),
         audit_id: "aud_1".to_string(),
         title: "Worker test".to_string(),
@@ -125,7 +135,6 @@ async fn seed_manifest(
         revision: 1,
         mode: ReviewAuditMode::Full,
         snapshot_key: snap_key.to_string(),
-        has_impact_md: true,
         design_doc_md: "# Design Doc\nSpec text\n".to_string(),
         gate: AuditManifestGate {
             non_doc_files: 1,
@@ -134,52 +143,65 @@ async fn seed_manifest(
             languages: vec!["rust".to_string()],
             ..Default::default()
         },
-        skills: vec![AuditManifestSkill {
-            name: "sample".to_string(),
-            description: "sample skill".to_string(),
-            content_hash: skill_hash,
-            artifact_key: skill_key.to_string(),
-            overlay_md: "Overlay note".to_string(),
-            path_patterns: Vec::new(),
-            lenses: Vec::new(),
-        }],
-        ..AuditManifest::default()
-    };
-    let manifest_key = ArtifactKey::audit_manifest("aud_1").unwrap();
-    artifacts.put_json(&manifest_key, &manifest).await.unwrap();
-    (manifest, manifest_key)
+        ..Default::default()
+    }
 }
 
 #[tokio::test]
-async fn cache_lease_protects_active_dirs_from_eviction_and_skips_missing_skill() {
+async fn skills_cache_refreshes_by_etag_and_materializes_full_repo() {
     let tmp = TempDir::new().unwrap();
     let artifacts = ArtifactStore::in_memory();
-    let (manifest, _) = seed_manifest(&artifacts, true).await;
-    let cache = LocalCache::new(tmp.path());
+    let ctx = seed_context_and_bundle(&artifacts).await;
+    let cache = SkillsBundleCache::new(tmp.path());
 
-    let (l1, l2) = tokio::join!(
-        cache.lease_snapshot(&artifacts, &manifest.snapshot_key),
-        cache.lease_snapshot(&artifacts, &manifest.snapshot_key),
-    );
-    let l1 = l1.unwrap();
-    let l2 = l2.unwrap();
-    assert_eq!(l1.path(), l2.path());
-    assert_eq!(cache.evict_unused_excess("snapshots", 0).await.unwrap(), 0);
-    assert!(l1.path().exists());
+    let (dir1, manifest1) = cache.refresh(&artifacts).await.unwrap();
+    assert_eq!(manifest1.skills.len(), 1);
+    let skill_md = fs::read_to_string(dir1.join("sample/SKILL.md")).unwrap();
+    assert!(skill_md.contains("Overlay note"));
 
-    assert!(
-        cache
-            .lease_skill(&artifacts, &manifest.skills[0])
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let (dir2, _) = cache.refresh(&artifacts).await.unwrap();
+    assert_eq!(dir1, dir2);
 
-    drop(l1);
-    let path = l2.path().to_path_buf();
-    drop(l2);
-    assert_eq!(cache.evict_unused_excess("snapshots", 0).await.unwrap(), 1);
-    assert!(!path.exists());
+    // Replace bundle in store to verify ETag refresh loads updated skills.
+    let updated = pack_skills_bundle_tar_zst(&[SkillBundleInput {
+        meta: SkillsBundleEntry {
+            name: "updated".to_string(),
+            description: "new skill".to_string(),
+            content_hash: "b".repeat(64),
+            ..Default::default()
+        },
+        files: vec![ReviewSkillFilePayload {
+            rel_path: "SKILL.md".to_string(),
+            content: b"---\nname: updated\n---\nNew body\n".to_vec(),
+            executable: false,
+            sha256: String::new(),
+        }],
+    }])
+    .unwrap();
+    artifacts
+        .put_bytes(&ArtifactKey::skills_bundle(), updated)
+        .await
+        .unwrap();
+    let (dir3, manifest3) = cache.refresh(&artifacts).await.unwrap();
+    assert_ne!(dir1, dir3);
+    assert_eq!(manifest3.skills[0].name, "updated");
+
+    let ws = materialize_repo_job(
+        tmp.path(),
+        &artifacts,
+        &dir1,
+        &ctx,
+        "codex",
+        &manifest1.skills,
+    )
+    .await
+    .unwrap();
+    assert!(ws.repo_dir.join("src/lib.rs").exists());
+    assert!(ws.job_dir.join("before/src/lib.rs").exists());
+    assert!(ws.job_dir.join("diff.patch").exists());
+    let job_dir = ws.job_dir.clone();
+    ws.cleanup().await;
+    assert!(!job_dir.exists());
 }
 
 #[tokio::test]
@@ -213,10 +235,10 @@ async fn oversized_stdout_line_terminates_child_without_hanging() {
 }
 
 #[tokio::test]
-async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
+async fn typed_worker_activities_return_findings_and_synthesis_inline() {
     let tmp = TempDir::new().unwrap();
     let artifacts = ArtifactStore::in_memory();
-    let (_manifest, manifest_key) = seed_manifest(&artifacts, false).await;
+    let ctx = seed_context_and_bundle(&artifacts).await;
 
     let codex_bin = write_exec_script(
         tmp.path(),
@@ -231,7 +253,6 @@ async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
     let base_config = WorkerConfig {
         temporal_address: "127.0.0.1:7233".to_string(),
         temporal_namespace: "default".to_string(),
-        server_url: String::new(),
         reviewer_queue_prefix: "krakozhia-review".to_string(),
         reviewers: vec![ReviewerKind::Agy, ReviewerKind::Codex],
         work_root: tmp.path().to_path_buf(),
@@ -244,8 +265,7 @@ async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
     };
     let state = WorkerState {
         artifacts: artifacts.clone(),
-        cache: LocalCache::new(tmp.path()),
-        progress_client: None,
+        skills_cache: SkillsBundleCache::new(tmp.path()),
         config: base_config,
         resolved_bins: Arc::new(HashMap::from([
             (ReviewerKind::Codex, codex_bin),
@@ -262,13 +282,8 @@ async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
     let codex_out = run_codex_review(
         &state,
         rt.clone(),
-        krakozhia_protocol::temporal::CodexReviewInput {
-            review_id: "rev_1".to_string(),
-            audit_id: "aud_1".to_string(),
-            revision: 1,
-            mode: ReviewAuditMode::Full,
-            base_revision: 0,
-            manifest_key: manifest_key.to_string(),
+        CodexReviewInput {
+            ctx: ctx.clone(),
             prior_session_id: String::new(),
         },
     )
@@ -276,8 +291,7 @@ async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
     .unwrap();
     let StepOutcome::Succeeded {
         step,
-        output_key,
-        finding_count,
+        findings,
         session_id,
         ..
     } = codex_out
@@ -285,36 +299,13 @@ async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
         panic!("expected codex Succeeded");
     };
     assert_eq!(step, ReviewStep::Codex);
-    assert_eq!(finding_count, 1);
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].anchor_verified);
     assert_eq!(session_id, "codex-s1");
 
-    let saved: StepFindingsOutput = artifacts
-        .get_json(&ArtifactKey::parse(&output_key).unwrap())
+    let plan_out = run_plan_review(&state, rt.clone(), PlanReviewInput { ctx: ctx.clone() })
         .await
         .unwrap();
-    assert!(saved.findings[0].anchor_verified);
-    assert_eq!(
-        artifacts
-            .delete_prefix("audits/aud_1/prompts/")
-            .await
-            .unwrap(),
-        1
-    );
-
-    let plan_out = run_plan_review(
-        &state,
-        rt.clone(),
-        PlanReviewInput {
-            review_id: "rev_1".to_string(),
-            audit_id: "aud_1".to_string(),
-            revision: 1,
-            mode: ReviewAuditMode::Full,
-            base_revision: 0,
-            manifest_key: manifest_key.to_string(),
-        },
-    )
-    .await
-    .unwrap();
     assert!(plan_out.used_fallback);
     assert!(!plan_out.steps.is_empty());
 
@@ -323,14 +314,8 @@ async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
         &state,
         rt,
         SynthesizeInput {
-            review_id: "rev_1".to_string(),
-            audit_id: "aud_1".to_string(),
-            revision: 1,
-            mode: ReviewAuditMode::Full,
-            base_revision: 0,
-            manifest_key: manifest_key.to_string(),
-            step_outputs: Vec::<StepOutputRef>::new(),
-            next_local_id: 1,
+            ctx,
+            findings: Vec::<ReviewFinding>::new(),
         },
     )
     .await

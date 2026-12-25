@@ -1,21 +1,22 @@
-//! Focused `codex` and `agy` CLI job runners with lifecycle cleanup and auth sync-back.
+//! Focused `codex` and `agy` CLI job runners with inline Temporal results and cleanup.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
-use krakozhia_artifacts::{ArtifactKey, remove_read_only_file, write_file_atomic};
+use krakozhia_artifacts::{remove_read_only_file, write_file_atomic};
 use krakozhia_protocol::audit::{ReviewAuditMode, ReviewStep};
 use krakozhia_protocol::secrets::redact_error;
+use krakozhia_protocol::skill::SkillsBundleEntry;
 use krakozhia_protocol::temporal::{
-    AuditManifest, AuditManifestSkill, ERR_TYPE_INVALID_INPUT, ERR_TYPE_RATE_LIMITED, PromptArchive,
+    ERR_TYPE_INVALID_INPUT, ERR_TYPE_RATE_LIMITED, ReviewActivityContext, StepOutcome,
+    VerifiedFinding,
 };
 use krakozhia_review_graph::AuditPromptInput;
 use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::ActivityError;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::activities::WorkerState;
 use crate::cli::{
@@ -24,31 +25,23 @@ use crate::cli::{
 };
 use crate::config::ReviewerKind;
 use crate::isolate::{IsolatedReviewerHome, prepare_isolated_reviewer_env_async};
-use crate::progress::{ActivityRuntime, ProgressReporter};
-use crate::workspace::{JobWorkspace, prepare_job_workspace};
+use crate::progress::{ActivityRuntime, HeartbeatReporter};
+use crate::workspace::{JobWorkspace, filter_bundle_skills, materialize_repo_job};
 
 /// Minimum remaining deadline required before retrying with a fresh session (2 minutes).
 pub const FRESH_FALLBACK_MIN_HEADROOM: Duration = Duration::from_secs(120);
-/// Maximum length for redacted failure messages returned to Temporal and PostgreSQL.
+/// Maximum length for redacted failure messages returned to Temporal.
 pub const ERROR_EXCERPT_CHARS: usize = 800;
 
 /// Setup parameters for one `codex` or `agy` CLI job.
 pub struct JobSetup<'a> {
-    /// Owning review identifier.
-    pub review_id: &'a str,
-    /// Owning audit identifier.
-    pub audit_id: &'a str,
+    /// Inline workflow review context passed to the activity.
+    pub ctx: &'a ReviewActivityContext,
     /// Deterministic workflow step.
     pub step: ReviewStep,
-    /// RustFS key for `AuditManifest`.
-    pub manifest_key: &'a str,
-    /// Audit mode (full or delta).
-    pub mode: ReviewAuditMode,
-    /// Base revision number for delta audits.
-    pub base_revision: i32,
     /// Optional prior CLI session ID to resume.
     pub prior_session_id: &'a str,
-    /// Initial progress stage description.
+    /// Initial Temporal heartbeat stage description.
     pub initial_stage: &'a str,
     /// Schema filename written inside `job_dir`.
     pub schema_filename: &'a str,
@@ -58,10 +51,8 @@ pub struct JobSetup<'a> {
     pub extra_file: Option<(String, Vec<u8>)>,
     /// Default max attempts when the retry policy omits `maximum_attempts`.
     pub default_max_attempts: u32,
-    /// Optional subset of manifest skills to stage (empty list stages none; `None` stages all).
-    pub skill_filter: Option<Vec<String>>,
-    /// Optional manifest already downloaded by the caller (avoids double RustFS fetch).
-    pub preloaded_manifest: Option<AuditManifest>,
+    /// Optional subset of skill names to stage (`None` filters by project, language, path, and lens).
+    pub skill_filter: Option<&'a [String]>,
 }
 
 /// Prepared job resources with one deterministic cleanup method.
@@ -76,11 +67,11 @@ pub struct CliJobHandle<R: ActivityRuntime> {
     pub attempt: u32,
     /// Effective max attempts for failure classification.
     pub max_attempts: u32,
-    /// Random attempt token for RustFS object keys.
-    pub token: String,
-    /// Loaded immutable audit manifest.
-    pub manifest: AuditManifest,
-    /// Leased workspace directory and injected context items.
+    /// Inline activity context.
+    pub ctx: ReviewActivityContext,
+    /// Candidate skills matching project, languages, and touched paths.
+    pub candidate_skills: Vec<SkillsBundleEntry>,
+    /// Ephemeral extracted full-repo job directory.
     pub ws: JobWorkspace,
     /// Isolated HOME and credential copy for this subprocess.
     pub iso_home: IsolatedReviewerHome,
@@ -92,65 +83,56 @@ pub struct CliJobHandle<R: ActivityRuntime> {
     pub out_file: PathBuf,
     /// Activity start timestamp.
     pub started_at: DateTime<Utc>,
-    /// Active progress reporter and heartbeat loop.
-    pub reporter: ProgressReporter<R>,
+    /// Active Temporal heartbeat reporter.
+    pub reporter: HeartbeatReporter<R>,
     /// Runtime handle.
     pub rt: R,
 }
 
 impl<R: ActivityRuntime> CliJobHandle<R> {
-    /// Releases workspace leases, deletes temp dirs, evicts excess cache entries, and stops heartbeats.
-    pub async fn cleanup(self, state: &WorkerState) {
-        self.ws.cleanup_and_evict(&state.cache).await;
+    /// Deletes the ephemeral job directory and stops Temporal heartbeats.
+    pub async fn cleanup(self) {
+        self.ws.cleanup().await;
         self.reporter.close().await;
     }
 
     /// Builds canonical prompt metadata paths referencing this job's materialized workspace.
-    pub fn prompt_input(&self, mode: ReviewAuditMode, base_revision: i32) -> AuditPromptInput {
-        let snap = self.ws.snapshot_dir.display().to_string();
+    pub fn prompt_input(&self) -> AuditPromptInput {
+        let base_revision = if self.ctx.mode == ReviewAuditMode::Delta {
+            self.ctx.base_revision
+        } else {
+            0
+        };
         AuditPromptInput {
-            review_id: self.manifest.review_id.clone(),
-            title: self.manifest.title.clone(),
-            project: self.manifest.project.clone(),
-            repo_full_name: self.manifest.repo_full_name.clone(),
-            branch: self.manifest.branch.clone(),
-            base_ref: self.manifest.base_ref.clone(),
-            base_sha: self.manifest.base_sha.clone(),
-            revision: self.manifest.revision,
-            base_revision: if mode == ReviewAuditMode::Delta {
-                base_revision
-            } else {
-                0
-            },
-            snapshot_dir: snap.clone(),
+            review_id: self.ctx.review_id.clone(),
+            title: self.ctx.title.clone(),
+            project: self.ctx.project.clone(),
+            repo_full_name: self.ctx.repo_full_name.clone(),
+            branch: self.ctx.branch.clone(),
+            base_ref: self.ctx.base_ref.clone(),
+            base_sha: self.ctx.base_sha.clone(),
+            revision: self.ctx.revision,
+            base_revision,
+            snapshot_dir: self.ws.repo_dir.display().to_string(),
             review_json_path: self.ws.review_json_path.display().to_string(),
-            base_snapshot_dir: self
+            base_snapshot_dir: String::new(),
+            bundle_count_label: if self.ctx.gate.bundles.is_empty() {
+                String::new()
+            } else {
+                self.ctx.gate.bundles.len().to_string()
+            },
+            bundles_md_path: self
                 .ws
-                .base_snapshot_dir
+                .bundles_md_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            bundle_count_label: if self.manifest.bundle_count > 0 {
-                self.manifest.bundle_count.to_string()
-            } else {
-                String::new()
-            },
-            bundles_md_path: if self.manifest.bundle_count > 0 {
-                format!("{}/BUNDLES.md", snap.trim_end_matches('/'))
-            } else {
-                String::new()
-            },
             design_doc_path: self
                 .ws
                 .design_doc_path
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            impact_md_path: if self.manifest.has_impact_md {
-                format!("{snap}/IMPACT.md")
-            } else {
-                String::new()
-            },
             prior_triage_path: self
                 .ws
                 .prior_triage_path
@@ -193,7 +175,7 @@ pub enum FailureAction {
         /// Server-requested retry delay.
         delay: Duration,
     },
-    /// Stop retrying and return a terminal outcome preserving prompt key and session ID.
+    /// Stop retrying and return a terminal outcome preserving session ID.
     Terminal(String),
 }
 
@@ -207,25 +189,7 @@ pub enum ResolvedCliFailure {
     Retryable(ActivityError),
 }
 
-/// Downloads and validates an immutable `AuditManifest` from RustFS.
-pub async fn load_audit_manifest(
-    state: &WorkerState,
-    raw_key: &str,
-) -> Result<AuditManifest, ActivityError> {
-    let manifest_key =
-        ArtifactKey::parse(raw_key).map_err(|err| non_retryable_invalid(err.to_string()))?;
-    state
-        .artifacts
-        .get_json(&manifest_key)
-        .await
-        .map_err(|err| {
-            ActivityError::from(std::io::Error::other(format!(
-                "load manifest {manifest_key}: {err}"
-            )))
-        })
-}
-
-/// Sets up progress reporting, manifest loading, workspace caching, isolated HOME, and schema files.
+/// Sets up heartbeats, ETag-cached skills, full-repo workspace, isolated HOME, and schema files.
 pub async fn prepare_cli_job<R: ActivityRuntime>(
     state: &WorkerState,
     rt: R,
@@ -248,36 +212,29 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
         setup.prior_session_id.trim().to_string()
     };
 
-    let reporter = ProgressReporter::start(
-        rt.clone(),
-        state.progress_client.clone(),
-        setup.review_id.to_string(),
-        setup.audit_id.to_string(),
-        setup.step,
-        resume_session.clone(),
-        setup.initial_stage,
-    )
-    .await;
+    let reporter =
+        HeartbeatReporter::start(rt.clone(), resume_session.clone(), setup.initial_stage).await;
 
-    let manifest = match setup.preloaded_manifest {
-        Some(m) => m,
-        None => match load_audit_manifest(state, setup.manifest_key).await {
-            Ok(m) => m,
-            Err(err) => {
-                reporter.close().await;
-                return Err(err);
-            }
-        },
+    let (bundle_root, manifest) = match state.skills_cache.refresh(&state.artifacts).await {
+        Ok(res) => res,
+        Err(err) => {
+            reporter.close().await;
+            return Err(ActivityError::from(std::io::Error::other(format!(
+                "refresh skills bundle: {err}"
+            ))));
+        }
     };
+    let candidate_skills = filter_bundle_skills(&manifest, setup.ctx, None, None);
+    let lens_slug = setup.step.lens().map(|lens| lens.as_str());
+    let staged_skills = filter_bundle_skills(&manifest, setup.ctx, setup.skill_filter, lens_slug);
 
-    let skills = select_skills(&manifest.skills, setup.step, setup.skill_filter.as_deref());
-    let ws = match prepare_job_workspace(
+    let ws = match materialize_repo_job(
         &state.config.work_root,
-        &state.cache,
         &state.artifacts,
-        &manifest,
+        &bundle_root,
+        setup.ctx,
         setup.step.node_key(),
-        &skills,
+        &staged_skills,
     )
     .await
     {
@@ -295,7 +252,7 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
         {
             Ok(home) => home,
             Err(err) => {
-                ws.cleanup_and_evict(&state.cache).await;
+                ws.cleanup().await;
                 reporter.close().await;
                 return Err(ActivityError::from(std::io::Error::other(format!(
                     "prepare isolated home: {err}"
@@ -320,7 +277,7 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
     .map_err(|e| e.to_string())
     .and_then(|r| r)
     {
-        ws.cleanup_and_evict(&state.cache).await;
+        ws.cleanup().await;
         reporter.close().await;
         return Err(ActivityError::from(std::io::Error::other(err)));
     }
@@ -332,8 +289,8 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
         bin,
         attempt,
         max_attempts,
-        token: Uuid::new_v4().simple().to_string(),
-        manifest,
+        ctx: setup.ctx.clone(),
+        candidate_skills,
         ws,
         iso_home,
         resume_session,
@@ -345,7 +302,7 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
     })
 }
 
-/// Uploads the prompt archive, pushes progress immediately, and runs `codex` with profile setup.
+/// Runs `codex` with reasoning-effort profile setup and fresh-session fallback.
 pub async fn run_codex_cli_job<R: ActivityRuntime>(
     state: &WorkerState,
     job: &CliJobHandle<R>,
@@ -369,8 +326,8 @@ pub async fn run_codex_cli_job<R: ActivityRuntime>(
         enable_subagents: true,
         codex_profile,
         prompt,
-        work_dir: job.ws.work_dir.clone(),
-        ref_dir: job.ws.snapshot_dir.clone(),
+        work_dir: job.ws.repo_dir.clone(),
+        ref_dir: job.ws.job_dir.clone(),
         skill_dirs: job.ws.skill_dirs.clone(),
         schema_path: Some(job.schema_path.clone()),
         out_file: Some(job.out_file.clone()),
@@ -378,10 +335,10 @@ pub async fn run_codex_cli_job<R: ActivityRuntime>(
         env: job.iso_home.env.clone(),
         agy_sandbox_flag: None,
     };
-    run_cli_with_archive_and_fallback(state, job, opts).await
+    run_cli_with_fallback(job, opts).await
 }
 
-/// Uploads the prompt archive, pushes progress immediately, and runs `agy`.
+/// Runs `agy` with fresh-session fallback.
 pub async fn run_agy_cli_job<R: ActivityRuntime>(
     state: &WorkerState,
     job: &CliJobHandle<R>,
@@ -395,8 +352,8 @@ pub async fn run_agy_cli_job<R: ActivityRuntime>(
         enable_subagents: false,
         codex_profile: String::new(),
         prompt,
-        work_dir: job.ws.work_dir.clone(),
-        ref_dir: job.ws.snapshot_dir.clone(),
+        work_dir: job.ws.repo_dir.clone(),
+        ref_dir: job.ws.job_dir.clone(),
         skill_dirs: job.ws.skill_dirs.clone(),
         schema_path: Some(job.schema_path.clone()),
         out_file: Some(job.out_file.clone()),
@@ -407,24 +364,13 @@ pub async fn run_agy_cli_job<R: ActivityRuntime>(
             .agy_allow_auto_agent_mode_without_sandbox
             .clone(),
     };
-    run_cli_with_archive_and_fallback(state, job, opts).await
+    run_cli_with_fallback(job, opts).await
 }
 
-async fn run_cli_with_archive_and_fallback<R: ActivityRuntime>(
-    state: &WorkerState,
+async fn run_cli_with_fallback<R: ActivityRuntime>(
     job: &CliJobHandle<R>,
     mut opts: ReviewerRunOptions,
 ) -> CliJobExecution {
-    let prompt_key = archive_prompt(state, job, opts.prompt.clone()).await;
-    if !prompt_key.is_empty() {
-        tracing::debug!(
-            audit_id = %job.manifest.audit_id,
-            step = job.step.node_key(),
-            prompt_key = %prompt_key,
-            "archived prompt in RustFS"
-        );
-    }
-
     let (run_cancel, bridge) = spawn_cancel_bridge(&job.rt);
     let mut run_res = run_reviewer_cli(&opts, &run_cancel, |sid, stage| {
         job.reporter.note_progress(sid, stage);
@@ -504,24 +450,20 @@ pub fn resolve_cli_result(
     }
 }
 
-/// Verifies reviewer findings against the snapshot on disk, uploads output JSON, and cleans up.
+/// Verifies findings against `repo/` and `before/`, returns inline `StepOutcome`, and cleans up.
 pub async fn finish_step_execution<R: ActivityRuntime>(
-    state: &WorkerState,
     job: CliJobHandle<R>,
     exec: CliJobExecution,
-    audit_id: &str,
-) -> Result<krakozhia_protocol::temporal::StepOutcome, ActivityError> {
-    use krakozhia_protocol::temporal::{StepFindingsOutput, StepOutcome};
-
+) -> Result<StepOutcome, ActivityError> {
     let step = job.step;
     let cli_res = match resolve_cli_result(job.attempt, job.max_attempts, exec.result) {
         Ok(res) => res,
         Err(ResolvedCliFailure::Cancelled) => {
-            job.cleanup(state).await;
+            job.cleanup().await;
             return Err(ActivityError::cancelled());
         }
         Err(ResolvedCliFailure::Terminal(error)) => {
-            job.cleanup(state).await;
+            job.cleanup().await;
             return Ok(StepOutcome::Failed {
                 step,
                 error,
@@ -531,56 +473,36 @@ pub async fn finish_step_execution<R: ActivityRuntime>(
             });
         }
         Err(ResolvedCliFailure::Retryable(err)) => {
-            job.cleanup(state).await;
+            job.cleanup().await;
             return Err(err);
         }
     };
 
-    let (summary_md, findings) =
-        match verify_findings_on_disk(&cli_res.final_text, &job.ws.snapshot_dir) {
-            Ok(out) => out,
-            Err(err) => {
-                let action = classify_output_failure(job.attempt, job.max_attempts, &err);
-                job.cleanup(state).await;
-                return match action {
-                    FailureAction::Terminal(error) => Ok(StepOutcome::Failed {
-                        step,
-                        error,
-                        session_id: exec.session_id,
-                        started_at: Some(exec.started_at),
-                        finished_at: Some(exec.finished_at),
-                    }),
-                    other => Err(failure_to_activity_error(other)),
-                };
-            }
-        };
-
-    job.reporter.push_now("Uploading findings").await;
-    let output_key =
-        match ArtifactKey::step_output(audit_id, step.node_key(), job.attempt, &job.token) {
-            Ok(k) => k,
-            Err(err) => {
-                job.cleanup(state).await;
-                return Err(non_retryable_invalid(err.to_string()));
-            }
-        };
-    let finding_count = findings.len();
-    let payload = StepFindingsOutput {
-        summary_md,
-        findings,
+    let (summary_md, findings) = match verify_findings_on_disk(&cli_res.final_text, &job.ws.job_dir)
+    {
+        Ok(out) => out,
+        Err(err) => {
+            let action = classify_output_failure(job.attempt, job.max_attempts, &err);
+            job.cleanup().await;
+            return match action {
+                FailureAction::Terminal(error) => Ok(StepOutcome::Failed {
+                    step,
+                    error,
+                    session_id: exec.session_id,
+                    started_at: Some(exec.started_at),
+                    finished_at: Some(exec.finished_at),
+                }),
+                other => Err(failure_to_activity_error(other)),
+            };
+        }
     };
-    if let Err(err) = state.artifacts.put_json(&output_key, &payload).await {
-        job.cleanup(state).await;
-        return Err(ActivityError::from(std::io::Error::other(format!(
-            "upload step output: {err}"
-        ))));
-    }
 
-    job.cleanup(state).await;
+    job.reporter.push_now("Returning findings").await;
+    job.cleanup().await;
     Ok(StepOutcome::Succeeded {
         step,
-        output_key: output_key.to_string(),
-        finding_count,
+        summary_md,
+        findings,
         session_id: exec.session_id,
         started_at: Some(exec.started_at),
         finished_at: Some(exec.finished_at),
@@ -648,11 +570,11 @@ pub fn non_retryable_invalid(message: String) -> ActivityError {
     )
 }
 
-/// Extracts and verifies raw reviewer findings against the snapshot on disk.
+/// Extracts and verifies raw reviewer findings against `repo/` and `before/` under `job_dir`.
 pub fn verify_findings_on_disk(
     raw_text: &str,
-    snapshot_dir: &Path,
-) -> Result<(String, Vec<krakozhia_protocol::temporal::VerifiedFinding>), String> {
+    job_dir: &Path,
+) -> Result<(String, Vec<VerifiedFinding>), String> {
     #[derive(serde::Deserialize)]
     struct RawReviewOutput {
         #[serde(default)]
@@ -665,76 +587,10 @@ pub fn verify_findings_on_disk(
     let verified = parsed
         .findings
         .iter()
-        .map(|f| krakozhia_review_graph::verify_and_normalize_finding_on_disk(f, snapshot_dir))
+        .map(|f| krakozhia_review_graph::verify_and_normalize_finding_on_disk(f, job_dir))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| err.message)?;
     Ok((parsed.summary_md.trim().to_string(), verified))
-}
-
-async fn archive_prompt<R: ActivityRuntime>(
-    state: &WorkerState,
-    job: &CliJobHandle<R>,
-    prompt_md: String,
-) -> String {
-    let Ok(key) = ArtifactKey::prompt_archive(
-        &job.manifest.audit_id,
-        job.step.node_key(),
-        job.attempt,
-        &job.token,
-    ) else {
-        return String::new();
-    };
-    let archive = PromptArchive {
-        prompt_md,
-        injected_context: job.ws.injected_context.clone(),
-    };
-    match state.artifacts.put_json_zst(&key, archive).await {
-        Ok(()) => key.to_string(),
-        Err(err) => {
-            tracing::warn!(
-                audit_id = %job.manifest.audit_id,
-                step = job.step.node_key(),
-                error = %err,
-                "failed to upload prompt archive"
-            );
-            String::new()
-        }
-    }
-}
-
-fn select_skills(
-    skills: &[AuditManifestSkill],
-    step: ReviewStep,
-    explicit_assigned: Option<&[String]>,
-) -> Vec<AuditManifestSkill> {
-    if let Some(assigned) = explicit_assigned
-        && !assigned.is_empty()
-    {
-        return skills
-            .iter()
-            .filter(|sk| {
-                assigned
-                    .iter()
-                    .any(|name| name.trim().eq_ignore_ascii_case(sk.name.trim()))
-            })
-            .cloned()
-            .collect();
-    }
-    let Some(lens) = step.lens() else {
-        return skills.to_vec();
-    };
-    let slug = lens.as_str();
-    skills
-        .iter()
-        .filter(|sk| {
-            sk.lenses.is_empty()
-                || sk
-                    .lenses
-                    .iter()
-                    .any(|item| item.trim().eq_ignore_ascii_case(slug))
-        })
-        .cloned()
-        .collect()
 }
 
 fn extract_session_id(run_res: &Result<ReviewerCliResult, RunnerError>, fallback: &str) -> String {

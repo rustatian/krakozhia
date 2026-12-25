@@ -15,11 +15,10 @@ chrono.workspace = true
 clap.workspace = true
 futures.workspace = true
 krakozhia-artifacts = { path = "../artifacts" }
-krakozhia-protocol = { path = "../protocol" }
+krakozhia-protocol = { path = "../protocol", features = ["temporal-client"] }
 krakozhia-review-graph = { path = "../review-graph" }
 libc.workspace = true
 regex.workspace = true
-reqwest = { workspace = true, features = ["gzip", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
 temporalio-client.workspace = true
@@ -34,8 +33,6 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-hex.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 
 [lints]

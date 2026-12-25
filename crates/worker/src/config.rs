@@ -4,10 +4,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use clap::Parser;
-use krakozhia_protocol::url::resolve_server_url;
+use krakozhia_protocol::temporal::DEFAULT_TEMPORAL_NAMESPACE;
 use thiserror::Error;
 
-const DEFAULT_TEMPORAL_NAMESPACE: &str = "default";
 /// Default Temporal reviewer task queue prefix.
 pub const DEFAULT_REVIEWER_QUEUE_PREFIX: &str = "krakozhia-review";
 const DEFAULT_WORK_ROOT: &str = "/work";
@@ -53,13 +52,11 @@ pub struct WorkerConfig {
     pub temporal_address: String,
     /// Temporal namespace.
     pub temporal_namespace: String,
-    /// Normalized Krakozhia HTTP server base URL.
-    pub server_url: String,
     /// Prefix used to derive reviewer activity task queues.
     pub reviewer_queue_prefix: String,
     /// Enabled reviewer backends in deterministic order.
     pub reviewers: Vec<ReviewerKind>,
-    /// Root directory for isolated homes, cache, and job workspaces.
+    /// Root directory for isolated homes, cached skills bundle, and job workspaces.
     pub work_root: PathBuf,
     /// `agy` executable name or path.
     pub agy_cmd: String,
@@ -106,8 +103,6 @@ struct CliArgs {
     temporal_address: Option<String>,
     #[arg(long)]
     temporal_namespace: Option<String>,
-    #[arg(long)]
-    url: Option<String>,
     #[arg(long)]
     reviewer_queue_prefix: Option<String>,
     #[arg(long, default_value = "agy,codex")]
@@ -173,12 +168,6 @@ pub fn parse_config_from(
         env.get("KRAKOZHIA_TEMPORAL_NAMESPACE").map(String::as_str),
         DEFAULT_TEMPORAL_NAMESPACE,
     );
-    let server_url = resolve_server_url(
-        cli.url.as_deref(),
-        env.get("KRAKOZHIA_URL").map(String::as_str),
-        None,
-    )
-    .map_err(|err| ConfigError::Invalid(format!("invalid server url: {err}")))?;
     let reviewer_queue_prefix = resolve_non_empty(
         cli.reviewer_queue_prefix.as_deref(),
         env.get("KRAKOZHIA_REVIEWER_QUEUE_PREFIX")
@@ -212,7 +201,6 @@ pub fn parse_config_from(
     Ok(ConfigOutcome::Run(Box::new(WorkerConfig {
         temporal_address,
         temporal_namespace,
-        server_url,
         reviewer_queue_prefix,
         reviewers,
         work_root: cli.work_root,

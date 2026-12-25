@@ -12,7 +12,7 @@ use crate::runner::{JobSetup, finish_step_execution, prepare_cli_job, run_codex_
 
 const DEFAULT_CODEX_MAX_ATTEMPTS: u32 = 3;
 
-/// Runs a full independent Codex code review, verifies anchors on disk, and uploads output.
+/// Runs a full independent Codex code review, verifies anchors on disk, and returns findings inline.
 pub async fn run_codex_review<R: ActivityRuntime>(
     state: &WorkerState,
     rt: R,
@@ -23,12 +23,8 @@ pub async fn run_codex_review<R: ActivityRuntime>(
         rt,
         ReviewerKind::Codex,
         JobSetup {
-            review_id: &input.review_id,
-            audit_id: &input.audit_id,
+            ctx: &input.ctx,
             step: ReviewStep::Codex,
-            manifest_key: &input.manifest_key,
-            mode: input.mode,
-            base_revision: input.base_revision,
             prior_session_id: &input.prior_session_id,
             initial_stage: "Running Codex review",
             schema_filename: "review_schema.json",
@@ -36,12 +32,11 @@ pub async fn run_codex_review<R: ActivityRuntime>(
             extra_file: None,
             default_max_attempts: DEFAULT_CODEX_MAX_ATTEMPTS,
             skill_filter: None,
-            preloaded_manifest: None,
         },
     )
     .await?;
 
-    let prompt = build_audit_prompt(&job.prompt_input(input.mode, input.base_revision));
+    let prompt = build_audit_prompt(&job.prompt_input());
     let exec = run_codex_cli_job(state, &job, prompt).await;
-    finish_step_execution(state, job, exec, &input.audit_id).await
+    finish_step_execution(job, exec).await
 }

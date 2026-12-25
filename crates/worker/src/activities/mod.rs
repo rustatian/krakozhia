@@ -17,7 +17,8 @@ use krakozhia_protocol::temporal::{
     ACTIVITY_SYNTHESIZE_FINDINGS, CodexReviewInput, GeneralReviewInput, PlanOutcome,
     PlanReviewInput, SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput,
 };
-use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, Url};
+use krakozhia_protocol::temporal_client::normalize_temporal_endpoint;
+use temporalio_client::{Client, ClientOptions, Connection, ConnectionOptions, TlsOptions, Url};
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use temporalio_sdk::runtime::worker_tuner::{FixedSizeSlotSupplier, TunerHolder};
@@ -25,8 +26,8 @@ use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{ReviewerKind, WorkerConfig, reviewer_task_queue};
-use crate::progress::{ProgressClient, TemporalActivityRuntime};
-use crate::workspace::LocalCache;
+use crate::progress::TemporalActivityRuntime;
+use crate::workspace::SkillsBundleCache;
 
 pub mod codex;
 pub mod planner;
@@ -40,10 +41,8 @@ const WORKER_GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(20 * 60);
 pub struct WorkerState {
     /// RustFS artifact store handle.
     pub artifacts: ArtifactStore,
-    /// Shared extraction cache with refcount leases.
-    pub cache: LocalCache,
-    /// Best-effort server progress reporter client.
-    pub progress_client: Option<ProgressClient>,
+    /// Single-bundle ETag-cached skills store.
+    pub skills_cache: SkillsBundleCache,
     /// Validated worker runtime configuration.
     pub config: WorkerConfig,
     /// Resolved CLI binary paths per reviewer backend.
@@ -216,15 +215,17 @@ pub async fn run_workers(
         resolved_bins.insert(kind, path);
     }
 
-    let progress_client = ProgressClient::new(&cfg.server_url).ok();
-    let target_str = if cfg.temporal_address.contains("://") {
-        cfg.temporal_address.clone()
+    let ep = normalize_temporal_endpoint(&cfg.temporal_address)?;
+    let target_url = Url::from_str(&ep.url)?;
+    let conn_opts = if ep.use_tls {
+        ConnectionOptions::new(target_url)
+            .tls_options(TlsOptions::default())
+            .build()
     } else {
-        format!("http://{}", cfg.temporal_address)
+        ConnectionOptions::new(target_url).build()
     };
-    let target_url = Url::from_str(&target_str)?;
     let runtime = Runtime::from_current_tokio(Default::default())?;
-    let connection = Connection::connect(ConnectionOptions::new(target_url).build()).await?;
+    let connection = Connection::connect(conn_opts).await?;
     let temporal_client = Client::new(
         connection,
         ClientOptions::new(cfg.temporal_namespace.clone()).build(),
@@ -232,8 +233,7 @@ pub async fn run_workers(
 
     let state = Arc::new(WorkerState {
         artifacts,
-        cache: LocalCache::new(&work_root),
-        progress_client,
+        skills_cache: SkillsBundleCache::new(&work_root),
         config: cfg.clone(),
         resolved_bins: Arc::new(resolved_bins),
     });
