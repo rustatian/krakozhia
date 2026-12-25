@@ -23,31 +23,25 @@
       "name": "python-rules",
       "source": "kb/skills",
       "languages": ["python"],
-      "lenses": ["correctness-security", "standards-simplification"]
+      "lenses": ["correctness-security", "standards-simplification", "tests-verification"]
     },
     {
       "name": "docs-and-pr-rules",
       "source": "kb/skills",
       "path_patterns": ["**/*.md", "**/*.mdx", "**/*.svg", ".github/**", "**/*.sh", "**/Makefile"],
-      "lenses": ["standards-simplification", "infra-ops"]
+      "lenses": ["standards-simplification", "tests-verification", "infra-ops"]
     },
     {
       "name": "rapira-rules",
       "source": "kb/skills",
       "project": "rapira",
-      "lenses": ["correctness-security", "standards-simplification", "tests-verification", "performance-systems"]
+      "lenses": ["correctness-security", "standards-simplification", "tests-verification", "performance-systems", "infra-ops"]
     },
     {
       "name": "roadrunner-rules",
       "source": "kb/skills",
       "project": "roadrunner",
-      "lenses": ["correctness-security", "standards-simplification", "tests-verification"]
-    },
-    {
-      "name": "roadrunner-release",
-      "source": "kb/skills",
-      "project": "roadrunner",
-      "lenses": ["standards-simplification", "infra-ops"]
+      "lenses": ["correctness-security", "standards-simplification", "tests-verification", "infra-ops"]
     },
     {
       "name": "redlamp-rules",
@@ -56,15 +50,10 @@
       "lenses": ["standards-simplification"]
     },
     {
-      "name": "security-audit",
-      "source": "$AGENTS_SKILLS",
-      "lenses": ["correctness-security"]
-    },
-    {
       "name": "use-modern-go",
       "source": "$AGENTS_SKILLS",
       "languages": ["go"],
-      "path_patterns": ["**/*.go"],
+      "path_patterns": ["**/*.go", "**/go.mod"],
       "lenses": ["correctness-security", "standards-simplification", "tests-verification"]
     },
     {
@@ -87,19 +76,6 @@
       "languages": ["go", "rust", "yaml"],
       "path_patterns": ["**/*temporal*", "**/*workflow*", "**/workflows/**", "**/temporal/**"],
       "lenses": ["infra-ops", "standards-simplification"]
-    },
-    {
-      "name": "rapira-release",
-      "source": "$AGENTS_SKILLS",
-      "project": "rapira",
-      "lenses": ["standards-simplification", "infra-ops"]
-    },
-    {
-      "name": "swiftui-pro",
-      "source": "$AGENTS_SKILLS",
-      "languages": ["swift"],
-      "path_patterns": ["**/*.swift"],
-      "lenses": ["standards-simplification"]
     },
     {
       "name": "swift-concurrency-pro",
@@ -132,43 +108,36 @@
     {
       "name": "terraform-test",
       "source": "$AGENTS_SKILLS",
-      "languages": ["hcl", "terraform"],
+      "languages": ["terraform"],
       "path_patterns": ["**/*.tftest.hcl", "**/terraform/**"],
       "lenses": ["tests-verification", "infra-ops"]
     },
     {
       "name": "aws-iam",
       "source": "$AGENTS_SKILLS",
-      "languages": ["hcl", "json", "terraform", "yaml"],
+      "languages": ["terraform", "json", "yaml"],
       "path_patterns": ["**/*iam*", "**/*policy*.json", "**/*.tf", "**/terraform/**"],
       "lenses": ["correctness-security", "infra-ops"]
     },
     {
       "name": "securing-s3-buckets",
       "source": "$AGENTS_SKILLS",
-      "languages": ["hcl", "json", "terraform", "yaml"],
+      "languages": ["terraform", "json", "yaml"],
       "path_patterns": ["**/*s3*", "**/*.tf", "**/terraform/**"],
       "lenses": ["correctness-security", "infra-ops"]
     },
     {
       "name": "route53",
       "source": "$AGENTS_SKILLS",
-      "languages": ["hcl", "terraform", "yaml"],
+      "languages": ["terraform", "yaml"],
       "path_patterns": ["**/*route53*", "**/*dns*", "**/*.tf", "**/terraform/**"],
       "lenses": ["infra-ops"]
     },
     {
       "name": "promql",
       "source": "$AGENTS_SKILLS",
-      "languages": ["yaml"],
+      "languages": ["yaml", "json"],
       "path_patterns": ["**/*alert*", "**/*grafana*", "**/*metrics*", "**/*prometheus*", "**/*rule*.yaml"],
-      "lenses": ["infra-ops"]
-    },
-    {
-      "name": "grafana-oss",
-      "source": "$AGENTS_SKILLS",
-      "languages": ["json", "yaml"],
-      "path_patterns": ["**/*grafana*", "**/dashboards/**", "**/provisioning/**"],
       "lenses": ["infra-ops"]
     },
     {
@@ -212,13 +181,6 @@
       "languages": ["swift"],
       "path_patterns": ["**/*Tests.swift", "**/Tests/**/*.swift"],
       "lenses": ["tests-verification"]
-    },
-    {
-      "name": "audit-xcode-security-settings",
-      "source": "$AGENTS_SKILLS/xcode-skills",
-      "languages": ["swift", "c", "cpp"],
-      "path_patterns": ["**/*.xcconfig", "**/*.pbxproj", "**/*.swift"],
-      "lenses": ["correctness-security"]
     },
     {
       "name": "xctrace",

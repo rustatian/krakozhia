@@ -90,7 +90,7 @@ class RequireLanguageSkillsHookTest(unittest.TestCase):
         go_rules = str(home / ".agents/skills/go-rules/SKILL.md")
         modern_go = str(home / ".agents/skills/use-modern-go/SKILL.md")
         swift_rules = str(home / ".agents/skills/swift-rules/SKILL.md")
-        swiftui_pro = str(home / ".agents/skills/swiftui-pro/SKILL.md")
+        swiftdata_pro = str(home / ".agents/skills/swiftdata-pro/SKILL.md")
         swiftui_spec = str(home / ".agents/skills/xcode-skills/swiftui-specialist/SKILL.md")
         modern_go_cmd = f"sh {home / '.agents/skills/use-modern-go/scripts/run-tool.sh'} list --file-path foo.go"
 
@@ -119,6 +119,20 @@ class RequireLanguageSkillsHookTest(unittest.TestCase):
                 (
                     "rust_with_rules_read_allows",
                     "/repo/src/lib.rs",
+                    [make_read_entry(rust_rules)],
+                    "allow",
+                    [],
+                ),
+                (
+                    "cpp_without_reads_denies",
+                    "/repo/src/native.cpp",
+                    [],
+                    "deny",
+                    ["rust-c-rules/SKILL.md"],
+                ),
+                (
+                    "hpp_with_rules_read_allows",
+                    "/repo/include/api.hpp",
                     [make_read_entry(rust_rules)],
                     "allow",
                     [],
@@ -181,9 +195,9 @@ class RequireLanguageSkillsHookTest(unittest.TestCase):
                     ["swift-rules/SKILL.md"],
                 ),
                 (
-                    "swift_with_swiftui_pro_allows",
+                    "swift_with_swiftdata_pro_allows",
                     "/repo/App/View.swift",
-                    [make_read_entry(swift_rules), make_read_entry(swiftui_pro)],
+                    [make_read_entry(swift_rules), make_read_entry(swiftdata_pro)],
                     "allow",
                     [],
                 ),

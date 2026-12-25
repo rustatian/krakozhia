@@ -26,7 +26,7 @@ Temporal `ReviewWorkflow` (`review-{review_id}`) is the single source of truth a
 - **Visibility memos**: `ReviewWorkflow` updates memo key `summary` (`ReviewSummary`) on initialization, plan completion, each step completion, and updates so `ktui` and `krakozhia review list` read all reviews in one `list_workflows` RPC.
 - **Inline activity results**: All 8 worker activities (`plan_review`, `review_general`, 5 typed specialists, and `synthesize_findings`) return `PlanOutcome`, `StepOutcome`, and `SynthesisOutcome` directly through Temporal with zero step-output or prompt objects in RustFS and zero HTTP progress callbacks.
 - **Model configuration**: Every review step defaults to `gemini-4-neon-high` with `high` reasoning effort, configurable per review through `ReviewModelConfig` (`--model` on `krakozhia review push`).
-- **Two RustFS object patterns**: RustFS bucket `krakozhia` stores only `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst` (containing `meta.json`, `diff.patch`, optional `DESIGN_DOC.md`, full tracked `repo/`, and pre-change `before/`) and `skills/bundle.tar.zst` (containing `manifest.json` and 34 review skills).
+- **Two RustFS object patterns**: RustFS bucket `krakozhia` stores only `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst` (containing `meta.json`, `diff.patch`, optional `DESIGN_DOC.md`, full tracked `repo/`, and pre-change `before/`) and `skills/bundle.tar.zst` (containing `manifest.json` and 28 review skills).
 
 Workflow sequence:
 
@@ -52,9 +52,9 @@ Personal engineering rules and domain skills live as plain Git-tracked Markdown 
 - `kb/AGENTS.md`: compact always-on global rules (symlink to `~/.gemini/AGENTS.md`).
 - `kb/rules/language-skills.md`: compact always-on rule for loading Rust, Go, and Swift skills and passing exact paths to subagents (symlink to `~/.gemini/config/rules/language-skills.md`).
 - `kb/hooks/require-language-skills.py`: `PreToolUse` hook that blocks Rust, Go, and Swift edits until the required skills are loaded in the current context (symlink to `~/.gemini/config/hooks/require-language-skills.py`).
-- `kb/skills/<name>/SKILL.md`: focused on-demand skills for Go, Rust/C, Python, Swift, docs/PR rules, Rapira, Redlamp, RoadRunner, and RoadRunner releases (symlink into `~/.agents/skills/<name>`).
+- `kb/skills/<name>/SKILL.md`: focused on-demand skills for Go, Rust/C, Python, Swift, docs/PR rules, Rapira, Rapira releases, Redlamp, RoadRunner, and RoadRunner releases (symlink into `~/.agents/skills/<name>`).
 - `kb/overlays/<name>.md`: optional per-skill overlay notes merged into `SKILL.md` when packing `skills/bundle.tar.zst`.
-- `kb/review-skills.json`: manifest describing 34 packaged skills (9 from `kb/skills`, 19 from `$AGENTS_SKILLS`, and 6 from `$AGENTS_SKILLS/xcode-skills`).
+- `kb/review-skills.json`: manifest describing 28 packaged skills (8 from `kb/skills`, 15 from `$AGENTS_SKILLS`, and 5 from `$AGENTS_SKILLS/xcode-skills`).
 - `kb/sync-review-skills.sh`: minimal POSIX shell wrapper invoking `krakozhia skills upload --manifest kb/review-skills.json "$@"`.
 - `skills/krakozhia/SKILL.md`: lean workflow skill for Temporal-native code reviews and the KB MCP server.
 

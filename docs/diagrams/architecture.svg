@@ -110,7 +110,7 @@
   <text x="446" y="407" class="mono code">reviews/{id}/rev-{n}-{attempt}.tar.zst</text>
   <text x="446" y="422" class="sans muted">meta.json, diff.patch, repo/, before/</text>
   <text x="446" y="436" class="sans muted">optional DESIGN_DOC.md</text>
-  <text x="446" y="453" class="mono code">skills/bundle.tar.zst (34 skills)</text>
+  <text x="446" y="453" class="mono code">skills/bundle.tar.zst (28 skills)</text>
 
   <!-- Column 3A (Cluster): PostgreSQL 19 -->
   <rect x="772" y="112" width="304" height="104" rx="10" fill="#ffffff" stroke="#b69cd9" stroke-width="1.5"/>

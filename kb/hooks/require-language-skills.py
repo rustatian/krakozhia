@@ -6,18 +6,17 @@ import os
 import sys
 from pathlib import Path
 
-RUST_EXTENSIONS = frozenset({".rs", ".c", ".h"})
+RUST_EXTENSIONS = frozenset({".rs", ".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"})
 RUST_FILENAMES = frozenset({"Cargo.toml"})
 GO_EXTENSIONS = frozenset({".go"})
 GO_FILENAMES = frozenset({"go.mod"})
 SWIFT_EXTENSIONS = frozenset({".swift", ".xcconfig", ".pbxproj"})
 
-READ_TOOLS = frozenset({"read_file", "view_file"})
+READ_TOOLS = frozenset({"read_file"})
 SUBAGENT_TOOLS = frozenset({"invoke_subagent", "run_workflow"})
 PATH_ARG_KEYS = ("Path", "path", "TargetFile", "target_file")
 
 SWIFT_DOMAIN_PREFIXES = (
-    ".agents/skills/swiftui-pro/",
     ".agents/skills/swift-concurrency-pro/",
     ".agents/skills/swiftdata-pro/",
     ".agents/skills/xcode-skills/",
