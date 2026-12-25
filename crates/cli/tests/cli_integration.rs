@@ -148,6 +148,58 @@ async fn gitdiff_blocks_secret_in_changed_file_before_upload() {
     let msg = err.to_string();
     assert!(msg.contains("github-token"), "unexpected error: {msg}");
     assert!(!msg.contains(fake_token), "error leaked secret: {msg}");
+
+    // Removing a previously committed secret still blocks via before/ and diff.patch scanning.
+    let base_with_secret = run_git(repo.path(), &["rev-parse", "HEAD"]);
+    fs::write(repo.path().join("config.txt"), "token = redacted\n").expect("redact secret");
+    run_git(repo.path(), &["add", "config.txt"]);
+    run_git(repo.path(), &["commit", "-m", "chore: remove token"]);
+    let head_redacted = run_git(repo.path(), &["rev-parse", "HEAD"]);
+    let before_err = collect_review_snapshot(&ReviewOptions {
+        work_dir: Some(repo.path().to_path_buf()),
+        range: Some(format!("{base_with_secret}..{head_redacted}")),
+        ..Default::default()
+    })
+    .await
+    .expect_err("secret in before/ must be blocked");
+    assert!(
+        before_err.to_string().contains("(before)"),
+        "expected before/ secret hit, got: {before_err}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn working_tree_mode_does_not_follow_intermediate_directory_symlinks() {
+    let repo = init_test_repo();
+    let outside = TempDir::new().expect("create outside dir");
+    fs::write(outside.path().join("secret.txt"), "outside-secret\n").expect("write outside");
+
+    // Track a normal directory in git, then replace it on disk with a symlink outside repo_root.
+    fs::create_dir_all(repo.path().join("linked")).expect("create linked dir");
+    fs::write(repo.path().join("linked/secret.txt"), "inside\n").expect("write inside");
+    run_git(repo.path(), &["add", "linked/secret.txt"]);
+    run_git(repo.path(), &["commit", "-m", "add linked dir"]);
+
+    fs::remove_dir_all(repo.path().join("linked")).expect("remove dir");
+    std::os::unix::fs::symlink(outside.path(), repo.path().join("linked")).expect("symlink dir");
+    fs::write(repo.path().join("README.md"), "touched\n").expect("touch readme");
+
+    let wt = collect_review_snapshot(&ReviewOptions {
+        work_dir: Some(repo.path().to_path_buf()),
+        working_tree: true,
+        base: Some("main".to_string()),
+        ..Default::default()
+    })
+    .await
+    .expect("collect working tree");
+    assert!(
+        !wt.snapshot_input
+            .repo_files
+            .iter()
+            .any(|f| f.rel_path == "linked/secret.txt"),
+        "must not read files through intermediate directory symlink"
+    );
 }
 
 #[tokio::test]

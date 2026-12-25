@@ -10,7 +10,6 @@ pub(super) struct GitDiffEntry {
     pub(super) old_path: String,
     pub(super) change_type: FileChangeType,
     pub(super) before_sha: String,
-    pub(super) after_sha: String,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -48,7 +47,6 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
             bail!("invalid git diff --raw metadata token {meta:?}");
         }
         let before_sha = normalize_git_blob_sha(fields[2]);
-        let after_sha = normalize_git_blob_sha(fields[3]);
         let status = fields[4];
 
         match status.as_bytes()[0] {
@@ -68,7 +66,6 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
                         FileChangeType::Renamed
                     },
                     before_sha,
-                    after_sha,
                 });
             }
             b'A' => {
@@ -80,7 +77,6 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
                     old_path: String::new(),
                     change_type: FileChangeType::Added,
                     before_sha,
-                    after_sha,
                 });
                 idx += 1;
             }
@@ -93,7 +89,6 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
                     old_path: String::new(),
                     change_type: FileChangeType::Deleted,
                     before_sha,
-                    after_sha,
                 });
                 idx += 1;
             }
@@ -106,7 +101,6 @@ pub(super) fn parse_git_raw(raw: &[u8]) -> Result<Vec<GitDiffEntry>> {
                     old_path: String::new(),
                     change_type: FileChangeType::Modified,
                     before_sha,
-                    after_sha,
                 });
                 idx += 1;
             }
@@ -159,16 +153,12 @@ pub(super) fn parse_git_numstat(raw: &[u8]) -> HashMap<String, GitNumstatEntry> 
 }
 
 pub(super) fn parse_git_null_list(raw: &[u8]) -> Vec<String> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
     let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
-    let parts: Vec<&[u8]> = trimmed.split(|b| *b == 0).collect();
-    if parts.len() == 1 && parts[0].is_empty() {
+    if trimmed.is_empty() {
         return Vec::new();
     }
-    parts
-        .into_iter()
+    trimmed
+        .split(|b| *b == 0)
         .map(|part| String::from_utf8_lossy(part).into_owned())
         .collect()
 }

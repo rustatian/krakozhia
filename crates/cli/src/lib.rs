@@ -9,7 +9,9 @@ use std::io::Write;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use krakozhia_artifacts::{ArtifactStore, S3Config};
-use krakozhia_protocol::temporal::{DEFAULT_TEMPORAL_ADDRESS, DEFAULT_TEMPORAL_NAMESPACE};
+use krakozhia_protocol::temporal::{
+    DEFAULT_TEMPORAL_ADDRESS, DEFAULT_TEMPORAL_NAMESPACE, WORKFLOW_QUEUE,
+};
 use krakozhia_protocol::temporal_client::ReviewTemporalClient;
 
 use crate::review::ReviewCommand;
@@ -24,6 +26,8 @@ pub struct RunEnv<'a> {
     pub temporal_address: Option<&'a str>,
     /// Optional `KRAKOZHIA_TEMPORAL_NAMESPACE` environment variable value.
     pub temporal_namespace: Option<&'a str>,
+    /// Optional `KRAKOZHIA_TEMPORAL_TASK_QUEUE` environment variable value.
+    pub temporal_task_queue: Option<&'a str>,
     /// Optional `KRAKOZHIA_S3_ENDPOINT` environment variable value.
     pub s3_endpoint: Option<&'a str>,
     /// Standard output writer.
@@ -46,6 +50,10 @@ struct Cli {
     /// Temporal namespace override.
     #[arg(long = "temporal-namespace", global = true)]
     temporal_namespace: Option<String>,
+
+    /// Temporal workflow task queue override.
+    #[arg(long = "temporal-task-queue", global = true)]
+    temporal_task_queue: Option<String>,
 
     /// RustFS S3 endpoint override.
     #[arg(long = "s3-endpoint", global = true)]
@@ -91,7 +99,12 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
         env.temporal_namespace,
         DEFAULT_TEMPORAL_NAMESPACE,
     );
-    let s3_override = cli.s3_endpoint.as_deref().or(env.s3_endpoint);
+    let temporal_task_queue = resolve_value(
+        cli.temporal_task_queue.as_deref(),
+        env.temporal_task_queue,
+        WORKFLOW_QUEUE,
+    );
+    let s3_override = resolve_optional(cli.s3_endpoint.as_deref(), env.s3_endpoint);
 
     match cli.command {
         Command::Skills { command } => match command {
@@ -112,33 +125,86 @@ pub async fn run(args: &[String], env: &mut RunEnv<'_>) -> Result<()> {
             } else {
                 None
             };
-            review::execute(command, &temporal, artifacts.as_ref(), env.stdout).await
+            review::execute(
+                command,
+                &temporal,
+                &temporal_task_queue,
+                artifacts.as_ref(),
+                env.stdout,
+            )
+            .await
         }
     }
 }
 
-/// Initializes the RustFS S3 store with `DEFAULT_S3_ENDPOINT` as the endpoint fallback.
+/// Initializes the RustFS S3 store with CLI flag > env var > `DEFAULT_S3_ENDPOINT` precedence.
 pub fn load_artifact_store(s3_endpoint_override: Option<&str>) -> Result<ArtifactStore> {
-    let endpoint_fallback = s3_endpoint_override
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(DEFAULT_S3_ENDPOINT)
-        .to_string();
-    let cfg = S3Config::from_lookup(|name| match name {
-        "KRAKOZHIA_S3_ENDPOINT" => std::env::var(name)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| Some(endpoint_fallback.clone())),
-        _ => std::env::var(name).ok(),
-    })
-    .context("invalid KRAKOZHIA_S3_* configuration")?;
+    let cfg = resolve_s3_config(s3_endpoint_override, |name| std::env::var(name).ok())?;
     ArtifactStore::from_s3(&cfg).context("initialize RustFS store")
 }
 
-fn resolve_value(flag: Option<&str>, env_val: Option<&str>, default: &str) -> String {
+/// Resolves `S3Config` using explicit override > `KRAKOZHIA_S3_ENDPOINT` > `DEFAULT_S3_ENDPOINT`.
+pub fn resolve_s3_config(
+    s3_endpoint_override: Option<&str>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<S3Config> {
+    let explicit = s3_endpoint_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    S3Config::from_lookup(|name| match name {
+        "KRAKOZHIA_S3_ENDPOINT" => explicit
+            .clone()
+            .or_else(|| lookup(name).filter(|v| !v.trim().is_empty()))
+            .or_else(|| Some(DEFAULT_S3_ENDPOINT.to_string())),
+        _ => lookup(name),
+    })
+    .context("invalid KRAKOZHIA_S3_* configuration")
+}
+
+fn resolve_optional<'a>(flag: Option<&'a str>, env_val: Option<&'a str>) -> Option<&'a str> {
     flag.map(str::trim)
         .filter(|v| !v.is_empty())
         .or_else(|| env_val.map(str::trim).filter(|v| !v.is_empty()))
+}
+
+fn resolve_value(flag: Option<&str>, env_val: Option<&str>, default: &str) -> String {
+    resolve_optional(flag, env_val)
         .unwrap_or(default)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_s3_config_prefers_flag_over_env_over_default() {
+        let base_lookup = |env_ep: Option<&str>| {
+            let owned = env_ep.map(str::to_string);
+            move |key: &str| match key {
+                "KRAKOZHIA_S3_ENDPOINT" => owned.clone(),
+                "KRAKOZHIA_S3_ACCESS_KEY" => Some("ak".to_string()),
+                "KRAKOZHIA_S3_SECRET_KEY" => Some("sk".to_string()),
+                _ => None,
+            }
+        };
+
+        let flag_wins = resolve_s3_config(
+            resolve_optional(Some("https://flag.example"), Some("https://env.example")),
+            base_lookup(Some("https://env.example")),
+        )
+        .unwrap();
+        assert_eq!(flag_wins.endpoint, "https://flag.example");
+
+        let empty_flag_falls_back_to_env = resolve_s3_config(
+            resolve_optional(Some("   "), Some("https://env.example")),
+            base_lookup(Some("https://env.example")),
+        )
+        .unwrap();
+        assert_eq!(empty_flag_falls_back_to_env.endpoint, "https://env.example");
+
+        let default_used = resolve_s3_config(None, base_lookup(None)).unwrap();
+        assert_eq!(default_used.endpoint, DEFAULT_S3_ENDPOINT);
+    }
 }

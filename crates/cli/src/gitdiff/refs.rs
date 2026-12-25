@@ -302,10 +302,8 @@ fn parse_github_remote_url(raw_url: &str) -> String {
     } else {
         return String::new();
     };
-    let clean = path
-        .trim_start_matches('/')
-        .trim_end_matches('/')
-        .trim_end_matches(".git");
+    let stripped = path.trim_start_matches('/').trim_end_matches('/');
+    let clean = stripped.strip_suffix(".git").unwrap_or(stripped);
     let Some((owner, repo)) = clean.split_once('/') else {
         return String::new();
     };

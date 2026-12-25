@@ -20,7 +20,6 @@ clap.workspace = true
 hex.workspace = true
 krakozhia-artifacts = { path = "../artifacts" }
 krakozhia-protocol = { path = "../protocol", features = ["temporal-client"] }
-krakozhia-review-graph = { path = "../review-graph" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -29,6 +28,9 @@ uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [lints]
 workspace = true

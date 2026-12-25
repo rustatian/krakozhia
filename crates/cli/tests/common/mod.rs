@@ -1,6 +1,4 @@
-#![allow(dead_code)] // Shared across CLI integration test binaries.
-
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use krakozhia::{RunEnv, run};
@@ -9,15 +7,6 @@ use tempfile::TempDir;
 pub struct CliRunOutput {
     pub result: anyhow::Result<()>,
     pub stdout: String,
-    pub stderr: String,
-}
-
-pub struct CwdGuard(pub PathBuf);
-
-impl Drop for CwdGuard {
-    fn drop(&mut self) {
-        let _ = std::env::set_current_dir(&self.0);
-    }
 }
 
 pub fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -52,6 +41,7 @@ pub async fn run_cli(args: &[&str]) -> CliRunOutput {
         let mut env = RunEnv {
             temporal_address: None,
             temporal_namespace: None,
+            temporal_task_queue: None,
             s3_endpoint: None,
             stdout: &mut stdout,
             stderr: &mut stderr,
@@ -61,6 +51,5 @@ pub async fn run_cli(args: &[&str]) -> CliRunOutput {
     CliRunOutput {
         result,
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     }
 }

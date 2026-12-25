@@ -77,7 +77,7 @@ struct UploadSummary {
 struct SkillWalkState {
     files: Vec<ReviewSkillFilePayload>,
     total_bytes: u64,
-    skill_md: Option<Vec<u8>>,
+    skill_md_index: Option<usize>,
 }
 
 /// Validates and packs `skills/bundle.tar.zst` locally without uploading.
@@ -134,13 +134,13 @@ fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<(bytes::Bytes, Up
         let mut walk = SkillWalkState {
             files: Vec::new(),
             total_bytes: 0,
-            skill_md: None,
+            skill_md_index: None,
         };
         walk_skill_dir(&name, &resolved_dir, &resolved_dir, &mut walk)?;
-        let Some(skill_md) = walk.skill_md else {
+        let Some(skill_md_idx) = walk.skill_md_index else {
             bail!("skill {name:?} missing {SKILL_MAIN_FILE}");
         };
-        let fm = validate_skill_frontmatter(&name, &skill_md)?;
+        let fm = validate_skill_frontmatter(&name, &walk.files[skill_md_idx].content)?;
         walk.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
         let overlay_md = if entry.overlay.trim().is_empty() {
@@ -353,10 +353,10 @@ fn walk_skill_dir(
         }
 
         let content = fs::read(&path).with_context(|| format!("read {:?}", path))?;
-        if rel_slash == SKILL_MAIN_FILE {
-            state.skill_md = Some(content.clone());
-        }
         let sha256 = hex::encode(Sha256::digest(&content));
+        if rel_slash == SKILL_MAIN_FILE {
+            state.skill_md_index = Some(state.files.len());
+        }
         state.files.push(ReviewSkillFilePayload {
             rel_path: rel_slash,
             content,
@@ -417,4 +417,138 @@ fn normalize_lenses(raw: &[String]) -> Result<Vec<String>> {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+#[cfg(test)]
+mod tests {
+    use krakozhia_artifacts::extract_skills_bundle;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn write_valid_skill(root: &Path, name: &str, description: &str) -> PathBuf {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(SKILL_MAIN_FILE),
+            format!("---\nname: {name}\ndescription: {description}\n---\nBody\n"),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn build_bundle_merges_overlay_and_rejects_invalid_skills() {
+        let tmp = TempDir::new().unwrap();
+        let skills_root = tmp.path().join("skills");
+        write_valid_skill(&skills_root, "alpha", "Alpha skill");
+        let overlay = tmp.path().join("alpha.md");
+        fs::write(&overlay, "Extra overlay rule\n").unwrap();
+
+        let manifest = tmp.path().join("manifest.json");
+        fs::write(
+            &manifest,
+            serde_json::json!({
+                "skills": [{
+                    "name": "alpha",
+                    "source": skills_root.to_str().unwrap(),
+                    "overlay": overlay.to_str().unwrap()
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (packed, summary) = build_bundle(&manifest, true).unwrap();
+        assert_eq!(summary.skill_count, 1);
+        let extract_dir = tmp.path().join("out");
+        let extracted = extract_skills_bundle(&packed, &extract_dir).unwrap();
+        assert_eq!(extracted.skills[0].name, "alpha");
+        let merged = fs::read_to_string(extract_dir.join("alpha/SKILL.md")).unwrap();
+        assert!(merged.contains("Extra overlay rule"));
+
+        // Duplicate skill names are rejected.
+        fs::write(
+            &manifest,
+            serde_json::json!({
+                "skills": [
+                    { "name": "alpha", "source": skills_root.to_str().unwrap() },
+                    { "name": "alpha", "source": skills_root.to_str().unwrap() }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            build_bundle(&manifest, true)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate skill")
+        );
+
+        // Frontmatter name mismatch is rejected.
+        let mismatch_dir = skills_root.join("mismatch");
+        fs::create_dir_all(&mismatch_dir).unwrap();
+        fs::write(
+            mismatch_dir.join(SKILL_MAIN_FILE),
+            "---\nname: wrong\ndescription: desc\n---\nBody\n",
+        )
+        .unwrap();
+        fs::write(
+            &manifest,
+            serde_json::json!({
+                "skills": [{ "name": "mismatch", "source": skills_root.to_str().unwrap() }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            build_bundle(&manifest, true)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
+
+        // File exceeding MAX_SKILL_FILE_BYTES is rejected.
+        let huge_dir = write_valid_skill(&skills_root, "huge", "Too large");
+        fs::write(
+            huge_dir.join("big.txt"),
+            vec![b'x'; MAX_SKILL_FILE_BYTES + 1],
+        )
+        .unwrap();
+        fs::write(
+            &manifest,
+            serde_json::json!({
+                "skills": [{ "name": "huge", "source": skills_root.to_str().unwrap() }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            build_bundle(&manifest, true)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds")
+        );
+
+        // Nested symlink inside skill directory is rejected.
+        #[cfg(unix)]
+        {
+            let link_dir = write_valid_skill(&skills_root, "linked", "Has symlink");
+            std::os::unix::fs::symlink("/etc/hosts", link_dir.join("escape.txt")).unwrap();
+            fs::write(
+                &manifest,
+                serde_json::json!({
+                    "skills": [{ "name": "linked", "source": skills_root.to_str().unwrap() }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(
+                build_bundle(&manifest, true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("nested symlink")
+            );
+        }
+    }
 }

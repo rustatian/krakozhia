@@ -8,7 +8,9 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::{Args, Subcommand};
 use krakozhia_artifacts::{ArtifactKey, ArtifactStore, pack_repo_snapshot_tar_zst_async};
-use krakozhia_protocol::audit::{ReviewAuditStatus, ReviewerScope, TriageDecisionInput};
+use krakozhia_protocol::audit::ReviewerScope;
+use krakozhia_protocol::audit::TriageDecisionInput;
+use krakozhia_protocol::error::validate_review_id;
 use krakozhia_protocol::finding::{ReviewFindingHumanDecision, ReviewFindingTriageStatus};
 use krakozhia_protocol::review::{Review, ReviewStatus, ReviewSummary, RevisionStatus};
 use krakozhia_protocol::secrets::scan_secrets;
@@ -16,15 +18,14 @@ use krakozhia_protocol::temporal::{
     PushRevisionInput, ReviewPhase, ReviewWorkflowInput, ReviewWorkflowState, SubmitTriageInput,
 };
 use krakozhia_protocol::temporal_client::{ReviewTemporalClient, TemporalClientError};
-use krakozhia_review_graph::{
-    build_review_file_bundles, evaluate_gate_with_bundles, render_review_bundles_md,
-};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::gitdiff::{ReviewOptions, collect_review_snapshot};
+use crate::gitdiff::{ReviewOptions, collect_review_snapshot, evaluate_diff_gate};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_MARKDOWN_FLAG_BYTES: usize = 256 * 1024;
+const MAX_TRIAGE_JSON_BYTES: u64 = 4 << 20;
 
 /// Review command group.
 #[derive(Debug, Subcommand)]
@@ -71,7 +72,7 @@ pub struct PushArgs {
     #[arg(long = "design-doc")]
     pub design_doc: Option<String>,
     /// Inline Markdown summary for the revision.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "summary_file")]
     pub summary: Option<String>,
     /// Local Markdown file containing the revision summary.
     #[arg(long = "summary-file")]
@@ -176,13 +177,14 @@ struct TriageFilePayload {
 pub async fn execute(
     command: ReviewCommand,
     temporal: &ReviewTemporalClient,
+    temporal_task_queue: &str,
     artifacts: Option<&ArtifactStore>,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
     match command {
         ReviewCommand::Push(args) => {
             let store = artifacts.ok_or_else(|| anyhow::anyhow!("RustFS store required"))?;
-            run_push(*args, temporal, store, stdout).await
+            run_push(*args, temporal, temporal_task_queue, store, stdout).await
         }
         ReviewCommand::Triage(args) => run_triage(args, temporal, stdout).await,
         ReviewCommand::Watch(args) => run_watch(args, temporal, stdout).await,
@@ -197,6 +199,7 @@ pub async fn execute(
 async fn run_push(
     args: PushArgs,
     temporal: &ReviewTemporalClient,
+    temporal_task_queue: &str,
     artifacts: &ArtifactStore,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
@@ -208,7 +211,8 @@ async fn run_push(
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
-        .map(str::to_string);
+        .map(parse_review_id)
+        .transpose()?;
 
     let (review_id, revision) = match &existing_id {
         Some(id) => {
@@ -233,15 +237,16 @@ async fn run_push(
         }
     };
 
-    let design_doc_md = read_and_scan_optional_file(args.design_doc.as_deref(), "--design-doc")?;
-    let summary_md = if let Some(path) = args.summary_file.as_deref() {
-        read_and_scan_optional_file(Some(path), "--summary-file")?
+    let design_doc_md =
+        read_and_scan_optional_file_async(args.design_doc.clone(), "--design-doc").await?;
+    let summary_md = if let Some(path) = args.summary_file.clone() {
+        read_and_scan_optional_file_async(Some(path), "--summary-file").await?
     } else {
         scan_inline_text(args.summary.as_deref(), "--summary")?
     };
     let step_summary_md = scan_inline_text(args.step_summary.as_deref(), "--step-summary")?;
 
-    let snap = collect_review_snapshot(&ReviewOptions {
+    let mut snap = collect_review_snapshot(&ReviewOptions {
         work_dir: None,
         project: args.project,
         base: args.base,
@@ -251,18 +256,21 @@ async fn run_push(
     })
     .await?;
 
-    let bundled = build_review_file_bundles(&snap.changed_review_files);
-    let bundles_md = render_review_bundles_md(&bundled.bundles, &bundled.skipped);
-    let gate = evaluate_gate_with_bundles(&bundled, None);
+    let gate = evaluate_diff_gate(&snap.snapshot_input.meta.changed_files);
+    snap.snapshot_input.design_doc_md = design_doc_md.clone();
 
     let snapshot_key = ArtifactKey::revision_snapshot(&review_id, revision)?;
     let archive_bytes = pack_repo_snapshot_tar_zst_async(snap.snapshot_input)
         .await
         .context("pack full-repo snapshot")?;
     artifacts
-        .put_bytes(&snapshot_key, archive_bytes)
+        .put_bytes_create(&snapshot_key, archive_bytes)
         .await
-        .with_context(|| format!("upload snapshot {snapshot_key}"))?;
+        .with_context(|| {
+            format!(
+                "upload snapshot {snapshot_key} (a concurrent push may have already claimed revision {revision})"
+            )
+        })?;
 
     let source_agent = if args.agent.trim().is_empty() {
         "cli".to_string()
@@ -270,9 +278,10 @@ async fn run_push(
         args.agent.trim().to_string()
     };
 
-    let mut state = match existing_id {
+    let workflow_result: Result<ReviewWorkflowState> = match existing_id {
         Some(id) => {
             let input = PushRevisionInput {
+                expected_revision: Some(revision),
                 title: args.title.unwrap_or_default(),
                 base_sha: snap.base_sha,
                 head_sha: snap.head_sha,
@@ -282,7 +291,6 @@ async fn run_push(
                 step_summary_md,
                 tests: Vec::new(),
                 snapshot_key: snapshot_key.to_string(),
-                bundles_md,
                 gate,
                 added_lines: snap.added_lines,
                 deleted_lines: snap.deleted_lines,
@@ -295,7 +303,7 @@ async fn run_push(
             temporal
                 .push_revision(&id, &input)
                 .await
-                .with_context(|| format!("push revision to {id}"))?
+                .with_context(|| format!("push revision to {id}"))
         }
         None => {
             let now = Utc::now();
@@ -313,7 +321,6 @@ async fn run_push(
                 summary_md,
                 tests: Vec::new(),
                 snapshot_key: snapshot_key.to_string(),
-                bundles_md,
                 gate,
                 added_lines: snap.added_lines,
                 deleted_lines: snap.deleted_lines,
@@ -321,10 +328,8 @@ async fn run_push(
                 reviewer_scope,
                 skip_audit: args.skip_audit,
                 source_agent,
-                temporal_ui_url: String::new(),
             };
             let initial_memo = ReviewSummary {
-                url: String::new(),
                 review: Review {
                     id: review_id.clone(),
                     project: snap.project,
@@ -345,14 +350,25 @@ async fn run_push(
                 latest_revision_status: RevisionStatus::Ready,
                 audit_summary: None,
             };
-            temporal
-                .start_review(&input, &initial_memo)
+            match temporal
+                .start_review(temporal_task_queue, &input, &initial_memo)
                 .await
-                .with_context(|| format!("start ReviewWorkflow for {review_id}"))?;
-            temporal
-                .get_state(&review_id)
-                .await
-                .with_context(|| format!("query initial state for {review_id}"))?
+                .with_context(|| format!("start ReviewWorkflow for {review_id}"))
+            {
+                Ok(_) => temporal
+                    .get_state(&review_id)
+                    .await
+                    .with_context(|| format!("query initial state for {review_id}")),
+                Err(err) => Err(err),
+            }
+        }
+    };
+
+    let mut state = match workflow_result {
+        Ok(state) => state,
+        Err(err) => {
+            let _ = artifacts.delete_key(&snapshot_key).await;
+            return Err(err);
         }
     };
 
@@ -364,15 +380,7 @@ async fn run_push(
         {
             state = waited;
         } else {
-            writeln!(
-                stdout,
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "phase": "timeout",
-                    "review_id": review_id,
-                }))?
-            )?;
-            return Ok(());
+            return write_timeout_json(stdout, &review_id);
         }
     }
 
@@ -388,21 +396,17 @@ async fn run_triage(
     temporal: &ReviewTemporalClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let review_id = args.id.trim().to_string();
-    if review_id.is_empty() {
-        bail!("review id is required");
-    }
-    let raw_json = match (args.file.as_deref(), args.stdin) {
-        (Some(path), false) => fs::read_to_string(path).with_context(|| format!("read {path}"))?,
-        (None, true) => {
-            let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .context("read triage JSON from stdin")?;
-            buf
-        }
-        _ => bail!("pass exactly one of --file <path> or --stdin"),
+    let review_id = parse_review_id(&args.id)?;
+    let timeout = if args.no_wait {
+        None
+    } else {
+        parse_duration(&args.timeout)?
     };
+    let file_path = args.file.clone();
+    let use_stdin = args.stdin;
+    let raw_json = tokio::task::spawn_blocking(move || read_triage_source(file_path, use_stdin))
+        .await
+        .context("join triage reader")??;
     let payload: TriageFilePayload =
         serde_json::from_str(&raw_json).context("parse triage JSON payload")?;
     let audit_id = match args
@@ -434,7 +438,6 @@ async fn run_triage(
         .with_context(|| format!("submit triage for {review_id}"))?;
 
     if !args.no_wait {
-        let timeout = parse_duration(&args.timeout)?;
         if let Some(waited) = poll_until(&review_id, temporal, timeout, |s| {
             is_human_action_complete(s, false)
         })
@@ -442,15 +445,7 @@ async fn run_triage(
         {
             state = waited;
         } else {
-            writeln!(
-                stdout,
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "phase": "timeout",
-                    "review_id": review_id,
-                }))?
-            )?;
-            return Ok(());
+            return write_timeout_json(stdout, &review_id);
         }
     }
 
@@ -466,10 +461,7 @@ async fn run_watch(
     temporal: &ReviewTemporalClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let review_id = args.id.trim().to_string();
-    if review_id.is_empty() {
-        bail!("review id is required");
-    }
+    let review_id = parse_review_id(&args.id)?;
     let timeout = parse_duration(&args.timeout)?;
     let result = poll_until(&review_id, temporal, timeout, |s| {
         s.phase == ReviewPhase::AwaitingTriage || is_human_action_complete(s, args.ignore_approved)
@@ -478,14 +470,7 @@ async fn run_watch(
 
     match result {
         Some(state) => writeln!(stdout, "{}", serde_json::to_string_pretty(&state)?)?,
-        None => writeln!(
-            stdout,
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "phase": "timeout",
-                "review_id": review_id,
-            }))?
-        )?,
+        None => write_timeout_json(stdout, &review_id)?,
     }
     Ok(())
 }
@@ -495,7 +480,8 @@ async fn run_list(
     temporal: &ReviewTemporalClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let mut rows = temporal.list_reviews(args.limit).await?;
+    let status_filter = validate_status_filter(args.status.as_deref())?;
+    let mut rows = temporal.list_reviews(0).await?;
     if let Some(proj) = args
         .project
         .as_deref()
@@ -504,16 +490,14 @@ async fn run_list(
     {
         rows.retain(|r| r.review.project == proj);
     }
-    let status_filter = args
-        .status
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "active".to_string());
     rows.retain(|r| match status_filter.as_str() {
         "all" => true,
-        "active" | "" => r.review.status != ReviewStatus::Archived,
+        "active" => r.review.status != ReviewStatus::Archived,
         other => r.review.status.as_str() == other,
     });
+    if args.limit > 0 {
+        rows.truncate(args.limit);
+    }
 
     if args.json {
         writeln!(stdout, "{}", serde_json::to_string_pretty(&rows)?)?;
@@ -551,18 +535,11 @@ async fn run_delete(
     artifacts: &ArtifactStore,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let id = args.id.trim();
-    if id.is_empty() {
-        bail!("review id is required");
-    }
-    match temporal.terminate_review(id, "deleted by cli").await {
-        Ok(()) | Err(TemporalClientError::NotFound(_)) => {}
-        Err(err) => {
-            let text = err.to_string().to_ascii_lowercase();
-            if !text.contains("already completed") && !text.contains("terminated") {
-                return Err(err.into());
-            }
-        }
+    let id = parse_review_id(&args.id)?;
+    match temporal.terminate_review(&id, "deleted by cli").await {
+        Ok(())
+        | Err(TemporalClientError::NotFound(_) | TemporalClientError::AlreadyCompleted(_)) => {}
+        Err(err) => return Err(err.into()),
     }
     let deleted = artifacts
         .delete_prefix(&format!("reviews/{id}/"))
@@ -570,6 +547,67 @@ async fn run_delete(
         .with_context(|| format!("delete RustFS objects for review {id}"))?;
     writeln!(stdout, "deleted review {id} ({deleted} snapshot object(s))")?;
     Ok(())
+}
+
+fn parse_review_id(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    validate_review_id(trimmed).map_err(|err| anyhow::anyhow!(err.message))?;
+    Ok(trimmed.to_string())
+}
+
+fn write_timeout_json(stdout: &mut (dyn Write + Send), review_id: &str) -> Result<()> {
+    writeln!(
+        stdout,
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({
+            "phase": "timeout",
+            "review_id": review_id,
+        }))?
+    )?;
+    Ok(())
+}
+
+fn validate_status_filter(raw: Option<&str>) -> Result<String> {
+    let normalized = raw
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "active".to_string());
+    match normalized.as_str() {
+        "active" | "all" | "open" | "changes_requested" | "approved" | "archived" | "draft" => {
+            Ok(normalized)
+        }
+        other => bail!(
+            "invalid --status {other:?}: expected active, open, changes_requested, approved, archived, draft, or all"
+        ),
+    }
+}
+
+fn read_triage_source(file_path: Option<String>, use_stdin: bool) -> Result<String> {
+    match (file_path.as_deref(), use_stdin) {
+        (Some(path), false) => {
+            let file = fs::File::open(path).with_context(|| format!("open {path}"))?;
+            let mut buf = String::new();
+            file.take(MAX_TRIAGE_JSON_BYTES + 1)
+                .read_to_string(&mut buf)
+                .with_context(|| format!("read {path}"))?;
+            if buf.len() as u64 > MAX_TRIAGE_JSON_BYTES {
+                bail!("triage JSON {path} exceeds {MAX_TRIAGE_JSON_BYTES} bytes limit");
+            }
+            Ok(buf)
+        }
+        (None, true) => {
+            let mut buf = String::new();
+            io::stdin()
+                .take(MAX_TRIAGE_JSON_BYTES + 1)
+                .read_to_string(&mut buf)
+                .context("read triage JSON from stdin")?;
+            if buf.len() as u64 > MAX_TRIAGE_JSON_BYTES {
+                bail!("triage JSON from stdin exceeds {MAX_TRIAGE_JSON_BYTES} bytes limit");
+            }
+            Ok(buf)
+        }
+        _ => bail!("pass exactly one of --file <path> or --stdin"),
+    }
 }
 
 fn is_human_action_complete(state: &ReviewWorkflowState, ignore_approved: bool) -> bool {
@@ -588,7 +626,24 @@ async fn poll_until(
 ) -> Result<Option<ReviewWorkflowState>> {
     let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
     loop {
-        let state = temporal.get_state(review_id).await?;
+        if let Some(dl) = deadline
+            && tokio::time::Instant::now() >= dl
+        {
+            return Ok(None);
+        }
+        let state = match deadline {
+            Some(dl) => tokio::select! {
+                biased;
+                () = shutdown_signal() => bail!("watch interrupted"),
+                () = tokio::time::sleep_until(dl) => return Ok(None),
+                res = temporal.get_state(review_id) => res?,
+            },
+            None => tokio::select! {
+                biased;
+                () = shutdown_signal() => bail!("watch interrupted"),
+                res = temporal.get_state(review_id) => res?,
+            },
+        };
         if predicate(&state) {
             return Ok(Some(state));
         }
@@ -603,8 +658,9 @@ async fn poll_until(
             None => POLL_INTERVAL,
         };
         tokio::select! {
-            () = tokio::time::sleep(sleep_dur) => {}
+            biased;
             () = shutdown_signal() => bail!("watch interrupted"),
+            () = tokio::time::sleep(sleep_dur) => {}
         }
     }
 }
@@ -639,10 +695,7 @@ fn print_state_summary(stdout: &mut (dyn Write + Send), state: &ReviewWorkflowSt
             stdout,
             "Audit ID: {} ({})\nFindings: {} primary ({} confirmed, {} approved)",
             audit.audit.id,
-            match audit.audit.status {
-                ReviewAuditStatus::Queued => "queued",
-                other => other.as_str(),
-            },
+            audit.audit.status.as_str(),
             total,
             confirmed,
             approved
@@ -651,12 +704,30 @@ fn print_state_summary(stdout: &mut (dyn Write + Send), state: &ReviewWorkflowSt
     Ok(())
 }
 
+async fn read_and_scan_optional_file_async(
+    path: Option<String>,
+    flag_name: &'static str,
+) -> Result<String> {
+    let Some(raw_path) = path.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) else {
+        return Ok(String::new());
+    };
+    tokio::task::spawn_blocking(move || read_and_scan_optional_file(Some(&raw_path), flag_name))
+        .await
+        .context("join markdown flag reader")?
+}
+
 fn read_and_scan_optional_file(path: Option<&str>, flag_name: &str) -> Result<String> {
     let Some(raw_path) = path.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(String::new());
     };
-    let content =
-        fs::read_to_string(raw_path).with_context(|| format!("read {flag_name} {raw_path}"))?;
+    let file = fs::File::open(raw_path).with_context(|| format!("open {flag_name} {raw_path}"))?;
+    let mut content = String::new();
+    file.take((MAX_MARKDOWN_FLAG_BYTES + 1) as u64)
+        .read_to_string(&mut content)
+        .with_context(|| format!("read {flag_name} {raw_path}"))?;
+    if content.len() > MAX_MARKDOWN_FLAG_BYTES {
+        bail!("{flag_name} {raw_path} exceeds {MAX_MARKDOWN_FLAG_BYTES} bytes limit");
+    }
     let trimmed = content.trim().to_string();
     if let Some(hit) = scan_secrets(&trimmed) {
         bail!(
@@ -818,5 +889,91 @@ mod tests {
                 None => assert!(actual.is_err(), "case {name} expected err"),
             }
         }
+    }
+
+    #[test]
+    fn review_helpers_validate_scope_ids_status_secrets_and_completion() {
+        use clap::Parser;
+
+        assert_eq!(parse_reviewer_scope("both").unwrap(), ReviewerScope::Both);
+        assert_eq!(parse_reviewer_scope("agy").unwrap(), ReviewerScope::AgyOnly);
+        assert_eq!(
+            parse_reviewer_scope("codex").unwrap(),
+            ReviewerScope::CodexOnly
+        );
+        assert!(parse_reviewer_scope("bad").is_err());
+
+        assert_eq!(
+            parse_id_list(&["1,2".to_string(), " 3 ".to_string()]).unwrap(),
+            vec![1, 2, 3]
+        );
+        assert!(parse_id_list(&["1,nope".to_string()]).is_err());
+
+        assert_eq!(validate_status_filter(None).unwrap(), "active");
+        assert_eq!(validate_status_filter(Some("OPEN")).unwrap(), "open");
+        assert!(validate_status_filter(Some("bogus")).is_err());
+
+        let fake_tok = format!("{}{}", "ghp_", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890");
+        assert!(scan_inline_text(Some(&fake_tok), "--summary").is_err());
+        assert_eq!(
+            scan_inline_text(Some("clean note"), "--step-summary").unwrap(),
+            "clean note"
+        );
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let secret_file = tmp.path().join("design.md");
+        fs::write(&secret_file, format!("key={fake_tok}\n")).unwrap();
+        assert!(
+            read_and_scan_optional_file(secret_file.to_str(), "--design-doc")
+                .unwrap_err()
+                .to_string()
+                .contains("secret detected")
+        );
+
+        let oversized_file = tmp.path().join("huge.md");
+        fs::write(&oversized_file, vec![b'a'; MAX_MARKDOWN_FLAG_BYTES + 1]).unwrap();
+        assert!(
+            read_and_scan_optional_file(oversized_file.to_str(), "--design-doc")
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds")
+        );
+
+        #[derive(Parser)]
+        struct TestPushCli {
+            #[command(flatten)]
+            push: PushArgs,
+        }
+        assert!(
+            TestPushCli::try_parse_from(["test", "--summary", "a", "--summary-file", "b.md"])
+                .is_err()
+        );
+
+        let mut state = ReviewWorkflowState {
+            phase: ReviewPhase::Approved,
+            detail: krakozhia_protocol::review::ReviewDetail {
+                review: Review::default(),
+                revisions: Vec::new(),
+                revision: krakozhia_protocol::review::ReviewRevision {
+                    review_id: String::new(),
+                    revision: 1,
+                    base_sha: String::new(),
+                    head_sha: String::new(),
+                    summary_md: String::new(),
+                    step_summary_md: String::new(),
+                    tests: Vec::new(),
+                    snapshot_origin: krakozhia_protocol::review::SnapshotOrigin::Commit,
+                    status: RevisionStatus::Ready,
+                    source_agent: String::new(),
+                    created_at: Utc::now(),
+                },
+                latest_audit: None,
+            },
+        };
+        assert!(is_human_action_complete(&state, false));
+        assert!(!is_human_action_complete(&state, true));
+        state.phase = ReviewPhase::AwaitingHuman;
+        state.detail.review.status = ReviewStatus::ChangesRequested;
+        assert!(is_human_action_complete(&state, true));
     }
 }

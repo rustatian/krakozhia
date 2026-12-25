@@ -1,23 +1,28 @@
 //! Secret-scanned full-repository git snapshot collection for pre-push code reviews.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use krakozhia_artifacts::{RepoSnapshotInput, SnapshotFileEntry};
-use krakozhia_protocol::lang::infer_review_language;
+use krakozhia_protocol::lang::{infer_review_language, normalize_language};
 use krakozhia_protocol::review::{
-    FileChangeType, ReviewFile, RevisionChangedFile, RevisionSnapshotMeta, SnapshotOrigin,
+    FileChangeType, RevisionChangedFile, RevisionSnapshotMeta, SnapshotOrigin,
     normalize_repo_full_name,
 };
+use krakozhia_protocol::skill::is_review_lockfile;
+use krakozhia_protocol::temporal::AuditManifestGate;
+
+const TINY_DIFF_MAX_NON_DOC_FILES: usize = 2;
+const TINY_DIFF_MAX_CHANGED_LINES: usize = 60;
 
 mod files;
 mod parse;
 mod refs;
 
 use self::files::{
-    check_snapshot_secrets, collect_before_files, collect_commit_repo_files,
-    collect_diff_and_untracked, collect_working_tree_repo_files,
+    check_snapshot_secrets, collect_before_files, collect_commit_repo_files, collect_diff_patch,
+    collect_working_tree_repo_files,
 };
 use self::parse::{parse_git_null_list, parse_git_numstat, parse_git_raw};
 use self::refs::{resolve_git_review_refs, resolve_workspace, run_git_bytes, run_git_trimmed};
@@ -62,8 +67,6 @@ pub struct ReviewSnapshot {
     pub snapshot_origin: SnapshotOrigin,
     /// Archive payload packed into `reviews/{review_id}/rev-{n}.tar.zst`.
     pub snapshot_input: RepoSnapshotInput,
-    /// Lightweight changed-file metadata used for Stage 0 bundling and gating.
-    pub changed_review_files: Vec<ReviewFile>,
     /// Count of changed files (including untracked non-ignored files in working-tree mode).
     pub file_count: i32,
     /// Total added lines across changed files.
@@ -91,7 +94,11 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         .unwrap_or_else(|_| "HEAD".to_string());
 
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-    let workspace = resolve_workspace(&repo_root, home_dir.as_deref());
+    let ws_root = repo_root.clone();
+    let workspace =
+        tokio::task::spawn_blocking(move || resolve_workspace(&ws_root, home_dir.as_deref()))
+            .await
+            .context("resolve workspace identity")?;
     let project = opts
         .project
         .as_deref()
@@ -191,17 +198,16 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
 
     let before_result =
         collect_before_files(&repo_root, &refs.base_sha, &entries, &numstats).await?;
-    let diff_result = collect_diff_and_untracked(
+    let diff_patch = collect_diff_patch(
         &repo_root,
         &refs.base_sha,
         &refs.head_content_ref,
         opts.working_tree,
-        &untracked,
+        &repo_collection.untracked_diff_patch,
     )
     .await?;
 
     let mut changed_files = Vec::with_capacity(entries.len() + untracked.len());
-    let mut changed_review_files = Vec::with_capacity(entries.len() + untracked.len());
     let mut seen_changed = HashSet::with_capacity(entries.len() + untracked.len());
     let mut total_added = 0i32;
     let mut total_deleted = 0i32;
@@ -223,23 +229,11 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
             change_type: entry.change_type,
             added_lines: stat.added,
             deleted_lines: stat.deleted,
-            omitted_reason: omitted_reason.clone(),
-        });
-        changed_review_files.push(ReviewFile {
-            path: entry.path.clone(),
-            old_path: entry.old_path.clone(),
-            change_type: entry.change_type,
-            language: infer_review_language(&entry.path).to_string(),
-            added_lines: stat.added,
-            deleted_lines: stat.deleted,
-            before_sha: entry.before_sha.clone(),
-            after_sha: entry.after_sha.clone(),
             omitted_reason,
-            ..Default::default()
         });
     }
 
-    for untracked_info in &diff_result.untracked_meta {
+    for untracked_info in &repo_collection.untracked_meta {
         if !seen_changed.insert(untracked_info.path.clone()) {
             continue;
         }
@@ -251,14 +245,6 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
             added_lines: untracked_info.added_lines,
             deleted_lines: 0,
             omitted_reason: untracked_info.omitted_reason.clone(),
-        });
-        changed_review_files.push(ReviewFile {
-            path: untracked_info.path.clone(),
-            change_type: FileChangeType::Added,
-            language: infer_review_language(&untracked_info.path).to_string(),
-            added_lines: untracked_info.added_lines,
-            omitted_reason: untracked_info.omitted_reason.clone(),
-            ..Default::default()
         });
     }
 
@@ -274,11 +260,7 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         .iter()
         .filter(|entry| seen_changed.contains(&entry.rel_path))
         .collect();
-    check_snapshot_secrets(
-        &changed_after_files,
-        &before_result.files,
-        &diff_result.diff_patch,
-    )?;
+    check_snapshot_secrets(&changed_after_files, &before_result.files, &diff_patch)?;
 
     let file_count = i32::try_from(changed_files.len()).unwrap_or(i32::MAX);
     let snapshot_input = RepoSnapshotInput {
@@ -290,7 +272,8 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
             tracked_file_count,
             skipped_repo_files,
         },
-        diff_patch: diff_result.diff_patch,
+        diff_patch,
+        design_doc_md: String::new(),
         repo_files: repo_collection.files,
         before_files: before_result.files,
     };
@@ -306,9 +289,121 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         head_sha: refs.head_sha,
         snapshot_origin,
         snapshot_input,
-        changed_review_files,
         file_count,
         added_lines: total_added,
         deleted_lines: total_deleted,
     })
+}
+
+/// Evaluates tiny-diff, docs-only, touched paths, and languages directly from changed files.
+pub fn evaluate_diff_gate(changed_files: &[RevisionChangedFile]) -> AuditManifestGate {
+    let mut touched_paths_set = BTreeSet::new();
+    let mut languages_set = BTreeSet::new();
+    let mut non_doc_files = 0usize;
+    let mut changed_lines = 0usize;
+
+    for file in changed_files {
+        if file.change_type == FileChangeType::Context
+            || !file.omitted_reason.trim().is_empty()
+            || is_review_lockfile(&file.path)
+        {
+            continue;
+        }
+        let clean_path = file.path.trim().replace('\\', "/");
+        if clean_path.is_empty() {
+            continue;
+        }
+        touched_paths_set.insert(clean_path.clone());
+        if !is_doc_or_config_path(&clean_path) {
+            non_doc_files += 1;
+        }
+        let added = usize::try_from(file.added_lines.max(0)).unwrap_or(0);
+        let deleted = usize::try_from(file.deleted_lines.max(0)).unwrap_or(0);
+        changed_lines = changed_lines.saturating_add(added.saturating_add(deleted));
+
+        let inferred = infer_review_language(&clean_path);
+        if !inferred.is_empty()
+            && let Ok(lang) = normalize_language(inferred)
+        {
+            languages_set.insert(lang);
+        }
+    }
+
+    let touched_paths: Vec<String> = touched_paths_set.into_iter().collect();
+    let docs_only = !touched_paths.is_empty() && non_doc_files == 0;
+    let tiny_diff = non_doc_files <= TINY_DIFF_MAX_NON_DOC_FILES
+        && changed_lines <= TINY_DIFF_MAX_CHANGED_LINES;
+
+    AuditManifestGate {
+        non_doc_files: i32::try_from(non_doc_files).unwrap_or(i32::MAX),
+        changed_lines: i32::try_from(changed_lines).unwrap_or(i32::MAX),
+        docs_only,
+        tiny_diff,
+        touched_paths,
+        languages: languages_set.into_iter().collect(),
+    }
+}
+
+fn is_doc_or_config_path(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    let base = lower.rsplit_once('/').map_or(lower.as_str(), |(_, f)| f);
+    if matches!(
+        base,
+        "license"
+            | "license.md"
+            | "notice"
+            | "changelog"
+            | "changelog.md"
+            | ".gitignore"
+            | ".editorconfig"
+            | ".gitattributes"
+    ) {
+        return true;
+    }
+    let ext = base.rsplit_once('.').map_or("", |(_, e)| e);
+    matches!(
+        ext,
+        "md" | "mdx" | "txt" | "rst" | "adoc" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_diff_gate_classifies_tiny_docs_and_skips_lockfiles() {
+        let gate = evaluate_diff_gate(&[
+            RevisionChangedFile {
+                path: "Cargo.lock".to_string(),
+                change_type: FileChangeType::Modified,
+                added_lines: 500,
+                deleted_lines: 0,
+                ..Default::default()
+            },
+            RevisionChangedFile {
+                path: "src/lib.rs".to_string(),
+                change_type: FileChangeType::Modified,
+                added_lines: 10,
+                deleted_lines: 4,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(gate.non_doc_files, 1);
+        assert_eq!(gate.changed_lines, 14);
+        assert!(gate.tiny_diff);
+        assert!(!gate.docs_only);
+        assert_eq!(gate.touched_paths, vec!["src/lib.rs"]);
+        assert_eq!(gate.languages, vec!["rust"]);
+
+        let docs = evaluate_diff_gate(&[RevisionChangedFile {
+            path: "README.md".to_string(),
+            change_type: FileChangeType::Modified,
+            added_lines: 120,
+            deleted_lines: 0,
+            ..Default::default()
+        }]);
+        assert!(docs.docs_only);
+        assert!(!docs.tiny_diff);
+    }
 }
