@@ -120,7 +120,7 @@ fn read_snapshot_side(
     side: ReviewFindingSide,
 ) -> Option<String> {
     let subdir = match side {
-        ReviewFindingSide::After => "files",
+        ReviewFindingSide::After => "repo",
         ReviewFindingSide::Before => "before",
         ReviewFindingSide::General => return None,
     };
@@ -187,13 +187,9 @@ mod tests {
     #[test]
     fn verify_and_normalize_checks_snapshot_lines_fallback_and_rejects_traversal() {
         let tmp = TempDir::new().unwrap();
-        fs::create_dir_all(tmp.path().join("files/src")).unwrap();
+        fs::create_dir_all(tmp.path().join("repo/src")).unwrap();
         fs::create_dir_all(tmp.path().join("before/src")).unwrap();
-        fs::write(
-            tmp.path().join("files/src/lib.rs"),
-            "fn a() {}\nfn b() {}\n",
-        )
-        .unwrap();
+        fs::write(tmp.path().join("repo/src/lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
         fs::write(tmp.path().join("before/src/old.rs"), "fn old() {}\n").unwrap();
 
         let ok = verify_and_normalize_finding_on_disk(

@@ -42,7 +42,6 @@ macro_rules! impl_str_enum {
 pub mod audit;
 pub mod diff;
 pub mod error;
-pub mod events;
 pub mod finding;
 pub mod kb;
 pub mod lang;
@@ -50,13 +49,11 @@ pub mod review;
 pub mod secrets;
 pub mod skill;
 pub mod temporal;
+#[cfg(feature = "temporal-client")]
+pub mod temporal_client;
 pub mod url;
 
 pub(crate) fn is_zero_i32(value: &i32) -> bool {
-    *value == 0
-}
-
-pub(crate) fn is_zero_i64(value: &i64) -> bool {
     *value == 0
 }
 

@@ -630,3 +630,47 @@ pub struct GetReviewRequest {
     #[serde(default)]
     pub revision: i32,
 }
+
+/// Changed-file descriptor stored inside `meta.json` of a full-repo revision snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionChangedFile {
+    /// Repository-relative POSIX path.
+    pub path: String,
+    /// Previous path when renamed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub old_path: String,
+    /// Change classification.
+    pub change_type: FileChangeType,
+    /// Added line count.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub added_lines: i32,
+    /// Deleted line count.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub deleted_lines: i32,
+    /// Reason file contents were omitted (`lockfile`, `binary`, `too_large`, or `submodule`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub omitted_reason: String,
+}
+
+/// Metadata stored as `meta.json` inside `reviews/{review_id}/rev-{revision}.tar.zst`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionSnapshotMeta {
+    /// Base commit SHA.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_sha: String,
+    /// Head commit SHA.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub head_sha: String,
+    /// Origin of this snapshot.
+    #[serde(default)]
+    pub snapshot_origin: SnapshotOrigin,
+    /// Changed files captured in `diff.patch` and `before/`.
+    #[serde(default)]
+    pub changed_files: Vec<RevisionChangedFile>,
+    /// Total tracked files packed under `repo/`.
+    #[serde(default)]
+    pub tracked_file_count: usize,
+    /// Files skipped from `repo/` (binary, submodule, or over size limit).
+    #[serde(default)]
+    pub skipped_repo_files: usize,
+}

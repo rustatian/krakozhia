@@ -5,7 +5,8 @@ use std::path::Path;
 
 use krakozhia_protocol::audit::{ReviewAuditDetailResponse, SpecialistLens};
 use krakozhia_protocol::finding::{ReviewFinding, ReviewFindingTriageStatus};
-use krakozhia_protocol::temporal::{AuditManifestGate, AuditManifestSkill};
+use krakozhia_protocol::skill::SkillsBundleEntry;
+use krakozhia_protocol::temporal::AuditManifestGate;
 
 use crate::bundles::MAX_FILES_PER_BUNDLE;
 use crate::lenses::{
@@ -46,8 +47,6 @@ pub struct AuditPromptInput {
     pub bundles_md_path: String,
     /// Optional `DESIGN_DOC.md` path.
     pub design_doc_path: String,
-    /// Optional `IMPACT.md` path.
-    pub impact_md_path: String,
     /// Optional `PRIOR_TRIAGE.md` path.
     pub prior_triage_path: String,
     /// Path to `KRAKOZHIA_SKILL.md`.
@@ -77,9 +76,6 @@ pub fn build_audit_prompt(input: &AuditPromptInput) -> String {
         );
     }
     write_audit_metadata(&mut out, input, &[]);
-    if !input.impact_md_path.trim().is_empty() {
-        out.push_str("\nRead IMPACT.md to inspect untouched callers, route consumers, SQL readers/writers, and unit or E2E tests affected by this diff.\n");
-    }
     out.push('\n');
     out.push_str(AUDIT_REVIEW_RULES);
     out
@@ -95,7 +91,6 @@ pub fn build_specialist_audit_prompt(
 ) -> String {
     let spec = spec_for_lens(lens);
     let label = lens.to_step().label();
-    let has_impact = !input.impact_md_path.trim().is_empty();
     let mut out = String::new();
     if input.base_revision > 0 {
         let _ = writeln!(
@@ -118,17 +113,11 @@ pub fn build_specialist_audit_prompt(
         );
     }
     write_audit_metadata(&mut out, input, &[]);
-    let rules = if has_impact {
-        spec.focus_rules_with_impact_md
-    } else {
-        spec.focus_rules_default
-    };
-    let _ = write!(out, "\n## Specialist Lens Scope ({label})\n\n{rules}\n");
-    if has_impact {
-        out.push_str(
-            "\nInspect IMPACT.md entries relevant to this lens before emitting final findings.\n",
-        );
-    }
+    let _ = write!(
+        out,
+        "\n## Specialist Lens Scope ({label})\n\n{}\n",
+        spec.focus_rules
+    );
     if !target_bundles.is_empty() {
         let _ = writeln!(out, "\nTarget Bundles: {}", target_bundles.join(", "));
     }
@@ -148,9 +137,8 @@ pub fn build_specialist_audit_prompt(
 pub fn build_planner_prompt(
     input: &AuditPromptInput,
     gate: &AuditManifestGate,
-    candidate_skills: &[AuditManifestSkill],
+    candidate_skills: &[SkillsBundleEntry],
 ) -> String {
-    let has_impact = !input.impact_md_path.trim().is_empty();
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -180,16 +168,12 @@ pub fn build_planner_prompt(
     }
     out.push_str("\n## Fixed Specialist Lens Catalog\n\n");
     for spec in SPECIALIST_LENS_CATALOG {
-        let rules = if has_impact {
-            spec.focus_rules_with_impact_md
-        } else {
-            spec.focus_rules_default
-        };
         let _ = writeln!(
             out,
-            "- `{}` ({}): {rules} Trigger: {}",
+            "- `{}` ({}): {} Trigger: {}",
             spec.lens.as_str(),
             spec.lens.to_step().label(),
+            spec.focus_rules,
             spec.default_trigger
         );
     }
@@ -316,13 +300,6 @@ fn write_audit_metadata(out: &mut String, input: &AuditPromptInput, extra: &[Str
     if !input.design_doc_path.is_empty() {
         let _ = writeln!(out, "- Design document: {}", input.design_doc_path);
     }
-    if !input.impact_md_path.trim().is_empty() {
-        let _ = writeln!(
-            out,
-            "- Impact report (untouched callers, consumers, and tests): {}",
-            input.impact_md_path.trim()
-        );
-    }
     if !input.prior_triage_path.is_empty() {
         let _ = writeln!(
             out,
@@ -397,7 +374,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_builders_include_impact_and_delta_metadata() {
+    fn prompt_builders_include_full_repo_and_delta_metadata() {
         let input = AuditPromptInput {
             review_id: "rev-1".to_string(),
             title: "Test Review".to_string(),
@@ -405,7 +382,6 @@ mod tests {
             revision: 2,
             base_revision: 1,
             snapshot_dir: "/work/snap".to_string(),
-            impact_md_path: "/work/snap/IMPACT.md".to_string(),
             krakozhia_skill_path: "/work/job/KRAKOZHIA_SKILL.md".to_string(),
             host_skills_path: "/work/HOST_SKILLS.md".to_string(),
             host_skill_count_label: "2".to_string(),
@@ -413,7 +389,7 @@ mod tests {
         };
         let audit = build_audit_prompt(&input);
         assert!(audit.contains("delta code review"));
-        assert!(audit.contains("IMPACT.md"));
+        assert!(audit.contains("../diff.patch"));
         let specialist = build_specialist_audit_prompt(
             &input,
             SpecialistLens::CorrectnessSecurity,

@@ -158,6 +158,44 @@ pub struct ReviewSkillFileDigest {
     pub sha256: String,
 }
 
+/// Metadata for one skill packaged inside `skills/bundle.tar.zst`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsBundleEntry {
+    /// Normalized skill slug name.
+    pub name: String,
+    /// Description parsed from `SKILL.md` frontmatter.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Optional project scope slug (empty means general).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    /// Normalized language filters (empty means language-agnostic).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<String>,
+    /// Normalized glob path patterns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_patterns: Vec<String>,
+    /// Normalized specialist lens filters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lenses: Vec<String>,
+    /// Optional overlay Markdown appended to `SKILL.md`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub overlay_md: String,
+    /// Deterministic `review-skill-v1` SHA-256 hex digest.
+    pub content_hash: String,
+}
+
+/// Manifest stored as `manifest.json` inside `skills/bundle.tar.zst`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillsBundleManifest {
+    /// Bundle creation timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_at: Option<DateTime<Utc>>,
+    /// Packaged skills sorted by name.
+    #[serde(default)]
+    pub skills: Vec<SkillsBundleEntry>,
+}
+
 /// Reports whether `path` is a generated dependency lockfile omitted from diffs.
 pub fn is_review_lockfile(path: &str) -> bool {
     let normalized = path.replace('\\', "/");

@@ -3,9 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use krakozhia_protocol::audit::{AuditPlan, SpecialistLens};
-use krakozhia_protocol::temporal::{
-    AuditManifestGate, AuditManifestSkill, PlannedSpecialist, SkippedSpecialist,
-};
+use krakozhia_protocol::skill::SkillsBundleEntry;
+use krakozhia_protocol::temporal::{AuditManifestGate, PlannedSpecialist, SkippedSpecialist};
 
 use crate::bundles::clean_posix_path;
 use crate::lenses::MAX_ACTIVE_SPECIALIST_LENSES;
@@ -30,7 +29,7 @@ pub struct ValidatedPlan {
 pub fn validate_plan_to_steps(
     raw: &AuditPlan,
     gate: &AuditManifestGate,
-    candidate_skills: &[AuditManifestSkill],
+    candidate_skills: &[SkillsBundleEntry],
 ) -> Result<ValidatedPlan, String> {
     let valid_bundles: BTreeSet<&str> = gate.bundles.iter().map(|b| b.id.as_str()).collect();
     let skill_lenses: BTreeMap<&str, &[String]> = candidate_skills
@@ -113,7 +112,7 @@ pub fn validate_plan_to_steps(
 /// Builds a deterministic rule-based specialist plan from Stage 0 gate metadata.
 pub fn build_deterministic_fallback_steps(
     gate: &AuditManifestGate,
-    candidate_skills: &[AuditManifestSkill],
+    candidate_skills: &[SkillsBundleEntry],
     reason: &str,
 ) -> ValidatedPlan {
     let trimmed_reason = reason.trim();
@@ -296,7 +295,7 @@ fn filter_valid_lens_skills(
     seen.into_iter().collect()
 }
 
-fn default_skills_for_lens(candidates: &[AuditManifestSkill], lens: &str) -> Vec<String> {
+fn default_skills_for_lens(candidates: &[SkillsBundleEntry], lens: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     for candidate in candidates {
         if candidate.lenses.is_empty() || candidate.lenses.iter().any(|item| item == lens) {

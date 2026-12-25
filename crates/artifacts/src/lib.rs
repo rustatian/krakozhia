@@ -7,10 +7,10 @@ pub mod keys;
 pub mod store;
 
 pub use archive::{
-    PackedSkillBundle, extract_skill_tar_zst, extract_skill_tar_zst_async,
-    extract_snapshot_tar_zst, extract_snapshot_tar_zst_async, pack_revision_files_tar_zst,
-    pack_revision_files_tar_zst_async, pack_skill_bundle_tar_zst, pack_skill_bundle_tar_zst_async,
-    unpack_revision_files, unpack_revision_files_async, unpack_skill_files,
+    MAX_SNAPSHOT_FILE_BYTES, RepoSnapshotInput, SkillBundleInput, SnapshotFileEntry,
+    extract_repo_snapshot, extract_repo_snapshot_async, extract_skills_bundle,
+    extract_skills_bundle_async, pack_repo_snapshot_tar_zst, pack_repo_snapshot_tar_zst_async,
+    pack_skills_bundle_tar_zst, pack_skills_bundle_tar_zst_async,
 };
 pub use error::ArtifactError;
 pub use fs::{

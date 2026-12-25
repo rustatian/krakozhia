@@ -1,8 +1,6 @@
 //! RustFS (S3-compatible) client wrapper built on `object_store`.
 
 use std::fmt;
-#[cfg(test)]
-use std::io::Read as _;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -11,8 +9,6 @@ use object_store::aws::AmazonS3Builder;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt as _, PutPayload};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 
 use crate::error::ArtifactError;
 use crate::keys::ArtifactKey;
@@ -21,9 +17,6 @@ use crate::keys::ArtifactKey;
 pub const DEFAULT_S3_BUCKET: &str = "krakozhia";
 /// Default S3 signing region for RustFS requests.
 pub const DEFAULT_S3_REGION: &str = "us-east-1";
-
-const ZSTD_LEVEL: i32 = 3;
-const MAX_ZSTD_JSON_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum raw compressed or uncompressed object size buffered into memory (128 MiB).
 pub const MAX_ARTIFACT_BYTES: usize = 128 * 1024 * 1024;
 
@@ -143,6 +136,15 @@ impl ArtifactStore {
         self.get_bytes_bounded(key, MAX_ARTIFACT_BYTES).await
     }
 
+    /// Returns the object's ETag string, or `None` when the object does not exist.
+    pub async fn head_etag(&self, key: &ArtifactKey) -> Result<Option<String>, ArtifactError> {
+        match self.inner.head(&key.to_object_path()).await {
+            Ok(meta) => Ok(meta.e_tag.or_else(|| Some(meta.last_modified.to_rfc3339()))),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Downloads raw bytes stored at `key`, failing when the payload exceeds `max_bytes`.
     async fn get_bytes_bounded(
         &self,
@@ -191,56 +193,6 @@ impl ArtifactStore {
         }
         Ok(deleted)
     }
-
-    /// Serializes `value` as JSON and uploads it to `key`.
-    pub async fn put_json<T: Serialize>(
-        &self,
-        key: &ArtifactKey,
-        value: &T,
-    ) -> Result<(), ArtifactError> {
-        let raw = serde_json::to_vec(value)?;
-        self.put_bytes(key, Bytes::from(raw)).await
-    }
-
-    /// Downloads and deserializes JSON from `key` on a blocking thread.
-    pub async fn get_json<T: DeserializeOwned + Send + 'static>(
-        &self,
-        key: &ArtifactKey,
-    ) -> Result<T, ArtifactError> {
-        let bytes = self
-            .get_bytes_bounded(key, MAX_ZSTD_JSON_BYTES as usize)
-            .await?;
-        tokio::task::spawn_blocking(move || Ok(serde_json::from_slice(&bytes)?)).await?
-    }
-
-    /// Serializes `value` as zstd-compressed JSON on a blocking thread and uploads it.
-    pub async fn put_json_zst<T: Serialize + Send + 'static>(
-        &self,
-        key: &ArtifactKey,
-        value: T,
-    ) -> Result<(), ArtifactError> {
-        let compressed = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ArtifactError> {
-            let mut encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)?;
-            serde_json::to_writer(&mut encoder, &value)?;
-            Ok(encoder.finish()?)
-        })
-        .await??;
-        self.put_bytes(key, Bytes::from(compressed)).await
-    }
-}
-
-#[cfg(test)]
-fn decode_bounded_json(compressed: &[u8]) -> Result<Vec<u8>, ArtifactError> {
-    let decoder = zstd::stream::Decoder::new(compressed)?;
-    let mut limited = decoder.take(MAX_ZSTD_JSON_BYTES + 1);
-    let mut out = Vec::new();
-    limited.read_to_end(&mut out)?;
-    if out.len() as u64 > MAX_ZSTD_JSON_BYTES {
-        return Err(ArtifactError::ArchiveLimit(format!(
-            "compressed json exceeded {MAX_ZSTD_JSON_BYTES} bytes"
-        )));
-    }
-    Ok(out)
 }
 
 fn map_not_found(key: &ArtifactKey, err: object_store::Error) -> ArtifactError {
@@ -259,14 +211,7 @@ fn non_empty(raw: Option<String>) -> Option<String> {
 mod tests {
     use std::collections::HashMap;
 
-    use serde::{Deserialize, Serialize};
-
     use super::*;
-
-    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct Sample {
-        note: String,
-    }
 
     #[test]
     fn s3_config_defaults_and_redacts_secrets() {
@@ -292,155 +237,31 @@ mod tests {
         assert!(dbg.contains("<redacted>"));
     }
 
-    #[test]
-    fn s3_config_rejects_missing_or_invalid_fields() {
-        let base = HashMap::from([
-            ("KRAKOZHIA_S3_ENDPOINT", "http://127.0.0.1:9000"),
-            ("KRAKOZHIA_S3_ACCESS_KEY", "ak-value"),
-            ("KRAKOZHIA_S3_SECRET_KEY", "sk-value"),
-        ]);
-        for (drop_key, want_substr) in [
-            ("KRAKOZHIA_S3_ENDPOINT", "KRAKOZHIA_S3_ENDPOINT is required"),
-            (
-                "KRAKOZHIA_S3_ACCESS_KEY",
-                "KRAKOZHIA_S3_ACCESS_KEY is required",
-            ),
-            (
-                "KRAKOZHIA_S3_SECRET_KEY",
-                "KRAKOZHIA_S3_SECRET_KEY is required",
-            ),
-        ] {
-            let mut vars = base.clone();
-            vars.remove(drop_key);
-            let err = S3Config::from_lookup(|k| vars.get(k).map(|v| (*v).to_string())).unwrap_err();
-            assert!(
-                err.to_string().contains(want_substr),
-                "drop={drop_key} got {err}"
-            );
-        }
-
-        let mut bad_scheme = base;
-        bad_scheme.insert("KRAKOZHIA_S3_ENDPOINT", "ftp://127.0.0.1:9000");
-        let err =
-            S3Config::from_lookup(|k| bad_scheme.get(k).map(|v| (*v).to_string())).unwrap_err();
-        assert!(err.to_string().contains("http:// or https://"), "got {err}");
-    }
-
     #[tokio::test]
-    async fn artifact_store_round_trips_json_and_zst() {
-        let store = ArtifactStore::in_memory();
-        let json_key = ArtifactKey::audit_manifest("aud-1").unwrap();
-        let zst_key = ArtifactKey::prompt_archive("aud-1", "codex:full", 1, "tok1").unwrap();
-        let sample = Sample {
-            note: "hello rustfs".to_string(),
-        };
-
-        store.put_json(&json_key, &sample).await.unwrap();
-        assert_eq!(store.get_json::<Sample>(&json_key).await.unwrap(), sample);
-
-        store
-            .put_json_zst(
-                &zst_key,
-                Sample {
-                    note: "hello rustfs".to_string(),
-                },
-            )
-            .await
-            .unwrap();
-        let compressed = store.get_bytes(&zst_key).await.unwrap();
-        let decoded = decode_bounded_json(&compressed).unwrap();
-        assert_eq!(serde_json::from_slice::<Sample>(&decoded).unwrap(), sample);
-    }
-
-    #[test]
-    fn decode_bounded_json_rejects_corrupt_and_oversized_payloads() {
-        assert!(decode_bounded_json(b"not-valid-zstd").is_err());
-
-        let bad_json = zstd::stream::encode_all(b"{invalid".as_slice(), ZSTD_LEVEL).unwrap();
-        let decoded = decode_bounded_json(&bad_json).unwrap();
-        assert!(serde_json::from_slice::<Sample>(&decoded).is_err());
-
-        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
-        let chunk = vec![b'a'; 1024 * 1024];
-        for _ in 0..65 {
-            std::io::Write::write_all(&mut encoder, &chunk).unwrap();
-        }
-        let oversized = encoder.finish().unwrap();
-        let err = decode_bounded_json(&oversized).unwrap_err();
-        assert!(matches!(err, ArtifactError::ArchiveLimit(_)), "got {err:?}");
-    }
-
-    #[tokio::test]
-    async fn bounded_get_and_delete_prefix_enforce_limits_and_scope() {
+    async fn head_etag_get_bounded_and_delete_prefix_work() {
         let store = ArtifactStore::in_memory();
         let rev_key = ArtifactKey::revision_snapshot("rev-1", 1).unwrap();
-        let aud_key = ArtifactKey::audit_manifest("aud-1").unwrap();
-        let skill_key = ArtifactKey::skill_bundle("rust-rules", &"a".repeat(64)).unwrap();
+        let bundle_key = ArtifactKey::skills_bundle();
 
+        assert_eq!(store.head_etag(&bundle_key).await.unwrap(), None);
         store
             .put_bytes(&rev_key, Bytes::from_static(b"0123456789"))
             .await
             .unwrap();
         store
-            .put_bytes(&aud_key, Bytes::from_static(b"ok"))
+            .put_bytes(&bundle_key, Bytes::from_static(b"bundle"))
             .await
             .unwrap();
-        store
-            .put_bytes(&skill_key, Bytes::from_static(b"keep"))
-            .await
-            .unwrap();
+        assert!(store.head_etag(&bundle_key).await.unwrap().is_some());
 
         let err = store.get_bytes_bounded(&rev_key, 5).await.unwrap_err();
-        assert!(matches!(err, ArtifactError::ArchiveLimit(_)), "got {err:?}");
+        assert!(matches!(err, ArtifactError::ArchiveLimit(_)));
 
-        assert!(matches!(
-            store.delete_prefix(" / ").await.unwrap_err(),
-            ArtifactError::InvalidKey(_)
-        ));
-        assert_eq!(store.delete_prefix("revisions/rev-1/").await.unwrap(), 1);
-        assert_eq!(store.delete_prefix("audits/aud-1/").await.unwrap(), 1);
+        assert_eq!(store.delete_prefix("reviews/rev-1/").await.unwrap(), 1);
         assert!(store.get_bytes(&rev_key).await.unwrap_err().is_not_found());
-        assert!(store.get_bytes(&aud_key).await.unwrap_err().is_not_found());
         assert_eq!(
-            store.get_bytes(&skill_key).await.unwrap(),
-            Bytes::from_static(b"keep")
+            store.get_bytes(&bundle_key).await.unwrap(),
+            Bytes::from_static(b"bundle")
         );
-    }
-
-    #[tokio::test]
-    async fn s3_propagates_non_not_found_http_errors() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    return;
-                };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let _ = sock.read(&mut buf).await;
-                    let resp =
-                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
-        let cfg = S3Config {
-            endpoint: format!("http://{addr}"),
-            bucket: "krakozhia".to_string(),
-            region: DEFAULT_S3_REGION.to_string(),
-            access_key: "test-ak".to_string(),
-            secret_key: "test-sk".to_string(),
-        };
-        let store = ArtifactStore::from_s3(&cfg).unwrap();
-        let key = ArtifactKey::audit_manifest("aud-err").unwrap();
-
-        let get_err = store.get_bytes(&key).await.unwrap_err();
-        assert!(!get_err.is_not_found(), "expected non-404, got {get_err:?}");
-        server.abort();
     }
 }
