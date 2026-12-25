@@ -721,7 +721,7 @@ fn archived_review_blocks_approve_and_push_and_synthesis_preserves_existing_note
     assert!(!rendered.contains("\n# Bad"));
     assert!(!rendered.contains("\n# Inject"));
 
-    // Overlapping and cyclic clusters in apply_synthesis_output flatten to one canonical root with zero chains.
+    // Overlapping and cyclic clusters flatten to the declared canonical root (3, never listed as a duplicate).
     let mut chained = vec![
         make_rf(1, "reviewer", "src/a.rs", ""),
         make_rf(2, "reviewer", "src/a.rs", ""),
@@ -752,14 +752,78 @@ fn archived_review_blocks_approve_and_push_and_synthesis_preserves_existing_note
         },
         now,
     );
-    assert_eq!(chained[0].duplicate_of_id, None);
-    assert_eq!(chained[1].duplicate_of_id, Some(1));
-    assert_eq!(chained[2].duplicate_of_id, Some(1));
-    assert!(
-        chained[0]
-            .found_by_nodes
-            .iter()
-            .any(|n| n == "performance-systems")
+    assert_eq!(chained[0].duplicate_of_id, Some(3));
+    assert_eq!(chained[1].duplicate_of_id, Some(3));
+    assert_eq!(chained[2].duplicate_of_id, None);
+    assert!(chained[2].found_by_nodes.iter().any(|n| n == "general"));
+
+    // Higher canonical ID survives when a lower-ID duplicate is dismissed, keeping the audit in AwaitingTriage.
+    let mut higher_canon = vec![
+        make_rf(1, "reviewer", "src/b.rs", ""),
+        make_rf(5, "reviewer", "src/b.rs", ""),
+    ];
+    apply_synthesis_output(
+        &mut higher_canon,
+        &SynthesizerOutput {
+            summary_md: String::new(),
+            clusters: vec![SynthesizerCluster {
+                canonical_finding_id: 5,
+                duplicate_ids: vec![1],
+                found_by_nodes: vec!["correctness-security".to_string()],
+            }],
+            dismissals: vec![SynthesizerDismissal {
+                finding_id: 1,
+                reason: "broken anchor".to_string(),
+            }],
+        },
+        now,
+    );
+    assert_eq!(higher_canon[0].duplicate_of_id, Some(5));
+    assert_eq!(
+        higher_canon[0].triage_status,
+        ReviewFindingTriageStatus::Dismissed
+    );
+    assert_eq!(higher_canon[1].duplicate_of_id, None);
+    assert_eq!(
+        higher_canon[1].triage_status,
+        ReviewFindingTriageStatus::Pending
+    );
+
+    // Archiving a review in AwaitingTriage cancels the audit so completed memos never stay blocking.
+    let mut triage_wf = base_wf(now, false);
+    triage_wf.pending_audit = None;
+    triage_wf.detail.latest_audit.as_mut().unwrap().audit.status =
+        ReviewAuditStatus::AwaitingTriage;
+    triage_wf.apply_update_status(
+        now,
+        UpdateReviewStatusInput {
+            status: ReviewStatus::Archived,
+            expected_revision: Some(1),
+        },
+    );
+    assert_eq!(
+        triage_wf.detail.latest_audit.as_ref().unwrap().audit.status,
+        ReviewAuditStatus::Cancelled
+    );
+
+    // Child output finishing normally after review was archived still finalizes as Cancelled.
+    let mut race_wf = base_wf(now, false);
+    race_wf.detail.review.status = ReviewStatus::Archived;
+    race_wf.finalize_audit_results(
+        "reviews/rev-test1/rev-1-a1.tar.zst",
+        AuditPassWorkflowOutput {
+            plan: None,
+            steps: Vec::new(),
+            synthesis: None,
+            findings: vec![make_rf(1, "reviewer", "src/c.rs", "")],
+            next_finding_id: 2,
+            cancelled: false,
+        },
+        now,
+    );
+    assert_eq!(
+        race_wf.detail.latest_audit.as_ref().unwrap().audit.status,
+        ReviewAuditStatus::Cancelled
     );
 }
 
@@ -840,7 +904,7 @@ async fn tiny_diff_empty_plan_synth_error_cancel_empty_fix_plan_and_closed_guard
         ReviewAuditStatus::Completed
     );
 
-    // Approved review rejects reopening or any further mutations.
+    // Approved review rejects reopening or pushing; closed-review guards reject valid non-terminal audit updates.
     tiny_ops.wf.borrow_mut().apply_update_status(
         now,
         UpdateReviewStatusInput {
@@ -848,56 +912,78 @@ async fn tiny_diff_empty_plan_synth_error_cancel_empty_fix_plan_and_closed_guard
             expected_revision: Some(1),
         },
     );
-    assert!(
-        tiny_ops
+    for status in [ReviewStatus::Open, ReviewStatus::ChangesRequested] {
+        let err = tiny_ops
             .wf
             .borrow()
             .check_update_status(&UpdateReviewStatusInput {
-                status: ReviewStatus::Open,
+                status,
                 expected_revision: Some(1),
             })
-            .is_err()
-    );
+            .unwrap_err();
+        assert!(err.to_string().contains("closed review"), "{err}");
+    }
+
+    // Unmasked closed-review validator checks: each payload succeeds on an open review and fails with "closed review" once closed.
+    let mut guard_wf = tiny_ops.wf.into_inner();
+    let valid_triage = SubmitTriageInput {
+        audit_id: tiny_audit_id.clone(),
+        summary_md: "valid".to_string(),
+        decisions: vec![TriageDecisionInput {
+            finding_id: 1,
+            triage_status: ReviewFindingTriageStatus::Confirmed,
+            likelihood: None,
+            duplicate_of_id: None,
+            main_agent_note: "confirmed".to_string(),
+        }],
+    };
+    let valid_fix_plan = SubmitFixPlanInput {
+        audit_id: tiny_audit_id.clone(),
+        approved_finding_ids: vec![1],
+    };
+    let valid_cancel = CancelAuditInput {
+        audit_id: tiny_audit_id,
+        reason: "cancel".to_string(),
+    };
+
+    guard_wf.detail.review.status = ReviewStatus::Open;
+    guard_wf.detail.latest_audit.as_mut().unwrap().audit.status = ReviewAuditStatus::AwaitingTriage;
+    guard_wf.detail.latest_audit.as_mut().unwrap().findings[0].triage_status =
+        ReviewFindingTriageStatus::Pending;
+    guard_wf.check_submit_triage(&valid_triage).unwrap();
+    guard_wf.detail.review.status = ReviewStatus::Archived;
     assert!(
-        tiny_ops
-            .wf
-            .borrow()
-            .check_update_status(&UpdateReviewStatusInput {
-                status: ReviewStatus::ChangesRequested,
-                expected_revision: Some(1),
-            })
-            .is_err()
+        guard_wf
+            .check_submit_triage(&valid_triage)
+            .unwrap_err()
+            .to_string()
+            .contains("closed review")
     );
+
+    guard_wf.detail.review.status = ReviewStatus::Open;
+    guard_wf.detail.latest_audit.as_mut().unwrap().audit.status = ReviewAuditStatus::AwaitingHuman;
+    guard_wf.detail.latest_audit.as_mut().unwrap().findings[0].triage_status =
+        ReviewFindingTriageStatus::Confirmed;
+    guard_wf.check_submit_fix_plan(&valid_fix_plan).unwrap();
+    guard_wf.detail.review.status = ReviewStatus::Approved;
     assert!(
-        tiny_ops
-            .wf
-            .borrow()
-            .check_submit_triage(&SubmitTriageInput {
-                audit_id: tiny_audit_id.clone(),
-                summary_md: String::new(),
-                decisions: Vec::new(),
-            })
-            .is_err()
+        guard_wf
+            .check_submit_fix_plan(&valid_fix_plan)
+            .unwrap_err()
+            .to_string()
+            .contains("closed review")
     );
+
+    guard_wf.detail.review.status = ReviewStatus::Open;
+    guard_wf.detail.latest_audit.as_mut().unwrap().audit.status = ReviewAuditStatus::Reviewing;
+    guard_wf.check_cancel_audit(&valid_cancel).unwrap();
+    guard_wf.detail.review.status = ReviewStatus::Archived;
     assert!(
-        tiny_ops
-            .wf
-            .borrow()
-            .check_submit_fix_plan(&SubmitFixPlanInput {
-                audit_id: tiny_audit_id.clone(),
-                approved_finding_ids: Vec::new(),
-            })
-            .is_err()
-    );
-    assert!(
-        tiny_ops
-            .wf
-            .borrow()
-            .check_cancel_audit(&CancelAuditInput {
-                audit_id: tiny_audit_id,
-                reason: "too late".to_string(),
-            })
-            .is_err()
+        guard_wf
+            .check_cancel_audit(&valid_cancel)
+            .unwrap_err()
+            .to_string()
+            .contains("closed review")
     );
 
     // 2. Empty planner output falls back to review_general while preserving planner outcome.

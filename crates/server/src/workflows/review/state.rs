@@ -68,11 +68,13 @@ impl ReviewWorkflow {
             if let Some(token) = &self.active_cancel {
                 self.cancel_reason = reason;
                 token.cancel();
-            } else if self.pending_audit.take().is_some()
-                && let Some(latest) = &mut self.detail.latest_audit
-                && !latest.audit.status.is_terminal()
-            {
-                mark_audit_cancelled(latest, &reason, now);
+            } else {
+                self.pending_audit = None;
+                if let Some(latest) = &mut self.detail.latest_audit
+                    && !latest.audit.status.is_terminal()
+                {
+                    mark_audit_cancelled(latest, &reason, now);
+                }
             }
         }
         self.detail.review.status = input.status;

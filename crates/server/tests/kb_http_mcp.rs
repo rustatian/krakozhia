@@ -5,8 +5,9 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use krakozhia_protocol::kb::{
-    KB_EMBEDDING_DIMENSIONS, KbDocumentDetail, KbDocumentKind, KbProject, KbSearchResponse,
-    QueryKbBenchmarksRequest, RecordKbBenchmarkRequest, SaveKbDocRequest, UpsertKbProjectRequest,
+    KB_EMBEDDING_DIMENSIONS, KB_EMBEDDING_MODEL, KbDocumentDetail, KbDocumentKind, KbProject,
+    KbSearchResponse, QueryKbBenchmarksRequest, RecordKbBenchmarkRequest, SaveKbDocRequest,
+    UpsertKbProjectRequest,
 };
 use krakozhia_server::http::{AppState, build_router_with_shutdown};
 use krakozhia_server::kb::embedder::GeminiEmbedder;
@@ -567,24 +568,11 @@ async fn kb_http_mcp_embeddings_reembed_skip_health_metrics_and_all_mcp_tools() 
 
     let embed_calls = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&embed_calls);
+    let embed_route = format!("/v1beta/models/{KB_EMBEDDING_MODEL}:embedContent");
     let mock_gemini = Router::new().route(
-        "/v1beta/models/gemini-embedding-2-exp-03-07:embedContent",
+        &embed_route,
         post(move || {
             let counter = Arc::clone(&counter);
-            async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                axum::Json(json!({
-                    "embedding": { "values": unit_embedding(5) }
-                }))
-            }
-        }),
-    );
-    // Catch any versioned Gemini embedding model path used by KB_EMBEDDING_MODEL.
-    let counter2 = Arc::clone(&embed_calls);
-    let mock_gemini = mock_gemini.route(
-        "/v1beta/models/{model_op}",
-        post(move || {
-            let counter = Arc::clone(&counter2);
             async move {
                 counter.fetch_add(1, Ordering::SeqCst);
                 axum::Json(json!({

@@ -6,6 +6,7 @@ use krakozhia_protocol::audit::{
     ReviewModelConfig, ReviewStep,
 };
 use krakozhia_protocol::finding::ReviewFindingTriageStatus;
+use krakozhia_protocol::review::ReviewStatus;
 use krakozhia_protocol::temporal::{
     AuditPassWorkflowOutput, AuditProgressEvent, PlanOutcome, StepRunSummary, SynthesisOutcome,
 };
@@ -276,8 +277,15 @@ impl ReviewWorkflow {
             latest.findings = all_findings;
             latest.audit.graph_edges = build_graph_edges(&latest.runs);
             latest.audit.updated_at = now;
-            if output.cancelled {
-                mark_audit_cancelled(latest, &self.cancel_reason, now);
+            if output.cancelled || self.detail.review.status == ReviewStatus::Archived {
+                let reason = if !self.cancel_reason.trim().is_empty() {
+                    self.cancel_reason.as_str()
+                } else if self.detail.review.status == ReviewStatus::Archived {
+                    "review archived"
+                } else {
+                    "audit cancelled"
+                };
+                mark_audit_cancelled(latest, reason, now);
             } else if any_failed && !any_succeeded {
                 latest.audit.status = ReviewAuditStatus::Failed;
                 latest.audit.error_message = "all reviewer steps failed".to_string();
