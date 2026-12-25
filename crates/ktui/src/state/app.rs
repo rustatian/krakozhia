@@ -7,8 +7,10 @@ use krakozhia_protocol::audit::{
 use krakozhia_protocol::review::{ReviewDetail, ReviewStatus, ReviewSummary};
 
 use super::detail::DetailState;
-use super::guards::{approve_disabled_reason, can_approve_summary, is_blocking_audit_status};
-use super::inbox::{InboxState, NewReviewNotice};
+use super::guards::{
+    approve_disabled_reason, can_approve_summary, is_blocking_audit_status, is_review_closed,
+};
+use super::inbox::{InboxState, RunningPollUpdate};
 
 pub const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(85);
 pub const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(1000);
@@ -120,10 +122,6 @@ pub struct AppState {
     pub last_error: Option<String>,
 }
 
-fn is_review_closed(status: ReviewStatus) -> bool {
-    matches!(status, ReviewStatus::Approved | ReviewStatus::Archived)
-}
-
 fn rex_report(
     state: RexStatusState,
     title: Option<String>,
@@ -174,11 +172,21 @@ impl AppState {
         Self::default()
     }
 
-    /// Replaces inbox reviews from a Temporal Visibility poll.
-    pub fn apply_inbox_reviews(&mut self, reviews: Vec<ReviewSummary>) -> Vec<NewReviewNotice> {
+    /// Replaces running inbox reviews from a `RunningOnly` Temporal Visibility poll.
+    pub fn apply_running_inbox_reviews(
+        &mut self,
+        reviews: Vec<ReviewSummary>,
+    ) -> RunningPollUpdate {
         self.connected = true;
         self.last_error = None;
-        self.inbox.apply_reviews(reviews)
+        self.inbox.apply_running_reviews(reviews)
+    }
+
+    /// Replaces completed inbox reviews from a `CompletedOnly` Temporal Visibility fetch.
+    pub fn apply_completed_inbox_reviews(&mut self, reviews: Vec<ReviewSummary>) {
+        self.connected = true;
+        self.last_error = None;
+        self.inbox.apply_completed_reviews(reviews);
     }
 
     /// Stores a transient toast and advances `toast_seq` so runtime expiry re-arms.
@@ -238,15 +246,17 @@ impl AppState {
             return false;
         };
         if let Some(detail) = detail_state.detail.as_ref() {
-            return detail
-                .latest_audit
-                .as_ref()
-                .is_some_and(|audit| is_blocking_audit_status(audit.audit.status));
+            return !is_review_closed(detail.review.status)
+                && detail
+                    .latest_audit
+                    .as_ref()
+                    .is_some_and(|audit| is_blocking_audit_status(audit.audit.status));
         }
         self.inbox
             .reviews
             .iter()
             .find(|summary| summary.review.id == detail_state.review_id)
+            .filter(|summary| !is_review_closed(summary.review.status))
             .and_then(|summary| summary.audit_summary.as_ref())
             .is_some_and(|audit| is_blocking_audit_status(audit.status))
     }
@@ -256,13 +266,16 @@ impl AppState {
         let loaded_detail = self.detail.as_ref().and_then(|d| d.detail.as_ref());
         let detail_review_id = loaded_detail.map(|d| d.review.id.as_str());
         if loaded_detail
+            .filter(|d| !is_review_closed(d.review.status))
             .and_then(|d| d.latest_audit.as_ref())
             .is_some_and(|audit| is_blocking_audit_status(audit.audit.status))
         {
             return true;
         }
         self.inbox.reviews.iter().any(|summary| {
-            if detail_review_id == Some(summary.review.id.as_str()) {
+            if detail_review_id == Some(summary.review.id.as_str())
+                || is_review_closed(summary.review.status)
+            {
                 return false;
             }
             summary
@@ -276,6 +289,12 @@ impl AppState {
     pub fn derive_rex_status(&self) -> RexStatusReport {
         if let Some(detail) = self.detail.as_ref().and_then(|d| d.detail.as_ref()) {
             let title = (!detail.review.title.is_empty()).then(|| detail.review.title.clone());
+            if detail.review.status == ReviewStatus::Approved {
+                return rex_report(RexStatusState::Done, title, None);
+            }
+            if detail.review.status == ReviewStatus::Archived {
+                return rex_report(RexStatusState::Idle, title, None);
+            }
             if let Some(audit) = detail.latest_audit.as_ref()
                 && is_blocking_audit_status(audit.audit.status)
             {
@@ -285,12 +304,6 @@ impl AppState {
                     title,
                     Some("Audit running".to_string()),
                 );
-            }
-            if detail.review.status == ReviewStatus::Approved {
-                return rex_report(RexStatusState::Done, title, None);
-            }
-            if detail.review.status == ReviewStatus::Archived {
-                return rex_report(RexStatusState::Idle, title, None);
             }
             if let Some(audit) = detail.latest_audit.as_ref() {
                 let failed_runs = audit
@@ -336,10 +349,11 @@ impl AppState {
         }
 
         if let Some(active) = self.inbox.reviews.iter().find(|summary| {
-            summary
-                .audit_summary
-                .as_ref()
-                .is_some_and(|audit| is_blocking_audit_status(audit.status))
+            !is_review_closed(summary.review.status)
+                && summary
+                    .audit_summary
+                    .as_ref()
+                    .is_some_and(|audit| is_blocking_audit_status(audit.status))
         }) && let Some(audit) = active.audit_summary.as_ref()
         {
             return rex_report(
@@ -632,5 +646,45 @@ mod tests {
             Vec::new(),
         ));
         assert!(!app.has_active_audit());
+    }
+
+    #[test]
+    fn closed_review_with_stale_blocking_audit_never_locks_active_or_working_state() {
+        let mut inbox_app = AppState::new();
+        inbox_app.inbox.reviews.push(make_summary(
+            "rev_arch",
+            ReviewStatus::Archived,
+            Some(ReviewAuditSummary {
+                status: ReviewAuditStatus::AwaitingTriage,
+                total_reviewers: 3,
+                done_reviewers: 3,
+                ..Default::default()
+            }),
+        ));
+        assert!(!inbox_app.has_active_audit());
+        assert_eq!(inbox_app.derive_rex_status().state, RexStatusState::Idle);
+
+        inbox_app.route = Route::Detail {
+            review_id: "rev_arch".to_string(),
+        };
+        inbox_app.detail = Some(DetailState::new("rev_arch"));
+        assert!(!inbox_app.has_active_audit_for_current_review());
+
+        inbox_app.apply_review_detail(detail_with_audit(
+            ReviewStatus::Archived,
+            Some(ReviewAuditStatus::AwaitingTriage),
+            vec![make_run(ReviewAuditRunStatus::Completed)],
+        ));
+        assert!(!inbox_app.has_active_audit());
+        assert!(!inbox_app.has_active_audit_for_current_review());
+        assert_eq!(inbox_app.derive_rex_status().state, RexStatusState::Idle);
+
+        inbox_app.apply_review_detail(detail_with_audit(
+            ReviewStatus::Approved,
+            Some(ReviewAuditStatus::AwaitingTriage),
+            vec![make_run(ReviewAuditRunStatus::Completed)],
+        ));
+        assert!(!inbox_app.has_active_audit());
+        assert_eq!(inbox_app.derive_rex_status().state, RexStatusState::Done);
     }
 }

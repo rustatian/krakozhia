@@ -4,7 +4,9 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Row, Table};
 
-use crate::state::{AppState, InboxStatusFilter, can_approve_summary, is_blocking_audit_status};
+use crate::state::{
+    AppState, InboxStatusFilter, can_approve_summary, is_blocking_audit_status, is_review_closed,
+};
 use krakozhia_protocol::review::ReviewSummary;
 
 use super::layout::{InboxLayout, ListRegion, ScrollRegion, StatusTabHit, clipped_row_rect};
@@ -137,7 +139,7 @@ fn audit_cell<'a>(summary: &ReviewSummary, state: &AppState) -> Span<'a> {
     let Some(audit) = summary.audit_summary.as_ref() else {
         return Span::styled("-", muted_style());
     };
-    if is_blocking_audit_status(audit.status) {
+    if !is_review_closed(summary.review.status) && is_blocking_audit_status(audit.status) {
         let progress = if audit.total_reviewers > 0 {
             format!(
                 "{} {}/{}",

@@ -12,7 +12,7 @@ use anyhow::{Context as _, Result};
 use crossterm::event::Event;
 use krakozhia_protocol::review::{ReviewStatus, ReviewSummary};
 use krakozhia_protocol::temporal::ReviewWorkflowState;
-use krakozhia_protocol::temporal_client::ReviewTemporalClient;
+use krakozhia_protocol::temporal_client::{ReviewListScope, ReviewTemporalClient};
 use ktui::rex::{RexResumeToken, RexStatusReport};
 use ktui::state::{AnimClock, AppState, DetailState, ModalState, Route};
 use ktui::ui::{RenderCache, UiLayout, render_with_cache};
@@ -24,8 +24,8 @@ use tokio::sync::mpsc;
 use self::keys::handle_key_event;
 use self::mouse::{ClickTracker, handle_mouse_event};
 use self::rpc::{
-    apply_action_result, dispatch_effects, spawn_get_review, spawn_list_reviews, sync_rex_reports,
-    sync_toast_expiry,
+    InboxRefreshTrigger, apply_action_result, dispatch_effects, spawn_get_review,
+    spawn_inbox_refresh, sync_rex_reports, sync_toast_expiry,
 };
 use self::terminal::{
     ExitReason, TerminalGuard, build_exit_sequences, current_unix_secs, emit_raw_sequences,
@@ -47,6 +47,7 @@ pub(super) enum RuntimeEffect {
     },
     BackToInbox,
     RefreshNow,
+    RefreshCompleted,
     UpdateReviewStatus {
         review_id: String,
         status: ReviewStatus,
@@ -68,6 +69,7 @@ pub(super) enum RuntimeEffect {
 
 pub(super) enum ActionResult {
     PolledInbox {
+        scope: ReviewListScope,
         seq: u64,
         result: Result<Vec<ReviewSummary>, String>,
     },
@@ -88,9 +90,11 @@ pub(super) enum ActionResult {
 struct RuntimeContext {
     client: ReviewTemporalClient,
     action_tx: mpsc::Sender<ActionResult>,
-    inbox_poll_seq: u64,
+    running_poll_seq: u64,
+    completed_poll_seq: u64,
     review_fetch_seq: u64,
-    inbox_poll_in_flight: bool,
+    running_poll_in_flight: bool,
+    completed_poll_in_flight: bool,
     detail_poll_in_flight: bool,
     toast_expires_at: Option<Instant>,
     last_toast_seq: u64,
@@ -157,9 +161,11 @@ pub async fn run(
     let mut ctx = RuntimeContext {
         client,
         action_tx,
-        inbox_poll_seq: 0,
+        running_poll_seq: 0,
+        completed_poll_seq: 0,
         review_fetch_seq: 0,
-        inbox_poll_in_flight: false,
+        running_poll_in_flight: false,
+        completed_poll_in_flight: false,
         detail_poll_in_flight: false,
         toast_expires_at: None,
         last_toast_seq: 0,
@@ -168,7 +174,7 @@ pub async fn run(
         resume_token,
     };
 
-    spawn_list_reviews(&mut ctx, DEFAULT_LIST_LIMIT);
+    spawn_inbox_refresh(&mut ctx, InboxRefreshTrigger::Startup, DEFAULT_LIST_LIMIT);
     if let Some(review_id) = initial_review_id.filter(|id| !id.trim().is_empty()) {
         state.route = Route::Detail {
             review_id: review_id.clone(),
@@ -232,8 +238,12 @@ pub async fn run(
                 }
             }
             _ = inbox_timer.tick() => {
-                if matches!(state.route, Route::Inbox) && !ctx.inbox_poll_in_flight {
-                    spawn_list_reviews(&mut ctx, DEFAULT_LIST_LIMIT);
+                if matches!(state.route, Route::Inbox) {
+                    spawn_inbox_refresh(
+                        &mut ctx,
+                        InboxRefreshTrigger::PollTimer,
+                        DEFAULT_LIST_LIMIT,
+                    );
                 }
             }
             _ = detail_timer.tick() => {

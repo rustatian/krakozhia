@@ -430,8 +430,9 @@ impl StatusFilter {
 
     const fn list_scope(self) -> ReviewListScope {
         match self {
-            Self::All | Self::Exact(ReviewStatus::Approved | ReviewStatus::Archived) => {
-                ReviewListScope::RunningAndCompleted
+            Self::All => ReviewListScope::RunningAndCompleted,
+            Self::Exact(ReviewStatus::Approved | ReviewStatus::Archived) => {
+                ReviewListScope::CompletedOnly
             }
             Self::Active
             | Self::Exact(
@@ -501,7 +502,11 @@ mod tests {
         );
         assert_eq!(
             StatusFilter::parse(Some("approved")).unwrap().list_scope(),
-            ReviewListScope::RunningAndCompleted
+            ReviewListScope::CompletedOnly
+        );
+        assert_eq!(
+            StatusFilter::parse(Some("archived")).unwrap().list_scope(),
+            ReviewListScope::CompletedOnly
         );
         assert_eq!(
             StatusFilter::parse(Some("all")).unwrap().list_scope(),

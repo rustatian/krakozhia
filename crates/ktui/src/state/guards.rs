@@ -4,6 +4,11 @@ use krakozhia_protocol::finding::{
 };
 use krakozhia_protocol::review::{ReviewDetail, ReviewStatus, ReviewSummary, RevisionStatus};
 
+/// Returns true when a review is closed (`Approved` or `Archived`) and its workflow has completed.
+pub fn is_review_closed(status: ReviewStatus) -> bool {
+    matches!(status, ReviewStatus::Approved | ReviewStatus::Archived)
+}
+
 /// Returns true when an audit status blocks approving the review.
 pub fn is_blocking_audit_status(status: ReviewAuditStatus) -> bool {
     matches!(
@@ -72,10 +77,7 @@ pub fn send_confirmed_block_reason(
             "Wait for audit triage before sending.",
         ));
     }
-    if matches!(
-        review_status,
-        ReviewStatus::Approved | ReviewStatus::Archived
-    ) {
+    if is_review_closed(review_status) {
         return Some(SendConfirmedBlock::Warning(
             "Cannot send findings for a closed review.",
         ));
@@ -112,10 +114,8 @@ pub fn approve_disabled_reason(detail: &ReviewDetail) -> Option<&'static str> {
 
 /// Returns true when the inline Approve action can appear on an inbox row.
 pub fn can_approve_summary(summary: &ReviewSummary) -> bool {
-    !matches!(
-        summary.review.status,
-        ReviewStatus::Approved | ReviewStatus::Archived
-    ) && summary.latest_revision_status != RevisionStatus::Draft
+    !is_review_closed(summary.review.status)
+        && summary.latest_revision_status != RevisionStatus::Draft
         && !summary.audit_summary.as_ref().is_some_and(|audit| {
             is_blocking_audit_status(audit.status)
                 || audit.status == ReviewAuditStatus::FixesApproved

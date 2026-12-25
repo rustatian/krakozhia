@@ -37,20 +37,78 @@ pub(super) fn push_timed_toast(
     sync_toast_expiry(state, ctx);
 }
 
-const INBOX_LIST_SCOPE: ReviewListScope = ReviewListScope::RunningAndCompleted;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InboxRefreshTrigger {
+    Startup,
+    PollTimer,
+    ManualRefresh,
+    BackToInbox,
+    StateChanged,
+    CompletedTab,
+}
 
-pub(super) fn spawn_list_reviews(ctx: &mut RuntimeContext, limit: usize) {
-    ctx.inbox_poll_seq = ctx.inbox_poll_seq.wrapping_add(1);
-    ctx.inbox_poll_in_flight = true;
-    let seq = ctx.inbox_poll_seq;
+const RUNNING_ONLY: &[ReviewListScope] = &[ReviewListScope::RunningOnly];
+const COMPLETED_ONLY: &[ReviewListScope] = &[ReviewListScope::CompletedOnly];
+const RUNNING_AND_COMPLETED_SPLIT: &[ReviewListScope] =
+    &[ReviewListScope::RunningOnly, ReviewListScope::CompletedOnly];
+
+pub(super) const fn scopes_for_inbox_refresh(
+    trigger: InboxRefreshTrigger,
+) -> &'static [ReviewListScope] {
+    match trigger {
+        InboxRefreshTrigger::PollTimer | InboxRefreshTrigger::BackToInbox => RUNNING_ONLY,
+        InboxRefreshTrigger::CompletedTab => COMPLETED_ONLY,
+        InboxRefreshTrigger::Startup
+        | InboxRefreshTrigger::ManualRefresh
+        | InboxRefreshTrigger::StateChanged => RUNNING_AND_COMPLETED_SPLIT,
+    }
+}
+
+pub(super) fn spawn_inbox_refresh(
+    ctx: &mut RuntimeContext,
+    trigger: InboxRefreshTrigger,
+    limit: usize,
+) {
+    let force = matches!(
+        trigger,
+        InboxRefreshTrigger::Startup | InboxRefreshTrigger::StateChanged
+    );
+    for &scope in scopes_for_inbox_refresh(trigger) {
+        let in_flight = match scope {
+            ReviewListScope::CompletedOnly => ctx.completed_poll_in_flight,
+            ReviewListScope::RunningOnly | ReviewListScope::RunningAndCompleted => {
+                ctx.running_poll_in_flight
+            }
+        };
+        if force || !in_flight {
+            spawn_list_reviews(ctx, scope, limit);
+        }
+    }
+}
+
+pub(super) fn spawn_list_reviews(ctx: &mut RuntimeContext, scope: ReviewListScope, limit: usize) {
+    let seq = match scope {
+        ReviewListScope::CompletedOnly => {
+            ctx.completed_poll_seq = ctx.completed_poll_seq.wrapping_add(1);
+            ctx.completed_poll_in_flight = true;
+            ctx.completed_poll_seq
+        }
+        ReviewListScope::RunningOnly | ReviewListScope::RunningAndCompleted => {
+            ctx.running_poll_seq = ctx.running_poll_seq.wrapping_add(1);
+            ctx.running_poll_in_flight = true;
+            ctx.running_poll_seq
+        }
+    };
     let client = ctx.client.clone();
     let tx = ctx.action_tx.clone();
     tokio::spawn(async move {
         let result = client
-            .list_reviews_with_scope(limit, INBOX_LIST_SCOPE)
+            .list_reviews_with_scope(limit, scope)
             .await
             .map_err(|e| e.to_string());
-        let _ = tx.send(ActionResult::PolledInbox { seq, result }).await;
+        let _ = tx
+            .send(ActionResult::PolledInbox { scope, seq, result })
+            .await;
     });
 }
 
@@ -85,19 +143,18 @@ pub(super) fn dispatch_effects(
             RuntimeEffect::BackToInbox => {
                 ctx.review_fetch_seq = ctx.review_fetch_seq.wrapping_add(1);
                 ctx.detail_poll_in_flight = false;
-                if !ctx.inbox_poll_in_flight {
-                    spawn_list_reviews(ctx, DEFAULT_LIST_LIMIT);
-                }
+                spawn_inbox_refresh(ctx, InboxRefreshTrigger::BackToInbox, DEFAULT_LIST_LIMIT);
             }
             RuntimeEffect::RefreshNow => {
-                if !ctx.inbox_poll_in_flight {
-                    spawn_list_reviews(ctx, DEFAULT_LIST_LIMIT);
-                }
+                spawn_inbox_refresh(ctx, InboxRefreshTrigger::ManualRefresh, DEFAULT_LIST_LIMIT);
                 if let Route::Detail { review_id } = &state.route
                     && !ctx.detail_poll_in_flight
                 {
                     spawn_get_review(ctx, review_id.clone());
                 }
+            }
+            RuntimeEffect::RefreshCompleted => {
+                spawn_inbox_refresh(ctx, InboxRefreshTrigger::CompletedTab, DEFAULT_LIST_LIMIT);
             }
             RuntimeEffect::UpdateReviewStatus {
                 review_id,
@@ -233,25 +290,47 @@ pub(super) fn apply_action_result(
     ctx: &mut RuntimeContext,
 ) {
     match msg {
-        ActionResult::PolledInbox { seq, result } => {
-            if seq != ctx.inbox_poll_seq {
-                return;
-            }
-            ctx.inbox_poll_in_flight = false;
-            state.inbox.loading = false;
-            match result {
-                Ok(reviews) => {
-                    let notices = state.apply_inbox_reviews(reviews);
-                    if let Some(notice) = notices.into_iter().next() {
-                        react_to_new_review(notice, state, ctx);
+        ActionResult::PolledInbox { scope, seq, result } => match scope {
+            ReviewListScope::CompletedOnly => {
+                if seq != ctx.completed_poll_seq {
+                    return;
+                }
+                ctx.completed_poll_in_flight = false;
+                match result {
+                    Ok(reviews) => state.apply_completed_inbox_reviews(reviews),
+                    Err(err) => {
+                        state.connected = false;
+                        state.last_error = Some(err);
                     }
                 }
-                Err(err) => {
-                    state.connected = false;
-                    state.last_error = Some(err);
+            }
+            ReviewListScope::RunningOnly | ReviewListScope::RunningAndCompleted => {
+                if seq != ctx.running_poll_seq {
+                    return;
+                }
+                ctx.running_poll_in_flight = false;
+                state.inbox.loading = false;
+                match result {
+                    Ok(reviews) => {
+                        let update = state.apply_running_inbox_reviews(reviews);
+                        if update.running_closed && !ctx.completed_poll_in_flight {
+                            spawn_list_reviews(
+                                ctx,
+                                ReviewListScope::CompletedOnly,
+                                DEFAULT_LIST_LIMIT,
+                            );
+                        }
+                        if let Some(notice) = update.new_reviews.into_iter().next() {
+                            react_to_new_review(notice, state, ctx);
+                        }
+                    }
+                    Err(err) => {
+                        state.connected = false;
+                        state.last_error = Some(err);
+                    }
                 }
             }
-        }
+        },
         ActionResult::LoadedReview { seq, result } => {
             if seq != ctx.review_fetch_seq {
                 return;
@@ -290,7 +369,7 @@ pub(super) fn apply_action_result(
                     state.apply_review_detail(wf_state.detail);
                 }
                 push_timed_toast(state, ctx, ToastLevel::Success, message);
-                spawn_list_reviews(ctx, DEFAULT_LIST_LIMIT);
+                spawn_inbox_refresh(ctx, InboxRefreshTrigger::StateChanged, DEFAULT_LIST_LIMIT);
             }
             Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
         },
@@ -301,7 +380,7 @@ pub(super) fn apply_action_result(
                     ctx.detail_poll_in_flight = false;
                 }
                 push_timed_toast(state, ctx, ToastLevel::Info, "Review deleted.");
-                spawn_list_reviews(ctx, DEFAULT_LIST_LIMIT);
+                spawn_inbox_refresh(ctx, InboxRefreshTrigger::StateChanged, DEFAULT_LIST_LIMIT);
             }
             Err(err) => push_timed_toast(state, ctx, ToastLevel::Error, err),
         },
@@ -379,10 +458,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inbox_list_scope_includes_completed_reviews_for_approved_and_archived_tabs() {
-        assert_eq!(INBOX_LIST_SCOPE, ReviewListScope::RunningAndCompleted);
-        let query = INBOX_LIST_SCOPE.visibility_query();
-        assert!(query.contains("Running"));
-        assert!(query.contains("Completed"));
+    fn inbox_refresh_triggers_poll_running_on_timer_and_split_completed_on_demand() {
+        let cases = [
+            (
+                InboxRefreshTrigger::PollTimer,
+                &[ReviewListScope::RunningOnly][..],
+            ),
+            (
+                InboxRefreshTrigger::BackToInbox,
+                &[ReviewListScope::RunningOnly][..],
+            ),
+            (
+                InboxRefreshTrigger::CompletedTab,
+                &[ReviewListScope::CompletedOnly][..],
+            ),
+            (
+                InboxRefreshTrigger::Startup,
+                &[ReviewListScope::RunningOnly, ReviewListScope::CompletedOnly][..],
+            ),
+            (
+                InboxRefreshTrigger::ManualRefresh,
+                &[ReviewListScope::RunningOnly, ReviewListScope::CompletedOnly][..],
+            ),
+            (
+                InboxRefreshTrigger::StateChanged,
+                &[ReviewListScope::RunningOnly, ReviewListScope::CompletedOnly][..],
+            ),
+        ];
+        for (trigger, expected) in cases {
+            assert_eq!(scopes_for_inbox_refresh(trigger), expected, "{trigger:?}");
+        }
     }
 }

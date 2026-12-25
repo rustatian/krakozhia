@@ -14,7 +14,7 @@ pub use graph::{GraphColumn, GraphLayout, GraphNodeView, build_review_graph_layo
 pub use guards::{
     SendConfirmedBlock, approve_disabled_reason, can_approve_summary, is_actionable_finding,
     is_audit_findings_cleared, is_blocking_audit_status, is_finding_visible_by_default,
-    send_confirmed_block_reason, sorted_confirmed_finding_ids,
+    is_review_closed, send_confirmed_block_reason, sorted_confirmed_finding_ids,
 };
 pub use helpers::{
     cmp_review_summary_desc, finding_effective_node_key, finding_matches_node_filter,
@@ -22,5 +22,5 @@ pub use helpers::{
 };
 pub use inbox::{
     InboxActivityItem, InboxProjectSummary, InboxState, InboxStatusFilter, NewReviewNotice,
-    is_positive_timestamp,
+    RunningPollUpdate, is_positive_timestamp,
 };

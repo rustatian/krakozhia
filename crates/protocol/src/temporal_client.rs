@@ -38,9 +38,11 @@ const GRPC_CODE_FAILED_PRECONDITION: i32 = 9;
 /// Visibility execution status scope for `list_reviews`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ReviewListScope {
-    /// Include only currently running workflows (used by `ktui` active inbox).
+    /// Include only currently running workflows.
     #[default]
     RunningOnly,
+    /// Include only normally completed (`approved`/`archived`) workflows.
+    CompletedOnly,
     /// Include running and normally completed (`approved`/`archived`) workflows.
     RunningAndCompleted,
 }
@@ -52,10 +54,21 @@ impl ReviewListScope {
             Self::RunningOnly => {
                 format!("WorkflowType = '{WORKFLOW_REVIEW}' AND ExecutionStatus = 'Running'")
             }
+            Self::CompletedOnly => {
+                format!("WorkflowType = '{WORKFLOW_REVIEW}' AND ExecutionStatus = 'Completed'")
+            }
             Self::RunningAndCompleted => format!(
                 "WorkflowType = '{WORKFLOW_REVIEW}' AND (ExecutionStatus = 'Running' OR ExecutionStatus = 'Completed')"
             ),
         }
+    }
+}
+
+fn effective_list_scan_limit(limit: usize) -> usize {
+    if limit == 0 {
+        MAX_LIST_SCAN_LIMIT
+    } else {
+        limit.min(MAX_LIST_SCAN_LIMIT)
     }
 }
 
@@ -231,15 +244,14 @@ impl ReviewTemporalClient {
 
     /// Lists review summaries matching `scope` from Temporal Visibility memos sorted by `updated_at` DESC.
     ///
-    /// Pass `limit == 0` to return all scanned reviews (up to `MAX_LIST_SCAN_LIMIT`) so callers
-    /// can apply project/status filters before truncating.
+    /// Pass `limit == 0` to scan up to `MAX_LIST_SCAN_LIMIT` rows; positive limits are capped at `MAX_LIST_SCAN_LIMIT`.
     pub async fn list_reviews_with_scope(
         &self,
         limit: usize,
         scope: ReviewListScope,
     ) -> Result<Vec<ReviewSummary>, TemporalClientError> {
         let query = scope.visibility_query();
-        let scan_limit = limit.max(MAX_LIST_SCAN_LIMIT);
+        let scan_limit = effective_list_scan_limit(limit);
         let opts = WorkflowListOptions::builder().limit(scan_limit).build();
         let mut stream = self.client.list_workflows(query, opts);
         let mut reviews = Vec::new();
@@ -498,9 +510,17 @@ mod tests {
             "WorkflowType = 'ReviewWorkflow' AND ExecutionStatus = 'Running'"
         );
         assert_eq!(
+            ReviewListScope::CompletedOnly.visibility_query(),
+            "WorkflowType = 'ReviewWorkflow' AND ExecutionStatus = 'Completed'"
+        );
+        assert_eq!(
             ReviewListScope::RunningAndCompleted.visibility_query(),
             "WorkflowType = 'ReviewWorkflow' AND (ExecutionStatus = 'Running' OR ExecutionStatus = 'Completed')"
         );
+        assert_eq!(effective_list_scan_limit(0), MAX_LIST_SCAN_LIMIT);
+        assert_eq!(effective_list_scan_limit(100), 100);
+        assert_eq!(effective_list_scan_limit(500), MAX_LIST_SCAN_LIMIT);
+        assert_eq!(effective_list_scan_limit(1_000), MAX_LIST_SCAN_LIMIT);
         assert!(checked_review_id("rev-123_abc").is_ok());
         assert!(checked_review_id("/").is_err());
         assert!(checked_review_id("-bad").is_err());

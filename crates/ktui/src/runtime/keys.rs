@@ -3,7 +3,7 @@ use krakozhia_protocol::review::ReviewStatus;
 use ktui::state::{
     AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, FocusPane,
     InboxStatusFilter, ModalState, Route, SendConfirmedBlock, ToastLevel,
-    build_review_graph_layout, can_approve_summary, is_blocking_audit_status,
+    build_review_graph_layout, can_approve_summary, is_blocking_audit_status, is_review_closed,
     send_confirmed_block_reason, sorted_confirmed_finding_ids,
 };
 use ktui::ui::findings::confirmed_send_counts;
@@ -151,9 +151,13 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
 pub(super) fn switch_inbox_tab(
     state: &mut AppState,
     next: InboxStatusFilter,
-    _effects: &mut Vec<RuntimeEffect>,
+    effects: &mut Vec<RuntimeEffect>,
 ) {
+    let changed = state.inbox.status_filter != next;
     state.inbox.set_status_filter(next);
+    if changed && next.includes_completed() {
+        effects.push(RuntimeEffect::RefreshCompleted);
+    }
 }
 
 pub(super) fn open_selected_inbox_review(state: &mut AppState, effects: &mut Vec<RuntimeEffect>) {
@@ -229,7 +233,9 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
         KeyCode::Enter => open_selected_inbox_review(state, effects),
         KeyCode::Char('a') => {
             if let Some(summary) = state.inbox.selected_review() {
-                if can_approve_summary(summary) {
+                if is_review_closed(summary.review.status) {
+                    state.set_toast(ToastLevel::Info, "Review is already closed.");
+                } else if can_approve_summary(summary) {
                     effects.push(RuntimeEffect::UpdateReviewStatus {
                         review_id: summary.review.id.clone(),
                         status: ReviewStatus::Approved,
@@ -245,16 +251,25 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
         }
         KeyCode::Char('A') => {
             if let Some(summary) = state.inbox.selected_review() {
-                effects.push(RuntimeEffect::UpdateReviewStatus {
-                    review_id: summary.review.id.clone(),
-                    status: ReviewStatus::Archived,
-                    expected_revision: summary.review.current_revision,
-                });
+                if is_review_closed(summary.review.status) {
+                    state.set_toast(ToastLevel::Info, "Review is already closed.");
+                } else {
+                    effects.push(RuntimeEffect::UpdateReviewStatus {
+                        review_id: summary.review.id.clone(),
+                        status: ReviewStatus::Archived,
+                        expected_revision: summary.review.current_revision,
+                    });
+                }
             }
         }
         KeyCode::Char('x') => {
             if let Some(summary) = state.inbox.selected_review() {
-                if let Some(audit) = summary.audit_summary.as_ref()
+                if is_review_closed(summary.review.status) {
+                    state.set_toast(
+                        ToastLevel::Info,
+                        "Cannot cancel an audit on a closed review.",
+                    );
+                } else if let Some(audit) = summary.audit_summary.as_ref()
                     && is_blocking_audit_status(audit.status)
                     && !audit.audit_id.trim().is_empty()
                 {
@@ -269,11 +284,18 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
         }
         KeyCode::Char('D') => {
             if let Some(summary) = state.inbox.selected_review() {
-                state.modal = Some(ModalState::ConfirmDelete {
-                    review_id: summary.review.id.clone(),
-                    title: summary.review.title.clone(),
-                });
-                state.focus = FocusPane::Modal;
+                if is_review_closed(summary.review.status) {
+                    state.set_toast(
+                        ToastLevel::Info,
+                        "Workflow is already completed. Run krakozhia review delete <id> to remove snapshots.",
+                    );
+                } else {
+                    state.modal = Some(ModalState::ConfirmDelete {
+                        review_id: summary.review.id.clone(),
+                        title: summary.review.title.clone(),
+                    });
+                    state.focus = FocusPane::Modal;
+                }
             }
         }
         _ => {}
@@ -1021,6 +1043,87 @@ mod tests {
             assert!(fx.is_empty(), "key {code:?}: {fx:?}");
             assert!(removed_keys.modal.is_none(), "key {code:?} opened modal");
         }
+
+        // Closed reviews (Approved/Archived) block a, A, x (even with stale AwaitingTriage), and D with info toasts.
+        let closed_cases = [
+            (
+                "approved review blocks a",
+                ReviewStatus::Approved,
+                InboxStatusFilter::Approved,
+                KeyCode::Char('a'),
+                None,
+                "Review is already closed.",
+            ),
+            (
+                "approved review blocks A",
+                ReviewStatus::Approved,
+                InboxStatusFilter::Approved,
+                KeyCode::Char('A'),
+                None,
+                "Review is already closed.",
+            ),
+            (
+                "archived review blocks A",
+                ReviewStatus::Archived,
+                InboxStatusFilter::Archived,
+                KeyCode::Char('A'),
+                None,
+                "Review is already closed.",
+            ),
+            (
+                "archived review with stale AwaitingTriage blocks x",
+                ReviewStatus::Archived,
+                InboxStatusFilter::Archived,
+                KeyCode::Char('x'),
+                Some(ReviewAuditSummary {
+                    audit_id: "aud_9".to_string(),
+                    status: ReviewAuditStatus::AwaitingTriage,
+                    ..Default::default()
+                }),
+                "Cannot cancel an audit on a closed review.",
+            ),
+            (
+                "approved review blocks D",
+                ReviewStatus::Approved,
+                InboxStatusFilter::Approved,
+                KeyCode::Char('D'),
+                None,
+                "Workflow is already completed. Run krakozhia review delete <id> to remove snapshots.",
+            ),
+            (
+                "archived review blocks D",
+                ReviewStatus::Archived,
+                InboxStatusFilter::Archived,
+                KeyCode::Char('D'),
+                None,
+                "Workflow is already completed. Run krakozhia review delete <id> to remove snapshots.",
+            ),
+        ];
+        for (name, status, tab, code, audit_summary, expected_msg) in closed_cases {
+            let mut state = make_inbox(audit_summary);
+            state.inbox.reviews[0].review.status = status;
+            state.inbox.set_status_filter(tab);
+            let effects = handle_key_event(&mut state, key(code));
+            assert!(effects.is_empty(), "{name}: {effects:?}");
+            assert!(state.modal.is_none(), "{name}: opened modal");
+            assert_eq!(
+                state.toast.as_ref().map(|t| (t.level, t.message.as_str())),
+                Some((ToastLevel::Info, expected_msg)),
+                "{name}"
+            );
+        }
+
+        // Switching into a completed-capable tab emits RefreshCompleted; switching into Open does not.
+        let mut tab_state = make_inbox(None);
+        assert!(handle_key_event(&mut tab_state, key(KeyCode::Tab)).is_empty());
+        assert_eq!(tab_state.inbox.status_filter, InboxStatusFilter::Open);
+        assert!(handle_key_event(&mut tab_state, key(KeyCode::Tab)).is_empty());
+        assert_eq!(tab_state.inbox.status_filter, InboxStatusFilter::Changes);
+        assert_eq!(
+            handle_key_event(&mut tab_state, key(KeyCode::Tab)),
+            vec![RuntimeEffect::RefreshCompleted]
+        );
+        assert_eq!(tab_state.inbox.status_filter, InboxStatusFilter::Approved);
     }
 
     #[test]
