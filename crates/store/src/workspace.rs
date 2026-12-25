@@ -1,5 +1,6 @@
-//! Workspace snapshot and review summary queries.
+//! Workspace snapshot and review summary queries backed by the single JSONB `reviews` table.
 
+use chrono::{DateTime, Utc};
 use krakozhia_protocol::events::{
     WorkspaceActivityItem, WorkspaceActivityKind, WorkspaceHealth, WorkspaceProjectSummary,
     WorkspaceSnapshot,
@@ -7,7 +8,7 @@ use krakozhia_protocol::events::{
 use krakozhia_protocol::review::ReviewSummary;
 use sqlx::Row;
 
-use super::reviews::decode::decode_review_summary_row;
+use super::reviews::ReviewState;
 use super::{Store, StoreError};
 
 impl Store {
@@ -34,51 +35,10 @@ impl Store {
         })
     }
 
-    /// Loads one review summary row with latest file counts and audit summary.
+    /// Loads one review summary from the JSONB `reviews` table.
     pub async fn review_summary(&self, review_id: &str) -> Result<ReviewSummary, StoreError> {
-        let clean_id = review_id.trim();
-        if clean_id.is_empty() {
-            return Err(StoreError::InvalidArgument(
-                "review id is required".to_string(),
-            ));
-        }
-
-        let row = sqlx::query(
-            "SELECT r.id, r.project, r.repo_full_name, r.title, r.branch, r.base_ref, r.base_sha,
-                    r.design_doc_md, r.status, r.current_revision, r.created_at, r.updated_at,
-                    COALESCE(f.file_count, 0)::int AS file_count,
-                    COALESCE(f.added_lines, 0)::int AS added_lines,
-                    COALESCE(f.deleted_lines, 0)::int AS deleted_lines,
-                    COALESCE(rev.status, 'draft') AS latest_revision_status
-             FROM reviews r
-             LEFT JOIN review_revisions rev
-               ON rev.review_id = r.id AND rev.revision = r.current_revision
-             LEFT JOIN (
-                 SELECT review_id, revision,
-                        COUNT(*) FILTER (WHERE change_type <> 'context') AS file_count,
-                        COALESCE(SUM(added_lines), 0) AS added_lines,
-                        COALESCE(SUM(deleted_lines), 0) AS deleted_lines
-                 FROM review_files
-                 WHERE review_id = $1
-                 GROUP BY review_id, revision
-             ) f ON f.review_id = r.id AND f.revision = r.current_revision
-             WHERE r.id = $1",
-        )
-        .bind(clean_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            return Err(StoreError::NotFound(format!(
-                "review \"{clean_id}\" not found"
-            )));
-        };
-
-        let mut summary = decode_review_summary_row(&row)?;
-        let audit_map = self
-            .load_audit_summaries(std::slice::from_ref(&summary.review.id))
-            .await?;
-        summary.audit_summary = audit_map.get(&summary.review.id).cloned();
-        Ok(summary)
+        let state = self.get_review_state(review_id).await?;
+        Ok(state.to_summary(""))
     }
 
     async fn list_workspace_projects(&self) -> Result<Vec<WorkspaceProjectSummary>, StoreError> {
@@ -109,55 +69,58 @@ impl Store {
         &self,
         limit: i64,
     ) -> Result<Vec<WorkspaceActivityItem>, StoreError> {
-        let clamped_limit = if limit <= 0 { 20 } else { limit.min(100) };
-        let rows = sqlx::query(
-            "WITH events AS (
-                 SELECT 'review' AS kind,
-                        status AS action,
-                        project,
-                        id AS target_id,
-                        title,
-                        'rev ' || current_revision::text AS detail,
-                        updated_at AS occurred_at
-                 FROM reviews
-                 UNION ALL
-                 SELECT 'audit' AS kind,
-                        a.status AS action,
-                        r.project,
-                        a.review_id AS target_id,
-                        r.title,
-                        a.mode || ' rev ' || a.revision::text AS detail,
-                        a.updated_at AS occurred_at
-                 FROM review_audits a
-                 JOIN reviews r ON r.id = a.review_id
-             )
-             SELECT kind, action, project, target_id, title, detail, occurred_at
-             FROM events
-             ORDER BY occurred_at DESC, kind ASC, target_id ASC
-             LIMIT $1",
-        )
-        .bind(clamped_limit)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
+        let clamped_limit = if limit <= 0 { 20 } else { limit.min(100) } as usize;
+        let fetch_cap = (clamped_limit as i64).min(100);
+        let rows =
+            sqlx::query("SELECT state FROM reviews ORDER BY updated_at DESC, id ASC LIMIT $1")
+                .bind(fetch_cap)
+                .fetch_all(&self.pool)
+                .await?;
+
+        let mut events: Vec<WorkspaceActivityItem> = Vec::new();
         for row in rows {
-            let kind_raw: String = row.try_get("kind")?;
-            let kind = if kind_raw == "audit" {
-                WorkspaceActivityKind::Audit
-            } else {
-                WorkspaceActivityKind::Review
-            };
-            out.push(WorkspaceActivityItem {
+            let state_json: sqlx::types::Json<ReviewState> = row.try_get("state")?;
+            let state = state_json.0;
+            events.push(WorkspaceActivityItem {
                 seq: 0,
-                kind,
-                action: row.try_get("action")?,
-                project: row.try_get("project")?,
-                target_id: row.try_get("target_id")?,
-                title: row.try_get("title")?,
-                detail: row.try_get("detail")?,
-                occurred_at: Some(row.try_get("occurred_at")?),
+                kind: WorkspaceActivityKind::Review,
+                action: state.review.status.as_str().to_string(),
+                project: state.review.project.clone(),
+                target_id: state.review.id.clone(),
+                title: state.review.title.clone(),
+                detail: format!("rev {}", state.review.current_revision),
+                occurred_at: Some(state.review.updated_at),
             });
+            for stored_audit in &state.audits {
+                let a = &stored_audit.audit;
+                events.push(WorkspaceActivityItem {
+                    seq: 0,
+                    kind: WorkspaceActivityKind::Audit,
+                    action: a.status.as_str().to_string(),
+                    project: state.review.project.clone(),
+                    target_id: state.review.id.clone(),
+                    title: state.review.title.clone(),
+                    detail: format!("{} rev {}", a.mode.as_str(), a.revision),
+                    occurred_at: Some(a.updated_at),
+                });
+            }
         }
-        Ok(out)
+
+        events.sort_by(|a, b| {
+            let ta: DateTime<Utc> = a.occurred_at.unwrap_or_else(Utc::now);
+            let tb: DateTime<Utc> = b.occurred_at.unwrap_or_else(Utc::now);
+            tb.cmp(&ta)
+                .then_with(|| activity_kind_rank(a.kind).cmp(&activity_kind_rank(b.kind)))
+                .then_with(|| a.target_id.cmp(&b.target_id))
+        });
+        events.truncate(clamped_limit);
+        Ok(events)
+    }
+}
+
+const fn activity_kind_rank(kind: WorkspaceActivityKind) -> u8 {
+    match kind {
+        WorkspaceActivityKind::Review => 0,
+        WorkspaceActivityKind::Audit => 1,
     }
 }

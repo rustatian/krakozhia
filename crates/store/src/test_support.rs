@@ -17,19 +17,24 @@ pub struct TestDb {
 
 impl TestDb {
     /// Connects to `KRAKOZHIA_TEST_DSN`, creates a fresh schema, and runs all migrations.
-    pub async fn new() -> Option<Self> {
+    ///
+    /// Panics if `KRAKOZHIA_TEST_DSN` is unset or empty.
+    pub async fn new() -> Self {
         Self::new_inner(None).await
     }
 
     /// Creates a fresh schema migrated strictly up to (and excluding) `stop_before`.
-    pub async fn new_before(stop_before: &str) -> Option<Self> {
+    ///
+    /// Panics if `KRAKOZHIA_TEST_DSN` is unset or empty.
+    pub async fn new_before(stop_before: &str) -> Self {
         Self::new_inner(Some(stop_before)).await
     }
 
-    async fn new_inner(stop_before: Option<&str>) -> Option<Self> {
+    async fn new_inner(stop_before: Option<&str>) -> Self {
         let dsn = std::env::var("KRAKOZHIA_TEST_DSN")
             .ok()
-            .filter(|v| !v.trim().is_empty())?;
+            .filter(|v| !v.trim().is_empty())
+            .expect("KRAKOZHIA_TEST_DSN must be set for PostgreSQL integration tests");
         let base_opts: PgConnectOptions = dsn.parse().expect("parse KRAKOZHIA_TEST_DSN");
         let admin_pool = PgPoolOptions::new()
             .max_connections(2)
@@ -37,7 +42,6 @@ impl TestDb {
             .await
             .expect("connect admin pool");
 
-        // Install shared extensions once in `public` to avoid PG parallel CREATE EXTENSION races.
         let mut ext_tx = admin_pool.begin().await.expect("begin extension setup tx");
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('krakozhia_test_extensions'))")
             .execute(&mut *ext_tx)
@@ -84,12 +88,12 @@ impl TestDb {
                 .expect("migrate test schema partially"),
             None => store.migrate().await.expect("migrate test schema"),
         }
-        Some(Self {
+        Self {
             store,
             admin_pool,
             schema,
             cleaned: false,
-        })
+        }
     }
 
     /// Explicitly drops the temporary test schema and closes pools.

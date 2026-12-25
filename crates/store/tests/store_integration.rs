@@ -1,25 +1,23 @@
 use krakozhia_protocol::audit::{
-    AuditRunSeed, ReviewAuditGraphEdge, ReviewAuditMode, ReviewAuditNodeKind,
-    ReviewAuditPromptPhase, ReviewAuditRunStatus, ReviewAuditStatus, ReviewerScope,
+    ReviewAuditMode, ReviewAuditRunStatus, ReviewAuditStatus, ReviewerScope, SpecialistLens,
     StartAuditRequest, SynthesizerCluster, SynthesizerDismissal, SynthesizerOutput,
+    TriageDecisionInput, TriageFindingsRequest,
 };
-use krakozhia_protocol::finding::{
-    RawFindingInput, ReviewFindingCategory, ReviewFindingLikelihood, ReviewFindingSeverity,
-    ReviewFindingSide, ReviewFindingTriageStatus,
-};
+use krakozhia_protocol::finding::{ReviewFindingCategory, ReviewFindingTriageStatus};
 use krakozhia_protocol::review::{
-    CreateReviewRequest, FileChangeType, ReviewFileInput, ReviewStatus, SaveReviewNotesRequest,
+    FileChangeType, ReviewFileInput, ReviewStatus, SaveReviewNotesRequest,
 };
+use krakozhia_protocol::temporal::{PlannedSpecialist, VerifiedFinding};
 use krakozhia_store::test_support::TestDb;
 use krakozhia_store::{
-    CommitNodeResultParams, RecordNodeFailureParams, SkillFilter, UpsertSkillMetadataParams,
+    NewRevisionParams, SaveAuditResultInput, SavePlanResult, SaveStepResult, SaveSynthesisResult,
+    SkillFilter, StepFindingRecord, StoreError, UpsertSkillMetadataParams, UpsertSkillOutcome,
 };
-use sqlx::Row;
 
-fn sample_review_req(title: &str) -> CreateReviewRequest {
-    CreateReviewRequest {
-        project: "krakozhia".to_string(),
+fn sample_params(title: &str, snapshot_key: &str) -> NewRevisionParams {
+    NewRevisionParams {
         title: title.to_string(),
+        snapshot_key: snapshot_key.to_string(),
         files: vec![ReviewFileInput {
             path: "src/lib.rs".to_string(),
             change_type: FileChangeType::Modified,
@@ -37,134 +35,89 @@ fn sample_review_req(title: &str) -> CreateReviewRequest {
 }
 
 #[tokio::test]
-async fn migration_045_backfills_reviewer_scope_ignoring_synthesizer_and_drops_skill_blobs() {
-    let Some(db) = TestDb::new_before("045_rustfs_artifacts.sql").await else {
-        eprintln!("skipping PG integration test: KRAKOZHIA_TEST_DSN unset");
-        return;
-    };
-    let pool = db.store.pool();
-
-    sqlx::query(
-        "INSERT INTO reviews (id, project, title, status, current_revision)
-         VALUES ('rev_m', 'p', 'Migration Test', 'open', 1)",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO review_revisions (review_id, revision, status)
-         VALUES ('rev_m', 1, 'ready')",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-
-    for (aid, nodes) in [
-        ("aud_codex", vec!["codex:full", "synthesizer"]),
-        ("aud_agy", vec!["planner", "agy:general", "synthesizer"]),
-        ("aud_both", vec!["planner", "codex:full", "synthesizer"]),
-    ] {
-        sqlx::query(
-            "INSERT INTO review_audits (id, review_id, revision, mode, status)
-             VALUES ($1, 'rev_m', 1, 'full', 'completed')",
-        )
-        .bind(aid)
-        .execute(pool)
-        .await
-        .unwrap();
-        for nk in nodes {
-            sqlx::query(
-                "INSERT INTO review_audit_runs (audit_id, reviewer, node_key, node_kind, status)
-                 VALUES ($1, 'agy', $2, 'reviewer', 'completed')",
-            )
-            .bind(aid)
-            .bind(nk)
-            .execute(pool)
-            .await
-            .unwrap();
-        }
-    }
-
-    sqlx::query(
-        "INSERT INTO review_skills (name, description, content_hash)
-         VALUES ('legacy-skill', 'desc', 'abc123')",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO review_skill_files (skill_name, rel_path, content, sha256)
-         VALUES ('legacy-skill', 'SKILL.md', $1, 'deadbeef')",
-    )
-    .bind(b"hello".as_slice())
-    .execute(pool)
-    .await
-    .unwrap();
-
+async fn migration_046_replaces_legacy_tables_with_jsonb_reviews() {
+    let db = TestDb::new_before("046_jsonb_reviews.sql").await;
     db.store.migrate().await.unwrap();
 
-    let rows = sqlx::query("SELECT id, reviewer_scope FROM review_audits ORDER BY id ASC")
-        .fetch_all(pool)
-        .await
-        .unwrap();
-    let scopes: Vec<(String, String)> = rows
-        .into_iter()
-        .map(|r| (r.get("id"), r.get("reviewer_scope")))
-        .collect();
-    assert_eq!(
-        scopes,
-        vec![
-            ("aud_agy".to_string(), "agy_only".to_string()),
-            ("aud_both".to_string(), "both".to_string()),
-            ("aud_codex".to_string(), "codex_only".to_string()),
-        ]
-    );
-
-    let (skill_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM review_skills")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(skill_count, 0);
-
-    let (has_old_table,): (bool,) =
-        sqlx::query_as("SELECT to_regclass(current_schema() || '.review_skill_files') IS NOT NULL")
-            .fetch_one(pool)
+    let (has_reviews,): (bool,) =
+        sqlx::query_as("SELECT to_regclass(current_schema() || '.reviews') IS NOT NULL")
+            .fetch_one(db.store.pool())
             .await
             .unwrap();
-    assert!(!has_old_table);
+    assert!(has_reviews);
 
-    let recorded = db
-        .store
-        .record_audit_prompt_key(
-            "aud_codex",
-            "codex:full",
-            ReviewAuditPromptPhase::Pass1,
-            "audits/aud_codex/prompts/codex-full/attempt-1-tok.json.zst",
-        )
-        .await
-        .unwrap();
-    assert_eq!(recorded.attempt, 1);
+    for old_table in [
+        "review_revisions",
+        "review_files",
+        "review_audits",
+        "review_audit_runs",
+        "review_findings",
+        "review_audit_prompt_history",
+    ] {
+        let (exists,): (bool,) =
+            sqlx::query_as("SELECT to_regclass(current_schema() || '.' || $1) IS NOT NULL")
+                .bind(old_table)
+                .fetch_one(db.store.pool())
+                .await
+                .unwrap();
+        assert!(!exists, "legacy table {old_table} should be dropped");
+    }
 
     db.drop_schema().await;
 }
 
 #[tokio::test]
-async fn audit_transitions_are_idempotent_and_unnest_batches_work() {
-    let Some(db) = TestDb::new().await else {
-        eprintln!("skipping PG integration test: KRAKOZHIA_TEST_DSN unset");
-        return;
-    };
-    let created = db
+async fn review_ordering_save_audit_idempotency_retry_cas_and_triage_guards() {
+    let db = TestDb::new().await;
+    let r_arch = db
         .store
-        .create_review(&sample_review_req("Audit Idempotency"))
+        .create_review(
+            "krakozhia",
+            &sample_params("Archived", "revisions/a/1/snapshot.tar.zst"),
+        )
         .await
         .unwrap();
-    let review_id = created.review.id;
+    db.store
+        .update_review_status(&r_arch.review.id, ReviewStatus::Archived, None)
+        .await
+        .unwrap();
+
+    let r_app = db
+        .store
+        .create_review(
+            "krakozhia",
+            &sample_params("Approved", "revisions/b/1/snapshot.tar.zst"),
+        )
+        .await
+        .unwrap();
     db.store
         .save_review_notes(
             &SaveReviewNotesRequest {
-                review_id: review_id.clone(),
-                revision: 1,
+                review_id: r_app.review.id.clone(),
+                summary_md: "Ready".to_string(),
+                ..Default::default()
+            },
+            "https://example.test",
+        )
+        .await
+        .unwrap();
+    db.store
+        .update_review_status(&r_app.review.id, ReviewStatus::Approved, Some(1))
+        .await
+        .unwrap();
+
+    let r_open = db
+        .store
+        .create_review(
+            "krakozhia",
+            &sample_params("Open", "revisions/c/1/snapshot.tar.zst"),
+        )
+        .await
+        .unwrap();
+    db.store
+        .save_review_notes(
+            &SaveReviewNotesRequest {
+                review_id: r_open.review.id.clone(),
                 summary_md: "Ready".to_string(),
                 ..Default::default()
             },
@@ -173,276 +126,239 @@ async fn audit_transitions_are_idempotent_and_unnest_batches_work() {
         .await
         .unwrap();
 
-    let runs = vec![
-        AuditRunSeed {
-            node_key: "gate".to_string(),
-            reviewer: "agy".to_string(),
-            node_kind: ReviewAuditNodeKind::Gate,
-            status: ReviewAuditRunStatus::Queued,
-            ..Default::default()
-        },
-        AuditRunSeed {
-            node_key: "codex:full".to_string(),
-            reviewer: "codex".to_string(),
-            node_kind: ReviewAuditNodeKind::Reviewer,
-            status: ReviewAuditRunStatus::Queued,
-            ..Default::default()
-        },
-        AuditRunSeed {
-            node_key: "agy:general".to_string(),
-            reviewer: "agy".to_string(),
-            node_kind: ReviewAuditNodeKind::Reviewer,
-            status: ReviewAuditRunStatus::Queued,
-            ..Default::default()
-        },
-        AuditRunSeed {
-            node_key: "synthesizer".to_string(),
-            reviewer: "agy".to_string(),
-            node_kind: ReviewAuditNodeKind::Synthesizer,
-            status: ReviewAuditRunStatus::Queued,
-            ..Default::default()
-        },
-    ];
+    let listed = db.store.list_reviews(None, None, true, 50).await.unwrap();
+    let ids: Vec<&str> = listed.iter().map(|r| r.review.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            r_open.review.id.as_str(),
+            r_app.review.id.as_str(),
+            r_arch.review.id.as_str()
+        ]
+    );
+
     let audit = db
         .store
         .create_audit(
-            &review_id,
+            &r_open.review.id,
             &StartAuditRequest {
                 revision: 1,
                 mode: ReviewAuditMode::Full,
                 ..Default::default()
             },
             ReviewerScope::Both,
-            &runs,
-            &[],
+            false,
             false,
         )
         .await
-        .unwrap()
-        .detail
         .unwrap();
-    let audit_id = audit.audit.id;
-    assert_eq!(audit.audit.reviewer_scope, ReviewerScope::Both);
+    let audit_id = audit.detail.unwrap().audit.id;
 
-    let edges = vec![ReviewAuditGraphEdge {
-        from_node: "gate".to_string(),
-        to_node: "codex:full".to_string(),
-        label: "full".to_string(),
-        style: String::new(),
-    }];
-    let patch_runs = vec![AuditRunSeed {
-        node_key: "gate".to_string(),
-        reviewer: "agy".to_string(),
-        node_kind: ReviewAuditNodeKind::Gate,
-        status: ReviewAuditRunStatus::Completed,
-        ..Default::default()
-    }];
-    assert!(
-        db.store
-            .apply_graph_patch(&review_id, &audit_id, &patch_runs, &edges, None)
-            .await
-            .unwrap()
-            .changed
-    );
-    assert!(
-        !db.store
-            .apply_graph_patch(&review_id, &audit_id, &patch_runs, &edges, None)
-            .await
-            .unwrap()
-            .changed
-    );
-
-    let commit_params = CommitNodeResultParams {
-        review_id: review_id.clone(),
+    let save_input = SaveAuditResultInput {
+        review_id: r_open.review.id.clone(),
         audit_id: audit_id.clone(),
-        revision: 1,
-        node_key: "codex:full".to_string(),
-        reviewer: "codex".to_string(),
-        session_id: "sess-1".to_string(),
-        summary_md: "Found two issues".to_string(),
-        findings: vec![
-            RawFindingInput {
-                title: "Issue A".to_string(),
-                severity: ReviewFindingSeverity::High,
-                likelihood: ReviewFindingLikelihood::High,
-                category: ReviewFindingCategory::Bug,
-                file_path: "src/lib.rs".to_string(),
-                side: ReviewFindingSide::After,
-                start_line: 1,
-                end_line: 2,
-                body_md: "Details A".to_string(),
-                ..Default::default()
+        plan: Some(SavePlanResult {
+            planned: vec![PlannedSpecialist {
+                lens: SpecialistLens::CorrectnessSecurity,
+                focus_bullets: Vec::new(),
+                target_bundles: Vec::new(),
+                assigned_skills: Vec::new(),
+            }],
+            ..Default::default()
+        }),
+        steps: vec![
+            SaveStepResult {
+                step: krakozhia_protocol::audit::ReviewStep::Codex,
+                succeeded: true,
+                error_message: String::new(),
+                findings: vec![
+                    StepFindingRecord {
+                        step: krakozhia_protocol::audit::ReviewStep::Codex,
+                        finding: VerifiedFinding {
+                            title: "Root bug".to_string(),
+                            category: ReviewFindingCategory::Bug,
+                            anchor_verified: true,
+                            ..Default::default()
+                        },
+                    },
+                    StepFindingRecord {
+                        step: krakozhia_protocol::audit::ReviewStep::Codex,
+                        finding: VerifiedFinding {
+                            title: "Noise".to_string(),
+                            category: ReviewFindingCategory::Standards,
+                            anchor_verified: false,
+                            ..Default::default()
+                        },
+                    },
+                ],
+                prompt_key: "audits/a/prompts/codex-full/attempt-1-t.json.zst".to_string(),
+                session_id: String::new(),
+                started_at: None,
+                finished_at: None,
             },
-            RawFindingInput {
-                title: "Issue B".to_string(),
-                severity: ReviewFindingSeverity::Low,
-                likelihood: ReviewFindingLikelihood::Low,
-                category: ReviewFindingCategory::Standards,
-                file_path: "src/lib.rs".to_string(),
-                side: ReviewFindingSide::After,
-                start_line: 2,
-                end_line: 3,
-                body_md: "Details B".to_string(),
-                ..Default::default()
+            SaveStepResult {
+                step: krakozhia_protocol::audit::ReviewStep::CorrectnessSecurity,
+                succeeded: false,
+                error_message: "boom".to_string(),
+                findings: Vec::new(),
+                prompt_key: String::new(),
+                session_id: String::new(),
+                started_at: None,
+                finished_at: None,
             },
         ],
-        prompt_key: "audits/a/prompts/codex-full/attempt-1-t1.json.zst".to_string(),
+        synthesis: Some(SaveSynthesisResult {
+            output: Some(SynthesizerOutput {
+                summary_md: "Merged".to_string(),
+                clusters: vec![SynthesizerCluster {
+                    canonical_finding_id: 1,
+                    duplicate_ids: vec![],
+                    found_by_nodes: vec!["codex:full".to_string()],
+                }],
+                dismissals: vec![SynthesizerDismissal {
+                    finding_id: 2,
+                    reason: "unanchored".to_string(),
+                }],
+                failed_message: String::new(),
+            }),
+            ..Default::default()
+        }),
+        first_finding_id: 1,
+        ..Default::default()
     };
-    let committed = db.store.commit_node_result(&commit_params).await.unwrap();
-    assert!(committed.changed);
-    assert_eq!(committed.detail.findings.len(), 2);
-    assert!(
-        !db.store
-            .commit_node_result(&commit_params)
-            .await
-            .unwrap()
-            .changed
-    );
-
-    let f1 = committed.detail.findings[0].id;
-    let f2 = committed.detail.findings[1].id;
-    assert!(
-        db.store
-            .set_finding_anchor_verifications(&review_id, &audit_id, &[(f1, true), (f2, false)])
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        db.store
-            .set_finding_anchor_verifications(&review_id, &audit_id, &[(f1, true), (f2, false)])
-            .await
-            .unwrap()
-            .is_none()
-    );
-
-    let synth_out = SynthesizerOutput {
-        summary_md: "Merged".to_string(),
-        clusters: vec![SynthesizerCluster {
-            canonical_finding_id: f1,
-            duplicate_ids: vec![],
-            found_by_nodes: vec!["codex:full".to_string(), "agy:general".to_string()],
-        }],
-        dismissals: vec![SynthesizerDismissal {
-            finding_id: f2,
-            reason: "noise".to_string(),
-        }],
-        failed_message: String::new(),
-    };
-    let synth_res = db
-        .store
-        .apply_audit_synthesis(&review_id, &audit_id, "synthesizer", &synth_out, "s2", "p2")
-        .await
-        .unwrap();
-    assert!(synth_res.changed);
+    let saved = db.store.save_audit_result(&save_input).await.unwrap();
+    assert!(saved.changed);
+    assert_eq!(saved.detail.audit.status, ReviewAuditStatus::AwaitingTriage);
     assert_eq!(
-        synth_res
-            .detail
-            .findings
-            .iter()
-            .find(|f| f.id == f2)
-            .unwrap()
-            .triage_status,
+        saved.detail.findings[1].triage_status,
         ReviewFindingTriageStatus::Dismissed
     );
     assert!(
         !db.store
-            .apply_audit_synthesis(&review_id, &audit_id, "synthesizer", &synth_out, "s2", "p2")
+            .save_audit_result(&save_input)
             .await
             .unwrap()
             .changed
     );
 
-    let fail_params = RecordNodeFailureParams {
-        review_id: review_id.clone(),
-        audit_id: audit_id.clone(),
-        node_key: "agy:general".to_string(),
-        reviewer: "agy".to_string(),
-        phase: ReviewAuditPromptPhase::Pass1,
-        error: "timed out".to_string(),
-        session_id: "agy-s1".to_string(),
-        prompt_key: "audits/a/prompts/agy-general/attempt-1-t2.json.zst".to_string(),
-    };
-    assert!(
-        db.store
-            .record_node_failure(&fail_params)
-            .await
-            .unwrap()
-            .changed
-    );
-    assert!(
-        !db.store
-            .record_node_failure(&fail_params)
-            .await
-            .unwrap()
-            .changed
-    );
-
-    let fin = db
+    // Retry allowlist and CAS revert.
+    let reset = db
         .store
-        .finalize_audit(&review_id, &audit_id, &[])
+        .reset_step_for_retry(
+            &r_open.review.id,
+            &audit_id,
+            krakozhia_protocol::audit::ReviewStep::CorrectnessSecurity,
+        )
         .await
         .unwrap();
-    assert!(fin.changed);
-    assert_eq!(fin.detail.audit.status, ReviewAuditStatus::AwaitingTriage);
+    assert_eq!(reset.detail.audit.status, ReviewAuditStatus::Reviewing);
     assert!(
-        !db.store
-            .finalize_audit(&review_id, &audit_id, &[])
+        db.store
+            .revert_step_retry(
+                &r_open.review.id,
+                &audit_id,
+                krakozhia_protocol::audit::ReviewStep::CorrectnessSecurity,
+                reset.previous_audit_status,
+                &reset.previous_audit_error,
+                &reset.previous_run_error,
+            )
             .await
             .unwrap()
-            .changed
     );
+    let after = db
+        .store
+        .get_audit_detail(&r_open.review.id, &audit_id)
+        .await
+        .unwrap();
+    assert_eq!(after.audit.status, ReviewAuditStatus::AwaitingTriage);
+    assert!(
+        after
+            .runs
+            .iter()
+            .any(|r| r.node_key == "agy:correctness-security"
+                && r.status == ReviewAuditRunStatus::Failed)
+    );
+
+    // Duplicate finding ID in triage is rejected.
+    let err = db
+        .store
+        .triage_findings(&TriageFindingsRequest {
+            review_id: r_open.review.id.clone(),
+            audit_id,
+            decisions: vec![
+                TriageDecisionInput {
+                    finding_id: 1,
+                    triage_status: ReviewFindingTriageStatus::Confirmed,
+                    likelihood: None,
+                    duplicate_of_id: None,
+                    main_agent_note: String::new(),
+                },
+                TriageDecisionInput {
+                    finding_id: 1,
+                    triage_status: ReviewFindingTriageStatus::Dismissed,
+                    likelihood: None,
+                    duplicate_of_id: None,
+                    main_agent_note: String::new(),
+                },
+            ],
+            ..Default::default()
+        })
+        .await;
+    assert!(matches!(err, Err(StoreError::InvalidArgument(_))));
 
     db.drop_schema().await;
 }
 
 #[tokio::test]
-async fn list_reviews_include_archived_and_skill_metadata_lifecycle() {
-    let Some(db) = TestDb::new().await else {
-        eprintln!("skipping PG integration test: KRAKOZHIA_TEST_DSN unset");
-        return;
-    };
-    let active = db
-        .store
-        .create_review(&sample_review_req("Active"))
-        .await
-        .unwrap();
-    let archived = db
-        .store
-        .create_review(&sample_review_req("Archived"))
-        .await
-        .unwrap();
-    db.store
-        .update_review_status(&archived.review.id, ReviewStatus::Archived, None)
-        .await
-        .unwrap();
-
-    let only_active = db.store.list_reviews(None, None, false, 50).await.unwrap();
-    assert_eq!(only_active.len(), 1);
-    assert_eq!(only_active[0].review.id, active.review.id);
-
-    let with_archived = db.store.list_reviews(None, None, true, 50).await.unwrap();
-    assert_eq!(with_archived.len(), 2);
-
+async fn skill_metadata_supports_optimistic_overlay_cas() {
+    let db = TestDb::new().await;
+    let hash = "a".repeat(64);
     let saved = db
         .store
         .upsert_skill_metadata(&UpsertSkillMetadataParams {
             name: "rust-rules".to_string(),
-            description: "Rust engineering rules".to_string(),
+            description: "Rust rules".to_string(),
             languages: Some(vec!["rust".to_string()]),
-            content_hash: "a".repeat(64),
-            artifact_key: format!("skills/rust-rules/{}.tar.zst", "a".repeat(64)),
-            file_count: 2,
-            total_bytes: 128,
+            overlay_md: Some("v1".to_string()),
+            content_hash: hash.clone(),
+            artifact_key: format!("skills/rust-rules/{hash}.tar.zst"),
+            file_count: 1,
+            total_bytes: 64,
             ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(saved.file_count, 2);
-    let listed = db.store.list_skills(&SkillFilter::default()).await.unwrap();
-    assert_eq!(listed.len(), 1);
-    let fetched = db.store.get_skill_record("rust-rules").await.unwrap();
-    assert_eq!(fetched.summary.total_bytes, 128);
+    assert!(matches!(saved, UpsertSkillOutcome::Saved(_)));
+
+    let mismatch = db
+        .store
+        .upsert_skill_metadata(&UpsertSkillMetadataParams {
+            name: "rust-rules".to_string(),
+            description: "Rust rules".to_string(),
+            expected_existing_overlay: Some("stale".to_string()),
+            content_hash: hash.clone(),
+            artifact_key: format!("skills/rust-rules/{hash}.tar.zst"),
+            file_count: 1,
+            total_bytes: 64,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        mismatch,
+        UpsertSkillOutcome::OverlayChanged {
+            current_overlay: "v1".to_string()
+        }
+    );
+
+    assert_eq!(
+        db.store
+            .list_skills(&SkillFilter::default())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     db.store.delete_skill("rust-rules").await.unwrap();
     assert!(db.store.get_skill_record("rust-rules").await.is_err());
 

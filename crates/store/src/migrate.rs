@@ -32,6 +32,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "045_rustfs_artifacts.sql",
         include_str!("migrations/045_rustfs_artifacts.sql"),
     ),
+    (
+        "046_jsonb_reviews.sql",
+        include_str!("migrations/046_jsonb_reviews.sql"),
+    ),
 ];
 
 impl Store {

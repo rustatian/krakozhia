@@ -41,6 +41,21 @@ pub struct StoredSkill {
     pub artifact_key: String,
 }
 
+/// Normalized and validated skill metadata fields ready before packing or upload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ValidatedSkillMetadata {
+    /// Optional normalized project scope.
+    pub project: Option<String>,
+    /// Optional normalized language list.
+    pub languages: Option<Vec<String>>,
+    /// Optional normalized path glob list.
+    pub path_patterns: Option<Vec<String>>,
+    /// Optional normalized lens list.
+    pub lenses: Option<Vec<String>>,
+    /// Optional trimmed overlay Markdown.
+    pub overlay_md: Option<String>,
+}
+
 /// Parameters passed to `Store::upsert_skill_metadata` after uploading the tarball to RustFS.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UpsertSkillMetadataParams {
@@ -58,6 +73,8 @@ pub struct UpsertSkillMetadataParams {
     pub lenses: Option<Vec<String>>,
     /// Optional overlay Markdown replacement.
     pub overlay_md: Option<String>,
+    /// Optimistic existing overlay check used when caller omitted `overlay_md` before hashing.
+    pub expected_existing_overlay: Option<String>,
     /// Optional enabled flag replacement.
     pub enabled: Option<bool>,
     /// Deterministic `review-skill-v1` content hash.
@@ -68,6 +85,62 @@ pub struct UpsertSkillMetadataParams {
     pub file_count: i32,
     /// Uncompressed total byte count inside the bundle.
     pub total_bytes: i64,
+}
+
+/// Outcome of `Store::upsert_skill_metadata`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpsertSkillOutcome {
+    /// Row was created or updated cleanly.
+    Saved(Box<ReviewSkillSummary>),
+    /// Existing `overlay_md` changed concurrently; caller should re-hash with `current_overlay`.
+    OverlayChanged {
+        /// Latest persisted `overlay_md` (`""` when no row exists).
+        current_overlay: String,
+    },
+}
+
+/// Validates and normalizes skill metadata fields without touching PostgreSQL or RustFS.
+pub fn validate_skill_metadata_inputs(
+    project: Option<&str>,
+    languages: Option<&[String]>,
+    path_patterns: Option<&[String]>,
+    lenses: Option<&[String]>,
+    overlay_md: Option<&str>,
+) -> Result<ValidatedSkillMetadata, StoreError> {
+    let new_project = match project {
+        Some(raw) => Some(normalize_project(raw)?),
+        None => None,
+    };
+    let new_languages = match languages {
+        Some(list) => Some(normalize_languages(list).map_err(api_err)?),
+        None => None,
+    };
+    let new_patterns = match path_patterns {
+        Some(list) => Some(normalize_path_patterns(list).map_err(api_err)?),
+        None => None,
+    };
+    let new_lenses = match lenses {
+        Some(list) => Some(normalize_lenses(list)?),
+        None => None,
+    };
+    let new_overlay = match overlay_md {
+        Some(raw) => {
+            if raw.len() > MAX_SKILL_OVERLAY_BYTES {
+                return Err(StoreError::InvalidArgument(format!(
+                    "skill overlay exceeds {MAX_SKILL_OVERLAY_BYTES} bytes"
+                )));
+            }
+            Some(raw.trim().to_string())
+        }
+        None => None,
+    };
+    Ok(ValidatedSkillMetadata {
+        project: new_project,
+        languages: new_languages,
+        path_patterns: new_patterns,
+        lenses: new_lenses,
+        overlay_md: new_overlay,
+    })
 }
 
 impl Store {
@@ -199,7 +272,7 @@ impl Store {
     pub async fn upsert_skill_metadata(
         &self,
         params: &UpsertSkillMetadataParams,
-    ) -> Result<ReviewSkillSummary, StoreError> {
+    ) -> Result<UpsertSkillOutcome, StoreError> {
         let name = validate_skill_name(&params.name).map_err(api_err)?;
         let description = params.description.trim();
         if description.is_empty() {
@@ -213,35 +286,20 @@ impl Store {
             ));
         }
 
-        let new_project = match params.project.as_deref() {
-            Some(raw) => Some(normalize_project(raw)?),
-            None => None,
-        };
-        let new_languages = match params.languages.as_deref() {
-            Some(list) => Some(normalize_languages(list).map_err(api_err)?),
-            None => None,
-        };
-        let new_patterns = match params.path_patterns.as_deref() {
-            Some(list) => Some(normalize_path_patterns(list).map_err(api_err)?),
-            None => None,
-        };
-        let new_lenses = match params.lenses.as_deref() {
-            Some(list) => Some(normalize_lenses(list)?),
-            None => None,
-        };
-        let new_overlay = match params.overlay_md.as_deref() {
-            Some(raw) => {
-                if raw.len() > MAX_SKILL_OVERLAY_BYTES {
-                    return Err(StoreError::InvalidArgument(format!(
-                        "skill overlay exceeds {MAX_SKILL_OVERLAY_BYTES} bytes"
-                    )));
-                }
-                Some(raw.trim().to_string())
-            }
-            None => None,
-        };
+        let meta = validate_skill_metadata_inputs(
+            params.project.as_deref(),
+            params.languages.as_deref(),
+            params.path_patterns.as_deref(),
+            params.lenses.as_deref(),
+            params.overlay_md.as_deref(),
+        )?;
 
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('review_skill:' || $1, 0))")
+            .bind(&name)
+            .execute(&mut *tx)
+            .await?;
+
         let existing = sqlx::query(
             "SELECT project, languages, path_patterns, lenses, overlay_md, enabled
              FROM review_skills
@@ -252,29 +310,37 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
 
+        let current_overlay: String = match &existing {
+            Some(row) => row.try_get("overlay_md")?,
+            None => String::new(),
+        };
+        if let Some(expected) = params.expected_existing_overlay.as_deref()
+            && expected != current_overlay
+        {
+            tx.rollback().await?;
+            return Ok(UpsertSkillOutcome::OverlayChanged { current_overlay });
+        }
+
         let (project, languages, path_patterns, lenses, overlay_md, enabled) =
             if let Some(row) = existing {
                 (
-                    match new_project {
+                    match meta.project {
                         Some(v) => v,
                         None => row.try_get("project")?,
                     },
-                    match new_languages {
+                    match meta.languages {
                         Some(v) => v,
                         None => row.try_get("languages")?,
                     },
-                    match new_patterns {
+                    match meta.path_patterns {
                         Some(v) => v,
                         None => row.try_get("path_patterns")?,
                     },
-                    match new_lenses {
+                    match meta.lenses {
                         Some(v) => v,
                         None => row.try_get("lenses")?,
                     },
-                    match new_overlay {
-                        Some(v) => v,
-                        None => row.try_get("overlay_md")?,
-                    },
+                    meta.overlay_md.unwrap_or(current_overlay),
                     match params.enabled {
                         Some(v) => v,
                         None => row.try_get("enabled")?,
@@ -282,11 +348,11 @@ impl Store {
                 )
             } else {
                 (
-                    new_project.unwrap_or_default(),
-                    new_languages.unwrap_or_default(),
-                    new_patterns.unwrap_or_default(),
-                    new_lenses.unwrap_or_default(),
-                    new_overlay.unwrap_or_default(),
+                    meta.project.unwrap_or_default(),
+                    meta.languages.unwrap_or_default(),
+                    meta.path_patterns.unwrap_or_default(),
+                    meta.lenses.unwrap_or_default(),
+                    meta.overlay_md.unwrap_or_default(),
                     params.enabled.unwrap_or(true),
                 )
             };
@@ -328,7 +394,9 @@ impl Store {
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(decode_stored_skill(&row)?.summary)
+        Ok(UpsertSkillOutcome::Saved(Box::new(
+            decode_stored_skill(&row)?.summary,
+        )))
     }
 
     /// Deletes only the database row so in-flight audits can still read content-addressed tarballs.

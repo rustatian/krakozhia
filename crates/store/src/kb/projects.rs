@@ -4,6 +4,7 @@ use krakozhia_protocol::kb::{
     KbProject, PatchKbProjectRequest, UpsertKbProjectRequest, validate_json_object,
     validate_kb_project_slug,
 };
+use krakozhia_protocol::review::normalize_repo_full_name;
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{Postgres, Row, Transaction};
@@ -12,7 +13,7 @@ use super::{
     PG_FOREIGN_KEY_VIOLATION, PG_RESTRICT_VIOLATION, is_pg_code, normalize_optional_slug,
     require_non_empty, scan_json_secrets,
 };
-use crate::{Store, StoreError, api_err, normalize_repo_full_name, scan_labeled_secrets};
+use crate::{Store, StoreError, api_err, scan_labeled_secrets};
 
 const CHECK_ANCESTOR_CYCLE_SQL: &str = "\
 WITH RECURSIVE ancestors AS (

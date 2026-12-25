@@ -11,8 +11,6 @@ use sqlx::postgres::PgPoolOptions;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub mod anchors;
-pub mod audits;
 pub mod kb;
 pub mod migrate;
 pub mod reviews;
@@ -21,20 +19,20 @@ pub mod skills;
 pub mod test_support;
 pub mod workspace;
 
-pub use anchors::{NormalizedFinding, anchor_and_normalize_finding, verify_finding_anchor};
-pub use audits::{
-    AuditTransitionResult, CommitNodeResultParams, CreateAuditResult, PendingAuditWakeup,
-    RecordNodeFailureParams, RecordedPrompt, ResetAuditRunResult, StoredPromptRecord,
+pub use reviews::{
+    AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, MarkFindingsFixedResult,
+    NewRevisionParams, PendingAuditWakeup, RecordedPrompt, ResetStepResult, ReviewState,
+    ReviewWatchState, SaveAuditResultInput, SavePlanResult, SaveStepResult, SaveSynthesisResult,
+    StepFindingRecord, StoredAudit, StoredPromptRecord, StoredRevision,
 };
-pub use reviews::ReviewWatchState;
-pub use skills::{SkillFilter, StoredSkill, UpsertSkillMetadataParams};
+pub use skills::{
+    SkillFilter, StoredSkill, UpsertSkillMetadataParams, UpsertSkillOutcome,
+    ValidatedSkillMetadata, validate_skill_metadata_inputs,
+};
 
-pub(crate) const MAX_CODE_REFERENCES: usize = 12;
-pub(crate) const MAX_REFERENCE_SNIPPET_BYTES: usize = 8 * 1024;
-const MAX_AUDIT_NODE_KEY_LEN: usize = 64;
+const MAX_CODE_REFERENCES: usize = 12;
+const MAX_REFERENCE_SNIPPET_BYTES: usize = 8 * 1024;
 const MAX_AUDIT_ERROR_CHARS: usize = 800;
-const MAX_SNIPPET_LINES: usize = 30;
-const MAX_SNIPPET_BYTES: usize = 4096;
 
 /// Error returned by PostgreSQL store operations.
 #[derive(Debug, Error)]
@@ -73,7 +71,7 @@ impl StoreError {
     }
 }
 
-/// Shared PostgreSQL connection pool wrapper for reviews, audits, skills, and KB.
+/// Shared PostgreSQL connection pool wrapper for JSONB reviews, skills, and KB.
 #[derive(Clone)]
 pub struct Store {
     pool: PgPool,
@@ -129,18 +127,25 @@ pub fn format_review_url(public_url: &str, review_id: &str) -> String {
     format!("{base}/reviews/{review_id}")
 }
 
-pub(crate) struct ResolvedNode {
-    pub(crate) node_key: String,
-    pub(crate) reviewer: String,
-}
-
-pub(crate) fn api_err(err: ApiError) -> StoreError {
+/// Converts a protocol `ApiError` into the matching `StoreError` variant.
+pub fn api_err(err: ApiError) -> StoreError {
     match err.code {
         ErrorCode::InvalidArgument => StoreError::InvalidArgument(err.message),
         ErrorCode::NotFound => StoreError::NotFound(err.message),
         ErrorCode::Conflict => StoreError::Conflict(err.message),
         _ => StoreError::Other(err.message),
     }
+}
+
+/// Scans `text` for credentials and returns a labeled `InvalidArgument` error on match.
+pub fn scan_labeled_secrets(label: &str, text: &str) -> Result<(), StoreError> {
+    if let Some(found) = scan_secrets(text) {
+        return Err(StoreError::InvalidArgument(format!(
+            "{label} appears to contain a secret ({})",
+            found.rule
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_enum<T>(raw: &str) -> Result<T, StoreError>
@@ -221,84 +226,8 @@ pub(crate) fn normalize_review_path(raw: &str) -> Result<String, StoreError> {
     Ok(stack.join("/"))
 }
 
-pub(crate) fn normalize_repo_full_name(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let clean = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let Some((owner, repo)) = clean.split_once('/') else {
-        return String::new();
-    };
-    if is_safe_repo_segment(owner) && is_safe_repo_segment(repo) {
-        format!("{owner}/{repo}")
-    } else {
-        String::new()
-    }
-}
-
-fn is_safe_repo_segment(seg: &str) -> bool {
-    !seg.is_empty()
-        && seg != "."
-        && seg != ".."
-        && seg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-pub(crate) fn normalize_node_key(raw: &str) -> Result<String, StoreError> {
-    let clean = raw.trim().to_ascii_lowercase();
-    if clean.is_empty() || clean.len() > MAX_AUDIT_NODE_KEY_LEN {
-        return Err(StoreError::InvalidArgument(format!(
-            "invalid node key \"{raw}\""
-        )));
-    }
-    if !clean
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b':' | b'-' | b'_'))
-    {
-        return Err(StoreError::InvalidArgument(format!(
-            "invalid node key \"{raw}\""
-        )));
-    }
-    Ok(clean)
-}
-
-pub(crate) fn resolve_node_key_and_reviewer(
-    raw_node_key: &str,
-    raw_reviewer: &str,
-) -> Result<ResolvedNode, StoreError> {
-    let node_key = if raw_node_key.trim().is_empty() {
-        let rev = raw_reviewer.trim().to_ascii_lowercase();
-        match rev.as_str() {
-            "codex" => "codex:full".to_string(),
-            "agy" => "agy:general".to_string(),
-            other => normalize_node_key(other)?,
-        }
-    } else {
-        normalize_node_key(raw_node_key)?
-    };
-    let reviewer = if node_key == "codex"
-        || node_key.starts_with("codex:")
-        || raw_reviewer.trim().eq_ignore_ascii_case("codex")
-    {
-        "codex".to_string()
-    } else {
-        "agy".to_string()
-    };
-    Ok(ResolvedNode { node_key, reviewer })
-}
-
 pub(crate) fn sanitize_audit_error(raw: &str) -> String {
-    let redacted = redact_error(raw, MAX_AUDIT_ERROR_CHARS);
-    redacted.trim().to_string()
-}
-
-pub(crate) fn scan_labeled_secrets(label: &str, text: &str) -> Result<(), StoreError> {
-    if let Some(found) = scan_secrets(text) {
-        return Err(StoreError::InvalidArgument(format!(
-            "{label} appears to contain a secret ({})",
-            found.rule
-        )));
-    }
-    Ok(())
+    redact_error(raw, MAX_AUDIT_ERROR_CHARS).trim().to_string()
 }
 
 pub(crate) fn normalize_code_references(
@@ -345,39 +274,4 @@ pub(crate) fn normalize_string_list(values: &[String]) -> Vec<String> {
         }
     }
     seen.into_iter().collect()
-}
-
-pub(crate) fn split_lines(content: &str) -> Vec<&str> {
-    if content.is_empty() {
-        return Vec::new();
-    }
-    content
-        .strip_suffix('\n')
-        .unwrap_or(content)
-        .split('\n')
-        .collect()
-}
-
-pub(crate) fn count_lines(content: &str) -> usize {
-    split_lines(content).len()
-}
-
-pub(crate) fn extract_line_snippet(content: &str, start_line: i32, end_line: i32) -> String {
-    let lines = split_lines(content);
-    if lines.is_empty() || start_line < 1 {
-        return String::new();
-    }
-    let start_idx = (start_line as usize).saturating_sub(1).min(lines.len() - 1);
-    let end_idx = (end_line.max(start_line) as usize)
-        .min(lines.len())
-        .min(start_idx + MAX_SNIPPET_LINES);
-    let mut joined = lines[start_idx..end_idx].join("\n");
-    if joined.len() > MAX_SNIPPET_BYTES {
-        let mut cut = MAX_SNIPPET_BYTES;
-        while !joined.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        joined.truncate(cut);
-    }
-    joined
 }
