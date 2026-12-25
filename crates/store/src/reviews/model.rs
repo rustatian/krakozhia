@@ -249,9 +249,6 @@ pub struct SaveAuditResultInput {
     /// Optional terminal workflow failure message.
     #[serde(default)]
     pub terminal_error: Option<String>,
-    /// True when this workflow execution retried one step.
-    #[serde(default)]
-    pub is_single_step_retry: bool,
     /// Starting finding ID used by `synthesize_findings` for new findings in `steps`.
     #[serde(default = "default_seq_id")]
     pub first_finding_id: i64,
@@ -325,31 +322,6 @@ pub struct RecordedPrompt {
     pub record: StoredPromptRecord,
     /// True when a new prompt entry was appended.
     pub inserted: bool,
-}
-
-/// Result of `reset_step_for_retry`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResetStepResult {
-    /// Updated audit detail with the target step queued and audit `reviewing`.
-    pub detail: ReviewAuditDetailResponse,
-    /// Previous audit status saved for CAS revert.
-    pub previous_audit_status: ReviewAuditStatus,
-    /// Previous audit error message saved for CAS revert.
-    pub previous_audit_error: String,
-    /// Previous step error message saved for CAS revert.
-    pub previous_run_error: String,
-    /// Prior CLI session ID for the retried step.
-    pub prior_session_id: String,
-    /// Planner focus bullets persisted on the run, if any.
-    pub focus_bullets: Vec<String>,
-    /// Assigned diff bundles persisted on the run, if any.
-    pub target_bundles: Vec<String>,
-    /// Assigned skills persisted on the run, if any.
-    pub assigned_skills: Vec<String>,
-    /// Starting finding ID for newly emitted findings in this retry run.
-    pub first_finding_id: i64,
-    /// Findings from other steps (and protected findings) to keep during re-synthesis.
-    pub preserved_findings: Vec<ReviewFinding>,
 }
 
 /// Compact review watch state used by `GET /api/v1/reviews/{id}/events`.

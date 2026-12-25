@@ -46,13 +46,6 @@ impl ArtifactKey {
         Ok(Self(format!("audits/{audit}/synthesis/{tok}.json")))
     }
 
-    /// Builds `audits/{audit_id}/existing-findings-{token}.json` for single-step retries.
-    pub fn audit_existing_findings(audit_id: &str, token: &str) -> Result<Self, ArtifactError> {
-        let audit = validate_token("audit_id", audit_id)?;
-        let tok = validate_token("token", token)?;
-        Ok(Self(format!("audits/{audit}/existing-findings-{tok}.json")))
-    }
-
     /// Builds `audits/{audit_id}/steps/{step_slug}/attempt-{attempt}-{token}.json`.
     pub fn step_output(
         audit_id: &str,
@@ -213,12 +206,6 @@ mod tests {
                 .unwrap()
                 .as_str(),
             "audits/aud-1/synthesis/tok.json"
-        );
-        assert_eq!(
-            ArtifactKey::audit_existing_findings("aud-1", "tok")
-                .unwrap()
-                .as_str(),
-            "audits/aud-1/existing-findings-tok.json"
         );
         assert!(ArtifactKey::parse("../secret").is_err());
         assert!(ArtifactKey::parse("/abs/key").is_err());

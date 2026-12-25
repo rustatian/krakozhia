@@ -1,4 +1,4 @@
-//! HTTP handlers for `review_id`-scoped multi-agent audits, progress heartbeats, retries, and fix plans.
+//! HTTP handlers for `review_id`-scoped multi-agent audits, progress heartbeats, and fix plans.
 
 use std::collections::BTreeMap;
 
@@ -8,9 +8,9 @@ use axum::http::StatusCode;
 use futures::stream::{self, StreamExt as _};
 use krakozhia_artifacts::{ArtifactKey, unpack_revision_files_async};
 use krakozhia_protocol::audit::{
-    AuditPromptRecord, RetryAuditNodeRequest, ReviewAudit, ReviewAuditDetailResponse,
-    ReviewAuditMode, ReviewAuditStatus, ReviewStep, ReviewerScope, RunProgressUpdate,
-    SetFindingDecisionRequest, StageConfirmedRequest, StartAuditRequest, SubmitFixPlanRequest,
+    AuditPromptRecord, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditMode, ReviewAuditStatus,
+    ReviewStep, ReviewerScope, RunProgressUpdate, SetFindingDecisionRequest, StageConfirmedRequest,
+    StartAuditRequest, SubmitFixPlanRequest,
 };
 use krakozhia_protocol::error::{ApiError, validate_review_id};
 use krakozhia_protocol::review::{MAX_HTTP_BODY_BYTES, ReviewFile};
@@ -21,12 +21,11 @@ use krakozhia_review_graph::{
 };
 use krakozhia_store::{SkillFilter, StoredRevision};
 use serde::Deserialize;
-use uuid::Uuid;
 
 use super::{AppState, HttpError};
 use crate::events::{AuditPublisher as _, audit_event};
 use crate::workflows::client::WorkflowError;
-use crate::workflows::review::{RetryStepSpec, ReviewWorkflowInput};
+use crate::workflows::review::ReviewWorkflowInput;
 
 const MAX_CONCURRENT_PROMPT_FETCHES: usize = 8;
 
@@ -268,7 +267,6 @@ async fn start_audit_internal(
         tiny_diff: manifest.gate.tiny_diff,
         first_finding_id: created.first_finding_id,
         node_sessions,
-        only_step: None,
     };
 
     let started = match launcher.start_review_workflow(wf_input).await {
@@ -518,119 +516,6 @@ pub async fn handle_step_progress(
             .await;
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Handles `POST /api/v1/reviews/{id}/audits/{audit_id}/steps/{step}/retry`.
-pub async fn handle_retry_audit_step(
-    State(state): State<AppState>,
-    Path((review_id, audit_id, step_raw)): Path<(String, String, String)>,
-    _body: Option<Json<RetryAuditNodeRequest>>,
-) -> Result<Json<ReviewAuditDetailResponse>, HttpError> {
-    validate_review_id(&review_id)?;
-    let Some(launcher) = &state.launcher else {
-        return Err(ApiError::internal("temporal audit workflow is not configured").into());
-    };
-    let step = ReviewStep::from_node_key(&step_raw)?;
-    let manifest_key = ArtifactKey::audit_manifest(&audit_id)
-        .map_err(|err| ApiError::internal(format!("build manifest key: {err}")))?;
-
-    let reset = state
-        .store
-        .reset_step_for_retry(&review_id, &audit_id, step)
-        .await?;
-
-    let existing_findings_key = if !reset.preserved_findings.is_empty()
-        || step == ReviewStep::Synthesizer
-    {
-        let token = Uuid::new_v4().simple().to_string();
-        let key = ArtifactKey::audit_existing_findings(&audit_id, &token)
-            .map_err(|err| ApiError::internal(format!("build existing findings key: {err}")))?;
-        if let Err(err) = state
-            .artifacts
-            .put_json(&key, &reset.preserved_findings)
-            .await
-        {
-            let _ = state
-                .store
-                .revert_step_retry(
-                    &review_id,
-                    &audit_id,
-                    step,
-                    reset.previous_audit_status,
-                    &reset.previous_audit_error,
-                    &reset.previous_run_error,
-                )
-                .await;
-            return Err(
-                ApiError::internal(format!("upload existing findings snapshot: {err}")).into(),
-            );
-        }
-        Some(key.to_string())
-    } else {
-        None
-    };
-
-    state
-        .hub
-        .reopen_audit_progress(&reset.detail.audit.id, reset.detail.clone());
-
-    let input = ReviewWorkflowInput {
-        review_id: reset.detail.audit.review_id.clone(),
-        audit_id: reset.detail.audit.id.clone(),
-        revision: reset.detail.audit.revision,
-        mode: reset.detail.audit.mode,
-        base_revision: reset.detail.audit.base_revision,
-        reviewer_scope: reset.detail.audit.reviewer_scope,
-        manifest_key: manifest_key.to_string(),
-        tiny_diff: false,
-        first_finding_id: reset.first_finding_id,
-        node_sessions: BTreeMap::new(),
-        only_step: Some(RetryStepSpec {
-            step,
-            focus_bullets: reset.focus_bullets,
-            target_bundles: reset.target_bundles,
-            assigned_skills: reset.assigned_skills,
-            existing_findings_key,
-            prior_session_id: reset.prior_session_id,
-        }),
-    };
-
-    if let Err(err) = launcher.start_review_workflow(input).await {
-        state.hub.clear_audit_progress(&audit_id);
-        if let Err(rev_err) = state
-            .store
-            .revert_step_retry(
-                &review_id,
-                &audit_id,
-                step,
-                reset.previous_audit_status,
-                &reset.previous_audit_error,
-                &reset.previous_run_error,
-            )
-            .await
-        {
-            tracing::warn!(audit_id, step = step.node_key(), error = %rev_err, "failed to revert step retry after launcher error");
-        }
-        return Err(map_workflow_error(err));
-    }
-
-    let detail = state.decorate_audit_detail(reset.detail);
-    state
-        .publish_audit_event(
-            audit_event(
-                "audit.updated",
-                &detail.audit.review_id,
-                detail.audit.revision,
-                &detail.audit.id,
-                detail.audit.status.as_str(),
-                0,
-            ),
-            Some(detail.clone()),
-            false,
-            "",
-        )
-        .await;
-    Ok(Json(detail))
 }
 
 /// Handles `PATCH /api/v1/reviews/{id}/audits/{audit_id}/findings/{finding_id}/decision`.

@@ -45,9 +45,6 @@ pub struct PersistAuditResultInput {
     /// Optional terminal workflow failure message.
     #[serde(default)]
     pub terminal_error: Option<String>,
-    /// True when this workflow execution retried one step.
-    #[serde(default)]
-    pub is_single_step_retry: bool,
     /// Starting finding ID used by `synthesize_findings` for new findings in `steps`.
     pub first_finding_id: i64,
 }
@@ -112,7 +109,6 @@ impl ServerActivities {
             steps: store_steps,
             synthesis,
             terminal_error: input.terminal_error,
-            is_single_step_retry: input.is_single_step_retry,
             first_finding_id: input.first_finding_id,
         };
 

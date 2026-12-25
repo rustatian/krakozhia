@@ -347,7 +347,6 @@ async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
             base_revision: 0,
             manifest_key: manifest_key.to_string(),
             step_outputs: Vec::<StepOutputRef>::new(),
-            existing_findings_key: None,
             next_local_id: 1,
         },
     )

@@ -2,9 +2,9 @@
 
 use chrono::Utc;
 use krakozhia_protocol::audit::{
-    MarkFindingsFixedRequest, ReviewAudit, ReviewAuditDetailResponse, ReviewAuditStatus,
-    ReviewStep, ReviewerScope, SetFindingDecisionRequest, StageConfirmedRequest, StartAuditRequest,
-    SubmitFixPlanRequest, TriageFindingsRequest,
+    MarkFindingsFixedRequest, ReviewAudit, ReviewAuditDetailResponse, ReviewStep, ReviewerScope,
+    SetFindingDecisionRequest, StageConfirmedRequest, StartAuditRequest, SubmitFixPlanRequest,
+    TriageFindingsRequest,
 };
 use krakozhia_protocol::review::{
     Review, ReviewDetail, ReviewStatus, ReviewSummary, SaveReviewNotesRequest,
@@ -14,8 +14,8 @@ use sqlx::{Postgres, Row, Transaction};
 
 use super::model::{
     AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, MarkFindingsFixedResult,
-    NewRevisionParams, PendingAuditWakeup, RecordedPrompt, ResetStepResult, ReviewState,
-    ReviewWatchState, SaveAuditResultInput, StoredFile, StoredPromptRecord,
+    NewRevisionParams, PendingAuditWakeup, RecordedPrompt, ReviewState, ReviewWatchState,
+    SaveAuditResultInput, StoredFile, StoredPromptRecord,
 };
 use crate::{Store, StoreError, format_review_url};
 
@@ -254,46 +254,6 @@ impl Store {
             .mutate_review(review_id, |st| st.cancel_audit(audit_id, reason, now))
             .await?;
         Ok(res)
-    }
-
-    /// Resets a failed retryable step to `queued` and moves the audit back to `reviewing`.
-    pub async fn reset_step_for_retry(
-        &self,
-        review_id: &str,
-        audit_id: &str,
-        step: ReviewStep,
-    ) -> Result<ResetStepResult, StoreError> {
-        let now = Utc::now();
-        let (res, _) = self
-            .mutate_review(review_id, |st| st.reset_step_for_retry(audit_id, step, now))
-            .await?;
-        Ok(res)
-    }
-
-    /// Reverts a step retry using a CAS check (`reviewing` + `queued`).
-    pub async fn revert_step_retry(
-        &self,
-        review_id: &str,
-        audit_id: &str,
-        step: ReviewStep,
-        previous_audit_status: ReviewAuditStatus,
-        previous_audit_error: &str,
-        previous_run_error: &str,
-    ) -> Result<bool, StoreError> {
-        let now = Utc::now();
-        let (reverted, _) = self
-            .mutate_review(review_id, |st| {
-                st.revert_step_retry(
-                    audit_id,
-                    step,
-                    previous_audit_status,
-                    previous_audit_error,
-                    previous_run_error,
-                    now,
-                )
-            })
-            .await?;
-        Ok(reverted)
     }
 
     /// Registers a RustFS prompt archive key idempotently for `(step, phase, artifact_key)`.

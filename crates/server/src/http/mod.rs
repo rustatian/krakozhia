@@ -248,10 +248,6 @@ pub fn build_router_with_shutdown(state: AppState, mcp_shutdown: CancellationTok
             post(audits::handle_step_progress),
         )
         .route(
-            "/api/v1/reviews/{id}/audits/{audit_id}/steps/{step}/retry",
-            post(audits::handle_retry_audit_step),
-        )
-        .route(
             "/api/v1/reviews/{id}/audits/{audit_id}/findings/{finding_id}/decision",
             patch(audits::handle_set_finding_decision),
         )

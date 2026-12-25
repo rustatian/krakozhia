@@ -1,4 +1,4 @@
-//! Unit tests for `run_review_workflow` orchestration across full, tiny-diff, Codex-only, retry, and cancel paths.
+//! Unit tests for `run_review_workflow` orchestration across full, tiny-diff, Codex-only, and cancel paths.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -12,7 +12,7 @@ use krakozhia_protocol::temporal::{
 };
 use krakozhia_server::workflows::activities::PersistAuditResultInput;
 use krakozhia_server::workflows::review::{
-    RetryStepSpec, ReviewOpError, ReviewOps, ReviewWorkflowInput, run_review_workflow,
+    ReviewOpError, ReviewOps, ReviewWorkflowInput, run_review_workflow,
 };
 
 #[derive(Default)]
@@ -161,7 +161,6 @@ fn base_input(scope: ReviewerScope, tiny_diff: bool) -> ReviewWorkflowInput {
         tiny_diff,
         first_finding_id: 1,
         node_sessions: BTreeMap::new(),
-        only_step: None,
     }
 }
 
@@ -177,7 +176,6 @@ async fn full_specialist_fan_out_orders_steps_and_persists_partial_failure() {
     assert_eq!(out.status, ReviewAuditStatus::AwaitingTriage);
 
     let saved = ops.last_saved();
-    assert!(!saved.is_single_step_retry);
     assert_eq!(saved.steps.len(), 3);
     assert!(matches!(
         saved.steps[0],
@@ -227,27 +225,7 @@ async fn tiny_diff_skips_planner_and_codex_only_skips_synthesizer() {
 }
 
 #[tokio::test]
-async fn single_step_retry_and_cancellation_behave_deterministically() {
-    let retry_ops = FakeOps::default();
-    let mut input = base_input(ReviewerScope::Both, false);
-    input.first_finding_id = 7;
-    input.only_step = Some(RetryStepSpec {
-        step: ReviewStep::StandardsSimplification,
-        focus_bullets: vec!["Check dead code".to_string()],
-        target_bundles: vec!["B1".to_string()],
-        assigned_skills: vec![],
-        existing_findings_key: Some("audits/aud_1/existing-findings-t.json".to_string()),
-        prior_session_id: "old".to_string(),
-    });
-    run_review_workflow(&retry_ops, &input).await.unwrap();
-    let saved = retry_ops.last_saved();
-    assert!(saved.is_single_step_retry);
-    assert_eq!(saved.steps.len(), 1);
-    assert!(matches!(
-        saved.synthesis,
-        Some(SynthesisOutcome::Succeeded { .. })
-    ));
-
+async fn cancellation_returns_cancelled_error() {
     let cancel_ops = FakeOps {
         cancel_planner: true,
         ..Default::default()

@@ -219,11 +219,6 @@ impl ReviewStep {
         }
     }
 
-    /// Returns true when this step may be manually retried after failure.
-    pub const fn is_retryable(self) -> bool {
-        !matches!(self, Self::Planner)
-    }
-
     /// Returns the specialist lens when this step is a specialist reviewer.
     pub const fn lens(self) -> Option<SpecialistLens> {
         match self {
@@ -685,17 +680,6 @@ pub struct StartAuditRequest {
     /// Optional subset of reviewer slugs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reviewers: Vec<String>,
-}
-
-/// Request payload for `POST /api/v1/reviews/{id}/audits/{audit_id}/steps/{step}/retry`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RetryAuditNodeRequest {
-    /// Optional reviewer slug override.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub reviewer: String,
-    /// Optional graph node key override.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub node_key: String,
 }
 
 /// Observed failed reviewer entry passed during audit finalization.

@@ -460,37 +460,6 @@ mod tests {
             .expect("second save");
         assert!(!again.changed);
 
-        // Planner cannot be retried; failed specialist can.
-        assert!(
-            state
-                .reset_step_for_retry(&audit_id, ReviewStep::Planner, now)
-                .is_err()
-        );
-        assert!(
-            state
-                .reset_step_for_retry(&audit_id, ReviewStep::Codex, now)
-                .is_err()
-        );
-        let reset = state
-            .reset_step_for_retry(&audit_id, ReviewStep::CorrectnessSecurity, now)
-            .expect("reset failed step");
-        assert_eq!(
-            reset.previous_audit_status,
-            ReviewAuditStatus::AwaitingTriage
-        );
-        assert!(
-            state
-                .revert_step_retry(
-                    &audit_id,
-                    ReviewStep::CorrectnessSecurity,
-                    reset.previous_audit_status,
-                    &reset.previous_audit_error,
-                    &reset.previous_run_error,
-                    now,
-                )
-                .expect("revert")
-        );
-
         // Duplicate finding_id in triage request is rejected.
         let err = state.triage_findings(
             &TriageFindingsRequest {

@@ -14,8 +14,8 @@ use krakozhia_protocol::finding::{
 use krakozhia_protocol::review::ReviewStatus;
 
 use super::model::{
-    AuditTransitionResult, CreateAuditResult, RecordedPrompt, ResetStepResult, ReviewState,
-    SaveAuditResultInput, StoredAudit, StoredPromptRecord, is_protected_finding, to_audit_detail,
+    AuditTransitionResult, CreateAuditResult, RecordedPrompt, ReviewState, SaveAuditResultInput,
+    StoredAudit, StoredPromptRecord, is_protected_finding, to_audit_detail,
 };
 use crate::{StoreError, generate_prefixed_id, normalize_string_list, sanitize_audit_error};
 
@@ -276,14 +276,7 @@ impl ReviewState {
         }
 
         let updated_steps: HashSet<ReviewStep> = input.steps.iter().map(|s| s.step).collect();
-        if input.is_single_step_retry {
-            stored.findings.retain(|f| {
-                let Ok(step) = ReviewStep::from_node_key(&f.node_key) else {
-                    return true;
-                };
-                !updated_steps.contains(&step) || is_protected_finding(f)
-            });
-        } else if !updated_steps.is_empty() {
+        if !updated_steps.is_empty() {
             stored.findings.retain(|f| {
                 let Ok(step) = ReviewStep::from_node_key(&f.node_key) else {
                     return true;
@@ -459,126 +452,6 @@ impl ReviewState {
             detail,
             changed: true,
         })
-    }
-
-    /// Resets a failed retryable step to `queued` and moves the audit back to `reviewing`.
-    pub fn reset_step_for_retry(
-        &mut self,
-        audit_id: &str,
-        step: ReviewStep,
-        now: DateTime<Utc>,
-    ) -> Result<ResetStepResult, StoreError> {
-        if !step.is_retryable() {
-            return Err(StoreError::InvalidArgument(format!(
-                "step \"{}\" cannot be retried",
-                step.node_key()
-            )));
-        }
-        let first_finding_id = self.next_finding_id;
-        let stored = self.audit_mut(audit_id)?;
-        if !matches!(
-            stored.audit.status,
-            ReviewAuditStatus::AwaitingTriage
-                | ReviewAuditStatus::AwaitingHuman
-                | ReviewAuditStatus::Failed
-        ) {
-            return Err(StoreError::Conflict(format!(
-                "cannot retry step while audit status is \"{}\"",
-                stored.audit.status.as_str()
-            )));
-        }
-        let node_key = step.node_key();
-        let Some(run) = stored.runs.iter_mut().find(|r| r.node_key == node_key) else {
-            return Err(StoreError::NotFound(format!(
-                "step \"{node_key}\" not found on audit \"{audit_id}\""
-            )));
-        };
-        if run.status != ReviewAuditRunStatus::Failed {
-            return Err(StoreError::Conflict(format!(
-                "step \"{node_key}\" cannot be retried from status \"{}\"",
-                run.status.as_str()
-            )));
-        }
-
-        let previous_audit_status = stored.audit.status;
-        let previous_audit_error = stored.audit.error_message.clone();
-        let previous_run_error = run.error_message.clone();
-        let prior_session_id = run.session_id.clone();
-        let focus_bullets: Vec<String> = run
-            .focus_md
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-        let target_bundles = run.target_bundles.clone();
-        let assigned_skills = run.assigned_skills.clone();
-
-        run.status = ReviewAuditRunStatus::Queued;
-        run.stage_message = "Queued".to_string();
-        run.error_message = String::new();
-        run.finished_at = None;
-        run.updated_at = now;
-
-        stored.audit.status = ReviewAuditStatus::Reviewing;
-        stored.audit.error_message = String::new();
-        stored.audit.updated_at = now;
-
-        let preserved_findings = stored
-            .findings
-            .iter()
-            .filter(|f| f.node_key != node_key || is_protected_finding(f))
-            .cloned()
-            .collect();
-        let detail = to_audit_detail(stored);
-        self.review.updated_at = now;
-        Ok(ResetStepResult {
-            detail,
-            previous_audit_status,
-            previous_audit_error,
-            previous_run_error,
-            prior_session_id,
-            focus_bullets,
-            target_bundles,
-            assigned_skills,
-            first_finding_id,
-            preserved_findings,
-        })
-    }
-
-    /// Reverts a step retry using a CAS check (`audit == reviewing && run == queued`).
-    pub fn revert_step_retry(
-        &mut self,
-        audit_id: &str,
-        step: ReviewStep,
-        previous_audit_status: ReviewAuditStatus,
-        previous_audit_error: &str,
-        previous_run_error: &str,
-        now: DateTime<Utc>,
-    ) -> Result<bool, StoreError> {
-        let stored = self.audit_mut(audit_id)?;
-        if stored.audit.status != ReviewAuditStatus::Reviewing {
-            return Ok(false);
-        }
-        let Some(run) = stored
-            .runs
-            .iter_mut()
-            .find(|r| r.node_key == step.node_key())
-        else {
-            return Ok(false);
-        };
-        if run.status != ReviewAuditRunStatus::Queued {
-            return Ok(false);
-        }
-        run.status = ReviewAuditRunStatus::Failed;
-        run.stage_message = "Failed".to_string();
-        run.error_message = previous_run_error.to_string();
-        run.updated_at = now;
-        stored.audit.status = previous_audit_status;
-        stored.audit.error_message = previous_audit_error.to_string();
-        stored.audit.updated_at = now;
-        self.review.updated_at = now;
-        Ok(true)
     }
 
     /// Records a RustFS prompt archive key idempotently for `(step, phase, artifact_key)`.

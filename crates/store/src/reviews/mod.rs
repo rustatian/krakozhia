@@ -9,7 +9,7 @@ mod triage;
 
 pub use model::{
     AuditTransitionResult, CreateAuditResult, DeletedReviewArtifacts, MarkFindingsFixedResult,
-    NewRevisionParams, PendingAuditWakeup, RecordedPrompt, ResetStepResult, ReviewState,
-    ReviewWatchState, SaveAuditResultInput, SavePlanResult, SaveStepResult, SaveSynthesisResult,
-    StepFindingRecord, StoredAudit, StoredFile, StoredPromptRecord, StoredRevision,
+    NewRevisionParams, PendingAuditWakeup, RecordedPrompt, ReviewState, ReviewWatchState,
+    SaveAuditResultInput, SavePlanResult, SaveStepResult, SaveSynthesisResult, StepFindingRecord,
+    StoredAudit, StoredFile, StoredPromptRecord, StoredRevision,
 };

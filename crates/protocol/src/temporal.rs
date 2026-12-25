@@ -378,9 +378,6 @@ pub struct SynthesizeInput {
     /// Step output blobs produced in this workflow run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_outputs: Vec<StepOutputRef>,
-    /// Existing persisted findings snapshot key when retrying one step.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub existing_findings_key: Option<String>,
     /// First finding ID assigned to new findings in `step_outputs`.
     pub next_local_id: i64,
 }

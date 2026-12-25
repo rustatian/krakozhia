@@ -25,33 +25,13 @@ use crate::runner::{
 const DEFAULT_SYNTH_MAX_ATTEMPTS: u32 = 2;
 const MAX_CONCURRENT_STEP_FETCHES: usize = 8;
 
-/// Merges step outputs (and optional existing retry findings), runs `agy`, and uploads synthesis JSON.
+/// Merges step outputs, runs `agy`, and uploads synthesis JSON.
 pub async fn run_synthesize_findings<R: ActivityRuntime>(
     state: &WorkerState,
     rt: R,
     input: SynthesizeInput,
 ) -> Result<SynthesisOutcome, ActivityError> {
     let mut findings: Vec<ReviewFinding> = Vec::new();
-    if let Some(existing_key_raw) = input
-        .existing_findings_key
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let existing_key = ArtifactKey::parse(existing_key_raw)
-            .map_err(|err| non_retryable_invalid(err.to_string()))?;
-        let existing: Vec<ReviewFinding> =
-            state
-                .artifacts
-                .get_json(&existing_key)
-                .await
-                .map_err(|err| {
-                    ActivityError::from(std::io::Error::other(format!(
-                        "load existing findings {existing_key}: {err}"
-                    )))
-                })?;
-        findings.extend(existing);
-    }
-
     let step_blobs = stream::iter(input.step_outputs.iter().cloned())
         .map(|step_ref| {
             let artifacts = state.artifacts.clone();

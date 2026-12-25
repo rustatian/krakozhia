@@ -241,30 +241,6 @@ async fn review_ordering_save_audit_idempotency_retry_cas_and_triage_guards() {
             .changed
     );
 
-    // Retry allowlist and CAS revert.
-    let reset = db
-        .store
-        .reset_step_for_retry(
-            &r_open.review.id,
-            &audit_id,
-            krakozhia_protocol::audit::ReviewStep::CorrectnessSecurity,
-        )
-        .await
-        .unwrap();
-    assert_eq!(reset.detail.audit.status, ReviewAuditStatus::Reviewing);
-    assert!(
-        db.store
-            .revert_step_retry(
-                &r_open.review.id,
-                &audit_id,
-                krakozhia_protocol::audit::ReviewStep::CorrectnessSecurity,
-                reset.previous_audit_status,
-                &reset.previous_audit_error,
-                &reset.previous_run_error,
-            )
-            .await
-            .unwrap()
-    );
     let after = db
         .store
         .get_audit_detail(&r_open.review.id, &audit_id)
