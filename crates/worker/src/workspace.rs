@@ -1,6 +1,6 @@
 //! Single-bundle ETag-cached skills directory and full-repo job materialization.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -200,11 +200,10 @@ impl SkillsBundleCache {
                         }
                     }
                 };
-                let leased = snapshot_leased_names(&active_leases);
                 prune_stale_bundle_entries(
                     &root,
                     &keep_name,
-                    &leased,
+                    &active_leases,
                     STALE_TMP_MAX_AGE,
                     STALE_BUNDLE_MAX_AGE,
                 );
@@ -230,15 +229,10 @@ impl SkillsBundleCache {
     }
 }
 
-fn snapshot_leased_names(active_leases: &Mutex<HashMap<String, usize>>) -> BTreeSet<String> {
-    let guard = active_leases.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.keys().cloned().collect()
-}
-
 fn prune_stale_bundle_entries(
     root: &Path,
     keep_name: &str,
-    leased_names: &BTreeSet<String>,
+    active_leases: &Mutex<HashMap<String, usize>>,
     tmp_max_age: Duration,
     bundle_max_age: Duration,
 ) {
@@ -251,22 +245,39 @@ fn prune_stale_bundle_entries(
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str == keep_name || leased_names.contains(name_str) {
+        if name_str == keep_name {
             continue;
         }
-        let max_age = if name_str.starts_with(".tmp-") {
-            tmp_max_age
-        } else {
-            bundle_max_age
-        };
+        let is_tmp = name_str.starts_with(".tmp-");
+        let max_age = if is_tmp { tmp_max_age } else { bundle_max_age };
         let is_stale = entry
             .metadata()
             .ok()
             .and_then(|meta| meta.modified().ok())
             .and_then(|mtime| now.duration_since(mtime).ok())
             .is_some_and(|age| age >= max_age);
-        if is_stale {
+        if !is_stale {
+            continue;
+        }
+        if is_tmp {
             remove_read_only_tree(&entry.path());
+            continue;
+        }
+        // Check lease and atomically park the stale bundle directory under the lock so a concurrent
+        // acquire_lease never observes a directory that is already scheduled for deletion.
+        let parked = {
+            let guard = active_leases.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.contains_key(name_str) {
+                None
+            } else {
+                let tmp_prune = root.join(format!(".tmp-prune-{}", Uuid::new_v4().simple()));
+                fs::rename(entry.path(), &tmp_prune)
+                    .ok()
+                    .map(|()| tmp_prune)
+            }
+        };
+        if let Some(parked_dir) = parked {
+            remove_read_only_tree(&parked_dir);
         }
     }
 }
@@ -768,11 +779,10 @@ mod tests {
 
         let cache = SkillsBundleCache::new(tmp.path());
         let lease = cache.acquire_lease("etag-leased");
-        let leased_set = snapshot_leased_names(&cache.active_leases);
         prune_stale_bundle_entries(
             tmp.path(),
             "etag-active",
-            &leased_set,
+            &cache.active_leases,
             Duration::ZERO,
             Duration::ZERO,
         );
@@ -786,15 +796,21 @@ mod tests {
         assert!(!stale_tmp.exists());
 
         drop(lease);
-        let empty_leased = snapshot_leased_names(&cache.active_leases);
         prune_stale_bundle_entries(
             tmp.path(),
             "etag-active",
-            &empty_leased,
+            &cache.active_leases,
             Duration::ZERO,
             Duration::ZERO,
         );
         assert!(!leased.exists(), "released bundle must be pruned");
+        assert!(
+            fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().starts_with(".tmp-prune-")),
+            "parked prune directories must be removed"
+        );
     }
 
     #[test]

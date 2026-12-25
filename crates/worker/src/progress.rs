@@ -247,11 +247,21 @@ mod tests {
     use super::*;
 
     #[derive(Clone)]
-    struct CountingRuntime {
+    struct BlockingHeartbeatRuntime {
         calls: Arc<AtomicUsize>,
+        second_entered: Arc<Notify>,
+        second_aborted: Arc<Notify>,
     }
 
-    impl ActivityRuntime for CountingRuntime {
+    struct NotifyOnDrop(Arc<Notify>);
+
+    impl Drop for NotifyOnDrop {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+
+    impl ActivityRuntime for BlockingHeartbeatRuntime {
         fn attempt(&self) -> u32 {
             1
         }
@@ -265,7 +275,12 @@ mod tests {
             String::new()
         }
         async fn record_heartbeat(&self, _hb: ReviewerHeartbeat) {
-            self.calls.fetch_add(1, Ordering::SeqCst);
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 2 {
+                let _abort_guard = NotifyOnDrop(Arc::clone(&self.second_aborted));
+                self.second_entered.notify_one();
+                std::future::pending::<()>().await;
+            }
         }
         fn is_cancelled(&self) -> bool {
             false
@@ -276,18 +291,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_heartbeat_reporter_cancels_and_aborts_background_task() {
+    async fn dropping_heartbeat_reporter_cancels_and_aborts_in_flight_background_task() {
         let calls = Arc::new(AtomicUsize::new(0));
+        let second_entered = Arc::new(Notify::new());
+        let second_aborted = Arc::new(Notify::new());
         let reporter = HeartbeatReporter::start(
-            CountingRuntime {
+            BlockingHeartbeatRuntime {
                 calls: Arc::clone(&calls),
+                second_entered: Arc::clone(&second_entered),
+                second_aborted: Arc::clone(&second_aborted),
             },
             String::new(),
             "init",
         )
         .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
         let stop = reporter.stop.clone();
         let state = Arc::clone(&reporter.state);
+        // Trigger a background heartbeat that blocks inside record_heartbeat, where stop.cancel() alone cannot exit.
+        reporter.note_progress("session-1", "running");
+        tokio::time::timeout(Duration::from_secs(2), second_entered.notified())
+            .await
+            .expect("background task must enter second heartbeat");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
         drop(reporter);
         assert!(stop.is_cancelled());
         assert!(
@@ -297,5 +325,8 @@ mod tests {
                 .bg_task
                 .is_none()
         );
+        tokio::time::timeout(Duration::from_secs(2), second_aborted.notified())
+            .await
+            .expect("Drop must abort in-flight background heartbeat task");
     }
 }
