@@ -1869,46 +1869,19 @@ dependencies = [
 name = "krakozhia"
 version = "0.1.0"
 dependencies = [
- "aho-corasick",
  "anyhow",
  "clap",
- "eventsource-stream",
  "futures-util",
  "hex",
- "ignore",
- "krakozhia-api",
- "reqwest",
+ "krakozhia-client",
+ "krakozhia-impact",
+ "krakozhia-protocol",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
- "tree-sitter",
- "tree-sitter-go",
- "tree-sitter-html",
- "tree-sitter-javascript",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-sequel",
- "tree-sitter-swift",
- "tree-sitter-typescript",
-]
-
-[[package]]
-name = "krakozhia-api"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "chrono",
- "hex",
- "regex",
- "schemars",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2088,17 +2061,14 @@ dependencies = [
  "chrono",
  "clap",
  "crossterm",
- "eventsource-stream",
- "futures-util",
- "krakozhia-api",
+ "krakozhia-client",
+ "krakozhia-protocol",
  "pulldown-cmark",
  "ratatui",
- "reqwest",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.24",
  "tokio",
  "tracing",
  "tracing-subscriber",

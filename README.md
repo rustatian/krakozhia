@@ -3,7 +3,7 @@
 [![CI](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml/badge.svg)](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml)
 ![Rust 2024](https://img.shields.io/badge/Rust-2024-000000?logo=rust&logoColor=white)
 
-Self-hosted pre-push code review server and hybrid knowledge base with bounded multi-agent Temporal audits, database-backed review skills, a Rust `ratatui` terminal client (`ktui`) for Rex, and plain Markdown rules and skills under `kb/`. Runs as a 5-crate Rust workspace (`edition = "2024"`) deployed to the `wodka` Kubernetes cluster with Zot images, PostgreSQL 19 (`pgvector` and `pg_trgm`), and one HTTP/JSON + SSE listener on port `8080`.
+Self-hosted pre-push code review server and hybrid knowledge base with bounded multi-agent Temporal audits, RustFS artifact storage, database-backed review skills, a Rust `ratatui` terminal client (`ktui`) for Rex, and plain Markdown rules and skills under `kb/`. Runs as a 10-crate Rust workspace (`edition = "2024"`) deployed to the `wodka` Kubernetes cluster with Zot images, PostgreSQL 19 (`pgvector` and `pg_trgm`), RustFS (S3-compatible), and one HTTP/JSON + SSE listener on port `8080`.
 
 ## Architecture
 
@@ -11,8 +11,13 @@ Self-hosted pre-push code review server and hybrid knowledge base with bounded m
 
 | Crate | Package / Binary | Purpose |
 | :--- | :--- | :--- |
-| `crates/api` | `krakozhia-api` (lib) | Shared `serde` DTOs, event envelopes, error types, URL normalization, review ID validation, and secret scanner |
-| `crates/server` | `krakozhia-server` | `axum` HTTP/JSON + SSE server on `:8080`, stateless `rmcp` `/mcp` server (13 tools), `sqlx` PostgreSQL store (`pgvector`, `pg_trgm`, `schema_migrations`), Gemini Embedding 2 client, Prometheus metrics, and bounded `temporalio-sdk` workflow worker |
+| `crates/protocol` | `krakozhia-protocol` (lib) | Shared `serde` DTOs, enum string codecs, event envelopes, error types, URL normalization, review ID validation, Temporal contracts, and secret scanner |
+| `crates/artifacts` | `krakozhia-artifacts` (lib) | RustFS S3-compatible artifact store, typed object keys, safe path helpers, and `tar.zst` archive codecs |
+| `crates/review-graph` | `krakozhia-review-graph` (lib) | Deterministic audit graph topology state machine, prompt builders, and strict reviewer JSON schemas |
+| `crates/client` | `krakozhia-client` (lib) | Shared async HTTP/JSON and reconnecting SSE client for `krakozhia` CLI and `ktui` |
+| `crates/impact` | `krakozhia-impact` (lib) | Deterministic tree-sitter `IMPACT.md` caller and test analyzer |
+| `crates/store` | `krakozhia-store` (lib) | PostgreSQL 19 (`sqlx`, `pgvector`, `pg_trgm`) store, migrations, and ephemeral test database helper |
+| `crates/server` | `krakozhia-server` | `axum` HTTP/JSON + SSE server on `:8080`, `LiveProgressMap`, stateless `rmcp` `/mcp` server (13 tools), Gemini Embedding 2 client, Prometheus metrics, and bounded `temporalio-sdk` workflow worker |
 | `crates/worker` | `krakozhia-worker` | Standalone `temporalio-sdk` activity worker for isolated `agy` and `codex` reviewer pods (`krakozhia-review-agy`, `krakozhia-review-codex`) |
 | `crates/cli` | `krakozhia` | CLI for pushing review snapshots with deterministic `IMPACT.md` analysis, watching SSE events, triggering audits, checking health, syncing review skills, and managing the knowledge base |
 | `crates/ktui` | `ktui` | `ratatui` terminal workbench for Rex over HTTP/JSON and SSE |
@@ -28,14 +33,14 @@ Self-hosted pre-push code review server and hybrid knowledge base with bounded m
 
 Use `lazygit` or local git tools to view line-by-line diffs outside `ktui`.
 
-The database uses 13 PostgreSQL 19 tables: 9 review and skill tables (`reviews`, `review_revisions`, `review_files`, `review_audits`, `review_audit_runs`, `review_findings`, `review_audit_prompt_history`, `review_skills`, `review_skill_files`) and 4 knowledge base tables (`kb_projects`, `kb_documents`, `kb_chunks`, `kb_benchmarks`). `review_revisions.impact_md` stores optional impact context materialized as `IMPACT.md` inside worker snapshots. The migrator uses `schema_migrations` with a session-level `pg_advisory_lock`.
+The database uses 12 PostgreSQL 19 tables: 8 review and skill tables (`reviews`, `review_revisions`, `review_files`, `review_audits`, `review_audit_runs`, `review_findings`, `review_audit_prompt_history`, `review_skills`) and 4 knowledge base tables (`kb_projects`, `kb_documents`, `kb_chunks`, `kb_benchmarks`). Skill bundles, audit manifests, review snapshots, prompts, and worker outputs live in RustFS as compressed objects, and `review_audit_prompt_history.artifact_key` stores the S3 key. `review_revisions.impact_md` stores optional impact context materialized as `IMPACT.md` inside worker snapshots. The migrator uses `schema_migrations` with a session-level `pg_advisory_lock`.
 
 When `KRAKOZHIA_TEMPORAL_ADDRESS` is set on `krakozhia-server`, the server runs the `krakozhia-review-workflow` worker in-process. `ReviewAuditWorkflow` (`review-audit-{audit_id}`) exits immediately after finalization. Node retries run as a separate bounded `RetryAuditNodeWorkflow` (`review-audit-{audit_id}-retry`).
 
 - **Stage 0 (Gate)**: The `gate` server activity counts non-doc changed files and lines, builds deterministic file bundles (`B1`, `B2`, ...), and matches database-backed review skills. Small diffs skip the planner and run `codex:full` and `agy:general` in parallel.
 - **Stage 1 (Plan and Specialists)**: On larger diffs, `planner` runs in parallel with `codex:full` and selects 1 to 4 specialist lenses from the fixed 5-lens catalog (`agy:correctness-security`, `agy:standards-simplification`, `agy:tests-verification`, `agy:performance-systems`, `agy:infra-ops`), or falls back deterministically when planning fails.
 - **Stage 2 (Verify and Synthesize)**: The `validate_anchors` server activity verifies anchors deterministically in Rust. When a finding reports a broken untouched file, it must anchor on the causing diff line inside `files/<path>` (`anchor_verified = true`) and cite the broken untouched `file:line` in `references[]`. When raw findings are non-zero and `agy` is enabled, `synthesizer` clusters duplicates (`duplicate_of_id`, `found_by_nodes`) and auto-dismisses unrecoverable or previously dismissed findings while preserving valid untouched-file regressions.
-- **Isolated Kubernetes workers**: `krakozhia-worker` runs pinned `agy` (`1.6.1-5833254750781440`) and `codex` (`rust-v0.179.0`) CLIs inside `debian:bookworm-slim` containers as UID/GID `65532:65532` with `tini` as PID 1. Workers create isolated home directories under `--work-root`, symlink only required auth files, pass an allowlisted environment to child CLIs, sync back rotated auth files atomically, and materialize snapshots plus `IMPACT.md` from `GET /api/v1/audits/{audit_id}/context`. Workers receive no database DSN, API token, or GitHub token.
+- **Isolated Kubernetes workers**: `krakozhia-worker` runs pinned `agy` (`1.6.4-4620199824064512`) and `codex` (`rust-v0.180.0`) CLIs inside `debian:trixie-slim` containers as UID/GID `65532:65532` with `tini` as PID 1. Workers create isolated home directories under `--work-root`, symlink only required auth files, pass an allowlisted environment to child CLIs (stripping `KRAKOZHIA_S3_*` and `AWS_*`), sync back rotated auth files atomically, read snapshots and skill bundles from RustFS S3, write prompt and output artifacts back to RustFS, and post transient run progress to `POST /api/v1/audits/{audit_id}/runs/{node_key}/progress`. The server overlays transient progress in memory through `LiveProgressMap` instead of writing periodic progress rows to PostgreSQL. Workers receive no database DSN, API token, or GitHub token.
 - **Graceful shutdown**: On `SIGTERM`, `krakozhia-server` and `krakozhia-worker` stop accepting new work and drain cleanly.
 
 ## Hybrid Knowledge Base
@@ -48,7 +53,7 @@ When `KRAKOZHIA_TEMPORAL_ADDRESS` is set on `krakozhia-server`, the server runs 
 
 ## Database-Backed Review Skills
 
-Multi-file review skills live in PostgreSQL (`review_skills` and `review_skill_files`) so workers receive the exact skill set for each audit. Use `krakozhia skills sync` to validate `SKILL.md` YAML frontmatter, upload skill directories with optional per-skill `overlay_md`, and scope skills by project, language, path pattern, and lens. `GET /api/v1/audits/{audit_id}/context` returns only enabled skills matching the reviewed diff and lens. Workers cache synced skills on disk by SHA-256 content hash and remove stale directories after active workspaces close.
+Review skill metadata lives in PostgreSQL (`review_skills`) and compressed `tar.zst` bundles live in RustFS S3 so workers receive the exact skill set for each audit. Use `krakozhia skills sync` to validate `SKILL.md` YAML frontmatter, upload skill directories with optional per-skill `overlay_md`, and scope skills by project, language, path pattern, and lens. The server packs enabled skills matching the reviewed diff and lens into the audit manifest stored in RustFS. Workers cache synced skills on disk by SHA-256 content hash and remove stale directories after active leases close. If a skill bundle is missing from RustFS, workers log a warning and skip it.
 
 ## Plain Markdown Rules and Skills (`kb/`)
 
@@ -146,6 +151,11 @@ ktui --url https://kb.lab.rustatian.me
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `KRAKOZHIA_DB_DSN` | required | PostgreSQL connection string (direct session for `pg_advisory_lock`) |
+| `KRAKOZHIA_S3_ENDPOINT` | required | RustFS S3 endpoint URL (for example `http://rustfs.krakozhia.svc.cluster.local:9000`) |
+| `KRAKOZHIA_S3_BUCKET` | `krakozhia` | RustFS bucket name for snapshots, skill bundles, manifests, prompts, and outputs |
+| `KRAKOZHIA_S3_REGION` | `us-east-1` | S3 signing region for RustFS requests |
+| `KRAKOZHIA_S3_ACCESS_KEY` | required | RustFS S3 access key |
+| `KRAKOZHIA_S3_SECRET_KEY` | required | RustFS S3 secret key |
 | `KRAKOZHIA_LISTEN` | `127.0.0.1:8080` (`0.0.0.0:8080` in container) | HTTP listen address |
 | `KRAKOZHIA_PUBLIC_URL` | `https://kb.lab.rustatian.me` | Canonical base URL for review links |
 | `KRAKOZHIA_TEMPORAL_ADDRESS` | empty | Optional Temporal frontend `host:port` for bounded review audit workflows |
@@ -165,6 +175,11 @@ ktui --url https://kb.lab.rustatian.me
 | `--temporal-address` / `KRAKOZHIA_TEMPORAL_ADDRESS` | required | Temporal frontend `host:port` |
 | `--temporal-namespace` / `KRAKOZHIA_TEMPORAL_NAMESPACE` | `default` | Temporal namespace |
 | `--url` / `KRAKOZHIA_URL` | `https://kb.lab.rustatian.me` | Krakozhia HTTP server base URL |
+| `KRAKOZHIA_S3_ENDPOINT` | required | RustFS S3 endpoint URL (for example `http://rustfs.krakozhia.svc.cluster.local:9000`) |
+| `KRAKOZHIA_S3_BUCKET` | `krakozhia` | RustFS bucket name for snapshots, skill bundles, manifests, prompts, and outputs |
+| `KRAKOZHIA_S3_REGION` | `us-east-1` | S3 signing region for RustFS requests |
+| `KRAKOZHIA_S3_ACCESS_KEY` | required | RustFS S3 access key (stripped from child CLI environments) |
+| `KRAKOZHIA_S3_SECRET_KEY` | required | RustFS S3 secret key (stripped from child CLI environments) |
 | `--reviewer-queue-prefix` / `KRAKOZHIA_REVIEWER_QUEUE_PREFIX` | `krakozhia-review` | Prefix for reviewer activity queues (`<prefix>-agy`, `<prefix>-codex`) |
 | `--reviewers` | `agy,codex` | Comma-separated reviewer backends (`agy`, `codex`, or `agy,codex`) |
 | `--work-root` | `/work` | Root directory for isolated homes, skill cache, and materialized snapshots |
