@@ -107,14 +107,14 @@
       "name": "temporal-developer",
       "source": "$AGENTS_SKILLS",
       "languages": ["go", "rust", "yaml"],
-      "path_patterns": ["**/*temporal*", "**/*workflow*", "**/reviewwf/**", "**/temporal/**"],
+      "path_patterns": ["**/*temporal*", "**/*workflow*", "**/workflows/**", "**/temporal/**"],
       "lenses": ["codex", "correctness-security", "standards-simplification"]
     },
     {
       "name": "temporal-observability",
       "source": "$AGENTS_SKILLS",
       "languages": ["go", "rust", "yaml"],
-      "path_patterns": ["**/*temporal*", "**/*workflow*", "**/reviewwf/**", "**/temporal/**"],
+      "path_patterns": ["**/*temporal*", "**/*workflow*", "**/workflows/**", "**/temporal/**"],
       "lenses": ["codex", "infra-ops", "standards-simplification"]
     },
     {

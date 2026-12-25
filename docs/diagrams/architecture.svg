@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 500" width="1120" height="500" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia Temporal-Native Architecture</title>
-  <desc id="arch-desc">Architecture diagram of the 7-crate Rust 2024 workspace showing coding agents calling 8 KB MCP tools on krakozhia-server (kb.lab.rustatian.me), ktui and krakozhia CLI talking directly to Temporal Frontend gRPC (temporal-grpc.lab.rustatian.me) for ReviewWorkflow, krakozhia CLI and isolated agy and codex workers talking to RustFS S3 (s3.lab.rustatian.me) for full-repo snapshots and skills/bundle.tar.zst, and PostgreSQL 19 storing only 4 KB tables.</desc>
+  <desc id="arch-desc">Architecture diagram of the 6-crate Rust 2024 workspace showing coding agents calling 8 KB MCP tools on krakozhia-server (kb.lab.rustatian.me), ktui and krakozhia CLI talking directly to Temporal Frontend gRPC (temporal-grpc.lab.rustatian.me) for ReviewWorkflow, krakozhia CLI and isolated agy and codex workers talking to RustFS S3 (s3.lab.rustatian.me) for full-repo snapshots and skills/bundle.tar.zst, and PostgreSQL 19 storing only 4 KB tables.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -35,7 +35,7 @@
   <rect x="4" y="4" width="1112" height="492" rx="14" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="28" y="34" class="sans title">System Architecture (Temporal-Native, 7 Crates)</text>
+  <text x="28" y="34" class="sans title">System Architecture (Temporal-Native, 6 Crates)</text>
   <text x="28" y="53" class="sans subtitle">ReviewWorkflow is the single source of truth for reviews. PostgreSQL 19 keeps 4 KB tables. RustFS stores 2 object patterns.</text>
   <line x1="28" y1="66" x2="1092" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
@@ -47,8 +47,8 @@
   <rect x="414" y="76" width="678" height="402" rx="12" fill="#eef4fb" fill-opacity="0.45" stroke="#7fa6d8" stroke-width="1.4" stroke-dasharray="6 4"/>
   <rect x="430" y="84" width="224" height="20" rx="10" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="1"/>
   <text x="542" y="97.5" text-anchor="middle" class="sans col-label" fill="#1c559c">WODKA KUBERNETES CLUSTER</text>
-  <rect x="772" y="84" width="194" height="20" rx="10" fill="#efe9f9" stroke="#b69cd9" stroke-width="1"/>
-  <text x="869" y="97.5" text-anchor="middle" class="sans col-label" fill="#5b3491">DATA, QUEUES &amp; WORKERS</text>
+  <rect x="726" y="84" width="188" height="20" rx="10" fill="#efe9f9" stroke="#b69cd9" stroke-width="1"/>
+  <text x="820" y="97.5" text-anchor="middle" class="sans col-label" fill="#5b3491">DATA, QUEUES &amp; WORKERS</text>
   <text x="1076" y="97.5" text-anchor="end" class="mono" font-size="9.8" fill="#1c559c">Zot + Envoy Gateway</text>
 
   <!-- Column 1A: Coding Agents (KB MCP) -->
@@ -100,7 +100,7 @@
 
   <rect x="444" y="286" width="262" height="38" rx="7" fill="#e4f1ef" stroke="#8fc4be" stroke-width="1"/>
   <text x="456" y="302" class="sans card-title" font-size="11" fill="#185c56">kb.lab.rustatian.me -&gt; :8080</text>
-  <text x="456" y="316" class="sans muted">Folded KB store (no krakozhia-store crate)</text>
+  <text x="456" y="316" class="sans muted">Folded PostgreSQL 19 KB store</text>
 
   <!-- Column 2B (Cluster): RustFS S3 -->
   <rect x="430" y="366" width="290" height="100" rx="10" fill="#ffffff" stroke="#d9b282" stroke-width="1.5"/>
