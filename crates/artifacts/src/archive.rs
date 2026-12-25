@@ -42,7 +42,7 @@ pub struct SnapshotFileEntry {
     pub content: Vec<u8>,
 }
 
-/// Complete input packed into `reviews/{review_id}/rev-{revision}.tar.zst`.
+/// Complete input packed into `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoSnapshotInput {
     /// Snapshot metadata written to `meta.json`.
@@ -186,11 +186,11 @@ fn extract_repo_snapshot_with_limits(
         if entry.rel_path == "meta.json" {
             let parsed: RevisionSnapshotMeta = serde_json::from_slice(&entry.bytes)?;
             meta = Some(parsed);
-            extractor.write_new(&entry.rel_path, &entry.bytes, 0o400)?;
+            extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
             return Ok(());
         }
         if matches!(entry.rel_path.as_str(), "diff.patch" | "DESIGN_DOC.md") {
-            extractor.write_new(&entry.rel_path, &entry.bytes, 0o400)?;
+            extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
             return Ok(());
         }
         if entry.rel_path.starts_with("repo/") || entry.rel_path.starts_with("before/") {
@@ -200,7 +200,7 @@ fn extract_repo_snapshot_with_limits(
                     entry.rel_path
                 )));
             }
-            extractor.write_new(&entry.rel_path, &entry.bytes, 0o400)?;
+            extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
             return Ok(());
         }
         Err(ArtifactError::InvalidPath(format!(
@@ -330,12 +330,25 @@ pub fn extract_skills_bundle(
             )));
         }
         if entry.rel_path == "manifest.json" {
-            manifest = Some(serde_json::from_slice(&entry.bytes)?);
-            extractor.write_new(&entry.rel_path, &entry.bytes, 0o400)?;
+            let parsed: SkillsBundleManifest = serde_json::from_slice(&entry.bytes)?;
+            for skill in &parsed.skills {
+                validate_skill_name(&skill.name)
+                    .map_err(|err| ArtifactError::InvalidPath(err.to_string()))?;
+            }
+            manifest = Some(parsed);
+            extractor.write_new_validated(&entry.rel_path, &entry.bytes, 0o400)?;
             return Ok(());
         }
+        let Some((skill_dir, _rest)) = entry.rel_path.split_once('/') else {
+            return Err(ArtifactError::InvalidPath(format!(
+                "unexpected root file {:?} in skills bundle",
+                entry.rel_path
+            )));
+        };
+        validate_skill_name(skill_dir)
+            .map_err(|err| ArtifactError::InvalidPath(err.to_string()))?;
         let mode = if entry.executable { 0o500 } else { 0o400 };
-        extractor.write_new(&entry.rel_path, &entry.bytes, mode)?;
+        extractor.write_new_validated(&entry.rel_path, &entry.bytes, mode)?;
         Ok(())
     })?;
     manifest.ok_or_else(|| {
@@ -686,6 +699,58 @@ mod tests {
             Err(ArtifactError::InvalidPath(_))
         ));
 
+        let valid_manifest = serde_json::to_vec(&SkillsBundleManifest {
+            generated_at: None,
+            skills: vec![SkillsBundleEntry {
+                name: "rust-rules".to_string(),
+                description: "d".to_string(),
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+        let dup_bundle = build_raw_tar_zst(&[
+            RawTarEntry {
+                path: "manifest.json",
+                kind: EntryType::Regular,
+                data: &valid_manifest,
+            },
+            RawTarEntry {
+                path: "rust-rules/SKILL.md",
+                kind: EntryType::Regular,
+                data: b"# a",
+            },
+            RawTarEntry {
+                path: "rust-rules/SKILL.md",
+                kind: EntryType::Regular,
+                data: b"# b",
+            },
+        ]);
+        let tmp_dup = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_skills_bundle(&dup_bundle, tmp_dup.path()),
+            Err(ArtifactError::InvalidPath(_))
+        ));
+
+        let bad_manifest = serde_json::to_vec(&SkillsBundleManifest {
+            generated_at: None,
+            skills: vec![SkillsBundleEntry {
+                name: "../../etc".to_string(),
+                description: "d".to_string(),
+                ..Default::default()
+            }],
+        })
+        .unwrap();
+        let bad_manifest_skill = build_raw_tar_zst(&[RawTarEntry {
+            path: "manifest.json",
+            kind: EntryType::Regular,
+            data: &bad_manifest,
+        }]);
+        let tmp_bad_skill = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_skills_bundle(&bad_manifest_skill, tmp_bad_skill.path()),
+            Err(ArtifactError::InvalidPath(_))
+        ));
+
         let big_entry = build_raw_tar_zst(&[
             RawTarEntry {
                 path: "meta.json",
@@ -706,6 +771,64 @@ mod tests {
         let tmp2 = TempDir::new().unwrap();
         assert!(matches!(
             extract_repo_snapshot_with_limits(&big_entry, tmp2.path(), &tight, 4),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+
+        // Trigger ArchiveLimits.max_entry_bytes directly (max_file_bytes kept larger).
+        let big_diff = build_raw_tar_zst(&[
+            RawTarEntry {
+                path: "meta.json",
+                kind: EntryType::Regular,
+                data: &valid_meta,
+            },
+            RawTarEntry {
+                path: "diff.patch",
+                kind: EntryType::Regular,
+                data: &[b'x'; 200],
+            },
+        ]);
+        let entry_cap = ArchiveLimits {
+            max_entry_bytes: 180,
+            max_total_bytes: 1024,
+            max_entries: 10,
+        };
+        let tmp_entry_cap = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_repo_snapshot_with_limits(&big_diff, tmp_entry_cap.path(), &entry_cap, 1024),
+            Err(ArtifactError::ArchiveLimit(_))
+        ));
+
+        // Trigger ArchiveLimits.max_total_bytes across multiple small entries.
+        let multi_entries = build_raw_tar_zst(&[
+            RawTarEntry {
+                path: "meta.json",
+                kind: EntryType::Regular,
+                data: &valid_meta,
+            },
+            RawTarEntry {
+                path: "repo/a.rs",
+                kind: EntryType::Regular,
+                data: &[b'a'; 120],
+            },
+            RawTarEntry {
+                path: "repo/b.rs",
+                kind: EntryType::Regular,
+                data: &[b'b'; 120],
+            },
+        ]);
+        let total_cap = ArchiveLimits {
+            max_entry_bytes: 256,
+            max_total_bytes: valid_meta.len() + 180,
+            max_entries: 10,
+        };
+        let tmp_total_cap = TempDir::new().unwrap();
+        assert!(matches!(
+            extract_repo_snapshot_with_limits(
+                &multi_entries,
+                tmp_total_cap.path(),
+                &total_cap,
+                256
+            ),
             Err(ArtifactError::ArchiveLimit(_))
         ));
 

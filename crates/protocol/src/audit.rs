@@ -7,7 +7,79 @@ use serde::{Deserialize, Serialize};
 use crate::finding::{ReviewFinding, ReviewFindingLikelihood, ReviewFindingTriageStatus};
 use crate::is_zero_i32;
 
-/// Fixed catalog of specialist review lenses executed on `agy` workers.
+/// Default model identifier used across planner, reviewer, and synthesizer steps.
+pub const DEFAULT_REVIEW_MODEL: &str = "gemini-4-neon-high";
+/// Default reasoning effort level used across planner, reviewer, and synthesizer steps.
+pub const DEFAULT_REASONING_EFFORT: &str = "high";
+
+fn default_review_model() -> String {
+    DEFAULT_REVIEW_MODEL.to_string()
+}
+
+fn default_reasoning_effort() -> String {
+    DEFAULT_REASONING_EFFORT.to_string()
+}
+
+/// Configurable model and reasoning-effort parameters for an audit pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewModelConfig {
+    /// Model used for Stage 1 specialist planning.
+    #[serde(default = "default_review_model")]
+    pub planner_model: String,
+    /// Model used for general and specialist review steps.
+    #[serde(default = "default_review_model")]
+    pub reviewer_model: String,
+    /// Model used for Stage 2 finding synthesis.
+    #[serde(default = "default_review_model")]
+    pub synthesizer_model: String,
+    /// Reasoning effort label recorded on audit runs.
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: String,
+}
+
+impl Default for ReviewModelConfig {
+    fn default() -> Self {
+        Self {
+            planner_model: default_review_model(),
+            reviewer_model: default_review_model(),
+            synthesizer_model: default_review_model(),
+            reasoning_effort: default_reasoning_effort(),
+        }
+    }
+}
+
+impl ReviewModelConfig {
+    /// Returns the configured model identifier for `step`, falling back to `DEFAULT_REVIEW_MODEL`.
+    pub fn model_for(&self, step: ReviewStep) -> &str {
+        let raw = match step {
+            ReviewStep::Planner => self.planner_model.trim(),
+            ReviewStep::Synthesizer => self.synthesizer_model.trim(),
+            ReviewStep::General
+            | ReviewStep::CorrectnessSecurity
+            | ReviewStep::StandardsSimplification
+            | ReviewStep::TestsVerification
+            | ReviewStep::PerformanceSystems
+            | ReviewStep::InfraOps => self.reviewer_model.trim(),
+        };
+        if raw.is_empty() {
+            DEFAULT_REVIEW_MODEL
+        } else {
+            raw
+        }
+    }
+
+    /// Returns the configured reasoning effort label, falling back to `DEFAULT_REASONING_EFFORT`.
+    pub fn effort(&self) -> &str {
+        let raw = self.reasoning_effort.trim();
+        if raw.is_empty() {
+            DEFAULT_REASONING_EFFORT
+        } else {
+            raw
+        }
+    }
+}
+
+/// Fixed catalog of specialist review lenses executed on reviewer workers.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -54,11 +126,10 @@ impl SpecialistLens {
         }
     }
 
-    /// Parses a lens slug or `agy:<lens>` node key.
+    /// Parses a specialist lens slug.
     pub fn parse_key(raw: &str) -> Option<Self> {
         let clean = raw.trim().to_ascii_lowercase();
-        let slug = clean.strip_prefix("agy:").unwrap_or(&clean);
-        match slug {
+        match clean.as_str() {
             "correctness-security" | "correctness_security" => Some(Self::CorrectnessSecurity),
             "standards-simplification" | "standards_simplification" => {
                 Some(Self::StandardsSimplification)
@@ -71,27 +142,25 @@ impl SpecialistLens {
     }
 }
 
-/// Deterministic execution step inside `ReviewWorkflow`.
+/// Deterministic execution step inside `AuditPassWorkflow`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewStep {
-    /// Stage 1 planner selecting specialist lenses on `agy`.
+    /// Stage 1 planner selecting specialist lenses.
     Planner,
-    /// Full independent review on `codex`.
-    Codex,
-    /// Tiny-diff general review on `agy`.
+    /// Tiny-diff or fallback general review.
     General,
-    /// Correctness and security specialist on `agy`.
+    /// Correctness and security specialist.
     CorrectnessSecurity,
-    /// Standards and simplification specialist on `agy`.
+    /// Standards and simplification specialist.
     StandardsSimplification,
-    /// Tests and verification specialist on `agy`.
+    /// Tests and verification specialist.
     TestsVerification,
-    /// Performance and systems specialist on `agy`.
+    /// Performance and systems specialist.
     PerformanceSystems,
-    /// Infrastructure and operations specialist on `agy`.
+    /// Infrastructure and operations specialist.
     InfraOps,
-    /// Stage 2 deduplication and dismissal synthesis on `agy`.
+    /// Stage 2 deduplication and dismissal synthesis.
     Synthesizer,
 }
 
@@ -100,13 +169,12 @@ impl ReviewStep {
     pub const fn node_key(self) -> &'static str {
         match self {
             Self::Planner => "planner",
-            Self::Codex => "codex:full",
-            Self::General => "agy:general",
-            Self::CorrectnessSecurity => "agy:correctness-security",
-            Self::StandardsSimplification => "agy:standards-simplification",
-            Self::TestsVerification => "agy:tests-verification",
-            Self::PerformanceSystems => "agy:performance-systems",
-            Self::InfraOps => "agy:infra-ops",
+            Self::General => "general",
+            Self::CorrectnessSecurity => "correctness-security",
+            Self::StandardsSimplification => "standards-simplification",
+            Self::TestsVerification => "tests-verification",
+            Self::PerformanceSystems => "performance-systems",
+            Self::InfraOps => "infra-ops",
             Self::Synthesizer => "synthesizer",
         }
     }
@@ -115,7 +183,7 @@ impl ReviewStep {
     pub const fn node_kind(self) -> ReviewAuditNodeKind {
         match self {
             Self::Planner => ReviewAuditNodeKind::Planner,
-            Self::Codex | Self::General => ReviewAuditNodeKind::Reviewer,
+            Self::General => ReviewAuditNodeKind::Reviewer,
             Self::CorrectnessSecurity
             | Self::StandardsSimplification
             | Self::TestsVerification
@@ -125,27 +193,16 @@ impl ReviewStep {
         }
     }
 
-    /// Returns the owning reviewer backend slug (`codex` or `agy`).
+    /// Returns the owning worker role slug for audit run metadata.
     pub const fn reviewer(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Planner
-            | Self::General
-            | Self::CorrectnessSecurity
-            | Self::StandardsSimplification
-            | Self::TestsVerification
-            | Self::PerformanceSystems
-            | Self::InfraOps
-            | Self::Synthesizer => "agy",
-        }
+        "reviewer"
     }
 
     /// Returns the human-readable display label for this step.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Planner => "Planner",
-            Self::Codex => "Codex Full",
-            Self::General => "Agy General",
+            Self::General => "General Review",
             Self::CorrectnessSecurity => "Correctness & Security",
             Self::StandardsSimplification => "Standards & Simplification",
             Self::TestsVerification => "Tests & Verification",
@@ -155,34 +212,14 @@ impl ReviewStep {
         }
     }
 
-    /// Returns the fixed model configured for this step.
+    /// Returns the default model configured for this step.
     pub const fn model(self) -> &'static str {
-        match self {
-            Self::Planner => "gemini-4-neon-high",
-            Self::Codex => "gpt-6.3-astra",
-            Self::General
-            | Self::CorrectnessSecurity
-            | Self::StandardsSimplification
-            | Self::TestsVerification
-            | Self::PerformanceSystems
-            | Self::InfraOps => "gemini-helium-xhigh",
-            Self::Synthesizer => "gemini-helium-medium",
-        }
+        DEFAULT_REVIEW_MODEL
     }
 
-    /// Returns the fixed reasoning effort level for this step.
+    /// Returns the default reasoning effort level for this step.
     pub const fn reasoning_effort(self) -> &'static str {
-        match self {
-            Self::Planner => "high",
-            Self::Codex => "ultra",
-            Self::General
-            | Self::CorrectnessSecurity
-            | Self::StandardsSimplification
-            | Self::TestsVerification
-            | Self::PerformanceSystems
-            | Self::InfraOps => "xhigh",
-            Self::Synthesizer => "medium",
-        }
+        DEFAULT_REASONING_EFFORT
     }
 
     /// Returns the specialist lens when this step is a specialist reviewer.
@@ -193,39 +230,8 @@ impl ReviewStep {
             Self::TestsVerification => Some(SpecialistLens::TestsVerification),
             Self::PerformanceSystems => Some(SpecialistLens::PerformanceSystems),
             Self::InfraOps => Some(SpecialistLens::InfraOps),
-            Self::Planner | Self::Codex | Self::General | Self::Synthesizer => None,
+            Self::Planner | Self::General | Self::Synthesizer => None,
         }
-    }
-}
-
-/// Configured reviewer scope persisted per audit for deterministic retries.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewerScope {
-    /// Run both `agy` and `codex` reviewer pipelines.
-    #[default]
-    Both,
-    /// Run only `agy` planner, specialists or general reviewer, and synthesizer.
-    AgyOnly,
-    /// Run only `codex:full` without planner or synthesizer.
-    CodexOnly,
-}
-
-impl_str_enum!(ReviewerScope, "reviewer scope", {
-    Both => "both",
-    AgyOnly => "agy_only",
-    CodexOnly => "codex_only",
-});
-
-impl ReviewerScope {
-    /// Returns true when the `agy` reviewer pipeline is enabled.
-    pub const fn includes_agy(self) -> bool {
-        matches!(self, Self::Both | Self::AgyOnly)
-    }
-
-    /// Returns true when the `codex` reviewer pipeline is enabled.
-    pub const fn includes_codex(self) -> bool {
-        matches!(self, Self::Both | Self::CodexOnly)
     }
 }
 
@@ -403,9 +409,6 @@ pub struct ReviewAudit {
     /// Base revision number for delta audits.
     #[serde(default, skip_serializing_if = "is_zero_i32")]
     pub base_revision: i32,
-    /// Enabled reviewer scope persisted for retries.
-    #[serde(default)]
-    pub reviewer_scope: ReviewerScope,
     /// Temporal workflow identifier.
     pub workflow_id: String,
     /// Audit lifecycle status.
@@ -432,9 +435,9 @@ pub struct ReviewAuditRun {
     pub id: i64,
     /// Owning audit identifier.
     pub audit_id: String,
-    /// Reviewer queue target slug (`agy` or `codex`).
+    /// Reviewer role slug.
     pub reviewer: String,
-    /// Graph node key (for example `agy:correctness-security`).
+    /// Graph node key (for example `correctness-security`).
     pub node_key: String,
     /// Graph node role.
     pub node_kind: ReviewAuditNodeKind,
@@ -483,8 +486,14 @@ pub struct ReviewAuditRun {
 }
 
 impl ReviewAuditRun {
-    /// Builds a queued run record with canonical metadata derived from `step`.
-    pub fn queued(id: i64, audit_id: &str, step: ReviewStep, now: DateTime<Utc>) -> Self {
+    /// Builds a queued run record with canonical metadata derived from `step` and `models`.
+    pub fn queued(
+        id: i64,
+        audit_id: &str,
+        step: ReviewStep,
+        models: &ReviewModelConfig,
+        now: DateTime<Utc>,
+    ) -> Self {
         Self {
             id,
             audit_id: audit_id.to_string(),
@@ -492,8 +501,8 @@ impl ReviewAuditRun {
             node_key: step.node_key().to_string(),
             node_kind: step.node_kind(),
             label: step.label().to_string(),
-            model: step.model().to_string(),
-            reasoning_effort: step.reasoning_effort().to_string(),
+            model: models.model_for(step).to_string(),
+            reasoning_effort: models.effort().to_string(),
             focus_md: String::new(),
             assigned_skills: Vec::new(),
             raw_finding_count: 0,
@@ -546,9 +555,6 @@ pub struct TriageDecisionInput {
 pub struct AuditPlanSelected {
     /// Specialist lens slug.
     pub lens: String,
-    /// Optional graph node key fallback.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub node_key: String,
     /// Planner focus bullets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub focus_bullets: Vec<String>,
@@ -562,9 +568,6 @@ pub struct AuditPlanSelected {
 pub struct AuditPlanSkipped {
     /// Specialist lens slug.
     pub lens: String,
-    /// Optional graph node key fallback.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub node_key: String,
     /// Short skip rationale.
     pub reason: String,
 }
@@ -627,13 +630,21 @@ mod tests {
 
     #[test]
     fn wire_enums_roundtrip_as_str_and_from_str() {
-        for scope in [
-            ReviewerScope::Both,
-            ReviewerScope::AgyOnly,
-            ReviewerScope::CodexOnly,
-        ] {
-            assert_eq!(ReviewerScope::from_str(scope.as_str()), Ok(scope));
+        for lens in SpecialistLens::ALL {
+            assert_eq!(SpecialistLens::parse_key(lens.as_str()), Some(lens));
+            assert_eq!(lens.to_step().node_key(), lens.as_str());
         }
+        let models = ReviewModelConfig::default();
+        assert_eq!(models.model_for(ReviewStep::Planner), DEFAULT_REVIEW_MODEL);
+        assert_eq!(
+            models.model_for(ReviewStep::CorrectnessSecurity),
+            DEFAULT_REVIEW_MODEL
+        );
+        assert_eq!(
+            models.model_for(ReviewStep::Synthesizer),
+            DEFAULT_REVIEW_MODEL
+        );
+        assert_eq!(models.effort(), DEFAULT_REASONING_EFFORT);
         for st in [
             ReviewAuditStatus::Queued,
             ReviewAuditStatus::Reviewing,

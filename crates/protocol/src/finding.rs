@@ -287,7 +287,7 @@ pub fn normalize_review_path(raw: &str) -> Result<String, ApiError> {
     if trimmed.is_empty() {
         return Err(ApiError::invalid_argument("file path is required"));
     }
-    if trimmed.contains('\0') || trimmed.contains('\\') {
+    if trimmed.contains('\\') || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(ApiError::invalid_argument(format!(
             "invalid file path \"{raw}\""
         )));
@@ -377,6 +377,8 @@ mod tests {
         assert!(normalize_review_path("C:/Windows/win.ini").is_err());
         assert!(normalize_review_path("../secret").is_err());
         assert!(normalize_review_path("src\\lib.rs").is_err());
+        assert!(normalize_review_path("src/a\nb.rs").is_err());
+        assert!(normalize_review_path("src/a\rb.rs").is_err());
         assert!(normalize_review_path(".").is_err());
     }
 

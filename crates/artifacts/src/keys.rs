@@ -24,6 +24,25 @@ impl ArtifactKey {
         Ok(Self(format!("reviews/{rev_id}/rev-{revision}.tar.zst")))
     }
 
+    /// Builds `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst` so interrupted uploads never
+    /// block retries on the same revision number.
+    pub fn revision_snapshot_attempt(
+        review_id: &str,
+        revision: i32,
+        attempt: &str,
+    ) -> Result<Self, ArtifactError> {
+        let rev_id = validate_token("review_id", review_id)?;
+        if revision < 1 {
+            return Err(ArtifactError::InvalidKey(
+                "revision must be at least 1".to_string(),
+            ));
+        }
+        let clean_attempt = validate_token("attempt", attempt)?;
+        Ok(Self(format!(
+            "reviews/{rev_id}/rev-{revision}-{clean_attempt}.tar.zst"
+        )))
+    }
+
     /// Returns the single skills bundle key `skills/bundle.tar.zst`.
     pub fn skills_bundle() -> Self {
         Self("skills/bundle.tar.zst".to_string())
@@ -110,6 +129,13 @@ mod tests {
             ArtifactKey::revision_snapshot("rev-1", 2).unwrap().as_str(),
             "reviews/rev-1/rev-2.tar.zst"
         );
+        assert_eq!(
+            ArtifactKey::revision_snapshot_attempt("rev-1", 2, "a1b2c3d4")
+                .unwrap()
+                .as_str(),
+            "reviews/rev-1/rev-2-a1b2c3d4.tar.zst"
+        );
+        assert!(ArtifactKey::revision_snapshot_attempt("rev-1", 2, "../bad").is_err());
         assert_eq!(
             ArtifactKey::skills_bundle().as_str(),
             "skills/bundle.tar.zst"

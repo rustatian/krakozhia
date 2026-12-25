@@ -1,10 +1,12 @@
 //! Shared Temporal workflow, queue, activity, query, and update contracts.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::audit::{
-    ReviewAuditMode, ReviewStep, ReviewerScope, SpecialistLens, TriageDecisionInput,
+    ReviewAuditMode, ReviewModelConfig, ReviewStep, SpecialistLens, TriageDecisionInput,
 };
 use crate::finding::{
     ReviewFinding, ReviewFindingCategory, ReviewFindingLikelihood, ReviewFindingReference,
@@ -13,13 +15,17 @@ use crate::finding::{
 use crate::is_zero_i32;
 use crate::review::{ReviewDetail, ReviewStatus, ReviewTestEntry, SnapshotOrigin};
 
-/// Temporal workflow type name registered by `krakozhia-server`.
+/// Temporal entity workflow type name registered by `krakozhia-server`.
 pub const WORKFLOW_REVIEW: &str = "ReviewWorkflow";
+/// Temporal child workflow type name executing one deterministic audit pass.
+pub const WORKFLOW_AUDIT_PASS: &str = "AuditPassWorkflow";
 /// Memo key holding the compact `ReviewSummary` used by `ktui` and CLI list calls.
 pub const REVIEW_MEMO_KEY: &str = "summary";
 
 /// Temporal query returning the complete `ReviewWorkflowState`.
 pub const QUERY_GET_STATE: &str = "get_state";
+/// Temporal signal delivered by `AuditPassWorkflow` to report live step progress.
+pub const SIGNAL_AUDIT_PROGRESS: &str = "audit_progress";
 /// Temporal update appending a new revision and starting a delta audit.
 pub const UPDATE_PUSH_REVISION: &str = "push_revision";
 /// Temporal update recording main-agent triage verdicts.
@@ -33,29 +39,28 @@ pub const UPDATE_CANCEL_AUDIT: &str = "cancel_audit";
 
 /// Temporal workflow task queue watched by the always-on server pod.
 pub const WORKFLOW_QUEUE: &str = "krakozhia-review-workflow";
-/// Temporal activity task queue watched by `agy` workers and KEDA.
-pub const AGY_QUEUE: &str = "krakozhia-review-agy";
-/// Temporal activity task queue watched by `codex` workers.
-pub const CODEX_QUEUE: &str = "krakozhia-review-codex";
+/// Temporal activity task queue watched by reviewer worker pods and KEDA.
+pub const REVIEW_WORKER_QUEUE: &str = "krakozhia-review-worker";
 
-/// Activity name for full independent Codex review.
-pub const ACTIVITY_CODEX_REVIEW: &str = "codex_review";
-/// Activity name for Stage 1 planner on `agy`.
+/// Activity name for Stage 1 specialist planning.
 pub const ACTIVITY_PLAN_REVIEW: &str = "plan_review";
-/// Activity name for tiny-diff general review on `agy`.
+/// Activity name for tiny-diff or fallback general review.
 pub const ACTIVITY_REVIEW_GENERAL: &str = "review_general";
-/// Activity name for correctness and security specialist review on `agy`.
+/// Activity name for correctness and security specialist review.
 pub const ACTIVITY_REVIEW_CORRECTNESS_SECURITY: &str = "review_correctness_security";
-/// Activity name for standards and simplification specialist review on `agy`.
+/// Activity name for standards and simplification specialist review.
 pub const ACTIVITY_REVIEW_STANDARDS_SIMPLIFICATION: &str = "review_standards_simplification";
-/// Activity name for tests and verification specialist review on `agy`.
+/// Activity name for tests and verification specialist review.
 pub const ACTIVITY_REVIEW_TESTS_VERIFICATION: &str = "review_tests_verification";
-/// Activity name for performance and systems specialist review on `agy`.
+/// Activity name for performance and systems specialist review.
 pub const ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS: &str = "review_performance_systems";
-/// Activity name for infrastructure and operations specialist review on `agy`.
+/// Activity name for infrastructure and operations specialist review.
 pub const ACTIVITY_REVIEW_INFRA_OPS: &str = "review_infra_ops";
-/// Activity name for Stage 2 finding synthesis on `agy`.
+/// Activity name for Stage 2 finding synthesis.
 pub const ACTIVITY_SYNTHESIZE_FINDINGS: &str = "synthesize_findings";
+
+/// Maximum changed paths carried inline inside `AuditManifestGate` for Temporal payload safety.
+pub const MAX_GATE_TOUCHED_PATHS: usize = 80;
 
 /// Non-retryable error type for expired reviewer credentials.
 pub const ERR_TYPE_AUTH_EXPIRED: &str = "AuthExpired";
@@ -74,11 +79,16 @@ pub fn review_workflow_id(review_id: &str) -> String {
     format!("review-{}", review_id.trim())
 }
 
+/// Returns the deterministic Temporal child workflow ID for one revision audit pass.
+pub fn audit_pass_workflow_id(review_id: &str, audit_id: &str) -> String {
+    format!("audit-{}-{}", review_id.trim(), audit_id.trim())
+}
+
 /// High-level actionable phase exposed by `ReviewWorkflowState`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewPhase {
-    /// An audit is running across `agy` and/or `codex` workers.
+    /// An audit pass child workflow is running across reviewer workers.
     Reviewing,
     /// Audit finished with findings waiting for main-agent verification.
     AwaitingTriage,
@@ -105,6 +115,45 @@ impl_str_enum!(ReviewPhase, "review phase", {
     Failed => "failed",
 });
 
+/// Returns true when a repository-relative path touches container, Kubernetes, CI, Helm, Terraform, or observability infrastructure.
+pub fn is_infra_path(raw: &str) -> bool {
+    let lower = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    let base = lower.rsplit_once('/').map_or(lower.as_str(), |(_, f)| f);
+    if base == "dockerfile"
+        || base.starts_with("dockerfile.")
+        || base == "chart.yaml"
+        || base == "kustomization.yaml"
+        || base.starts_with("talconfig")
+    {
+        return true;
+    }
+    let ext = base.rsplit_once('.').map_or("", |(_, e)| e);
+    if matches!(ext, "tf" | "tfvars") {
+        return true;
+    }
+    lower.starts_with("k8s/")
+        || lower.starts_with("deploy/")
+        || lower.starts_with("helm/")
+        || lower.starts_with(".github/workflows/")
+        || lower.contains("/templates/")
+        || lower.contains("/talos/")
+        || lower.contains("prometheus")
+        || lower.contains("grafana")
+}
+
+/// Returns true when a repository-relative path touches systems, SQL, store, or migration code.
+pub fn is_perf_systems_path(raw: &str) -> bool {
+    let lower = raw.trim().replace('\\', "/").to_ascii_lowercase();
+    let ext = lower.rsplit_once('.').map_or("", |(_, e)| e);
+    if matches!(ext, "c" | "h" | "cc" | "cpp" | "rs" | "sql") {
+        return true;
+    }
+    lower.starts_with("store/")
+        || lower.contains("/store/")
+        || lower.starts_with("migrations/")
+        || lower.contains("/migrations/")
+}
+
 /// Deterministic Stage 0 diff gate summary passed inline inside Temporal.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditManifestGate {
@@ -120,7 +169,16 @@ pub struct AuditManifestGate {
     /// True when Stage 0 selected the tiny-diff fast path.
     #[serde(default)]
     pub tiny_diff: bool,
-    /// Sorted unique touched repository-relative file paths.
+    /// True when changed files touch Kubernetes, CI, Helm, Terraform, or Dockerfiles.
+    #[serde(default)]
+    pub has_infra: bool,
+    /// True when changed files touch performance-sensitive systems or database paths.
+    #[serde(default)]
+    pub has_perf: bool,
+    /// Total count of non-omitted changed paths in `meta.json` (may exceed `touched_paths.len()`).
+    #[serde(default)]
+    pub total_touched_paths: usize,
+    /// Sorted unique touched repository-relative file paths capped at `MAX_GATE_TOUCHED_PATHS`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub touched_paths: Vec<String>,
     /// Sorted unique normalized languages.
@@ -178,6 +236,9 @@ pub struct ReviewActivityContext {
     /// Deterministic Stage 0 diff gate metadata.
     #[serde(default)]
     pub gate: AuditManifestGate,
+    /// Model and reasoning-effort configuration for this audit pass.
+    #[serde(default)]
+    pub models: ReviewModelConfig,
 }
 
 /// Normalized, anchor-verified finding returned directly through Temporal.
@@ -244,16 +305,6 @@ pub struct SkippedSpecialist {
     pub reason: String,
 }
 
-/// Input payload for `codex_review`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CodexReviewInput {
-    /// Inline review and snapshot context.
-    pub ctx: ReviewActivityContext,
-    /// Optional prior CLI session ID to resume.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub prior_session_id: String,
-}
-
 /// Input payload for `plan_review`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanReviewInput {
@@ -271,7 +322,7 @@ pub struct GeneralReviewInput {
     pub prior_session_id: String,
 }
 
-/// Input payload for each typed specialist activity on `agy`.
+/// Input payload for each typed specialist activity.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpecialistReviewInput {
     /// Inline review and snapshot context.
@@ -326,7 +377,7 @@ pub struct PlanOutcome {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-/// Outcome returned inline by `codex_review`, `review_general`, and specialist activities.
+/// Outcome returned inline by `review_general` and specialist activities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum StepOutcome {
@@ -407,6 +458,84 @@ pub enum SynthesisOutcome {
     },
 }
 
+/// Start input for child workflow `AuditPassWorkflow`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditPassWorkflowInput {
+    /// Inline review and snapshot context.
+    pub ctx: ReviewActivityContext,
+    /// First finding ID to assign when assembling raw findings for synthesis.
+    pub next_finding_id: i64,
+    /// Prior CLI session IDs keyed by node key for delta resume.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prior_sessions: BTreeMap<String, String>,
+}
+
+/// Final output returned by child workflow `AuditPassWorkflow` to `ReviewWorkflow`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditPassWorkflowOutput {
+    /// Optional Stage 1 planner outcome reconciled on completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanOutcome>,
+    /// Completed or failed reviewer step outcomes.
+    #[serde(default)]
+    pub steps: Vec<StepOutcome>,
+    /// Assembled findings with deterministic IDs assigned in the child workflow.
+    #[serde(default)]
+    pub findings: Vec<ReviewFinding>,
+    /// Optional Stage 2 synthesis outcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesis: Option<SynthesisOutcome>,
+    /// Next available finding ID after this pass.
+    pub next_finding_id: i64,
+    /// True when any step or synthesis was cancelled.
+    #[serde(default)]
+    pub cancelled: bool,
+}
+
+/// Live step progress signal sent from `AuditPassWorkflow` to parent `ReviewWorkflow`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AuditProgressEvent {
+    /// A step started executing on a worker queue.
+    StepRunning {
+        /// Owning audit identifier.
+        audit_id: String,
+        /// Step that started.
+        step: ReviewStep,
+        /// Human-readable stage description.
+        stage: String,
+        /// Workflow timestamp.
+        at: DateTime<Utc>,
+    },
+    /// Stage 1 planner finished with selected and skipped lenses.
+    PlanRecorded {
+        /// Owning audit identifier.
+        audit_id: String,
+        /// Planner outcome.
+        plan: PlanOutcome,
+        /// Workflow timestamp.
+        at: DateTime<Utc>,
+    },
+    /// A general or specialist step finished or failed.
+    StepRecorded {
+        /// Owning audit identifier.
+        audit_id: String,
+        /// Step outcome.
+        outcome: StepOutcome,
+        /// Workflow timestamp.
+        at: DateTime<Utc>,
+    },
+    /// Stage 2 synthesizer finished, failed, or was skipped.
+    SynthRecorded {
+        /// Owning audit identifier.
+        audit_id: String,
+        /// Synthesis outcome.
+        outcome: SynthesisOutcome,
+        /// Workflow timestamp.
+        at: DateTime<Utc>,
+    },
+}
+
 /// Start input for `ReviewWorkflow` (Revision 1).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewWorkflowInput {
@@ -443,7 +572,7 @@ pub struct ReviewWorkflowInput {
     /// Executed test entries for Revision 1.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<ReviewTestEntry>,
-    /// RustFS key for `reviews/{review_id}/rev-1.tar.zst`.
+    /// RustFS key for `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst`.
     pub snapshot_key: String,
     /// Deterministic Stage 0 diff gate metadata.
     #[serde(default)]
@@ -457,9 +586,9 @@ pub struct ReviewWorkflowInput {
     /// Count of changed files in Revision 1.
     #[serde(default)]
     pub file_count: i32,
-    /// Enabled reviewer scope.
+    /// Model and reasoning-effort configuration for audits in this review.
     #[serde(default)]
-    pub reviewer_scope: ReviewerScope,
+    pub models: ReviewModelConfig,
     /// Skip starting the automatic audit.
     #[serde(default)]
     pub skip_audit: bool,
@@ -498,7 +627,7 @@ pub struct PushRevisionInput {
     /// Executed test entries for this revision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tests: Vec<ReviewTestEntry>,
-    /// RustFS key for `reviews/{review_id}/rev-{n}.tar.zst`.
+    /// RustFS key for `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst`.
     pub snapshot_key: String,
     /// Deterministic Stage 0 diff gate metadata.
     #[serde(default)]
@@ -512,9 +641,9 @@ pub struct PushRevisionInput {
     /// Count of changed files in this revision.
     #[serde(default)]
     pub file_count: i32,
-    /// Enabled reviewer scope.
-    #[serde(default)]
-    pub reviewer_scope: ReviewerScope,
+    /// Optional updated model configuration for this revision's audit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<ReviewModelConfig>,
     /// Finding IDs marked fixed by this revision.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fixed_finding_ids: Vec<i64>,

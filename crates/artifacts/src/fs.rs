@@ -182,33 +182,33 @@ impl FastExtractor {
         })
     }
 
-    /// Writes `data` directly to a new file at `rel_path` inside `abs_root` with `mode`.
-    pub(crate) fn write_new(
+    /// Writes `data` directly to an already-validated relative path inside `abs_root` with `mode`.
+    pub(crate) fn write_new_validated(
         &mut self,
-        rel_path: &str,
+        clean_rel_path: &str,
         data: &[u8],
         mode: u32,
     ) -> Result<(), ArtifactError> {
-        let clean = validate_relative_path(rel_path)?;
-        let target = self.abs_root.join(&clean);
-        if !target.starts_with(&self.abs_root) || target == self.abs_root {
-            return Err(ArtifactError::InvalidPath(format!(
-                "path {rel_path:?} escapes root directory"
-            )));
-        }
+        let target = self.abs_root.join(clean_rel_path);
         if let Some(parent) = target.parent()
             && !self.created_dirs.contains(parent)
         {
-            self.ensure_parent_dir(parent, rel_path)?;
+            self.ensure_parent_dir(parent, clean_rel_path)?;
         }
-        if let Ok(meta) = fs::symlink_metadata(&target)
-            && meta.file_type().is_symlink()
-        {
-            return Err(ArtifactError::InvalidPath(format!(
-                "path {rel_path:?} traverses a symlink"
-            )));
-        }
-        let mut file = create_new_file_with_mode(&target, mode)?;
+        let mut file = match create_new_file_with_mode(&target, mode) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::symlink_metadata(&target)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(ArtifactError::InvalidPath(format!(
+                        "path {clean_rel_path:?} traverses a symlink"
+                    )));
+                }
+                return Err(err.into());
+            }
+            Err(err) => return Err(err.into()),
+        };
         file.write_all(data)?;
         Ok(())
     }
@@ -364,6 +364,11 @@ mod tests {
         ));
         assert!(matches!(
             contained_target(tmp.path(), "linkdir/keep.txt"),
+            Err(ArtifactError::InvalidPath(_))
+        ));
+        let mut extractor = FastExtractor::new(tmp.path()).unwrap();
+        assert!(matches!(
+            extractor.write_new_validated("link.txt", b"overwrite", 0o400),
             Err(ArtifactError::InvalidPath(_))
         ));
 

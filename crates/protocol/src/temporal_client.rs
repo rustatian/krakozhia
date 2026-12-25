@@ -35,6 +35,30 @@ const MAX_LIST_SCAN_LIMIT: usize = 500;
 const GRPC_CODE_NOT_FOUND: i32 = 5;
 const GRPC_CODE_FAILED_PRECONDITION: i32 = 9;
 
+/// Visibility execution status scope for `list_reviews`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReviewListScope {
+    /// Include only currently running workflows (used by `ktui` active inbox).
+    #[default]
+    RunningOnly,
+    /// Include running and normally completed (`approved`/`archived`) workflows.
+    RunningAndCompleted,
+}
+
+impl ReviewListScope {
+    /// Builds the Temporal Visibility filter query for this scope.
+    pub fn visibility_query(self) -> String {
+        match self {
+            Self::RunningOnly => {
+                format!("WorkflowType = '{WORKFLOW_REVIEW}' AND ExecutionStatus = 'Running'")
+            }
+            Self::RunningAndCompleted => format!(
+                "WorkflowType = '{WORKFLOW_REVIEW}' AND (ExecutionStatus = 'Running' OR ExecutionStatus = 'Completed')"
+            ),
+        }
+    }
+}
+
 /// Errors returned by [`ReviewTemporalClient`] and shared Temporal connection helpers.
 #[derive(Debug, Error)]
 pub enum TemporalClientError {
@@ -213,7 +237,17 @@ impl ReviewTemporalClient {
         &self,
         limit: usize,
     ) -> Result<Vec<ReviewSummary>, TemporalClientError> {
-        let query = format!("WorkflowType = '{WORKFLOW_REVIEW}' AND ExecutionStatus = 'Running'");
+        self.list_reviews_with_scope(limit, ReviewListScope::RunningOnly)
+            .await
+    }
+
+    /// Lists review summaries matching `scope` from Temporal Visibility memos sorted by `updated_at` DESC.
+    pub async fn list_reviews_with_scope(
+        &self,
+        limit: usize,
+        scope: ReviewListScope,
+    ) -> Result<Vec<ReviewSummary>, TemporalClientError> {
+        let query = scope.visibility_query();
         let scan_limit = limit.max(MAX_LIST_SCAN_LIMIT);
         let opts = WorkflowListOptions::builder().limit(scan_limit).build();
         let mut stream = self.client.list_workflows(query, opts);
@@ -383,24 +417,39 @@ fn checked_review_id(raw: &str) -> Result<String, TemporalClientError> {
 }
 
 fn map_query_error(wf_id: &str, err: WorkflowQueryError) -> TemporalClientError {
-    let text = err.to_string();
-    if is_not_found_text(&text) {
-        TemporalClientError::NotFound(wf_id.to_string())
-    } else {
-        TemporalClientError::Rpc(text)
+    match err {
+        WorkflowQueryError::NotFound(_) => TemporalClientError::NotFound(wf_id.to_string()),
+        WorkflowQueryError::PayloadConversion(e) => TemporalClientError::Payload(e.to_string()),
+        other => TemporalClientError::Rpc(other.to_string()),
     }
 }
 
 fn map_update_error(wf_id: &str, err: WorkflowUpdateError) -> TemporalClientError {
-    let text = err.to_string();
-    if is_not_found_text(&text) {
-        TemporalClientError::NotFound(wf_id.to_string())
-    } else if text.to_ascii_lowercase().contains("rejected")
-        || text.to_ascii_lowercase().contains("invalid")
-    {
-        TemporalClientError::Rejected(text)
-    } else {
-        TemporalClientError::Rpc(text)
+    match err {
+        WorkflowUpdateError::NotFound(_) => TemporalClientError::NotFound(wf_id.to_string()),
+        WorkflowUpdateError::Failed(failure) => {
+            let msg = failure.message.trim();
+            if msg.is_empty() {
+                TemporalClientError::Rejected(format!("update rejected: {failure:?}"))
+            } else {
+                TemporalClientError::Rejected(msg.to_string())
+            }
+        }
+        WorkflowUpdateError::PayloadConversion(e) => TemporalClientError::Payload(e.to_string()),
+        WorkflowUpdateError::Rpc(status) => {
+            let code = status.code() as i32;
+            let msg = status.message().to_ascii_lowercase();
+            if code == GRPC_CODE_NOT_FOUND {
+                TemporalClientError::NotFound(wf_id.to_string())
+            } else if code == GRPC_CODE_FAILED_PRECONDITION
+                && msg.contains("workflow execution already completed")
+            {
+                TemporalClientError::AlreadyCompleted(wf_id.to_string())
+            } else {
+                TemporalClientError::Rpc(status.to_string())
+            }
+        }
+        other => TemporalClientError::Rpc(other.to_string()),
     }
 }
 
@@ -429,11 +478,6 @@ fn unit_query_input() -> RawValue {
     RawValue::default()
 }
 
-fn is_not_found_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("not found") || lower.contains("notfound")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +502,14 @@ mod tests {
     #[test]
     fn workflow_id_uses_review_prefix_and_validates_review_ids() {
         assert_eq!(review_workflow_id(" abc-123 "), "review-abc-123");
+        assert_eq!(
+            ReviewListScope::RunningOnly.visibility_query(),
+            "WorkflowType = 'ReviewWorkflow' AND ExecutionStatus = 'Running'"
+        );
+        assert_eq!(
+            ReviewListScope::RunningAndCompleted.visibility_query(),
+            "WorkflowType = 'ReviewWorkflow' AND (ExecutionStatus = 'Running' OR ExecutionStatus = 'Completed')"
+        );
         assert!(checked_review_id("rev-123_abc").is_ok());
         assert!(checked_review_id("/").is_err());
         assert!(checked_review_id("-bad").is_err());

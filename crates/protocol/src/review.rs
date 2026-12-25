@@ -291,7 +291,7 @@ pub struct RevisionChangedFile {
     pub omitted_reason: String,
 }
 
-/// Metadata stored as `meta.json` inside `reviews/{review_id}/rev-{revision}.tar.zst`.
+/// Metadata stored as `meta.json` inside `reviews/{review_id}/rev-{revision}-{attempt}.tar.zst`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevisionSnapshotMeta {
     /// Base commit SHA.
