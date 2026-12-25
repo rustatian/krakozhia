@@ -404,7 +404,6 @@ mod tests {
         ReviewAudit, ReviewAuditDetailResponse, ReviewAuditGraphEdge, ReviewAuditMode,
         ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus,
     };
-    use krakozhia_protocol::events::WorkspaceActivityItem;
     use krakozhia_protocol::finding::{
         ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
         ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus,
@@ -413,7 +412,7 @@ mod tests {
         Review, ReviewDetail, ReviewRevision, ReviewRevisionInfo, ReviewStatus, ReviewSummary,
         RevisionStatus, SnapshotOrigin,
     };
-    use ktui::state::{DetailState, InboxStatusFilter};
+    use ktui::state::{DetailState, InboxActivityItem, InboxStatusFilter};
     use ktui::ui::render;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1016,12 +1015,11 @@ mod tests {
     fn inbox_activity_wheel_scrolls_without_changing_selected_review() {
         let mut state = sample_inbox_state();
         state.inbox.recent_activity = (0..25)
-            .map(|i| WorkspaceActivityItem {
-                seq: i + 1,
+            .map(|i| InboxActivityItem {
                 action: "completed".to_string(),
                 detail: format!("audit rev {i}"),
                 title: format!("Activity item {i}"),
-                ..Default::default()
+                project: "krakozhia".to_string(),
             })
             .collect();
         let mut clicks = ClickTracker::default();

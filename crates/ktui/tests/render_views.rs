@@ -4,7 +4,6 @@ use krakozhia_protocol::audit::{
     ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus, ReviewAuditStatus,
     ReviewAuditSummary,
 };
-use krakozhia_protocol::events::{WorkspaceActivityItem, WorkspaceActivityKind};
 use krakozhia_protocol::finding::{
     ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
     ReviewFindingReference, ReviewFindingSeverity, ReviewFindingSide, ReviewFindingTriageStatus,
@@ -14,8 +13,8 @@ use krakozhia_protocol::review::{
     ReviewTestEntry, RevisionStatus, SnapshotOrigin,
 };
 use ktui::state::{
-    AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, InboxStatusFilter,
-    ModalState, Route, SPINNER_FRAMES,
+    AppState, ConfirmSendConfirmedModal, DetailState, DetailTab, FindingsPane, InboxActivityItem,
+    InboxStatusFilter, ModalState, Route, SPINNER_FRAMES,
 };
 use ktui::ui::theme::{FG_ACCENT, FG_BORDER};
 use ktui::ui::{UiLayout, render};
@@ -1180,15 +1179,11 @@ fn inbox_activity_adapts_to_width_and_reviews_show_full_branch() {
         latest_revision_status: RevisionStatus::Ready,
         audit_summary: None,
     }];
-    state.inbox.recent_activity = vec![WorkspaceActivityItem {
-        seq: 1,
-        kind: WorkspaceActivityKind::Audit,
+    state.inbox.recent_activity = vec![InboxActivityItem {
         action: "completed".to_string(),
         project: "krakozhia".to_string(),
-        target_id: "rev_1".to_string(),
         title: "feat(ios): add SwiftData V7 migration and clickable reflections".to_string(),
         detail: "audit rev 2 - fixes verified".to_string(),
-        occurred_at: Some(ts(200)),
     }];
 
     let (wide_buf, wide_layout) = render_to_buffer_and_layout(&state, 180, 45);

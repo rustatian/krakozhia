@@ -1,10 +1,9 @@
-use krakozhia_client::{finding_matches_node_filter, run_effective_node_key};
 use krakozhia_protocol::audit::ReviewAuditDetailResponse;
-use krakozhia_protocol::events::AgentStatus;
 use krakozhia_protocol::finding::ReviewFinding;
 use krakozhia_protocol::review::{ReviewDetail, ReviewSummary};
 
 use super::guards::is_finding_visible_by_default;
+use super::helpers::{finding_matches_node_filter, run_effective_node_key};
 
 /// Tabs available on the review detail screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -59,9 +58,6 @@ pub struct DetailState {
     pub show_hidden_findings: bool,
     pub detail_scroll: usize,
     pub overview_scroll: usize,
-    pub agent_status: Option<AgentStatus>,
-    pub watchers: i32,
-    pub(crate) stream_disconnected: bool,
 }
 
 impl DetailState {
@@ -78,9 +74,6 @@ impl DetailState {
             show_hidden_findings: false,
             detail_scroll: 0,
             overview_scroll: 0,
-            agent_status: None,
-            watchers: 0,
-            stream_disconnected: false,
         }
     }
 

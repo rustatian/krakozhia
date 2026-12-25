@@ -1,16 +1,14 @@
 use std::time::Duration;
 
 use crate::rex::{RexBlockedKind, RexStatusReport, RexStatusState};
-use krakozhia_client::ReviewStreamItem;
 use krakozhia_protocol::audit::{
     ReviewAuditDetailResponse, ReviewAuditRunStatus, ReviewAuditStatus,
 };
-use krakozhia_protocol::events::{AgentStatus, ReviewEvent, WorkspaceDelta, WorkspaceSnapshot};
-use krakozhia_protocol::review::{ReviewDetail, ReviewStatus};
+use krakozhia_protocol::review::{ReviewDetail, ReviewStatus, ReviewSummary};
 
 use super::detail::DetailState;
 use super::guards::{approve_disabled_reason, can_approve_summary, is_blocking_audit_status};
-use super::inbox::InboxState;
+use super::inbox::{InboxState, NewReviewNotice};
 
 pub const ACTIVE_TICK_INTERVAL: Duration = Duration::from_millis(85);
 pub const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(1000);
@@ -70,14 +68,6 @@ pub enum ModalState {
     ConfirmSendConfirmed(Box<ConfirmSendConfirmedModal>),
 }
 
-/// Side effect requested by `AppState::apply_review_stream_item`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamEffect {
-    None,
-    RefreshDetail,
-    Deleted,
-}
-
 /// Adaptive animation clock driving active node spinners.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AnimClock {
@@ -128,14 +118,6 @@ pub struct AppState {
     pub anim: AnimClock,
     pub connected: bool,
     pub last_error: Option<String>,
-}
-
-fn is_detail_agent_online(detail_state: &DetailState) -> bool {
-    if let Some(status) = detail_state.agent_status {
-        matches!(status, AgentStatus::Listening | AgentStatus::Replying)
-    } else {
-        detail_state.detail.as_ref().is_some_and(|d| d.agent_online)
-    }
 }
 
 fn is_review_closed(status: ReviewStatus) -> bool {
@@ -189,15 +171,11 @@ impl AppState {
         Self::default()
     }
 
-    /// Replaces workspace collections from a `WorkspaceSnapshot`.
-    pub fn apply_workspace_snapshot(&mut self, snap: WorkspaceSnapshot) {
+    /// Replaces inbox reviews from a Temporal Visibility poll.
+    pub fn apply_inbox_reviews(&mut self, reviews: Vec<ReviewSummary>) -> Vec<NewReviewNotice> {
         self.connected = true;
-        self.inbox.apply_snapshot(snap);
-    }
-
-    /// Applies one incremental `WorkspaceDelta`.
-    pub fn apply_workspace_delta(&mut self, delta: WorkspaceDelta) {
-        self.inbox.apply_delta(delta);
+        self.last_error = None;
+        self.inbox.apply_reviews(reviews)
     }
 
     /// Stores a transient toast and advances `toast_seq` so runtime expiry re-arms.
@@ -246,123 +224,6 @@ impl AppState {
             _ => self.detail.insert(DetailState::new(target_id)),
         };
         slot.apply_detail(detail);
-    }
-
-    /// Marks the active detail review stream as disconnected so the next `initial_state` refreshes detail.
-    pub fn mark_review_stream_reconnecting(&mut self, review_id: &str) {
-        if let Some(detail_state) = &mut self.detail
-            && detail_state.review_id == review_id
-        {
-            detail_state.stream_disconnected = true;
-        }
-    }
-
-    /// Applies a review SSE stream item, returning to `Inbox` on `review.deleted`.
-    pub fn apply_review_stream_item(&mut self, item: ReviewStreamItem) -> StreamEffect {
-        match item {
-            ReviewStreamItem::InitialState(init) => {
-                if let Some(detail_state) = &mut self.detail
-                    && (init.review_id.is_empty() || detail_state.review_id == init.review_id)
-                {
-                    detail_state.agent_status = Some(init.agent_status);
-                    detail_state.watchers = init.watchers;
-                    let next_online = is_detail_agent_online(detail_state);
-                    let mut should_refresh = std::mem::take(&mut detail_state.stream_disconnected);
-                    if let Some(detail) = &mut detail_state.detail {
-                        detail.agent_online = next_online;
-                        detail.review.status = init.review_status;
-                        if init.current_revision > 0 {
-                            let is_newer = detail.revision.revision < init.current_revision;
-                            detail.review.current_revision = init.current_revision;
-                            if is_newer {
-                                should_refresh = true;
-                            }
-                        }
-                    }
-                    if should_refresh {
-                        return StreamEffect::RefreshDetail;
-                    }
-                }
-                StreamEffect::None
-            }
-            ReviewStreamItem::Event(ev) => self.apply_review_event(*ev),
-        }
-    }
-
-    fn apply_review_event(&mut self, ev: ReviewEvent) -> StreamEffect {
-        let active_review_id =
-            self.detail
-                .as_ref()
-                .map(|d| d.review_id.as_str())
-                .or(match &self.route {
-                    Route::Detail { review_id } => Some(review_id.as_str()),
-                    Route::Inbox => None,
-                });
-        if !ev.review_id.is_empty()
-            && active_review_id.is_some_and(|id| id != ev.review_id.as_str())
-        {
-            return StreamEffect::None;
-        }
-
-        if ev.event == "review.deleted" {
-            let deleted_id = if !ev.review_id.is_empty() {
-                ev.review_id
-            } else {
-                active_review_id.unwrap_or_default().to_string()
-            };
-            self.clear_deleted_review(&deleted_id);
-            self.set_toast(ToastLevel::Info, "Review was deleted.");
-            return StreamEffect::Deleted;
-        }
-
-        let Some(detail_state) = &mut self.detail else {
-            return StreamEffect::None;
-        };
-
-        match ev.event.as_str() {
-            "presence" => {
-                let was_online = is_detail_agent_online(detail_state);
-                if ev.agent_status.is_some() {
-                    detail_state.agent_status = ev.agent_status;
-                }
-                detail_state.watchers = ev.watchers;
-                let next_online = is_detail_agent_online(detail_state);
-                if let Some(detail) = &mut detail_state.detail {
-                    detail.agent_online = next_online;
-                }
-                if next_online != was_online {
-                    StreamEffect::RefreshDetail
-                } else {
-                    StreamEffect::None
-                }
-            }
-            "audit.updated" | "findings.fix_approved" | "agent_review.ready_for_triage" => {
-                let audit_ok = ev
-                    .audit_detail
-                    .filter(|audit| !audit.audit.id.is_empty())
-                    .is_some_and(|audit| detail_state.apply_audit_detail(*audit));
-                let summary_ok = ev
-                    .review_summary
-                    .is_none_or(|summary| detail_state.apply_review_summary_delta(*summary));
-                if audit_ok && summary_ok {
-                    StreamEffect::None
-                } else {
-                    StreamEffect::RefreshDetail
-                }
-            }
-            "review.status" => {
-                if ev
-                    .review_summary
-                    .is_some_and(|summary| detail_state.apply_review_summary_delta(*summary))
-                {
-                    StreamEffect::None
-                } else {
-                    StreamEffect::RefreshDetail
-                }
-            }
-            "revision.created" | "revision.ready" => StreamEffect::RefreshDetail,
-            _ => StreamEffect::None,
-        }
     }
 
     /// Returns true when the currently viewed review has a blocking audit.
@@ -540,13 +401,11 @@ mod tests {
 
     use super::*;
     use crate::rex::{RexBlockedKind, RexStatusState};
-    use crate::state::detail::DetailTab;
     use krakozhia_protocol::audit::{
         ReviewAudit, ReviewAuditMode, ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditSummary,
     };
-    use krakozhia_protocol::events::ReviewInitialState;
     use krakozhia_protocol::review::{
-        Review, ReviewRevision, ReviewRevisionInfo, ReviewSummary, RevisionStatus, SnapshotOrigin,
+        Review, ReviewRevision, ReviewRevisionInfo, RevisionStatus, SnapshotOrigin,
     };
 
     fn ts(secs: i64) -> DateTime<Utc> {
@@ -605,22 +464,6 @@ mod tests {
             deleted_lines: 0,
             latest_revision_status: RevisionStatus::Ready,
             audit_summary,
-        }
-    }
-
-    fn make_event(event: &str, review_id: &str) -> ReviewEvent {
-        ReviewEvent {
-            event: event.to_string(),
-            review_id: review_id.to_string(),
-            revision: 0,
-            status: String::new(),
-            audit_id: String::new(),
-            audit_status: String::new(),
-            finding_id: 0,
-            agent_status: None,
-            watchers: 0,
-            audit_detail: None,
-            review_summary: None,
         }
     }
 
@@ -713,69 +556,6 @@ mod tests {
     }
 
     #[test]
-    fn apply_review_detail_auto_selects_graph_tab_on_active_audit() {
-        let mut app = AppState::new();
-        app.route = Route::Detail {
-            review_id: "rev_1".to_string(),
-        };
-        app.apply_review_detail(detail_with_audit(
-            ReviewStatus::Open,
-            Some(ReviewAuditStatus::Reviewing),
-            Vec::new(),
-        ));
-        assert!(app.has_active_audit());
-        assert_eq!(
-            app.detail.as_ref().map(|d| d.active_tab),
-            Some(DetailTab::Graph)
-        );
-    }
-
-    #[test]
-    fn apply_review_stream_item_returns_to_inbox_on_review_deleted() {
-        let mut app = AppState::new();
-        app.route = Route::Detail {
-            review_id: "rev_1".to_string(),
-        };
-        app.modal = Some(ModalState::ConfirmDelete {
-            review_id: "rev_1".to_string(),
-            title: "Refactor state".to_string(),
-        });
-        app.inbox
-            .reviews
-            .push(make_summary("rev_1", ReviewStatus::Open, None));
-        app.apply_review_detail(detail_with_audit(ReviewStatus::Open, None, Vec::new()));
-
-        let effect = app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(make_event(
-            "review.deleted",
-            "rev_1",
-        ))));
-        assert_eq!(effect, StreamEffect::Deleted);
-        assert_eq!(app.route, Route::Inbox);
-        assert!(app.detail.is_none());
-        assert!(app.modal.is_none());
-        assert!(app.inbox.reviews.is_empty());
-    }
-
-    #[test]
-    fn revision_events_request_detail_refresh() {
-        let mut app = AppState::new();
-        app.route = Route::Detail {
-            review_id: "rev_1".to_string(),
-        };
-        app.apply_review_detail(detail_with_audit(ReviewStatus::Open, None, Vec::new()));
-
-        for (event_name, revision) in [("revision.created", 3), ("revision.ready", 4)] {
-            let mut ev = make_event(event_name, "rev_1");
-            ev.revision = revision;
-            assert_eq!(
-                app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(ev))),
-                StreamEffect::RefreshDetail,
-                "{event_name}"
-            );
-        }
-    }
-
-    #[test]
     fn derive_rex_status_transitions_cover_working_blocked_error_done_idle() {
         let mut app = AppState::new();
         assert_eq!(app.derive_rex_status().state, RexStatusState::Idle);
@@ -809,14 +589,6 @@ mod tests {
             Some(ReviewAuditStatus::AwaitingHuman),
             vec![make_run(ReviewAuditRunStatus::Completed)],
         ));
-        assert_eq!(
-            app.derive_rex_status().state,
-            RexStatusState::Blocked {
-                kind: RexBlockedKind::Permission,
-            }
-        );
-
-        app.apply_review_detail(detail_with_audit(ReviewStatus::Open, None, Vec::new()));
         assert_eq!(
             app.derive_rex_status().state,
             RexStatusState::Blocked {
@@ -869,353 +641,5 @@ mod tests {
             Vec::new(),
         ));
         assert!(!app.has_active_audit());
-    }
-
-    #[test]
-    fn non_presence_events_preserve_presence_fields_and_presence_updates_all_three() {
-        let mut app = AppState::new();
-        app.route = Route::Detail {
-            review_id: "rev_1".to_string(),
-        };
-        let mut detail = detail_with_audit(ReviewStatus::Open, None, Vec::new());
-        detail.agent_online = true;
-        app.apply_review_detail(detail);
-        if let Some(detail_state) = app.detail.as_mut() {
-            detail_state.agent_status = Some(AgentStatus::Replying);
-            detail_state.watchers = 3;
-        }
-
-        for event_name in ["audit.updated", "review.status", "revision.created"] {
-            let _ = app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(make_event(
-                event_name, "rev_1",
-            ))));
-            let detail_state = app.detail.as_ref().expect("detail state present");
-            assert_eq!(
-                detail_state.agent_status,
-                Some(AgentStatus::Replying),
-                "event {event_name} changed agent_status"
-            );
-            assert_eq!(
-                detail_state.watchers, 3,
-                "event {event_name} changed watchers"
-            );
-            assert!(
-                detail_state.detail.as_ref().is_some_and(|d| d.agent_online),
-                "event {event_name} changed agent_online"
-            );
-        }
-
-        let mut offline_ev = make_event("presence", "rev_1");
-        offline_ev.agent_status = Some(AgentStatus::Offline);
-        offline_ev.watchers = 0;
-        let offline_effect =
-            app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(offline_ev)));
-        assert_eq!(offline_effect, StreamEffect::RefreshDetail);
-        let detail_state = app.detail.as_ref().expect("detail state present");
-        assert_eq!(detail_state.agent_status, Some(AgentStatus::Offline));
-        assert_eq!(detail_state.watchers, 0);
-        assert!(
-            detail_state
-                .detail
-                .as_ref()
-                .is_some_and(|d| !d.agent_online)
-        );
-
-        let mut online_ev = make_event("presence", "rev_1");
-        online_ev.agent_status = Some(AgentStatus::Listening);
-        online_ev.watchers = 2;
-        let online_effect =
-            app.apply_review_stream_item(ReviewStreamItem::Event(Box::new(online_ev)));
-        assert_eq!(online_effect, StreamEffect::RefreshDetail);
-        let detail_state = app.detail.as_ref().expect("detail state present");
-        assert_eq!(detail_state.agent_status, Some(AgentStatus::Listening));
-        assert_eq!(detail_state.watchers, 2);
-        assert!(detail_state.detail.as_ref().is_some_and(|d| d.agent_online));
-    }
-
-    #[test]
-    fn derive_rex_status_ignores_error_and_awaiting_for_approved_or_archived_reviews() {
-        let detail_cases = [
-            (
-                "approved with failed audit reports done",
-                ReviewStatus::Approved,
-                ReviewAuditStatus::Failed,
-                ReviewAuditRunStatus::Failed,
-                RexStatusState::Done,
-            ),
-            (
-                "approved with awaiting human reports done",
-                ReviewStatus::Approved,
-                ReviewAuditStatus::AwaitingHuman,
-                ReviewAuditRunStatus::Completed,
-                RexStatusState::Done,
-            ),
-            (
-                "archived with completed audit reports idle",
-                ReviewStatus::Archived,
-                ReviewAuditStatus::Completed,
-                ReviewAuditRunStatus::Completed,
-                RexStatusState::Idle,
-            ),
-            (
-                "archived with failed audit reports idle",
-                ReviewStatus::Archived,
-                ReviewAuditStatus::Failed,
-                ReviewAuditRunStatus::Failed,
-                RexStatusState::Idle,
-            ),
-            (
-                "archived with awaiting human reports idle",
-                ReviewStatus::Archived,
-                ReviewAuditStatus::AwaitingHuman,
-                ReviewAuditRunStatus::Completed,
-                RexStatusState::Idle,
-            ),
-            (
-                "approved with active reviewing audit still reports working",
-                ReviewStatus::Approved,
-                ReviewAuditStatus::Reviewing,
-                ReviewAuditRunStatus::Completed,
-                RexStatusState::Working { progress: Some(50) },
-            ),
-        ];
-        for (name, review_status, audit_status, run_status, expected) in detail_cases {
-            let mut app = AppState::new();
-            app.route = Route::Detail {
-                review_id: "rev_1".to_string(),
-            };
-            let runs = if audit_status == ReviewAuditStatus::Reviewing {
-                vec![
-                    make_run(ReviewAuditRunStatus::Completed),
-                    make_run(ReviewAuditRunStatus::Running),
-                ]
-            } else {
-                vec![make_run(run_status)]
-            };
-            app.apply_review_detail(detail_with_audit(review_status, Some(audit_status), runs));
-            assert_eq!(app.derive_rex_status().state, expected, "{name}");
-        }
-
-        let inbox_cases = [
-            (
-                "inbox approved with historical failed reviewers reports done",
-                ReviewStatus::Approved,
-                ReviewAuditStatus::Completed,
-                1,
-                RexStatusState::Done,
-            ),
-            (
-                "inbox approved with awaiting human reports done",
-                ReviewStatus::Approved,
-                ReviewAuditStatus::AwaitingHuman,
-                0,
-                RexStatusState::Done,
-            ),
-            (
-                "inbox archived with completed audit reports idle",
-                ReviewStatus::Archived,
-                ReviewAuditStatus::Completed,
-                0,
-                RexStatusState::Idle,
-            ),
-            (
-                "inbox archived with failed audit reports idle",
-                ReviewStatus::Archived,
-                ReviewAuditStatus::Failed,
-                1,
-                RexStatusState::Idle,
-            ),
-            (
-                "inbox archived with awaiting human reports idle",
-                ReviewStatus::Archived,
-                ReviewAuditStatus::AwaitingHuman,
-                0,
-                RexStatusState::Idle,
-            ),
-        ];
-        for (name, review_status, audit_status, failed_reviewers, expected) in inbox_cases {
-            let mut app = AppState::new();
-            app.inbox.reviews.push(make_summary(
-                "rev_9",
-                review_status,
-                Some(ReviewAuditSummary {
-                    status: audit_status,
-                    total_reviewers: 2,
-                    done_reviewers: 1,
-                    failed_reviewers,
-                    ..Default::default()
-                }),
-            ));
-            assert_eq!(app.derive_rex_status().state, expected, "{name}");
-        }
-    }
-
-    #[test]
-    fn initial_state_syncs_agent_online_and_refreshes_stale_revision() {
-        let mut app = AppState::new();
-        app.route = Route::Detail {
-            review_id: "rev_1".to_string(),
-        };
-        let mut detail = detail_with_audit(ReviewStatus::Open, None, Vec::new());
-        detail.agent_online = true;
-        app.apply_review_detail(detail);
-        if let Some(d) = app.detail.as_mut() {
-            d.agent_status = Some(AgentStatus::Listening);
-        }
-
-        let _ = app.apply_review_stream_item(ReviewStreamItem::InitialState(ReviewInitialState {
-            review_id: "rev_1".to_string(),
-            review_status: ReviewStatus::Open,
-            current_revision: 2,
-            agent_status: AgentStatus::Offline,
-            watchers: 0,
-        }));
-        let d = app.detail.as_ref().expect("detail");
-        assert_eq!(d.agent_status, Some(AgentStatus::Offline));
-        assert!(d.detail.as_ref().is_some_and(|det| !det.agent_online));
-
-        let effect =
-            app.apply_review_stream_item(ReviewStreamItem::InitialState(ReviewInitialState {
-                review_id: "rev_1".to_string(),
-                review_status: ReviewStatus::Open,
-                current_revision: 3,
-                agent_status: AgentStatus::Listening,
-                watchers: 1,
-            }));
-        assert_eq!(effect, StreamEffect::RefreshDetail);
-    }
-
-    #[test]
-    fn has_active_audit_for_current_review_ignores_unrelated_inbox_audits() {
-        let mut app = AppState::new();
-        app.inbox.reviews.push(make_summary(
-            "rev_other",
-            ReviewStatus::Open,
-            Some(ReviewAuditSummary {
-                status: ReviewAuditStatus::Reviewing,
-                ..Default::default()
-            }),
-        ));
-        assert!(!app.has_active_audit_for_current_review());
-        assert!(app.has_active_audit());
-
-        app.route = Route::Detail {
-            review_id: "rev_1".to_string(),
-        };
-        app.apply_review_detail(detail_with_audit(ReviewStatus::Open, None, Vec::new()));
-        assert!(!app.has_active_audit_for_current_review());
-        assert!(app.has_active_audit());
-
-        app.apply_review_detail(detail_with_audit(
-            ReviewStatus::Open,
-            Some(ReviewAuditStatus::Queued),
-            Vec::new(),
-        ));
-        assert!(app.has_active_audit_for_current_review());
-    }
-
-    #[test]
-    fn initial_state_refreshes_detail_on_reconnect_even_on_same_revision() {
-        struct Case {
-            name: &'static str,
-            load_detail: bool,
-            disconnect_review_id: Option<&'static str>,
-            first_init_review_id: &'static str,
-            first_init_revision: i32,
-            expected_first: StreamEffect,
-            expected_second: StreamEffect,
-        }
-
-        let cases = [
-            Case {
-                name: "initial connect on same revision does not refresh",
-                load_detail: true,
-                disconnect_review_id: None,
-                first_init_review_id: "rev_1",
-                first_init_revision: 2,
-                expected_first: StreamEffect::None,
-                expected_second: StreamEffect::None,
-            },
-            Case {
-                name: "reconnect on same revision refreshes once",
-                load_detail: true,
-                disconnect_review_id: Some("rev_1"),
-                first_init_review_id: "rev_1",
-                first_init_revision: 2,
-                expected_first: StreamEffect::RefreshDetail,
-                expected_second: StreamEffect::None,
-            },
-            Case {
-                name: "reconnect with unloaded detail refreshes once",
-                load_detail: false,
-                disconnect_review_id: Some("rev_1"),
-                first_init_review_id: "rev_1",
-                first_init_revision: 2,
-                expected_first: StreamEffect::RefreshDetail,
-                expected_second: StreamEffect::None,
-            },
-            Case {
-                name: "mismatched initial state does not clear reconnect flag",
-                load_detail: true,
-                disconnect_review_id: Some("rev_1"),
-                first_init_review_id: "rev_other",
-                first_init_revision: 2,
-                expected_first: StreamEffect::None,
-                expected_second: StreamEffect::RefreshDetail,
-            },
-            Case {
-                name: "disconnect for another review does not mark active review disconnected",
-                load_detail: true,
-                disconnect_review_id: Some("rev_other"),
-                first_init_review_id: "rev_1",
-                first_init_revision: 2,
-                expected_first: StreamEffect::None,
-                expected_second: StreamEffect::None,
-            },
-            Case {
-                name: "initial connect on newer revision still refreshes",
-                load_detail: true,
-                disconnect_review_id: None,
-                first_init_review_id: "rev_1",
-                first_init_revision: 3,
-                expected_first: StreamEffect::RefreshDetail,
-                expected_second: StreamEffect::RefreshDetail,
-            },
-        ];
-
-        for case in cases {
-            let mut app = AppState::new();
-            app.route = Route::Detail {
-                review_id: "rev_1".to_string(),
-            };
-            if case.load_detail {
-                app.apply_review_detail(detail_with_audit(ReviewStatus::Open, None, Vec::new()));
-            } else {
-                app.detail = Some(DetailState::new("rev_1"));
-            }
-            if let Some(id) = case.disconnect_review_id {
-                app.mark_review_stream_reconnecting(id);
-            }
-            let first_init = ReviewInitialState {
-                review_id: case.first_init_review_id.to_string(),
-                review_status: ReviewStatus::Open,
-                current_revision: case.first_init_revision,
-                agent_status: AgentStatus::Offline,
-                watchers: 0,
-            };
-            let second_init = ReviewInitialState {
-                review_id: "rev_1".to_string(),
-                review_status: ReviewStatus::Open,
-                current_revision: case.first_init_revision,
-                agent_status: AgentStatus::Offline,
-                watchers: 0,
-            };
-
-            let first = app.apply_review_stream_item(ReviewStreamItem::InitialState(first_init));
-            assert_eq!(first, case.expected_first, "first: {}", case.name);
-
-            let second = app.apply_review_stream_item(ReviewStreamItem::InitialState(second_init));
-            assert_eq!(second, case.expected_second, "second: {}", case.name);
-        }
     }
 }

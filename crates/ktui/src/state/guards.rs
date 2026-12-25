@@ -63,14 +63,11 @@ pub fn send_confirmed_block_reason(
     review_status: ReviewStatus,
     audit_status: ReviewAuditStatus,
     confirmed_count: usize,
-    agent_online: bool,
 ) -> Option<SendConfirmedBlock> {
     if is_audit_findings_cleared(audit_status) {
         return Some(SendConfirmedBlock::Info("Fix plan already sent."));
     }
-    if is_blocking_audit_status(audit_status)
-        && (audit_status != ReviewAuditStatus::AwaitingTriage || agent_online)
-    {
+    if is_blocking_audit_status(audit_status) {
         return Some(SendConfirmedBlock::Warning(
             "Wait for audit triage before sending.",
         ));
@@ -83,9 +80,7 @@ pub fn send_confirmed_block_reason(
             "Cannot send findings for a closed review.",
         ));
     }
-    let ready = audit_status == ReviewAuditStatus::AwaitingHuman
-        || (audit_status == ReviewAuditStatus::AwaitingTriage && !agent_online);
-    if !ready {
+    if audit_status != ReviewAuditStatus::AwaitingHuman {
         return Some(SendConfirmedBlock::Info(
             "Audit is not ready to send findings.",
         ));
@@ -406,7 +401,6 @@ mod tests {
                 ReviewStatus::Open,
                 ReviewAuditStatus::Queued,
                 1,
-                false,
                 Some(SendConfirmedBlock::Warning(
                     "Wait for audit triage before sending.",
                 )),
@@ -416,35 +410,24 @@ mod tests {
                 ReviewStatus::Open,
                 ReviewAuditStatus::Reviewing,
                 1,
-                false,
                 Some(SendConfirmedBlock::Warning(
                     "Wait for audit triage before sending.",
                 )),
             ),
             (
-                "awaiting triage online",
+                "awaiting triage blocks send",
                 ReviewStatus::Open,
                 ReviewAuditStatus::AwaitingTriage,
                 1,
-                true,
                 Some(SendConfirmedBlock::Warning(
                     "Wait for audit triage before sending.",
                 )),
-            ),
-            (
-                "awaiting triage offline ready",
-                ReviewStatus::ChangesRequested,
-                ReviewAuditStatus::AwaitingTriage,
-                1,
-                false,
-                None,
             ),
             (
                 "awaiting human ready",
                 ReviewStatus::Open,
                 ReviewAuditStatus::AwaitingHuman,
                 1,
-                true,
                 None,
             ),
             (
@@ -452,7 +435,6 @@ mod tests {
                 ReviewStatus::Open,
                 ReviewAuditStatus::AwaitingHuman,
                 0,
-                true,
                 Some(SendConfirmedBlock::Info("No confirmed findings to send.")),
             ),
             (
@@ -460,7 +442,6 @@ mod tests {
                 ReviewStatus::Open,
                 ReviewAuditStatus::FixesApproved,
                 1,
-                true,
                 Some(SendConfirmedBlock::Info("Fix plan already sent.")),
             ),
             (
@@ -468,7 +449,6 @@ mod tests {
                 ReviewStatus::Open,
                 ReviewAuditStatus::Completed,
                 1,
-                true,
                 Some(SendConfirmedBlock::Info("Fix plan already sent.")),
             ),
             (
@@ -476,7 +456,6 @@ mod tests {
                 ReviewStatus::Open,
                 ReviewAuditStatus::Failed,
                 1,
-                false,
                 Some(SendConfirmedBlock::Info(
                     "Audit is not ready to send findings.",
                 )),
@@ -486,7 +465,6 @@ mod tests {
                 ReviewStatus::Open,
                 ReviewAuditStatus::Cancelled,
                 1,
-                false,
                 Some(SendConfirmedBlock::Info(
                     "Audit is not ready to send findings.",
                 )),
@@ -496,7 +474,6 @@ mod tests {
                 ReviewStatus::Approved,
                 ReviewAuditStatus::AwaitingHuman,
                 1,
-                false,
                 Some(SendConfirmedBlock::Warning(
                     "Cannot send findings for a closed review.",
                 )),
@@ -506,7 +483,6 @@ mod tests {
                 ReviewStatus::Archived,
                 ReviewAuditStatus::AwaitingHuman,
                 1,
-                false,
                 Some(SendConfirmedBlock::Warning(
                     "Cannot send findings for a closed review.",
                 )),
@@ -516,15 +492,13 @@ mod tests {
                 ReviewStatus::Approved,
                 ReviewAuditStatus::FixesApproved,
                 1,
-                false,
                 Some(SendConfirmedBlock::Info("Fix plan already sent.")),
             ),
             (
-                "online awaiting triage beats approved review",
+                "awaiting triage beats approved review",
                 ReviewStatus::Approved,
                 ReviewAuditStatus::AwaitingTriage,
                 1,
-                true,
                 Some(SendConfirmedBlock::Warning(
                     "Wait for audit triage before sending.",
                 )),
@@ -534,15 +508,14 @@ mod tests {
                 ReviewStatus::Approved,
                 ReviewAuditStatus::Failed,
                 1,
-                false,
                 Some(SendConfirmedBlock::Warning(
                     "Cannot send findings for a closed review.",
                 )),
             ),
         ];
-        for (name, review_status, audit_status, confirmed, online, expected) in cases {
+        for (name, review_status, audit_status, confirmed, expected) in cases {
             assert_eq!(
-                send_confirmed_block_reason(review_status, audit_status, confirmed, online),
+                send_confirmed_block_reason(review_status, audit_status, confirmed),
                 expected,
                 "{name}"
             );

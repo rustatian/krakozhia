@@ -2,12 +2,9 @@
 resolver = "3"
 members = [
     "crates/artifacts",
-    "crates/client",
-    "crates/impact",
     "crates/protocol",
     "crates/review-graph",
     "crates/server",
-    "crates/store",
     "crates/worker",
     "crates/cli",
     "crates/ktui",
@@ -25,7 +22,6 @@ base64 = "0.23.1"
 bytes = "1.12.2"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
-flate2 = "1"
 futures = "0.3"
 futures-util = "0.3.34"
 hex = "0.4.3"
@@ -49,7 +45,6 @@ temporalio-sdk = "1.4.0"
 temporalio-workflow = "1.4.0"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-stream = "0.1.19"
 tokio-util = { version = "0.7.20", default-features = false }
 tower-http = { version = "0.7.1", features = ["compression-gzip", "decompression-gzip", "limit"] }
 tracing = "0.1"

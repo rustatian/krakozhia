@@ -151,13 +151,9 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
 pub(super) fn switch_inbox_tab(
     state: &mut AppState,
     next: InboxStatusFilter,
-    effects: &mut Vec<RuntimeEffect>,
+    _effects: &mut Vec<RuntimeEffect>,
 ) {
     state.inbox.set_status_filter(next);
-    if !state.inbox.can_project_from_workspace(next) {
-        state.inbox.loading = true;
-        effects.push(RuntimeEffect::FetchListReviews { filter: next });
-    }
 }
 
 pub(super) fn open_selected_inbox_review(state: &mut AppState, effects: &mut Vec<RuntimeEffect>) {
@@ -220,6 +216,9 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
         }
         KeyCode::Up | KeyCode::Char('k') => {
             state.inbox.selected_index = state.inbox.selected_index.saturating_sub(1);
+        }
+        KeyCode::Char('r') => {
+            effects.push(RuntimeEffect::RefreshNow);
         }
         KeyCode::Char('/') => {
             state.modal = Some(ModalState::Search {
@@ -294,6 +293,10 @@ pub(super) fn return_to_inbox(state: &mut AppState, effects: &mut Vec<RuntimeEff
 
 fn handle_detail_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<RuntimeEffect>) {
     match key.code {
+        KeyCode::Char('r') => {
+            effects.push(RuntimeEffect::RefreshNow);
+            return;
+        }
         KeyCode::Esc => {
             return_to_inbox(state, effects);
             return;
@@ -418,12 +421,9 @@ fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
             return;
         };
         let counts = confirmed_send_counts(detail_state);
-        if let Some(block) = send_confirmed_block_reason(
-            detail.review.status,
-            audit.audit.status,
-            counts.confirmed,
-            detail.agent_online,
-        ) {
+        if let Some(block) =
+            send_confirmed_block_reason(detail.review.status, audit.audit.status, counts.confirmed)
+        {
             match block {
                 SendConfirmedBlock::Info(msg) => state.set_toast(ToastLevel::Info, msg),
                 SendConfirmedBlock::Warning(msg) => state.set_toast(ToastLevel::Warning, msg),
@@ -728,7 +728,7 @@ mod tests {
 
         let cases = [
             (
-                "awaiting triage while agent online",
+                "awaiting triage blocks send",
                 ReviewStatus::Open,
                 Some(ReviewAuditStatus::AwaitingTriage),
                 true,
@@ -1051,7 +1051,6 @@ mod tests {
             KeyCode::Char('x'),
             KeyCode::Char('o'),
             KeyCode::Char('p'),
-            KeyCode::Char('r'),
         ] {
             let effects = handle_key_event(&mut state, key(code));
             assert!(

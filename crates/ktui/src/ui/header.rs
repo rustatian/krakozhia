@@ -4,29 +4,13 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use crate::state::{AppState, DetailState, DetailTab, Route, ToastLevel};
-use krakozhia_protocol::events::AgentStatus;
+use crate::state::{AppState, DetailTab, Route, ToastLevel};
 
 use super::layout::{DetailHeaderLayout, DetailTabHit, clipped_row_rect};
 use super::theme::{
-    BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_PURPLE, FG_SUCCESS, FG_TEXT, FG_WARNING,
-    badge_span, muted_style, review_status_badge, sanitize_terminal_text, truncate_chars,
+    BG_PANEL, FG_ACCENT, FG_ERROR, FG_MUTED, FG_SUCCESS, FG_TEXT, FG_WARNING, badge_span,
+    muted_style, review_status_badge, sanitize_terminal_text, truncate_chars,
 };
-
-fn agent_presence_label(detail_state: &DetailState) -> (&'static str, ratatui::style::Color) {
-    match detail_state.agent_status {
-        Some(AgentStatus::Listening) => ("agent:online", FG_SUCCESS),
-        Some(AgentStatus::Replying) => ("agent:replying", FG_PURPLE),
-        Some(AgentStatus::Offline) => ("agent:offline", FG_MUTED),
-        None => {
-            if detail_state.detail.as_ref().is_some_and(|d| d.agent_online) {
-                ("agent:online", FG_SUCCESS)
-            } else {
-                ("agent:offline", FG_MUTED)
-            }
-        }
-    }
-}
 
 /// Renders the two-line header and tab strip for the review detail screen.
 pub fn render_detail_header(
@@ -54,14 +38,13 @@ pub fn render_detail_header(
 
     let pad = if area.width >= 90 { "  " } else { " " };
     let header_bg = Style::new().bg(BG_PANEL).fg(FG_TEXT);
-    let max_title = area.width.saturating_sub(42) as usize;
+    let max_title = area.width.saturating_sub(32) as usize;
     let title_spans = if let Some(detail) = detail_state.detail.as_ref() {
         let (status_label, status_color) = review_status_badge(detail.review.status);
-        let (agent_label, agent_color) = agent_presence_label(detail_state);
         let back_label = format!("{pad}← ");
         let back_w = Span::raw(back_label.as_str()).width() as u16;
         layout.back_to_inbox = clipped_row_rect(rows[0], rows[0].x, rows[0].y, back_w);
-        let mut spans = vec![
+        vec![
             Span::styled(back_label, muted_style()),
             Span::styled(
                 truncate_chars(&detail.review.title, max_title.max(8)),
@@ -70,10 +53,7 @@ pub fn render_detail_header(
             Span::raw("  "),
             badge_span(status_label, status_color),
             Span::styled(format!("  r{}", detail.revision.revision), muted_style()),
-        ];
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(agent_label, Style::new().fg(agent_color)));
-        spans
+        ]
     } else {
         vec![Span::styled(
             format!(
@@ -161,9 +141,9 @@ pub fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     } else {
         let hints = match &state.route {
             Route::Inbox => {
-                "Tab/hl:Status  j/k:Select  /:Filter  Enter:Open  a:Approve  A:Archive  x:Cancel  D:Del  ?:Help  q:Quit"
+                "Tab/hl:Status  j/k:Select  /:Filter  r:Refresh  Enter:Open  a:Approve  A:Archive  x:Cancel  D:Del  ?:Help  q:Quit"
             }
-            Route::Detail { .. } => "1-3:Tabs  Esc:Inbox  ?:Help  q:Quit",
+            Route::Detail { .. } => "1-3:Tabs  r:Refresh  Esc:Inbox  ?:Help  q:Quit",
         };
         Span::styled(truncate_chars(hints, msg_max), muted_style())
     };

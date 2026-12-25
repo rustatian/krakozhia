@@ -9,10 +9,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap};
 
 use crate::state::{
-    AppState, DetailState, FindingsPane, is_actionable_finding, is_audit_findings_cleared,
-    is_finding_visible_by_default, send_confirmed_block_reason,
+    AppState, DetailState, FindingsPane, finding_effective_node_key, is_actionable_finding,
+    is_audit_findings_cleared, is_finding_visible_by_default, send_confirmed_block_reason,
 };
-use krakozhia_client::finding_effective_node_key;
 use krakozhia_protocol::audit::ReviewAuditStatus;
 use krakozhia_protocol::finding::{
     ReviewFinding, ReviewFindingCategory, ReviewFindingHumanDecision, ReviewFindingLikelihood,
@@ -180,13 +179,9 @@ pub fn render_findings(
 
     let counts = confirmed_send_counts(detail_state);
     let sent = is_audit_findings_cleared(audit.audit.status);
-    let interactive = send_confirmed_block_reason(
-        detail.review.status,
-        audit.audit.status,
-        counts.confirmed,
-        detail.agent_online,
-    )
-    .is_none();
+    let interactive =
+        send_confirmed_block_reason(detail.review.status, audit.audit.status, counts.confirmed)
+            .is_none();
     render_queue_bar(frame, chunks[2], counts, sent, interactive);
 }
 

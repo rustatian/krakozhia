@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
-use krakozhia_client::{finding_matches_node_filter, run_display_label, run_effective_node_key};
 use krakozhia_protocol::audit::{
     ReviewAuditDetailResponse, ReviewAuditNodeKind, ReviewAuditRun, ReviewAuditRunStatus,
 };
+
+use super::helpers::{finding_matches_node_filter, run_display_label, run_effective_node_key};
 
 /// Single vertical column inside a `GraphLayout`.
 #[derive(Debug, Clone, PartialEq, Eq)]
