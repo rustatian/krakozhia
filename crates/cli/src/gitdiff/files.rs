@@ -1,105 +1,318 @@
-//! Changed, untracked, and context file collection with local secret scanning.
+//! Full-repo tracked file collection, `before/` snapshots, diffs, and secret scanning.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use krakozhia_protocol::lang::infer_review_language;
-use krakozhia_protocol::review::{FileChangeType, MAX_REVIEW_FILE_BYTES, ReviewFileInput};
+use krakozhia_artifacts::{MAX_SNAPSHOT_FILE_BYTES, SnapshotFileEntry};
+use krakozhia_protocol::review::FileChangeType;
 use krakozhia_protocol::secrets::scan_secrets;
 use krakozhia_protocol::skill::is_review_lockfile;
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-use super::parse::{GitDiffEntry, GitNumstatEntry, normalize_git_blob_sha};
-use super::refs::{path_to_slash, run_git_bytes, run_git_trimmed};
+use super::parse::{GitDiffEntry, GitNumstatEntry, parse_git_null_list};
+use super::refs::run_git_bytes;
 
-pub(super) struct ChangedFileContext<'a> {
-    pub(super) repo_root: &'a Path,
-    pub(super) base_sha: &'a str,
-    pub(super) head_content_ref: &'a str,
-    pub(super) working_tree: bool,
+pub(super) struct RepoFilesCollection {
+    pub(super) files: Vec<SnapshotFileEntry>,
+    pub(super) skipped_count: usize,
+    pub(super) omitted_by_path: HashMap<String, String>,
 }
 
-enum WorkingTreeRead {
-    Bytes(Vec<u8>),
-    Omitted(&'static str),
+pub(super) struct BeforeCollection {
+    pub(super) files: Vec<SnapshotFileEntry>,
+    pub(super) omitted_by_path: HashMap<String, String>,
 }
 
-pub(super) async fn build_changed_review_file(
-    ctx: &ChangedFileContext<'_>,
-    entry: GitDiffEntry,
-    stat: GitNumstatEntry,
-) -> Result<ReviewFileInput> {
-    let mut rf = ReviewFileInput {
-        path: entry.path.clone(),
-        old_path: entry.old_path.clone(),
-        change_type: entry.change_type,
-        language: infer_review_language(&entry.path).to_string(),
-        added_lines: stat.added,
-        deleted_lines: stat.deleted,
-        before_sha: entry.before_sha,
-        after_sha: entry.after_sha,
-        ..Default::default()
-    };
+pub(super) struct UntrackedFileMeta {
+    pub(super) path: String,
+    pub(super) added_lines: i32,
+    pub(super) omitted_reason: String,
+}
 
-    if ctx.working_tree && entry.change_type != FileChangeType::Deleted && rf.after_sha.is_empty() {
-        rf.after_sha = hash_working_tree_entry(ctx.repo_root, &entry.path).await;
-    }
-    if is_review_lockfile(&entry.path) {
-        rf.omitted_reason = "lockfile".to_string();
-        return Ok(rf);
-    }
-    if stat.binary {
-        rf.omitted_reason = "binary".to_string();
-        return Ok(rf);
+pub(super) struct DiffCollection {
+    pub(super) diff_patch: String,
+    pub(super) untracked_meta: Vec<UntrackedFileMeta>,
+}
+
+/// Reads all eligible tracked blobs at `tree_ref` using one `git cat-file --batch` subprocess.
+pub(super) async fn collect_commit_repo_files(
+    repo_root: &Path,
+    tree_ref: &str,
+) -> Result<RepoFilesCollection> {
+    let raw_tree = run_git_bytes(repo_root, &["ls-tree", "-r", "-z", tree_ref])
+        .await
+        .with_context(|| format!("git ls-tree {tree_ref}"))?;
+    let mut targets: Vec<(String, String)> = Vec::new();
+    let mut skipped = 0usize;
+    let mut omitted_by_path = HashMap::new();
+
+    for record in parse_git_null_list(&raw_tree) {
+        let Some((meta, path)) = record.split_once('\t') else {
+            continue;
+        };
+        let mut fields = meta.split_whitespace();
+        let mode = fields.next().unwrap_or("");
+        let kind = fields.next().unwrap_or("");
+        let sha = fields.next().unwrap_or("");
+        if mode == "160000" || mode == "120000" || kind != "blob" || sha.is_empty() {
+            skipped += 1;
+            omitted_by_path.insert(path.to_string(), "submodule".to_string());
+            continue;
+        }
+        if is_review_lockfile(path) {
+            skipped += 1;
+            omitted_by_path.insert(path.to_string(), "lockfile".to_string());
+            continue;
+        }
+        targets.push((path.to_string(), sha.to_string()));
     }
 
-    let before_bytes = if entry.change_type != FileChangeType::Added {
+    if targets.is_empty() {
+        return Ok(RepoFilesCollection {
+            files: Vec::new(),
+            skipped_count: skipped,
+            omitted_by_path,
+        });
+    }
+
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawn git cat-file --batch")?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing git cat-file stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing git cat-file stdout"))?;
+    let shas: Vec<String> = targets.iter().map(|(_, sha)| sha.clone()).collect();
+    let writer = tokio::spawn(async move {
+        for sha in shas {
+            if stdin.write_all(sha.as_bytes()).await.is_err()
+                || stdin.write_all(b"\n").await.is_err()
+            {
+                break;
+            }
+        }
+        let _ = stdin.shutdown().await;
+    });
+
+    let mut reader = BufReader::new(stdout);
+    let mut header = String::new();
+    let mut repo_files = Vec::with_capacity(targets.len());
+
+    for (path, sha) in targets {
+        header.clear();
+        let n = reader
+            .read_line(&mut header)
+            .await
+            .context("read git cat-file header")?;
+        if n == 0 {
+            bail!("unexpected EOF from git cat-file --batch while reading {path} ({sha})");
+        }
+        let line = header.trim_end_matches(['\r', '\n']);
+        let parts: Vec<&str> = line.split(' ').collect();
+        if parts.len() < 3 || parts[1] != "blob" {
+            skipped += 1;
+            continue;
+        }
+        let size: usize = parts[2]
+            .parse()
+            .with_context(|| format!("invalid blob size for {path}: {line}"))?;
+        if size > MAX_SNAPSHOT_FILE_BYTES {
+            discard_bytes(&mut reader, size + 1).await?;
+            skipped += 1;
+            omitted_by_path.insert(path, "too_large".to_string());
+            continue;
+        }
+        let mut content = vec![0u8; size];
+        reader
+            .read_exact(&mut content)
+            .await
+            .with_context(|| format!("read blob bytes for {path}"))?;
+        let mut nl = [0u8; 1];
+        let _ = reader.read_exact(&mut nl).await;
+        if is_binary_review_data(&content) {
+            skipped += 1;
+            omitted_by_path.insert(path, "binary".to_string());
+            continue;
+        }
+        repo_files.push(SnapshotFileEntry {
+            rel_path: path,
+            content,
+        });
+    }
+
+    drop(reader);
+    let _ = writer.await;
+    let output = child
+        .wait_with_output()
+        .await
+        .context("wait git cat-file --batch")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!("git cat-file --batch failed ({}): {stderr}", output.status);
+    }
+
+    Ok(RepoFilesCollection {
+        files: repo_files,
+        skipped_count: skipped,
+        omitted_by_path,
+    })
+}
+
+/// Reads tracked files plus untracked non-ignored files directly from the working tree.
+pub(super) async fn collect_working_tree_repo_files(
+    repo_root: &Path,
+    untracked: &[String],
+) -> Result<RepoFilesCollection> {
+    let raw_tracked = run_git_bytes(repo_root, &["ls-files", "-z"])
+        .await
+        .context("git ls-files")?;
+    let mut paths = parse_git_null_list(&raw_tracked);
+    let mut seen = HashSet::with_capacity(paths.len() + untracked.len());
+    let mut all_paths = Vec::with_capacity(paths.len() + untracked.len());
+    for p in paths.drain(..).chain(untracked.iter().cloned()) {
+        if seen.insert(p.clone()) {
+            all_paths.push(p);
+        }
+    }
+
+    let root = repo_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut repo_files = Vec::with_capacity(all_paths.len());
+        let mut skipped = 0usize;
+        let mut omitted_by_path = HashMap::new();
+        for rel_path in all_paths {
+            if is_review_lockfile(&rel_path) {
+                skipped += 1;
+                omitted_by_path.insert(rel_path, "lockfile".to_string());
+                continue;
+            }
+            let Ok(full_path) = join_safe_relative(&root, &rel_path) else {
+                skipped += 1;
+                omitted_by_path.insert(rel_path, "submodule".to_string());
+                continue;
+            };
+            let meta = match fs::symlink_metadata(&full_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| format!("lstat {rel_path}"));
+                }
+            };
+            if meta.is_dir() || meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                skipped += 1;
+                omitted_by_path.insert(rel_path, "submodule".to_string());
+                continue;
+            }
+            if meta.len() > MAX_SNAPSHOT_FILE_BYTES as u64 {
+                skipped += 1;
+                omitted_by_path.insert(rel_path, "too_large".to_string());
+                continue;
+            }
+            let content = fs::read(&full_path).with_context(|| format!("read {rel_path}"))?;
+            if is_binary_review_data(&content) {
+                skipped += 1;
+                omitted_by_path.insert(rel_path, "binary".to_string());
+                continue;
+            }
+            repo_files.push(SnapshotFileEntry { rel_path, content });
+        }
+        Ok(RepoFilesCollection {
+            files: repo_files,
+            skipped_count: skipped,
+            omitted_by_path,
+        })
+    })
+    .await?
+}
+
+/// Collects pre-change contents of modified, deleted, and renamed files from `base_sha`.
+pub(super) async fn collect_before_files(
+    repo_root: &Path,
+    base_sha: &str,
+    entries: &[GitDiffEntry],
+    numstats: &HashMap<String, GitNumstatEntry>,
+) -> Result<BeforeCollection> {
+    let mut files = Vec::new();
+    let mut omitted_by_path = HashMap::new();
+    let mut seen_before = HashSet::new();
+
+    for entry in entries {
+        if is_review_lockfile(&entry.path) {
+            omitted_by_path.insert(entry.path.clone(), "lockfile".to_string());
+            continue;
+        }
+        let stat = numstats.get(&entry.path).copied().unwrap_or_default();
+        if stat.binary {
+            omitted_by_path.insert(entry.path.clone(), "binary".to_string());
+            continue;
+        }
+        if entry.change_type == FileChangeType::Added {
+            continue;
+        }
         let old_ref_path = if entry.old_path.is_empty() {
             &entry.path
         } else {
             &entry.old_path
         };
-        let spec = format!("{}:{old_ref_path}", ctx.base_sha);
-        run_git_bytes(ctx.repo_root, &["show", &spec])
+        let spec = format!("{base_sha}:{old_ref_path}");
+        let bytes = run_git_bytes(repo_root, &["show", &spec])
             .await
-            .with_context(|| format!("read {old_ref_path} at {}", ctx.base_sha))?
-    } else {
-        Vec::new()
-    };
-
-    let after_bytes = if entry.change_type != FileChangeType::Deleted {
-        if ctx.working_tree {
-            match read_working_tree_entry(ctx.repo_root, &entry.path)? {
-                WorkingTreeRead::Omitted(reason) => {
-                    rf.omitted_reason = reason.to_string();
-                    return Ok(rf);
-                }
-                WorkingTreeRead::Bytes(bytes) => bytes,
-            }
-        } else {
-            let spec = format!("{}:{}", ctx.head_content_ref, entry.path);
-            run_git_bytes(ctx.repo_root, &["show", &spec])
-                .await
-                .with_context(|| format!("read {} at {}", entry.path, ctx.head_content_ref))?
+            .with_context(|| format!("read {old_ref_path} at {base_sha}"))?;
+        if is_binary_review_data(&bytes) {
+            omitted_by_path.insert(entry.path.clone(), "binary".to_string());
+            continue;
         }
-    } else {
-        Vec::new()
-    };
-
-    if is_binary_review_data(&before_bytes) || is_binary_review_data(&after_bytes) {
-        rf.omitted_reason = "binary".to_string();
-        return Ok(rf);
+        if bytes.len() > MAX_SNAPSHOT_FILE_BYTES {
+            omitted_by_path.insert(entry.path.clone(), "too_large".to_string());
+            continue;
+        }
+        if seen_before.insert(old_ref_path.clone()) {
+            files.push(SnapshotFileEntry {
+                rel_path: old_ref_path.clone(),
+                content: bytes.clone(),
+            });
+        }
+        if !entry.old_path.is_empty()
+            && entry.old_path != entry.path
+            && seen_before.insert(entry.path.clone())
+        {
+            files.push(SnapshotFileEntry {
+                rel_path: entry.path.clone(),
+                content: bytes,
+            });
+        }
     }
-    if before_bytes.len() > MAX_REVIEW_FILE_BYTES || after_bytes.len() > MAX_REVIEW_FILE_BYTES {
-        rf.omitted_reason = "too_large".to_string();
-        return Ok(rf);
-    }
 
+    Ok(BeforeCollection {
+        files,
+        omitted_by_path,
+    })
+}
+
+/// Runs a single `git diff` and appends synthesized unified diffs for untracked files.
+pub(super) async fn collect_diff_and_untracked(
+    repo_root: &Path,
+    base_sha: &str,
+    head_content_ref: &str,
+    working_tree: bool,
+    untracked: &[String],
+) -> Result<DiffCollection> {
     let mut diff_args = vec![
         "-c",
         "core.quotePath=false",
@@ -112,175 +325,135 @@ pub(super) async fn build_changed_review_file(
         "--histogram",
         "--find-renames",
         "--no-color",
-        ctx.base_sha,
+        base_sha,
     ];
-    if !ctx.working_tree {
-        diff_args.push(ctx.head_content_ref);
+    if !working_tree {
+        diff_args.push(head_content_ref);
     }
-    diff_args.push("--");
-    if entry.change_type == FileChangeType::Renamed
-        && !entry.old_path.is_empty()
-        && entry.old_path != entry.path
-    {
-        diff_args.push(&entry.old_path);
-        diff_args.push(&entry.path);
-    } else {
-        diff_args.push(&entry.path);
-    }
-    let diff_raw = run_git_bytes(ctx.repo_root, &diff_args)
+    let raw_patch = run_git_bytes(repo_root, &diff_args)
         .await
-        .with_context(|| format!("git diff for {}", entry.path))?;
-    if is_binary_review_data(&diff_raw) {
-        rf.omitted_reason = "binary".to_string();
-        return Ok(rf);
-    }
+        .context("git diff")?;
+    let mut diff_patch = String::from_utf8_lossy(&raw_patch).into_owned();
+    let mut untracked_meta = Vec::with_capacity(untracked.len());
 
-    rf.before_content = String::from_utf8(before_bytes).unwrap_or_default();
-    rf.after_content = String::from_utf8(after_bytes).unwrap_or_default();
-    rf.unified_diff = String::from_utf8(diff_raw).unwrap_or_default();
-    Ok(rf)
-}
-
-pub(super) async fn build_untracked_review_file(
-    repo_root: &Path,
-    rel_path: &str,
-) -> Result<ReviewFileInput> {
-    let mut rf = ReviewFileInput {
-        path: rel_path.to_string(),
-        change_type: FileChangeType::Added,
-        language: infer_review_language(rel_path).to_string(),
-        after_sha: hash_working_tree_entry(repo_root, rel_path).await,
-        ..Default::default()
-    };
-    if is_review_lockfile(rel_path) {
-        rf.omitted_reason = "lockfile".to_string();
-        return Ok(rf);
-    }
-    let raw = match read_working_tree_entry(repo_root, rel_path)? {
-        WorkingTreeRead::Omitted(reason) => {
-            rf.omitted_reason = reason.to_string();
-            return Ok(rf);
-        }
-        WorkingTreeRead::Bytes(bytes) => bytes,
-    };
-    if is_binary_review_data(&raw) {
-        rf.omitted_reason = "binary".to_string();
-        return Ok(rf);
-    }
-    if raw.len() > MAX_REVIEW_FILE_BYTES {
-        rf.omitted_reason = "too_large".to_string();
-        return Ok(rf);
-    }
-
-    let content = String::from_utf8(raw).unwrap_or_default();
-    let line_count = count_lines(&content);
-    rf.added_lines = i32::try_from(line_count).unwrap_or(i32::MAX);
-    rf.unified_diff = synthesize_added_unified_diff(rel_path, &content, line_count);
-    rf.after_content = content;
-    Ok(rf)
-}
-
-pub(super) fn collect_context_review_files(
-    repo_root: &Path,
-    raw_paths: &[String],
-    seen: &mut HashSet<String>,
-) -> Result<Vec<ReviewFileInput>> {
-    if raw_paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    let clean_repo = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
-    let mut out = Vec::new();
-    for raw in raw_paths {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let joined = join_safe_relative(&clean_repo, trimmed)
-            .with_context(|| format!("context file {raw:?}"))?;
-        let rel = joined
-            .strip_prefix(&clean_repo)
-            .ok()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("context file {raw:?} escapes repository root"))?;
-        let resolved =
-            fs::canonicalize(&joined).with_context(|| format!("context file {raw:?}"))?;
-        if !resolved.starts_with(&clean_repo) || resolved == clean_repo {
-            bail!("context file {raw:?} resolves outside repository root");
-        }
-        let meta = fs::metadata(&resolved).with_context(|| format!("context file {raw:?}"))?;
-        if meta.is_dir() {
-            bail!("context path {raw:?} is a directory");
-        }
-        let repo_rel = path_to_slash(rel);
-        if !seen.insert(repo_rel.clone()) {
-            continue;
-        }
-        let mut rf = ReviewFileInput {
-            path: repo_rel.clone(),
-            change_type: FileChangeType::Context,
-            language: infer_review_language(&repo_rel).to_string(),
-            ..Default::default()
-        };
-        if meta.len() > MAX_REVIEW_FILE_BYTES as u64 {
-            rf.omitted_reason = "too_large".to_string();
-            out.push(rf);
-            continue;
-        }
-        let raw_bytes =
-            fs::read(&resolved).with_context(|| format!("read context file {raw:?}"))?;
-        if is_binary_review_data(&raw_bytes) {
-            rf.omitted_reason = "binary".to_string();
-            out.push(rf);
-            continue;
-        }
-        rf.after_content = String::from_utf8(raw_bytes).unwrap_or_default();
-        out.push(rf);
-    }
-    Ok(out)
-}
-
-pub(super) fn check_local_snapshot_secrets(files: &[ReviewFileInput]) -> Result<()> {
-    for file in files {
-        if !file.omitted_reason.is_empty() {
-            continue;
-        }
-        for (label, text) in [
-            ("after", file.after_content.as_str()),
-            ("before", file.before_content.as_str()),
-        ] {
-            if !text.is_empty()
-                && let Some(hit) = scan_secrets(text)
-            {
-                bail!(
-                    "secret detected in {} ({label}) (line {}: {})",
-                    file.path,
-                    hit.line,
-                    hit.rule
-                );
+    if working_tree {
+        for rel_path in untracked {
+            if is_review_lockfile(rel_path) {
+                untracked_meta.push(UntrackedFileMeta {
+                    path: rel_path.clone(),
+                    added_lines: 0,
+                    omitted_reason: "lockfile".to_string(),
+                });
+                continue;
             }
+            let full_path = join_safe_relative(repo_root, rel_path)?;
+            let meta = fs::symlink_metadata(&full_path)
+                .with_context(|| format!("lstat untracked {rel_path}"))?;
+            if meta.is_dir() || meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                untracked_meta.push(UntrackedFileMeta {
+                    path: rel_path.clone(),
+                    added_lines: 0,
+                    omitted_reason: "submodule".to_string(),
+                });
+                continue;
+            }
+            if meta.len() > MAX_SNAPSHOT_FILE_BYTES as u64 {
+                untracked_meta.push(UntrackedFileMeta {
+                    path: rel_path.clone(),
+                    added_lines: 0,
+                    omitted_reason: "too_large".to_string(),
+                });
+                continue;
+            }
+            let raw = fs::read(&full_path).with_context(|| format!("read untracked {rel_path}"))?;
+            if is_binary_review_data(&raw) {
+                untracked_meta.push(UntrackedFileMeta {
+                    path: rel_path.clone(),
+                    added_lines: 0,
+                    omitted_reason: "binary".to_string(),
+                });
+                continue;
+            }
+            let content = String::from_utf8(raw).unwrap_or_default();
+            let line_count = count_lines(&content);
+            if !diff_patch.is_empty() && !diff_patch.ends_with('\n') {
+                diff_patch.push('\n');
+            }
+            diff_patch.push_str(&synthesize_added_unified_diff(
+                rel_path, &content, line_count,
+            ));
+            untracked_meta.push(UntrackedFileMeta {
+                path: rel_path.clone(),
+                added_lines: i32::try_from(line_count).unwrap_or(i32::MAX),
+                omitted_reason: String::new(),
+            });
         }
+    }
+
+    Ok(DiffCollection {
+        diff_patch,
+        untracked_meta,
+    })
+}
+
+/// Scans changed `after` files, `before` files, and `diff_patch` for secrets before upload.
+pub(super) fn check_snapshot_secrets(
+    changed_after: &[&SnapshotFileEntry],
+    before_files: &[SnapshotFileEntry],
+    diff_patch: &str,
+) -> Result<()> {
+    for entry in changed_after {
+        if let Ok(text) = std::str::from_utf8(&entry.content)
+            && !text.is_empty()
+            && let Some(hit) = scan_secrets(text)
+        {
+            bail!(
+                "secret detected in {} (after) (line {}: {})",
+                entry.rel_path,
+                hit.line,
+                hit.rule
+            );
+        }
+    }
+    for entry in before_files {
+        if let Ok(text) = std::str::from_utf8(&entry.content)
+            && !text.is_empty()
+            && let Some(hit) = scan_secrets(text)
+        {
+            bail!(
+                "secret detected in {} (before) (line {}: {})",
+                entry.rel_path,
+                hit.line,
+                hit.rule
+            );
+        }
+    }
+    if !diff_patch.is_empty()
+        && let Some(hit) = scan_secrets(diff_patch)
+    {
+        bail!(
+            "secret detected in diff.patch (line {}: {})",
+            hit.line,
+            hit.rule
+        );
     }
     Ok(())
 }
 
-fn read_working_tree_entry(repo_root: &Path, rel_path: &str) -> Result<WorkingTreeRead> {
-    let full_path = join_safe_relative(repo_root, rel_path)?;
-    let meta = fs::symlink_metadata(&full_path).with_context(|| format!("stat {rel_path}"))?;
-    if meta.is_dir() {
-        return Ok(WorkingTreeRead::Omitted("submodule"));
+async fn discard_bytes<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    mut remaining: usize,
+) -> Result<()> {
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        let n = reader.read(&mut buf[..want]).await?;
+        if n == 0 {
+            bail!("unexpected EOF while skipping oversized git blob");
+        }
+        remaining -= n;
     }
-    if meta.file_type().is_symlink() {
-        let target = fs::read_link(&full_path).with_context(|| format!("readlink {rel_path}"))?;
-        return Ok(WorkingTreeRead::Bytes(
-            target.to_string_lossy().into_owned().into_bytes(),
-        ));
-    }
-    if meta.len() > MAX_REVIEW_FILE_BYTES as u64 {
-        return Ok(WorkingTreeRead::Omitted("too_large"));
-    }
-    Ok(WorkingTreeRead::Bytes(
-        fs::read(&full_path).with_context(|| format!("read {rel_path}"))?,
-    ))
+    Ok(())
 }
 
 fn synthesize_added_unified_diff(rel_path: &str, content: &str, line_count: usize) -> String {
@@ -290,7 +463,7 @@ fn synthesize_added_unified_diff(rel_path: &str, content: &str, line_count: usiz
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{line_count} @@"
+        "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel_path}\n@@ -0,0 +1,{line_count} @@"
     );
     let trimmed = content.strip_suffix('\n').unwrap_or(content);
     for line in trimmed.split('\n') {
@@ -326,49 +499,6 @@ fn join_safe_relative(root: &Path, raw: &str) -> Result<PathBuf> {
         bail!("{raw:?} must name a file inside the repository");
     }
     Ok(joined)
-}
-
-async fn hash_working_tree_entry(repo_root: &Path, rel_path: &str) -> String {
-    let Ok(full_path) = join_safe_relative(repo_root, rel_path) else {
-        return String::new();
-    };
-    let Ok(meta) = fs::symlink_metadata(&full_path) else {
-        return String::new();
-    };
-    if meta.is_dir() {
-        return String::new();
-    }
-    if meta.file_type().is_symlink() {
-        let Ok(target) = fs::read_link(&full_path) else {
-            return String::new();
-        };
-        let Ok(mut child) = Command::new("git")
-            .arg("-C")
-            .arg(repo_root)
-            .args(["hash-object", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return String::new();
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(target.to_string_lossy().as_bytes()).await;
-        }
-        let Ok(output) = child.wait_with_output().await else {
-            return String::new();
-        };
-        return if output.status.success() {
-            normalize_git_blob_sha(&String::from_utf8_lossy(&output.stdout))
-        } else {
-            String::new()
-        };
-    }
-    run_git_trimmed(repo_root, &["hash-object", "--", rel_path])
-        .await
-        .map(|s| normalize_git_blob_sha(&s))
-        .unwrap_or_default()
 }
 
 fn is_binary_review_data(data: &[u8]) -> bool {

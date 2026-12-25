@@ -1,18 +1,23 @@
-//! Secret-scanned git diff snapshot collection for pre-push code reviews.
+//! Secret-scanned full-repository git snapshot collection for pre-push code reviews.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use krakozhia_protocol::review::{ReviewFileInput, SnapshotOrigin, normalize_repo_full_name};
+use krakozhia_artifacts::{RepoSnapshotInput, SnapshotFileEntry};
+use krakozhia_protocol::lang::infer_review_language;
+use krakozhia_protocol::review::{
+    FileChangeType, ReviewFile, RevisionChangedFile, RevisionSnapshotMeta, SnapshotOrigin,
+    normalize_repo_full_name,
+};
 
 mod files;
 mod parse;
 mod refs;
 
 use self::files::{
-    ChangedFileContext, build_changed_review_file, build_untracked_review_file,
-    check_local_snapshot_secrets, collect_context_review_files,
+    check_snapshot_secrets, collect_before_files, collect_commit_repo_files,
+    collect_diff_and_untracked, collect_working_tree_repo_files,
 };
 use self::parse::{parse_git_null_list, parse_git_numstat, parse_git_raw};
 use self::refs::{resolve_git_review_refs, resolve_workspace, run_git_bytes, run_git_trimmed};
@@ -32,11 +37,9 @@ pub struct ReviewOptions {
     pub working_tree: bool,
     /// Explicit review title override.
     pub title: Option<String>,
-    /// Unchanged repository-relative files to attach as context.
-    pub context: Vec<String>,
 }
 
-/// Collected diffs, full file contents, and metadata ready to upload.
+/// Collected full-repository snapshot, diff metadata, and Stage 0 inputs ready to upload.
 #[derive(Debug, Clone)]
 pub struct ReviewSnapshot {
     /// Absolute path to the repository root.
@@ -57,11 +60,19 @@ pub struct ReviewSnapshot {
     pub head_sha: String,
     /// Snapshot origin (`commit` or `working_tree`).
     pub snapshot_origin: SnapshotOrigin,
-    /// Collected file entries.
-    pub files: Vec<ReviewFileInput>,
+    /// Archive payload packed into `reviews/{review_id}/rev-{n}.tar.zst`.
+    pub snapshot_input: RepoSnapshotInput,
+    /// Lightweight changed-file metadata used for Stage 0 bundling and gating.
+    pub changed_review_files: Vec<ReviewFile>,
+    /// Count of changed files (including untracked non-ignored files in working-tree mode).
+    pub file_count: i32,
+    /// Total added lines across changed files.
+    pub added_lines: i32,
+    /// Total deleted lines across changed files.
+    pub deleted_lines: i32,
 }
 
-/// Collects a secret-checked review snapshot from the local git repository.
+/// Collects a secret-checked full-repository snapshot from the local git repository.
 pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnapshot> {
     if opts.range.is_some() && (opts.base.is_some() || opts.working_tree) {
         bail!("--range cannot be combined with --base or --working-tree");
@@ -130,7 +141,7 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
             &["ls-files", "--others", "--exclude-standard", "-z"],
         )
         .await
-        .context("git ls-files")?;
+        .context("git ls-files --others")?;
         parse_git_null_list(&raw_untracked)
     } else {
         Vec::new()
@@ -172,32 +183,117 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         }
     };
 
-    let mut seen_paths =
-        HashSet::with_capacity(entries.len() + untracked.len() + opts.context.len());
-    let mut files = Vec::with_capacity(entries.len() + untracked.len() + opts.context.len());
-    let changed_ctx = ChangedFileContext {
-        repo_root: &repo_root,
-        base_sha: &refs.base_sha,
-        head_content_ref: &refs.head_content_ref,
-        working_tree: opts.working_tree,
+    let repo_collection = if opts.working_tree {
+        collect_working_tree_repo_files(&repo_root, &untracked).await?
+    } else {
+        collect_commit_repo_files(&repo_root, &refs.head_content_ref).await?
     };
 
-    for entry in entries {
-        seen_paths.insert(entry.path.clone());
-        let stat = numstats.get(&entry.path).copied().unwrap_or_default();
-        files.push(build_changed_review_file(&changed_ctx, entry, stat).await?);
-    }
-    for rel_path in untracked {
-        if seen_paths.insert(rel_path.clone()) {
-            files.push(build_untracked_review_file(&repo_root, &rel_path).await?);
-        }
-    }
-    files.extend(collect_context_review_files(
+    let before_result =
+        collect_before_files(&repo_root, &refs.base_sha, &entries, &numstats).await?;
+    let diff_result = collect_diff_and_untracked(
         &repo_root,
-        &opts.context,
-        &mut seen_paths,
-    )?);
-    check_local_snapshot_secrets(&files)?;
+        &refs.base_sha,
+        &refs.head_content_ref,
+        opts.working_tree,
+        &untracked,
+    )
+    .await?;
+
+    let mut changed_files = Vec::with_capacity(entries.len() + untracked.len());
+    let mut changed_review_files = Vec::with_capacity(entries.len() + untracked.len());
+    let mut seen_changed = HashSet::with_capacity(entries.len() + untracked.len());
+    let mut total_added = 0i32;
+    let mut total_deleted = 0i32;
+
+    for entry in &entries {
+        seen_changed.insert(entry.path.clone());
+        let stat = numstats.get(&entry.path).copied().unwrap_or_default();
+        let omitted_reason = before_result
+            .omitted_by_path
+            .get(&entry.path)
+            .or_else(|| repo_collection.omitted_by_path.get(&entry.path))
+            .cloned()
+            .unwrap_or_default();
+        total_added = total_added.saturating_add(stat.added);
+        total_deleted = total_deleted.saturating_add(stat.deleted);
+        changed_files.push(RevisionChangedFile {
+            path: entry.path.clone(),
+            old_path: entry.old_path.clone(),
+            change_type: entry.change_type,
+            added_lines: stat.added,
+            deleted_lines: stat.deleted,
+            omitted_reason: omitted_reason.clone(),
+        });
+        changed_review_files.push(ReviewFile {
+            path: entry.path.clone(),
+            old_path: entry.old_path.clone(),
+            change_type: entry.change_type,
+            language: infer_review_language(&entry.path).to_string(),
+            added_lines: stat.added,
+            deleted_lines: stat.deleted,
+            before_sha: entry.before_sha.clone(),
+            after_sha: entry.after_sha.clone(),
+            omitted_reason,
+            ..Default::default()
+        });
+    }
+
+    for untracked_info in &diff_result.untracked_meta {
+        if !seen_changed.insert(untracked_info.path.clone()) {
+            continue;
+        }
+        total_added = total_added.saturating_add(untracked_info.added_lines);
+        changed_files.push(RevisionChangedFile {
+            path: untracked_info.path.clone(),
+            old_path: String::new(),
+            change_type: FileChangeType::Added,
+            added_lines: untracked_info.added_lines,
+            deleted_lines: 0,
+            omitted_reason: untracked_info.omitted_reason.clone(),
+        });
+        changed_review_files.push(ReviewFile {
+            path: untracked_info.path.clone(),
+            change_type: FileChangeType::Added,
+            language: infer_review_language(&untracked_info.path).to_string(),
+            added_lines: untracked_info.added_lines,
+            omitted_reason: untracked_info.omitted_reason.clone(),
+            ..Default::default()
+        });
+    }
+
+    let snapshot_origin = if opts.working_tree {
+        SnapshotOrigin::WorkingTree
+    } else {
+        SnapshotOrigin::Commit
+    };
+    let tracked_file_count = repo_collection.files.len();
+    let skipped_repo_files = repo_collection.skipped_count;
+    let changed_after_files: Vec<&SnapshotFileEntry> = repo_collection
+        .files
+        .iter()
+        .filter(|entry| seen_changed.contains(&entry.rel_path))
+        .collect();
+    check_snapshot_secrets(
+        &changed_after_files,
+        &before_result.files,
+        &diff_result.diff_patch,
+    )?;
+
+    let file_count = i32::try_from(changed_files.len()).unwrap_or(i32::MAX);
+    let snapshot_input = RepoSnapshotInput {
+        meta: RevisionSnapshotMeta {
+            base_sha: refs.base_sha.clone(),
+            head_sha: refs.head_sha.clone(),
+            snapshot_origin,
+            changed_files,
+            tracked_file_count,
+            skipped_repo_files,
+        },
+        diff_patch: diff_result.diff_patch,
+        repo_files: repo_collection.files,
+        before_files: before_result.files,
+    };
 
     Ok(ReviewSnapshot {
         repo_root,
@@ -208,11 +304,11 @@ pub async fn collect_review_snapshot(opts: &ReviewOptions) -> Result<ReviewSnaps
         base_ref: refs.base_ref,
         base_sha: refs.base_sha,
         head_sha: refs.head_sha,
-        snapshot_origin: if opts.working_tree {
-            SnapshotOrigin::WorkingTree
-        } else {
-            SnapshotOrigin::Commit
-        },
-        files,
+        snapshot_origin,
+        snapshot_input,
+        changed_review_files,
+        file_count,
+        added_lines: total_added,
+        deleted_lines: total_deleted,
     })
 }

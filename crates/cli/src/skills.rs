@@ -1,6 +1,6 @@
-//! Review skills subcommands (`sync`, `list`, `show`, `delete`).
+//! Single review skills bundle packer and RustFS uploader.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 #[cfg(unix)]
@@ -9,143 +9,69 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
-use krakozhia_client::{KrakozhiaClient, ListSkillsParams};
+use krakozhia_artifacts::{
+    ArtifactKey, ArtifactStore, SkillBundleInput, pack_skills_bundle_tar_zst,
+};
 use krakozhia_protocol::lang::normalize_languages;
 use krakozhia_protocol::skill::{
     MAX_SKILL_FILE_BYTES, MAX_SKILL_FILES, MAX_SKILL_OVERLAY_BYTES, MAX_SKILL_TOTAL_BYTES,
-    ReviewSkillFileDigest, ReviewSkillFilePayload, ReviewSkillSummary, SKILL_MAIN_FILE,
-    SkillFrontmatter, UpsertReviewSkillRequest, compute_skill_content_hash,
-    normalize_path_patterns, parse_skill_frontmatter, validate_skill_lens, validate_skill_name,
+    ReviewSkillFileDigest, ReviewSkillFilePayload, SKILL_MAIN_FILE, SkillFrontmatter,
+    SkillsBundleEntry, compute_skill_content_hash, normalize_path_patterns,
+    parse_skill_frontmatter, validate_skill_lens, validate_skill_name,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Skills command group.
 #[derive(Debug, Subcommand)]
 pub enum SkillsCommand {
-    /// Validate and upload review skills from local directories.
-    Sync(SyncArgs),
-    /// List database-backed review skills.
-    List(ListArgs),
-    /// Show metadata and files for one review skill.
-    Show(ShowArgs),
-    /// Delete one database-backed review skill.
-    Delete(DeleteArgs),
+    /// Package all skills from a manifest JSON file into `skills/bundle.tar.zst`.
+    Upload(UploadArgs),
 }
 
-/// Arguments for `krakozhia skills sync`.
+/// Arguments for `krakozhia skills upload`.
 #[derive(Debug, Args)]
-pub struct SyncArgs {
-    /// Optional subset of skill names to sync.
-    pub names: Vec<String>,
-    /// Skills root directory or single skill directory (default `~/.agents/skills`).
-    #[arg(long)]
-    pub from: Option<String>,
-    /// Comma-separated subset of skill names to sync.
-    #[arg(long)]
-    pub only: Option<String>,
-    /// Optional project scope (empty or `general` means all projects).
-    #[arg(long)]
-    pub project: Option<String>,
-    /// Optional comma-separated language scopes (empty clears languages when set).
-    #[arg(long)]
-    pub languages: Option<String>,
-    /// Optional repeatable `**`-aware glob pattern or comma-separated list (single empty value clears path_patterns).
-    #[arg(long = "path-pattern")]
-    pub path_pattern: Vec<String>,
-    /// Optional repeatable specialist lens name or comma-separated list (single empty value clears lenses).
-    #[arg(long = "lens")]
-    pub lens: Vec<String>,
-    /// Optional Markdown file stored as overlay_md (empty clears overlay_md; allowed only when syncing 1 skill).
-    #[arg(long)]
-    pub overlay: Option<String>,
-    /// Set whether synced skills are enabled (`--enabled`, `--enabled=true`, or `--enabled=false`).
-    #[arg(
-        long,
-        require_equals = true,
-        num_args = 0..=1,
-        default_missing_value = "true"
-    )]
-    pub enabled: Option<bool>,
-    /// Delete remote skills absent from `--from` (full root sync only).
-    #[arg(long)]
-    pub prune: bool,
-    /// Validate and report planned changes without contacting or writing to the server.
+pub struct UploadArgs {
+    /// Path to the review skills manifest JSON file.
+    #[arg(long, default_value = "kb/review-skills.json")]
+    pub manifest: PathBuf,
+    /// Validate and pack the bundle locally without uploading to RustFS.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
-    /// Print sync summary as JSON.
+    /// Print summary as JSON.
     #[arg(long)]
     pub json: bool,
 }
 
-/// Arguments for `krakozhia skills list`.
-#[derive(Debug, Args)]
-pub struct ListArgs {
-    /// Filter by project.
-    #[arg(long)]
-    pub project: Option<String>,
-    /// Include general skills alongside `--project`.
-    #[arg(long = "include-general")]
-    pub include_general: bool,
-    /// Filter by comma-separated languages (or `none` for language-agnostic skills).
-    #[arg(long)]
-    pub languages: Option<String>,
-    /// Filter by specialist lens name.
-    #[arg(long)]
-    pub lens: Option<String>,
-    /// Include language-agnostic skills alongside `--languages`.
-    #[arg(long = "include-agnostic")]
-    pub include_agnostic: bool,
-    /// Include disabled skills.
-    #[arg(long = "include-disabled")]
-    pub include_disabled: bool,
-    /// Print skills as JSON.
-    #[arg(long)]
-    pub json: bool,
+#[derive(Debug, Deserialize)]
+struct BundleManifestFile {
+    skills: Vec<ManifestSkillEntry>,
 }
 
-/// Arguments for `krakozhia skills show`.
-#[derive(Debug, Args)]
-pub struct ShowArgs {
-    /// Skill name to inspect.
-    pub name: String,
-    /// Print full skill detail as JSON.
-    #[arg(long)]
-    pub json: bool,
-}
-
-/// Arguments for `krakozhia skills delete`.
-#[derive(Debug, Args)]
-pub struct DeleteArgs {
-    /// Skill name to delete.
-    pub name: String,
+#[derive(Debug, Deserialize)]
+struct ManifestSkillEntry {
+    name: String,
+    source: String,
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    languages: Vec<String>,
+    #[serde(default)]
+    path_patterns: Vec<String>,
+    #[serde(default)]
+    lenses: Vec<String>,
+    #[serde(default)]
+    overlay: String,
 }
 
 #[derive(Debug, Serialize)]
-struct SkillsSyncSummary {
-    created: usize,
-    updated: usize,
-    unchanged: usize,
-    deleted: usize,
+struct UploadSummary {
+    key: String,
+    skill_count: usize,
+    archive_bytes: usize,
     #[serde(skip_serializing_if = "is_false")]
     dry_run: bool,
     skills: Vec<String>,
-}
-
-struct LocalSkillPackage {
-    name: String,
-    files: Vec<ReviewSkillFilePayload>,
-}
-
-struct PreparedSync {
-    packages: Vec<LocalSkillPackage>,
-    meta: UpsertReviewSkillRequest,
-    prune: bool,
-}
-
-struct SkillDiscovery {
-    packages: Vec<LocalSkillPackage>,
-    single_skill_mode: bool,
 }
 
 struct SkillWalkState {
@@ -154,72 +80,97 @@ struct SkillWalkState {
     skill_md: Option<Vec<u8>>,
 }
 
-/// Runs `skills sync --dry-run` locally without contacting the server.
-pub fn execute_dry_run_sync(args: &SyncArgs, stdout: &mut (dyn Write + Send)) -> Result<()> {
-    let prepared = prepare_sync(args)?;
-    let summary = SkillsSyncSummary {
-        created: prepared.packages.len(),
-        updated: 0,
-        unchanged: 0,
-        deleted: 0,
-        dry_run: true,
-        skills: prepared.packages.into_iter().map(|pkg| pkg.name).collect(),
-    };
-    write_sync_summary(stdout, &summary, args.json)
+/// Validates and packs `skills/bundle.tar.zst` locally without uploading.
+pub fn execute_upload_dry_run(args: &UploadArgs, stdout: &mut (dyn Write + Send)) -> Result<()> {
+    let (bundle_bytes, summary) = build_bundle(&args.manifest, true)?;
+    let _ = bundle_bytes;
+    write_summary(stdout, &summary, args.json)
 }
 
-/// Dispatches a `skills` subcommand against `client`.
-pub async fn execute(
-    command: SkillsCommand,
-    client: &KrakozhiaClient,
+/// Validates, packs, and uploads `skills/bundle.tar.zst` to RustFS.
+pub async fn execute_upload(
+    args: &UploadArgs,
+    artifacts: &ArtifactStore,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
-    match command {
-        SkillsCommand::Sync(args) => run_sync(args, client, stdout).await,
-        SkillsCommand::List(args) => run_list(args, client, stdout).await,
-        SkillsCommand::Show(args) => run_show(args, client, stdout).await,
-        SkillsCommand::Delete(args) => run_delete(args, client, stdout).await,
+    let manifest_path = args.manifest.clone();
+    let (bundle_bytes, summary) =
+        tokio::task::spawn_blocking(move || build_bundle(&manifest_path, false)).await??;
+    let key = ArtifactKey::skills_bundle();
+    artifacts
+        .put_bytes(&key, bundle_bytes)
+        .await
+        .with_context(|| format!("upload {key} to RustFS"))?;
+    write_summary(stdout, &summary, args.json)
+}
+
+fn build_bundle(manifest_path: &Path, dry_run: bool) -> Result<(bytes::Bytes, UploadSummary)> {
+    let raw = fs::read_to_string(manifest_path)
+        .with_context(|| format!("read skills manifest {}", manifest_path.display()))?;
+    let manifest: BundleManifestFile =
+        serde_json::from_str(&raw).context("parse skills manifest JSON")?;
+    if manifest.skills.is_empty() {
+        bail!("skills manifest contains zero skills");
     }
-}
 
-async fn run_sync(
-    args: SyncArgs,
-    client: &KrakozhiaClient,
-    stdout: &mut (dyn Write + Send),
-) -> Result<()> {
-    let prepared = prepare_sync(&args)?;
-    let existing_list = client
-        .list_skills(&ListSkillsParams {
-            include_disabled: true,
-            ..Default::default()
-        })
-        .await?;
-    let existing_by_name: HashMap<&str, &ReviewSkillSummary> = existing_list
-        .iter()
-        .map(|sk| (sk.name.as_str(), sk))
-        .collect();
+    let manifest_abs = fs::canonicalize(manifest_path)
+        .with_context(|| format!("resolve manifest path {}", manifest_path.display()))?;
+    let repo_root = infer_repo_root(&manifest_abs);
+    let agents_skills = resolve_agents_skills_dir()?;
 
-    let mut summary = SkillsSyncSummary {
-        created: 0,
-        updated: 0,
-        unchanged: 0,
-        deleted: 0,
-        dry_run: false,
-        skills: Vec::with_capacity(prepared.packages.len()),
-    };
-    let mut local_names = HashSet::with_capacity(prepared.packages.len());
+    let mut inputs = Vec::with_capacity(manifest.skills.len());
+    let mut seen_names = BTreeSet::new();
+    let mut skill_names = Vec::with_capacity(manifest.skills.len());
 
-    for pkg in prepared.packages {
-        local_names.insert(pkg.name.clone());
-        summary.skills.push(pkg.name.clone());
+    for entry in &manifest.skills {
+        let name = validate_skill_name(&entry.name).map_err(|err| anyhow::anyhow!(err.message))?;
+        if !seen_names.insert(name.clone()) {
+            bail!("duplicate skill {name:?} in manifest");
+        }
+        let source_root = expand_manifest_path(&entry.source, &repo_root, &agents_skills)?;
+        let skill_dir = source_root.join(&name);
+        let resolved_dir = resolve_skill_dir(&skill_dir, &name)?;
 
-        let existing = existing_by_name.get(pkg.name.as_str()).copied();
-        let effective_overlay = match prepared.meta.overlay_md.as_deref() {
-            Some(overlay) => overlay,
-            None => existing.map_or("", |sk| sk.overlay_md.as_str()),
+        let mut walk = SkillWalkState {
+            files: Vec::new(),
+            total_bytes: 0,
+            skill_md: None,
         };
-        let meta_changed = existing.is_some_and(|sk| metadata_changed(&prepared.meta, sk));
-        let digests: Vec<ReviewSkillFileDigest> = pkg
+        walk_skill_dir(&name, &resolved_dir, &resolved_dir, &mut walk)?;
+        let Some(skill_md) = walk.skill_md else {
+            bail!("skill {name:?} missing {SKILL_MAIN_FILE}");
+        };
+        let fm = validate_skill_frontmatter(&name, &skill_md)?;
+        walk.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let overlay_md = if entry.overlay.trim().is_empty() {
+            String::new()
+        } else {
+            let overlay_path = expand_manifest_path(&entry.overlay, &repo_root, &agents_skills)?;
+            let text = fs::read_to_string(&overlay_path)
+                .with_context(|| format!("read overlay {}", overlay_path.display()))?;
+            let trimmed = text.trim().to_string();
+            if trimmed.len() > MAX_SKILL_OVERLAY_BYTES {
+                bail!("overlay for {name:?} exceeds {MAX_SKILL_OVERLAY_BYTES} bytes");
+            }
+            trimmed
+        };
+
+        let project = normalize_project(&entry.project)?;
+        let languages = if entry.languages.is_empty() {
+            Vec::new()
+        } else {
+            normalize_languages(&entry.languages).map_err(|err| anyhow::anyhow!(err.message))?
+        };
+        let path_patterns = if entry.path_patterns.is_empty() {
+            Vec::new()
+        } else {
+            normalize_path_patterns(&entry.path_patterns)
+                .map_err(|err| anyhow::anyhow!(err.message))?
+        };
+        let lenses = normalize_lenses(&entry.lenses)?;
+
+        let digests: Vec<ReviewSkillFileDigest> = walk
             .files
             .iter()
             .map(|f| ReviewSkillFileDigest {
@@ -228,490 +179,116 @@ async fn run_sync(
                 sha256: f.sha256.clone(),
             })
             .collect();
-        let local_hash = compute_skill_content_hash(effective_overlay, &digests);
+        let content_hash = compute_skill_content_hash(&overlay_md, &digests);
 
-        if let Some(sk) = existing
-            && sk.file_count > 0
-            && local_hash == sk.content_hash
-            && !meta_changed
-        {
-            summary.unchanged += 1;
-            continue;
-        }
-        if existing.is_some() {
-            summary.updated += 1;
-        } else {
-            summary.created += 1;
-        }
-
-        let mut req = prepared.meta.clone();
-        req.files = pkg.files;
-        client
-            .upsert_skill(&pkg.name, &req)
-            .await
-            .with_context(|| format!("sync skill {:?}", pkg.name))?;
+        skill_names.push(name.clone());
+        inputs.push(SkillBundleInput {
+            meta: SkillsBundleEntry {
+                name,
+                description: fm.description,
+                project,
+                languages,
+                path_patterns,
+                lenses,
+                overlay_md,
+                content_hash,
+            },
+            files: walk.files,
+        });
     }
 
-    if prepared.prune {
-        for remote in &existing_list {
-            if local_names.contains(&remote.name) {
-                continue;
-            }
-            summary.deleted += 1;
-            client
-                .delete_skill(&remote.name)
-                .await
-                .with_context(|| format!("prune skill {:?}", remote.name))?;
-        }
-    }
-
-    write_sync_summary(stdout, &summary, args.json)
+    inputs.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+    skill_names.sort();
+    let bundle_bytes = pack_skills_bundle_tar_zst(&inputs).context("pack skills bundle")?;
+    let summary = UploadSummary {
+        key: ArtifactKey::skills_bundle().to_string(),
+        skill_count: inputs.len(),
+        archive_bytes: bundle_bytes.len(),
+        dry_run,
+        skills: skill_names,
+    };
+    Ok((bundle_bytes, summary))
 }
 
-fn metadata_changed(meta: &UpsertReviewSkillRequest, existing: &ReviewSkillSummary) -> bool {
-    let project_changed = meta
-        .project
-        .as_deref()
-        .is_some_and(|want| want != existing.project);
-    let langs_changed = meta
-        .languages
-        .as_ref()
-        .is_some_and(|want| want != &existing.languages);
-    let paths_changed = meta
-        .path_patterns
-        .as_ref()
-        .is_some_and(|want| want != &existing.path_patterns);
-    let lenses_changed = meta
-        .lenses
-        .as_ref()
-        .is_some_and(|want| want != &existing.lenses);
-    let enabled_changed = meta.enabled.is_some_and(|want| want != existing.enabled);
-    project_changed || langs_changed || paths_changed || lenses_changed || enabled_changed
-}
-
-fn write_sync_summary(
+fn write_summary(
     stdout: &mut (dyn Write + Send),
-    summary: &SkillsSyncSummary,
-    json_out: bool,
+    summary: &UploadSummary,
+    json: bool,
 ) -> Result<()> {
-    if json_out {
-        writeln!(stdout, "{}", serde_json::to_string(summary)?)?;
+    if json {
+        writeln!(stdout, "{}", serde_json::to_string_pretty(summary)?)?;
         return Ok(());
     }
     let prefix = if summary.dry_run { "[dry-run] " } else { "" };
     writeln!(
         stdout,
-        "{prefix}skills sync complete: created={} updated={} unchanged={} deleted={}",
-        summary.created, summary.updated, summary.unchanged, summary.deleted
+        "{prefix}skills bundle ready: key={} skills={} bytes={}",
+        summary.key, summary.skill_count, summary.archive_bytes
     )?;
     Ok(())
 }
 
-fn prepare_sync(args: &SyncArgs) -> Result<PreparedSync> {
-    let (requested, explicit_selection) =
-        parse_requested_skill_names(&args.names, args.only.as_deref())?;
-
-    let project_set = args.project.is_some();
-    let langs_set = args.languages.is_some();
-    let paths_set = !args.path_pattern.is_empty();
-    let lenses_set = !args.lens.is_empty();
-    let overlay_set = args.overlay.is_some();
-    let enabled_set = args.enabled.is_some();
-
-    if args.prune
-        && (explicit_selection
-            || project_set
-            || langs_set
-            || paths_set
-            || lenses_set
-            || overlay_set
-            || enabled_set)
+fn infer_repo_root(manifest_abs: &Path) -> PathBuf {
+    let parent = manifest_abs.parent().unwrap_or(manifest_abs);
+    if parent.file_name().and_then(|s| s.to_str()) == Some("kb")
+        && let Some(grand) = parent.parent()
     {
-        bail!(
-            "--prune requires an unscoped full root sync and cannot be combined with skill names, --only, --project, --languages, --path-pattern, --lens, --overlay, or --enabled"
-        );
+        return grand.to_path_buf();
     }
+    parent.to_path_buf()
+}
 
-    let src_dir = match args
-        .from
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
+fn resolve_agents_skills_dir() -> Result<PathBuf> {
+    if let Ok(explicit) = std::env::var("AGENTS_SKILLS")
+        && !explicit.trim().is_empty()
     {
-        Some(dir) => PathBuf::from(dir),
-        None => default_skills_source_dir()?,
-    };
-
-    let discovery = discover_local_skill_packages(&src_dir, &requested)?;
-    if args.prune && (discovery.single_skill_mode || discovery.packages.is_empty()) {
-        bail!("--prune requires a skills root directory containing at least 1 local skill");
+        return Ok(PathBuf::from(explicit.trim()));
     }
-
-    let mut meta = UpsertReviewSkillRequest::default();
-    if let Some(raw_project) = &args.project {
-        meta.project = Some(normalize_project(raw_project)?);
-    }
-    if let Some(raw_langs) = &args.languages {
-        meta.languages = Some(parse_languages(raw_langs)?);
-    }
-    if paths_set {
-        let parsed = parse_skill_scope_flag(&args.path_pattern, "--path-pattern")?;
-        meta.path_patterns =
-            Some(normalize_path_patterns(&parsed).map_err(|err| anyhow::anyhow!(err.message))?);
-    }
-    if lenses_set {
-        let parsed = parse_skill_scope_flag(&args.lens, "--lens")?;
-        meta.lenses = Some(normalize_lenses(&parsed)?);
-    }
-    if let Some(raw_overlay_path) = &args.overlay {
-        if discovery.packages.len() != 1 {
-            bail!(
-                "--overlay requires exactly 1 selected skill (matched {})",
-                discovery.packages.len()
-            );
-        }
-        let trimmed_path = raw_overlay_path.trim();
-        let overlay_md = if trimmed_path.is_empty() {
-            String::new()
-        } else {
-            let content = fs::read_to_string(trimmed_path)
-                .with_context(|| format!("read --overlay {trimmed_path}"))?;
-            let trimmed = content.trim().to_string();
-            if trimmed.len() > MAX_SKILL_OVERLAY_BYTES {
-                bail!("overlay exceeds {MAX_SKILL_OVERLAY_BYTES} bytes");
-            }
-            trimmed
-        };
-        meta.overlay_md = Some(overlay_md);
-    }
-    if let Some(flag) = args.enabled {
-        meta.enabled = Some(flag);
-    }
-
-    Ok(PreparedSync {
-        packages: discovery.packages,
-        meta,
-        prune: args.prune,
-    })
-}
-
-async fn run_list(
-    args: ListArgs,
-    client: &KrakozhiaClient,
-    stdout: &mut (dyn Write + Send),
-) -> Result<()> {
-    let mut language_agnostic_only = false;
-    let mut languages = Vec::new();
-    if let Some(raw) = &args.languages {
-        if raw.trim().eq_ignore_ascii_case("none") {
-            language_agnostic_only = true;
-        } else {
-            languages = parse_languages(raw)?;
-        }
-    }
-
-    let skills = client
-        .list_skills(&ListSkillsParams {
-            project: args.project.map(|v| v.trim().to_string()),
-            include_general: args.include_general,
-            languages,
-            lens: args.lens.map(|v| v.trim().to_string()),
-            include_agnostic: args.include_agnostic,
-            language_agnostic_only,
-            include_disabled: args.include_disabled,
-        })
-        .await?;
-
-    if args.json {
-        writeln!(stdout, "{}", serde_json::to_string(&skills)?)?;
-        return Ok(());
-    }
-    if skills.is_empty() {
-        writeln!(stdout, "no review skills found")?;
-        return Ok(());
-    }
-    for sk in &skills {
-        let scope = if sk.project.is_empty() {
-            "general"
-        } else {
-            sk.project.as_str()
-        };
-        let lang_label = if sk.languages.is_empty() {
-            "any".to_string()
-        } else {
-            sk.languages.join(",")
-        };
-        let state = if sk.enabled { "enabled" } else { "disabled" };
-        let mut extra = String::new();
-        if !sk.path_patterns.is_empty() {
-            extra.push_str("\tpaths=");
-            extra.push_str(&sk.path_patterns.join(","));
-        }
-        if !sk.lenses.is_empty() {
-            extra.push_str("\tlenses=");
-            extra.push_str(&sk.lenses.join(","));
-        }
-        let short_hash = &sk.content_hash[..sk.content_hash.len().min(12)];
-        writeln!(
-            stdout,
-            "{}\t{}\tproject={}\tlangs={}{}\tfiles={}\thash={}",
-            sk.name, state, scope, lang_label, extra, sk.file_count, short_hash
-        )?;
-    }
-    Ok(())
-}
-
-async fn run_show(
-    args: ShowArgs,
-    client: &KrakozhiaClient,
-    stdout: &mut (dyn Write + Send),
-) -> Result<()> {
-    let detail = client.get_skill(&args.name).await?;
-    if args.json {
-        writeln!(stdout, "{}", serde_json::to_string(&detail)?)?;
-        return Ok(());
-    }
-    let sk = &detail.skill;
-    let project = if sk.project.is_empty() {
-        "general"
-    } else {
-        sk.project.as_str()
-    };
-    let langs = if sk.languages.is_empty() {
-        "any".to_string()
-    } else {
-        sk.languages.join(",")
-    };
-    let paths = if sk.path_patterns.is_empty() {
-        "any".to_string()
-    } else {
-        sk.path_patterns.join(",")
-    };
-    let lenses = if sk.lenses.is_empty() {
-        "any".to_string()
-    } else {
-        sk.lenses.join(",")
-    };
-    writeln!(
-        stdout,
-        "name: {}\ndescription: {}\nproject: {}\nlanguages: {}\npath_patterns: {}\nlenses: {}\nenabled: {}\ncontent_hash: {}\nfiles: {} ({} bytes)",
-        sk.name,
-        sk.description,
-        project,
-        langs,
-        paths,
-        lenses,
-        sk.enabled,
-        sk.content_hash,
-        sk.file_count,
-        sk.total_bytes
-    )?;
-    if !sk.overlay_md.is_empty() {
-        writeln!(stdout, "\n--- overlay_md ---\n{}", sk.overlay_md)?;
-    }
-    writeln!(stdout, "\n--- files ---")?;
-    for file in &detail.files {
-        let exec_tag = if file.executable { " (exec)" } else { "" };
-        let short_sha = &file.sha256[..file.sha256.len().min(12)];
-        writeln!(
-            stdout,
-            "  {}{exec_tag} ({} bytes, sha256={short_sha})",
-            file.rel_path,
-            file.content.len()
-        )?;
-    }
-    Ok(())
-}
-
-async fn run_delete(
-    args: DeleteArgs,
-    client: &KrakozhiaClient,
-    stdout: &mut (dyn Write + Send),
-) -> Result<()> {
-    client.delete_skill(&args.name).await?;
-    writeln!(stdout, "deleted review skill {:?}", args.name)?;
-    Ok(())
-}
-
-fn default_skills_source_dir() -> Result<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("could not resolve home directory; pass --from"))?;
+        .ok_or_else(|| anyhow::anyhow!("cannot resolve HOME or AGENTS_SKILLS"))?;
     Ok(PathBuf::from(home).join(".agents").join("skills"))
 }
 
-fn parse_requested_skill_names(args: &[String], only: Option<&str>) -> Result<(Vec<String>, bool)> {
-    let mut set = BTreeSet::new();
-    for arg in args {
-        let trimmed = arg.trim();
-        if !trimmed.is_empty() {
-            let norm = validate_skill_name(trimmed).map_err(|err| anyhow::anyhow!(err.message))?;
-            set.insert(norm);
-        }
+fn expand_manifest_path(raw: &str, repo_root: &Path, agents_skills: &Path) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("manifest path entry must not be empty");
     }
-    if let Some(raw_only) = only {
-        for item in raw_only.split(',') {
-            let trimmed = item.trim();
-            if !trimmed.is_empty() {
-                let norm =
-                    validate_skill_name(trimmed).map_err(|err| anyhow::anyhow!(err.message))?;
-                set.insert(norm);
-            }
-        }
+    if let Some(rest) = trimmed.strip_prefix("$AGENTS_SKILLS") {
+        let suffix = rest.trim_start_matches('/');
+        return Ok(if suffix.is_empty() {
+            agents_skills.to_path_buf()
+        } else {
+            agents_skills.join(suffix)
+        });
     }
-    let explicit = !args.is_empty() || only.is_some();
-    if explicit && set.is_empty() {
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(repo_root.join(path))
+    }
+}
+
+fn resolve_skill_dir(skill_dir: &Path, name: &str) -> Result<PathBuf> {
+    let lmeta = fs::symlink_metadata(skill_dir)
+        .with_context(|| format!("skill {name:?} not found at {}", skill_dir.display()))?;
+    let resolved = if lmeta.file_type().is_symlink() {
+        fs::canonicalize(skill_dir)
+            .with_context(|| format!("resolve skill symlink {}", skill_dir.display()))?
+    } else {
+        skill_dir.to_path_buf()
+    };
+    let meta = fs::metadata(&resolved)
+        .with_context(|| format!("stat skill directory {}", resolved.display()))?;
+    if !meta.is_dir() {
         bail!(
-            "skill selection cannot be empty; omit --only and positional arguments to sync all skills"
+            "skill {name:?} at {} is not a directory",
+            resolved.display()
         );
     }
-    Ok((set.into_iter().collect(), explicit))
-}
-
-fn parse_skill_scope_flag(raw: &[String], flag_name: &str) -> Result<Vec<String>> {
-    if raw.len() == 1 && raw[0].trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out = Vec::new();
-    for entry in raw {
-        let parts: Vec<String> = entry
-            .split(',')
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
-            .collect();
-        if parts.is_empty() {
-            bail!("{flag_name} cannot mix empty values with scope entries");
-        }
-        out.extend(parts);
-    }
-    Ok(out)
-}
-
-fn discover_local_skill_packages(raw_from: &Path, requested: &[String]) -> Result<SkillDiscovery> {
-    let meta = fs::metadata(raw_from)
-        .with_context(|| format!("skills path {:?} is not a readable directory", raw_from))?;
-    if !meta.is_dir() {
-        bail!("skills path {:?} is not a readable directory", raw_from);
-    }
-    let abs_from = fs::canonicalize(raw_from)
-        .with_context(|| format!("resolve skills path {:?}", raw_from))?;
-
-    let single_skill_file = abs_from.join(SKILL_MAIN_FILE);
-    match fs::metadata(&single_skill_file) {
-        Ok(skill_meta) => {
-            if skill_meta.is_dir() {
-                bail!(
-                    "{SKILL_MAIN_FILE} at {:?} is a directory, want regular file",
-                    single_skill_file
-                );
-            }
-            let logical_from = std::path::absolute(raw_from)
-                .with_context(|| format!("resolve skills path {:?}", raw_from))?;
-            let base = logical_from
-                .file_name()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| anyhow::anyhow!("invalid single skill directory {:?}", raw_from))?;
-            let name = validate_skill_name(base).map_err(|err| anyhow::anyhow!(err.message))?;
-            if !requested.is_empty() && (requested.len() != 1 || requested[0] != name) {
-                bail!(
-                    "single skill directory {name:?} does not match requested skills {requested:?}"
-                );
-            }
-            let pkg = load_local_skill_package(&name, &abs_from)?;
-            return Ok(SkillDiscovery {
-                packages: vec![pkg],
-                single_skill_mode: true,
-            });
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err).with_context(|| format!("stat {:?}", single_skill_file)),
-    }
-
-    let mut found_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for entry_res in fs::read_dir(&abs_from)? {
-        let entry = entry_res?;
-        let dir_name = entry.file_name().to_string_lossy().into_owned();
-        if dir_name.starts_with('.') || dir_name.eq_ignore_ascii_case("krakozhia") {
-            continue;
-        }
-        let entry_path = entry.path();
-        let lmeta =
-            fs::symlink_metadata(&entry_path).with_context(|| format!("lstat {:?}", entry_path))?;
-        let resolved = if lmeta.file_type().is_symlink() {
-            fs::canonicalize(&entry_path)
-                .with_context(|| format!("resolve skill symlink {:?}", entry_path))?
-        } else {
-            entry_path
-        };
-        let rmeta = fs::metadata(&resolved)
-            .with_context(|| format!("stat skill directory {:?}", resolved))?;
-        if !rmeta.is_dir() {
-            continue;
-        }
-        let skill_file = resolved.join(SKILL_MAIN_FILE);
-        match fs::metadata(&skill_file) {
-            Ok(skill_meta) => {
-                if skill_meta.is_dir() {
-                    bail!(
-                        "{SKILL_MAIN_FILE} at {:?} is a directory, want regular file",
-                        skill_file
-                    );
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err).with_context(|| format!("stat {:?}", skill_file)),
-        }
-        let norm = validate_skill_name(&dir_name).map_err(|err| {
-            anyhow::anyhow!("invalid skill directory {dir_name:?}: {}", err.message)
-        })?;
-        if let Some(prev) = found_dirs.insert(norm.clone(), resolved.clone()) {
-            bail!(
-                "duplicate skill name {norm:?}: {:?} collides with {:?}",
-                resolved,
-                prev
-            );
-        }
-    }
-
-    let names: Vec<String> = if requested.is_empty() {
-        found_dirs.keys().cloned().collect()
-    } else {
-        requested.to_vec()
-    };
-    let mut packages = Vec::with_capacity(names.len());
-    for name in names {
-        let Some(dir) = found_dirs.get(&name) else {
-            bail!(
-                "skill {name:?} with {SKILL_MAIN_FILE} not found under {:?}",
-                abs_from
-            );
-        };
-        packages.push(load_local_skill_package(&name, dir)?);
-    }
-
-    Ok(SkillDiscovery {
-        packages,
-        single_skill_mode: false,
-    })
-}
-
-fn load_local_skill_package(name: &str, skill_dir: &Path) -> Result<LocalSkillPackage> {
-    let mut state = SkillWalkState {
-        files: Vec::new(),
-        total_bytes: 0,
-        skill_md: None,
-    };
-    walk_skill_dir(name, skill_dir, skill_dir, &mut state)?;
-    let Some(skill_md) = state.skill_md else {
-        bail!("skill {name:?} missing {SKILL_MAIN_FILE}");
-    };
-    validate_skill_frontmatter(name, &skill_md)?;
-    state.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    Ok(LocalSkillPackage {
-        name: name.to_string(),
-        files: state.files,
-    })
+    Ok(resolved)
 }
 
 fn walk_skill_dir(
@@ -827,11 +404,6 @@ fn normalize_project(raw: &str) -> Result<String> {
         bail!("project name {trimmed:?} cannot contain '/', '#', or whitespace");
     }
     Ok(trimmed.to_string())
-}
-
-fn parse_languages(raw: &str) -> Result<Vec<String>> {
-    let items: Vec<String> = raw.split(',').map(str::to_string).collect();
-    normalize_languages(&items).map_err(|err| anyhow::anyhow!(err.message))
 }
 
 fn normalize_lenses(raw: &[String]) -> Result<Vec<String>> {

@@ -14,15 +14,18 @@ path = "src/lib.rs"
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
+chrono.workspace = true
 clap.workspace = true
 hex.workspace = true
-krakozhia-client = { path = "../client" }
-krakozhia-impact = { path = "../impact" }
-krakozhia-protocol = { path = "../protocol" }
+krakozhia-artifacts = { path = "../artifacts" }
+krakozhia-protocol = { path = "../protocol", features = ["temporal-client"] }
+krakozhia-review-graph = { path = "../review-graph" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["io-util", "process"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

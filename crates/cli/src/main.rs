@@ -6,12 +6,15 @@ use krakozhia::{RunEnv, run};
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let env_url = std::env::var("KRAKOZHIA_URL").ok();
+    let temporal_address = std::env::var("KRAKOZHIA_TEMPORAL_ADDRESS").ok();
+    let temporal_namespace = std::env::var("KRAKOZHIA_TEMPORAL_NAMESPACE").ok();
+    let s3_endpoint = std::env::var("KRAKOZHIA_S3_ENDPOINT").ok();
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let mut env = RunEnv {
-        env_url: env_url.as_deref(),
-        config_path: None,
+        temporal_address: temporal_address.as_deref(),
+        temporal_namespace: temporal_namespace.as_deref(),
+        s3_endpoint: s3_endpoint.as_deref(),
         stdout: &mut stdout,
         stderr: &mut stderr,
     };

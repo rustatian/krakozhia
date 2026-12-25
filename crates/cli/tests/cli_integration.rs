@@ -4,15 +4,21 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use common::{CwdGuard, MockResponse, init_repo, run_cli, run_git, spawn_mock_server};
+use common::{init_repo, run_cli, run_git};
 use krakozhia::gitdiff::{ReviewOptions, collect_review_snapshot};
-use krakozhia_protocol::review::{FileChangeType, MAX_REVIEW_FILE_BYTES, SnapshotOrigin};
+use krakozhia_artifacts::MAX_SNAPSHOT_FILE_BYTES;
+use krakozhia_protocol::review::{FileChangeType, SnapshotOrigin};
 use tempfile::TempDir;
 
 fn init_test_repo() -> TempDir {
     let tmp = init_repo();
     fs::write(tmp.path().join("README.md"), "hello\n").expect("write readme");
-    run_git(tmp.path(), &["add", "README.md"]);
+    fs::write(tmp.path().join("unchanged.rs"), "pub fn base() {}\n").expect("write unchanged");
+    fs::write(tmp.path().join(".gitignore"), "ignored.log\n").expect("write gitignore");
+    run_git(
+        tmp.path(),
+        &["add", "README.md", "unchanged.rs", ".gitignore"],
+    );
     run_git(tmp.path(), &["commit", "-m", "initial commit"]);
     tmp
 }
@@ -28,15 +34,16 @@ fn write_skill(root: &Path, name: &str, description: &str) {
 }
 
 #[tokio::test]
-async fn gitdiff_collects_committed_range_and_working_tree_and_omits_lockfile_binary_too_large() {
+async fn gitdiff_collects_full_repo_before_diff_and_skips_ignored_and_oversized() {
     let repo = init_test_repo();
     let base_sha = run_git(repo.path(), &["rev-parse", "HEAD"]);
 
     run_git(repo.path(), &["checkout", "-b", "feat/snapshot"]);
     fs::write(repo.path().join("app.rs"), "fn main() {}\n").expect("write app.rs");
+    fs::write(repo.path().join("README.md"), "updated\n").expect("modify readme");
     fs::write(repo.path().join("Cargo.lock"), "version = 4\n").expect("write Cargo.lock");
     fs::write(repo.path().join("bin.dat"), b"abc\0def").expect("write bin.dat");
-    let oversized = "x".repeat(MAX_REVIEW_FILE_BYTES + 1);
+    let oversized = "x".repeat(MAX_SNAPSHOT_FILE_BYTES + 1);
     fs::write(repo.path().join("big.txt"), &oversized).expect("write big.txt");
     run_git(repo.path(), &["add", "."]);
     run_git(repo.path(), &["commit", "-m", "feat: add snapshot files"]);
@@ -48,23 +55,47 @@ async fn gitdiff_collects_committed_range_and_working_tree_and_omits_lockfile_bi
         ..Default::default()
     })
     .await
-    .expect("collect committed range snapshot");
+    .expect("collect committed snapshot");
 
     assert_eq!(committed.snapshot_origin, SnapshotOrigin::Commit);
-    let by_path: HashMap<&str, _> = committed
-        .files
+    let repo_paths: HashMap<&str, &[u8]> = committed
+        .snapshot_input
+        .repo_files
+        .iter()
+        .map(|f| (f.rel_path.as_str(), f.content.as_slice()))
+        .collect();
+    // Unchanged tracked file is included for full-repo rg context.
+    assert_eq!(repo_paths["unchanged.rs"], b"pub fn base() {}\n");
+    assert_eq!(repo_paths["app.rs"], b"fn main() {}\n");
+    assert!(!repo_paths.contains_key("Cargo.lock"));
+    assert!(!repo_paths.contains_key("bin.dat"));
+    assert!(!repo_paths.contains_key("big.txt"));
+    assert!(committed.snapshot_input.meta.skipped_repo_files >= 3);
+
+    let before_paths: HashMap<&str, &[u8]> = committed
+        .snapshot_input
+        .before_files
+        .iter()
+        .map(|f| (f.rel_path.as_str(), f.content.as_slice()))
+        .collect();
+    assert_eq!(before_paths["README.md"], b"hello\n");
+    assert!(!before_paths.contains_key("app.rs"));
+    assert!(committed.snapshot_input.diff_patch.contains("+++ b/app.rs"));
+
+    let changed_by_path: HashMap<&str, _> = committed
+        .snapshot_input
+        .meta
+        .changed_files
         .iter()
         .map(|f| (f.path.as_str(), f))
         .collect();
-    assert_eq!(by_path["app.rs"].omitted_reason, "");
-    assert_eq!(by_path["app.rs"].after_content, "fn main() {}\n");
-    assert!(by_path["app.rs"].unified_diff.contains("+++ b/app.rs"));
-    assert_eq!(by_path["Cargo.lock"].omitted_reason, "lockfile");
-    assert_eq!(by_path["bin.dat"].omitted_reason, "binary");
-    assert_eq!(by_path["big.txt"].omitted_reason, "too_large");
+    assert_eq!(changed_by_path["Cargo.lock"].omitted_reason, "lockfile");
+    assert_eq!(changed_by_path["bin.dat"].omitted_reason, "binary");
+    assert_eq!(changed_by_path["big.txt"].omitted_reason, "too_large");
 
-    fs::write(repo.path().join("README.md"), "updated\n").expect("modify readme");
+    // Working-tree mode includes untracked non-ignored files and excludes ignored files.
     fs::write(repo.path().join("untracked.rs"), "pub fn hi() {}\n").expect("write untracked");
+    fs::write(repo.path().join("ignored.log"), "noise\n").expect("write ignored");
     let wt = collect_review_snapshot(&ReviewOptions {
         work_dir: Some(repo.path().to_path_buf()),
         working_tree: true,
@@ -72,23 +103,26 @@ async fn gitdiff_collects_committed_range_and_working_tree_and_omits_lockfile_bi
         ..Default::default()
     })
     .await
-    .expect("collect working tree snapshot");
+    .expect("collect working-tree snapshot");
 
     assert_eq!(wt.snapshot_origin, SnapshotOrigin::WorkingTree);
-    let wt_by_path: HashMap<&str, _> = wt.files.iter().map(|f| (f.path.as_str(), f)).collect();
-    assert_eq!(
-        wt_by_path["README.md"].change_type,
-        FileChangeType::Modified
+    let wt_repo: HashMap<&str, &[u8]> = wt
+        .snapshot_input
+        .repo_files
+        .iter()
+        .map(|f| (f.rel_path.as_str(), f.content.as_slice()))
+        .collect();
+    assert_eq!(wt_repo["untracked.rs"], b"pub fn hi() {}\n");
+    assert_eq!(wt_repo["unchanged.rs"], b"pub fn base() {}\n");
+    assert!(!wt_repo.contains_key("ignored.log"));
+    assert!(wt.snapshot_input.diff_patch.contains("+++ b/untracked.rs"));
+    assert!(
+        wt.snapshot_input
+            .meta
+            .changed_files
+            .iter()
+            .any(|f| f.path == "untracked.rs" && f.change_type == FileChangeType::Added)
     );
-    assert_eq!(wt_by_path["README.md"].after_content, "updated\n");
-    assert_eq!(
-        wt_by_path["untracked.rs"].change_type,
-        FileChangeType::Added
-    );
-    assert_eq!(wt_by_path["untracked.rs"].after_content, "pub fn hi() {}\n");
-    assert_eq!(wt_by_path["Cargo.lock"].omitted_reason, "lockfile");
-    assert_eq!(wt_by_path["bin.dat"].omitted_reason, "binary");
-    assert_eq!(wt_by_path["big.txt"].omitted_reason, "too_large");
 }
 
 #[tokio::test]
@@ -117,232 +151,52 @@ async fn gitdiff_blocks_secret_in_changed_file_before_upload() {
 }
 
 #[tokio::test]
-async fn skills_sync_parses_exact_sync_review_skills_sh_flags_including_empty_strings() {
+async fn skills_upload_dry_run_packs_manifest_with_overlay() {
     let tmp = TempDir::new().expect("create tempdir");
     let skills_root = tmp.path().join("skills");
-    write_skill(&skills_root, "docs-and-pr-rules", "Docs rules");
+    write_skill(&skills_root, "rust-rules", "Rust rules");
     write_skill(&skills_root, "swift-testing-pro", "Swift testing");
     let overlay_path = tmp.path().join("swift-testing-pro.md");
     fs::write(&overlay_path, "Overlay guidance\n").expect("write overlay");
 
-    let out1 = run_cli(
-        &[
-            "skills",
-            "sync",
-            "--from",
-            skills_root.to_str().expect("utf8 path"),
-            "--only",
-            "docs-and-pr-rules",
-            "--enabled=true",
-            "--languages",
-            "",
-            "--path-pattern",
-            "**/*.md,**/*.mdx,.github/**",
-            "--lens",
-            "codex,standards-simplification,infra-ops",
-            "--dry-run",
-            "--json",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        out1.result.is_ok(),
-        "sync docs-and-pr-rules failed: {:?}",
-        out1.result
-    );
-    let v1: serde_json::Value = serde_json::from_str(&out1.stdout).expect("parse dry-run json");
-    assert_eq!(v1["dry_run"], true);
-    assert_eq!(v1["skills"], serde_json::json!(["docs-and-pr-rules"]));
-
-    let out2 = run_cli(
-        &[
-            "skills",
-            "sync",
-            "--from",
-            skills_root.to_str().expect("utf8 path"),
-            "--only",
-            "swift-testing-pro",
-            "--enabled=true",
-            "--project",
-            "rapira",
-            "--languages",
-            "swift",
-            "--path-pattern",
-            "",
-            "--lens",
-            "codex,tests-verification",
-            "--overlay",
-            overlay_path.to_str().expect("utf8 path"),
-            "--dry-run",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        out2.result.is_ok(),
-        "sync swift-testing-pro failed: {:?}",
-        out2.result
-    );
-    assert!(
-        out2.stdout.contains("[dry-run]"),
-        "expected [dry-run] in {}",
-        out2.stdout
-    );
-}
-
-#[tokio::test]
-async fn skills_delete_prints_not_found_error_and_exits_nonzero_on_404() {
-    let (base_url, recorded) = spawn_mock_server(|req| {
-        if req.method == "DELETE" && req.target == "/api/v1/skills/m10-performance" {
-            return MockResponse {
-                status: "404 Not Found",
-                content_type: "application/json",
-                body: r#"{"error":{"code":"not_found","message":"review skill \"m10-performance\" not found"}}"#.to_string(),
-            };
-        }
-        MockResponse {
-            status: "500 Internal Server Error",
-            content_type: "text/plain",
-            body: "unexpected request".to_string(),
-        }
-    })
-    .await;
-
-    let out = run_cli(
-        &["--url", &base_url, "skills", "delete", "m10-performance"],
-        None,
-    )
-    .await;
-
-    let err = out.result.expect_err("delete 404 must return error");
-    assert!(
-        err.to_string().to_ascii_lowercase().contains("not found"),
-        "expected 'not found' in error: {err}"
-    );
-    let reqs = recorded.lock().expect("lock recorded");
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0].method, "DELETE");
-    assert_eq!(reqs[0].target, "/api/v1/skills/m10-performance");
-}
-
-#[tokio::test]
-async fn review_push_and_watch_sse_and_healthcheck_roundtrip() {
-    let (base_url, recorded) = spawn_mock_server(|req| match (req.method.as_str(), req.target.as_str()) {
-        ("GET", "/healthz") => MockResponse {
-            status: "200 OK",
-            content_type: "application/json",
-            body: r#"{"status":"ok","database":"ok"}"#.to_string(),
-        },
-        ("POST", "/api/v1/reviews") => MockResponse {
-            status: "201 Created",
-            content_type: "application/json",
-            body: serde_json::json!({
-                "review_id": "rev_123",
-                "project": "demo",
-                "revision": 1,
-                "status": "draft",
-                "url": "https://kb.lab.rustatian.me/reviews/rev_123",
-                "files": [{
-                    "id": 1,
-                    "path": "main.rs",
-                    "change_type": "added",
-                    "added_lines": 1,
-                    "deleted_lines": 0,
-                    "hunks": []
-                }]
-            })
-            .to_string(),
-        },
-        ("GET", "/api/v1/reviews/rev_123/events?role=agent") => {
-            let sse = concat!(
-                "event: initial_state\n",
-                "data: {\"review_id\":\"rev_123\",\"review_status\":\"open\",\"current_revision\":1,\"agent_status\":\"listening\",\"watchers\":0}\n\n",
-                "event: audit.updated\n",
-                "data: {\"event\":\"audit.updated\",\"review_id\":\"rev_123\",\"revision\":1,\"audit_id\":\"aud_1\",\"audit_status\":\"reviewing\"}\n\n",
-                "event: agent_review.ready_for_triage\n",
-                "data: {\"event\":\"agent_review.ready_for_triage\",\"review_id\":\"rev_123\",\"revision\":1,\"audit_id\":\"aud_1\",\"audit_status\":\"awaiting_triage\"}\n\n"
-            );
-            MockResponse {
-                status: "200 OK",
-                content_type: "text/event-stream",
-                body: sse.to_string(),
+    let manifest_path = tmp.path().join("review-skills.json");
+    let manifest_json = serde_json::json!({
+        "skills": [
+            {
+                "name": "rust-rules",
+                "source": skills_root.to_str().unwrap(),
+                "languages": ["rust"],
+                "lenses": ["codex", "correctness-security"]
+            },
+            {
+                "name": "swift-testing-pro",
+                "source": skills_root.to_str().unwrap(),
+                "languages": ["swift"],
+                "path_patterns": ["**/*Tests.swift"],
+                "lenses": ["codex", "tests-verification"],
+                "overlay": overlay_path.to_str().unwrap()
             }
-        }
-        _ => MockResponse {
-            status: "404 Not Found",
-            content_type: "application/json",
-            body: r#"{"error":{"code":"not_found","message":"route not found"}}"#.to_string(),
-        },
-    })
-    .await;
-
-    let health_url = format!("{base_url}/healthz");
-    let hc = run_cli(&["healthcheck", "--url", &health_url], None).await;
-    assert!(hc.result.is_ok(), "healthcheck failed: {:?}", hc.result);
-
-    let repo = init_test_repo();
-    run_git(repo.path(), &["checkout", "-b", "feat/roundtrip"]);
-    fs::write(repo.path().join("main.rs"), "fn main() {}\n").expect("write main.rs");
-    run_git(repo.path(), &["add", "main.rs"]);
-    run_git(repo.path(), &["commit", "-m", "feat: add main"]);
-
-    let prev_dir = CwdGuard(std::env::current_dir().expect("current dir"));
-    std::env::set_current_dir(repo.path()).expect("chdir temp repo");
-    let push = run_cli(
-        &[
-            "--url",
-            &base_url,
-            "review",
-            "push",
-            "--project",
-            "demo",
-            "--json",
-        ],
-        None,
+        ]
+    });
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest_json).unwrap(),
     )
+    .expect("write manifest");
+
+    let out = run_cli(&[
+        "skills",
+        "upload",
+        "--manifest",
+        manifest_path.to_str().unwrap(),
+        "--dry-run",
+        "--json",
+    ])
     .await;
-    drop(prev_dir);
-
-    assert!(push.result.is_ok(), "review push failed: {:?}", push.result);
-    let push_json: serde_json::Value = serde_json::from_str(&push.stdout).expect("parse push json");
-    assert_eq!(push_json["review_id"], "rev_123");
-
-    let watch = run_cli(
-        &[
-            "--url",
-            &base_url,
-            "review",
-            "watch",
-            "rev_123",
-            "--timeout",
-            "5s",
-        ],
-        None,
-    )
-    .await;
-    assert!(
-        watch.result.is_ok(),
-        "review watch failed: {:?}",
-        watch.result
-    );
-    let watch_json: serde_json::Value =
-        serde_json::from_str(&watch.stdout).expect("parse watch json");
-    assert_eq!(watch_json["event"], "agent_review.ready_for_triage");
-    assert_eq!(watch_json["audit_id"], "aud_1");
-
-    let reqs = recorded.lock().expect("lock recorded");
-    let push_req = reqs
-        .iter()
-        .find(|r| r.method == "POST" && r.target == "/api/v1/reviews")
-        .expect("expected POST /api/v1/reviews");
-    let push_body: serde_json::Value =
-        serde_json::from_str(&push_req.body).expect("parse POST /api/v1/reviews body");
-    assert_eq!(push_body["project"], "demo");
-    assert_eq!(push_body["files"][0]["path"], "main.rs");
-    assert_eq!(push_body["files"][0]["after_content"], "fn main() {}\n");
-    assert!(
-        reqs.iter()
-            .any(|r| r.method == "GET" && r.target == "/api/v1/reviews/rev_123/events?role=agent")
-    );
+    assert!(out.result.is_ok(), "skills upload failed: {:?}", out.result);
+    let parsed: serde_json::Value = serde_json::from_str(&out.stdout).expect("parse json");
+    assert_eq!(parsed["dry_run"], true);
+    assert_eq!(parsed["key"], "skills/bundle.tar.zst");
+    assert_eq!(parsed["skill_count"], 2);
+    assert!(parsed["archive_bytes"].as_u64().unwrap() > 0);
 }
