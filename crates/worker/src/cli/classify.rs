@@ -39,7 +39,6 @@ pub fn classify_cli_failure_hints(err_text: &str, stderr: &str) -> CliFailureHin
         "authentication failed",
         "reauthenticationrequired",
         "token expired",
-        "please run codex login",
         "not logged in",
         "login required",
         "invalid api key",

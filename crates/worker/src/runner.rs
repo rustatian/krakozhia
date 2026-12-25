@@ -1,10 +1,10 @@
-//! Focused `codex` and `agy` CLI job runners with inline Temporal results and cleanup.
+//! Focused reviewer CLI job runner with inline Temporal results, session fallback, and cleanup.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
-use krakozhia_artifacts::{remove_read_only_file, write_file_atomic};
+use krakozhia_artifacts::write_file_atomic;
 use krakozhia_protocol::audit::{ReviewAuditMode, ReviewStep};
 use krakozhia_protocol::secrets::redact_error;
 use krakozhia_protocol::skill::SkillsBundleEntry;
@@ -20,13 +20,12 @@ use tokio_util::sync::CancellationToken;
 use crate::activities::WorkerState;
 use crate::cli::{
     ReviewerCliResult, ReviewerRunOptions, RunnerError, classify_cli_failure_hints,
-    ensure_codex_effort_profile_async, run_reviewer_cli,
+    run_reviewer_cli,
 };
-use crate::config::ReviewerKind;
 use crate::isolate::{IsolatedReviewerHome, prepare_isolated_reviewer_env_async};
 use crate::progress::{ActivityRuntime, HeartbeatReporter};
 use crate::review::{AuditPromptInput, verify_and_normalize_finding_on_disk};
-use crate::workspace::{JobWorkspace, filter_bundle_skills, materialize_repo_job};
+use crate::workspace::{JobWorkspace, MaterializeJobRequest, materialize_repo_job};
 
 /// Minimum remaining deadline required before retrying with a fresh session (2 minutes).
 pub const FRESH_FALLBACK_MIN_HEADROOM: Duration = Duration::from_secs(120);
@@ -41,7 +40,7 @@ pub struct ExtraJobFile {
     pub bytes: Vec<u8>,
 }
 
-/// Setup parameters for one `codex` or `agy` CLI job.
+/// Setup parameters for one reviewer CLI job.
 pub struct JobSetup<'a> {
     /// Inline workflow review context passed to the activity.
     pub ctx: &'a ReviewActivityContext,
@@ -65,8 +64,6 @@ pub struct JobSetup<'a> {
 
 /// Prepared job resources with one deterministic cleanup method.
 pub struct CliJobHandle<R: ActivityRuntime> {
-    /// Reviewer backend (`codex` or `agy`).
-    pub kind: ReviewerKind,
     /// Deterministic step.
     pub step: ReviewStep,
     /// Resolved CLI binary path.
@@ -77,18 +74,16 @@ pub struct CliJobHandle<R: ActivityRuntime> {
     pub max_attempts: u32,
     /// Inline activity context.
     pub ctx: ReviewActivityContext,
-    /// Candidate skills matching project, languages, and touched paths.
+    /// Candidate skills matching project, languages, and full `meta.json` changed paths.
     pub candidate_skills: Vec<SkillsBundleEntry>,
     /// Ephemeral extracted full-repo job directory.
     pub ws: JobWorkspace,
-    /// Isolated HOME and credential copy for this subprocess.
+    /// Isolated HOME and symlinked auth files for this subprocess.
     pub iso_home: IsolatedReviewerHome,
     /// Effective session ID to resume (heartbeat overrides prior session).
     pub resume_session: String,
     /// Written schema file path.
     pub schema_path: PathBuf,
-    /// Output JSON file path inside `job_dir`.
-    pub out_file: PathBuf,
     /// Activity start timestamp.
     pub started_at: DateTime<Utc>,
     /// Active Temporal heartbeat reporter.
@@ -231,15 +226,9 @@ pub struct VerifiedReviewOutput {
 pub async fn prepare_cli_job<R: ActivityRuntime>(
     state: &WorkerState,
     rt: R,
-    kind: ReviewerKind,
     setup: JobSetup<'_>,
 ) -> Result<CliJobHandle<R>, ActivityError> {
-    let bin = state.resolved_bins.get(&kind).cloned().ok_or_else(|| {
-        non_retryable_invalid(format!(
-            "{} reviewer is not configured on this worker",
-            kind.as_str()
-        ))
-    })?;
+    let bin = state.resolved_bin.clone();
     let started_at = Utc::now();
     let attempt = rt.attempt();
     let max_attempts = rt.max_attempts(setup.default_max_attempts);
@@ -262,23 +251,18 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
             ))));
         }
     };
-    let lens_slug = setup.step.lens().map(|lens| lens.as_str());
-    let staged_skills =
-        filter_bundle_skills(&bundle.manifest, setup.ctx, setup.skill_filter, lens_slug);
-    let candidate_skills = if setup.step == ReviewStep::Planner {
-        staged_skills.clone()
-    } else {
-        Vec::new()
-    };
 
-    let ws = match materialize_repo_job(
-        &state.config.work_root,
-        &state.artifacts,
-        &bundle.dir,
-        setup.ctx,
-        setup.step.node_key(),
-        &staged_skills,
-    )
+    let lens_slug = setup.step.lens().map(|lens| lens.as_str());
+    let ws = match materialize_repo_job(MaterializeJobRequest {
+        work_root: &state.config.work_root,
+        artifacts: &state.artifacts,
+        bundle_root: &bundle.dir,
+        bundle_manifest: &bundle.manifest,
+        ctx: setup.ctx,
+        node_key: setup.step.node_key(),
+        skill_filter: setup.skill_filter,
+        lens_slug,
+    })
     .await
     {
         Ok(ws) => ws,
@@ -290,18 +274,28 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
         }
     };
 
-    let iso_home =
-        match prepare_isolated_reviewer_env_async(state.config.work_root.clone(), None, kind).await
-        {
-            Ok(home) => home,
-            Err(err) => {
-                ws.cleanup().await;
-                reporter.close().await;
-                return Err(ActivityError::from(std::io::Error::other(format!(
-                    "prepare isolated home: {err}"
-                ))));
-            }
-        };
+    let candidate_skills = if setup.step == ReviewStep::Planner {
+        ws.staged_skills.clone()
+    } else {
+        Vec::new()
+    };
+
+    let iso_home = match prepare_isolated_reviewer_env_async(
+        state.config.work_root.clone(),
+        None,
+        state.config.auth_rel_paths.clone(),
+    )
+    .await
+    {
+        Ok(home) => home,
+        Err(err) => {
+            ws.cleanup().await;
+            reporter.close().await;
+            return Err(ActivityError::from(std::io::Error::other(format!(
+                "prepare isolated home: {err}"
+            ))));
+        }
+    };
 
     let schema_path = ws.job_dir.join(setup.schema_filename);
     let schema_bytes = setup.schema_json.as_bytes().to_vec();
@@ -325,9 +319,7 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
         return Err(ActivityError::from(std::io::Error::other(err)));
     }
 
-    let out_file = ws.job_dir.join("output.json");
     Ok(CliJobHandle {
-        kind,
         step: setup.step,
         bin,
         attempt,
@@ -338,74 +330,31 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
         iso_home,
         resume_session,
         schema_path,
-        out_file,
         started_at,
         reporter,
         rt,
     })
 }
 
-/// Runs `codex` with reasoning-effort profile setup and fresh-session fallback.
-pub async fn run_codex_cli_job<R: ActivityRuntime>(
-    state: &WorkerState,
-    job: &CliJobHandle<R>,
-    prompt: String,
-) -> CliJobExecution {
-    let mut codex_profile = String::new();
-    if let Some(codex_dir) = job.iso_home.codex_home.as_deref()
-        && let Ok(Some(profile)) = ensure_codex_effort_profile_async(
-            codex_dir.to_path_buf(),
-            job.step.reasoning_effort().to_string(),
-        )
-        .await
-    {
-        codex_profile = profile;
-    }
-    let opts = ReviewerRunOptions {
-        reviewer: ReviewerKind::Codex,
-        binary: job.bin.clone(),
-        agy_mode: state.config.agy_mode.clone(),
-        model: job.step.model().to_string(),
-        enable_subagents: true,
-        codex_profile,
-        prompt,
-        work_dir: job.ws.repo_dir.clone(),
-        ref_dir: job.ws.job_dir.clone(),
-        skill_dirs: job.ws.skill_dirs.clone(),
-        schema_path: Some(job.schema_path.clone()),
-        out_file: Some(job.out_file.clone()),
-        resume_session_id: job.resume_session.clone(),
-        env: job.iso_home.env.clone(),
-        agy_sandbox_flag: None,
-    };
-    run_cli_with_fallback(job, opts).await
-}
-
-/// Runs `agy` with fresh-session fallback.
-pub async fn run_agy_cli_job<R: ActivityRuntime>(
+/// Runs the configured reviewer CLI with fresh-session fallback and auth sync-back.
+pub async fn run_reviewer_cli_job<R: ActivityRuntime>(
     state: &WorkerState,
     job: &CliJobHandle<R>,
     prompt: String,
 ) -> CliJobExecution {
     let opts = ReviewerRunOptions {
-        reviewer: ReviewerKind::Agy,
         binary: job.bin.clone(),
-        agy_mode: state.config.agy_mode.clone(),
-        model: job.step.model().to_string(),
-        enable_subagents: false,
-        codex_profile: String::new(),
+        cli_mode: state.config.cli_mode.clone(),
+        extra_args: state.config.cli_extra_args.clone(),
+        model: job.ctx.models.model_for(job.step).to_string(),
         prompt,
         work_dir: job.ws.repo_dir.clone(),
         ref_dir: job.ws.job_dir.clone(),
         skill_dirs: job.ws.skill_dirs.clone(),
         schema_path: Some(job.schema_path.clone()),
-        out_file: None,
         resume_session_id: job.resume_session.clone(),
         env: job.iso_home.env.clone(),
-        agy_sandbox_flag: state
-            .config
-            .agy_allow_auto_agent_mode_without_sandbox
-            .clone(),
+        sandbox_flag: state.config.allow_sandbox_flag.clone(),
     };
     run_cli_with_fallback(job, opts).await
 }
@@ -428,14 +377,11 @@ async fn run_cli_with_fallback<R: ActivityRuntime>(
         && classify_cli_failure_hints(message, &result.stderr).can_fallback_to_fresh_session()
         && has_fresh_fallback_headroom(job.rt.deadline())
     {
-        if let Some(out_rm) = opts.out_file.clone() {
-            let _ = tokio::task::spawn_blocking(move || remove_read_only_file(&out_rm)).await;
-        }
         job.reporter
             .reset_session("Previous session unavailable; starting fresh session")
             .await;
         if let Err(err) = job.iso_home.sync_back_auth_async().await {
-            tracing::warn!(reviewer = job.kind.as_str(), error = %err, "auth sync-back before fallback failed");
+            tracing::warn!(error = %err, "auth sync-back before fallback failed");
         }
         opts.resume_session_id.clear();
         run_res = run_reviewer_cli(&opts, &run_cancel, |sid, stage| {
@@ -448,7 +394,7 @@ async fn run_cli_with_fallback<R: ActivityRuntime>(
     bridge.abort();
     let _ = bridge.await;
     if let Err(err) = job.iso_home.sync_back_auth_async().await {
-        tracing::warn!(reviewer = job.kind.as_str(), error = %err, "auth sync-back failed");
+        tracing::warn!(error = %err, "auth sync-back failed");
     }
 
     CliJobExecution {

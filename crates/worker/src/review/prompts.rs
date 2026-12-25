@@ -145,11 +145,13 @@ pub fn build_planner_prompt(
     );
     if !gate.touched_paths.is_empty() {
         out.push_str("\n## Changed Files\n\n");
-        for path in gate.touched_paths.iter().take(MAX_PLANNER_PATHS_LISTED) {
+        let total_paths = gate.total_touched_paths.max(gate.touched_paths.len());
+        let listed = gate.touched_paths.len().min(MAX_PLANNER_PATHS_LISTED);
+        for path in gate.touched_paths.iter().take(listed) {
             let _ = writeln!(out, "- `{path}`");
         }
-        if gate.touched_paths.len() > MAX_PLANNER_PATHS_LISTED {
-            let remaining = gate.touched_paths.len() - MAX_PLANNER_PATHS_LISTED;
+        if total_paths > listed {
+            let remaining = total_paths - listed;
             let _ = writeln!(
                 out,
                 "- ... and {remaining} more file(s) listed in `../meta.json`"

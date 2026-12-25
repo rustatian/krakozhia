@@ -1,4 +1,4 @@
-//! Separate typed JSONL stream parsers for `agy` and `codex` plus JSON extraction.
+//! Typed JSONL stream parser for reviewer CLI `stream-json` output plus structured JSON extraction.
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -10,7 +10,7 @@ const MAX_RAW_FALLBACK_LINES: usize = 32;
 /// Parsed result produced after consuming a reviewer stdout stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedStreamResult {
-    /// Latest extracted session or thread identifier.
+    /// Latest extracted session or conversation identifier.
     pub session_id: String,
     /// Final structured JSON or text response.
     pub final_text: String,
@@ -18,7 +18,6 @@ pub struct ParsedStreamResult {
     pub stream_error: String,
 }
 
-/// Shared raw-line fallback buffer when a CLI prints plain text without JSONL events.
 #[derive(Default)]
 struct RawFallbackBuffer {
     saw_event: bool,
@@ -42,35 +41,9 @@ impl RawFallbackBuffer {
     }
 }
 
-/// Static-dispatch stdout parser for `agy` or `codex`.
-pub enum StreamParser {
-    /// Parser for `agy --output-format stream-json`.
-    Agy(AgyStreamParser),
-    /// Parser for `codex exec --json`.
-    Codex(CodexStreamParser),
-}
-
-impl StreamParser {
-    /// Processes one UTF-8 line from stdout, emitting optional `(session_id, stage)` updates.
-    pub fn process_line(&mut self, raw_line: &str, on_progress: &mut dyn FnMut(&str, &str)) {
-        match self {
-            Self::Agy(p) => p.process_line(raw_line, on_progress),
-            Self::Codex(p) => p.process_line(raw_line, on_progress),
-        }
-    }
-
-    /// Finalizes parsing and returns extracted session ID, text, and stream error.
-    pub fn finish(self) -> ParsedStreamResult {
-        match self {
-            Self::Agy(p) => p.finish(),
-            Self::Codex(p) => p.finish(),
-        }
-    }
-}
-
-/// Typed JSONL parser for `agy --output-format stream-json`.
+/// Typed JSONL parser for reviewer `--output-format stream-json` stdout.
 #[derive(Default)]
-pub struct AgyStreamParser {
+pub struct ReviewerStreamParser {
     session_id: String,
     last_text: String,
     stream_error: String,
@@ -78,7 +51,7 @@ pub struct AgyStreamParser {
 }
 
 #[derive(Deserialize)]
-struct AgyResultObject {
+struct StreamResultObject {
     #[serde(default)]
     conversation_id: String,
     #[serde(rename = "conversationId", default)]
@@ -102,7 +75,7 @@ struct AgyResultObject {
 }
 
 #[derive(Deserialize)]
-struct AgyStreamEvent {
+struct ReviewerStreamEvent {
     #[serde(rename = "type", default)]
     event_type: String,
     #[serde(default)]
@@ -110,7 +83,7 @@ struct AgyStreamEvent {
     #[serde(default)]
     step_type: String,
     #[serde(flatten)]
-    common: AgyResultObject,
+    common: StreamResultObject,
     #[serde(default)]
     result: Option<serde_json::Value>,
     #[serde(default)]
@@ -121,8 +94,8 @@ struct AgyStreamEvent {
     name: String,
 }
 
-impl AgyStreamParser {
-    /// Processes one UTF-8 line from `agy` stdout.
+impl ReviewerStreamParser {
+    /// Processes one UTF-8 line from stdout, emitting optional `(session_id, stage)` updates.
     pub fn process_line(&mut self, raw_line: &str, on_progress: &mut dyn FnMut(&str, &str)) {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -132,14 +105,14 @@ impl AgyStreamParser {
         if !line.starts_with('{') {
             return;
         }
-        let Ok(ev) = serde_json::from_str::<AgyStreamEvent>(line) else {
+        let Ok(ev) = serde_json::from_str::<ReviewerStreamEvent>(line) else {
             return;
         };
         let kind = first_non_empty(&[ev.event_type.trim(), ev.event.trim()]);
         if !kind.is_empty() {
             self.fallback.mark_event();
         }
-        let parsed_res = parse_agy_result(ev.result.as_ref());
+        let parsed_res = parse_result_value(ev.result.as_ref());
         let sid = first_non_empty(&[
             ev.common.conversation_id.trim(),
             ev.common.camel_conv_id.trim(),
@@ -167,7 +140,7 @@ impl AgyStreamParser {
                     ev.common.response.trim(),
                     ev.common.text.trim(),
                     ev.content.trim(),
-                    "agy stream reported error",
+                    "reviewer stream reported error",
                 ])
                 .to_string();
                 self.last_text.clear();
@@ -226,7 +199,7 @@ impl AgyStreamParser {
         }
     }
 
-    /// Finalizes `agy` stream parsing.
+    /// Finalizes stream parsing and returns extracted session ID, text, and stream error.
     pub fn finish(mut self) -> ParsedStreamResult {
         if self.last_text.is_empty()
             && self.stream_error.is_empty()
@@ -237,117 +210,6 @@ impl AgyStreamParser {
         ParsedStreamResult {
             session_id: self.session_id,
             final_text: self.last_text,
-            stream_error: self.stream_error,
-        }
-    }
-}
-
-/// Typed JSONL parser for `codex exec --json`.
-#[derive(Default)]
-pub struct CodexStreamParser {
-    thread_id: String,
-    last_agent_text: String,
-    stream_error: String,
-    fallback: RawFallbackBuffer,
-}
-
-#[derive(Deserialize)]
-struct CodexItem {
-    #[serde(rename = "type", default)]
-    item_type: String,
-    #[serde(default)]
-    text: String,
-}
-
-#[derive(Deserialize)]
-struct CodexStreamEvent {
-    #[serde(rename = "type", default)]
-    event_type: String,
-    #[serde(default)]
-    thread_id: String,
-    #[serde(default)]
-    error: Option<serde_json::Value>,
-    #[serde(default)]
-    message: Option<serde_json::Value>,
-    #[serde(default)]
-    item: Option<CodexItem>,
-}
-
-impl CodexStreamParser {
-    /// Processes one UTF-8 line from `codex` stdout.
-    pub fn process_line(&mut self, raw_line: &str, on_progress: &mut dyn FnMut(&str, &str)) {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            return;
-        }
-        self.fallback.push(line);
-        if !line.starts_with('{') {
-            return;
-        }
-        let Ok(ev) = serde_json::from_str::<CodexStreamEvent>(line) else {
-            return;
-        };
-        let kind = ev.event_type.trim();
-        if !kind.is_empty() {
-            self.fallback.mark_event();
-        }
-        if !ev.thread_id.trim().is_empty() {
-            self.thread_id = ev.thread_id.trim().to_string();
-        }
-        match kind {
-            "thread.started" => on_progress(&self.thread_id, "Started review session"),
-            "turn.started" => on_progress(&self.thread_id, "Analyzing diff and context"),
-            "item.started" => {
-                if let Some(item) = &ev.item {
-                    let stage = match item.item_type.as_str() {
-                        "command_execution" => Some("Running read-only inspection"),
-                        "mcp_tool_call" => Some("Querying krakozhia knowledge base"),
-                        "reasoning" => Some("Reasoning over code paths"),
-                        "agent_message" => Some("Drafting structured findings"),
-                        _ => None,
-                    };
-                    if let Some(label) = stage {
-                        on_progress(&self.thread_id, label);
-                    }
-                }
-            }
-            "item.completed" => {
-                if let Some(item) = &ev.item
-                    && item.item_type == "agent_message"
-                    && !item.text.trim().is_empty()
-                {
-                    self.last_agent_text = item.text.trim().to_string();
-                }
-            }
-            "turn.completed" => {
-                on_progress(&self.thread_id, "Formatting final response");
-                if !self.last_agent_text.is_empty() {
-                    self.stream_error.clear();
-                }
-            }
-            "turn.failed" | "error" => {
-                let err_val = extract_error_value(ev.error.as_ref());
-                let msg_val = extract_error_value(ev.message.as_ref());
-                self.stream_error =
-                    first_non_empty(&[&err_val, &msg_val, "codex stream reported error"])
-                        .to_string();
-                self.last_agent_text.clear();
-            }
-            _ => {}
-        }
-    }
-
-    /// Finalizes `codex` stream parsing.
-    pub fn finish(mut self) -> ParsedStreamResult {
-        if self.last_agent_text.is_empty()
-            && self.stream_error.is_empty()
-            && let Some(raw) = self.fallback.take_fallback()
-        {
-            self.last_agent_text = raw;
-        }
-        ParsedStreamResult {
-            session_id: self.thread_id,
-            final_text: self.last_agent_text,
             stream_error: self.stream_error,
         }
     }
@@ -427,24 +289,24 @@ fn extract_error_value(raw: Option<&serde_json::Value>) -> String {
 }
 
 #[derive(Default)]
-struct AgyResultParsed {
+struct ParsedResultValue {
     session_id: String,
     final_text: String,
     stream_error: String,
 }
 
-fn parse_agy_result(raw: Option<&serde_json::Value>) -> AgyResultParsed {
+fn parse_result_value(raw: Option<&serde_json::Value>) -> ParsedResultValue {
     let Some(val) = raw else {
-        return AgyResultParsed::default();
+        return ParsedResultValue::default();
     };
     match val {
-        serde_json::Value::String(s) => AgyResultParsed {
+        serde_json::Value::String(s) => ParsedResultValue {
             final_text: s.trim().to_string(),
-            ..AgyResultParsed::default()
+            ..ParsedResultValue::default()
         },
         serde_json::Value::Object(_) => {
-            let Ok(obj) = <AgyResultObject as serde::Deserialize>::deserialize(val) else {
-                return AgyResultParsed::default();
+            let Ok(obj) = <StreamResultObject as serde::Deserialize>::deserialize(val) else {
+                return ParsedResultValue::default();
             };
             let session_id = first_non_empty(&[
                 obj.conversation_id.trim(),
@@ -469,27 +331,27 @@ fn parse_agy_result(raw: Option<&serde_json::Value>) -> AgyResultParsed {
                     &fallback,
                 ])
                 .to_string();
-                return AgyResultParsed {
+                return ParsedResultValue {
                     session_id,
                     final_text: String::new(),
                     stream_error,
                 };
             }
             if let Some(so) = obj.structured_output.as_ref().filter(|v| v.is_object()) {
-                return AgyResultParsed {
+                return ParsedResultValue {
                     session_id,
                     final_text: so.to_string(),
                     stream_error: String::new(),
                 };
             }
             let final_text = first_non_empty(&[obj.response.trim(), obj.text.trim()]).to_string();
-            AgyResultParsed {
+            ParsedResultValue {
                 session_id,
                 final_text,
                 stream_error: String::new(),
             }
         }
-        _ => AgyResultParsed::default(),
+        _ => ParsedResultValue::default(),
     }
 }
 
@@ -498,38 +360,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agy_and_codex_parsers_extract_sessions_text_and_errors() {
-        let mut agy = StreamParser::Agy(AgyStreamParser::default());
+    fn stream_parser_extracts_sessions_structured_output_and_errors() {
+        let mut parser = ReviewerStreamParser::default();
         let mut stages = Vec::new();
-        agy.process_line(
-            r#"{"type":"init","conversation_id":"agy-1"}"#,
+        parser.process_line(
+            r#"{"type":"init","conversation_id":"conv-1"}"#,
             &mut |sid, st| stages.push((sid.to_string(), st.to_string())),
         );
-        agy.process_line(
+        parser.process_line(
             r#"{"type":"result","result":{"structured_output":{"summary_md":"ok","findings":[]}}}"#,
             &mut |sid, st| stages.push((sid.to_string(), st.to_string())),
         );
-        let out = agy.finish();
-        assert_eq!(out.session_id, "agy-1");
+        let out = parser.finish();
+        assert_eq!(out.session_id, "conv-1");
         assert!(out.final_text.contains(r#""summary_md":"ok""#));
         assert!(out.stream_error.is_empty());
 
-        let mut codex = StreamParser::Codex(CodexStreamParser::default());
-        codex.process_line(
-            r#"{"type":"thread.started","thread_id":"th-9"}"#,
+        let mut err_parser = ReviewerStreamParser::default();
+        err_parser.process_line(
+            r#"{"type":"error","error":{"message":"boom"}}"#,
             &mut |_, _| {},
         );
-        codex.process_line(
-            r#"{"type":"item.completed","item":{"type":"agent_message","text":"{\"summary_md\":\"hi\"}"}}"#,
-            &mut |_, _| {},
-        );
-        codex.process_line(
-            r#"{"type":"turn.failed","error":{"message":"boom"}}"#,
-            &mut |_, _| {},
-        );
-        let cerr = codex.finish();
-        assert_eq!(cerr.session_id, "th-9");
-        assert_eq!(cerr.stream_error, "boom");
-        assert!(cerr.final_text.is_empty());
+        let err_out = err_parser.finish();
+        assert_eq!(err_out.stream_error, "boom");
+        assert!(err_out.final_text.is_empty());
     }
 }

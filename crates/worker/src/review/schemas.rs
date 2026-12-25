@@ -1,4 +1,4 @@
-//! Strict inline JSON schemas generated via `schemars` for `agy` and `codex`.
+//! Strict inline JSON schemas generated via `schemars` for reviewer CLIs.
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;

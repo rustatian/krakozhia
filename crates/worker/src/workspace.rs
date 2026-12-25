@@ -213,10 +213,11 @@ fn prune_stale_bundle_entries(
     }
 }
 
-/// Filters packaged skills matching `ctx` project, languages, touched paths, and optional lens.
+/// Filters packaged skills matching `ctx` project, languages, `touched_paths`, and optional lens.
 pub fn filter_bundle_skills(
     manifest: &SkillsBundleManifest,
     ctx: &ReviewActivityContext,
+    touched_paths: &[String],
     explicit_assigned: Option<&[String]>,
     lens: Option<&str>,
 ) -> Vec<SkillsBundleEntry> {
@@ -261,7 +262,7 @@ pub fn filter_bundle_skills(
                 return false;
             }
             if !sk.path_patterns.is_empty()
-                && !skill_matches_any_path(&sk.path_patterns, &ctx.gate.touched_paths)
+                && !skill_matches_any_path(&sk.path_patterns, touched_paths)
             {
                 return false;
             }
@@ -298,8 +299,10 @@ pub struct JobWorkspace {
     pub krakozhia_skill_path: PathBuf,
     /// Materialized `HOST_SKILLS.md` path.
     pub host_skills_path: PathBuf,
-    /// Matched skill directories passed via `--add-dir` to `agy`.
+    /// Matched skill directories passed via `--add-dir` to the reviewer CLI.
     pub skill_dirs: Vec<PathBuf>,
+    /// Matched review skill metadata entries (filtered against full `meta.json` changed paths).
+    pub staged_skills: Vec<SkillsBundleEntry>,
 }
 
 impl JobWorkspace {
@@ -310,112 +313,161 @@ impl JobWorkspace {
     }
 }
 
-/// Downloads `reviews/{id}/rev-{n}.tar.zst`, optional base snapshot, and writes guidance files.
-pub async fn materialize_repo_job(
-    work_root: &Path,
-    artifacts: &ArtifactStore,
-    bundle_root: &Path,
-    ctx: &ReviewActivityContext,
-    node_key: &str,
-    skills: &[SkillsBundleEntry],
-) -> Result<JobWorkspace, WorkspaceError> {
-    let snap_key = ArtifactKey::parse(&ctx.snapshot_key)?;
-    let snap_bytes = artifacts.get_bytes(&snap_key).await?;
+/// Named parameters for materializing one full-repo reviewer job workspace.
+pub struct MaterializeJobRequest<'a> {
+    /// Worker root directory holding `jobs/` and `_skills_bundle/`.
+    pub work_root: &'a Path,
+    /// RustFS artifact store handle.
+    pub artifacts: &'a ArtifactStore,
+    /// Extracted cached skills bundle directory.
+    pub bundle_root: &'a Path,
+    /// Decoded skills bundle manifest.
+    pub bundle_manifest: &'a SkillsBundleManifest,
+    /// Inline Temporal activity context.
+    pub ctx: &'a ReviewActivityContext,
+    /// Node key used for deterministic workspace grouping.
+    pub node_key: &'a str,
+    /// Optional explicit skill names assigned by the planner.
+    pub skill_filter: Option<&'a [String]>,
+    /// Optional specialist lens slug for skill matching.
+    pub lens_slug: Option<&'a str>,
+}
 
-    let job_dir = work_root
+/// Downloads `reviews/{id}/rev-{n}*.tar.zst`, optional base snapshot, and writes guidance files.
+///
+/// Removes the ephemeral `job_dir` automatically if any step fails after directory creation.
+pub async fn materialize_repo_job(
+    req: MaterializeJobRequest<'_>,
+) -> Result<JobWorkspace, WorkspaceError> {
+    let snap_key = ArtifactKey::parse(&req.ctx.snapshot_key)?;
+    let snap_bytes = req.artifacts.get_bytes(&snap_key).await?;
+
+    let job_dir = req
+        .work_root
         .join("jobs")
-        .join(sanitize_segment(&ctx.review_id))
-        .join(sanitize_segment(node_key))
+        .join(sanitize_segment(&req.ctx.review_id))
+        .join(sanitize_segment(req.node_key))
         .join(format!("run-{}", Uuid::new_v4().simple()));
 
-    extract_repo_snapshot_async(snap_bytes, job_dir.clone()).await?;
+    let setup_result: Result<JobWorkspace, WorkspaceError> = async {
+        let meta = extract_repo_snapshot_async(snap_bytes, job_dir.clone()).await?;
 
-    let base_repo_dir = if let Some(raw_base_key) = ctx.base_snapshot_key.as_deref()
-        && !raw_base_key.trim().is_empty()
-    {
-        let base_key = ArtifactKey::parse(raw_base_key)?;
-        let base_bytes = artifacts.get_bytes(&base_key).await?;
-        let base_dir = job_dir.join("base");
-        extract_repo_snapshot_async(base_bytes, base_dir.clone()).await?;
-        Some(base_dir.join("repo"))
-    } else {
-        None
-    };
+        let base_repo_dir = if let Some(raw_base_key) = req.ctx.base_snapshot_key.as_deref()
+            && !raw_base_key.trim().is_empty()
+        {
+            let base_key = ArtifactKey::parse(raw_base_key)?;
+            let base_bytes = req.artifacts.get_bytes(&base_key).await?;
+            let base_dir = job_dir.join("base");
+            extract_repo_snapshot_async(base_bytes, base_dir.clone()).await?;
+            Some(base_dir.join("repo"))
+        } else {
+            None
+        };
 
-    let review_json_bytes = serde_json::to_vec_pretty(&json!({
-        "review_id": ctx.review_id,
-        "audit_id": ctx.audit_id,
-        "project": ctx.project,
-        "repo_full_name": ctx.repo_full_name,
-        "title": ctx.title,
-        "branch": ctx.branch,
-        "base_ref": ctx.base_ref,
-        "base_sha": ctx.base_sha,
-        "revision": ctx.revision,
-        "summary_md": ctx.summary_md,
-        "step_summary_md": ctx.step_summary_md,
-        "tests": ctx.tests,
-    }))
-    .map_err(|err| WorkspaceError::Artifact(ArtifactError::Json(err)))?;
+        // Derive the full touched-path list from extracted `meta.json` so Temporal payloads stay small
+        // while skill path matching covers every changed file.
+        let full_touched_paths: Vec<String> = if meta.changed_files.is_empty() {
+            req.ctx.gate.touched_paths.clone()
+        } else {
+            meta.changed_files
+                .iter()
+                .filter(|f| f.omitted_reason.trim().is_empty())
+                .map(|f| f.path.clone())
+                .collect()
+        };
+        let staged_skills = filter_bundle_skills(
+            req.bundle_manifest,
+            req.ctx,
+            &full_touched_paths,
+            req.skill_filter,
+            req.lens_slug,
+        );
 
-    let prior_triage_md = ctx.prior_triage_md.clone();
-    let setup_job_dir = job_dir.clone();
-    let setup_bundle_root = bundle_root.to_path_buf();
-    let setup_skills = skills.to_vec();
-    let written =
-        tokio::task::spawn_blocking(move || -> Result<WrittenGuidance, WorkspaceError> {
-            let skill_entries: Vec<(SkillsBundleEntry, PathBuf)> = setup_skills
-                .into_iter()
-                .filter_map(|sk| {
-                    let dir = setup_bundle_root.join(&sk.name);
-                    dir.is_dir().then_some((sk, dir))
+        let review_json_bytes = serde_json::to_vec_pretty(&json!({
+            "review_id": req.ctx.review_id,
+            "audit_id": req.ctx.audit_id,
+            "project": req.ctx.project,
+            "repo_full_name": req.ctx.repo_full_name,
+            "title": req.ctx.title,
+            "branch": req.ctx.branch,
+            "base_ref": req.ctx.base_ref,
+            "base_sha": req.ctx.base_sha,
+            "revision": req.ctx.revision,
+            "summary_md": req.ctx.summary_md,
+            "step_summary_md": req.ctx.step_summary_md,
+            "tests": req.ctx.tests,
+        }))
+        .map_err(|err| WorkspaceError::Artifact(ArtifactError::Json(err)))?;
+
+        let prior_triage_md = req.ctx.prior_triage_md.clone();
+        let setup_job_dir = job_dir.clone();
+        let setup_bundle_root = req.bundle_root.to_path_buf();
+        let setup_skills = staged_skills.clone();
+        let written =
+            tokio::task::spawn_blocking(move || -> Result<WrittenGuidance, WorkspaceError> {
+                let skill_entries: Vec<(SkillsBundleEntry, PathBuf)> = setup_skills
+                    .into_iter()
+                    .filter_map(|sk| {
+                        krakozhia_protocol::skill::validate_skill_name(&sk.name).ok()?;
+                        let dir = setup_bundle_root.join(&sk.name);
+                        dir.is_dir().then_some((sk, dir))
+                    })
+                    .collect();
+                let skill_dirs: Vec<PathBuf> =
+                    skill_entries.iter().map(|(_, d)| d.clone()).collect();
+
+                write_under_root(&setup_job_dir, "review.json", &review_json_bytes, 0o400)?;
+                let review_json_path = setup_job_dir.join("review.json");
+
+                let design_candidate = setup_job_dir.join("DESIGN_DOC.md");
+                let design_doc_path = design_candidate.is_file().then_some(design_candidate);
+                let prior_triage_path =
+                    write_optional_md(&setup_job_dir, "PRIOR_TRIAGE.md", &prior_triage_md)?;
+
+                let krak_skill = format!("{}\n", KRAKOZHIA_SKILL_MD.trim());
+                write_under_root(
+                    &setup_job_dir,
+                    "KRAKOZHIA_SKILL.md",
+                    krak_skill.as_bytes(),
+                    0o400,
+                )?;
+                let krakozhia_skill_path = setup_job_dir.join("KRAKOZHIA_SKILL.md");
+
+                let catalog = render_catalog(&krakozhia_skill_path, &skill_dirs, &skill_entries);
+                write_under_root(&setup_job_dir, "HOST_SKILLS.md", catalog.as_bytes(), 0o400)?;
+                let host_skills_path = setup_job_dir.join("HOST_SKILLS.md");
+
+                Ok(WrittenGuidance {
+                    review_json_path,
+                    design_doc_path,
+                    prior_triage_path,
+                    krakozhia_skill_path,
+                    host_skills_path,
+                    skill_dirs,
                 })
-                .collect();
-            let skill_dirs: Vec<PathBuf> = skill_entries.iter().map(|(_, d)| d.clone()).collect();
-
-            write_under_root(&setup_job_dir, "review.json", &review_json_bytes, 0o400)?;
-            let review_json_path = setup_job_dir.join("review.json");
-
-            let design_candidate = setup_job_dir.join("DESIGN_DOC.md");
-            let design_doc_path = design_candidate.is_file().then_some(design_candidate);
-            let prior_triage_path =
-                write_optional_md(&setup_job_dir, "PRIOR_TRIAGE.md", &prior_triage_md)?;
-
-            let krak_skill = format!("{}\n", KRAKOZHIA_SKILL_MD.trim());
-            write_under_root(
-                &setup_job_dir,
-                "KRAKOZHIA_SKILL.md",
-                krak_skill.as_bytes(),
-                0o400,
-            )?;
-            let krakozhia_skill_path = setup_job_dir.join("KRAKOZHIA_SKILL.md");
-
-            let catalog = render_catalog(&krakozhia_skill_path, &skill_dirs, &skill_entries);
-            write_under_root(&setup_job_dir, "HOST_SKILLS.md", catalog.as_bytes(), 0o400)?;
-            let host_skills_path = setup_job_dir.join("HOST_SKILLS.md");
-
-            Ok(WrittenGuidance {
-                review_json_path,
-                design_doc_path,
-                prior_triage_path,
-                krakozhia_skill_path,
-                host_skills_path,
-                skill_dirs,
             })
-        })
-        .await??;
+            .await??;
 
-    Ok(JobWorkspace {
-        repo_dir: job_dir.join("repo"),
-        base_repo_dir,
-        job_dir,
-        review_json_path: written.review_json_path,
-        design_doc_path: written.design_doc_path,
-        prior_triage_path: written.prior_triage_path,
-        krakozhia_skill_path: written.krakozhia_skill_path,
-        host_skills_path: written.host_skills_path,
-        skill_dirs: written.skill_dirs,
-    })
+        Ok(JobWorkspace {
+            repo_dir: job_dir.join("repo"),
+            base_repo_dir,
+            job_dir: job_dir.clone(),
+            review_json_path: written.review_json_path,
+            design_doc_path: written.design_doc_path,
+            prior_triage_path: written.prior_triage_path,
+            krakozhia_skill_path: written.krakozhia_skill_path,
+            host_skills_path: written.host_skills_path,
+            skill_dirs: written.skill_dirs,
+            staged_skills,
+        })
+    }
+    .await;
+
+    if setup_result.is_err() {
+        let cleanup_dir = job_dir;
+        let _ = tokio::task::spawn_blocking(move || remove_read_only_tree(&cleanup_dir)).await;
+    }
+    setup_result
 }
 
 struct WrittenGuidance {
@@ -549,21 +601,27 @@ mod tests {
             ..Default::default()
         };
 
+        let paths = vec!["crates/server/src/workflows/review.rs".to_string()];
         let matched: Vec<String> =
-            filter_bundle_skills(&manifest, &ctx, None, Some("correctness-security"))
+            filter_bundle_skills(&manifest, &ctx, &paths, None, Some("correctness-security"))
                 .into_iter()
                 .map(|s| s.name)
                 .collect();
         assert_eq!(matched, vec!["rust-core", "workflow-only"]);
 
-        let wrong_lens = filter_bundle_skills(&manifest, &ctx, None, Some("infra-ops"));
+        let wrong_lens = filter_bundle_skills(&manifest, &ctx, &paths, None, Some("infra-ops"));
         assert_eq!(
             wrong_lens.into_iter().map(|s| s.name).collect::<Vec<_>>(),
             vec!["workflow-only"]
         );
 
-        let explicit =
-            filter_bundle_skills(&manifest, &ctx, Some(&["OTHER-PROJECT".to_string()]), None);
+        let explicit = filter_bundle_skills(
+            &manifest,
+            &ctx,
+            &paths,
+            Some(&["OTHER-PROJECT".to_string()]),
+            None,
+        );
         assert_eq!(explicit.len(), 1);
         assert_eq!(explicit[0].name, "other-project");
     }

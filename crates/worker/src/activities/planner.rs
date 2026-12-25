@@ -7,7 +7,6 @@ use temporalio_sdk::activities::ActivityError;
 
 use super::WorkerState;
 use crate::cli::decode_structured_json;
-use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
 use crate::review::{
     build_deterministic_fallback_steps, build_planner_prompt, planner_output_schema_json,
@@ -15,12 +14,12 @@ use crate::review::{
 };
 use crate::runner::{
     CliExecutionMeta, CliJobHandle, JobSetup, ResolvedJobCli, prepare_cli_job, resolve_job_cli,
-    run_agy_cli_job,
+    run_reviewer_cli_job,
 };
 
 const DEFAULT_PLANNER_MAX_ATTEMPTS: u32 = 2;
 
-/// Runs the Stage 1 planner on `agy`, returning typed specialist steps or a deterministic fallback.
+/// Runs the Stage 1 planner, returning typed specialist steps or a deterministic fallback.
 pub async fn run_plan_review<R: ActivityRuntime>(
     state: &WorkerState,
     rt: R,
@@ -43,7 +42,6 @@ pub async fn run_plan_review<R: ActivityRuntime>(
     let job = prepare_cli_job(
         state,
         rt,
-        ReviewerKind::Agy,
         JobSetup {
             ctx: &input.ctx,
             step: ReviewStep::Planner,
@@ -60,7 +58,7 @@ pub async fn run_plan_review<R: ActivityRuntime>(
 
     let prompt_input = job.prompt_input();
     let prompt = build_planner_prompt(&prompt_input, &job.ctx.gate, &job.candidate_skills);
-    let exec = run_agy_cli_job(state, &job, prompt).await;
+    let exec = run_reviewer_cli_job(state, &job, prompt).await;
 
     let (job, cli_res, meta) = match resolve_job_cli(job, exec, fallback_outcome).await? {
         ResolvedJobCli::Succeeded { job, cli_res, meta } => (job, cli_res, meta),

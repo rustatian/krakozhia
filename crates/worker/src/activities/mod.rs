@@ -1,20 +1,18 @@
-//! Temporal activity hosts and worker polling bootstrap for `agy` and `codex`.
+//! Temporal activity host and worker polling bootstrap for `krakozhia-worker`.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::{LocalBoxFuture, try_join_all};
 use krakozhia_artifacts::{ArtifactError, ArtifactStore, create_dir_all_private};
 use krakozhia_protocol::audit::SpecialistLens;
 use krakozhia_protocol::temporal::{
-    ACTIVITY_CODEX_REVIEW, ACTIVITY_PLAN_REVIEW, ACTIVITY_REVIEW_CORRECTNESS_SECURITY,
-    ACTIVITY_REVIEW_GENERAL, ACTIVITY_REVIEW_INFRA_OPS, ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS,
+    ACTIVITY_PLAN_REVIEW, ACTIVITY_REVIEW_CORRECTNESS_SECURITY, ACTIVITY_REVIEW_GENERAL,
+    ACTIVITY_REVIEW_INFRA_OPS, ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS,
     ACTIVITY_REVIEW_STANDARDS_SIMPLIFICATION, ACTIVITY_REVIEW_TESTS_VERIFICATION,
-    ACTIVITY_SYNTHESIZE_FINDINGS, CodexReviewInput, GeneralReviewInput, PlanOutcome,
-    PlanReviewInput, SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput,
+    ACTIVITY_SYNTHESIZE_FINDINGS, GeneralReviewInput, PlanOutcome, PlanReviewInput,
+    SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput,
 };
 use krakozhia_protocol::temporal_client::{TemporalClientError, connect_temporal_client};
 use temporalio_macros::activities;
@@ -24,11 +22,10 @@ use temporalio_sdk::{Runtime, Worker, WorkerOptions};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ReviewerKind, WorkerConfig, reviewer_task_queue};
+use crate::config::WorkerConfig;
 use crate::progress::TemporalActivityRuntime;
 use crate::workspace::SkillsBundleCache;
 
-pub mod codex;
 pub mod planner;
 pub mod specialist;
 pub mod synthesizer;
@@ -45,10 +42,8 @@ pub enum WorkerRunError {
     #[error("{0}")]
     Io(#[from] std::io::Error),
     /// Configured reviewer CLI executable could not be resolved.
-    #[error("reviewer {reviewer:?} executable {command:?} not found: {source}")]
+    #[error("reviewer executable {command:?} not found: {source}")]
     ExecutableNotFound {
-        /// Reviewer backend name.
-        reviewer: &'static str,
         /// Configured command or path.
         command: String,
         /// Underlying lookup error.
@@ -72,18 +67,18 @@ pub struct WorkerState {
     pub skills_cache: SkillsBundleCache,
     /// Validated worker runtime configuration.
     pub config: WorkerConfig,
-    /// Resolved CLI binary paths per reviewer backend.
-    pub resolved_bins: Arc<HashMap<ReviewerKind, PathBuf>>,
+    /// Resolved reviewer CLI binary path.
+    pub resolved_bin: PathBuf,
 }
 
-/// Activity host registered on `krakozhia-review-agy`.
-pub struct AgyActivities {
+/// Activity host registered on `REVIEW_WORKER_QUEUE`.
+pub struct ReviewActivities {
     state: Arc<WorkerState>,
 }
 
 #[activities]
-impl AgyActivities {
-    /// Runs the Stage 1 planner on `agy`.
+impl ReviewActivities {
+    /// Runs the Stage 1 specialist planner.
     #[activity(name = ACTIVITY_PLAN_REVIEW)]
     pub async fn plan_review(
         self: Arc<Self>,
@@ -93,7 +88,7 @@ impl AgyActivities {
         planner::run_plan_review(&self.state, TemporalActivityRuntime(ctx), input).await
     }
 
-    /// Runs the tiny-diff general reviewer on `agy`.
+    /// Runs the tiny-diff or fallback general reviewer.
     #[activity(name = ACTIVITY_REVIEW_GENERAL)]
     pub async fn review_general(
         self: Arc<Self>,
@@ -103,7 +98,7 @@ impl AgyActivities {
         specialist::run_general_review(&self.state, TemporalActivityRuntime(ctx), input).await
     }
 
-    /// Runs the correctness and security specialist on `agy`.
+    /// Runs the correctness and security specialist.
     #[activity(name = ACTIVITY_REVIEW_CORRECTNESS_SECURITY)]
     pub async fn review_correctness_security(
         self: Arc<Self>,
@@ -119,7 +114,7 @@ impl AgyActivities {
         .await
     }
 
-    /// Runs the standards and simplification specialist on `agy`.
+    /// Runs the standards and simplification specialist.
     #[activity(name = ACTIVITY_REVIEW_STANDARDS_SIMPLIFICATION)]
     pub async fn review_standards_simplification(
         self: Arc<Self>,
@@ -135,7 +130,7 @@ impl AgyActivities {
         .await
     }
 
-    /// Runs the tests and verification specialist on `agy`.
+    /// Runs the tests and verification specialist.
     #[activity(name = ACTIVITY_REVIEW_TESTS_VERIFICATION)]
     pub async fn review_tests_verification(
         self: Arc<Self>,
@@ -151,7 +146,7 @@ impl AgyActivities {
         .await
     }
 
-    /// Runs the performance and systems specialist on `agy`.
+    /// Runs the performance and systems specialist.
     #[activity(name = ACTIVITY_REVIEW_PERFORMANCE_SYSTEMS)]
     pub async fn review_performance_systems(
         self: Arc<Self>,
@@ -167,7 +162,7 @@ impl AgyActivities {
         .await
     }
 
-    /// Runs the infrastructure and operations specialist on `agy`.
+    /// Runs the infrastructure and operations specialist.
     #[activity(name = ACTIVITY_REVIEW_INFRA_OPS)]
     pub async fn review_infra_ops(
         self: Arc<Self>,
@@ -183,7 +178,7 @@ impl AgyActivities {
         .await
     }
 
-    /// Runs the Stage 2 finding synthesizer on `agy`.
+    /// Runs the Stage 2 finding synthesizer.
     #[activity(name = ACTIVITY_SYNTHESIZE_FINDINGS)]
     pub async fn synthesize_findings(
         self: Arc<Self>,
@@ -194,25 +189,7 @@ impl AgyActivities {
     }
 }
 
-/// Activity host registered on `krakozhia-review-codex`.
-pub struct CodexActivities {
-    state: Arc<WorkerState>,
-}
-
-#[activities]
-impl CodexActivities {
-    /// Runs a full independent review on `codex`.
-    #[activity(name = ACTIVITY_CODEX_REVIEW)]
-    pub async fn codex_review(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        input: CodexReviewInput,
-    ) -> Result<StepOutcome, ActivityError> {
-        codex::run_codex_review(&self.state, TemporalActivityRuntime(ctx), input).await
-    }
-}
-
-/// Connects to Temporal and polls enabled reviewer activity queues until `shutdown`.
+/// Connects to Temporal and polls the configured reviewer activity task queue until `shutdown`.
 pub async fn run_workers(
     config: WorkerConfig,
     artifacts: ArtifactStore,
@@ -227,20 +204,11 @@ pub async fn run_workers(
     let mut cfg = config;
     cfg.work_root = work_root.clone();
 
-    let mut resolved_bins = HashMap::with_capacity(cfg.reviewers.len());
-    for &kind in &cfg.reviewers {
-        let raw_cmd = match kind {
-            ReviewerKind::Agy => &cfg.agy_cmd,
-            ReviewerKind::Codex => &cfg.codex_cmd,
-        };
-        let path =
-            resolve_executable(raw_cmd).map_err(|source| WorkerRunError::ExecutableNotFound {
-                reviewer: kind.as_str(),
-                command: raw_cmd.clone(),
-                source,
-            })?;
-        resolved_bins.insert(kind, path);
-    }
+    let resolved_bin =
+        resolve_executable(&cfg.cli_bin).map_err(|source| WorkerRunError::ExecutableNotFound {
+            command: cfg.cli_bin.clone(),
+            source,
+        })?;
 
     let runtime = Runtime::from_current_tokio(Default::default())
         .map_err(|err| WorkerRunError::Runtime(err.to_string()))?;
@@ -251,58 +219,32 @@ pub async fn run_workers(
         artifacts,
         skills_cache: SkillsBundleCache::new(&work_root),
         config: cfg.clone(),
-        resolved_bins: Arc::new(resolved_bins),
+        resolved_bin,
     });
 
-    let mut worker_futures: Vec<LocalBoxFuture<'_, Result<(), WorkerRunError>>> = Vec::new();
-    for &kind in &cfg.reviewers {
-        let queue = reviewer_task_queue(&cfg.reviewer_queue_prefix, kind);
-        let concurrency = cfg.concurrency_for(kind);
-        let tuner = TunerHolder::builder()
-            .workflow_task_slot_supplier(FixedSizeSlotSupplier::new(1))
-            .activity_task_slot_supplier(FixedSizeSlotSupplier::new(concurrency))
-            .local_activity_task_slot_supplier(FixedSizeSlotSupplier::new(1))
-            .nexus_task_slot_supplier(FixedSizeSlotSupplier::new(1))
-            .build();
-        let builder = WorkerOptions::new(queue.clone())
-            .tuner(tuner)
-            .graceful_shutdown_period(WORKER_GRACEFUL_SHUTDOWN);
-        let worker_options = match kind {
-            ReviewerKind::Agy => builder
-                .register_activities(AgyActivities {
-                    state: Arc::clone(&state),
-                })
-                .build(),
-            ReviewerKind::Codex => builder
-                .register_activities(CodexActivities {
-                    state: Arc::clone(&state),
-                })
-                .build(),
-        };
-        let worker = Worker::new(&runtime, temporal_client.clone(), worker_options)
-            .map_err(|err| WorkerRunError::Runtime(err.to_string()))?;
-        tracing::info!(
-            task_queue = %queue,
-            reviewer = kind.as_str(),
-            concurrency,
-            "starting krakozhia-worker queue poller"
-        );
-        let queue_shutdown = shutdown.clone();
-        worker_futures.push(Box::pin(async move {
-            let res = worker.run_until(queue_shutdown.cancelled()).await;
-            if let Err(err) = res {
-                queue_shutdown.cancel();
-                return Err(WorkerRunError::Runtime(format!(
-                    "worker queue {queue} stopped: {err}"
-                )));
-            }
-            Ok(())
-        }));
-    }
+    let tuner = TunerHolder::builder()
+        .workflow_task_slot_supplier(FixedSizeSlotSupplier::new(1))
+        .activity_task_slot_supplier(FixedSizeSlotSupplier::new(cfg.concurrency))
+        .local_activity_task_slot_supplier(FixedSizeSlotSupplier::new(1))
+        .nexus_task_slot_supplier(FixedSizeSlotSupplier::new(1))
+        .build();
+    let worker_options = WorkerOptions::new(cfg.task_queue.clone())
+        .tuner(tuner)
+        .graceful_shutdown_period(WORKER_GRACEFUL_SHUTDOWN)
+        .register_activities(ReviewActivities { state })
+        .build();
+    let worker = Worker::new(&runtime, temporal_client, worker_options)
+        .map_err(|err| WorkerRunError::Runtime(err.to_string()))?;
 
-    // Temporal SDK worker futures are !Send, so poll all enabled queues on the main task.
-    try_join_all(worker_futures).await?;
-    Ok(())
+    tracing::info!(
+        task_queue = %cfg.task_queue,
+        cli_bin = %cfg.cli_bin,
+        concurrency = cfg.concurrency,
+        "starting krakozhia-worker queue poller"
+    );
+    worker.run_until(shutdown.cancelled()).await.map_err(|err| {
+        WorkerRunError::Runtime(format!("worker queue {} stopped: {err}", cfg.task_queue))
+    })
 }
 
 fn resolve_executable(raw: &str) -> std::io::Result<PathBuf> {

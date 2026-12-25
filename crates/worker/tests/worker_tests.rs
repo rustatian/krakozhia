@@ -1,9 +1,7 @@
 //! Integration tests for skills ETag caching, full-repo job materialization, and inline activities.
 
-use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use krakozhia_artifacts::{
@@ -15,19 +13,18 @@ use krakozhia_protocol::finding::ReviewFinding;
 use krakozhia_protocol::review::{RevisionChangedFile, RevisionSnapshotMeta};
 use krakozhia_protocol::skill::{ReviewSkillFilePayload, SkillsBundleEntry};
 use krakozhia_protocol::temporal::{
-    AuditManifestGate, CodexReviewInput, GeneralReviewInput, PlanReviewInput,
+    AuditManifestGate, GeneralReviewInput, PlanReviewInput, REVIEW_WORKER_QUEUE,
     ReviewActivityContext, SpecialistReviewInput, StepOutcome, SynthesisOutcome, SynthesizeInput,
 };
 use krakozhia_worker::activities::WorkerState;
-use krakozhia_worker::activities::codex::run_codex_review;
 use krakozhia_worker::activities::planner::run_plan_review;
 use krakozhia_worker::activities::specialist::{run_general_review, run_specialist_review};
 use krakozhia_worker::activities::synthesizer::run_synthesize_findings;
 use krakozhia_worker::cli::{MAX_REVIEWER_JSONL_LINE_BYTES, ReviewerRunOptions, run_reviewer_cli};
-use krakozhia_worker::config::{ReviewerKind, WorkerConfig};
+use krakozhia_worker::config::WorkerConfig;
 use krakozhia_worker::progress::{ActivityRuntime, ReviewerHeartbeat};
 use krakozhia_worker::runner::has_fresh_fallback_headroom;
-use krakozhia_worker::workspace::{SkillsBundleCache, materialize_repo_job};
+use krakozhia_worker::workspace::{MaterializeJobRequest, SkillsBundleCache, materialize_repo_job};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -77,7 +74,7 @@ fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) -> std::path
 }
 
 async fn seed_context_and_bundle(artifacts: &ArtifactStore) -> ReviewActivityContext {
-    let base_key = ArtifactKey::revision_snapshot("rev_1", 1).unwrap();
+    let base_key = ArtifactKey::revision_snapshot_attempt("rev_1", 1, "a1").unwrap();
     let base_bytes = pack_repo_snapshot_tar_zst(&RepoSnapshotInput {
         meta: RevisionSnapshotMeta::default(),
         diff_patch: String::new(),
@@ -91,7 +88,7 @@ async fn seed_context_and_bundle(artifacts: &ArtifactStore) -> ReviewActivityCon
     .unwrap();
     artifacts.put_bytes(&base_key, base_bytes).await.unwrap();
 
-    let snap_key = ArtifactKey::revision_snapshot("rev_1", 2).unwrap();
+    let snap_key = ArtifactKey::revision_snapshot_attempt("rev_1", 2, "a2").unwrap();
     let snap_bytes = pack_repo_snapshot_tar_zst(&RepoSnapshotInput {
         meta: RevisionSnapshotMeta {
             changed_files: vec![RevisionChangedFile {
@@ -156,6 +153,7 @@ async fn seed_context_and_bundle(artifacts: &ArtifactStore) -> ReviewActivityCon
         gate: AuditManifestGate {
             non_doc_files: 1,
             changed_lines: 10,
+            total_touched_paths: 1,
             touched_paths: vec!["src/lib.rs".to_string()],
             languages: vec!["rust".to_string()],
             ..Default::default()
@@ -165,7 +163,7 @@ async fn seed_context_and_bundle(artifacts: &ArtifactStore) -> ReviewActivityCon
 }
 
 #[tokio::test]
-async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspace() {
+async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspace_cleanup() {
     let tmp = TempDir::new().unwrap();
     let empty_artifacts = ArtifactStore::in_memory();
     let empty_cache = SkillsBundleCache::new(tmp.path());
@@ -184,13 +182,11 @@ async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspac
     let b2 = cache.refresh(&artifacts).await.unwrap();
     assert_eq!(b1.dir, b2.dir);
 
-    // Cold-start cache instance reuses existing on-disk ETag directory without re-extracting.
     let cold_cache = SkillsBundleCache::new(tmp.path());
     let b_cold = cold_cache.refresh(&artifacts).await.unwrap();
     assert_eq!(b1.dir, b_cold.dir);
     assert_eq!(b_cold.manifest.skills[0].name, "sample");
 
-    // Replace bundle in store to verify ETag refresh loads updated skills.
     let updated = pack_skills_bundle_tar_zst(&[SkillBundleInput {
         meta: SkillsBundleEntry {
             name: "updated".to_string(),
@@ -214,7 +210,6 @@ async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspac
     assert_ne!(b1.dir, b3.dir);
     assert_eq!(b3.manifest.skills[0].name, "updated");
 
-    // Corrupt bundle returns error and cleans up its temporary extraction directory.
     artifacts
         .put_bytes(&ArtifactKey::skills_bundle(), b"not-zstd".as_slice().into())
         .await
@@ -227,14 +222,16 @@ async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspac
         .collect();
     assert!(leftover_tmps.is_empty(), "corrupt extract left temp dir");
 
-    let ws = materialize_repo_job(
-        tmp.path(),
-        &artifacts,
-        &b1.dir,
-        &ctx,
-        "codex",
-        &b1.manifest.skills,
-    )
+    let ws = materialize_repo_job(MaterializeJobRequest {
+        work_root: tmp.path(),
+        artifacts: &artifacts,
+        bundle_root: &b1.dir,
+        bundle_manifest: &b1.manifest,
+        ctx: &ctx,
+        node_key: "general",
+        skill_filter: None,
+        lens_slug: None,
+    })
     .await
     .unwrap();
     assert!(ws.repo_dir.join("src/lib.rs").exists());
@@ -252,6 +249,32 @@ async fn skills_cache_handles_missing_etag_cold_start_corrupt_and_delta_workspac
     let job_dir = ws.job_dir.clone();
     ws.cleanup().await;
     assert!(!job_dir.exists());
+
+    // Missing base snapshot fails and cleans up the already-extracted job_dir (#106).
+    let mut bad_base_ctx = ctx.clone();
+    bad_base_ctx.base_snapshot_key = Some("reviews/rev_1/rev-missing.tar.zst".to_string());
+    assert!(
+        materialize_repo_job(MaterializeJobRequest {
+            work_root: tmp.path(),
+            artifacts: &artifacts,
+            bundle_root: &b1.dir,
+            bundle_manifest: &b1.manifest,
+            ctx: &bad_base_ctx,
+            node_key: "missing-base",
+            skill_filter: None,
+            lens_slug: None,
+        })
+        .await
+        .is_err()
+    );
+    let failed_parent = tmp.path().join("jobs/rev_1/missing-base");
+    let remaining: Vec<_> = fs::read_dir(&failed_parent)
+        .map(|rd| rd.flatten().collect())
+        .unwrap_or_default();
+    assert!(
+        remaining.is_empty(),
+        "failed delta setup leaked job directories: {remaining:?}"
+    );
 }
 
 #[tokio::test]
@@ -259,14 +282,13 @@ async fn oversized_stdout_line_terminates_child_without_hanging() {
     let tmp = TempDir::new().unwrap();
     let script = write_exec_script(
         tmp.path(),
-        "fake-agy",
+        "fake-reviewer",
         &format!(
             "#!/bin/sh\nhead -c {} /dev/zero | tr '\\0' 'a'\necho ''\nsleep 30\n",
             MAX_REVIEWER_JSONL_LINE_BYTES + 1024
         ),
     );
     let opts = ReviewerRunOptions {
-        reviewer: ReviewerKind::Agy,
         binary: script,
         prompt: "hi".to_string(),
         work_dir: tmp.path().to_path_buf(),
@@ -285,58 +307,54 @@ async fn oversized_stdout_line_terminates_child_without_hanging() {
 }
 
 #[tokio::test]
-async fn typed_worker_activities_cover_fallback_general_specialist_and_synthesis() {
+async fn typed_worker_activities_cover_resume_fallback_plan_general_specialist_and_synthesis() {
     let tmp = TempDir::new().unwrap();
     let artifacts = ArtifactStore::in_memory();
     let ctx = seed_context_and_bundle(&artifacts).await;
 
-    // Fails when invoked with `resume`, succeeds on fresh-session fallback.
-    let codex_bin = write_exec_script(
+    // Fails when invoked with `-r`, succeeds on fresh-session fallback.
+    let resume_fallback_bin = write_exec_script(
         tmp.path(),
-        "codex-fallback",
-        "#!/bin/sh\nif [ \"$2\" = \"resume\" ]; then echo 'session not found' >&2; exit 1; fi\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"codex-fresh\"}'\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"{\\\"summary_md\\\":\\\"checked\\\",\\\"findings\\\":[{\\\"title\\\":\\\"Bug\\\",\\\"severity\\\":\\\"high\\\",\\\"file_path\\\":\\\"src/lib.rs\\\",\\\"side\\\":\\\"after\\\",\\\"start_line\\\":1,\\\"end_line\\\":1,\\\"body_md\\\":\\\"bad\\\"}]}\"}}'\n",
+        "reviewer-fallback",
+        "#!/bin/sh\nfor arg in \"$@\"; do if [ \"$arg\" = \"-r\" ]; then echo 'session not found' >&2; exit 1; fi; done\nprintf '%s\\n' '{\"type\":\"init\",\"conversation_id\":\"fresh-s1\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"structured_output\":{\"summary_md\":\"checked\",\"findings\":[{\"title\":\"Bug\",\"severity\":\"high\",\"file_path\":\"src/lib.rs\",\"side\":\"after\",\"start_line\":1,\"end_line\":1,\"body_md\":\"bad\"}]}}}'\n",
     );
-    let agy_plan_bad = write_exec_script(
+    let plan_bad_bin = write_exec_script(
         tmp.path(),
-        "agy-bad-plan",
+        "plan-bad",
         "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"init\",\"conversation_id\":\"plan-s1\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"response\":\"not json\"}}'\n",
     );
-    let agy_review_ok = write_exec_script(
+    let review_ok_bin = write_exec_script(
         tmp.path(),
-        "agy-review-ok",
-        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"init\",\"conversation_id\":\"agy-s1\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"structured_output\":{\"summary_md\":\"clean\",\"findings\":[{\"title\":\"Check\",\"severity\":\"medium\",\"file_path\":\"src/lib.rs\",\"side\":\"after\",\"start_line\":1,\"end_line\":1,\"body_md\":\"note\"}]}}}'\n",
+        "review-ok",
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"init\",\"conversation_id\":\"rev-s1\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"structured_output\":{\"summary_md\":\"clean\",\"findings\":[{\"title\":\"Check\",\"severity\":\"medium\",\"file_path\":\"src/lib.rs\",\"side\":\"after\",\"start_line\":1,\"end_line\":1,\"body_md\":\"note\"}]}}}'\n",
     );
-    let agy_synth_ok = write_exec_script(
+    let synth_ok_bin = write_exec_script(
         tmp.path(),
-        "agy-synth-ok",
-        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"init\",\"conversation_id\":\"syn-s1\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"structured_output\":{\"summary_md\":\"merged\",\"clusters\":[{\"canonical_finding_id\":10,\"duplicate_ids\":[11],\"found_by_nodes\":[\"codex:full\",\"agy:general\"]}],\"dismissals\":[]}}}'\n",
+        "synth-ok",
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"init\",\"conversation_id\":\"syn-s1\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"structured_output\":{\"summary_md\":\"merged\",\"clusters\":[{\"canonical_finding_id\":10,\"duplicate_ids\":[11],\"found_by_nodes\":[\"correctness-security\",\"general\"]}],\"dismissals\":[]}}}'\n",
     );
-    let agy_synth_bad_id = write_exec_script(
+    let synth_bad_id_bin = write_exec_script(
         tmp.path(),
-        "agy-synth-bad-id",
+        "synth-bad-id",
         "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"init\",\"conversation_id\":\"syn-bad\"}'\nprintf '%s\\n' '{\"type\":\"result\",\"result\":{\"structured_output\":{\"summary_md\":\"bad\",\"clusters\":[{\"canonical_finding_id\":999,\"duplicate_ids\":[],\"found_by_nodes\":[]}],\"dismissals\":[]}}}'\n",
     );
-    let base_config = WorkerConfig {
-        temporal_address: "127.0.0.1:7233".to_string(),
-        temporal_namespace: "default".to_string(),
-        reviewer_queue_prefix: "krakozhia-review".to_string(),
-        reviewers: vec![ReviewerKind::Agy, ReviewerKind::Codex],
-        work_root: tmp.path().to_path_buf(),
-        agy_cmd: "agy".to_string(),
-        agy_mode: "plan".to_string(),
-        codex_cmd: "codex".to_string(),
-        agy_concurrency: 1,
-        codex_concurrency: 1,
-        agy_allow_auto_agent_mode_without_sandbox: None,
-    };
-    let make_state = |agy_bin: std::path::PathBuf| WorkerState {
+
+    let make_state = |bin: std::path::PathBuf| WorkerState {
         artifacts: artifacts.clone(),
         skills_cache: SkillsBundleCache::new(tmp.path()),
-        config: base_config.clone(),
-        resolved_bins: Arc::new(HashMap::from([
-            (ReviewerKind::Codex, codex_bin.clone()),
-            (ReviewerKind::Agy, agy_bin),
-        ])),
+        config: WorkerConfig {
+            temporal_address: "127.0.0.1:7233".to_string(),
+            temporal_namespace: "default".to_string(),
+            task_queue: REVIEW_WORKER_QUEUE.to_string(),
+            concurrency: 1,
+            work_root: tmp.path().to_path_buf(),
+            cli_bin: bin.display().to_string(),
+            cli_mode: "plan".to_string(),
+            cli_extra_args: Vec::new(),
+            auth_rel_paths: Vec::new(),
+            allow_sandbox_flag: None,
+        },
+        resolved_bin: bin,
     };
 
     let rt = TestActivityRuntime {
@@ -346,12 +364,12 @@ async fn typed_worker_activities_cover_fallback_general_specialist_and_synthesis
         cancel: CancellationToken::new(),
     };
 
-    // Codex resumes stale session, fails transiently, and falls back to fresh session.
-    let state = make_state(agy_plan_bad);
-    let codex_out = run_codex_review(
-        &state,
+    // Stale resume session falls back cleanly to a fresh session.
+    let fallback_state = make_state(resume_fallback_bin);
+    let gen_fallback = run_general_review(
+        &fallback_state,
         rt.clone(),
-        CodexReviewInput {
+        GeneralReviewInput {
             ctx: ctx.clone(),
             prior_session_id: "stale-session".to_string(),
         },
@@ -363,41 +381,29 @@ async fn typed_worker_activities_cover_fallback_general_specialist_and_synthesis
         findings,
         session_id,
         ..
-    } = codex_out
+    } = gen_fallback
     else {
-        panic!("expected codex Succeeded after fallback");
+        panic!("expected general review Succeeded after fallback");
     };
-    assert_eq!(step, ReviewStep::Codex);
+    assert_eq!(step, ReviewStep::General);
     assert_eq!(findings.len(), 1);
     assert!(findings[0].anchor_verified);
-    assert_eq!(session_id, "codex-fresh");
+    assert_eq!(session_id, "fresh-s1");
 
-    let plan_out = run_plan_review(&state, rt.clone(), PlanReviewInput { ctx: ctx.clone() })
-        .await
-        .unwrap();
-    assert!(plan_out.used_fallback);
-    assert!(!plan_out.steps.is_empty());
-
-    // General and specialist agy reviews succeed with verified anchors.
-    let review_state = make_state(agy_review_ok);
-    let gen_out = run_general_review(
-        &review_state,
+    // Invalid planner JSON falls back to deterministic plan.
+    let plan_state = make_state(plan_bad_bin);
+    let plan_out = run_plan_review(
+        &plan_state,
         rt.clone(),
-        GeneralReviewInput {
-            ctx: ctx.clone(),
-            prior_session_id: String::new(),
-        },
+        PlanReviewInput { ctx: ctx.clone() },
     )
     .await
     .unwrap();
-    assert!(matches!(
-        gen_out,
-        StepOutcome::Succeeded {
-            step: ReviewStep::General,
-            ..
-        }
-    ));
+    assert!(plan_out.used_fallback);
+    assert!(!plan_out.steps.is_empty());
 
+    // Specialist review succeeds with verified anchors.
+    let review_state = make_state(review_ok_bin);
     let spec_out = run_specialist_review(
         &review_state,
         rt.clone(),
@@ -419,7 +425,7 @@ async fn typed_worker_activities_cover_fallback_general_specialist_and_synthesis
         }
     ));
 
-    // Zero findings skips synthesizer without calling agy.
+    // Zero findings skips synthesizer without running CLI.
     let skipped = run_synthesize_findings(
         &review_state,
         rt.clone(),
@@ -439,8 +445,8 @@ async fn typed_worker_activities_cover_fallback_general_specialist_and_synthesis
         audit_id: "aud_1".to_string(),
         review_id: "rev_1".to_string(),
         revision: 2,
-        reviewer: "codex".to_string(),
-        node_key: "codex:full".to_string(),
+        reviewer: "reviewer".to_string(),
+        node_key: "correctness-security".to_string(),
         found_by_nodes: Vec::new(),
         anchor_verified: Some(true),
         duplicate_of_id: None,
@@ -465,7 +471,7 @@ async fn typed_worker_activities_cover_fallback_general_specialist_and_synthesis
         updated_at: now,
     };
     let input_findings = vec![make_finding(10, "A"), make_finding(11, "B")];
-    let synth_state = make_state(agy_synth_ok);
+    let synth_state = make_state(synth_ok_bin);
     let synth_out = run_synthesize_findings(
         &synth_state,
         rt.clone(),
@@ -487,7 +493,7 @@ async fn typed_worker_activities_cover_fallback_general_specialist_and_synthesis
     assert_eq!(output.clusters[0].duplicate_ids, vec![11]);
 
     // Unknown finding ID in synthesizer output fails cleanly on final attempt.
-    let bad_synth_state = make_state(agy_synth_bad_id);
+    let bad_synth_state = make_state(synth_bad_id_bin);
     let terminal_rt = TestActivityRuntime {
         attempt: 2,
         max_attempts: 2,

@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use krakozhia_protocol::audit::{AuditPlan, SpecialistLens};
 use krakozhia_protocol::skill::SkillsBundleEntry;
-use krakozhia_protocol::temporal::{AuditManifestGate, PlannedSpecialist, SkippedSpecialist};
+use krakozhia_protocol::temporal::{
+    AuditManifestGate, PlannedSpecialist, SkippedSpecialist, is_infra_path, is_perf_systems_path,
+};
 
 use super::lenses::MAX_ACTIVE_SPECIALIST_LENSES;
 
@@ -37,8 +39,7 @@ pub fn validate_plan_to_steps(
 
     let mut skip_reasons: BTreeMap<SpecialistLens, String> = BTreeMap::new();
     for entry in &raw.skipped {
-        let key = non_empty_or(&entry.lens, &entry.node_key);
-        if let Some(lens) = SpecialistLens::parse_key(key) {
+        if let Some(lens) = SpecialistLens::parse_key(&entry.lens) {
             let reason = entry.reason.trim();
             if !reason.is_empty() {
                 skip_reasons.insert(lens, reason.to_string());
@@ -50,8 +51,7 @@ pub fn validate_plan_to_steps(
     let mut steps = Vec::with_capacity(raw.selected.len().min(MAX_ACTIVE_SPECIALIST_LENSES));
 
     for item in &raw.selected {
-        let key = non_empty_or(&item.lens, &item.node_key);
-        let Some(lens) = SpecialistLens::parse_key(key) else {
+        let Some(lens) = SpecialistLens::parse_key(&item.lens) else {
             continue;
         };
         if selected_set.contains(&lens) {
@@ -126,8 +126,9 @@ pub fn build_deterministic_fallback_steps(
         };
     }
 
-    let has_infra = gate.touched_paths.iter().any(|p| is_infra_path(p));
-    let has_perf = gate.touched_paths.iter().any(|p| is_perf_systems_path(p))
+    let has_infra = gate.has_infra || gate.touched_paths.iter().any(|p| is_infra_path(p));
+    let has_perf = gate.has_perf
+        || gate.touched_paths.iter().any(|p| is_perf_systems_path(p))
         || gate.languages.iter().any(|lang| {
             matches!(
                 lang.trim().to_ascii_lowercase().as_str(),
@@ -232,14 +233,6 @@ fn fallback_skip_reason(
     }
 }
 
-fn non_empty_or<'a>(primary: &'a str, fallback: &'a str) -> &'a str {
-    if primary.trim().is_empty() {
-        fallback
-    } else {
-        primary
-    }
-}
-
 fn clean_strings_limit(input: &[String], limit: usize) -> Vec<String> {
     let mut out = Vec::with_capacity(input.len().min(limit));
     for raw in input {
@@ -286,43 +279,6 @@ fn default_skills_for_lens(candidates: &[SkillsBundleEntry], lens: &str) -> Vec<
     seen.into_iter().collect()
 }
 
-fn normalize_lower_path(raw: &str) -> String {
-    raw.trim().replace('\\', "/").to_ascii_lowercase()
-}
-
-fn is_infra_path(raw: &str) -> bool {
-    let p = normalize_lower_path(raw);
-    let base = p.rsplit_once('/').map_or(p.as_str(), |(_, f)| f);
-    if base == "dockerfile"
-        || base.starts_with("dockerfile.")
-        || base == "chart.yaml"
-        || base == "kustomization.yaml"
-        || base.starts_with("talconfig")
-    {
-        return true;
-    }
-    p.starts_with("k8s/")
-        || p.starts_with("deploy/")
-        || p.starts_with("helm/")
-        || p.starts_with(".github/workflows/")
-        || p.contains("/templates/")
-        || p.contains("/talos/")
-        || p.contains("prometheus")
-        || p.contains("grafana")
-}
-
-fn is_perf_systems_path(raw: &str) -> bool {
-    let p = normalize_lower_path(raw);
-    let ext = p.rsplit_once('.').map_or("", |(_, e)| e);
-    if matches!(ext, "c" | "h" | "cc" | "cpp" | "rs" | "sql") {
-        return true;
-    }
-    p.starts_with("store/")
-        || p.contains("/store/")
-        || p.starts_with("migrations/")
-        || p.contains("/migrations/")
-}
-
 #[cfg(test)]
 mod tests {
     use krakozhia_protocol::audit::AuditPlanSelected;
@@ -339,13 +295,11 @@ mod tests {
             selected: vec![
                 AuditPlanSelected {
                     lens: "tests-verification".to_string(),
-                    node_key: "agy:tests-verification".to_string(),
                     focus_bullets: vec![],
                     assigned_skills: vec![],
                 },
                 AuditPlanSelected {
                     lens: "standards-simplification".to_string(),
-                    node_key: "agy:standards-simplification".to_string(),
                     focus_bullets: vec!["Check wording".to_string()],
                     assigned_skills: vec![],
                 },

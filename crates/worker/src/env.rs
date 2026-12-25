@@ -37,8 +37,8 @@ const BASE_ALLOWED_ENV_KEYS: &[&str] = &[
 /// Options controlling subprocess environment filtering.
 #[derive(Debug, Default)]
 pub struct FilterOptions<'a> {
-    /// Forward `AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX` when set (for `agy` only).
-    pub allow_agy_sandbox_flag: bool,
+    /// Forward `AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX` when set.
+    pub allow_sandbox_flag: bool,
     /// Explicit `(KEY, VALUE)` entries applied after filtering, replacing conflicting keys.
     pub extra: &'a [(String, String)],
 }
@@ -58,7 +58,7 @@ pub fn filter_env(environ: &[(String, String)], opts: &FilterOptions<'_>) -> Vec
             continue;
         }
         let allowed = BASE_ALLOWED_ENV_KEYS.contains(&upper.as_str())
-            || (opts.allow_agy_sandbox_flag && upper == AGY_SANDBOX_FLAG);
+            || (opts.allow_sandbox_flag && upper == AGY_SANDBOX_FLAG);
         if !allowed {
             continue;
         }
@@ -151,19 +151,22 @@ mod tests {
                 "1".to_string(),
             ),
         ];
-        let extra = vec![("HOME".to_string(), "/work/_isolated_home/agy".to_string())];
-        let agy_env = filter_env(
+        let extra = vec![(
+            "HOME".to_string(),
+            "/work/_isolated_home/worker".to_string(),
+        )];
+        let allowed_env = filter_env(
             &environ,
             &FilterOptions {
-                allow_agy_sandbox_flag: true,
+                allow_sandbox_flag: true,
                 extra: &extra,
             },
         );
         let has = |env: &[(String, String)], k: &str| env.iter().any(|(ek, _)| ek == k);
-        assert!(has(&agy_env, "PATH"));
-        assert!(has(&agy_env, "HOME"));
+        assert!(has(&allowed_env, "PATH"));
+        assert!(has(&allowed_env, "HOME"));
         assert!(has(
-            &agy_env,
+            &allowed_env,
             "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX"
         ));
         for stripped in [
@@ -176,17 +179,17 @@ mod tests {
             "KRAKOZHIA_WORKER_GITHUB_TOKEN",
             "SYSTEMROOT",
         ] {
-            assert!(!has(&agy_env, stripped), "{stripped} leaked");
+            assert!(!has(&allowed_env, stripped), "{stripped} leaked");
         }
-        let codex_env = filter_env(
+        let restricted_env = filter_env(
             &environ,
             &FilterOptions {
-                allow_agy_sandbox_flag: false,
+                allow_sandbox_flag: false,
                 extra: &extra,
             },
         );
         assert!(!has(
-            &codex_env,
+            &restricted_env,
             "AGY_CLI_ALLOW_AUTO_AGENT_MODE_WITHOUT_SANDBOX"
         ));
     }

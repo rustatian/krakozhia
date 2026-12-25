@@ -6,11 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use krakozhia_artifacts::ArtifactError;
-use krakozhia_artifacts::fs::{create_dir_all_private, write_file_atomic};
+use krakozhia_artifacts::fs::{create_dir_all_private, validate_relative_path, write_file_atomic};
 use thiserror::Error;
 use uuid::Uuid;
-
-use crate::config::ReviewerKind;
 
 const ISOLATED_HOME_DIR_NAME: &str = "_isolated_home";
 static ISOLATED_HOME_MU: Mutex<()> = Mutex::new(());
@@ -41,9 +39,8 @@ struct IsolatedAuthLink {
 /// Prepared isolated HOME environment and symlinked auth file mapping.
 #[derive(Debug, Clone)]
 pub struct IsolatedReviewerHome {
-    /// Environment overrides (`HOME`, `XDG_CONFIG_HOME` or `CODEX_HOME`).
+    /// Environment overrides (`HOME` and `XDG_CONFIG_HOME`).
     pub env: Vec<(String, String)>,
-    pub(crate) codex_home: Option<PathBuf>,
     auth_links: Vec<IsolatedAuthLink>,
 }
 
@@ -62,27 +59,19 @@ impl IsolatedReviewerHome {
 pub async fn prepare_isolated_reviewer_env_async(
     work_root: PathBuf,
     host_home: Option<PathBuf>,
-    reviewer: ReviewerKind,
+    auth_rel_paths: Vec<String>,
 ) -> Result<IsolatedReviewerHome, IsolateError> {
     tokio::task::spawn_blocking(move || {
-        prepare_isolated_reviewer_env(&work_root, host_home.as_deref(), reviewer)
+        prepare_isolated_reviewer_env(&work_root, host_home.as_deref(), &auth_rel_paths)
     })
     .await?
 }
 
-struct ReviewerHomeLayout {
-    home_dir: PathBuf,
-    codex_home: Option<PathBuf>,
-    dirs: Vec<PathBuf>,
-    auth_rels: &'static [&'static str],
-    env: Vec<(String, String)>,
-}
-
-/// Prepares `<work_root>/_isolated_home/{agy,codex}` and symlinks only required auth files.
+/// Prepares `<work_root>/_isolated_home/worker` and symlinks only configured auth files.
 pub fn prepare_isolated_reviewer_env(
     work_root: &Path,
     host_home: Option<&Path>,
-    reviewer: ReviewerKind,
+    auth_rel_paths: &[String],
 ) -> Result<IsolatedReviewerHome, IsolateError> {
     if work_root.as_os_str().is_empty() {
         return Err(IsolateError::Invalid(
@@ -106,61 +95,32 @@ pub fn prepare_isolated_reviewer_env(
         std::env::current_dir()?.join(resolved_host_home)
     };
 
-    let layout = match reviewer {
-        ReviewerKind::Agy => {
-            let home_dir = abs_work_root.join(ISOLATED_HOME_DIR_NAME).join("agy");
-            let xdg_config_home = home_dir.join(".config");
-            ReviewerHomeLayout {
-                dirs: vec![
-                    home_dir.clone(),
-                    xdg_config_home.clone(),
-                    home_dir.join(".gemini/config"),
-                ],
-                auth_rels: &[".gemini/antigravity-cli/antigravity-oauth-token"],
-                env: vec![
-                    ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
-                    (
-                        "XDG_CONFIG_HOME".to_string(),
-                        xdg_config_home.to_string_lossy().into_owned(),
-                    ),
-                ],
-                home_dir,
-                codex_home: None,
-            }
-        }
-        ReviewerKind::Codex => {
-            let home_dir = abs_work_root.join(ISOLATED_HOME_DIR_NAME).join("codex");
-            let codex_dir = home_dir.join(".codex");
-            ReviewerHomeLayout {
-                dirs: vec![
-                    home_dir.clone(),
-                    codex_dir.clone(),
-                    codex_dir.join("sessions"),
-                ],
-                auth_rels: &[".codex/auth.json", ".codex/auth.json.lock"],
-                env: vec![
-                    ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
-                    (
-                        "CODEX_HOME".to_string(),
-                        codex_dir.to_string_lossy().into_owned(),
-                    ),
-                ],
-                home_dir,
-                codex_home: Some(codex_dir),
-            }
-        }
-    };
+    let home_dir = abs_work_root.join(ISOLATED_HOME_DIR_NAME).join("worker");
+    let xdg_config_home = home_dir.join(".config");
+    let dirs = [
+        home_dir.clone(),
+        xdg_config_home.clone(),
+        home_dir.join(".gemini/config"),
+    ];
+    let env = vec![
+        ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
+        (
+            "XDG_CONFIG_HOME".to_string(),
+            xdg_config_home.to_string_lossy().into_owned(),
+        ),
+    ];
 
     let _guard = ISOLATED_HOME_MU
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    for dir in &layout.dirs {
+    for dir in &dirs {
         create_dir_all_private(dir)?;
     }
 
-    let mut auth_links = Vec::with_capacity(layout.auth_rels.len());
-    for rel in layout.auth_rels {
-        let host_path = abs_host_home.join(rel);
+    let mut auth_links = Vec::with_capacity(auth_rel_paths.len());
+    for raw_rel in auth_rel_paths {
+        let rel = validate_relative_path(raw_rel)?;
+        let host_path = abs_host_home.join(&rel);
         let host_meta = match fs::metadata(&host_path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
@@ -169,7 +129,7 @@ pub fn prepare_isolated_reviewer_env(
         if host_meta.is_dir() {
             continue;
         }
-        let iso_path = layout.home_dir.join(rel);
+        let iso_path = home_dir.join(&rel);
         ensure_auth_symlink_locked(&host_path, &iso_path)?;
         auth_links.push(IsolatedAuthLink {
             isolated_path: iso_path,
@@ -177,11 +137,7 @@ pub fn prepare_isolated_reviewer_env(
         });
     }
 
-    Ok(IsolatedReviewerHome {
-        env: layout.env,
-        codex_home: layout.codex_home,
-        auth_links,
-    })
+    Ok(IsolatedReviewerHome { env, auth_links })
 }
 
 fn sync_back_links(links: &[IsolatedAuthLink]) -> Result<(), IsolateError> {
@@ -314,13 +270,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let host_home = tmp.path().join("host");
         let work_root = tmp.path().join("work");
-        let host_auth = host_home.join(".codex/auth.json");
+        let rel = ".gemini/antigravity-cli/antigravity-oauth-token";
+        let host_auth = host_home.join(rel);
         fs::create_dir_all(host_auth.parent().unwrap()).unwrap();
         fs::write(&host_auth, b"{\"token\":\"old\"}").unwrap();
 
-        let iso = prepare_isolated_reviewer_env(&work_root, Some(&host_home), ReviewerKind::Codex)
+        let iso = prepare_isolated_reviewer_env(&work_root, Some(&host_home), &[rel.to_string()])
             .unwrap();
-        let iso_auth = work_root.join("_isolated_home/codex/.codex/auth.json");
+        let iso_auth = work_root.join("_isolated_home/worker").join(rel);
         assert!(
             fs::symlink_metadata(&iso_auth)
                 .unwrap()

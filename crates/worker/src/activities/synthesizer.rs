@@ -8,17 +8,16 @@ use temporalio_sdk::activities::ActivityError;
 
 use super::WorkerState;
 use crate::cli::decode_structured_json;
-use crate::config::ReviewerKind;
 use crate::progress::ActivityRuntime;
 use crate::review::{build_synthesizer_prompt, synthesizer_output_schema_json};
 use crate::runner::{
     ExtraJobFile, FailureAction, JobSetup, ResolvedJobCli, classify_output_failure,
-    failure_to_activity_error, prepare_cli_job, resolve_job_cli, run_agy_cli_job,
+    failure_to_activity_error, prepare_cli_job, resolve_job_cli, run_reviewer_cli_job,
 };
 
 const DEFAULT_SYNTH_MAX_ATTEMPTS: u32 = 2;
 
-/// Runs `agy` over workflow-supplied findings, flattens duplicate edges, and returns inline output.
+/// Runs the synthesizer over workflow-supplied findings, flattens duplicate edges, and returns inline output.
 pub async fn run_synthesize_findings<R: ActivityRuntime>(
     state: &WorkerState,
     rt: R,
@@ -38,7 +37,6 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
     let job = prepare_cli_job(
         state,
         rt,
-        ReviewerKind::Agy,
         JobSetup {
             ctx: &input.ctx,
             step: ReviewStep::Synthesizer,
@@ -58,7 +56,7 @@ pub async fn run_synthesize_findings<R: ActivityRuntime>(
 
     let raw_path = job.ws.job_dir.join("RAW_FINDINGS.json");
     let prompt = build_synthesizer_prompt(&job.prompt_input(), &raw_path, finding_count);
-    let exec = run_agy_cli_job(state, &job, prompt).await;
+    let exec = run_reviewer_cli_job(state, &job, prompt).await;
 
     let (job, cli_res, meta) =
         match resolve_job_cli(job, exec, |_job, error, meta| SynthesisOutcome::Failed {
@@ -134,7 +132,7 @@ fn validate_ids(synth: &SynthesizerOutput, valid_ids: &HashSet<i64>) -> Result<(
     Ok(())
 }
 
-/// Flattens chained duplicate clusters (`A -> B -> C`) so every duplicate points to the root.
+/// Flattens chained and cyclic duplicate clusters (`A -> B -> C`, `A <-> B`) to a single canonical root.
 fn flatten_duplicate_edges(clusters: &[SynthesizerCluster]) -> Vec<SynthesizerCluster> {
     let mut parent: HashMap<i64, i64> = HashMap::new();
     let mut nodes_by_root: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
@@ -148,11 +146,12 @@ fn flatten_duplicate_edges(clusters: &[SynthesizerCluster]) -> Vec<SynthesizerCl
     }
 
     let resolve_root = |mut id: i64| -> i64 {
-        let mut visited = HashSet::new();
+        let mut path: Vec<i64> = Vec::new();
         while let Some(&next) = parent.get(&id) {
-            if !visited.insert(id) || next == id {
-                break;
+            if let Some(cycle_start) = path.iter().position(|&seen| seen == id) {
+                return path[cycle_start..].iter().copied().min().unwrap_or(id);
             }
+            path.push(id);
             id = next;
         }
         id
@@ -199,23 +198,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flatten_duplicate_edges_collapses_chains_and_cycles() {
+    fn flatten_duplicate_edges_collapses_chains_cycles_and_self_loops() {
         let clusters = vec![
+            // Chain: 1 -> 2 -> 3
             SynthesizerCluster {
                 canonical_finding_id: 1,
                 duplicate_ids: vec![2],
-                found_by_nodes: vec!["codex:full".to_string()],
+                found_by_nodes: vec!["general".to_string()],
             },
             SynthesizerCluster {
                 canonical_finding_id: 2,
                 duplicate_ids: vec![3],
-                found_by_nodes: vec!["agy:security".to_string()],
+                found_by_nodes: vec!["correctness-security".to_string()],
+            },
+            // 2-node cycle: 10 <-> 11 collapses to canonical min ID 10
+            SynthesizerCluster {
+                canonical_finding_id: 10,
+                duplicate_ids: vec![11],
+                found_by_nodes: vec!["tests-verification".to_string()],
+            },
+            SynthesizerCluster {
+                canonical_finding_id: 11,
+                duplicate_ids: vec![10],
+                found_by_nodes: vec!["standards-simplification".to_string()],
+            },
+            // Self-loop: 20 -> 20 produces no empty cluster
+            SynthesizerCluster {
+                canonical_finding_id: 20,
+                duplicate_ids: vec![20],
+                found_by_nodes: vec!["general".to_string()],
             },
         ];
         let flat = flatten_duplicate_edges(&clusters);
-        assert_eq!(flat.len(), 1);
+        assert_eq!(flat.len(), 2);
         assert_eq!(flat[0].canonical_finding_id, 1);
         assert_eq!(flat[0].duplicate_ids, vec![2, 3]);
-        assert_eq!(flat[0].found_by_nodes, vec!["agy:security", "codex:full"]);
+        assert_eq!(
+            flat[0].found_by_nodes,
+            vec!["correctness-security", "general"]
+        );
+        assert_eq!(flat[1].canonical_finding_id, 10);
+        assert_eq!(flat[1].duplicate_ids, vec![11]);
+        assert_eq!(
+            flat[1].found_by_nodes,
+            vec!["standards-simplification", "tests-verification"]
+        );
     }
 }
