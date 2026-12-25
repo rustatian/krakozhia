@@ -187,9 +187,6 @@ async fn run_sync(
     client: &KrakozhiaClient,
     stdout: &mut (dyn Write + Send),
 ) -> Result<()> {
-    if args.dry_run {
-        return execute_dry_run_sync(&args, stdout);
-    }
     let prepared = prepare_sync(&args)?;
     let existing_list = client
         .list_skills(&ListSkillsParams {

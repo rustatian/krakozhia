@@ -14,14 +14,6 @@ pub fn is_blocking_audit_status(status: ReviewAuditStatus) -> bool {
     )
 }
 
-/// Returns true when an audit status is terminal.
-pub fn is_terminal_audit_status(status: ReviewAuditStatus) -> bool {
-    matches!(
-        status,
-        ReviewAuditStatus::Completed | ReviewAuditStatus::Failed | ReviewAuditStatus::Cancelled
-    )
-}
-
 /// Returns true when a finding is active in the main findings view.
 pub fn is_actionable_finding(finding: &ReviewFinding) -> bool {
     finding.duplicate_of_id.is_none()
@@ -102,17 +94,6 @@ pub fn send_confirmed_block_reason(
         return Some(SendConfirmedBlock::Info("No confirmed findings to send."));
     }
     None
-}
-
-/// Returns true when `S:Send Confirmed` can send confirmed findings for the audit.
-pub fn can_send_confirmed_findings(
-    review_status: ReviewStatus,
-    audit_status: ReviewAuditStatus,
-    confirmed_count: usize,
-    agent_online: bool,
-) -> bool {
-    send_confirmed_block_reason(review_status, audit_status, confirmed_count, agent_online)
-        .is_none()
 }
 
 /// Returns the blocking reason when review approval must stay disabled.
@@ -215,23 +196,6 @@ mod tests {
         ];
         for (status, expected) in cases {
             assert_eq!(is_blocking_audit_status(status), expected, "{status:?}");
-        }
-    }
-
-    #[test]
-    fn is_terminal_audit_status_covers_all_variants() {
-        let cases = [
-            (ReviewAuditStatus::Queued, false),
-            (ReviewAuditStatus::Reviewing, false),
-            (ReviewAuditStatus::AwaitingTriage, false),
-            (ReviewAuditStatus::AwaitingHuman, false),
-            (ReviewAuditStatus::FixesApproved, false),
-            (ReviewAuditStatus::Completed, true),
-            (ReviewAuditStatus::Failed, true),
-            (ReviewAuditStatus::Cancelled, true),
-        ];
-        for (status, expected) in cases {
-            assert_eq!(is_terminal_audit_status(status), expected, "{status:?}");
         }
     }
 
@@ -581,11 +545,6 @@ mod tests {
                 send_confirmed_block_reason(review_status, audit_status, confirmed, online),
                 expected,
                 "{name}"
-            );
-            assert_eq!(
-                can_send_confirmed_findings(review_status, audit_status, confirmed, online),
-                expected.is_none(),
-                "{name} bool"
             );
         }
     }

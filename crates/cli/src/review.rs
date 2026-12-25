@@ -157,7 +157,9 @@ pub async fn execute(
 ) -> Result<()> {
     match command {
         ReviewCommand::Push(args) => run_push(args, client, default_agent, stdout).await,
-        ReviewCommand::Impact(args) => execute_impact(args, stdout).await,
+        ReviewCommand::Impact(_) => {
+            unreachable!("impact command is handled before client initialization")
+        }
         ReviewCommand::List(args) => run_list(args, client, stdout).await,
         ReviewCommand::Watch(args) => run_watch(args, client, stdout).await,
         ReviewCommand::Audit(args) => run_audit(args, client, stdout).await,

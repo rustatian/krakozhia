@@ -5,9 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::error::ApiError;
-use crate::finding::{
-    ReviewFinding, ReviewFindingLikelihood, ReviewFindingTriageStatus,
-};
+use crate::finding::{ReviewFinding, ReviewFindingLikelihood, ReviewFindingTriageStatus};
 use crate::is_zero_i32;
 
 /// Fixed catalog of specialist review lenses executed on `agy` workers.

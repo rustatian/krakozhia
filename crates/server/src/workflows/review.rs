@@ -85,7 +85,8 @@ trait ReviewOps {
     /// Runs `plan_review` on `AGY_QUEUE`.
     async fn plan_review(&self, input: PlanReviewInput) -> Result<PlanOutcome, ReviewOpError>;
     /// Runs `review_general` on `AGY_QUEUE`.
-    async fn review_general(&self, input: GeneralReviewInput) -> Result<StepOutcome, ReviewOpError>;
+    async fn review_general(&self, input: GeneralReviewInput)
+    -> Result<StepOutcome, ReviewOpError>;
     /// Runs one typed specialist review activity on `AGY_QUEUE`.
     async fn review_specialist(
         &self,
@@ -713,7 +714,10 @@ mod tests {
     }
 
     impl ReviewOps for FakeOps {
-        async fn codex_review(&self, _input: CodexReviewInput) -> Result<StepOutcome, ReviewOpError> {
+        async fn codex_review(
+            &self,
+            _input: CodexReviewInput,
+        ) -> Result<StepOutcome, ReviewOpError> {
             self.calls.lock().unwrap().push("codex".to_string());
             Ok(StepOutcome::Succeeded {
                 step: ReviewStep::Codex,

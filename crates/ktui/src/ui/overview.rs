@@ -16,7 +16,7 @@ use super::theme::{
     render_vertical_scrollbar, scroll_title_suffix, truncate_chars, wrap_styled_lines,
 };
 
-use super::{OverviewRenderKeyRef, RenderCache};
+use super::RenderCache;
 
 /// Renders the full-width `3:Overview` view with scrollable summaries and design doc hint.
 pub fn render_overview(
@@ -94,51 +94,47 @@ fn render_notes(
         .padding(padding);
     let inner = base_block.inner(area);
 
-    let key = OverviewRenderKeyRef {
-        review_id: &detail.review.id,
-        revision: rev.revision,
-        width: inner.width,
-        content_hash: overview_content_hash(
-            &rev.step_summary_md,
-            &rev.summary_md,
-            design_doc_empty,
-        ),
-    };
-    let cached = cache.get_or_build_overview(key, || {
-        let mut lines = Vec::new();
-        if !rev.step_summary_md.trim().is_empty() {
+    let cached = cache.get_or_build_overview(
+        &detail.review.id,
+        rev.revision,
+        inner.width,
+        overview_content_hash(&rev.step_summary_md, &rev.summary_md, design_doc_empty),
+        || {
+            let mut lines = Vec::new();
+            if !rev.step_summary_md.trim().is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "Step Summary",
+                    Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
+                )));
+                lines.extend(render_markdown(&rev.step_summary_md, inner.width));
+                lines.push(Line::default());
+            }
             lines.push(Line::from(Span::styled(
-                "Step Summary",
+                "Revision Summary",
                 Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
             )));
-            lines.extend(render_markdown(&rev.step_summary_md, inner.width));
+            if rev.summary_md.trim().is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "No summary provided.",
+                    muted_style(),
+                )));
+            } else {
+                lines.extend(render_markdown(&rev.summary_md, inner.width));
+            }
+            let doc_hint = if design_doc_empty {
+                "Design Doc: none (press d to view)"
+            } else {
+                "Design Doc: available (press d to open)"
+            };
             lines.push(Line::default());
-        }
-        lines.push(Line::from(Span::styled(
-            "Revision Summary",
-            Style::new().fg(FG_ACCENT).add_modifier(Modifier::BOLD),
-        )));
-        if rev.summary_md.trim().is_empty() {
             lines.push(Line::from(Span::styled(
-                "No summary provided.",
-                muted_style(),
+                doc_hint,
+                Style::new().fg(FG_PURPLE),
             )));
-        } else {
-            lines.extend(render_markdown(&rev.summary_md, inner.width));
-        }
-        let doc_hint = if design_doc_empty {
-            "Design Doc: none (press d to view)"
-        } else {
-            "Design Doc: available (press d to open)"
-        };
-        lines.push(Line::default());
-        lines.push(Line::from(Span::styled(
-            doc_hint,
-            Style::new().fg(FG_PURPLE),
-        )));
 
-        wrap_styled_lines(lines, inner.width)
-    });
+            wrap_styled_lines(lines, inner.width)
+        },
+    );
     let max_scroll = cached.len().saturating_sub(usize::from(inner.height));
     let scroll = detail_state.overview_scroll.min(max_scroll);
     *layout = Some(ScrollRegion { area, max_scroll });

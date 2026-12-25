@@ -124,25 +124,12 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
             }
             _ => state.modal = Some(ModalState::Search { query }),
         },
-        ModalState::DesignDoc { mut scroll } => match key.code {
+        ModalState::DesignDoc { scroll } => match key.code {
             KeyCode::Esc | KeyCode::Char('q' | 'd') => close_focus(state),
-            KeyCode::Down | KeyCode::Char('j') => {
-                scroll = scroll.saturating_add(1);
-                state.modal = Some(ModalState::DesignDoc { scroll });
+            _ => {
+                let next = step_scroll_offset(scroll, key).unwrap_or(scroll);
+                state.modal = Some(ModalState::DesignDoc { scroll: next });
             }
-            KeyCode::Up | KeyCode::Char('k') => {
-                scroll = scroll.saturating_sub(1);
-                state.modal = Some(ModalState::DesignDoc { scroll });
-            }
-            KeyCode::PageDown => {
-                scroll = scroll.saturating_add(10);
-                state.modal = Some(ModalState::DesignDoc { scroll });
-            }
-            KeyCode::PageUp => {
-                scroll = scroll.saturating_sub(10);
-                state.modal = Some(ModalState::DesignDoc { scroll });
-            }
-            _ => state.modal = Some(ModalState::DesignDoc { scroll }),
         },
         ModalState::ConfirmSendConfirmed(payload) => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -244,8 +231,9 @@ fn handle_inbox_key(state: &mut AppState, key: KeyEvent, effects: &mut Vec<Runti
         KeyCode::Char('a') => {
             if let Some(summary) = state.inbox.selected_review() {
                 if can_approve_summary(summary) {
-                    effects.push(RuntimeEffect::ApproveReview {
+                    effects.push(RuntimeEffect::UpdateReviewStatus {
                         review_id: summary.review.id.clone(),
+                        status: ReviewStatus::Approved,
                         expected_revision: summary.review.current_revision,
                     });
                 } else {
@@ -418,86 +406,77 @@ fn handle_graph_key(state: &mut AppState, key: KeyEvent) {
 }
 
 fn handle_findings_key(state: &mut AppState, key: KeyEvent) {
-    if state.detail.is_none() {
+    if key.code == KeyCode::Char('S') {
+        let Some(detail_state) = state.detail.as_ref() else {
+            return;
+        };
+        let Some(detail) = detail_state.detail.as_ref() else {
+            return;
+        };
+        let Some(audit) = detail.latest_audit.as_ref() else {
+            state.set_toast(ToastLevel::Info, "No audit available.");
+            return;
+        };
+        let counts = confirmed_send_counts(detail_state);
+        if let Some(block) = send_confirmed_block_reason(
+            detail.review.status,
+            audit.audit.status,
+            counts.confirmed,
+            detail.agent_online,
+        ) {
+            match block {
+                SendConfirmedBlock::Info(msg) => state.set_toast(ToastLevel::Info, msg),
+                SendConfirmedBlock::Warning(msg) => state.set_toast(ToastLevel::Warning, msg),
+            }
+            return;
+        }
+        let finding_ids = sorted_confirmed_finding_ids(&audit.findings);
+        state.modal = Some(ModalState::ConfirmSendConfirmed(Box::new(
+            ConfirmSendConfirmedModal {
+                review_id: detail.review.id.clone(),
+                audit_id: audit.audit.id.clone(),
+                finding_ids,
+                pending_count: counts.pending,
+            },
+        )));
+        state.focus = FocusPane::Modal;
         return;
     }
 
+    let Some(detail_state) = state.detail.as_mut() else {
+        return;
+    };
     match key.code {
         KeyCode::Tab | KeyCode::BackTab => {
-            if let Some(detail_state) = state.detail.as_mut() {
-                detail_state.findings_pane = detail_state.findings_pane.toggle();
-            }
+            detail_state.findings_pane = detail_state.findings_pane.toggle();
         }
         KeyCode::Char('h') => {
-            if let Some(detail_state) = state.detail.as_mut() {
-                detail_state.show_hidden_findings = !detail_state.show_hidden_findings;
-                detail_state.selected_finding_index = 0;
-                detail_state.detail_scroll = 0;
-            }
+            detail_state.show_hidden_findings = !detail_state.show_hidden_findings;
+            detail_state.selected_finding_index = 0;
+            detail_state.detail_scroll = 0;
         }
         KeyCode::Char('c') => {
-            if let Some(detail_state) = state.detail.as_mut() {
-                detail_state.findings_node_filter = None;
-                detail_state.selected_finding_index = 0;
-                detail_state.detail_scroll = 0;
-            }
+            detail_state.findings_node_filter = None;
+            detail_state.selected_finding_index = 0;
+            detail_state.detail_scroll = 0;
         }
-        KeyCode::Char('S') => {
-            let Some(detail_state) = state.detail.as_ref() else {
-                return;
-            };
-            let Some(detail) = detail_state.detail.as_ref() else {
-                return;
-            };
-            let Some(audit) = detail.latest_audit.as_ref() else {
-                state.set_toast(ToastLevel::Info, "No audit available.");
-                return;
-            };
-            let counts = confirmed_send_counts(detail_state);
-            if let Some(block) = send_confirmed_block_reason(
-                detail.review.status,
-                audit.audit.status,
-                counts.confirmed,
-                detail.agent_online,
-            ) {
-                match block {
-                    SendConfirmedBlock::Info(msg) => state.set_toast(ToastLevel::Info, msg),
-                    SendConfirmedBlock::Warning(msg) => state.set_toast(ToastLevel::Warning, msg),
-                }
-                return;
-            }
-            let finding_ids = sorted_confirmed_finding_ids(&audit.findings);
-            state.modal = Some(ModalState::ConfirmSendConfirmed(Box::new(
-                ConfirmSendConfirmedModal {
-                    review_id: detail.review.id.clone(),
-                    audit_id: audit.audit.id.clone(),
-                    finding_ids,
-                    pending_count: counts.pending,
-                },
-            )));
-            state.focus = FocusPane::Modal;
-        }
-        _ => {
-            if let Some(detail_state) = state.detail.as_mut() {
-                match detail_state.findings_pane {
-                    FindingsPane::List => {
-                        let finding_count = detail_state.visible_findings_iter().count();
-                        if let Some(next) =
-                            step_list_index(detail_state.selected_finding_index, finding_count, key)
-                            && next != detail_state.selected_finding_index
-                        {
-                            detail_state.selected_finding_index = next;
-                            detail_state.detail_scroll = 0;
-                        }
-                    }
-                    FindingsPane::Detail => {
-                        if let Some(next) = step_scroll_offset(detail_state.detail_scroll, key) {
-                            detail_state.detail_scroll = next;
-                        }
-                    }
+        _ => match detail_state.findings_pane {
+            FindingsPane::List => {
+                let finding_count = detail_state.visible_findings_iter().count();
+                if let Some(next) =
+                    step_list_index(detail_state.selected_finding_index, finding_count, key)
+                    && next != detail_state.selected_finding_index
+                {
+                    detail_state.selected_finding_index = next;
+                    detail_state.detail_scroll = 0;
                 }
             }
-        }
+            FindingsPane::Detail => {
+                if let Some(next) = step_scroll_offset(detail_state.detail_scroll, key) {
+                    detail_state.detail_scroll = next;
+                }
+            }
+        },
     }
 }
 

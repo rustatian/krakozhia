@@ -121,7 +121,6 @@ pub struct InboxState {
     pub max_seen_created_at: Option<DateTime<Utc>>,
     pub last_seq: u64,
     pub loading: bool,
-    pub error: Option<String>,
 }
 
 /// Returns true when `ts` is strictly after the Unix epoch.

@@ -208,12 +208,6 @@ pub(super) fn dispatch_effects(
                         .await;
                 });
             }
-            RuntimeEffect::ApproveReview {
-                review_id,
-                expected_revision,
-            } => {
-                spawn_update_status(ctx, review_id, ReviewStatus::Approved, expected_revision);
-            }
             RuntimeEffect::UpdateReviewStatus {
                 review_id,
                 status,

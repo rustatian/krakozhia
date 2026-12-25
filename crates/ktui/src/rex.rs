@@ -4,8 +4,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest as _, Sha256};
 
-pub const OSC_7501_MAX_BYTES: usize = 4096;
-pub const OSC_7577_TOKEN_ENV: &str = "OSC7577_TOKEN";
+const OSC_7501_MAX_BYTES: usize = 4096;
+const OSC_7577_TOKEN_ENV: &str = "OSC7577_TOKEN";
 
 const OSC_7501_PREFIX: &str = "\x1b]7501;";
 const OSC_7577_PREFIX: &str = "\x1b]7577;";

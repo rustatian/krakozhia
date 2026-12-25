@@ -214,11 +214,15 @@ pub async fn load_audit_manifest(
 ) -> Result<AuditManifest, ActivityError> {
     let manifest_key =
         ArtifactKey::parse(raw_key).map_err(|err| non_retryable_invalid(err.to_string()))?;
-    state.artifacts.get_json(&manifest_key).await.map_err(|err| {
-        ActivityError::from(std::io::Error::other(format!(
-            "load manifest {manifest_key}: {err}"
-        )))
-    })
+    state
+        .artifacts
+        .get_json(&manifest_key)
+        .await
+        .map_err(|err| {
+            ActivityError::from(std::io::Error::other(format!(
+                "load manifest {manifest_key}: {err}"
+            )))
+        })
 }
 
 /// Sets up progress reporting, manifest loading, workspace caching, isolated HOME, and schema files.
@@ -289,15 +293,15 @@ pub async fn prepare_cli_job<R: ActivityRuntime>(
     let iso_home =
         match prepare_isolated_reviewer_env_async(state.config.work_root.clone(), None, kind).await
         {
-        Ok(home) => home,
-        Err(err) => {
-            ws.cleanup_and_evict(&state.cache).await;
-            reporter.close().await;
-            return Err(ActivityError::from(std::io::Error::other(format!(
-                "prepare isolated home: {err}"
-            ))));
-        }
-    };
+            Ok(home) => home,
+            Err(err) => {
+                ws.cleanup_and_evict(&state.cache).await;
+                reporter.close().await;
+                return Err(ActivityError::from(std::io::Error::other(format!(
+                    "prepare isolated home: {err}"
+                ))));
+            }
+        };
 
     let schema_path = ws.job_dir.join(setup.schema_filename);
     let schema_bytes = setup.schema_json.as_bytes().to_vec();

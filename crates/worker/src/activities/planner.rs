@@ -122,8 +122,11 @@ pub async fn run_plan_review<R: ActivityRuntime>(
             return Err(ActivityError::cancelled());
         }
         Err(ResolvedCliFailure::Terminal(error)) => {
-            let plan =
-                build_deterministic_fallback_steps(&job.manifest.gate, &job.manifest.skills, &error);
+            let plan = build_deterministic_fallback_steps(
+                &job.manifest.gate,
+                &job.manifest.skills,
+                &error,
+            );
             let out = PlanOutcome {
                 summary: plan.summary,
                 used_fallback: plan.used_fallback,

@@ -176,7 +176,6 @@ pub fn render_graph(
         .border_style(focused_border_style())
         .title(" Review Graph ");
     let inner = canvas_block.inner(chunks[1]);
-    hits.canvas = Some(inner);
     frame.render_widget(canvas_block, chunks[1]);
 
     let now_secs = current_epoch_secs();

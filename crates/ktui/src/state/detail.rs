@@ -62,9 +62,6 @@ pub struct DetailState {
     pub agent_status: Option<AgentStatus>,
     pub watchers: i32,
     pub(crate) stream_disconnected: bool,
-    pub loading: bool,
-    pub busy: bool,
-    pub error: Option<String>,
 }
 
 impl DetailState {
@@ -84,9 +81,6 @@ impl DetailState {
             agent_status: None,
             watchers: 0,
             stream_disconnected: false,
-            loading: false,
-            busy: false,
-            error: None,
         }
     }
 

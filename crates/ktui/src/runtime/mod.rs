@@ -50,10 +50,6 @@ pub(super) enum RuntimeEffect {
     FetchListReviews {
         filter: InboxStatusFilter,
     },
-    ApproveReview {
-        review_id: String,
-        expected_revision: i32,
-    },
     UpdateReviewStatus {
         review_id: String,
         status: ReviewStatus,

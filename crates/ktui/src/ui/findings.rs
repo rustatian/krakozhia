@@ -9,8 +9,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Padding, Paragraph, Wrap};
 
 use crate::state::{
-    AppState, DetailState, FindingsPane, can_send_confirmed_findings, is_actionable_finding,
-    is_audit_findings_cleared, is_finding_visible_by_default,
+    AppState, DetailState, FindingsPane, is_actionable_finding, is_audit_findings_cleared,
+    is_finding_visible_by_default, send_confirmed_block_reason,
 };
 use krakozhia_client::finding_effective_node_key;
 use krakozhia_protocol::audit::ReviewAuditStatus;
@@ -19,6 +19,7 @@ use krakozhia_protocol::finding::{
     ReviewFindingTriageStatus,
 };
 
+use super::RenderCache;
 use super::highlight::{CodeCardSpec, render_code_card};
 use super::layout::{
     FindingsLayout, FindingsPillAction, FindingsPillHit, ListRegion, ScrollRegion, clipped_row_rect,
@@ -30,7 +31,6 @@ use super::theme::{
     sanitize_terminal_text, scroll_title_suffix, selected_style, severity_badge, truncate_chars,
     truncate_display_width, wrap_styled_lines,
 };
-use super::{FindingRenderKeyRef, RenderCache};
 
 /// Counts actionable primary unfixed findings relevant to `S:Send Confirmed`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -180,12 +180,13 @@ pub fn render_findings(
 
     let counts = confirmed_send_counts(detail_state);
     let sent = is_audit_findings_cleared(audit.audit.status);
-    let interactive = can_send_confirmed_findings(
+    let interactive = send_confirmed_block_reason(
         detail.review.status,
         audit.audit.status,
         counts.confirmed,
         detail.agent_online,
-    );
+    )
+    .is_none();
     render_queue_bar(frame, chunks[2], counts, sent, interactive);
 }
 
@@ -739,16 +740,14 @@ fn render_finding_detail(
         return;
     };
 
-    let key = FindingRenderKeyRef {
-        audit_id: view.audit_id,
-        finding_id: finding.id,
-        updated_at: finding.updated_at,
-        width: inner.width,
-        content_hash: finding_content_hash(finding, view.audit_sent),
-    };
-    let cached = cache.get_or_build_finding_detail(key, || {
-        build_finding_detail_lines(finding, view.audit_sent, inner.width)
-    });
+    let cached = cache.get_or_build_finding_detail(
+        view.audit_id,
+        finding.id,
+        finding.updated_at,
+        inner.width,
+        finding_content_hash(finding, view.audit_sent),
+        || build_finding_detail_lines(finding, view.audit_sent, inner.width),
+    );
     let max_scroll = cached.len().saturating_sub(usize::from(inner.height));
     let clamped_scroll = view.scroll.min(max_scroll);
     layout.detail = Some(ScrollRegion {

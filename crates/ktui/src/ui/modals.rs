@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::state::{AppState, ModalState};
 
+use super::RenderCache;
 use super::layout::{ModalLayout, ScrollRegion};
 use super::markdown::render_markdown;
 use super::theme::{
@@ -16,7 +17,6 @@ use super::theme::{
     focused_border_style, muted_style, render_scrolled_lines, sanitize_terminal_text,
     truncate_chars, wrap_styled_lines,
 };
-use super::{DesignDocRenderKeyRef, RenderCache};
 
 /// Renders the active modal dialog over the current screen.
 pub fn render_modal(
@@ -58,10 +58,9 @@ fn modal_frame(
     percent_x: u16,
     percent_y: u16,
     title: &str,
-    layout: &mut ModalLayout,
+    _layout: &mut ModalLayout,
 ) -> Rect {
     let popup = centered_rect(percent_x, percent_y, area);
-    layout.popup = Some(popup);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -191,12 +190,7 @@ fn render_design_doc(
     };
     let mut hasher = DefaultHasher::new();
     body.hash(&mut hasher);
-    let key = DesignDocRenderKeyRef {
-        review_id,
-        width: inner.width,
-        content_hash: hasher.finish(),
-    };
-    let cached = cache.get_or_build_design_doc(key, || {
+    let cached = cache.get_or_build_design_doc(review_id, inner.width, hasher.finish(), || {
         wrap_styled_lines(render_markdown(body, inner.width), inner.width)
     });
     let max_scroll = cached.len().saturating_sub(usize::from(inner.height));
@@ -212,7 +206,7 @@ fn render_confirm_send_confirmed(
     area: Rect,
     confirmed_count: usize,
     pending_count: usize,
-    layout: &mut ModalLayout,
+    _layout: &mut ModalLayout,
 ) {
     let prompt_line = Line::from(Span::styled(
         format!("Send {confirmed_count} confirmed finding(s) to the agent?"),
@@ -252,7 +246,6 @@ fn render_confirm_send_confirmed(
         .y
         .saturating_add(area.height.saturating_sub(popup_h) / 2);
     let popup = Rect::new(x, y, popup_w, popup_h);
-    layout.popup = Some(popup);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)

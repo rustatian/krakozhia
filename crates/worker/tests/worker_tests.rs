@@ -15,8 +15,8 @@ use krakozhia_protocol::skill::{
     ReviewSkillFileDigest, ReviewSkillFilePayload, compute_skill_content_hash,
 };
 use krakozhia_protocol::temporal::{
-    AuditManifest, AuditManifestGate, AuditManifestSkill, PlanReviewInput,
-    StepFindingsOutput, StepOutcome, StepOutputRef, SynthesisOutcome, SynthesizeInput,
+    AuditManifest, AuditManifestGate, AuditManifestSkill, PlanReviewInput, StepFindingsOutput,
+    StepOutcome, StepOutputRef, SynthesisOutcome, SynthesizeInput,
 };
 use krakozhia_worker::activities::WorkerState;
 use krakozhia_worker::activities::codex::run_codex_review;
@@ -294,7 +294,10 @@ async fn typed_worker_activities_archive_real_context_and_fallback_cleanly() {
         .unwrap();
     assert!(saved.findings[0].anchor_verified);
     assert_eq!(
-        artifacts.delete_prefix("audits/aud_1/prompts/").await.unwrap(),
+        artifacts
+            .delete_prefix("audits/aud_1/prompts/")
+            .await
+            .unwrap(),
         1
     );
 

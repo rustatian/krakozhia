@@ -124,14 +124,12 @@ pub struct FindingsLayout {
 /// Hit regions for the `1:Graph` view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GraphLayoutHits {
-    pub canvas: Option<Rect>,
     pub nodes: Vec<GraphNodeHit>,
 }
 
 /// Hit regions for the active modal overlay.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModalLayout {
-    pub popup: Option<Rect>,
     pub design_doc: Option<ScrollRegion>,
 }
 
