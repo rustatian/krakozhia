@@ -80,6 +80,12 @@ pub fn infer_review_language(repo_path: &str) -> &'static str {
     if base == "dockerfile" || base.starts_with("dockerfile.") {
         return "docker";
     }
+    if base == "go.mod" || base == "go.work" {
+        return "go";
+    }
+    if base == "cargo.toml" {
+        return "rust";
+    }
     let ext = base.rsplit_once('.').map_or("", |(_, extension)| extension);
     match ext {
         "go" => "go",
@@ -97,7 +103,7 @@ pub fn infer_review_language(repo_path: &str) -> &'static str {
         "toml" => "toml",
         "html" | "htm" => "html",
         "css" => "css",
-        "swift" => "swift",
+        "swift" | "xcconfig" | "pbxproj" => "swift",
         "py" => "python",
         "tf" | "hcl" => "terraform",
         "rb" => "ruby",
@@ -134,6 +140,14 @@ mod tests {
 
         assert_eq!(infer_review_language("deploy/Dockerfile.worker"), "docker");
         assert_eq!(infer_review_language("crates/api/src/lib.rs"), "rust");
+        assert_eq!(infer_review_language("Cargo.toml"), "rust");
+        assert_eq!(infer_review_language("go.mod"), "go");
+        assert_eq!(infer_review_language("go.work"), "go");
+        assert_eq!(infer_review_language("Config/Debug.xcconfig"), "swift");
+        assert_eq!(
+            infer_review_language("App.xcodeproj/project.pbxproj"),
+            "swift"
+        );
         assert_eq!(infer_review_language("web/App.tsx"), "typescript");
         assert_eq!(infer_review_language("Makefile"), "");
     }
